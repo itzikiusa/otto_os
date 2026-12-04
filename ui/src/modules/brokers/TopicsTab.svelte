@@ -13,6 +13,7 @@
   import { loadErrorText } from '../../lib/loadError';
   import { pollWhileVisible } from '../../lib/poll';
   import { buildKcatSnippet } from './cliSnippet';
+  import { collectCleanupOptions, filterAndSortTopics, topicPolicyOf, type TopicSortCol as SortCol } from './topicsUtil';
   import TopicDetail from './TopicDetail.svelte';
   import type { ReplayPrefill, TopicJumpTarget } from './types';
   import { brokersTopicsPort } from '../../lib/uiCommands/brokers';
@@ -35,11 +36,15 @@
 
   const PAGE_SIZE = 50;
   const STATS_CONCURRENCY = 4;
+  const POLICY_BATCH_SIZE = 200;
 
   let topics = $state<TopicSummary[]>([]);
   // Lazily-filled per-topic stats (count + cleanup policy), keyed by name.
   // null = in-flight, 'err' = failed (retry available), TopicStats = loaded.
   let stats = $state<Record<string, TopicStats | null | 'err'>>({});
+  // Cleanup-policy metadata fetched across the candidate set independently of the
+  // visible page so policy filtering never misses unvisited pages.
+  let policies = $state<Record<string, string | null>>({});
   let loading = $state(true);
   /** Failed topic-list load — inline with Retry, never "No topics.". */
   let loadError = $state<string | null>(null);
@@ -51,7 +56,6 @@
   let activeJump = $state<TopicJumpTarget | null>(null);
   let lastJumpSeq = 0;
 
-  type SortCol = 'name' | 'partitions' | 'rf' | 'count' | 'rate';
   let sortCol = $state<SortCol>('name');
   let sortDir = $state<'asc' | 'desc'>('asc');
 
@@ -93,61 +97,24 @@
 
   const guarded = $derived(cluster.read_only || cluster.environment === 'prod');
 
-  function statCount(name: string): number {
-    const s = stats[name];
-    return s != null && s !== 'err' ? s.message_count : -1;
-  }
-
-  function statRate(name: string): number {
-    const s = stats[name];
-    return s != null && s !== 'err' && s.msg_per_sec != null ? s.msg_per_sec : -1;
-  }
-
-  // Topics matching the text/internal filters before applying cleanupFilter —
-  // used to compute accurate policy-stats coverage (Codex UX #49).
+  // Topics matching the text/internal filters before applying cleanupFilter.
   const baseTopics = $derived.by(() => {
     const q = query.toLowerCase();
     return topics.filter((t) => (showInternal || !t.internal) && t.name.toLowerCase().includes(q));
   });
   const loadedPolicyCount = $derived(
-    baseTopics.reduce((acc, t) => {
-      const s = stats[t.name];
-      return s != null && s !== 'err' ? acc + 1 : acc;
-    }, 0),
+    baseTopics.reduce((acc, t) => (topicPolicyOf(t.name, policies, stats) !== undefined ? acc + 1 : acc), 0),
   );
   const partialPolicyCoverage = $derived(
     baseTopics.length > 0 && loadedPolicyCount < baseTopics.length,
   );
-  const filtered = $derived.by(() => {
-    const list = baseTopics.filter((t) => {
-      if (!cleanupFilter) return true;
-      const s = stats[t.name];
-      return s != null && s !== 'err' && s.cleanup_policy === cleanupFilter;
-    });
-    const dir = sortDir === 'asc' ? 1 : -1;
-    list.sort((a, b) => {
-      let cmp = 0;
-      if (sortCol === 'name') cmp = a.name.localeCompare(b.name);
-      else if (sortCol === 'partitions') cmp = a.partitions - b.partitions;
-      else if (sortCol === 'rf') cmp = a.replication_factor - b.replication_factor;
-      else if (sortCol === 'count') cmp = statCount(a.name) - statCount(b.name);
-      else if (sortCol === 'rate') cmp = statRate(a.name) - statRate(b.name);
-      return cmp !== 0 ? cmp * dir : a.name.localeCompare(b.name);
-    });
-    return list;
-  });
+  const filtered = $derived(
+    filterAndSortTopics({ baseTopics, cleanupFilter, policies, stats, sortCol, sortDir }),
+  );
   const pageCount = $derived(Math.max(1, Math.ceil(filtered.length / PAGE_SIZE)));
   const pageStart = $derived((Math.min(page, pageCount) - 1) * PAGE_SIZE);
   const visible = $derived(filtered.slice(pageStart, pageStart + PAGE_SIZE));
-  // Cleanup-policy values discovered so far (for the filter dropdown).
-  const cleanupOptions = $derived(
-    [...new Set(
-      Object.values(stats)
-        .filter((s): s is TopicStats => s != null && s !== 'err')
-        .map((s) => s.cleanup_policy)
-        .filter(Boolean)
-    )] as string[],
-  );
+  const cleanupOptions = $derived(collectCleanupOptions(policies, stats));
 
   function openTopicMenu(e: MouseEvent, t: TopicSummary) {
     ctxMenu.show(e, [
@@ -174,7 +141,9 @@
     const current = () => seq === loadSeq && cluster.id === clusterId;
     loading = true;
     stats = {};
+    policies = {};
     statsEpoch++;
+    policiesInFlight.clear();
     api
       .get<TopicSummary[]>(`/brokers/clusters/${clusterId}/topics`)
       .then((t) => {
@@ -189,6 +158,37 @@
       .finally(() => {
         if (current()) loading = false;
       });
+  }
+
+  const policiesInFlight = new Set<string>();
+  async function fillPolicies(names: string[]) {
+    const missing = names.filter(
+      (n) => !Object.prototype.hasOwnProperty.call(policies, n) && !policiesInFlight.has(n),
+    );
+    if (missing.length === 0) return;
+    const epoch = statsEpoch;
+    const clusterId = cluster.id;
+    const current = () => epoch === statsEpoch && cluster.id === clusterId;
+    for (const n of missing) policiesInFlight.add(n);
+    try {
+      for (let i = 0; i < missing.length && current(); i += POLICY_BATCH_SIZE) {
+        const chunk = missing.slice(i, i + POLICY_BATCH_SIZE);
+        const result = await api.post<Record<string, TopicStats>>(
+          `/brokers/clusters/${clusterId}/topics/stats?policies_only=true`,
+          { names: chunk },
+        );
+        if (!current()) return;
+        const update: Record<string, string | null> = {};
+        for (const name of chunk) {
+          update[name] = result[name]?.cleanup_policy ?? null;
+        }
+        policies = { ...policies, ...update };
+      }
+    } catch {
+      // Best-effort: fallback stats for visible page will still populate policies.
+    } finally {
+      for (const n of missing) policiesInFlight.delete(n);
+    }
   }
 
   // Background-fill stats for the topics currently on screen via the batch
@@ -254,11 +254,14 @@
     // Another cluster's topics are not "stale data" for this one.
     topics = [];
     stats = {};
+    policies = {};
+    policiesInFlight.clear();
     loadError = null;
     load();
     return () => {
       loadSeq++;
       statsEpoch++;
+      policiesInFlight.clear();
     };
   });
 
@@ -269,6 +272,14 @@
     if (loading || selected) return;
     const names = visible.map((t) => t.name);
     untrack(() => void fillStats(names));
+  });
+
+  // Load cleanup.policy across the candidate set independently of the visible page
+  // so cleanup-policy filters discover and match topics on unvisited pages.
+  $effect(() => {
+    if (loading || selected || baseTopics.length === 0) return;
+    const candidates = baseTopics.map((t) => t.name);
+    untrack(() => void fillPolicies(candidates));
   });
 
   // Reset to page 1 when the filters change.
@@ -466,7 +477,11 @@
       {#if filtered.length === 0}
         <!-- Filtered empty ≠ empty: say why and offer the way back. -->
         <p class="muted pad">
-          No topics match the current filters.
+          {#if cleanupFilter && partialPolicyCoverage}
+            Loading cleanup policies ({loadedPolicyCount}/{baseTopics.length})…
+          {:else}
+            No topics match the current filters.
+          {/if}
           <button
             class="btn small ghost"
             onclick={() => {

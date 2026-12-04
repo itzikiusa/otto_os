@@ -12,7 +12,7 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
-  import Tabs, { type TabItem } from '../../lib/components/Tabs.svelte';
+  import Tabs from '../../lib/components/Tabs.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { dialogFocus } from '../../lib/dialogFocus';
   import { plural } from '../../lib/plural';
@@ -27,6 +27,8 @@
     dropTextHitsShownAsSymbols,
     parentFolderOf,
     parseQuickOpenQuery,
+    QUICK_OPEN_TABS,
+    quickOpenPlaceholder,
     recentFileRows,
     type QuickOpenTab,
   } from './search/ideQuickOpenModel';
@@ -39,14 +41,6 @@
     | { kind: 'hit'; item: IdeSearchItem; groupStart: boolean }
     | { kind: 'recent'; path: string; groupStart: string | null }
     | { kind: 'line'; line: number | null; col: number | null };
-
-  const SEARCH_TABS: readonly TabItem<QuickOpenTab>[] = [
-    { id: 'all', label: 'All', testid: 'ide-se-tab-all' },
-    { id: 'files', label: 'Files', testid: 'ide-se-tab-files' },
-    { id: 'symbols', label: 'Symbols', testid: 'ide-se-tab-symbols' },
-    { id: 'text', label: 'Find in path', testid: 'ide-se-tab-text' },
-    { id: 'actions', label: 'Actions', testid: 'ide-se-tab-actions' },
-  ];
 
   const ROW_CAP = 120;
   const uid = $props.id();
@@ -62,6 +56,7 @@
   let customScopePath = $state(ideFindInPath.customScopePath);
   let replaceOpen = $state(false);
   let replaceMode = $state<'preview' | 'apply' | null>(null);
+  let replaceError = $state<string | null>(null);
   let selectedIdx = $state(0);
   let showAllRows = $state(false);
   let showAllPreviews = $state(false);
@@ -144,6 +139,7 @@
     replaceCriteriaEpoch += 1;
     persistFindInPathState();
     ide.replacePreview = null;
+    replaceError = null;
     showAllPreviews = false;
   });
 
@@ -162,6 +158,9 @@
   );
   const currentSearchKey = $derived(
     `${tab}:${tab === 'text' ? query : parsed.cleanQuery.trim()}:${caseSensitive}:${wholeWord}:${regex}:${fileGlob}:${effectiveScopePath ?? ''}`,
+  );
+  const resultsStale = $derived(
+    tab !== 'actions' && !parsed.lineOnly && hasActiveQuery(tab, query) && (pendingSearch || debounceTimer !== null || settledQueryKey !== currentSearchKey),
   );
 
   // Register as an open overlay: the native browser webview hides, and the IDE's own
@@ -356,6 +355,7 @@
 
   function activateRow(row: NavRow | undefined, opts: { inSplit?: boolean } = {}): void {
     if (!row) return;
+    if (resultsStale && row.kind === 'hit') return;
     if (row.kind === 'line' && row.line === null) return;
     const targetPath = focusedFilePath;
     close();
@@ -414,6 +414,7 @@
     if (query.length === 0) return;
     const s = snapshotReplace();
     replaceMode = 'preview';
+    replaceError = null;
     try {
       await ide.replaceInWorkspace(s.q, s.repl, true, s.opts);
       if (s.epoch !== replaceCriteriaEpoch) ide.replacePreview = null;
@@ -435,6 +436,7 @@
     // Codex UX #51: immutable criteria snapshot across dry-run, confirmation, and apply.
     const s = snapshotReplace();
     replaceMode = 'apply';
+    replaceError = null;
     try {
       const preview = await ide.replaceInWorkspace(s.q, s.repl, true, s.opts);
       if (s.epoch !== replaceCriteriaEpoch || !preview || preview.replacements === 0) {
@@ -449,17 +451,13 @@
         if (s.epoch !== replaceCriteriaEpoch) ide.replacePreview = null;
         return;
       }
-      await ide.replaceInWorkspace(s.q, s.repl, false, s.opts);
+      const applied = await ide.replaceInWorkspace(s.q, s.repl, false, s.opts);
+      if (!applied) {
+        replaceError = 'Replace all was canceled or failed. Preview kept so you can retry.';
+        return;
+      }
       close();
     } finally { replaceMode = null; }
-  }
-
-  function placeholderFor(t: QuickOpenTab): string {
-    if (t === 'files') return 'File name, file.go:42, or :42 for a line…';
-    if (t === 'symbols') return 'Functions, structs, classes, types…';
-    if (t === 'text') return 'Find in path across the project…';
-    if (t === 'actions') return 'Type an IDE command…';
-    return 'Files (file:line), symbols, text, or actions…';
   }
 
   function rowKey(row: NavRow, idx: number): string {
@@ -484,7 +482,7 @@
       size="s"
       label="Search scope"
       idBase="ide-se"
-      tabs={SEARCH_TABS}
+      tabs={QUICK_OPEN_TABS}
       value={tab}
       onchange={(id) => {
         persistFindInPathState();
@@ -513,7 +511,7 @@
         aria-controls="{uid}-list"
         aria-activedescendant={visibleRows.length ? `${uid}-opt-${selectedIdx}` : undefined}
         aria-label={dialogLabel}
-        placeholder={placeholderFor(tab)}
+        placeholder={quickOpenPlaceholder(tab)}
         bind:value={query}
         oninput={onQueryInput}
         onkeydown={onKeydown}
@@ -563,6 +561,7 @@
             {ide.replaceLoading && replaceMode === 'apply' ? 'Replacing…' : 'Replace all'}
           </button>
         </form>
+        <p class="se-replace-err" role="alert" data-testid={replaceError ? 'ide-replace-error' : undefined}>{replaceError ?? ''}</p>
 
         {#if ide.replacePreview}
           {@const allPreviews = ide.replacePreview.previews}
@@ -631,7 +630,8 @@
         {#if rows.length === 0 && !hasActiveQuery(tab, query)}
           <p class="se-hint">{tab === 'symbols' ? 'Type a function, type or class name.' : tab === 'text' ? 'Type text to find across the project.' : 'No recent files yet. Type to search the project.'}</p>
         {/if}
-        <div class="se-list" role="listbox" id="{uid}-list" aria-label="Results">
+        <div class="se-list" role="listbox" id="{uid}-list" aria-label="Results" aria-busy={resultsStale}>
+          {#if resultsStale && visibleRows.length > 0}<div class="se-stale-bar" data-testid="ide-search-stale">Updating results…</div>{/if}
           {#each visibleRows as row, idx (rowKey(row, idx))}
             {#if row.kind === 'hit' && row.groupStart}
               <div class="se-group-head mono" dir="ltr" role="presentation">
@@ -646,6 +646,8 @@
               id="{uid}-opt-{idx}"
               class="se-row"
               class:selected={idx === selectedIdx}
+              class:is-stale={resultsStale && row.kind === 'hit'}
+              disabled={resultsStale && row.kind === 'hit'}
               role="option"
               tabindex="-1"
               aria-selected={idx === selectedIdx}
@@ -778,6 +780,10 @@
     background: transparent; border: none; border-radius: var(--radius-s); color: var(--text); font-size: var(--fs-xs); text-align: start; cursor: pointer;
   }
   .se-row.selected, .se-row:hover { background: var(--surface-2); }
+  .se-row.is-stale { opacity: 0.55; cursor: progress; }
+  .se-stale-bar { padding: 2px 10px; font-size: var(--fs-xs); color: var(--text-dim); }
+  .se-replace-err:empty { display: none; }
+  .se-replace-err { margin: 0; font-size: var(--fs-xs); color: var(--danger); }
   .se-row.selected { outline: 1px solid var(--accent-line); outline-offset: -1px; }
   .se-hit-body { flex: 1; min-inline-size: 0; display: flex; flex-direction: column; gap: var(--sp-1); }
   .se-hit-inline { flex-direction: row; align-items: baseline; gap: var(--sp-3); }

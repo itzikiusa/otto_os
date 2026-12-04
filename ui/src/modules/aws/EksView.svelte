@@ -12,6 +12,7 @@
   import { untrack } from 'svelte';
   import { aws } from '../../lib/stores/aws.svelte';
   import { k8s } from '../../lib/stores/k8s.svelte';
+  import { api } from '../../lib/api/client';
   import { awsApi, isLoginRequired } from '../../lib/api/aws';
   import { auth } from '../../lib/stores/auth.svelte';
   import { router } from '../../lib/router.svelte';
@@ -31,8 +32,10 @@
   import { ALL_REGIONS } from '../../lib/api/aws';
   import { fmtAgo, fmtDate, awsErrorText } from './util';
   import { awsLoadText } from './loadText';
+  import { awsRegional } from './regionalState.svelte';
   import { findMatchingK8sCluster } from './crossLinks';
-  import type { AwsAccount, EksClusterDetail, EksClusterSummary, K8sCluster } from '../../lib/api/types';
+  import type { AwsAccount, AwsRegionError, EksClusterDetail, EksClusterSummary, K8sCluster } from '../../lib/api/types';
+
 
   interface Props {
     account: AwsAccount;
@@ -57,9 +60,12 @@
   let auto = $state(false);
   let loading = $state(false);
   let error = $state('');
+  let moreError = $state('');
+  $effect(() => { awsRegional.syncRevision(aws.accessRevision); });
   const clusters = $derived(aws.eks[`${account.id}:${region}`] ?? null);
   const allRegions = $derived(region === ALL_REGIONS);
-  const regionErrors = $derived(aws.regionErrors[`${account.id}:${region}`] ?? []);
+  const regionErrors = $derived(awsRegional.getErrors('eks', account.id, region));
+  const nextToken = $derived(awsRegional.getNextToken('eks', account.id, region));
   /** The region a cluster lives in (rows of an "All regions" list carry it). */
   const rowRegion = (c: EksClusterSummary): string => c.region ?? region;
   const shown = $derived.by(() => {
@@ -71,19 +77,79 @@
   // Region-scoped, latest-wins: a slow region-A reply (or error) that lands
   // after a switch to B must not overwrite B's error or end B's spinner.
   let loadSeq = 0;
-  async function load(): Promise<void> {
+  async function load(more = false): Promise<void> {
     const seq = ++loadSeq;
     const rg = region;
+    const rev = aws.accessRevision;
     loading = true;
+    if (more) moreError = '';
     try {
-      await aws.loadEks(account.id, rg);
-      if (seq !== loadSeq) return;
+      const qs = new URLSearchParams();
+      if (rg) qs.set('region', rg);
+      if (rg !== ALL_REGIONS) {
+        qs.set('max', '100');
+        const tok = more ? awsRegional.getNextToken('eks', account.id, rg) : null;
+        if (tok) qs.set('token', tok);
+      }
+      const r = await api.get<{
+        clusters: EksClusterSummary[];
+        region_errors?: AwsRegionError[];
+        next_token?: string | null;
+      }>(`/aws/accounts/${encodeURIComponent(account.id)}/eks/clusters?${qs}`);
+      if (seq !== loadSeq || rev !== aws.accessRevision) return;
+      const key = `${account.id}:${rg}`;
+      const prev = more ? (aws.eks[key] ?? []) : [];
+      aws.eks = { ...aws.eks, [key]: more ? prev.concat(r.clusters) : r.clusters };
+      awsRegional.setErrors('eks', account.id, rg, r.region_errors);
+      awsRegional.setNextToken('eks', account.id, rg, r.next_token ?? null);
       error = '';
+      moreError = '';
     } catch (e) {
       if (seq !== loadSeq) return;
-      error = awsLoadText(e);
+      if (more) moreError = awsLoadText(e);
+      else error = awsLoadText(e);
     } finally {
       if (seq === loadSeq) loading = false;
+    }
+  }
+
+  /** Backfill a cluster row in the table when on-demand detail loads it. */
+  function hydrateRow(name: string, targetRegion: string, raw: unknown): void {
+    const rec = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+    if (!rec) return;
+    const key = `${account.id}:${region}`;
+    const list = aws.eks[key];
+    if (!list) return;
+    let changed = false;
+    const next = list.map((item) => {
+      if (item.name !== name || rowRegion(item) !== targetRegion) return item;
+      changed = true;
+      return {
+        ...item,
+        status: typeof rec.status === 'string' ? rec.status : item.status,
+        version: typeof rec.version === 'string' ? rec.version : item.version,
+        endpoint: typeof rec.endpoint === 'string' ? rec.endpoint : item.endpoint,
+        arn: typeof rec.arn === 'string' ? rec.arn : item.arn,
+        created_at: typeof rec.createdAt === 'string' ? rec.createdAt : item.created_at,
+        details_pending: false,
+      };
+    });
+    if (changed) aws.eks = { ...aws.eks, [key]: next };
+  }
+
+  let enriching = $state<Record<string, boolean>>({});
+  async function enrichCluster(c: EksClusterSummary): Promise<void> {
+    const targetRegion = rowRegion(c);
+    const k = `${targetRegion}/${c.name}`;
+    if (enriching[k]) return;
+    enriching = { ...enriching, [k]: true };
+    try {
+      const d = (await awsApi.eksCluster(account.id, c.name, targetRegion));
+      hydrateRow(c.name, targetRegion, d.cluster);
+    } catch (e) {
+      toastError(`Couldn’t load details for ${c.name}`, e);
+    } finally {
+      enriching = { ...enriching, [k]: false };
     }
   }
 
@@ -102,8 +168,23 @@
     const target = { ...c, region: rowRegion(c) };
     detail = { c: target, d: null, error: '' };
     try {
-      const d = await awsApi.eksCluster(account.id, target.name, target.region);
-      if (request === detailRequest && detail) detail = { c: target, d, error: '' };
+      const d = (await awsApi.eksCluster(account.id, target.name, target.region));
+      if (request === detailRequest && detail) {
+        hydrateRow(target.name, target.region, d.cluster);
+        const rec = d.cluster && typeof d.cluster === 'object' ? (d.cluster as Record<string, unknown>) : null;
+        const enrichedTarget: EksClusterSummary = rec
+          ? {
+              ...target,
+              status: typeof rec.status === 'string' ? rec.status : target.status,
+              version: typeof rec.version === 'string' ? rec.version : target.version,
+              endpoint: typeof rec.endpoint === 'string' ? rec.endpoint : target.endpoint,
+              arn: typeof rec.arn === 'string' ? rec.arn : target.arn,
+              created_at: typeof rec.createdAt === 'string' ? rec.createdAt : target.created_at,
+              details_pending: false,
+            }
+          : target;
+        detail = { c: enrichedTarget, d, error: '' };
+      }
     } catch (e) {
       if (request === detailRequest && detail) detail = { c: target, d: null, error: awsLoadText(e) };
     }
@@ -162,13 +243,13 @@
 
 <ViewToolbar
   title="EKS"
-  subtitle={clusters ? `${clusters.length} clusters` : ''}
+  subtitle={clusters ? `${clusters.length}${nextToken ? '+' : ''} clusters` : ''}
   bind:filter
   filterPlaceholder="Filter clusters…"
   {loading}
   bind:auto
   {region}
-  onrefresh={load}
+  onrefresh={() => load(false)}
 >
   <RegionPicker {account} service="eks" bind:region allowAll />
 </ViewToolbar>
@@ -180,7 +261,16 @@
   {:else if error}
     <LoadState what="EKS clusters" error={awsErrorText(error)} empty onretry={() => void load()}>{#snippet errorActions()}{#if loginNeeded}<button class="btn primary" onclick={onsignin}><Icon name="key" size={12} /> Sign in</button>{/if}{/snippet}</LoadState>
   {:else if shown.length === 0}
-    <EmptyState icon="helm" title={filter ? 'No matching clusters' : allRegions ? 'No EKS clusters in any enabled region' : `No EKS clusters in ${region}`} />
+    {@const more = !!nextToken && !allRegions && !!filter}
+    <!-- The filter searches the loaded pages only: say so and offer the next page. -->
+    <EmptyState
+      icon="helm"
+      title={filter ? 'No matching clusters' : allRegions ? 'No EKS clusters in any enabled region' : `No EKS clusters in ${region}`}
+      body={more ? 'The filter searches loaded clusters only — more exist.' : undefined}
+      actionLabel={more ? (loading ? 'Loading more clusters…' : 'Load more clusters') : undefined}
+      onaction={more ? () => void load(true) : undefined}
+      actionKind="secondary"
+    />
   {:else}
     <table class="tbl">
       <thead><tr><th>Cluster</th>{#if allRegions}<th>Region</th>{/if}<th>Status</th><th>Version</th><th class="hide-sm">Endpoint</th><th class="hide-sm">Created</th><th class="act"></th></tr></thead>
@@ -190,7 +280,18 @@
           <tr use:rowMenu class="trow" tabindex="0" onclick={() => void openDetail(c)} onkeydown={(e) => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); void openDetail(c); } }} oncontextmenu={(e) => menu(e, c)}>
             <td class="strong"><Icon name="helm" size={13} /> {c.name}</td>
             {#if allRegions}<td class="mono">{c.region ?? '—'}</td>{/if}
-            <td><Badge tone={c.status === 'ACTIVE' ? 'ok' : 'warn'} label={sentenceCase(c.status)} /></td>
+            <td>
+              {#if c.details_pending}
+                <button
+                  type="button"
+                  class="btn small"
+                  disabled={enriching[`${rowRegion(c)}/${c.name}`]}
+                  onclick={(e) => { e.stopPropagation(); void enrichCluster(c); }}
+                >{enriching[`${rowRegion(c)}/${c.name}`] ? 'Loading details…' : 'Load details'}</button>
+              {:else}
+                <Badge tone={c.status === 'ACTIVE' ? 'ok' : 'warn'} label={sentenceCase(c.status)} />
+              {/if}
+            </td>
             <td class="mono">{c.version ?? '—'}</td>
             <td class="mono dim hide-sm" title={c.endpoint ?? ''}>{c.endpoint ?? '—'}</td>
             <td class="dim hide-sm" title={fmtDate(c.created_at)}>{fmtAgo(c.created_at)}</td>
@@ -209,6 +310,15 @@
         {/each}
       </tbody>
     </table>
+    {#if moreError}
+      <div class="more-row">
+        <LoadState variant="compact" what="more clusters" error={awsErrorText(moreError)} empty={false} onretry={() => void load(true)} />
+      </div>
+    {:else if nextToken && !allRegions}
+      <div class="more-row">
+        <button class="btn" onclick={() => void load(true)} disabled={loading}>{loading ? 'Loading more clusters…' : 'Load more clusters'}</button>
+      </div>
+    {/if}
   {/if}
 </div>
 
@@ -232,28 +342,45 @@
       </div>
       <h3>Node groups</h3>
       {#if d.error}
-        <p class="err">{awsErrorText(d.error)}</p>
+        <LoadState variant="compact" what="cluster details" error={awsErrorText(d.error)} empty onretry={() => void openDetail(d.c)} />
       {:else if !d.d}
         <Skeleton rows={3} />
-      {:else if d.d.nodegroups.length === 0}
-        <p class="dim">No managed node groups (Fargate-only or self-managed nodes).</p>
       {:else}
-        <table class="tbl inner">
-          <thead><tr><th>Name</th><th>Status</th><th class="num">Desired</th><th class="num">Min</th><th class="num">Max</th><th>Instance types</th><th>AMI</th></tr></thead>
-          <tbody>
-            {#each d.d.nodegroups as ng (ng.name)}
-              <tr>
-                <td class="strong">{ng.name}</td>
-                <td><Badge tone={ng.status === 'ACTIVE' ? 'ok' : 'warn'} label={sentenceCase(ng.status)} /></td>
-                <td class="num mono">{ng.desired ?? '—'}</td>
-                <td class="num mono">{ng.min ?? '—'}</td>
-                <td class="num mono">{ng.max ?? '—'}</td>
-                <td class="mono">{ng.instance_types.join(', ')}</td>
-                <td class="mono dim">{ng.ami_type ?? '—'}</td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
+        {@const ngErrors = d.d.nodegroup_errors ?? []}
+        {#if ngErrors.length > 0}
+          <div class="ng-err">
+            <LoadState
+              variant="compact"
+              what="node groups"
+              error={ngErrors.map((ne) => `${ne.name}: ${awsErrorText(ne.message)}`).join(' · ')}
+              empty={false}
+              onretry={() => void openDetail(d.c)}
+            />
+          </div>
+        {/if}
+        {#if d.d.nodegroups.length === 0 && ngErrors.length === 0}
+          <p class="dim">No managed node groups (Fargate-only or self-managed nodes).</p>
+        {:else if d.d.nodegroups.length > 0}
+          <table class="tbl inner">
+            <thead><tr><th>Name</th><th>Status</th><th class="num">Desired</th><th class="num">Min</th><th class="num">Max</th><th>Instance types</th><th>AMI</th></tr></thead>
+            <tbody>
+              {#each d.d.nodegroups as ng (ng.name)}
+                <tr>
+                  <td class="strong">{ng.name}</td>
+                  <td><Badge tone={ng.status === 'ACTIVE' ? 'ok' : 'warn'} label={sentenceCase(ng.status)} /></td>
+                  <td class="num mono">{ng.desired ?? '—'}</td>
+                  <td class="num mono">{ng.min ?? '—'}</td>
+                  <td class="num mono">{ng.max ?? '—'}</td>
+                  <td class="mono">{ng.instance_types.join(', ')}</td>
+                  <td class="mono dim">{ng.ami_type ?? '—'}</td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        {/if}
+        {#if d.d.nodegroups_truncated}
+          <p class="dim">Showing the first 20 node groups for this cluster.</p>
+        {/if}
       {/if}
       {#if d.d}
         <h3>Raw</h3>
@@ -266,6 +393,14 @@
 <style>
   .pad {
     padding: 12px;
+  }
+  .more-row {
+    display: flex;
+    justify-content: center;
+    padding: 10px;
+  }
+  .ng-err {
+    margin-block: 4px;
   }
   .tbl-wrap {
     flex: 1;
@@ -326,9 +461,6 @@
   }
   .dim {
     color: var(--text-dim);
-  }
-  .err {
-    color: var(--danger);
   }
   .dt {
     display: flex;

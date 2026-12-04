@@ -593,10 +593,11 @@ fn step(
     st: &mut TailState,
     known_artifacts: &mut HashSet<String>,
 ) -> Option<Step> {
-    let source_len = match std::fs::metadata(&live.path) {
-        Ok(meta) => meta.len(),
-        Err(_) => return None,
-    };
+    let meta = std::fs::metadata(&live.path).ok()?;
+    if st.tailer.is_unchanged(&meta) {
+        return None;
+    }
+    let source_len = meta.len();
     // Reserve the incoming source footprint before Tailer allocates/parses
     // the burst. Its prefix read leaves growth after this stat for next time.
     if source_len.saturating_sub(st.start) > TAIL_INPUT_CAP as u64
@@ -736,6 +737,7 @@ async fn run(ctx: ServerCtx, session: Session, live: Arc<Live>) {
     let mut fallback_at = Instant::now();
     let mut exited_since: Option<Instant> = None;
     let mut last_live: Option<ScreenParts> = None;
+    let mut last_screen_rev: Option<(u64, u64)> = None;
     let mut last_branch_at = Instant::now() - BRANCH_EVERY;
     let mut branch: Option<String> = None;
     let cwd = PathBuf::from(
@@ -757,37 +759,49 @@ async fn run(ctx: ServerCtx, session: Session, live: Arc<Live>) {
             tracing::debug!(session = %sid, "transcript tail: session exited, stopping");
             break;
         }
-        // Sub-turn streaming: the provider only writes a transcript record when
-        // a block completes, so the in-progress text is read off the terminal
-        // screen (plain rows) and pushed whenever it changes — one frame per
-        // poll at most. Clients hide it once the folded turn lands.
+        // Sub-turn streaming: read the PTY screen only when output/resize moved
+        // its revision (avoids locking + walking idle grids every 700 ms).
         if let Some(h) = ctx.manager.live_handle(&sid) {
+            let mut branch_changed = false;
             if last_branch_at.elapsed() >= BRANCH_EVERY {
                 last_branch_at = Instant::now();
                 let cwd = cwd.clone();
-                branch = blocking(move || git_branch(&cwd)).await;
+                let next_branch = blocking(move || git_branch(&cwd)).await;
+                branch_changed = next_branch != branch;
+                branch = next_branch;
             }
             if !should_continue(&sid, &live) {
                 break;
             }
-            let parts = screen_parts(&h.screen_rows());
-            if last_live.as_ref() != Some(&parts) {
+            let rev = (h.spawn_seq(), h.screen_revision());
+            let mut next_parts = None;
+            if last_screen_rev != Some(rev) {
+                last_screen_rev = Some(rev);
+                let parts = screen_parts(&h.screen_rows());
+                if last_live.as_ref() != Some(&parts) {
+                    next_parts = Some(parts);
+                }
+            }
+            if let Some(parts) = next_parts
+                .as_ref()
+                .or(branch_changed.then_some(last_live.as_ref()).flatten())
+            {
+                let ev = Event::TranscriptLive {
+                    workspace_id: wid.clone(),
+                    session_id: sid.clone(),
+                    text: parts.draft.as_str().into(),
+                    input: parts.input.as_str().into(),
+                    status: parts.status.as_str().into(),
+                    branch: branch.clone(),
+                };
                 if !while_current(&sid, &live, || {
-                    crate::ws_fanout::publish_stream(
-                        &ctx.events,
-                        Event::TranscriptLive {
-                            workspace_id: wid.clone(),
-                            session_id: sid.clone(),
-                            text: parts.draft.as_str().into(),
-                            input: parts.input.as_str().into(),
-                            status: parts.status.as_str().into(),
-                            branch: branch.clone(),
-                        },
-                    )
+                    crate::ws_fanout::publish_stream(&ctx.events, ev)
                 }) {
                     break;
                 }
-                last_live = Some(parts);
+                if let Some(parts) = next_parts {
+                    last_live = Some(parts);
+                }
             }
         }
         // Read + fold + diff + serialize: all of it off the runtime, under
@@ -828,29 +842,25 @@ async fn run(ctx: ServerCtx, session: Session, live: Arc<Live>) {
             continue;
         };
         if !while_current(&sid, &live, || {
-            crate::ws_fanout::publish_stream(
-                &ctx.events,
-                Event::TranscriptAppended {
-                    workspace_id: wid.clone(),
-                    session_id: sid.clone(),
-                    cursor: out.cursor,
-                    turns: if out.oversize {
-                        Vec::new().into()
-                    } else {
-                        out.turns.into()
-                    },
-                },
-            )
+            let ev = Event::TranscriptAppended {
+                workspace_id: wid.clone(),
+                session_id: sid.clone(),
+                cursor: out.cursor,
+                turns: if out.oversize { Vec::new() } else { out.turns }.into(),
+            };
+            crate::ws_fanout::publish_stream(&ctx.events, ev);
         }) {
             break;
         }
         for a in &out.new_artifacts {
+            let artifact = serde_json::to_value(a).unwrap_or(serde_json::Value::Null);
+            let ev = Event::ArtifactAdded {
+                workspace_id: wid.clone(),
+                session_id: sid.clone(),
+                artifact,
+            };
             if !while_current(&sid, &live, || {
-                let _ = ctx.events.send(Event::ArtifactAdded {
-                    workspace_id: wid.clone(),
-                    session_id: sid.clone(),
-                    artifact: serde_json::to_value(a).unwrap_or(serde_json::Value::Null),
-                });
+                let _ = ctx.events.send(ev);
             }) {
                 break;
             }

@@ -20,3 +20,23 @@ test('selection action respects files and git-only eligibility', () => {
   assert.equal(gridAction({is_dir:false,is_git_repo:false},0,false),'pick');
   assert.equal(gridAction({is_dir:false,is_git_repo:false},1,false),null);
 });
+
+test('horizontal grid arrows adapt to RTL direction', () => {
+  const { moveGrid } = grid();
+  // LTR: Left selects Open (0), Right selects Use (1).
+  assert.deepEqual({ ...moveGrid({ index: 2, action: 1 }, 'ArrowLeft', 5, 10, false) }, { index: 2, action: 0 });
+  assert.deepEqual({ ...moveGrid({ index: 2, action: 0 }, 'ArrowRight', 5, 10, false) }, { index: 2, action: 1 });
+  // RTL: Right selects Open (0), Left selects Use (1).
+  assert.deepEqual({ ...moveGrid({ index: 2, action: 0 }, 'ArrowLeft', 5, 10, true) }, { index: 2, action: 1 });
+  assert.deepEqual({ ...moveGrid({ index: 2, action: 1 }, 'ArrowRight', 5, 10, true) }, { index: 2, action: 0 });
+});
+
+test('formatBrowseError maps raw filesystem/network failures to readable guidance', () => {
+  const { formatBrowseError } = grid();
+  assert.match(formatBrowseError(new Error('EACCES: permission denied'), false).summary, /Permission denied/);
+  assert.equal(formatBrowseError(new Error('EACCES: permission denied'), false).detail, 'EACCES: permission denied');
+  assert.match(formatBrowseError(new Error('ENOENT: no such file or directory'), false).summary, /wasn’t found/);
+  assert.match(formatBrowseError(new Error('ENOTDIR: not a directory'), false).summary, /file, not a folder/);
+  assert.match(formatBrowseError(new Error('TypeError: Failed to fetch'), false).summary, /reach the Otto daemon/);
+  assert.match(formatBrowseError(new Error('ignored'), true).summary, /timed out/);
+});

@@ -246,8 +246,9 @@ test('consumeBrowserDeepLink: strips hash, activates preset/live tab, and handle
     navigate: async (url: string) => { readerUrls.push(url); },
     setMode: async (id: string, mode: string) => { modeCalls.push([id, mode]); },
   };
-  const browserLiveStub = {
+  const browserLiveStub: { renderer: string; override: string | null; setPref: (p: string) => void } = {
     renderer: 'native',
+    override: null,
     setPref: (p: string) => { prefCalls.push(p); },
   };
 
@@ -299,7 +300,8 @@ test('consumeBrowserDeepLink: strips hash, activates preset/live tab, and handle
   // Case 1: preset + mode=live + URL
   await mod.consumeBrowserDeepLink(callbacks);
   assert.deepEqual(replaced, ['#/browser']);
-  assert.deepEqual(prefCalls, ['remote'], 'native renderer switches to remote for preset emulation');
+  assert.equal(browserLiveStub.override, 'remote', 'a preset borrows the remote renderer for this visit');
+  assert.deepEqual(prefCalls, [], 'the saved renderer preference is never overwritten');
   assert.equal(urlInput, 'https://example.com');
   assert.deepEqual(liveUrls, ['https://example.com']);
   assert.equal(emulation?.['presetId'], 'iphone-16-pro');

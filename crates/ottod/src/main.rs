@@ -33,6 +33,12 @@ use tracing_subscriber::Layer;
 use crate::config::Config;
 
 fn main() -> ExitCode {
+    // `ottod prewarm-exec`: zero-work exit used by the desktop supervisor to
+    // warm macOS's per-inode AMFI/syspolicyd code-signature verification cache
+    // on a freshly cloned binary BEFORE `launchctl bootout` stops the old daemon.
+    if std::env::args().nth(1).as_deref() == Some("prewarm-exec") {
+        return ExitCode::SUCCESS;
+    }
     // `ottod lsp jenkinsfile`: the Jenkinsfile language server (otto_jenkins::lsp),
     // spawned over stdio by the IDE's language-server pool. It needs none of the
     // daemon's setup and stays small (design jenkins-devops.md §6: under 60 MiB).
@@ -443,13 +449,14 @@ async fn run(cfg: Config) -> Result<(), String> {
         early_stop = stop_requested("recovery");
     }
     if let Some(signal_at) = early_stop {
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            ctx.agent_runtime.shutdown_for_restart(),
-        )
-        .await;
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), ctx.containers.shutdown())
-            .await;
+        let (rt_res, ctr_res) = tokio::join!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                ctx.agent_runtime.shutdown_for_restart(),
+            ),
+            tokio::time::timeout(std::time::Duration::from_secs(3), ctx.containers.shutdown()),
+        );
+        let _ = (rt_res, ctr_res);
         let telemetry = ctx.telemetry.clone();
         teardown(
             &ctx.manager,
@@ -479,7 +486,11 @@ async fn run(cfg: Config) -> Result<(), String> {
     context_sweep::spawn(ctx.pool.clone(), &cfg.data_dir);
     let mut background =
         boot::spawn_background(&ctx, root_user_id, Arc::clone(&listen_ready)).await;
-    background.keep(start_usage_tailer(&cfg, &ctx));
+    background.keep(spawn_usage_tailer_after(
+        &cfg,
+        &ctx,
+        Arc::clone(&listen_ready),
+    ));
     // Stop supervisor admission as soon as shutdown begins, including while
     // HTTP drains. Dropping cancellation guards stops their next tick; already
     // running jobs are handled separately by engine/session teardown.
@@ -538,42 +549,64 @@ async fn run(cfg: Config) -> Result<(), String> {
     background_stop.abort();
     let _ = background_stop.await;
 
-    // The other listeners got the same signal; they get no extra time.
-    for task in [network_task, alt_task].into_iter().flatten() {
-        if tokio::time::timeout(std::time::Duration::from_millis(500), task)
-            .await
-            .is_err()
-        {
-            tracing::warn!("secondary listener did not drain in time — abandoned");
+    // The other listeners got the same signal; drain them concurrently so two
+    // listeners never stack two 500 ms waits in series.
+    let drain_one = |task: Option<tokio::task::JoinHandle<()>>| async move {
+        if let Some(task) = task {
+            if tokio::time::timeout(std::time::Duration::from_millis(500), task)
+                .await
+                .is_err()
+            {
+                tracing::warn!("secondary listener did not drain in time — abandoned");
+            }
         }
-    }
+    };
+    tokio::join!(drain_one(network_task), drain_one(alt_task));
 
     let signal_at = *shutdown_rx.borrow();
-    if tokio::time::timeout(
-        std::time::Duration::from_secs(4),
-        agent_runtime.shutdown_for_restart(),
-    )
-    .await
-    .is_err()
-    {
-        tracing::warn!("agent runtime restart detach exceeded 4 s — continuing teardown");
-    }
-    if tokio::time::timeout(std::time::Duration::from_secs(3), containers.shutdown())
-        .await
-        .is_err()
-    {
-        tracing::warn!("managed container runtime shutdown exceeded 3 s — continuing teardown");
-    }
-    teardown(
-        &manager,
-        &plugins,
-        &browser_handle,
-        &ide,
-        telemetry.as_deref(),
-        &usage,
-        teardown_deadline(std::time::Instant::now(), signal_at),
-    )
-    .await;
+    let deadline = teardown_deadline(std::time::Instant::now(), signal_at);
+    let slot = |cap: std::time::Duration| {
+        step_budget(
+            deadline.saturating_duration_since(std::time::Instant::now()),
+            cap,
+            CLICKHOUSE_RESERVE,
+        )
+    };
+    let rt_slot = slot(std::time::Duration::from_secs(4));
+    let ctr_slot = slot(std::time::Duration::from_secs(3));
+    tokio::join!(
+        async {
+            if tokio::time::timeout(rt_slot, agent_runtime.shutdown_for_restart())
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    "agent runtime restart detach exceeded {} ms — continuing teardown",
+                    rt_slot.as_millis()
+                );
+            }
+        },
+        async {
+            if tokio::time::timeout(ctr_slot, containers.shutdown())
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    "managed container runtime shutdown exceeded {} ms — continuing teardown",
+                    ctr_slot.as_millis()
+                );
+            }
+        },
+        teardown_subsystems(
+            &manager,
+            &plugins,
+            &browser_handle,
+            &ide,
+            telemetry.as_deref(),
+            deadline
+        ),
+    );
+    teardown_usage(&usage, deadline).await;
     housekeeping::clear_running(&cfg.data_dir);
     tracing::info!("ottod stopped");
     serve_result
@@ -639,6 +672,76 @@ fn post_listen_housekeeping(data_dir: std::path::PathBuf) {
     // patterns only — see housekeeping::sweep_data_dir).
     for path in housekeeping::sweep_data_dir(&data_dir, std::time::SystemTime::now()) {
         tracing::info!("boot sweep: removed dead file {}", path.display());
+    }
+}
+
+/// Delay after `listen_ready` before launching the usage tailer so its startup
+/// SQLite `PRAGMA quick_check` (~1.4 s on large ingestion DBs) and FSEvents
+/// scan never contend with the UI's first-paint HTTP/WS burst.
+const USAGE_TAILER_POST_LISTEN_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Handle for a usage tailer whose startup is deferred until `:7700` is
+/// serving. Dropping it cancels either the pending wait or the running tailer.
+struct DeferredUsageTailer {
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+    handle: Arc<std::sync::Mutex<Option<otto_usage::tailer::UsageTailerHandle>>>,
+}
+
+impl Drop for DeferredUsageTailer {
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.task.abort();
+        if let Ok(mut slot) = self.handle.lock() {
+            let _ = slot.take();
+        }
+    }
+}
+
+/// Start the usage tailer once `listen_ready` fires (plus a short settle),
+/// keeping its startup disk/SQLite work off the pre-listen critical path.
+fn spawn_usage_tailer_after(
+    cfg: &Config,
+    ctx: &ServerCtx,
+    listen_ready: Arc<tokio::sync::Notify>,
+) -> DeferredUsageTailer {
+    let settle = if std::env::var("OTTO_E2E_FAST_TIMERS").is_ok() {
+        std::time::Duration::ZERO
+    } else {
+        USAGE_TAILER_POST_LISTEN_SETTLE
+    };
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let handle = Arc::new(std::sync::Mutex::new(None));
+    let mut ready = Box::pin(listen_ready.notified_owned());
+    ready.as_mut().enable();
+    let cfg = cfg.clone();
+    let ctx = ctx.clone();
+    let cancel_task = Arc::clone(&cancel);
+    let handle_task = Arc::clone(&handle);
+    let task = tokio::spawn(async move {
+        ready.await;
+        if !settle.is_zero() {
+            tokio::time::sleep(settle).await;
+        }
+        if cancel_task.load(std::sync::atomic::Ordering::Acquire)
+            || otto_server::shutdown::is_shutting_down()
+        {
+            return;
+        }
+        let started = start_usage_tailer(&cfg, &ctx);
+        if cancel_task.load(std::sync::atomic::Ordering::Acquire) {
+            drop(started);
+            return;
+        }
+        if let Ok(mut slot) = handle_task.lock() {
+            *slot = Some(started);
+        }
+    });
+    DeferredUsageTailer {
+        cancel,
+        task,
+        handle,
     }
 }
 
@@ -881,6 +984,18 @@ async fn teardown(
     usage: &otto_usage::UsageEngine,
     deadline: std::time::Instant,
 ) {
+    teardown_subsystems(manager, plugins, browser, ide, telemetry, deadline).await;
+    teardown_usage(usage, deadline).await;
+}
+
+async fn teardown_subsystems(
+    manager: &otto_sessions::SessionManager,
+    plugins: &otto_server::plugins::PluginManager,
+    browser: &otto_server::routes::browser::BrowserEngineHandle,
+    ide: &otto_server::otto_ide::IdeEngine,
+    telemetry: Option<&otto_telemetry::TelemetryService>,
+    deadline: std::time::Instant,
+) {
     use std::time::Duration;
     let slot = |cap: Duration, reserve: Duration| {
         step_budget(
@@ -889,71 +1004,82 @@ async fn teardown(
             reserve,
         )
     };
-    if tokio::time::timeout(
-        slot(Duration::from_secs(2), CLICKHOUSE_RESERVE),
-        plugins.stop_all(),
-    )
-    .await
-    .is_err()
-    {
-        tracing::warn!("plugin sidecar shutdown exceeded its slot");
-    }
+    let plugins_slot = slot(Duration::from_secs(2), CLICKHOUSE_RESERVE);
     let sessions_slot = slot(Duration::from_secs(12), CLICKHOUSE_RESERVE);
-    let (killed, kept) =
-        match tokio::time::timeout(sessions_slot, manager.shutdown_for_restart()).await {
-            Ok(counts) => counts,
-            Err(_) => {
-                tracing::warn!(
-                    "session shutdown exceeded {} ms — continuing teardown",
-                    sessions_slot.as_millis()
-                );
-                (0, 0)
+    let browser_slot = slot(Duration::from_secs(3), CLICKHOUSE_RESERVE);
+    let ide_slot = slot(Duration::from_secs(3), CLICKHOUSE_RESERVE);
+    let telemetry_slot = slot(Duration::from_secs(3), CLICKHOUSE_RESERVE);
+    let ((), (killed, kept), (), (), ()) = tokio::join!(
+        async {
+            if tokio::time::timeout(plugins_slot, plugins.stop_all())
+                .await
+                .is_err()
+            {
+                tracing::warn!("plugin sidecar shutdown exceeded its slot");
             }
-        };
+        },
+        async {
+            match tokio::time::timeout(sessions_slot, manager.shutdown_for_restart()).await {
+                Ok(counts) => counts,
+                Err(_) => {
+                    tracing::warn!(
+                        "session shutdown exceeded {} ms — continuing teardown",
+                        sessions_slot.as_millis()
+                    );
+                    (0, 0)
+                }
+            }
+        },
+        // Close remote live sessions and stop their Chromium processes (no-op when
+        // the remote live view was never used this run).
+        async {
+            if tokio::time::timeout(browser_slot, browser.shutdown_live())
+                .await
+                .is_err()
+            {
+                tracing::warn!("live browser shutdown exceeded its slot");
+            }
+        },
+        async {
+            if tokio::time::timeout(ide_slot, ide.shutdown())
+                .await
+                .is_err()
+            {
+                tracing::warn!("ide engine shutdown exceeded its slot");
+            }
+        },
+        async {
+            if let Some(telemetry) = telemetry {
+                if tokio::time::timeout(telemetry_slot, telemetry.shutdown())
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("telemetry shutdown exceeded its slot");
+                }
+            }
+        },
+    );
     if kept > 0 {
         tracing::info!(
             "left {kept} session(s) running in their pty holders for the next daemon start"
         );
     }
-    // Close remote live sessions and stop their Chromium processes (no-op when
-    // the remote live view was never used this run).
-    if tokio::time::timeout(
-        slot(Duration::from_secs(3), CLICKHOUSE_RESERVE),
-        browser.shutdown_live(),
-    )
-    .await
-    .is_err()
-    {
-        tracing::warn!("live browser shutdown exceeded its slot");
-    }
-    if tokio::time::timeout(
-        slot(Duration::from_secs(3), CLICKHOUSE_RESERVE),
-        ide.shutdown(),
-    )
-    .await
-    .is_err()
-    {
-        tracing::warn!("ide engine shutdown exceeded its slot");
-    }
     if killed > 0 {
         tracing::info!("terminated {killed} live session(s) on shutdown");
     }
-    if let Some(telemetry) = telemetry {
-        if tokio::time::timeout(
-            slot(Duration::from_secs(3), CLICKHOUSE_RESERVE),
-            telemetry.shutdown(),
-        )
-        .await
-        .is_err()
-        {
-            tracing::warn!("telemetry shutdown exceeded its slot");
-        }
-    }
+}
+
+async fn teardown_usage(usage: &otto_usage::UsageEngine, deadline: std::time::Instant) {
+    use std::time::Duration;
     // Stop the embedded ClickHouse server cleanly (SIGTERM → flush) so its data
     // dir lock is released and the next daemon start doesn't have to reclaim it.
     // Whatever is left of the budget (never less than its reserve, which
     // the steps above could not touch).
-    let ch_slot = slot(TEARDOWN_BUDGET, Duration::ZERO);
+    let ch_slot = step_budget(
+        deadline.saturating_duration_since(std::time::Instant::now()),
+        TEARDOWN_BUDGET,
+        Duration::ZERO,
+    );
     if tokio::time::timeout(ch_slot, usage.shutdown())
         .await
         .is_err()
@@ -1605,5 +1731,35 @@ mod shutdown_budget_tests {
             Some(versions.join("v20.11.0/bin").to_string_lossy().into_owned())
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deferred_usage_tailer_drop_aborts_before_listen_ready() {
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handle = Arc::new(std::sync::Mutex::new(None));
+        let (started_tx, mut started_rx) = tokio::sync::oneshot::channel::<()>();
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let mut notified = Box::pin(ready.clone().notified_owned());
+        notified.as_mut().enable();
+        let task = tokio::spawn(async move {
+            notified.await;
+            let _ = started_tx.send(());
+        });
+        let guard = DeferredUsageTailer {
+            cancel: Arc::clone(&cancel),
+            task,
+            handle,
+        };
+        drop(guard);
+        assert!(cancel.load(std::sync::atomic::Ordering::Acquire));
+        ready.notify_waiters();
+        tokio::task::yield_now().await;
+        assert!(
+            matches!(
+                started_rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            ),
+            "dropped deferred tailer must never start after listen_ready"
+        );
     }
 }

@@ -158,6 +158,9 @@ export function createShadingController(THREE: Three): ShadingController {
     polygonOffsetFactor: -1,
     polygonOffsetUnits: -1,
   });
+  for (const m of [wireMat, matcapMat, normalMat, overlayMat]) {
+    m.userData.ottoSharedShading = true;
+  }
 
   function removeOverlays(content: THREE_NS.Object3D): void {
     const toRemove: THREE_NS.Object3D[] = [];

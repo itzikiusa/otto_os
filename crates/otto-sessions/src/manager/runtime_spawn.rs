@@ -308,7 +308,11 @@ fn resolve_git_common_dir_fast(cwd: &std::path::Path) -> GitCommonDirLookup {
 /// lives OUTSIDE `cwd` — without it a sandboxed agent in a worktree couldn't
 /// commit. Best-effort: `None` when `cwd` isn't a git repo.
 pub(crate) async fn resolve_git_common_dir(cwd: &std::path::Path) -> Option<std::path::PathBuf> {
-    match resolve_git_common_dir_fast(cwd) {
+    let cwd_owned = cwd.to_path_buf();
+    let fast = tokio::task::spawn_blocking(move || resolve_git_common_dir_fast(&cwd_owned))
+        .await
+        .ok()?;
+    match fast {
         GitCommonDirLookup::Found(p) => return Some(p),
         GitCommonDirLookup::NotARepo => return None,
         GitCommonDirLookup::Fallback => {}
@@ -334,7 +338,56 @@ pub(crate) async fn resolve_git_common_dir(cwd: &std::path::Path) -> Option<std:
     } else {
         cwd.join(p)
     };
-    Some(std::fs::canonicalize(&abs).unwrap_or(abs))
+    tokio::task::spawn_blocking(move || std::fs::canonicalize(&abs).unwrap_or(abs))
+        .await
+        .ok()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn wrap_process_sandbox(
+    spec: &mut CommandSpec,
+    cwd: std::path::PathBuf,
+    home: std::path::PathBuf,
+    data_dir: std::path::PathBuf,
+    account_home: Option<std::path::PathBuf>,
+    custom_homes: Vec<std::path::PathBuf>,
+    session_id: Id,
+    mcp_prefix: String,
+    network: otto_sandbox::NetworkPolicy,
+    forced: bool,
+) {
+    let gitdir = resolve_git_common_dir(&cwd).await;
+    let program = spec.program.clone();
+    let args = spec.args.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let mut extra: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(g) = gitdir {
+            extra.push(g);
+        }
+        if let Some(ah) = account_home {
+            extra.push(ah);
+        }
+        let mut policy = sandbox_policy(&cwd, &home, &data_dir, &extra, network, forced);
+        for dir in custom_homes {
+            policy = policy.allow_provider_home_safe(&dir, &home, &data_dir, forced);
+        }
+        let mut own = vec![format!("{session_id}.")];
+        if !forced {
+            own.push(mcp_prefix);
+        }
+        policy = policy.private_dir(&std::env::temp_dir().join("otto-mcp"), &own);
+        let cache = agent_cache_dir(&session_id);
+        otto_sandbox::seed_agent_cache(&cache, &home, |k| std::env::var(k).ok());
+        let cache_env = otto_sandbox::agent_cache_env(&cache);
+        let (wrapped_prog, wrapped_args) = policy.wrap(&program, &args);
+        (wrapped_prog, wrapped_args, cache_env)
+    })
+    .await;
+    if let Ok((wrapped_prog, wrapped_args, cache_env)) = res {
+        spec.env.extend(cache_env);
+        spec.program = wrapped_prog;
+        spec.args = wrapped_args;
+    }
 }
 
 impl SessionManager {

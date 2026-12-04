@@ -12,9 +12,10 @@ mod held;
 pub mod holder;
 pub use holder::{AdoptError, HolderConfig, HolderInfo, HolderLauncher};
 
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -128,6 +129,11 @@ pub const KILL_GRACE: Duration = Duration::from_millis(200);
 /// hung event loop, a stopped job) stalls the writer; jobs beyond this depth
 /// are refused instead of parking more callers behind it.
 const INPUT_QUEUE_DEPTH: usize = 256;
+/// Byte ceiling for queued unstarted writes so large pastes behind a stopped
+/// CLI cannot accumulate unboundedly across many callers.
+const INPUT_QUEUE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum bytes per queued `WriteJob` chunk for large async pastes.
+const INPUT_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Signalling state of the direct child, shared with the waiter thread.
 ///
@@ -260,16 +266,210 @@ enum WriteDone {
     Async(tokio::sync::oneshot::Sender<std::io::Result<()>>),
 }
 
+impl WriteDone {
+    fn send(self, res: std::io::Result<()>) {
+        match self {
+            WriteDone::Blocking(tx) => {
+                let _ = tx.send(res);
+            }
+            WriteDone::Async(tx) => {
+                let _ = tx.send(res);
+            }
+        }
+    }
+}
+
 struct WriteJob {
+    group_id: u64,
     data: Vec<u8>,
     authorization: Option<InputAuthorization>,
-    done: WriteDone,
+    is_last: bool,
+}
+
+#[derive(Default)]
+struct InputQueueState {
+    jobs: VecDeque<WriteJob>,
+    waiters: HashMap<u64, WriteDone>,
+    queued_bytes: usize,
+    closed: bool,
+    next_group: u64,
+    started_group: Option<u64>,
+}
+
+#[derive(Clone)]
+pub(crate) struct InputQueue {
+    inner: Arc<(Mutex<InputQueueState>, Condvar)>,
+}
+
+impl InputQueue {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new((Mutex::new(InputQueueState::default()), Condvar::new())),
+        }
+    }
+
+    fn write_blocking(&self, data: &[u8]) -> Result<()> {
+        let (tx, rx) = sync_channel(1);
+        {
+            let mut st = lock_unpoisoned(&self.inner.0);
+            if st.closed {
+                return Err(input_closed());
+            }
+            st.next_group += 1;
+            let group_id = st.next_group;
+            st.waiters.insert(group_id, WriteDone::Blocking(tx));
+            st.queued_bytes = st.queued_bytes.saturating_add(data.len());
+            st.jobs.push_back(WriteJob {
+                group_id,
+                data: data.to_vec(),
+                authorization: None,
+                is_last: true,
+            });
+            self.inner.1.notify_one();
+        }
+        match rx.recv() {
+            Ok(res) => res.map_err(write_error),
+            Err(_) => Err(input_closed()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn send_blocking(&self, data: &[u8]) -> std::io::Result<()> {
+        let (tx, rx) = sync_channel(1);
+        {
+            let mut st = lock_unpoisoned(&self.inner.0);
+            if st.closed {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "input closed",
+                ));
+            }
+            st.next_group += 1;
+            let group_id = st.next_group;
+            st.waiters.insert(group_id, WriteDone::Blocking(tx));
+            st.queued_bytes = st.queued_bytes.saturating_add(data.len());
+            st.jobs.push_back(WriteJob {
+                group_id,
+                data: data.to_vec(),
+                authorization: None,
+                is_last: true,
+            });
+            self.inner.1.notify_one();
+        }
+        rx.recv().unwrap_or_else(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "input closed",
+            ))
+        })
+    }
+
+    fn try_enqueue_async(
+        &self,
+        data: &[u8],
+        authorization: Option<InputAuthorization>,
+    ) -> Result<(u64, tokio::sync::oneshot::Receiver<std::io::Result<()>>)> {
+        let num_chunks = data.len().max(1).div_ceil(INPUT_CHUNK_BYTES);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut st = lock_unpoisoned(&self.inner.0);
+        if st.closed {
+            return Err(input_closed());
+        }
+        let over_depth = st.jobs.len() + num_chunks > INPUT_QUEUE_DEPTH;
+        let over_bytes =
+            st.queued_bytes.saturating_add(data.len()) > INPUT_QUEUE_BYTES && !st.jobs.is_empty();
+        if over_depth || over_bytes {
+            return Err(Error::Conflict(
+                "session is not accepting input (its input queue is full — the process is not reading its terminal)".into(),
+            ));
+        }
+        st.next_group += 1;
+        let group_id = st.next_group;
+        st.waiters.insert(group_id, WriteDone::Async(tx));
+        st.queued_bytes = st.queued_bytes.saturating_add(data.len());
+        if data.is_empty() {
+            st.jobs.push_back(WriteJob {
+                group_id,
+                data: Vec::new(),
+                authorization,
+                is_last: true,
+            });
+        } else {
+            let chunks: Vec<&[u8]> = data.chunks(INPUT_CHUNK_BYTES).collect();
+            let last_idx = chunks.len() - 1;
+            for (idx, chunk) in chunks.into_iter().enumerate() {
+                st.jobs.push_back(WriteJob {
+                    group_id,
+                    data: chunk.to_vec(),
+                    authorization: authorization.clone(),
+                    is_last: idx == last_idx,
+                });
+            }
+        }
+        self.inner.1.notify_one();
+        Ok((group_id, rx))
+    }
+
+    fn cancel_group(&self, group_id: u64) {
+        let mut st = lock_unpoisoned(&self.inner.0);
+        st.waiters.remove(&group_id);
+        if st.started_group == Some(group_id) {
+            return;
+        }
+        let mut freed = 0usize;
+        st.jobs.retain(|job| {
+            if job.group_id == group_id {
+                freed = freed.saturating_add(job.data.len());
+                false
+            } else {
+                true
+            }
+        });
+        st.queued_bytes = st.queued_bytes.saturating_sub(freed);
+    }
+
+    fn close(&self) {
+        let waiters = {
+            let mut st = lock_unpoisoned(&self.inner.0);
+            st.closed = true;
+            st.jobs.clear();
+            st.queued_bytes = 0;
+            self.inner.1.notify_all();
+            std::mem::take(&mut st.waiters)
+        };
+        for (_, waiter) in waiters {
+            waiter.send(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "input closed",
+            )));
+        }
+    }
+}
+
+struct CancelInputGroup<'a> {
+    queue: &'a InputQueue,
+    group_id: u64,
+    armed: bool,
+}
+
+impl Drop for CancelInputGroup<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.queue.cancel_group(self.group_id);
+        }
+    }
 }
 
 /// Scrollback rows retained by the vt100 emulator — the replay depth clients
 /// rebuild from on reconnect. See the comment at the `Parser` construction in
 /// [`PtyHandle::spawn_sized`] for the memory tradeoff.
 pub const EMULATOR_SCROLLBACK_LINES: usize = 4000;
+
+/// Shallow scrollback rows kept in the daemon's mirror for a held PTY:
+/// the holder process already keeps the full [`EMULATOR_SCROLLBACK_LINES`]
+/// history, so keeping the daemon's mirror shallow avoids retaining ~25 MiB
+/// twice while preserving live reflow semantics for visible rows.
+pub const SHALLOW_MIRROR_SCROLLBACK: usize = 64;
 
 /// Scrollback rows kept while NOBODY has viewed a terminal for a while
 /// (daemon-core perf F9): the session manager lowers the emulator's cap to
@@ -320,7 +520,7 @@ pub struct PtyHandle {
     backend: Backend,
     /// Bounded input queue drained by a dedicated writer thread, so a child
     /// that stops reading its tty blocks that thread — never a daemon worker.
-    input_tx: SyncSender<WriteJob>,
+    input_tx: InputQueue,
     /// Exit state shared with the waiter thread (pid-reuse-safe signalling).
     child_state: Arc<ChildState>,
     /// Ring + headless terminal emulator tracking the CURRENT screen (so a
@@ -348,6 +548,8 @@ pub struct PtyHandle {
     reader_done: watch::Receiver<bool>,
     /// Ensures `kill()` spawns at most one SIGTERM/SIGKILL escalation thread.
     kill_escalated: AtomicBool,
+    /// Last scrollback cap applied (`0` = unknown for a newly adopted held PTY).
+    history_cap: AtomicUsize,
 }
 
 /// The output side shared by both backends: the screen emulator, the raw
@@ -366,10 +568,34 @@ pub(crate) struct Mirror {
     last_resize_ms: Arc<AtomicU64>,
     /// Keystroke → first-output clock shared with the writer thread.
     echo: Arc<echo::EchoClock>,
+    /// Packed `((cols as u32) << 16) | (rows as u32)` for lock-free size reads.
+    grid_size: Arc<AtomicU32>,
+    /// Monotonic screen revision bumped on output, reset, or resize.
+    screen_rev: Arc<AtomicU64>,
+    /// Initial/maximum scrollback cap for this mirror.
+    scrollback_cap: usize,
+}
+
+#[inline]
+fn pack_grid(cols: u16, rows: u16) -> u32 {
+    ((cols as u32) << 16) | (rows as u32)
+}
+
+#[inline]
+fn unpack_grid(packed: u32) -> (u16, u16) {
+    ((packed >> 16) as u16, packed as u16)
 }
 
 impl Mirror {
     fn new(cols: u16, rows: u16, ring: RingBuffer) -> Self {
+        Self::with_scrollback(cols, rows, ring, EMULATOR_SCROLLBACK_LINES)
+    }
+
+    pub(crate) fn new_shallow(cols: u16, rows: u16, ring: RingBuffer) -> Self {
+        Self::with_scrollback(cols, rows, ring, SHALLOW_MIRROR_SCROLLBACK)
+    }
+
+    fn with_scrollback(cols: u16, rows: u16, ring: RingBuffer, scrollback_cap: usize) -> Self {
         let (tx, _) = broadcast::channel::<Bytes>(BROADCAST_CAPACITY);
         Self {
             ring: Arc::new(Mutex::new(ring)),
@@ -385,7 +611,7 @@ impl Mirror {
             parser: Arc::new(Mutex::new(vt100::Parser::new(
                 nz(rows),
                 nz(cols),
-                EMULATOR_SCROLLBACK_LINES,
+                scrollback_cap,
             ))),
             tx,
             epoch: Instant::now(),
@@ -393,6 +619,9 @@ impl Mirror {
             has_output: Arc::new(AtomicBool::new(false)),
             last_resize_ms: Arc::new(AtomicU64::new(0)),
             echo: Arc::new(echo::EchoClock::new()),
+            grid_size: Arc::new(AtomicU32::new(pack_grid(cols, rows))),
+            screen_rev: Arc::new(AtomicU64::new(1)),
+            scrollback_cap,
         }
     }
 
@@ -428,6 +657,9 @@ impl Mirror {
         // then receive that chunk again.
         let mut parser = lock_unpoisoned(&self.parser);
         parser.process(&data);
+        if !data.is_empty() {
+            self.screen_rev.fetch_add(1, Ordering::Release);
+        }
         // No receivers is fine — the screen state still records.
         let _ = self.tx.send(data.clone());
         drop(parser);
@@ -448,10 +680,21 @@ impl Mirror {
     /// the whole history again to every open xterm (and to search) on every
     /// resync (review S1-18).
     pub(crate) fn reset_to(&self, cols: u16, rows: u16, snapshot: Bytes, initial: bool) {
+        self.install_snapshot(cols, rows, snapshot, initial, self.scrollback_cap);
+    }
+
+    pub(crate) fn install_snapshot(
+        &self,
+        cols: u16,
+        rows: u16,
+        snapshot: Bytes,
+        initial: bool,
+        scrollback_cap: usize,
+    ) {
         let (cols, rows) = clamp_live_grid(cols, rows);
         // Parse snapshot and format any repaint off the parser mutex so
         // concurrent readers / snapshotters are not stalled for multi-MB walks.
-        let mut fresh = vt100::Parser::new(nz(rows), nz(cols), EMULATOR_SCROLLBACK_LINES);
+        let mut fresh = vt100::Parser::new(nz(rows), nz(cols), scrollback_cap);
         fresh.process(&snapshot);
         let broadcast_payload = if initial {
             snapshot.clone()
@@ -461,6 +704,9 @@ impl Mirror {
         {
             let mut parser = lock_unpoisoned(&self.parser);
             *parser = fresh;
+            self.grid_size
+                .store(pack_grid(cols, rows), Ordering::Release);
+            self.screen_rev.fetch_add(1, Ordering::Release);
             let _ = self.tx.send(broadcast_payload);
         }
         if initial && !snapshot.is_empty() {
@@ -479,21 +725,46 @@ impl Mirror {
 /// callers did it on async workers. The copy is a flat memcpy of the grid
 /// (32-byte cells), a fraction of the formatting cost.
 pub struct ScreenCapture {
-    screen: vt100::Screen,
+    inner: ScreenCaptureInner,
+}
+
+enum ScreenCaptureInner {
+    Screen(Box<vt100::Screen>),
+    Preformatted { data: Vec<u8>, cols: u16, rows: u16 },
 }
 
 impl ScreenCapture {
+    fn from_screen(screen: vt100::Screen) -> Self {
+        Self {
+            inner: ScreenCaptureInner::Screen(Box::new(screen)),
+        }
+    }
+
+    pub(crate) fn preformatted(data: Vec<u8>, cols: u16, rows: u16) -> Self {
+        Self {
+            inner: ScreenCaptureInner::Preformatted { data, cols, rows },
+        }
+    }
+
     /// Emulator grid at capture time as `(cols, rows)`.
     pub fn size(&self) -> (u16, u16) {
-        let (rows, cols) = grid_size(&self.screen);
-        (cols, rows)
+        match &self.inner {
+            ScreenCaptureInner::Screen(screen) => {
+                let (rows, cols) = grid_size(screen);
+                (cols, rows)
+            }
+            ScreenCaptureInner::Preformatted { cols, rows, .. } => (*cols, *rows),
+        }
     }
 
     /// The snapshot bytes [`PtyHandle::snapshot_with_history`] would return
     /// for this state. CPU-heavy for deep histories: call it off the async
     /// workers (`spawn_blocking`).
     pub fn format(&self, lines: usize) -> Vec<u8> {
-        PtyHandle::format_snapshot(&self.screen, lines)
+        match &self.inner {
+            ScreenCaptureInner::Screen(screen) => PtyHandle::format_snapshot(screen, lines),
+            ScreenCaptureInner::Preformatted { data, .. } => data.clone(),
+        }
     }
 }
 
@@ -673,6 +944,7 @@ impl PtyHandle {
             child_pid,
             reader_done,
             kill_escalated: AtomicBool::new(false),
+            history_cap: AtomicUsize::new(EMULATOR_SCROLLBACK_LINES),
         })
     }
 
@@ -723,6 +995,7 @@ impl PtyHandle {
             child_pid,
             reader_done,
             kill_escalated: AtomicBool::new(false),
+            history_cap: AtomicUsize::new(0),
         }
     }
 
@@ -775,18 +1048,7 @@ impl PtyHandle {
     /// Write bytes to the child's stdin, blocking until they reached the PTY
     /// (the synchronous API; use [`Self::write_async`] from async code).
     pub fn write(&self, data: &[u8]) -> Result<()> {
-        let (tx, rx) = sync_channel(1);
-        self.input_tx
-            .send(WriteJob {
-                data: data.to_vec(),
-                authorization: None,
-                done: WriteDone::Blocking(tx),
-            })
-            .map_err(|_| input_closed())?;
-        match rx.recv() {
-            Ok(res) => res.map_err(write_error),
-            Err(_) => Err(input_closed()),
-        }
+        self.input_tx.write_blocking(data)
     }
 
     /// Queue bytes for the child's stdin and await their delivery for at most
@@ -794,44 +1056,43 @@ impl PtyHandle {
     /// order (one queue per PTY, shared with [`Self::write`]).
     ///
     /// Errors: `Conflict` when the child is not accepting input — the queue is
-    /// full, or the bytes weren't drained within `timeout` (they then stay
-    /// queued and are delivered if the child resumes reading); `Internal` when
-    /// the PTY is gone.
+    /// full, or the bytes weren't drained within `timeout` (groups whose first
+    /// chunk hasn't started are cancelled immediately); `Internal`
+    /// when the PTY is gone.
     pub async fn write_async(&self, data: &[u8], timeout: Duration) -> Result<()> {
         self.write_async_authorized(data, timeout, None).await
     }
 
     /// Carry revocable room authority through the queue to the actual writer.
-    /// Timeout retains legacy delivery semantics, but an epoch change discards
-    /// a queued job (or any unwritten tail) when the writer next makes progress.
+    /// A caller timeout or cancellation drops a group only before it starts.
+    /// Each chunk still checks room authority before writing.
     pub async fn write_async_authorized(
         &self,
         data: &[u8],
         timeout: Duration,
         authorization: Option<InputAuthorization>,
     ) -> Result<()> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        match self.input_tx.try_send(WriteJob {
-            data: data.to_vec(),
-            authorization,
-            done: WriteDone::Async(tx),
-        }) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
-                return Err(Error::Conflict(
-                    "session is not accepting input (its input queue is full — the process is not reading its terminal)".into(),
-                ))
+        let (group_id, rx) = self.input_tx.try_enqueue_async(data, authorization)?;
+        let mut cancel = CancelInputGroup {
+            queue: &self.input_tx,
+            group_id,
+            armed: true,
+        };
+        let out = match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) => {
+                cancel.armed = false;
+                res.map_err(write_error)
             }
-            Err(TrySendError::Disconnected(_)) => return Err(input_closed()),
-        }
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(res)) => res.map_err(write_error),
-            Ok(Err(_)) => Err(input_closed()),
+            Ok(Err(_)) => {
+                cancel.armed = false;
+                Err(input_closed())
+            }
             Err(_) => Err(Error::Conflict(format!(
-                "session is not accepting input (not drained within {}s; still queued)",
+                "session is not accepting input (not drained within {}s)",
                 timeout.as_secs()
             ))),
-        }
+        };
+        out
     }
 
     /// Keystroke-echo statistics: input reaching the PTY → the child's first
@@ -846,79 +1107,75 @@ impl PtyHandle {
         self.mirror.echo.last_input_at()
     }
 
-    /// Current emulator grid as `(cols, rows)`.
+    /// Lock-free monotonic screen revision (bumped on output, reset, or resize).
+    pub fn screen_revision(&self) -> u64 {
+        self.mirror.screen_rev.load(Ordering::Acquire)
+    }
+
+    /// Current emulator grid as `(cols, rows)` (lock-free).
     pub fn size(&self) -> (u16, u16) {
-        let parser = lock_unpoisoned(&self.mirror.parser);
-        let (rows, cols) = grid_size(parser.screen());
-        (cols, rows)
+        unpack_grid(self.mirror.grid_size.load(Ordering::Acquire))
     }
 
     /// Resize the terminal (PTY + the screen emulator).
     ///
-    /// Same-size calls are dropped entirely — no emulator rewrap and no
+    /// Same-size calls are dropped lock-free — no emulator rewrap and no
     /// TIOCSWINSZ — so clients can re-push their grid unconditionally on
-    /// focus/reconnect without triggering a TUI repaint (codex re-emits its
-    /// transcript on every SIGWINCH; each spurious one pollutes scrollback).
-    ///
-    /// A real resize REFLOWS the emulator's whole retained history (up to
-    /// [`EMULATOR_SCROLLBACK_LINES`] rows) under the parser lock — it must be
-    /// atomic with the reader thread's `process`, or output parsed at the old
-    /// width would land in a half-reflowed grid. That reflow is synchronous
-    /// CPU work, so on a multi-threaded tokio runtime it runs inside
-    /// `block_in_place`: the calling worker hands its other tasks to the pool
-    /// instead of stalling them (r3-06-02).
-    ///
-    /// Out-of-range grids are rejected ([`validate_resize`]) before anything
-    /// is touched — this is the single choke point every resize path funnels
-    /// through (WS viewers, rooms, the holder's RESIZE frame).
+    /// focus/reconnect without triggering a TUI repaint.
     pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
         validate_resize(cols, rows)?;
-        let mut parser = lock_unpoisoned(&self.mirror.parser);
-        let (old_rows, old_cols) = parser.screen().size();
-        let (rows_nz, cols_nz) = (nz(rows), nz(cols));
-        if (old_rows, old_cols) == (rows_nz, cols_nz) {
+        if self.size() == (cols, rows) {
             return Ok(());
         }
         let multi_thread = tokio::runtime::Handle::try_current()
             .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
-        if multi_thread {
-            tokio::task::block_in_place(|| parser.screen_mut().set_size(rows_nz, cols_nz));
-        } else {
-            parser.screen_mut().set_size(rows_nz, cols_nz);
-        }
-        drop(parser);
-        let since_epoch = self.mirror.epoch.elapsed().as_millis() as u64;
-        self.mirror
-            .last_resize_ms
-            .store(since_epoch + 1, Ordering::Relaxed);
-        let res = match &self.backend {
-            Backend::Local { master, .. } => lock_unpoisoned(master)
-                .resize(PtySize {
-                    rows,
-                    cols,
-                    pixel_width: 0,
-                    pixel_height: 0,
-                })
-                .map_err(|e| Error::Internal(format!("pty resize: {e}"))),
-            // The holder applies TIOCSWINSZ to the real PTY and reflows its
-            // own emulator (the one future adoptions are rebuilt from).
-            // A blocking socket write (5 s timeout) under the holder write
-            // lock: hand the worker's other tasks to the pool meanwhile
-            // (S1-22), like the reflow above.
-            Backend::Held(conn) => off_worker(multi_thread, || conn.resize(cols, rows))
-                .map_err(|e| Error::Internal(format!("pty resize (holder): {e}"))),
-        };
-        if res.is_err() {
-            // The PTY kept its old size: put the mirror back too. Leaving it
-            // at the new size made every later identical resize a "same
-            // size" no-op, so the PTY and the mirror stayed out of sync
-            // (review S1-20).
-            let mut parser = lock_unpoisoned(&self.mirror.parser);
-            if parser.screen().size() == (rows_nz, cols_nz) {
-                parser.screen_mut().set_size(old_rows, old_cols);
+        let (rows_nz, cols_nz) = (nz(rows), nz(cols));
+        off_worker(multi_thread, || {
+            let old_grid = {
+                let mut parser = lock_unpoisoned(&self.mirror.parser);
+                let (old_rows, old_cols) = parser.screen().size();
+                if (old_rows, old_cols) == (rows_nz, cols_nz) {
+                    return Ok(());
+                }
+                parser.screen_mut().set_size(rows_nz, cols_nz);
+                self.mirror
+                    .grid_size
+                    .store(pack_grid(cols, rows), Ordering::Release);
+                self.mirror.screen_rev.fetch_add(1, Ordering::Release);
+                Some((old_rows, old_cols))
+            };
+            let Some((old_rows, old_cols)) = old_grid else {
+                return Ok(());
+            };
+            let since_epoch = self.mirror.epoch.elapsed().as_millis() as u64;
+            self.mirror
+                .last_resize_ms
+                .store(since_epoch + 1, Ordering::Relaxed);
+            let res = match &self.backend {
+                Backend::Local { master, .. } => lock_unpoisoned(master)
+                    .resize(PtySize {
+                        rows,
+                        cols,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    })
+                    .map_err(|e| Error::Internal(format!("pty resize: {e}"))),
+                Backend::Held(conn) => conn
+                    .resize(cols, rows)
+                    .map_err(|e| Error::Internal(format!("pty resize (holder): {e}"))),
+            };
+            if res.is_err() {
+                let mut parser = lock_unpoisoned(&self.mirror.parser);
+                if parser.screen().size() == (rows_nz, cols_nz) {
+                    parser.screen_mut().set_size(old_rows, old_cols);
+                    self.mirror
+                        .grid_size
+                        .store(pack_grid(old_cols.get(), old_rows.get()), Ordering::Release);
+                    self.mirror.screen_rev.fetch_add(1, Ordering::Release);
+                }
             }
-        }
-        res
+            res
+        })
     }
 
     /// Change the emulator's scrollback cap (see
@@ -926,21 +1183,45 @@ impl PtyHandle {
     /// raising lets history grow again. Clamped to
     /// `1..=`[`EMULATOR_SCROLLBACK_LINES`]; a no-op when unchanged.
     ///
-    /// A held PTY forwards the cap to its holder too (perf 01 N1): the
-    /// holder's emulator is the copy future adoptions are rebuilt from, and
-    /// it used to keep the full history of every unviewed session forever.
+    /// A held PTY forwards the cap to its holder too (perf 01 N1) while
+    /// keeping its own daemon mirror capped at [`SHALLOW_MIRROR_SCROLLBACK`].
     pub fn set_history_cap(&self, lines: usize) {
         let lines = lines.clamp(1, EMULATOR_SCROLLBACK_LINES);
-        let mut parser = lock_unpoisoned(&self.mirror.parser);
-        if parser.screen().primary_scrollback_capacity() != lines {
-            parser.screen_mut().set_scrollback_capacity(lines);
+        let prev = self.history_cap.load(Ordering::Relaxed);
+        let mirror_lines = match &self.backend {
+            Backend::Local { .. } => {
+                if prev == lines {
+                    return;
+                }
+                lines
+            }
+            Backend::Held(conn) => {
+                if conn.has_exited() {
+                    return;
+                }
+                lines.min(self.mirror.scrollback_cap)
+            }
+        };
+        if prev != lines {
+            let mut parser = lock_unpoisoned(&self.mirror.parser);
+            if parser.screen().primary_scrollback_capacity() != mirror_lines {
+                parser.screen_mut().set_scrollback_capacity(mirror_lines);
+            }
         }
-        drop(parser);
-        if let Backend::Held(conn) = &self.backend {
-            // Same blocking holder write as `resize` (S1-22).
-            let multi_thread = tokio::runtime::Handle::try_current()
-                .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
-            off_worker(multi_thread, || conn.set_history_cap(lines));
+        match &self.backend {
+            Backend::Local { .. } => {
+                self.history_cap.store(lines, Ordering::Relaxed);
+            }
+            Backend::Held(conn) => {
+                if prev == lines && conn.has_history_cap(lines) {
+                    return;
+                }
+                let multi_thread = tokio::runtime::Handle::try_current().is_ok_and(|h| {
+                    h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+                });
+                off_worker(multi_thread, || conn.set_history_cap(lines));
+                self.history_cap.store(lines, Ordering::Relaxed);
+            }
         }
     }
 
@@ -1080,6 +1361,13 @@ impl PtyHandle {
     /// The parser lock is held only to copy the emulator state; formatting
     /// runs after it is released (see [`ScreenCapture`]).
     pub fn snapshot_with_history(&self, lines: usize) -> Vec<u8> {
+        if lines > self.mirror.scrollback_cap {
+            if let Backend::Held(conn) = &self.backend {
+                if let Some((_, _, data, _)) = conn.request_snapshot(lines) {
+                    return data;
+                }
+            }
+        }
         self.capture().format(lines)
     }
 
@@ -1087,9 +1375,7 @@ impl PtyHandle {
     /// [`ScreenCapture::format`], ideally off the async workers.
     pub fn capture(&self) -> ScreenCapture {
         let parser = lock_unpoisoned(&self.mirror.parser);
-        ScreenCapture {
-            screen: parser.screen().clone(),
-        }
+        ScreenCapture::from_screen(parser.screen().clone())
     }
 
     /// Copy the emulator state and open a new output subscription under ONE
@@ -1097,19 +1383,49 @@ impl PtyHandle {
     /// lock, so every chunk is either reflected in the capture or delivered
     /// to the receiver — never both, never neither.
     pub fn capture_and_subscribe(&self) -> (ScreenCapture, broadcast::Receiver<Bytes>) {
+        self.capture_and_subscribe_lines(EMULATOR_SCROLLBACK_LINES)
+    }
+
+    /// Like [`Self::capture_and_subscribe`], scoped to `lines` of scrollback
+    /// history. For a held PTY requesting deeper history than the shallow
+    /// daemon mirror retains, fetches the authoritative snapshot from the
+    /// holder synchronously along the stream boundary.
+    pub fn capture_and_subscribe_lines(
+        &self,
+        lines: usize,
+    ) -> (ScreenCapture, broadcast::Receiver<Bytes>) {
+        if lines > self.mirror.scrollback_cap {
+            if let Backend::Held(conn) = &self.backend {
+                if let Some((cols, rows, data, rx)) = conn.request_snapshot(lines) {
+                    return (ScreenCapture::preformatted(data, cols, rows), rx);
+                }
+            }
+        }
         let parser = lock_unpoisoned(&self.mirror.parser);
-        let capture = ScreenCapture {
-            screen: parser.screen().clone(),
-        };
+        let capture = ScreenCapture::from_screen(parser.screen().clone());
         (capture, self.mirror.tx.subscribe())
+    }
+
+    /// Capture an existing subscriber's boundary under the output publication
+    /// lock. The holder forwards this many pending chunks before replying with
+    /// the snapshot, so the daemon can subscribe the requester at that boundary.
+    fn capture_with_pending_output(
+        &self,
+        output: &broadcast::Receiver<Bytes>,
+    ) -> (ScreenCapture, usize) {
+        let parser = lock_unpoisoned(&self.mirror.parser);
+        (
+            ScreenCapture::from_screen(parser.screen().clone()),
+            output.len(),
+        )
     }
 
     /// Atomically replace a viewer's backlog with emulator state and a new
     /// output subscription. Nothing is drained after unlocking: subsequent
     /// chunks are absent from the replay and must reach this receiver.
-    /// Formats after releasing the lock ([`Self::capture_and_subscribe`]).
+    /// Formats after releasing the lock ([`Self::capture_and_subscribe_lines`]).
     pub fn snapshot_and_subscribe(&self, lines: usize) -> OutputSnapshot {
-        let (capture, output) = self.capture_and_subscribe();
+        let (capture, output) = self.capture_and_subscribe_lines(lines);
         let (cols, rows) = capture.size();
         OutputSnapshot {
             data: capture.format(lines),
@@ -1208,9 +1524,10 @@ impl PtyHandle {
         self.screen_size_and_rows().1
     }
 
-    /// Current emulator size (rows, cols) — clients sync their xterm to this.
+    /// Current emulator size (rows, cols) (lock-free) — clients sync their xterm to this.
     pub fn screen_size(&self) -> (u16, u16) {
-        grid_size(lock_unpoisoned(&self.mirror.parser).screen())
+        let (cols, rows) = self.size();
+        (rows, cols)
     }
 
     /// Watch the child's exit: `None` while running, `Some(code)` after exit.
@@ -1270,14 +1587,30 @@ fn next_spawn_seq() -> u64 {
 /// [`held::DELIVERY_UNKNOWN`] once the frame was sent) fails only the
 /// in-flight job — the connection is re-established and later input flows
 /// again.
-fn spawn_writer(
-    writer: Box<dyn std::io::Write + Send>,
-    echo: Arc<echo::EchoClock>,
-) -> SyncSender<WriteJob> {
-    let (input_tx, input_rx) = sync_channel::<WriteJob>(INPUT_QUEUE_DEPTH);
+fn spawn_writer(writer: Box<dyn std::io::Write + Send>, echo: Arc<echo::EchoClock>) -> InputQueue {
+    let queue = InputQueue::new();
+    let shared_queue = queue.clone();
     std::thread::spawn(move || {
         let mut writer = writer;
-        while let Ok(job) = input_rx.recv() {
+        let (lock, cv) = &*shared_queue.inner;
+        loop {
+            let job = {
+                let mut st = lock_unpoisoned(lock);
+                loop {
+                    if let Some(job) = st.jobs.pop_front() {
+                        st.started_group = Some(job.group_id);
+                        st.queued_bytes = st.queued_bytes.saturating_sub(job.data.len());
+                        break Some(job);
+                    }
+                    if st.closed {
+                        break None;
+                    }
+                    st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let Some(job) = job else {
+                break;
+            };
             let res = input_authority::write_authorized(
                 writer.as_mut(),
                 &job.data,
@@ -1292,20 +1625,34 @@ fn spawn_writer(
                     std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ConnectionReset
                 ) && e.kind() != held::DELIVERY_UNKNOWN
             });
-            match job.done {
-                WriteDone::Blocking(tx) => {
-                    let _ = tx.send(res);
+            if res.is_err() || job.is_last {
+                let mut st = lock_unpoisoned(lock);
+                st.started_group = None;
+                let waiter = st.waiters.remove(&job.group_id);
+                if res.is_err() {
+                    let mut freed = 0usize;
+                    st.jobs.retain(|j| {
+                        if j.group_id == job.group_id {
+                            freed = freed.saturating_add(j.data.len());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    st.queued_bytes = st.queued_bytes.saturating_sub(freed);
                 }
-                WriteDone::Async(tx) => {
-                    let _ = tx.send(res);
+                drop(st);
+                if let Some(w) = waiter {
+                    w.send(res);
                 }
-            }
-            if failed {
-                break;
+                if failed {
+                    shared_queue.close();
+                    break;
+                }
             }
         }
     });
-    input_tx
+    queue
 }
 
 /// A failed input job as the API reports it. A revoked room authority is a
@@ -1346,6 +1693,7 @@ fn input_closed() -> Error {
 /// keep running for the next daemon run to adopt.
 impl Drop for PtyHandle {
     fn drop(&mut self) {
+        self.input_tx.close();
         match &self.backend {
             Backend::Local { .. } => {
                 let _ = self.kill();
@@ -1386,16 +1734,7 @@ mod tests {
             Box::new(LosesFirstAck(true)),
             Arc::new(echo::EchoClock::new()),
         );
-        let job = |data: &[u8]| {
-            let (done, rx) = sync_channel(1);
-            tx.send(WriteJob {
-                data: data.to_vec(),
-                authorization: None,
-                done: WriteDone::Blocking(done),
-            })
-            .unwrap();
-            rx.recv().unwrap()
-        };
+        let job = |data: &[u8]| tx.send_blocking(data);
         let err = job(b"first").unwrap_err();
         assert_eq!(err.kind(), held::DELIVERY_UNKNOWN);
         let mapped = write_error(err);
@@ -2016,9 +2355,7 @@ mod tests {
         let direct = PtyHandle::format_snapshot(screen, EMULATOR_SCROLLBACK_LINES);
         let format_cost = t0.elapsed();
         let t1 = Instant::now();
-        let capture = ScreenCapture {
-            screen: screen.clone(),
-        };
+        let capture = ScreenCapture::from_screen(screen.clone());
         let copy_cost = t1.elapsed();
         assert_eq!(capture.format(EMULATOR_SCROLLBACK_LINES), direct);
         assert_eq!(capture.size(), (160, 50));
@@ -2152,9 +2489,7 @@ mod tests {
         let mut bytes = Vec::new();
         for round in 0..ROUNDS {
             let t = Instant::now();
-            let capture = ScreenCapture {
-                screen: parser.screen().clone(),
-            };
+            let capture = ScreenCapture::from_screen(parser.screen().clone());
             capture_cost = capture_cost.min(t.elapsed());
             let t = Instant::now();
             bytes = capture.format(EMULATOR_SCROLLBACK_LINES);
@@ -2535,12 +2870,11 @@ mod tests {
 
         mirror.feed_bytes(Bytes::from(stream));
 
-        let capture = ScreenCapture {
-            screen: lock_unpoisoned(&mirror.parser).screen().clone(),
-        };
+        let screen = lock_unpoisoned(&mirror.parser).screen().clone();
+        let orig_rows: Vec<String> = screen.rows(0, 80).collect();
+        let orig_cursor = screen.cursor_position();
+        let capture = ScreenCapture::from_screen(screen);
         let snap = capture.format(1000);
-
-        let orig_rows: Vec<String> = capture.screen.rows(0, 80).collect();
         assert_eq!(orig_rows[0], "TOP_BANNER");
         assert!(
             orig_rows[3].starts_with("══════"),
@@ -2581,13 +2915,87 @@ mod tests {
         second.process(&snap);
         let replayed_rows: Vec<String> = second.screen().rows(0, 80).collect();
         assert_eq!(replayed_rows, orig_rows);
-        assert_eq!(
-            second.screen().cursor_position(),
-            capture.screen.cursor_position()
-        );
+        assert_eq!(second.screen().cursor_position(), orig_cursor);
         assert!(
             String::from_utf8_lossy(&snap).contains("AGY_HIST_01"),
             "scrollback history should also survive snapshot formatting"
         );
+    }
+
+    #[test]
+    fn input_queue_chunks_large_writes_and_cancels_cleanly() {
+        let q = InputQueue::new();
+        let payload = vec![b'a'; INPUT_CHUNK_BYTES * 2 + 13];
+        let (group_id, _rx) = q.try_enqueue_async(&payload, None).expect("enqueue");
+        {
+            let st = lock_unpoisoned(&q.inner.0);
+            assert_eq!(st.jobs.len(), 3);
+            assert_eq!(st.jobs[0].data.len(), INPUT_CHUNK_BYTES);
+            assert_eq!(st.jobs[1].data.len(), INPUT_CHUNK_BYTES);
+            assert_eq!(st.jobs[2].data.len(), 13);
+            assert!(!st.jobs[0].is_last && !st.jobs[1].is_last && st.jobs[2].is_last);
+            assert_eq!(st.queued_bytes, payload.len());
+        }
+        q.cancel_group(group_id);
+        let st = lock_unpoisoned(&q.inner.0);
+        assert!(st.jobs.is_empty());
+        assert_eq!(st.queued_bytes, 0);
+        assert!(st.waiters.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancel_only_unstarted_pastes_and_close_reaps_writer() {
+        struct GatedWriter {
+            started: Option<tokio::sync::oneshot::Sender<()>>,
+            proceed: std::sync::mpsc::Receiver<()>,
+            chunks: std::sync::mpsc::Sender<Vec<u8>>,
+        }
+        impl std::io::Write for GatedWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if let Some(started) = self.started.take() {
+                    let _ = started.send(());
+                    self.proceed.recv().unwrap();
+                }
+                self.chunks.send(buf.to_vec()).unwrap();
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (started, wrote_first) = tokio::sync::oneshot::channel();
+        let (proceed, proceed_rx) = std::sync::mpsc::channel();
+        let (chunks, chunks_rx) = std::sync::mpsc::channel();
+        let q = spawn_writer(
+            Box::new(GatedWriter {
+                started: Some(started),
+                proceed: proceed_rx,
+                chunks,
+            }),
+            Arc::new(echo::EchoClock::new()),
+        );
+        let mut paste = vec![b'a'; INPUT_CHUNK_BYTES];
+        paste.extend_from_slice(b"\x1b[201~");
+        let (group, _) = q.try_enqueue_async(&paste, None).unwrap();
+        wrote_first.await.unwrap();
+        let (unstarted, _) = q.try_enqueue_async(b"must not arrive", None).unwrap();
+        q.cancel_group(unstarted);
+        q.cancel_group(group);
+        proceed.send(()).unwrap();
+        tokio::task::spawn_blocking(move || {
+            let first = chunks_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert_eq!(first.len(), INPUT_CHUNK_BYTES);
+            let last = chunks_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert_eq!(last, b"\x1b[201~");
+            q.close();
+            assert_eq!(
+                chunks_rx.recv_timeout(Duration::from_secs(1)),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+            );
+        })
+        .await
+        .unwrap();
     }
 }

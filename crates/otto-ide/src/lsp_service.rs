@@ -11,7 +11,7 @@
 //! - `diagnostics`: `< 30ms` stateless Java/Go/Python/JSON/Shell/TS/Rust diagnostics.
 //! - `hover`: clean single-symbol Quick-Doc hover without neighbor bleed.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use otto_core::domain::User;
 use otto_core::{Error, Result};
@@ -357,6 +357,96 @@ pub async fn find_references(
     Ok(IdeReferencesResp { symbol, locations })
 }
 
+const RENAME_CANDIDATE_CHUNK: usize = 8;
+const STAGED_RENAME_IN_MEM_BUDGET_BYTES: usize = 8 * 1024 * 1024;
+
+enum StagedRenameBody {
+    Inline(String),
+    Spilled(std::path::PathBuf),
+}
+
+struct StagedRenameWrite {
+    path: String,
+    expected_sha: String,
+    body: StagedRenameBody,
+}
+
+struct StagedRenameWrites {
+    items: Vec<StagedRenameWrite>,
+    in_mem_bytes: usize,
+    spill_dir: Option<tempfile::TempDir>,
+}
+
+impl StagedRenameWrites {
+    fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            in_mem_bytes: 0,
+            spill_dir: None,
+        }
+    }
+
+    async fn push(&mut self, path: String, expected_sha: String, content: String) -> Result<()> {
+        self.push_with_budget(
+            path,
+            expected_sha,
+            content,
+            STAGED_RENAME_IN_MEM_BUDGET_BYTES,
+        )
+        .await
+    }
+
+    async fn push_with_budget(
+        &mut self,
+        path: String,
+        expected_sha: String,
+        content: String,
+        in_mem_budget: usize,
+    ) -> Result<()> {
+        let len = content.len();
+        let body = if self.in_mem_bytes.saturating_add(len) <= in_mem_budget {
+            self.in_mem_bytes = self.in_mem_bytes.saturating_add(len);
+            StagedRenameBody::Inline(content)
+        } else {
+            let dir_path = match &self.spill_dir {
+                Some(d) => d.path().to_path_buf(),
+                None => {
+                    let created = tempfile::Builder::new()
+                        .prefix("otto-rename-")
+                        .tempdir()
+                        .map_err(|e| Error::Internal(format!("create rename staging dir: {e}")))?;
+                    self.spill_dir.insert(created).path().to_path_buf()
+                }
+            };
+            let spill_path = dir_path.join(format!("{}.txt", self.items.len()));
+            tokio::fs::write(&spill_path, content.as_bytes())
+                .await
+                .map_err(|e| Error::Internal(format!("stage rename body: {e}")))?;
+            StagedRenameBody::Spilled(spill_path)
+        };
+        self.items.push(StagedRenameWrite {
+            path,
+            expected_sha,
+            body,
+        });
+        Ok(())
+    }
+
+    async fn take_body(body: StagedRenameBody) -> Result<String> {
+        match body {
+            StagedRenameBody::Inline(s) => Ok(s),
+            StagedRenameBody::Spilled(p) => tokio::fs::read_to_string(&p)
+                .await
+                .map_err(|e| Error::Internal(format!("read staged rename body: {e}"))),
+        }
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
 /// `POST /ide/lsp/rename` — Multi-file preview (`apply: false`) & atomic write (`apply: true`).
 pub async fn rename_symbol(
     ctx: &dyn IdeCtx,
@@ -425,9 +515,18 @@ pub async fn rename_symbol(
     {
         candidates.insert(0, req.path.clone());
     }
-    let mut seen_paths = std::collections::HashSet::with_capacity(candidates.len());
+    let mut lsp_edits_by_path: Option<HashMap<String, Vec<crate::types::IdeTextEdit>>> = lsp_edits
+        .map(|all| {
+            let mut map: HashMap<String, Vec<crate::types::IdeTextEdit>> = HashMap::new();
+            for e in all {
+                map.entry(e.path.clone()).or_default().push(e);
+            }
+            map
+        });
+
+    let mut seen_paths = HashSet::with_capacity(candidates.len());
     let mut edits = Vec::new();
-    let mut writes: Vec<(String, String, String)> = Vec::new();
+    let mut staged = StagedRenameWrites::new();
     // The text fallback only looks at files of the origin's language: a word match
     // in a README or another language's source is never the same symbol.
     let lang_family = |lang: &str| match crate::lsp_host::servers::normalize_lsp_lang(lang) {
@@ -435,83 +534,93 @@ pub async fn rename_symbol(
         other => other.to_string(),
     };
     let origin_lang = lang_family(&resolve_language(ctx, &req.path, Some(&origin.language)));
-    let raw_files = read_candidates_raw_parallel(ctx, &resolved, &candidates).await;
-    let compute_sha = |bytes: &[u8]| -> String {
-        use sha2::Digest;
-        hex::encode(sha2::Sha256::digest(bytes))
-    };
-    for file in raw_files {
-        let path = file.req_path;
-        if !seen_paths.insert(file.canonical_path.clone()) || file.read_only || file.truncated {
-            continue;
-        }
-        if let Some(all) = &lsp_edits {
-            let unsaved = req
-                .content
-                .as_ref()
-                .filter(|_| file.canonical_path == origin.path);
-            let content = unsaved.unwrap_or(&file.content);
-            let mine: Vec<_> = all.iter().filter(|e| e.path == path).cloned().collect();
-            if mine.is_empty() {
+
+    for chunk in candidates.chunks(RENAME_CANDIDATE_CHUNK) {
+        let raw_files = read_candidates_raw_parallel(ctx, &resolved, chunk).await;
+        for file in raw_files {
+            let path = file.req_path;
+            if !seen_paths.insert(file.canonical_path.clone()) || file.read_only || file.truncated {
                 continue;
             }
-            let Some(updated) = code_actions::apply_edits_to_text(content, &mine) else {
-                return Err(Error::Invalid(format!(
-                    "the language server's rename edits don't fit '{path}'; save it and try again"
-                )));
-            };
-            edits.push(rename_preview(&path, content, &updated, &mine));
-            if req.apply {
-                writes.push((path, updated, compute_sha(file.content.as_bytes())));
-            }
-            continue;
-        }
-        let lang = resolve_language(ctx, &path, None);
-        if file.canonical_path != origin.path && lang_family(&lang) != origin_lang {
-            continue;
-        }
-        if file.canonical_path == origin.path {
-            if let Some(ref unsaved) = req.content {
-                if let Some((updated, file_edit)) =
-                    rename_identifier_in_text(&path, &lang, unsaved, &symbol, new_name)
-                {
-                    edits.push(file_edit);
-                    if req.apply {
-                        writes.push((path, updated, compute_sha(file.content.as_bytes())));
-                    }
-                } else if unsaved != &file.content {
-                    let file_edit =
-                        rename_identifier_in_text(&path, &lang, &file.content, &symbol, new_name)
-                            .map(|(_, fe)| fe)
-                            .unwrap_or_else(|| {
-                                let ln_idx = req.line.saturating_sub(1) as usize;
-                                let before =
-                                    file.content.lines().nth(ln_idx).unwrap_or("").to_string();
-                                let after = unsaved.lines().nth(ln_idx).unwrap_or("").to_string();
-                                IdeRenameFileEdit {
-                                    path: path.clone(),
-                                    occurrences: 1,
-                                    preview_lines: vec![IdeRenameLinePreview {
-                                        line: req.line.max(1),
-                                        before,
-                                        after,
-                                    }],
-                                }
-                            });
-                    edits.push(file_edit);
-                    if req.apply {
-                        writes.push((path, unsaved.clone(), compute_sha(file.content.as_bytes())));
-                    }
+            if let Some(ref mut by_path) = lsp_edits_by_path {
+                let Some(mine) = by_path.remove(&path) else {
+                    continue;
+                };
+                let unsaved = req
+                    .content
+                    .as_ref()
+                    .filter(|_| file.canonical_path == origin.path);
+                let content = unsaved.unwrap_or(&file.content);
+                let Some(updated) = code_actions::apply_edits_to_text(content, &mine) else {
+                    return Err(Error::Invalid(format!(
+                        "the language server's rename edits don't fit '{path}'; save it and try again"
+                    )));
+                };
+                edits.push(rename_preview(&path, content, &updated, &mine));
+                if req.apply {
+                    staged
+                        .push(path, sha256_hex(file.content.as_bytes()), updated)
+                        .await?;
                 }
                 continue;
             }
-        }
-        if let Some((updated, file_edit)) =
-            rename_identifier_in_text(&path, &lang, &file.content, &symbol, new_name)
-        {
-            edits.push(file_edit);
-            if req.apply {
-                writes.push((path, updated, compute_sha(file.content.as_bytes())));
+            let lang = resolve_language(ctx, &path, None);
+            if file.canonical_path != origin.path && lang_family(&lang) != origin_lang {
+                continue;
+            }
+            if file.canonical_path == origin.path {
+                if let Some(ref unsaved) = req.content {
+                    if let Some((updated, file_edit)) =
+                        rename_identifier_in_text(&path, &lang, unsaved, &symbol, new_name)
+                    {
+                        edits.push(file_edit);
+                        if req.apply {
+                            staged
+                                .push(path, sha256_hex(file.content.as_bytes()), updated)
+                                .await?;
+                        }
+                    } else if unsaved != &file.content {
+                        let file_edit = rename_identifier_in_text(
+                            &path,
+                            &lang,
+                            &file.content,
+                            &symbol,
+                            new_name,
+                        )
+                        .map(|(_, fe)| fe)
+                        .unwrap_or_else(|| {
+                            let ln_idx = req.line.saturating_sub(1) as usize;
+                            let before = file.content.lines().nth(ln_idx).unwrap_or("").to_string();
+                            let after = unsaved.lines().nth(ln_idx).unwrap_or("").to_string();
+                            IdeRenameFileEdit {
+                                path: path.clone(),
+                                occurrences: 1,
+                                preview_lines: vec![IdeRenameLinePreview {
+                                    line: req.line.max(1),
+                                    before,
+                                    after,
+                                }],
+                            }
+                        });
+                        edits.push(file_edit);
+                        if req.apply {
+                            staged
+                                .push(path, sha256_hex(file.content.as_bytes()), unsaved.clone())
+                                .await?;
+                        }
+                    }
+                    continue;
+                }
+            }
+            if let Some((updated, file_edit)) =
+                rename_identifier_in_text(&path, &lang, &file.content, &symbol, new_name)
+            {
+                edits.push(file_edit);
+                if req.apply {
+                    staged
+                        .push(path, sha256_hex(file.content.as_bytes()), updated)
+                        .await?;
+                }
             }
         }
     }
@@ -521,14 +630,15 @@ pub async fn rename_symbol(
             enabled: req.local_history_enabled,
             retention_days: req.local_history_retention_days,
         };
-        for (path, content, expected_sha) in writes {
+        for item in staged.items.drain(..) {
+            let content = StagedRenameWrites::take_body(item.body).await?;
             ctx.ide()
                 .targets
                 .write_file_with_history(
                     &resolved,
-                    &path,
+                    &item.path,
                     &content,
-                    Some(&expected_sha),
+                    Some(&item.expected_sha),
                     false,
                     history_opts,
                 )
@@ -736,3 +846,46 @@ pub(super) async fn collect_candidate_files(
 mod tests;
 #[cfg(test)]
 mod tests_polyglot;
+
+#[cfg(test)]
+mod rename_staging_tests {
+    use super::{StagedRenameBody, StagedRenameWrites};
+
+    #[tokio::test]
+    async fn staged_rename_writes_spills_excess_bodies_and_cleans_up() {
+        let spill_dir_path;
+        {
+            let mut staged = StagedRenameWrites::new();
+            staged
+                .push_with_budget("a.rs".into(), "sha-a".into(), "small".into(), 10)
+                .await
+                .unwrap();
+            assert!(matches!(staged.items[0].body, StagedRenameBody::Inline(_)));
+
+            staged
+                .push_with_budget(
+                    "b.rs".into(),
+                    "sha-b".into(),
+                    "exceeds-in-mem-budget".into(),
+                    10,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(staged.items[1].body, StagedRenameBody::Spilled(_)));
+            spill_dir_path = staged.spill_dir.as_ref().unwrap().path().to_path_buf();
+            assert!(spill_dir_path.exists());
+
+            let drained = std::mem::take(&mut staged.items);
+            assert_eq!(
+                StagedRenameWrites::take_body(drained.into_iter().nth(1).unwrap().body)
+                    .await
+                    .unwrap(),
+                "exceeds-in-mem-budget"
+            );
+        }
+        assert!(
+            !spill_dir_path.exists(),
+            "TempDir must clean up spilled rename bodies on drop"
+        );
+    }
+}

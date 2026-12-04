@@ -232,6 +232,10 @@ impl Evaluator {
         }
     }
 
+    pub(crate) fn has_tier(&self) -> bool {
+        self.has_tier
+    }
+
     /// [`allowed`] against an already-loaded `policy`; an invalid namespace
     /// or an evaluation error denies.
     pub fn allows(&self, policy: &AccessPolicy, id: &Id, op: &str, ns: Option<&str>) -> bool {

@@ -40,7 +40,7 @@
   // id (if any) is the third route part.
   const kitId = $derived(router.parts[1] === 'brand' ? (router.parts[2] ?? null) : null);
   const kits = $derived(
-    library.hits
+    library.brandKits
       .filter((h) => h.artifact.format === 'otto-brand' && h.artifact.status !== 'archived')
       .sort((a, b) => b.artifact.updated_at.localeCompare(a.artifact.updated_at)),
   );

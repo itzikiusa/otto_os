@@ -512,83 +512,85 @@ pub(crate) fn analyze_java_diagnostics(
     }
 
     // 5. Flag body usages of unresolved imports AND unknown `PascalCase` type references!
-    let current_pkg = pkg_decl.as_ref().map(|(_, p)| p.as_str()).unwrap_or("");
-    let same_pkg_types = collect_same_package_types(path, current_pkg, ws);
-    let mut emitted_type_spans = HashSet::new();
+    if !unknown_wildcard {
+        let current_pkg = pkg_decl.as_ref().map(|(_, p)| p.as_str()).unwrap_or("");
+        let same_pkg_types = collect_same_package_types(path, current_pkg, ws);
+        let mut emitted_type_spans = HashSet::new();
 
-    for (idx, code_ln) in code_lines.iter().enumerate() {
-        let ln = (idx + 1) as u32;
-        if unknown_wildcard || ln == pkg_line_num || import_line_nums.contains(&ln) {
-            continue;
-        }
-        for m in ident_re.find_iter(code_ln) {
-            let tok = m.as_str();
-            let byte_start = m.start();
-            // Skip member accesses (`foo.Bar` where `.` precedes `Bar`).
-            if byte_start > 0 && code_ln.as_bytes()[byte_start - 1] == b'.' {
+        for (idx, code_ln) in code_lines.iter().enumerate() {
+            let ln = (idx + 1) as u32;
+            if ln == pkg_line_num || import_line_nums.contains(&ln) {
                 continue;
             }
-            let is_explicitly_unresolved = unresolved_imported_simples.contains_key(tok);
-            let is_pascal_type_candidate = tok.len() >= 2
-                && tok.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-                && tok.chars().any(|c| c.is_ascii_lowercase())
-                && is_type_position(code_ln, byte_start, m.end());
+            for m in ident_re.find_iter(code_ln) {
+                let tok = m.as_str();
+                let byte_start = m.start();
+                // Skip member accesses (`foo.Bar` where `.` precedes `Bar`).
+                if byte_start > 0 && code_ln.as_bytes()[byte_start - 1] == b'.' {
+                    continue;
+                }
+                let is_explicitly_unresolved = unresolved_imported_simples.contains_key(tok);
+                let is_pascal_type_candidate = tok.len() >= 2
+                    && tok.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                    && tok.chars().any(|c| c.is_ascii_lowercase())
+                    && is_type_position(code_ln, byte_start, m.end());
 
-            if !is_explicitly_unresolved && !is_pascal_type_candidate {
-                continue;
-            }
-            if !is_explicitly_unresolved
-                && is_type_in_scope(
-                    tok,
-                    &declared_types,
-                    &declared_vars,
-                    &resolved_imported_types,
-                    &same_pkg_types,
-                    &wildcard_packages,
-                    ws,
-                    jdk,
-                    ext_classes,
-                )
-            {
-                continue;
-            }
+                if !is_explicitly_unresolved && !is_pascal_type_candidate {
+                    continue;
+                }
+                if !is_explicitly_unresolved
+                    && is_type_in_scope(
+                        tok,
+                        &declared_types,
+                        &declared_vars,
+                        &resolved_imported_types,
+                        &same_pkg_types,
+                        &wildcard_packages,
+                        ws,
+                        jdk,
+                        ext_classes,
+                    )
+                {
+                    continue;
+                }
 
-            let start_col = code_ln[..byte_start].encode_utf16().count() as u32 + 1;
-            let end_col = start_col + tok.encode_utf16().count() as u32;
-            if !emitted_type_spans.insert((ln, start_col)) {
-                continue;
-            }
-            let candidates =
-                find_import_candidates_by_simple(tok, ws_by_simple, ext_by_simple, jdk);
-            let fixes: Vec<IdeQuickFix> = candidates
-                .into_iter()
-                .enumerate()
-                .map(|(i, cand)| {
-                    let edit = make_java_add_import_edit(path, &lines, &cand);
-                    let ins_ln = edit.start_line;
-                    IdeQuickFix {
-                        title: format!("Import '{cand}'"),
-                        line: ins_ln,
-                        end_line: ins_ln,
-                        replacement: format!("import {cand};"),
-                        delete_line: false,
-                        is_preferred: i == 0,
-                        edits: vec![edit],
-                    }
-                })
-                .collect();
+                let start_col = code_ln[..byte_start].encode_utf16().count() as u32 + 1;
+                let end_col = start_col + tok.encode_utf16().count() as u32;
+                if !emitted_type_spans.insert((ln, start_col)) {
+                    continue;
+                }
+                let candidates =
+                    find_import_candidates_by_simple(tok, ws_by_simple, ext_by_simple, jdk);
+                let fixes: Vec<IdeQuickFix> = candidates
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, cand)| {
+                        let edit = make_java_add_import_edit(path, &lines, &cand);
+                        let ins_ln = edit.start_line;
+                        IdeQuickFix {
+                            title: format!("Import '{cand}'"),
+                            line: ins_ln,
+                            end_line: ins_ln,
+                            replacement: format!("import {cand};"),
+                            delete_line: false,
+                            is_preferred: i == 0,
+                            edits: vec![edit],
+                        }
+                    })
+                    .collect();
 
-            diagnostics.push(IdeDiagnostic {
-                line: ln,
-                col: start_col,
-                end_line: ln,
-                end_col,
-                severity: "error".into(),
-                code: "unresolved_type".into(),
-                source: "otto-java".into(),
-                message: format!("Cannot resolve symbol '{tok}'"),
-                quick_fixes: fixes,
-            });
+                diagnostics.push(IdeDiagnostic {
+                    line: ln,
+                    col: start_col,
+                    end_line: ln,
+                    end_col,
+                    severity: "error".into(),
+                    code: "unresolved_type".into(),
+                    source: "otto-java".into(),
+                    message: format!("Cannot resolve symbol '{tok}'"),
+                    quick_fixes: fixes,
+                });
+            }
         }
     }
 

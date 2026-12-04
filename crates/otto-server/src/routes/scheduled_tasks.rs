@@ -11,8 +11,6 @@
 //! reports root before reading (path-traversal/symlink guard).
 
 use axum::extract::{Path, State};
-use axum::http::header;
-use axum::response::IntoResponse;
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -23,9 +21,7 @@ use otto_core::workflows::{
 };
 use otto_core::{Error, Id};
 use otto_mcp::outward::agent_task_write;
-use otto_state::{
-    NewScheduledTask, NewWorkflowTrigger, ScheduledTaskPatch, TriggersRepo, WorkflowsRepo,
-};
+use otto_state::{NewScheduledTask, ScheduledTaskPatch};
 
 use crate::auth::{require_ws_role, CurrentUser};
 use crate::cadence;
@@ -64,7 +60,7 @@ async fn resolve_task_provider(ctx: &ServerCtx, ws_id: &Id, explicit: &str) -> S
 }
 
 /// `POST /scheduled-tasks/{id}/convert-to-workflow` — materialize a scheduled
-/// task as a Workflow (`manual_trigger → agent_prompt [→ channel_notify]`) plus a
+/// task as a Workflow (`manual_trigger → agent_prompt`) plus a
 /// `schedule` trigger mirroring its cadence (interval/daily/weekly/cron + tz).
 /// Optionally disables the source task. This is the bridge between the single-step
 /// Scheduled-Tasks surface and the multi-step Workflow surface.
@@ -78,6 +74,11 @@ async fn convert_to_workflow(
     require_ws_role(&ctx, &user, &task.workspace_id, WorkspaceRole::Editor).await?;
     let req = body.map(|b| b.0).unwrap_or_default();
 
+    if req.disable_task && task.created_by.as_deref() != Some(user.id.as_str()) {
+        require_ws_role(&ctx, &user, &task.workspace_id, WorkspaceRole::Admin).await?;
+    }
+    let provider = resolve_task_provider(&ctx, &task.workspace_id, &task.provider).await;
+    let params = scheduled_tasks_engine::conversion_params(&task, &provider)?;
     let node = |id: &str, kind: &str, name: &str, x: f64, params: Value| WorkflowNode {
         id: id.into(),
         kind: kind.into(),
@@ -87,120 +88,33 @@ async fn convert_to_workflow(
         params,
         retry: None,
     };
-    let provider = resolve_task_provider(&ctx, &task.workspace_id, &task.provider).await;
-    let mut nodes = vec![
-        node("trigger", "manual_trigger", "Start", 40.0, Value::Null),
-        node(
-            "agent",
-            "agent_prompt",
-            &task.name,
-            320.0,
-            json!({ "prompt": task.prompt, "provider": provider }),
-        ),
-    ];
-    let mut edges = vec![WorkflowEdge {
-        id: "trigger-agent".into(),
-        source: "trigger".into(),
-        target: "agent".into(),
-        condition: None,
-    }];
-    // If the task delivers to a chat channel, mirror it with a channel_notify node
-    // (channel_notify does {key} substitution from the agent output's `reply`).
-    let dest_type = task
-        .destination
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("none");
-    if dest_type == "slack" || dest_type == "telegram" {
-        nodes.push(node(
-            "notify",
-            "channel_notify",
-            "Notify",
-            600.0,
-            json!({ "channel": dest_type, "message": "{reply}" }),
-        ));
-        edges.push(WorkflowEdge {
-            id: "agent-notify".into(),
-            source: "agent".into(),
-            target: "notify".into(),
+    let graph = WorkflowGraph {
+        nodes: vec![
+            node("trigger", "manual_trigger", "Start", 40.0, Value::Null),
+            node("agent", "agent_prompt", &task.name, 320.0, params),
+        ],
+        edges: vec![WorkflowEdge {
+            id: "trigger-agent".into(),
+            source: "trigger".into(),
+            target: "agent".into(),
             condition: None,
-        });
-    }
-    let graph = WorkflowGraph { nodes, edges };
-
-    let wf = WorkflowsRepo::new(ctx.pool.clone())
-        .create(
-            &task.workspace_id,
-            &format!("{} (from scheduled task)", task.name),
-            &format!("Converted from scheduled task {}", task.id),
-            // A converted scheduled task has no instructions source; the
-            // description above records what it was converted from.
-            "",
-            &graph,
-            &user.id,
-        )
-        .await
-        .map_err(ApiError)?;
-
-    // Mirror the cadence as a schedule trigger (carry the timezone too).
+        }],
+    };
     let mut spec = task.schedule.clone();
     if let Some(obj) = spec.as_object_mut() {
         if !task.timezone.trim().is_empty() {
             obj.insert("timezone".into(), json!(task.timezone));
         }
-    }
-    // A converted task must never end up paused with an unscheduled workflow
-    // (its recurring job would silently stop), nor "paused" while it keeps
-    // running (every run delivered twice). So: create the trigger first and
-    // fail loudly; pause only once the trigger exists; on any failure delete
-    // the just-created workflow (its trigger cascades) and leave the task as
-    // it was.
-    let workflows = WorkflowsRepo::new(ctx.pool.clone());
-    let trigger = match TriggersRepo::new(ctx.pool.clone())
-        .create(NewWorkflowTrigger {
-            workflow_id: wf.id.clone(),
-            kind: "schedule".into(),
-            spec,
-            enabled: task.enabled,
-        })
-        .await
-    {
-        Ok(t) => t,
-        Err(e) => {
-            discard_converted_workflow(&workflows, &wf.id).await;
-            return Err(ApiError(e));
-        }
-    };
-
-    if req.disable_task {
-        if let Err(e) = ctx
-            .scheduled_tasks
-            .update(
-                &task.id,
-                ScheduledTaskPatch {
-                    enabled: Some(false),
-                    ..Default::default()
-                },
-            )
-            .await
+        if obj.get("cadence").and_then(Value::as_str) == Some("once") && task.last_run_at.is_some()
         {
-            discard_converted_workflow(&workflows, &wf.id).await;
-            return Err(ApiError(e));
+            obj.insert("last_run".into(), json!(task.last_run_at));
         }
     }
-
-    Ok(Json(ConvertTaskResp {
-        workflow_id: wf.id,
-        trigger_id: Some(trigger.id),
-    }))
-}
-
-/// Roll back a half-finished conversion. Best effort: the original error is
-/// what the caller sees; a failed cleanup is only logged.
-async fn discard_converted_workflow(workflows: &WorkflowsRepo, workflow_id: &Id) {
-    if let Err(e) = workflows.delete(workflow_id).await {
-        tracing::warn!(workflow = %workflow_id, "convert to workflow: rollback failed: {e}");
-    }
+    ctx.scheduled_tasks
+        .convert_to_workflow(&task, &graph, spec, &user.id, req.disable_task)
+        .await
+        .map(Json)
+        .map_err(ApiError)
 }
 
 // --- Request bodies --------------------------------------------------------
@@ -449,41 +363,28 @@ async fn create(
     let tz = cadence::task_tz(&timezone);
     let next = cadence::next_run(&schedule, chrono::Utc::now(), tz).map(|d| d.to_rfc3339());
 
-    let task = ctx
-        .scheduled_tasks
-        .create(NewScheduledTask {
-            kind,
-            prompt: req.prompt,
-            skill: req.skill.filter(|s| !s.is_empty()),
-            provider,
-            model: req.model.unwrap_or_default(),
-            cwd: req.cwd.unwrap_or_default(),
-            schedule,
-            destination,
-            enabled: req.enabled,
-            created_by: Some(user.id.clone()),
-            timezone,
-            workflow_id,
-            sandbox,
-            max_retries,
-            notify_on_change: req.notify_on_change.unwrap_or(false),
-            ..NewScheduledTask::defaults(ws_id.clone(), req.name.trim().to_string())
-        })
-        .await
-        .map_err(ApiError)?;
-    // Set next_run_at for immediate display.
-    let _ = ctx
-        .scheduled_tasks
-        .settle_generation(
-            &task.id,
-            task.schedule_generation,
-            None,
-            task.last_status.as_deref().unwrap_or(""),
-            next.as_deref(),
-        )
-        .await;
     ctx.scheduled_tasks
-        .get(&task.id)
+        .create_with_cursor(
+            NewScheduledTask {
+                kind,
+                prompt: req.prompt,
+                skill: req.skill.filter(|s| !s.is_empty()),
+                provider,
+                model: req.model.unwrap_or_default(),
+                cwd: req.cwd.unwrap_or_default(),
+                schedule,
+                destination,
+                enabled: req.enabled,
+                created_by: Some(user.id.clone()),
+                timezone,
+                workflow_id,
+                sandbox,
+                max_retries,
+                notify_on_change: req.notify_on_change.unwrap_or(false),
+                ..NewScheduledTask::defaults(ws_id.clone(), req.name.trim().to_string())
+            },
+            if req.enabled { next } else { None },
+        )
         .await
         .map(Json)
         .map_err(ApiError)
@@ -600,37 +501,7 @@ async fn remove(
 ) -> ApiResult<Json<Value>> {
     let task = ctx.scheduled_tasks.get(&id).await.map_err(ApiError)?;
     require_ws_role(&ctx, &user, &task.workspace_id, WorkspaceRole::Editor).await?;
-    // A run still going would outlive the delete: the cascade removed its
-    // row, but the engine still delivered the report (Slack / email /
-    // webhook) and left its agent session / workflow running. Stop it first.
-    let running = ctx
-        .scheduled_tasks
-        .list_runs(&id, 1)
-        .await
-        .map_err(ApiError)?
-        .into_iter()
-        .find(|r| r.status == "running");
-    if let Some(run) = running {
-        if !scheduled_tasks_engine::cancel_run(&run.id) {
-            return Err(ApiError(Error::Conflict(
-                "a run of this task is finishing (saving and delivering its report) — delete the \
-                 task once it has finished"
-                    .into(),
-            )));
-        }
-        let repo = ctx.scheduled_tasks.clone();
-        crate::api_helpers::wait_until_settled(|| {
-            let repo = repo.clone();
-            let run_id = run.id.clone();
-            async move {
-                repo.get_run(&run_id)
-                    .await
-                    .map(|r| r.status != "running")
-                    .unwrap_or(true)
-            }
-        })
-        .await;
-    }
+    let _idle = scheduled_tasks_engine::claim_for_removal(&ctx, &id).await?;
     ctx.scheduled_tasks.delete(&id).await.map_err(ApiError)?;
     Ok(Json(json!({"ok": true})))
 }
@@ -712,26 +583,7 @@ async fn report(
     let rel = run
         .report_rel
         .ok_or_else(|| ApiError(Error::NotFound("no report for this run".into())))?;
-    let root = ctx.data_dir.join("scheduled");
-    let candidate = root.join(&rel);
-    // Path-traversal/symlink guard: canonicalize BOTH and confirm containment.
-    let canon_root = std::fs::canonicalize(&root)
-        .map_err(|e| ApiError(Error::Internal(format!("reports root: {e}"))))?;
-    let canon = std::fs::canonicalize(&candidate)
-        .map_err(|_| ApiError(Error::NotFound("report file missing".into())))?;
-    if !canon.starts_with(&canon_root) {
-        return Err(ApiError(Error::Forbidden(
-            "report path escapes the reports root".into(),
-        )));
-    }
-    let body = tokio::fs::read_to_string(&canon)
-        .await
-        .map_err(|e| ApiError(Error::Internal(format!("read report: {e}"))))?;
-    Ok((
-        [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
-        body,
-    )
-        .into_response())
+    crate::api_helpers::markdown_report(&ctx.data_dir.join("scheduled"), &rel).await
 }
 
 /// `GET /scheduled-tasks/presets` — built-in templates the UI offers.

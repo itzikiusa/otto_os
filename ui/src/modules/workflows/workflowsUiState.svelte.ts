@@ -34,30 +34,77 @@ class WorkflowsUiState {
     }
   }
 
-  /** Save `graph` over `version` (the saved workflow goes to `onsaved`, and
-   *  resolves true), never over a newer save made elsewhere (A1): the
-   *  daemon's 409 asks the person to reload theirs (to `onreload`) or
-   *  overwrite with this one. */
-  async saveGraph(id: string, graph: WorkflowGraph, version: number | undefined, onsaved: (wf: Workflow) => void, onreload: (wf: Workflow) => void, instructions?: string): Promise<boolean> {
-    const save = async (body: { graph: WorkflowGraph; instructions?: string; expected_version?: number }): Promise<true> => {
+  /** Save `graph` and/or `instructions` over `version` (the saved workflow
+   *  goes to `onsaved`, and resolves true), never over a newer save made
+   *  elsewhere (A1): the daemon's 409 asks to compare/copy the local draft,
+   *  discard unsaved changes & reload theirs, or overwrite with local edits. */
+  async patchWithConflictRecovery(
+    id: string,
+    payload: { graph?: WorkflowGraph; instructions?: string },
+    version: number | undefined,
+    onsaved: (wf: Workflow) => void,
+    onreload: (wf: Workflow) => void,
+    opts?: {
+      oncompare?: (theirs: Workflow) => void;
+      oncopy?: () => Promise<void> | void;
+    },
+  ): Promise<boolean> {
+    const save = async (body: { graph?: WorkflowGraph; instructions?: string; expected_version?: number }): Promise<true> => {
       onsaved(await patchWorkflow(id, body));
       return true;
     };
-    const payload = instructions === undefined ? { graph } : { graph, instructions };
     try {
       return await save({ ...payload, expected_version: version });
     } catch (e) {
       if (!(e instanceof ApiError && e.status === 409)) throw e;
-      const { value } = await confirmer.choose('This workflow was saved elsewhere after you opened it.', {
-        title: 'Changed elsewhere',
-        options: [
-          { label: 'Reload theirs', value: 'reload', kind: 'primary' },
-          { label: 'Overwrite with mine', value: 'overwrite', kind: 'danger' },
-        ],
-      });
+      const options: { label: string; value: string; kind: 'primary' | 'danger' | 'normal' }[] = [
+        ...(opts?.oncompare ? [{ label: 'Compare with theirs', value: 'compare', kind: 'primary' as const }] : []),
+        ...(opts?.oncopy ? [{ label: 'Copy my draft', value: 'copy', kind: 'normal' as const }] : []),
+        { label: 'Discard unsaved changes & reload theirs', value: 'reload', kind: opts?.oncompare ? ('danger' as const) : ('primary' as const) },
+        { label: 'Overwrite with mine', value: 'overwrite', kind: 'danger' as const },
+      ];
+      const { value } = await confirmer.choose(
+        'This workflow was saved elsewhere after you opened it. Reloading discards your unsaved local edits; overwriting replaces the newer version.',
+        {
+          title: 'Changed elsewhere',
+          options,
+        },
+      );
+      if (value === 'compare' && opts?.oncompare) {
+        opts.oncompare(await api.get<Workflow>(`/workflows/${encodeURIComponent(id)}`));
+        return false;
+      }
+      if (value === 'copy' && opts?.oncopy) {
+        await opts.oncopy();
+        return false;
+      }
       if (value === 'reload') onreload(await api.get<Workflow>(`/workflows/${encodeURIComponent(id)}`));
       return value === 'overwrite' ? save(payload) : false;
     }
+  }
+
+  async saveGraph(
+    id: string,
+    graph: WorkflowGraph,
+    version: number | undefined,
+    onsaved: (wf: Workflow) => void,
+    onreload: (wf: Workflow) => void,
+    instructions?: string,
+    opts?: { oncompare?: (theirs: Workflow) => void; oncopy?: () => Promise<void> | void },
+  ): Promise<boolean> {
+    const payload = instructions === undefined ? { graph } : { graph, instructions };
+    return this.patchWithConflictRecovery(id, payload, version, onsaved, onreload, opts);
+  }
+
+  async saveInstructions(
+    id: string,
+    instructions: string,
+    version: number | undefined,
+    onsaved: (wf: Workflow) => void,
+    onreload: (wf: Workflow) => void,
+    opts?: { oncompare?: (theirs: Workflow) => void; oncopy?: () => Promise<void> | void },
+  ): Promise<boolean> {
+    return this.patchWithConflictRecovery(id, { instructions }, version, onsaved, onreload, opts);
   }
 
   resetForTests(): void {

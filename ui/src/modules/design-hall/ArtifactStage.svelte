@@ -218,7 +218,10 @@
     if (kind === 'model' && aid === artifact.id && blobUrl) return Promise.resolve(blobUrl);
     return models.resolve(aid);
   }
-  /** This stage's hold on the model blobs it shows (the cache may revoke them after). */
+  function releaseAttachment(aid: string): void {
+    if (kind === 'model' && aid === artifact.id && blobUrl) return;
+    models.releaseRef(aid);
+  }
   const models = modelScope();
   onDestroy(() => models.release());
 
@@ -315,6 +318,7 @@
               bind:selectedId
               onchange={(d: Scene3dDoc) => editable && onchange?.(serializeScene(d))}
               {resolveAttachment}
+              {releaseAttachment}
             />
           {/snippet}
         </LazyMount>
@@ -331,7 +335,7 @@
         </div>
       {/if}
     {:else if kind === 'model' && modelDoc && blobUrl}
-      <LazyMount lazy={Scene3DViewportLazy} what="3D viewport" variant="panel" props={{ doc: modelDoc, readonly: true, onchange: () => {}, resolveAttachment }} />
+      <LazyMount lazy={Scene3DViewportLazy} what="3D viewport" variant="panel" props={{ doc: modelDoc, readonly: true, onchange: () => {}, resolveAttachment, releaseAttachment }} />
     {:else if kind === 'image' && blobUrl}
       <div class="paper center"><img class="img" src={blobUrl} alt={artifact.title} /></div>
     {:else if kind === 'pdf' && blobUrl}

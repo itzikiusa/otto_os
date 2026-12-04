@@ -93,17 +93,20 @@ export function slug(name: string): string {
  *  in edge order — workflow_engine `topo_order`), the trigger being step 1. */
 export function stepFile(graph: WorkflowGraph, id: string): string | null {
   const indeg = new Map(graph.nodes.map((n) => [n.id, 0]));
-  for (const e of graph.edges) if (indeg.has(e.source) && indeg.has(e.target)) indeg.set(e.target, indeg.get(e.target)! + 1);
-  const queue = graph.nodes.filter((n) => indeg.get(n.id) === 0).map((n) => n.id);
-  const order: string[] = [];
-  while (queue.length) {
-    const cur = queue.shift()!;
-    order.push(cur);
-    for (const e of graph.edges) {
-      if (e.source !== cur || !indeg.has(e.target)) continue;
-      const left = indeg.get(e.target)! - 1;
-      indeg.set(e.target, left);
-      if (left === 0) queue.push(e.target);
+  const next = new Map<string, string[]>();
+  for (const e of graph.edges) {
+    if (!indeg.has(e.source) || !indeg.has(e.target)) continue;
+    indeg.set(e.target, indeg.get(e.target)! + 1);
+    const out = next.get(e.source);
+    if (out) out.push(e.target);
+    else next.set(e.source, [e.target]);
+  }
+  const order = graph.nodes.filter((n) => indeg.get(n.id) === 0).map((n) => n.id);
+  for (let i = 0; i < order.length; i++) {
+    for (const t of next.get(order[i]) ?? []) {
+      const left = indeg.get(t)! - 1;
+      indeg.set(t, left);
+      if (left === 0) order.push(t);
     }
   }
   const at = order.indexOf(id);

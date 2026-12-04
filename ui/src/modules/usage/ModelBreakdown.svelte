@@ -5,6 +5,7 @@
   import CostRow from './CostRow.svelte';
   import { costRows } from './usageOutlook';
   import { breakdownTitle, shortDay } from './tokenParts';
+  import { calendarDayRange } from './calendarDays';
   import { handleBarChartKey } from './chartKeys';
   import { formatCount, formatUsd } from '../../lib/metric-format';
   import type { ModelUsage, DailyModelUsage } from '../../lib/api/usage.svelte';
@@ -13,16 +14,26 @@
     models,
     dailyModels,
     days,
+    provider = 'all',
+    onprovider,
   }: {
     models: ModelUsage[];
     dailyModels: DailyModelUsage[];
     days: number;
+    provider?: string;
+    onprovider?: (provider: string) => void;
   } = $props();
 
-  let provider = $state<string>('all');
+  let localProvider = $state<string>('all');
+  const requestedProvider = $derived(onprovider ? provider : localProvider);
   const providers = $derived([...new Set(models.map((m) => m.provider))].sort());
   // A filter left over from another window falls back to "all".
-  const activeProvider = $derived(provider === 'all' || providers.includes(provider) ? provider : 'all');
+  const activeProvider = $derived(requestedProvider === 'all' || providers.includes(requestedProvider) ? requestedProvider : 'all');
+
+  function setProvider(next: string): void {
+    if (onprovider) onprovider(next);
+    else localProvider = next;
+  }
 
   const shown = $derived(activeProvider === 'all' ? models : models.filter((m) => m.provider === activeProvider));
   const rows = $derived(costRows(shown, (m) => `${m.provider}\u0000${m.model}`, (m) => m.model));
@@ -62,14 +73,16 @@
       e.total += d.total_tokens;
       e.cost += d.cost_usd;
     }
-    return [...map.values()].sort((a, b) => a.day.localeCompare(b.day));
+    const dates = calendarDayRange(days, [...map.keys()]);
+    return dates.map((day) => map.get(day) ?? { day, total: 0, cost: 0, parts: new Map() });
   });
   const maxDay = $derived(Math.max(1, ...byDay.map((d) => d.total)));
 
   let chartWidth = $state(500);
   const W = $derived(Math.max(240, chartWidth || 500));
   let selectedDayKey = $state('');
-  const selectedDay = $derived(byDay.find(d => d.day === selectedDayKey) ?? byDay.at(-1));
+  const latestOccupiedDay = $derived(byDay.findLast((d) => d.total > 0) ?? byDay.at(-1));
+  const selectedDay = $derived(byDay.find(d => d.day === selectedDayKey) ?? latestOccupiedDay);
   const H = 120;
   const AXIS_L = 52;
   const AXIS_B = 22;
@@ -90,11 +103,14 @@
   const hiddenCost = $derived(hidden.reduce((a, r) => a + r.item.cost_usd, 0));
 
   function dayTitle(d: Day): string {
+    if (d.total === 0 && d.cost === 0) {
+      return `${shortDay(d.day)} · no usage`;
+    }
     const parts = series
       .map((s) => [s.name, d.parts.get(s.name) ?? 0] as const)
       .filter(([, v]) => v > 0)
       .map(([n, v]) => `${n} ${v.toLocaleString()}`);
-    return `${shortDay(d.day)} · ${d.total.toLocaleString()} tokens (≈ ${formatUsd(d.cost)})\n${parts.join('\n')}`;
+    return `${shortDay(d.day)} · ${d.total.toLocaleString()} tokens (≈ ${formatUsd(d.cost)})${parts.length ? `\n${parts.join('\n')}` : ''}`;
   }
 
   interface ModelBar {
@@ -146,9 +162,9 @@
   {#if providers.length > 1}
   <div class="panel-head">
         <div class="segmented" role="group" aria-label="Provider">
-          <button aria-pressed={activeProvider === 'all'} class:active={activeProvider === 'all'} onclick={() => (provider = 'all')}>All</button>
+          <button aria-pressed={activeProvider === 'all'} class:active={activeProvider === 'all'} onclick={() => setProvider('all')}>All</button>
           {#each providers as p (p)}
-            <button aria-pressed={activeProvider === p} class:active={activeProvider === p} onclick={() => (provider = p)}>{p}</button>
+            <button aria-pressed={activeProvider === p} class:active={activeProvider === p} onclick={() => setProvider(p)}>{p}</button>
           {/each}
         </div>
   </div>

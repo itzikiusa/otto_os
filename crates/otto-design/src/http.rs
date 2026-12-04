@@ -215,7 +215,11 @@ struct SignalListQuery {
     #[serde(default)]
     since: Option<String>,
     #[serde(default)]
+    ids: Option<String>,
+    #[serde(default)]
     limit: Option<i64>,
+    #[serde(default)]
+    offset: Option<i64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1307,14 +1311,24 @@ async fn list_signals(
         None => visible(&ctx, &svc, &user, q.workspace_id.as_ref()).await?,
     };
     let since = norm_time(q.since)?;
+    let ids: Option<Vec<Id>> = q.ids.as_deref().map(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .take(200)
+            .map(Id::from)
+            .collect()
+    });
     let signals = svc
         .store()
-        .list_signals(
+        .list_signals_paged(
             ws.as_deref(),
             q.artifact_id.as_deref(),
             q.kind.as_deref(),
             since.as_deref(),
+            ids.as_deref(),
             q.limit.unwrap_or(200),
+            q.offset.unwrap_or(0),
         )
         .await?;
     Ok(Json(signals).into_response())

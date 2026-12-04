@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use otto_core::Result;
+use otto_core::{Error, Result};
 
 use crate::engine::VaultEngine;
 use crate::types::{Heading, OkfFinding, OkfReport};
@@ -89,140 +89,169 @@ impl VaultEngine {
     pub async fn okf_validate(self: &Arc<Self>, ws: &str, id: i64) -> Result<OkfReport> {
         self.get_scoped(ws, id).await?;
         self.ensure_fresh(id);
-        let rows = self.store().okf_rows(id).await?;
         let mut errors: Vec<OkfFinding> = Vec::new();
         let mut warnings: Vec<OkfFinding> = Vec::new();
         let mut dirs_with_notes: BTreeSet<String> = BTreeSet::new();
         let mut dirs_with_index: BTreeSet<String> = BTreeSet::new();
 
-        for r in &rows {
-            let dir = r
-                .path
-                .rsplit_once('/')
-                .map(|(d, _)| d.to_string())
-                .unwrap_or_default();
-            let fm: serde_json::Value =
-                serde_json::from_str(&r.frontmatter_json).unwrap_or(serde_json::Value::Null);
-            let base = r
-                .path
-                .rsplit('/')
-                .next()
-                .unwrap_or(&r.path)
-                .to_ascii_lowercase();
+        const OKF_BATCH: i64 = 500;
+        let mut after = String::new();
+        let mut checked_notes: i64 = 0;
+        loop {
+            let rows = self.store().okf_rows_batch(id, &after, OKF_BATCH).await?;
+            let Some(last) = rows.last() else {
+                break;
+            };
+            after = last.path.clone();
+            let batch_len = rows.len() as i64;
+            checked_notes += batch_len;
+            let full_batch = batch_len == OKF_BATCH;
+            let (b_err, b_warn, b_notes_dirs, b_index_dirs) = tokio::task::spawn_blocking(move || {
+                let mut b_err = Vec::new();
+                let mut b_warn = Vec::new();
+                let mut b_notes_dirs = BTreeSet::new();
+                let mut b_index_dirs = BTreeSet::new();
+                for r in &rows {
+                    let dir = r
+                        .path
+                        .rsplit_once('/')
+                        .map(|(d, _)| d.to_string())
+                        .unwrap_or_default();
+                    let fm: serde_json::Value =
+                        serde_json::from_str(&r.frontmatter_json).unwrap_or(serde_json::Value::Null);
+                    let base = r
+                        .path
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&r.path)
+                        .to_ascii_lowercase();
 
-            if r.reserved {
-                if base == "index.md" {
-                    dirs_with_index.insert(dir.clone());
-                    if r.has_frontmatter {
-                        let root_index = !r.path.contains('/');
-                        let only_okf_version = fm
-                            .as_object()
-                            .map(|o| o.keys().all(|k| k == "okf_version"))
-                            .unwrap_or(false);
-                        if !root_index || !only_okf_version || r.parse_error {
-                            errors.push(OkfFinding {
-                                rule: "E3".into(),
-                                path: r.path.clone(),
-                                message: if root_index {
-                                    "root index.md frontmatter may only carry okf_version".into()
-                                } else {
-                                    "index.md must not have frontmatter".into()
-                                },
-                            });
+                    if r.reserved {
+                        if base == "index.md" {
+                            b_index_dirs.insert(dir);
+                            if r.has_frontmatter {
+                                let root_index = !r.path.contains('/');
+                                let only_okf_version = fm
+                                    .as_object()
+                                    .map(|o| o.keys().all(|k| k == "okf_version"))
+                                    .unwrap_or(false);
+                                if !root_index || !only_okf_version || r.parse_error {
+                                    b_err.push(OkfFinding {
+                                        rule: "E3".into(),
+                                        path: r.path.clone(),
+                                        message: if root_index {
+                                            "root index.md frontmatter may only carry okf_version"
+                                                .into()
+                                        } else {
+                                            "index.md must not have frontmatter".into()
+                                        },
+                                    });
+                                }
+                            }
+                        } else {
+                            // log.md
+                            if r.has_frontmatter {
+                                b_err.push(OkfFinding {
+                                    rule: "E3".into(),
+                                    path: r.path.clone(),
+                                    message: "log.md must not have frontmatter".into(),
+                                });
+                            }
+                            let headings: Vec<Heading> =
+                                serde_json::from_str(&r.headings_json).unwrap_or_default();
+                            for h in headings.iter().filter(|h| h.level == 2) {
+                                if !is_iso_date(h.text.trim()) {
+                                    b_warn.push(OkfFinding {
+                                        rule: "W5".into(),
+                                        path: r.path.clone(),
+                                        message: format!(
+                                            "log heading `## {}` is not an ISO date (YYYY-MM-DD)",
+                                            h.text.trim()
+                                        ),
+                                    });
+                                }
+                            }
                         }
+                        continue;
                     }
-                } else {
-                    // log.md
-                    if r.has_frontmatter {
-                        errors.push(OkfFinding {
-                            rule: "E3".into(),
+
+                    b_notes_dirs.insert(dir);
+                    // E1 — parseable YAML frontmatter mapping is REQUIRED on concepts.
+                    if !r.has_frontmatter || r.parse_error {
+                        b_err.push(OkfFinding {
+                            rule: "E1".into(),
                             path: r.path.clone(),
-                            message: "log.md must not have frontmatter".into(),
+                            message: if r.has_frontmatter {
+                                "frontmatter is not parseable YAML".into()
+                            } else {
+                                "missing YAML frontmatter block".into()
+                            },
+                        });
+                        continue; // E2/W* are noise on a file that already fails E1
+                    }
+                    // E2 — non-empty `type`.
+                    if r.okf_type
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty()
+                    {
+                        b_err.push(OkfFinding {
+                            rule: "E2".into(),
+                            path: r.path.clone(),
+                            message: "missing required frontmatter field `type`".into(),
                         });
                     }
-                    let headings: Vec<Heading> =
-                        serde_json::from_str(&r.headings_json).unwrap_or_default();
-                    for h in headings.iter().filter(|h| h.level == 2) {
-                        if !is_iso_date(h.text.trim()) {
-                            warnings.push(OkfFinding {
-                                rule: "W5".into(),
-                                path: r.path.clone(),
-                                message: format!(
-                                    "log heading `## {}` is not an ISO date (YYYY-MM-DD)",
-                                    h.text.trim()
-                                ),
-                            });
-                        }
+                    // W1 — recommended title/description (never `resource`).
+                    let has = |k: &str| {
+                        fm.get(k)
+                            .and_then(|v| v.as_str())
+                            .map(|s| !s.trim().is_empty())
+                            .unwrap_or(false)
+                    };
+                    if !has("title") || !has("description") {
+                        b_warn.push(OkfFinding {
+                            rule: "W1".into(),
+                            path: r.path.clone(),
+                            message: "missing recommended `title` and/or `description`".into(),
+                        });
+                    }
+                    // v0.2 generated.at takes precedence; timestamp is a v0.1 fallback.
+                    let changed_at = if fm.get("generated").is_some() {
+                        fm.get("generated").and_then(|v| v.get("at"))
+                    } else {
+                        fm.get("timestamp")
+                    };
+                    if changed_at
+                        .and_then(serde_json::Value::as_str)
+                        .is_none_or(|s| s.trim().is_empty())
+                    {
+                        b_warn.push(OkfFinding {
+                            rule: "W3".into(),
+                            path: r.path.clone(),
+                            message:
+                                "missing `generated.at` (or legacy `timestamp`) for the last content change"
+                                    .into(),
+                        });
+                    }
+                    for message in optional_metadata_warnings(&fm) {
+                        b_warn.push(OkfFinding {
+                            rule: "W6".into(),
+                            path: r.path.clone(),
+                            message,
+                        });
                     }
                 }
-                continue;
-            }
-
-            dirs_with_notes.insert(dir);
-            // E1 — parseable YAML frontmatter mapping is REQUIRED on concepts.
-            if !r.has_frontmatter || r.parse_error {
-                errors.push(OkfFinding {
-                    rule: "E1".into(),
-                    path: r.path.clone(),
-                    message: if r.has_frontmatter {
-                        "frontmatter is not parseable YAML".into()
-                    } else {
-                        "missing YAML frontmatter block".into()
-                    },
-                });
-                continue; // E2/W* are noise on a file that already fails E1
-            }
-            // E2 — non-empty `type`.
-            if r.okf_type
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
-                .is_empty()
-            {
-                errors.push(OkfFinding {
-                    rule: "E2".into(),
-                    path: r.path.clone(),
-                    message: "missing required frontmatter field `type`".into(),
-                });
-            }
-            // W1 — recommended title/description (never `resource`).
-            let has = |k: &str| {
-                fm.get(k)
-                    .and_then(|v| v.as_str())
-                    .map(|s| !s.trim().is_empty())
-                    .unwrap_or(false)
-            };
-            if !has("title") || !has("description") {
-                warnings.push(OkfFinding {
-                    rule: "W1".into(),
-                    path: r.path.clone(),
-                    message: "missing recommended `title` and/or `description`".into(),
-                });
-            }
-            // v0.2 generated.at takes precedence; timestamp is a v0.1 fallback.
-            let changed_at = if fm.get("generated").is_some() {
-                fm.get("generated").and_then(|v| v.get("at"))
-            } else {
-                fm.get("timestamp")
-            };
-            if changed_at
-                .and_then(serde_json::Value::as_str)
-                .is_none_or(|s| s.trim().is_empty())
-            {
-                warnings.push(OkfFinding {
-                    rule: "W3".into(),
-                    path: r.path.clone(),
-                    message:
-                        "missing `generated.at` (or legacy `timestamp`) for the last content change"
-                            .into(),
-                });
-            }
-            for message in optional_metadata_warnings(&fm) {
-                warnings.push(OkfFinding {
-                    rule: "W6".into(),
-                    path: r.path.clone(),
-                    message,
-                });
+                (b_err, b_warn, b_notes_dirs, b_index_dirs)
+            })
+            .await
+            .map_err(|e| Error::Internal(format!("OKF validation task: {e}")))?;
+            errors.extend(b_err);
+            warnings.extend(b_warn);
+            dirs_with_notes.extend(b_notes_dirs);
+            dirs_with_index.extend(b_index_dirs);
+            if !full_batch {
+                break;
             }
         }
 
@@ -250,7 +279,7 @@ impl VaultEngine {
             conformant: errors.is_empty(),
             errors,
             warnings,
-            checked_notes: rows.len() as i64,
+            checked_notes,
         })
     }
 

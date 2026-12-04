@@ -1,7 +1,44 @@
 // Module-local types for the B6 broker operator workflow features.
 // Shared wire contracts are re-exported from lib/api/types.ts.
 
+import type {
+  ConsumeReq,
+  ConsumeResp,
+  GroupSummary,
+  SchemaSubject,
+} from '../../lib/api/types';
 import type { ClusterView } from '../../lib/stores/brokers.svelte';
+
+export interface SchemaSubjectsPage {
+  items: SchemaSubject[];
+  total: number;
+  offset: number;
+  limit: number;
+}
+
+export type BrokersConsumeReq = ConsumeReq;
+export type BrokersConsumeResp = ConsumeResp;
+
+export interface GroupCatalogResp {
+  generation: number;
+  seq: number;
+  lag_pending: boolean;
+  groups: GroupSummary[];
+}
+
+export interface GroupLagDelta {
+  group_id: string;
+  total_lag: number | null;
+  lag_pending: boolean;
+}
+
+export interface GroupLagDeltasResp {
+  generation: number;
+  seq: number;
+  lag_pending: boolean;
+  resync?: boolean;
+  deltas: GroupLagDelta[];
+}
 
 // ---- Schema registry version history & compat --------------------------------
 

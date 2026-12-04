@@ -9,8 +9,6 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
-use crate::graph::ancestors;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IssueClass {
@@ -49,6 +47,16 @@ pub fn validate(graph: &WorkflowGraph) -> Vec<Issue> {
             class,
         })
     };
+    if graph.nodes.len() > 512 || graph.edges.len() > 2048 {
+        push(
+            None,
+            None,
+            "graph",
+            "A workflow can have at most 512 steps and 2,048 edges.".into(),
+            IssueClass::Save,
+        );
+        return issues;
+    }
     if graph.nodes.is_empty() {
         push(
             None,
@@ -72,6 +80,7 @@ pub fn validate(graph: &WorkflowGraph) -> Vec<Issue> {
         validate_node(node, &node.id, 0, &mut push);
     }
     let mut edge_ids = HashSet::new();
+    let mut successors: Adjacency<'_> = HashMap::new();
     let mut indegree: HashMap<&str, usize> = ids.iter().map(|id| (id.as_str(), 0)).collect();
     for edge in &graph.edges {
         let problem = if edge.id.trim().is_empty() || !edge_ids.insert(&edge.id) {
@@ -97,6 +106,10 @@ pub fn validate(graph: &WorkflowGraph) -> Vec<Issue> {
         if ids.contains(&edge.source) {
             if let Some(degree) = indegree.get_mut(edge.target.as_str()) {
                 *degree += 1;
+                successors
+                    .entry(&edge.source)
+                    .or_default()
+                    .push(&edge.target);
             }
         }
     }
@@ -108,12 +121,11 @@ pub fn validate(graph: &WorkflowGraph) -> Vec<Issue> {
     let mut visited = 0;
     while let Some(id) = queue.pop() {
         visited += 1;
-        for edge in graph.edges.iter().filter(|e| e.source == id) {
-            if let Some(degree) = indegree.get_mut(edge.target.as_str()) {
-                *degree = degree.saturating_sub(1);
-                if *degree == 0 {
-                    queue.push(&edge.target);
-                }
+        for &target in successors.get(id).into_iter().flatten() {
+            let degree = indegree.get_mut(target).expect("validated edge target");
+            *degree -= 1;
+            if *degree == 0 {
+                queue.push(target);
             }
         }
     }
@@ -133,24 +145,48 @@ pub fn validate(graph: &WorkflowGraph) -> Vec<Issue> {
         }
     }
     if acyclic {
-        graph_rules(graph, &mut push);
+        graph_rules(graph, &successors, &mut push);
     }
     issues
 }
 
 type Push<'a> = dyn FnMut(Option<&str>, Option<&str>, &str, String, IssueClass) + 'a;
 
+type Adjacency<'a> = HashMap<&'a str, Vec<&'a str>>;
+
+fn reachable<'a>(start: &'a str, adjacency: &Adjacency<'a>) -> HashSet<&'a str> {
+    let mut visited = HashSet::new();
+    let mut work = vec![start];
+    while let Some(id) = work.pop() {
+        for &next in adjacency.get(id).into_iter().flatten() {
+            if visited.insert(next) {
+                work.push(next);
+            }
+        }
+    }
+    visited
+}
+
 /// Rules over the graph's shape: `continue_from`, the review a posting step
 /// reads, and conditions on `run.repos` beside a repos writer.
-fn graph_rules(graph: &WorkflowGraph, push: &mut Push<'_>) {
-    let node = |id: &str| graph.nodes.iter().find(|n| n.id == id);
-    let related =
-        |a: &str, b: &str| ancestors(graph, a).contains(b) || ancestors(graph, b).contains(a);
+fn graph_rules<'a>(graph: &'a WorkflowGraph, successors: &Adjacency<'a>, push: &mut Push<'_>) {
+    let by_id: HashMap<&str, &WorkflowNode> =
+        graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut predecessors: Adjacency<'_> = HashMap::new();
+    for (&source, targets) in successors {
+        for &target in targets {
+            predecessors.entry(target).or_default().push(source);
+        }
+    }
     let mut continuers: HashMap<&str, Vec<&str>> = HashMap::new();
     for n in &graph.nodes {
-        let up = ancestors(graph, &n.id);
-        if let Some(from) = str_param(&n.params, "continue_from") {
-            let message = match node(from) {
+        let continuing = str_param(&n.params, "continue_from");
+        if continuing.is_none() && n.kind != "post_review_comments" {
+            continue;
+        }
+        let up = reachable(&n.id, &predecessors);
+        if let Some(from) = continuing {
+            let message = match by_id.get(from).copied() {
                 _ if n.kind != "agent_prompt" => Some("continue_from is only for Agent steps.".to_string()),
                 Some(src) if !up.contains(from) || src.kind != "agent_prompt" => {
                     Some(format!("continue_from must name an earlier Agent step this one depends on; '{from}' is not."))
@@ -169,11 +205,11 @@ fn graph_rules(graph: &WorkflowGraph, push: &mut Push<'_>) {
         if n.kind == "post_review_comments" {
             let review = match str_param(&n.params, "review_from") {
                 Some(from) => {
-                    up.contains(from) && node(from).is_some_and(|r| r.kind == "review_run")
+                    up.contains(from) && by_id.get(from).is_some_and(|r| r.kind == "review_run")
                 }
                 None => up
                     .iter()
-                    .any(|a| node(a).is_some_and(|r| r.kind == "review_run")),
+                    .any(|a| by_id.get(a).is_some_and(|r| r.kind == "review_run")),
             };
             if !review {
                 push(
@@ -201,23 +237,29 @@ fn graph_rules(graph: &WorkflowGraph, push: &mut Push<'_>) {
         }
     }
     for (from, steps) in continuers {
-        for (i, a) in steps.iter().enumerate() {
-            for b in &steps[i + 1..] {
-                if !related(a, b) {
-                    push(
-                        Some(b),
-                        None,
-                        "continue_from",
-                        format!("'{a}' and '{b}' both continue '{from}' and can run at the same time; a thread takes one turn at a time."),
-                        IssueClass::Save,
-                    );
-                }
+        for (j, &b) in steps.iter().enumerate().skip(1) {
+            let up = reachable(b, &predecessors);
+            let down = reachable(b, successors);
+            if let Some(&a) = steps[..j]
+                .iter()
+                .find(|&&a| !up.contains(a) && !down.contains(a))
+            {
+                push(
+                    Some(b),
+                    None,
+                    "continue_from",
+                    format!("'{a}' and '{b}' both continue '{from}' and can run at the same time; a thread takes one turn at a time."),
+                    IssueClass::Save,
+                );
             }
         }
     }
     // A condition reads run.repos when its source settles: a step that
     // rewrites repos.json must not run beside it (engine.md §3.3, DR-013).
     let writers: Vec<&WorkflowNode> = graph.nodes.iter().filter(|n| writes_repos(n)).collect();
+    if writers.is_empty() {
+        return;
+    }
     let mut readers: Vec<(&str, Option<&str>)> = graph
         .edges
         .iter()
@@ -233,9 +275,17 @@ fn graph_rules(graph: &WorkflowGraph, push: &mut Push<'_>) {
             })
             .map(|n| (n.id.as_str(), None)),
     );
+    readers.sort_unstable();
+    let mut last_reader = None;
+    let mut related = HashSet::new();
     for (reader, edge) in readers {
+        if last_reader != Some(reader) {
+            related = reachable(reader, &predecessors);
+            related.extend(reachable(reader, successors));
+            last_reader = Some(reader);
+        }
         for w in &writers {
-            if w.id != reader && !related(&w.id, reader) {
+            if w.id != reader && !related.contains(w.id.as_str()) {
                 push(
                     Some(reader),
                     edge,
@@ -292,6 +342,52 @@ const ENUMS: &[(&str, &str, &[&str])] = &[
 
 /// Kinds that run an agent: `timeout_s` 60–36,000 s.
 const AGENT_KINDS: &[&str] = &["agent_prompt", "prepare_context", "review_run", "canvas"];
+
+/// The name is also a key in `steps` and `_steps` expression contexts.
+pub fn loop_step_name(value: &Value, index: usize) -> String {
+    value
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("step{index}"))
+}
+
+pub fn loop_steps(params: &Value) -> otto_core::Result<&[Value]> {
+    let steps = params
+        .get("steps")
+        .and_then(Value::as_array)
+        .filter(|steps| !steps.is_empty())
+        .ok_or_else(|| {
+            otto_core::Error::Invalid("Add at least one inner step to the loop.".into())
+        })?;
+    let mut names = std::collections::HashSet::new();
+    for (index, step) in steps.iter().enumerate() {
+        let name = loop_step_name(step, index);
+        if !names.insert(name.clone()) {
+            return Err(otto_core::Error::Invalid(format!(
+                "Loop step names must be unique: {name}"
+            )));
+        }
+        if step.get("kind").and_then(Value::as_str) == Some("loop") {
+            return Err(otto_core::Error::Invalid(
+                "Nested loops are not supported.".into(),
+            ));
+        }
+    }
+    Ok(steps)
+}
+
+pub fn duplicate_loop_slugs(steps: &[Value]) -> std::collections::HashSet<usize> {
+    let mut first = std::collections::HashMap::new();
+    let mut duplicates = std::collections::HashSet::new();
+    for (index, step) in steps.iter().enumerate() {
+        let slug = crate::context::slug(&loop_step_name(step, index));
+        if let Some(other) = first.insert(slug, index) {
+            duplicates.extend([other, index]);
+        }
+    }
+    duplicates
+}
 
 fn validate_node(node: &WorkflowNode, root_id: &str, depth: usize, push: &mut Push<'_>) {
     let mut issue = |field: &str, message: String, class: IssueClass| {

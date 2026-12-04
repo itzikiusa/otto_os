@@ -2518,3 +2518,63 @@ async fn only_an_interactive_session_holds_a_governed_call_for_its_person() {
     let env = interactive.await.unwrap();
     assert_eq!(env["decision"], "denied", "{env}");
 }
+
+#[tokio::test]
+async fn close_session_approval_preserves_delegated_lifecycle_authority() {
+    let d = boot().await;
+    let sessions = SessionsRepo::new(d.pool.clone());
+    let make_session = |meta| NewSession {
+        workspace_id: "ws1".into(),
+        kind: otto_core::domain::SessionKind::Agent,
+        provider: "claude".into(),
+        title: "Disposable test worker".into(),
+        cwd: d._tmp.path().to_string_lossy().to_string(),
+        provider_session_id: None,
+        connection_id: None,
+        created_by: "alice".into(),
+        meta,
+    };
+    let worker = sessions
+        .create(make_session(json!({"delegated_by": d.sid})))
+        .await
+        .unwrap();
+    let sibling = sessions.create(make_session(json!({}))).await.unwrap();
+    let call = |id: Id, mode: &str| {
+        let args = json!({"session_id": id, "mode": mode});
+        let d = &d;
+        async move {
+            let pending = d.agent_invoke("close_session", args.clone()).await;
+            assert_eq!(pending["decision"], "pending_approval", "{pending}");
+            let approval = pending["approval_id"].as_str().unwrap();
+            let (status, body) = d
+                .send(
+                    "POST",
+                    &d.human,
+                    &format!("/mcp/approvals/{approval}/decide"),
+                    Some(json!({"approved": true})),
+                )
+                .await;
+            assert_eq!(status, 200, "{body}");
+            d.agent_invoke("close_session", args).await
+        }
+    };
+
+    let archive = call(worker.id.clone(), "archive").await;
+    assert_eq!(archive["executed"], true, "{archive}");
+    assert!(sessions.get(&worker.id).await.unwrap().archived);
+
+    let forbidden = call(sibling.id.clone(), "delete").await;
+    assert_eq!(forbidden["is_error"], true, "{forbidden}");
+    assert!(
+        forbidden.to_string().contains("worker it opened"),
+        "{forbidden}"
+    );
+    assert!(sessions.get(&sibling.id).await.is_ok());
+
+    let delete = call(worker.id.clone(), "delete").await;
+    assert_eq!(delete["content"]["ok"], true, "{delete}");
+    assert!(matches!(
+        sessions.get(&worker.id).await,
+        Err(otto_core::Error::NotFound(_))
+    ));
+}

@@ -2,7 +2,7 @@
   // Compact macOS-native strip of open / connected workbench sessions shown at
   // the top of the Connections home screen for 1-click jump and tab cleanup.
   import Icon from '../../lib/components/Icon.svelte';
-  import { engineGlyph } from '../../lib/stores/database/model';
+  import { engineGlyph } from '../../lib/database/engineGlyph';
   import { rowMenu } from '../../lib/rowMenu';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import type { Id } from '../../lib/api/types';

@@ -5,7 +5,7 @@
   import ResultsGrid from './ResultsGrid.svelte';
   import type { DbViz, DbWidgetMapping, QueryResult } from '../../lib/api/types';
   import { CHART_COLORS } from '../../lib/components/chartPalette';
-  import { bucketBars, decimateMinMax, topSlices } from './chart-sample';
+  import { bucketBars, decimateSeriesMinMax, topSlices } from './chart-sample';
 
   interface Props {
     result: QueryResult | null;
@@ -62,14 +62,7 @@
     // viewBox unit), a pie keeps its 11 largest slices + "Other".
     if (viz === 'bar') return bucketBars(labels, series);
     if (viz === 'line' || viz === 'area') {
-      const n = labels.length;
-      const target = 2 * W;
-      if (n <= target) return { labels, series, aggregated: 0 };
-      return {
-        labels,
-        series: series.map((sr) => ({ name: sr.name, values: decimateMinMax(sr.values, target) })),
-        aggregated: n,
-      };
+      return decimateSeriesMinMax(labels, series, 2 * W);
     }
     return { labels, series, aggregated: 0 };
   });

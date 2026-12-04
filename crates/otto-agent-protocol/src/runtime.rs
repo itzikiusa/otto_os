@@ -16,6 +16,7 @@
 
 mod admission;
 mod archive;
+mod attachments;
 mod attention;
 mod auto_close;
 mod child_question;
@@ -53,6 +54,7 @@ mod unattended;
 mod usage_hook;
 pub use admission::{HANDSHAKE_TIMEOUT, MAX_QUEUED_BYTES, MAX_QUEUED_PROMPTS};
 pub use archive::settle_archived_entity_json;
+use attachments::DecodedAttachment;
 pub use loop_guard::{
     paused_error, paused_notice, paused_queued, AGENT_HOPS_MAX, PAUSED_ERROR, PAUSED_NOTICE,
     PAUSED_QUEUED,
@@ -74,12 +76,12 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use dashmap::DashMap;
 use otto_core::agent_runtime::{
-    ApprovalDecision, Attachment, AttachmentKind, CancelReason, ContextHandoff,
-    CreateRuntimeSessionReq, PlanArtifact, PromptDelivery, ProviderFailure, ProviderSession,
-    ProviderSessionStatus, ProviderThread, ProviderTurn, ProviderTurnStatus, QueuedPrompt,
-    ResponseCapability, RuntimeEvent, RuntimeEventBody, RuntimePromptReq, RuntimePromptResp,
-    RuntimeReplay, RuntimeRequest, RuntimeRequestStatus, RuntimeSession, RuntimeSessionStatus,
-    TurnItem, TurnItemKind, TurnItemStatus, TurnOrigin, TurnTerminalStatus, TurnTokenUsage,
+    ApprovalDecision, Attachment, CancelReason, ContextHandoff, CreateRuntimeSessionReq,
+    PlanArtifact, PromptDelivery, ProviderFailure, ProviderSession, ProviderSessionStatus,
+    ProviderThread, ProviderTurn, ProviderTurnStatus, QueuedPrompt, ResponseCapability,
+    RuntimeEvent, RuntimeEventBody, RuntimePromptReq, RuntimePromptResp, RuntimeReplay,
+    RuntimeRequest, RuntimeRequestStatus, RuntimeSession, RuntimeSessionStatus, TurnItem,
+    TurnItemKind, TurnItemStatus, TurnOrigin, TurnTerminalStatus, TurnTokenUsage,
 };
 use otto_core::{new_id, Error, Id, Result};
 use otto_state::{AgentRuntimeRepo, NewRuntimeSession};
@@ -287,6 +289,7 @@ pub(super) struct State {
     ring: EventRing,
     pub(super) proj: Projection,
     pub(super) turn: Option<ActiveTurn>,
+    personal_chat_work: Option<otto_core::cancel_signal::InFlightGuard>,
     pub(super) proc: Option<Proc>,
     /// Streaming upserts waiting out their coalescing window (latest per id).
     pub(super) held: Vec<TurnItem>,
@@ -294,8 +297,13 @@ pub(super) struct State {
     /// `proj.items` during their coalescing window (zero full-string clones
     /// until flush; Codex #51).
     held_delta_ids: Vec<Id>,
+    /// Coalesced command output chunks `(item_id, chunk, first_held_at)` waiting
+    /// out their stream-coalescing window.
+    held_cmd_output: Vec<(Id, String, Instant)>,
     /// When each streaming item was last emitted.
     stream_emitted: HashMap<Id, Instant>,
+    /// When each command item last emitted a `CommandOutputDelta`.
+    cmd_stream_emitted: HashMap<Id, Instant>,
     /// When the session last emitted anything (the stall watchdog's clock).
     last_activity: Instant,
     /// Prompts between admission and their turn's start (spawn, resume,
@@ -328,8 +336,10 @@ impl State {
             .map(|i| &i.id)
             .chain(self.held_delta_ids.iter())
             .filter_map(|id| self.stream_emitted.get(id))
+            .copied()
+            .chain(self.held_cmd_output.iter().map(|(_, _, at)| *at))
             .min()
-            .map(|t| *t + window)
+            .map(|t| t + window)
     }
 }
 
@@ -427,7 +437,9 @@ impl AgentRuntime {
     /// sessions touched.
     pub async fn recover(&self) -> Result<usize> {
         let none = std::collections::HashSet::new();
-        Ok(self.arm_resumes(self.recover_excluding(&none).await?)) // + "Resume at reset"
+        let touched = self.recover_excluding(&none).await?;
+        self.arm_resumes();
+        Ok(touched)
     }
 
     /// Evict idle cached projections and reconcile non-live sessions in SQLite
@@ -993,10 +1005,13 @@ impl AgentRuntime {
                     ring: EventRing::new(self.inner.config.ring),
                     proj,
                     turn: None,
+                    personal_chat_work: None,
                     proc: None,
                     held: Vec::new(),
                     held_delta_ids: Vec::new(),
+                    held_cmd_output: Vec::new(),
                     stream_emitted: HashMap::new(),
+                    cmd_stream_emitted: HashMap::new(),
                     last_activity: Instant::now(),
                     starting: 0,
                     stop_requested: false,
@@ -1208,9 +1223,9 @@ impl AgentRuntime {
     /// A prompt with an optional model / effort / access mode and inline
     /// images and files.
     pub async fn prompt_with(&self, id: &Id, req: &RuntimePromptReq) -> Result<RuntimePromptResp> {
-        self.cancel_resume(id).await; // new input (a switch, a fresh start) takes over
         let live = self.live(id).await?;
         let _prompt = live.prompt_lock.lock().await;
+        self.cancel_resume(id).await; // new input (a switch, a fresh start) takes over
         otto_telemetry::context::measure_result(
             "threads.prompt",
             otto_core::heap(|| self.prompt_locked(id, &live, req)),
@@ -1259,14 +1274,13 @@ impl AgentRuntime {
             if img.name.as_ref().is_some_and(|n| n.len() > 1024) {
                 return Err(Error::Invalid("attachment filename is too long".into()));
             }
-            crate::http::drafts::validate_attachment_bytes(&img.mime, &img.data_base64)?;
         }
         for file in &req.files {
             if file.name.len() > 1024 {
                 return Err(Error::Invalid("attachment filename is too long".into()));
             }
-            crate::http::drafts::validate_attachment_bytes(&file.mime, &file.data_base64)?;
         }
+        let decoded = Self::validate_and_decode_attachments(req).await?;
         let switch = self.provider_switch(live, req)?;
         if req.fresh_context || switch.is_some() {
             return otto_core::heap(|| self.prompt_fresh(id, live, req, switch)).await;
@@ -1291,11 +1305,13 @@ impl AgentRuntime {
         let first = check_can_prompt(&live.lock());
         match (first, req.delivery) {
             (Err(Error::Conflict(m)), Some(d)) if m == TURN_RUNNING => {
-                return self.deliver_busy(id, live, req, d).await;
+                return self
+                    .deliver_busy_decoded(id, live, req, d, Some(decoded))
+                    .await;
             }
             (r, _) => r?,
         }
-        match otto_core::heap(|| self.prompt_now(id, live, req)).await {
+        match otto_core::heap(|| self.prompt_now_decoded(id, live, req, Some(decoded))).await {
             Err(Error::Conflict(m)) if m == TURN_RUNNING && req.delivery.is_some() => {
                 let d = req.delivery.unwrap_or(PromptDelivery::Queue);
                 self.deliver_busy(id, live, req, d).await
@@ -1310,6 +1326,16 @@ impl AgentRuntime {
         id: &Id,
         live: &Arc<Live>,
         req: &RuntimePromptReq,
+    ) -> Result<RuntimePromptResp> {
+        self.prompt_now_decoded(id, live, req, None).await
+    }
+
+    pub(super) async fn prompt_now_decoded(
+        &self,
+        id: &Id,
+        live: &Arc<Live>,
+        req: &RuntimePromptReq,
+        predecoded: Option<Vec<DecodedAttachment>>,
     ) -> Result<RuntimePromptResp> {
         let live = Arc::clone(live);
         let _starting = Starting::new(&live);
@@ -1329,7 +1355,7 @@ impl AgentRuntime {
                 let _ = self.wait_started(&live).await;
             }
         }
-        let attachments = self.store_attachments(id, req).await?;
+        let attachments = self.store_attachments_from(id, req, predecoded).await?;
         let req = self.with_paths(id, req, &attachments);
         let res = self.start_turn(&live, req.as_ref(), attachments.clone());
         if res.is_err() {
@@ -1348,6 +1374,7 @@ impl AgentRuntime {
     ) -> Result<RuntimePromptResp> {
         let mut st = live.lock();
         check_can_prompt(&st)?;
+        let work = claim_personal_chat_work(&st)?;
         let turn_id = new_id();
         let sent = delegation::for_driver(&self.inner, &st, req);
         let Some(proc) = st.proc.as_mut() else {
@@ -1363,6 +1390,9 @@ impl AgentRuntime {
             .driver
             .prompt(&turn_id, &sent)
             .map_err(|e| Error::Invalid(e.0))?;
+        if work.is_some() {
+            st.personal_chat_work = work;
+        }
         if req.fresh_context {
             self.commit_fresh(live, &mut st, &turn_id);
         }
@@ -1440,10 +1470,22 @@ impl AgentRuntime {
         req: &RuntimePromptReq,
         delivery: PromptDelivery,
     ) -> Result<RuntimePromptResp> {
+        self.deliver_busy_decoded(id, live, req, delivery, None)
+            .await
+    }
+
+    async fn deliver_busy_decoded(
+        &self,
+        id: &Id,
+        live: &Arc<Live>,
+        req: &RuntimePromptReq,
+        delivery: PromptDelivery,
+        predecoded: Option<Vec<DecodedAttachment>>,
+    ) -> Result<RuntimePromptResp> {
         // Dropping a pin needs a restart: such a message waits its turn.
         let clears = selection::clear_needs_restart(&live.lock(), req);
         if delivery == PromptDelivery::Steer && !clears {
-            let attachments = self.store_attachments(id, req).await?;
+            let attachments = self.store_attachments_from(id, req, predecoded).await?;
             let for_driver = selection::for_driver(req);
             let stored = self.with_paths(id, &for_driver, &attachments);
             if let Some(resp) = steer_turn(&self.inner, live, stored.as_ref(), attachments.clone())
@@ -1584,105 +1626,6 @@ impl AgentRuntime {
     /// sync paths that end a turn).
     fn kick_queue(&self, id: &Id) {
         kick_queue(&self.inner, id);
-    }
-
-    /// The session's attachment folder.
-    fn attachments(&self, id: &Id) -> PathBuf {
-        self.inner.config.attachments_dir.join(id)
-    }
-
-    /// `req` with each file's stored path (in order), for an agent that
-    /// takes a file only as a path to read. Borrows `req` without cloning
-    /// when there are no file attachments (avoids cloning up to 32 MiB of
-    /// base64 image payloads).
-    fn with_paths<'a>(
-        &self,
-        id: &Id,
-        req: &'a RuntimePromptReq,
-        stored: &[Attachment],
-    ) -> std::borrow::Cow<'a, RuntimePromptReq> {
-        if req.files.is_empty() || !stored.iter().any(|a| a.kind == AttachmentKind::File) {
-            return std::borrow::Cow::Borrowed(req);
-        }
-        let mut owned = req.clone();
-        let files = stored.iter().filter(|a| a.kind == AttachmentKind::File);
-        for (f, a) in owned.files.iter_mut().zip(files) {
-            f.path = Some(
-                self.attachments(id)
-                    .join(&a.id)
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-        }
-        std::borrow::Cow::Owned(owned)
-    }
-
-    /// Write the prompt's images and files under the session's folder. A
-    /// file keeps its extension, so an agent that reads it from disk sees
-    /// what it is.
-    async fn store_attachments(&self, id: &Id, req: &RuntimePromptReq) -> Result<Vec<Attachment>> {
-        use base64::Engine;
-        let total = req.images.len() + req.files.len();
-        if total == 0 {
-            return Ok(Vec::new());
-        }
-        let dir = self.attachments(id);
-        tokio::fs::create_dir_all(&dir)
-            .await
-            .map_err(|e| Error::Internal(format!("could not store an attachment: {e}")))?;
-        let images = req.images.iter().map(|i| {
-            (
-                AttachmentKind::Image,
-                &i.mime,
-                i.name.as_ref(),
-                &i.data_base64,
-            )
-        });
-        let files = req
-            .files
-            .iter()
-            .map(|f| (AttachmentKind::File, &f.mime, Some(&f.name), &f.data_base64));
-        let mut out = Vec::with_capacity(total);
-        for (kind, mime, name, data) in images.chain(files) {
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(data)
-                .map_err(|e| Error::Invalid(format!("an attachment is not valid base64: {e}")))?;
-            let ext = match (kind, mime.as_str()) {
-                (AttachmentKind::File, "application/pdf") => ".pdf",
-                _ => "",
-            };
-            let a = Attachment {
-                id: format!("{}{ext}", new_id()),
-                kind,
-                mime: mime.clone(),
-                name: name.cloned(),
-            };
-            tokio::fs::write(dir.join(&a.id), bytes)
-                .await
-                .map_err(|e| Error::Internal(format!("could not store an attachment: {e}")))?;
-            out.push(a);
-        }
-        Ok(out)
-    }
-
-    /// A stored attachment of `id`: its mime type and bytes.
-    pub async fn attachment(&self, id: &Id, attachment_id: &str) -> Result<(String, Vec<u8>)> {
-        let mime = {
-            let live = self.live(id).await?;
-            let found = live.lock().proj.items.values().find_map(|i| match &i.kind {
-                TurnItemKind::UserMessage { attachments, .. } => attachments
-                    .iter()
-                    .find(|a| a.id == attachment_id)
-                    .map(|a| a.mime.clone()),
-                _ => None,
-            });
-            found
-        };
-        let mime = mime.ok_or_else(|| Error::NotFound("no such attachment".into()))?;
-        let bytes = tokio::fs::read(self.attachments(id).join(attachment_id))
-            .await
-            .map_err(|_| Error::NotFound("the attachment is gone".into()))?;
-        Ok((mime, bytes))
     }
 
     /// Image `n` a tool of item `item_id` left on disk (Codex `imageView` /
@@ -1887,10 +1830,13 @@ impl AgentRuntime {
     /// Close the session: end any turn as interrupted, stop the child, refuse
     /// further prompts. Idempotent.
     pub async fn close(&self, id: &Id) -> Result<RuntimeSession> {
-        self.drop_resume_timer(id).await;
         let s = {
             let live = self.live(id).await?;
             let _prompt = live.prompt_lock.lock().await;
+            let mut timers = self.inner.resume_timers.lock().await;
+            if let Some(timer) = timers.remove(id) {
+                timer.abort();
+            }
             let mut st = live.lock();
             close_locked(&self.inner, &live, &mut st)
         };
@@ -1899,18 +1845,28 @@ impl AgentRuntime {
     }
 
     /// Fetch a single full (uncompacted) `TurnItem` by ID for lazy row expansion.
+    /// Reads only the matching item row directly from SQLite when the session is
+    /// cold instead of hydrating its entire `Projection` into `self.inner.live`.
     pub async fn get_item(&self, id: &Id, item_id: &Id) -> Result<TurnItem> {
-        let res = otto_telemetry::context::measure_result("threads.get_item", async {
-            let live = self.live(id).await?;
-            let mut st = live.lock();
-            flush_held(&self.inner, &live, &mut st);
-            st.proj
-                .items
-                .get(item_id)
-                .cloned()
-                .ok_or_else(|| Error::NotFound(format!("turn item '{item_id}' not found")))
-        })
-        .await;
+        let res =
+            otto_telemetry::context::measure_result("threads.get_item", async {
+                if let Some(entry) = self.inner.live.get(id) {
+                    let live = Arc::clone(entry.value());
+                    drop(entry);
+                    let mut st = live.lock();
+                    flush_held(&self.inner, &live, &mut st);
+                    return st.proj.items.get(item_id).cloned().ok_or_else(|| {
+                        Error::NotFound(format!("turn item '{item_id}' not found"))
+                    });
+                }
+                let Some(payload) = self.inner.repo.entity_payload(id, K_ITEM, item_id).await?
+                else {
+                    return Err(Error::NotFound(format!("turn item '{item_id}' not found")));
+                };
+                serde_json::from_str::<TurnItem>(&payload)
+                    .map_err(|e| Error::Internal(format!("bad runtime item '{item_id}': {e}")))
+            })
+            .await;
         res
     }
 
@@ -2175,6 +2131,7 @@ fn close_locked(inner: &Arc<Inner>, live: &Arc<Live>, st: &mut State) -> Runtime
     if st.session.status == RuntimeSessionStatus::Closed {
         return st.session.clone();
     }
+    usage_hook::resume_at::clear_resume_meta(&mut st.session);
     cancel_pending(inner, live, st, CancelReason::Closed);
     client_calls::drop_session(&st.session.id);
     finish_turn(
@@ -2479,6 +2436,26 @@ fn idle_settle_deadline(st: &State, cfg: &RuntimeConfig) -> Option<Instant> {
 }
 
 /// Working: a turn (the person's or the agent's own) or background work.
+fn claim_personal_chat_work(st: &State) -> Result<Option<otto_core::cancel_signal::InFlightGuard>> {
+    if st.personal_chat_work.is_some() || !st.session.meta_flag("personal_agent_chat") {
+        return Ok(None);
+    }
+    let Some(agent_id) = st
+        .session
+        .meta
+        .as_ref()
+        .and_then(|meta| meta["personal_agent"].as_str())
+    else {
+        return Ok(None);
+    };
+    otto_core::cancel_signal::personal_agent_work()
+        .claim(agent_id)
+        .map(Some)
+        .ok_or_else(|| {
+            Error::Conflict("this personal agent is busy with another run or chat".into())
+        })
+}
+
 fn is_busy(st: &State) -> bool {
     st.turn.is_some() || !st.session.background_tasks.is_empty()
 }
@@ -2509,6 +2486,16 @@ fn current_status(st: &State) -> (ProviderSessionStatus, Option<String>) {
 fn open_agent_turn(inner: &Inner, live: &Live, st: &mut State, turn_id: String) {
     if st.turn.is_some() || st.session.status == RuntimeSessionStatus::Closed {
         return;
+    }
+    match claim_personal_chat_work(st) {
+        Ok(Some(work)) => st.personal_chat_work = Some(work),
+        Ok(None) => {}
+        Err(_) => {
+            if let Some(proc) = st.proc.as_ref() {
+                proc.interrupt_process_group();
+            }
+            return;
+        }
     }
     let now = Utc::now();
     st.proj.next_turn_ordinal += 1;
@@ -2721,6 +2708,9 @@ fn set_session_status(
     status: ProviderSessionStatus,
     last_error: Option<String>,
 ) {
+    if !is_busy(st) {
+        st.personal_chat_work = None;
+    }
     if st.session.status != RuntimeSessionStatus::Closed {
         st.session.status = match status {
             ProviderSessionStatus::Starting => RuntimeSessionStatus::Starting,
@@ -2904,7 +2894,7 @@ fn apply_text_delta(
 /// Upsert a turn item: new items get the next ordinal, known ones keep theirs.
 /// Emit every held streaming upsert now (in the order first held).
 fn flush_held(inner: &Inner, live: &Live, st: &mut State) {
-    if st.held.is_empty() && st.held_delta_ids.is_empty() {
+    if st.held.is_empty() && st.held_delta_ids.is_empty() && st.held_cmd_output.is_empty() {
         return;
     }
     let now = Instant::now();
@@ -2927,6 +2917,16 @@ fn flush_held(inner: &Inner, live: &Live, st: &mut State) {
             live,
             st,
             RuntimeEventBody::TurnItemUpdated { turn_item: item },
+            false,
+        );
+    }
+    for (item_id, chunk, _) in std::mem::take(&mut st.held_cmd_output) {
+        st.cmd_stream_emitted.insert(item_id.clone(), now);
+        emit_inner(
+            inner,
+            live,
+            st,
+            RuntimeEventBody::CommandOutputDelta { item_id, chunk },
             false,
         );
     }
@@ -3228,8 +3228,9 @@ fn finish_turn(
             reason,
         },
     );
-    if st.held.is_empty() && st.held_delta_ids.is_empty() {
+    if st.held.is_empty() && st.held_delta_ids.is_empty() && st.held_cmd_output.is_empty() {
         st.stream_emitted.clear();
+        st.cmd_stream_emitted.clear();
     }
     children::on_turn_end(inner, st, &active.id, status);
     if active.stalled {
@@ -3257,6 +3258,48 @@ fn finish_turn(
     set_session_status(inner, live, st, next, None);
     if !st.proj.queue.is_empty() {
         kick_queue(inner, &st.session.id);
+    }
+}
+
+fn coalesce_command_output(inner: &Inner, live: &Live, st: &mut State, item_id: Id, chunk: String) {
+    const CMD_COALESCE_MAX_BYTES: usize = 16 * 1024;
+    let window = inner.config.stream_coalesce;
+    if window.is_zero() {
+        emit(
+            inner,
+            live,
+            st,
+            RuntimeEventBody::CommandOutputDelta { item_id, chunk },
+        );
+    } else if let Some((_, buf, _)) = st
+        .held_cmd_output
+        .iter_mut()
+        .find(|(id, _, _)| id == &item_id)
+    {
+        buf.push_str(&chunk);
+        if buf.len() >= CMD_COALESCE_MAX_BYTES {
+            flush_held(inner, live, st);
+        } else {
+            live.deadline_changed.notify_waiters();
+        }
+    } else {
+        let now = Instant::now();
+        let recent = st
+            .cmd_stream_emitted
+            .get(&item_id)
+            .is_some_and(|t| now.duration_since(*t) < window);
+        if recent && chunk.len() < CMD_COALESCE_MAX_BYTES {
+            st.held_cmd_output.push((item_id, chunk, now));
+            live.deadline_changed.notify_waiters();
+        } else {
+            st.cmd_stream_emitted.insert(item_id.clone(), now);
+            emit(
+                inner,
+                live,
+                st,
+                RuntimeEventBody::CommandOutputDelta { item_id, chunk },
+            );
+        }
     }
 }
 
@@ -3379,12 +3422,7 @@ pub(super) fn apply_step_opts(
                 selection::follow_agent(inner, live, st, model, access)
             }
             DriverEvent::CommandOutput { item_id, chunk } => {
-                emit(
-                    inner,
-                    live,
-                    st,
-                    RuntimeEventBody::CommandOutputDelta { item_id, chunk },
-                );
+                coalesce_command_output(inner, live, st, item_id, chunk);
             }
             DriverEvent::Request {
                 id,
@@ -3685,7 +3723,7 @@ async fn poll_driver_sideband(inner: &Inner, live: &Live, expected_epoch: Option
         if !step.events.is_empty() || !step.writes.is_empty() || step.signal.is_some() {
             apply_step(inner, live, &mut st, step);
         } else {
-            held_proc::sync_holder_checkpoint(&mut st, false);
+            held_proc::flush_dirty_checkpoint(&mut st);
         }
         has_more
     })
@@ -3737,6 +3775,7 @@ fn evictable(st: &State, quiet: Option<Duration>) -> bool {
         || st.starting > 0
         || !st.held.is_empty()
         || !st.held_delta_ids.is_empty()
+        || !st.held_cmd_output.is_empty()
         || has_pending(st)
     {
         return false;

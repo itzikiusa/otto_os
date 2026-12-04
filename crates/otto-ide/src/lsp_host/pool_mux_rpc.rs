@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
+use axum::extract::ws::Utf8Bytes;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -1089,7 +1090,7 @@ impl Mux {
                 (Some(m), None) if m != "textDocument/publishDiagnostics" => {
                     let all: Vec<u64> = self.clients.keys().copied().collect();
                     if !all.is_empty() {
-                        let shared: std::sync::Arc<str> = std::sync::Arc::from(text);
+                        let shared = Utf8Bytes::from(text);
                         self.broadcast_shared(&all, shared);
                     }
                     return true;
@@ -1162,7 +1163,7 @@ impl Mux {
                 if targets.is_empty() {
                     return true;
                 }
-                let shared: std::sync::Arc<str> = if self.key.ssh.is_none()
+                let shared = if self.key.ssh.is_none()
                     && servers::normalize_lsp_lang(&self.key.lang) == "go"
                     && maybe_rewrite_go_build_tag_diagnostics(
                         &mut msg,
@@ -1170,16 +1171,16 @@ impl Mux {
                         self.canon_root.as_deref(),
                         &self.go_build_tags,
                     ) {
-                    std::sync::Arc::from(msg.to_string())
+                    Utf8Bytes::from(msg.to_string())
                 } else {
-                    std::sync::Arc::from(text)
+                    Utf8Bytes::from(text)
                 };
                 self.broadcast_shared(&targets, shared);
             }
             (Some(_), None) => {
                 let all: Vec<u64> = self.clients.keys().copied().collect();
                 if !all.is_empty() {
-                    let shared: std::sync::Arc<str> = std::sync::Arc::from(text);
+                    let shared = Utf8Bytes::from(text);
                     self.broadcast_shared(&all, shared);
                 }
             }
@@ -1254,8 +1255,8 @@ mod apply_edit_tests {
             None,
         );
         // The same project open in two windows (desktop and phone): the second runs a refactor.
-        let (a_tx, mut a_rx) = mpsc::channel::<String>(8);
-        let (b_tx, mut b_rx) = mpsc::channel::<String>(8);
+        let (a_tx, mut a_rx) = mpsc::channel::<axum::extract::ws::Utf8Bytes>(8);
+        let (b_tx, mut b_rx) = mpsc::channel::<axum::extract::ws::Utf8Bytes>(8);
         mux.attach(1, a_tx);
         mux.attach(2, b_tx);
         let exec = serde_json::json!({ "jsonrpc": "2.0", "id": 5, "method": "workspace/executeCommand", "params": { "command": "_typescript.applyRefactoring" } });
@@ -1314,7 +1315,7 @@ mod python_path_tests {
 
         for owner_is_root in [true, false] {
             let (w_tx, mut w_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-            let (c_tx, _c_rx) = mpsc::channel::<String>(8);
+            let (c_tx, _c_rx) = mpsc::channel::<axum::extract::ws::Utf8Bytes>(8);
             let key = crate::lsp_host::pool::PoolKey {
                 owner: "u1".into(),
                 lang: "svelte".into(),
@@ -1415,7 +1416,7 @@ mod python_path_tests {
         let managed_tsdk_str = managed_tsdk.to_string_lossy().into_owned();
 
         let (w_tx, mut w_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (c_tx, _c_rx) = mpsc::channel::<String>(8);
+        let (c_tx, _c_rx) = mpsc::channel::<axum::extract::ws::Utf8Bytes>(8);
         let key = crate::lsp_host::pool::PoolKey {
             owner: "u1".into(),
             lang: "vue".into(),
@@ -1478,7 +1479,7 @@ mod python_path_tests {
         };
         let remote_tsdk = "/home/dev/.otto/toolchains/node/lsp/node_modules/typescript/lib";
         let (w_tx_ssh, mut w_rx_ssh) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (c_tx_ssh, _c_rx_ssh) = mpsc::channel::<String>(8);
+        let (c_tx_ssh, _c_rx_ssh) = mpsc::channel::<axum::extract::ws::Utf8Bytes>(8);
         let mut mux_ssh = super::Mux::new(
             crate::lsp_host::pool::PoolKey {
                 owner: "u1".into(),
@@ -1509,7 +1510,7 @@ mod python_path_tests {
         );
 
         let (w_tx_ssh_none, mut w_rx_ssh_none) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (c_tx_ssh_none, _c_rx_ssh_none) = mpsc::channel::<String>(8);
+        let (c_tx_ssh_none, _c_rx_ssh_none) = mpsc::channel::<axum::extract::ws::Utf8Bytes>(8);
         let mut mux_ssh_none = super::Mux::new(
             crate::lsp_host::pool::PoolKey {
                 owner: "u1".into(),
@@ -1558,7 +1559,7 @@ mod rust_settings_tests {
     fn a_rust_settings_change_reaches_rust_analyzer_through_workspace_configuration() {
         let ws = tempfile::tempdir().unwrap();
         let (w_tx, mut w_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (c_tx, _c_rx) = mpsc::channel::<String>(8);
+        let (c_tx, _c_rx) = mpsc::channel::<axum::extract::ws::Utf8Bytes>(8);
         let key = crate::lsp_host::pool::PoolKey {
             owner: "root".into(),
             lang: "rust".into(),

@@ -43,7 +43,7 @@
 </script>
 
 <h3 class="title">Criteria {count.met} of {count.total} met</h3>
-<div class="bars" aria-label="Goal progress">
+<div class="bars" role="group" aria-label="Goal progress">
   {#if count.total > 0}
     <div class="bar-row">
       <span class="bar-label">Criteria</span>

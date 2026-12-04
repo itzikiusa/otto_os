@@ -267,6 +267,12 @@ export interface AwsLogsInsightsResults {
   records_matched?: number | null;
   records_scanned?: number | null;
   bytes_scanned?: number | null;
+  /** Rows omitted because the dense output hit the cell cap. */
+  truncated_rows?: number | null;
+  /** Distinct fields omitted because the schema hit the column cap. */
+  truncated_columns?: number | null;
+  /** Human-readable explanation when rows or columns were capped. */
+  truncation_reason?: string | null;
 }
 
 /** `POST …/s3/buckets/{bucket}/download-to` / `GET …/s3/download-jobs/{job}` —
@@ -376,6 +382,8 @@ export interface AthenaWorkgroup {
   name: string;
   state: string;
   output_location?: string | null;
+  /** `GetWorkGroup` was fetched: a missing `output_location` is definitive. */
+  details_loaded?: boolean;
 }
 
 export interface AthenaColumn {
@@ -432,6 +440,8 @@ export interface EksClusterSummary {
   endpoint?: string | null;
   arn?: string | null;
   created_at?: string | null;
+  /** Listed without `describe-cluster` yet (beyond the enrichment cap). */
+  details_pending?: boolean;
 }
 
 export interface EksNodegroup {
@@ -447,6 +457,15 @@ export interface EksNodegroup {
 export interface EksClusterDetail {
   cluster: unknown;
   nodegroups: EksNodegroup[];
+  /** Node groups whose describe call failed (omitted when none). */
+  nodegroup_errors?: EksNodegroupError[];
+  /** More node groups than the daemon describes. */
+  nodegroups_truncated?: boolean;
+}
+
+export interface EksNodegroupError {
+  name: string;
+  message: string;
 }
 
 export interface EksImportReq {

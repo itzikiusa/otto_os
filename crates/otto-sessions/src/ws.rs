@@ -14,6 +14,7 @@
 //! `session_id` (else 403, no upgrade) — and its write capability is the share's
 //! capped role (`Editor` may input/resize; a `Viewer` share is read-only).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -27,15 +28,16 @@ use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
 use otto_core::api::Problem;
 use otto_core::auth::{session_owner_or_admin, AuthUser, TokenAuthenticator};
 use otto_core::domain::WorkspaceRole;
 use otto_core::{Error, Id};
 use otto_pty::PtyHandle;
 use serde::Deserialize;
-use tokio::sync::{broadcast, watch, Semaphore};
+use tokio::sync::{broadcast, mpsc, watch, Semaphore};
 
-use crate::grid::{grid_frame, next_grid, send_grid};
+use crate::grid::{grid_frame, next_grid, take_grid_frame};
 use crate::share_throttle;
 
 use crate::http::SessionsCtx;
@@ -50,16 +52,139 @@ const PING_INTERVAL: Duration = Duration::from_secs(30);
 const INBOUND_DEADLINE: Duration = Duration::from_secs(2 * PING_INTERVAL.as_secs());
 
 /// Longest one frame may wait in the send path. A send into a dead peer's
-/// full kernel buffer would otherwise block the whole `select!` loop — the
-/// re-auth verdict, eviction and the liveness check included.
+/// full kernel buffer would otherwise block the writer task until closed.
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_CTRL_QUEUE_CAP: usize = 32;
+const WS_OUT_QUEUE_CAP: usize = 64;
 
-/// `socket.send` bounded by [`SEND_TIMEOUT`]. `Err` = the socket is gone (or
-/// stuck); every caller drops the connection on it.
-async fn send_frame(socket: &mut WebSocket, frame: Message) -> std::result::Result<(), ()> {
-    match tokio::time::timeout(SEND_TIMEOUT, socket.send(frame)).await {
+enum WriterItem {
+    Frame(Message),
+    StartCredit(String),
+    Snapshot {
+        gen: u64,
+        status: Option<&'static str>,
+        grid: Option<String>,
+        snap: Snap,
+    },
+}
+
+async fn send_sink<S>(sink: &mut S, frame: Message) -> std::result::Result<(), ()>
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    match tokio::time::timeout(SEND_TIMEOUT, sink.send(frame)).await {
         Ok(Ok(())) => Ok(()),
         _ => Err(()),
+    }
+}
+
+/// One live-output frame on its way to the writer: the snapshot generation it
+/// was queued under and whether its bytes were charged to a credit window.
+struct OutFrame {
+    gen: u64,
+    bytes: Bytes,
+    credited: bool,
+}
+
+/// Credited bytes the writer threw away (a snapshot superseded them) and so
+/// never reached the client. The client acks only what it receives, so the
+/// socket loop must hand these back to its [`CreditGate`] or the window leaks
+/// a little per resync until the viewer freezes (R2 P0). `notify` wakes the
+/// loop: once the client is idle no ack would ever arrive to do it.
+#[derive(Default)]
+struct CreditRefund {
+    bytes: std::sync::atomic::AtomicU64,
+    notify: tokio::sync::Notify,
+}
+
+impl CreditRefund {
+    fn add(&self, n: u64) {
+        self.bytes.fetch_add(n, Ordering::AcqRel);
+        self.notify.notify_one();
+    }
+
+    fn take(&self) -> u64 {
+        self.bytes.swap(0, Ordering::AcqRel)
+    }
+}
+
+async fn run_ws_writer<S>(
+    mut sink: S,
+    mut ctrl_rx: mpsc::Receiver<WriterItem>,
+    mut out_rx: mpsc::Receiver<OutFrame>,
+    refund: Arc<CreditRefund>,
+) where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    let mut min_gen = 0u64;
+    let mut pending = None;
+    'writer: loop {
+        tokio::select! {
+            biased;
+            item = ctrl_rx.recv() => match item {
+                Some(WriterItem::Frame(msg)) => {
+                    let closing = matches!(msg, Message::Close(_));
+                    if send_sink(&mut sink, msg).await.is_err() || closing {
+                        break;
+                    }
+                }
+                Some(WriterItem::StartCredit(grant)) => {
+                    // The grant is the byte-counting boundary on the wire.
+                    // Flush queued legacy frames before the client starts
+                    // acknowledging bytes, retaining the first credited one.
+                    while let Ok(frame) = out_rx.try_recv() {
+                        if frame.credited {
+                            pending = Some(frame);
+                            break;
+                        }
+                        if frame.gen >= min_gen
+                            && send_sink(&mut sink, Message::Binary(frame.bytes)).await.is_err()
+                        {
+                            break 'writer;
+                        }
+                    }
+                    if send_sink(&mut sink, Message::Text(grant.into())).await.is_err() {
+                        break;
+                    }
+                }
+                Some(WriterItem::Snapshot { gen, status, grid, snap }) => {
+                    min_gen = min_gen.max(gen);
+                    if let Some(st) = status {
+                        if send_sink(&mut sink, Message::Text(st.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    if let Some(g) = grid {
+                        if send_sink(&mut sink, Message::Text(g.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    if snap.send_to_sink(&mut sink).await.is_err() {
+                        break;
+                    }
+                }
+                None => break,
+            },
+            chunk = async {
+                match pending.take() {
+                    Some(frame) => Some(frame),
+                    None => out_rx.recv().await,
+                }
+            } => match chunk {
+                Some(OutFrame { gen, bytes, credited }) => {
+                    if gen < min_gen {
+                        if credited {
+                            refund.add(bytes.len() as u64);
+                        }
+                        continue;
+                    }
+                    if send_sink(&mut sink, Message::Binary(bytes)).await.is_err() {
+                        break;
+                    }
+                }
+                None => break,
+            },
+        }
     }
 }
 
@@ -96,10 +221,10 @@ const REAUTH_SLOW: Duration = Duration::from_millis(100);
 /// write runs on the PTY's writer thread; this task only awaits its delivery).
 const INPUT_SLOW: Duration = Duration::from_millis(20);
 
-/// How often a viewer whose process is gone looks for a respawned one (a chat
-/// send, a channel follow-up, a workflow step or a restart from another client
-/// can bring the session back while this tab stays open). Only armed while
-/// the viewer has no live process; the check is one in-memory map lookup.
+/// How often a viewer whose process is gone polls as a fallback when no
+/// spawn notification arrived (kept unused in normal operation now that
+/// `spawn_watch` wakes exited viewers on respawn).
+#[allow(dead_code)]
 const REVIVE_POLL: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
@@ -356,22 +481,28 @@ impl Snap {
         format!(r#"{{"type":"scrollback","epoch":{epoch},"binary":true,"len":{len}}}"#)
     }
 
-    /// Send it. Header and payload go out back to back from the socket's own
-    /// loop, so no live output can land between them. `Err` = socket gone.
-    async fn send(self, socket: &mut WebSocket) -> std::result::Result<(), ()> {
+    /// Send it into a split WebSocket sink. Header and payload go out back to
+    /// back so no live output can land between them. `Err` = socket gone.
+    async fn send_to_sink<S>(self, sink: &mut S) -> std::result::Result<(), ()>
+    where
+        S: futures_util::Sink<Message> + Unpin,
+    {
         match self {
-            Snap::Json(frame) => send_frame(socket, Message::Text(frame.into())).await,
+            Snap::Json(frame) => send_sink(sink, Message::Text(frame.into())).await,
             Snap::Binary { data, epoch } => {
                 let header = Self::header(data.len(), epoch);
-                if send_frame(socket, Message::Text(header.into()))
-                    .await
-                    .is_err()
-                {
+                if send_sink(sink, Message::Text(header.into())).await.is_err() {
                     return Err(());
                 }
-                send_frame(socket, Message::Binary(data)).await
+                send_sink(sink, Message::Binary(data)).await
             }
         }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    async fn send(self, socket: &mut WebSocket) -> std::result::Result<(), ()> {
+        self.send_to_sink(socket).await
     }
 
     /// The JSON form (tests that inspect a reply built without the capability).
@@ -389,29 +520,32 @@ impl Snap {
 /// on the blocking pool; a tiled overview attaching 15 terminals at once must
 /// not turn that into 15 concurrent copies.
 const SNAPSHOT_CONCURRENCY: usize = 4;
-static SNAPSHOT_PERMITS: LazyLock<Semaphore> =
-    LazyLock::new(|| Semaphore::new(SNAPSHOT_CONCURRENCY));
+static SNAPSHOT_PERMITS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(SNAPSHOT_CONCURRENCY)));
 
 /// Concurrent scrollback searches allowed across all terminal sockets.
 /// Separate from [`SNAPSHOT_PERMITS`] so search traffic never starves
 /// reconnect snapshots (and vice versa).
 const SEARCH_CONCURRENCY: usize = 4;
-static SEARCH_PERMITS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(SEARCH_CONCURRENCY));
+static SEARCH_PERMITS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(SEARCH_CONCURRENCY)));
 
 /// Run scrollback search off the async worker under its own bounded semaphore,
-/// capturing the zero-copy chunk snapshot AFTER acquiring the permit so queued
-/// searches do not pin stale ring chunks in memory.
+/// moving the owned permit into the blocking task and respecting cancellation
+/// between chunks so superseded searches never keep running past the cap.
 async fn search_scrollback(
     handle: Arc<PtyHandle>,
     query: String,
     opts: otto_pty::ring::SearchOptions,
+    cancel: Arc<AtomicBool>,
 ) -> Vec<(usize, String)> {
-    let Ok(_permit) = SEARCH_PERMITS.acquire().await else {
+    let Ok(permit) = Arc::clone(&SEARCH_PERMITS).acquire_owned().await else {
         return Vec::new();
     };
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let snapshot = handle.search_snapshot();
-        snapshot.search_opts(&query, MAX_SEARCH_RESULTS, opts)
+        snapshot.search_opts_cancellable(&query, MAX_SEARCH_RESULTS, opts, &cancel)
     })
     .await
     .unwrap_or_default()
@@ -419,8 +553,26 @@ async fn search_scrollback(
 
 /// Poll the active per-connection search task when one is in flight.
 async fn next_search(
-    task: &mut Option<tokio::task::JoinHandle<String>>,
+    task: &mut Option<(Arc<AtomicBool>, tokio::task::JoinHandle<String>)>,
 ) -> std::result::Result<String, tokio::task::JoinError> {
+    match task.as_mut() {
+        Some((_, handle)) => handle.await,
+        None => std::future::pending().await,
+    }
+}
+
+struct BuiltSnapshot {
+    snap: Snap,
+    output: Option<broadcast::Receiver<Bytes>>,
+    status: Option<&'static str>,
+    grid_force: bool,
+    new_handle: Option<Arc<PtyHandle>>,
+    new_exit: Option<watch::Receiver<Option<i32>>>,
+}
+
+async fn next_snapshot_task(
+    task: &mut Option<tokio::task::JoinHandle<BuiltSnapshot>>,
+) -> std::result::Result<BuiltSnapshot, tokio::task::JoinError> {
     match task.as_mut() {
         Some(handle) => handle.await,
         None => std::future::pending().await,
@@ -428,13 +580,16 @@ async fn next_search(
 }
 
 /// Run snapshot work on the blocking pool, bounded by [`SNAPSHOT_PERMITS`].
-/// Formatting walks every retained cell (4000 rows × cols) and the frame is
-/// base64 of 1–2 MB: tens of ms of CPU that used to run on the socket's async
-/// worker — and with the emulator lock held, stalling that session's PTY
-/// reader too. `None` only if the job panicked.
+/// Moves the owned permit into the blocking job so aborted tasks cannot free
+/// their permit early while still formatting. `None` only if the job panicked.
 async fn off_worker<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-    let _permit = SNAPSHOT_PERMITS.acquire().await.ok();
-    tokio::task::spawn_blocking(job).await.ok()
+    let permit = Arc::clone(&SNAPSHOT_PERMITS).acquire_owned().await.ok();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        job()
+    })
+    .await
+    .ok()
 }
 
 /// A `(snapshot bytes, epoch, subscription)` source for [`resync_frame`]: the
@@ -446,19 +601,9 @@ type Capture = (Vec<u8>, u64, broadcast::Receiver<Bytes>);
 fn pty_capture(h: &Arc<PtyHandle>, lines: usize) -> impl FnOnce() -> Capture + Send + 'static {
     let h = Arc::clone(h);
     move || {
-        let (screen, output) = h.capture_and_subscribe();
+        let (screen, output) = h.capture_and_subscribe_lines(lines);
         (screen.format(lines), h.spawn_seq(), output)
     }
-}
-
-/// A `scrollback` reply built off the async worker, for a viewer with no live
-/// subscription to swap (normally [`resync_frame`] answers `scrollback`).
-async fn snapshot_frame(h: &Arc<PtyHandle>, lines: usize, binary: bool) -> Snap {
-    let h = Arc::clone(h);
-    let epoch = h.spawn_seq();
-    off_worker(move || Snap::build(h.snapshot_with_history(lines), epoch, binary))
-        .await
-        .unwrap_or_else(|| Snap::build(Vec::new(), epoch, false))
 }
 
 /// Replace this viewer's backlog with a fresh full snapshot. The capture
@@ -469,6 +614,7 @@ async fn snapshot_frame(h: &Arc<PtyHandle>, lines: usize, binary: bool) -> Snap 
 /// never double-applied, and (unlike the old drain → snapshot → drain) never
 /// lost when parsed just after the snapshot released the lock. Copying,
 /// formatting and encoding run on the blocking pool ([`off_worker`]).
+#[cfg(test)]
 async fn resync_frame(
     rx: &mut broadcast::Receiver<Bytes>,
     capture: impl FnOnce() -> Capture + Send + 'static,
@@ -496,6 +642,8 @@ async fn resync_frame(
 /// Flow-control resume: when output was held back while paused, the
 /// resync snapshot to send; `None` when nothing was skipped (the stream just
 /// continues — no rebuild, no flicker).
+#[cfg(test)]
+#[allow(dead_code)]
 async fn resume_frame(
     rx: &mut broadcast::Receiver<Bytes>,
     capture: impl FnOnce() -> Capture + Send + 'static,
@@ -511,6 +659,8 @@ async fn resume_frame(
 /// Client `resync`: open the flow gate (the backlog it guarded was dropped
 /// client-side) and replace this viewer's queued output with one snapshot.
 /// Always answers — the client already discarded bytes and relies on it.
+#[cfg(test)]
+#[allow(dead_code)]
 async fn client_resync_frame(
     flow: &mut FlowGate,
     rx: &mut broadcast::Receiver<Bytes>,
@@ -684,6 +834,17 @@ impl CreditGate {
         step
     }
 
+    /// `n` credited bytes will never reach the client (the writer dropped
+    /// them, or they never made it into its queue): un-charge them, then
+    /// carry on as for an ack — the window may have just reopened.
+    pub fn refund(&mut self, n: u64, now: tokio::time::Instant) -> CreditStep {
+        // Never below what the client acked: it only acks delivered bytes.
+        self.sent -= n.min(self.unacked());
+        let step = self.reopen();
+        self.track_stall(now);
+        step
+    }
+
     /// The user typed while this viewer is more than a window behind: they
     /// want the present, not the held backlog (the server-side twin of the
     /// client's `resync` on input). The held output becomes a snapshot.
@@ -736,23 +897,34 @@ impl CreditGate {
 /// Carry out a [`CreditStep`] on the socket. `Err` = the socket is gone.
 async fn apply_credit_step(
     step: CreditStep,
-    socket: &mut WebSocket,
-    out_rx: &mut Option<broadcast::Receiver<Bytes>>,
-    handle: Option<&Arc<PtyHandle>>,
-    history: usize,
-    binary: bool,
+    conn: &mut TerminalConn,
 ) -> std::result::Result<(), ()> {
     match step {
         CreditStep::Idle => Ok(()),
-        CreditStep::Send(bytes) => send_frame(socket, Message::Binary(bytes)).await,
+        CreditStep::Send(bytes) => match conn.out_tx.try_send(OutFrame {
+            gen: conn.snap_gen,
+            bytes,
+            credited: conn.credit.is_some(),
+        }) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(frame)) => {
+                // Charged but never queued: hand the credit back (the
+                // snapshot below supersedes these bytes for the client).
+                if frame.credited {
+                    conn.refund.add(frame.bytes.len() as u64);
+                }
+                if let Some(h) = conn.handle.as_ref().cloned() {
+                    conn.start_snapshot_with_handle(h, conn.history, false, None);
+                }
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(()),
+        },
         CreditStep::Resync => {
-            let (Some(rx), Some(h)) = (out_rx.as_mut(), handle) else {
-                return Ok(());
-            };
-            resync_frame(rx, pty_capture(h, history), binary)
-                .await
-                .send(socket)
-                .await
+            if let Some(h) = conn.handle.as_ref().cloned() {
+                conn.start_snapshot_with_handle(h, conn.history, false, None);
+            }
+            Ok(())
         }
     }
 }
@@ -1251,62 +1423,32 @@ async fn next_exit(rx: &mut Option<watch::Receiver<Option<i32>>>) -> i32 {
     }
 }
 
-/// Point a terminal viewer at the session's CURRENT live PTY when that is not
-/// the one it is showing — its process exited and something respawned the
-/// session. Resubscribes to the new output/exit streams, then pushes a
-/// `status` frame and a full `scrollback` snapshot (new `epoch`) so the client
-/// drops its exited state and rebuilds from the new process. Without this a
-/// tab left open across an exit stayed on the dead screen while its
-/// keystrokes (routed by session id) went, unseen, into the new process.
-///
-/// `Ok(true)` = swapped, `Ok(false)` = nothing newer is live, `Err(())` = the
-/// socket is gone.
-#[allow(clippy::too_many_arguments)]
-async fn revive_viewer(
+/// Wait for the next spawn watch tick on an exited session.
+async fn next_spawn(rx: &mut watch::Receiver<u64>) {
+    if rx.changed().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Swap a terminal viewer onto the session's CURRENT live PTY when its old
+/// process exited and another caller respawned it. Swaps `handle`/`exit_rx`
+/// immediately and schedules the atomic snapshot off-loop so the socket keeps
+/// reading input/acks without stalling.
+fn start_revive(
     ctx: &dyn SessionsCtx,
     session_id: &Id,
-    socket: &mut WebSocket,
     handle: &mut Option<Arc<PtyHandle>>,
     out_rx: &mut Option<broadcast::Receiver<Bytes>>,
     exit_rx: &mut Option<watch::Receiver<Option<i32>>>,
-    history: usize,
-    binary: bool,
-) -> std::result::Result<bool, ()> {
-    let Some(fresh) = ctx.manager().live_handle(session_id) else {
-        return Ok(false);
-    };
+) -> Option<Arc<PtyHandle>> {
+    let fresh = ctx.manager().live_handle(session_id)?;
     if handle.as_ref().is_some_and(|old| Arc::ptr_eq(old, &fresh)) {
-        return Ok(false);
+        return None;
     }
-    // Snapshot + subscription in one emulator lock (exact hand-over, see
-    // `resync_frame`), built off the async worker. `epoch` = PTY spawn
-    // counter: the client resets its local buffer when it changes (see the
-    // Scrollback arm).
-    let capture = pty_capture(&fresh, history);
-    let (frame, output) = match off_worker(move || {
-        let (data, epoch, output) = capture();
-        (Snap::build(data, epoch, binary), output)
-    })
-    .await
-    {
-        Some(built) => built,
-        None => (
-            Snap::build(Vec::new(), fresh.spawn_seq(), false),
-            fresh.subscribe(),
-        ),
-    };
-    *out_rx = Some(output);
     *exit_rx = Some(fresh.on_exit());
-    let status = r#"{"type":"status","status":"running"}"#;
-    if send_frame(socket, Message::Text(status.into()))
-        .await
-        .is_err()
-    {
-        return Err(());
-    }
-    frame.send(socket).await?;
-    *handle = Some(fresh);
-    Ok(true)
+    *out_rx = None;
+    *handle = Some(Arc::clone(&fresh));
+    Some(fresh)
 }
 
 /// Await the next capability verdict from the off-loop re-auth task.
@@ -1655,7 +1797,17 @@ impl DeferredInput {
         if bytes.is_empty() {
             return;
         }
-        let job = InputQueue::job(bytes, user, prev_owner);
+        if bytes.len() <= INPUT_COALESCE_BYTES {
+            self.push_job(q, InputQueue::job(bytes, user, prev_owner));
+            return;
+        }
+        for (idx, chunk) in bytes.chunks(INPUT_COALESCE_BYTES).enumerate() {
+            let owner = if idx == 0 { prev_owner } else { None };
+            self.push_job(q, InputQueue::job(chunk.to_vec(), user, owner));
+        }
+    }
+
+    fn push_job(&mut self, q: &InputQueue, job: InputJob) {
         let job = if self.jobs.is_empty() {
             match q.try_queue(job) {
                 Ok(()) => return,
@@ -1816,7 +1968,12 @@ fn spawn_input_writer(
 /// handled by one method here. Every method answers `Err(())` when the socket
 /// must close (a failed send) and `Ok(())` to keep the loop running.
 struct TerminalConn {
-    socket: WebSocket,
+    ctrl_tx: mpsc::Sender<WriterItem>,
+    out_tx: mpsc::Sender<OutFrame>,
+    /// Credited bytes dropped before delivery (see [`CreditRefund`]).
+    refund: Arc<CreditRefund>,
+    snap_gen: u64,
+    snap_task: Option<tokio::task::JoinHandle<BuiltSnapshot>>,
     ctx: Arc<dyn SessionsCtx>,
     session_id: Id,
     /// This connection's id for the size-authority policy.
@@ -1851,18 +2008,36 @@ struct TerminalConn {
     deferred: DeferredInput,
     /// In-flight off-loop scrollback search (at most one per socket; superseded
     /// searches are aborted so typing in the find bar never stalls terminal I/O).
-    search_task: Option<tokio::task::JoinHandle<String>>,
+    search_task: Option<(Arc<AtomicBool>, tokio::task::JoinHandle<String>)>,
 }
 
 impl Drop for TerminalConn {
     fn drop(&mut self) {
-        if let Some(task) = self.search_task.take() {
+        if let Some((cancel, task)) = self.search_task.take() {
+            cancel.store(true, Ordering::Relaxed);
+            task.abort();
+        }
+        if let Some(task) = self.snap_task.take() {
             task.abort();
         }
     }
 }
 
 impl TerminalConn {
+    /// Hand credited bytes the writer dropped back to the gate (see
+    /// [`CreditRefund`]) and act on whatever that reopens.
+    async fn apply_refund(&mut self) -> std::result::Result<(), ()> {
+        let n = self.refund.take();
+        let Some(c) = self.credit.as_mut() else {
+            return Ok(());
+        };
+        if n == 0 {
+            return Ok(());
+        }
+        let step = c.refund(n, tokio::time::Instant::now());
+        apply_credit_step(step, self).await
+    }
+
     /// Output held for credit is already in the snapshot just sent.
     fn superseded(&mut self) {
         if let Some(c) = self.credit.as_mut() {
@@ -1870,41 +2045,105 @@ impl TerminalConn {
         }
     }
 
-    async fn send_text(&mut self, frame: String) -> std::result::Result<(), ()> {
-        send_frame(&mut self.socket, Message::Text(frame.into())).await
+    async fn send_ctrl(&mut self, item: WriterItem) -> std::result::Result<(), ()> {
+        self.ctrl_tx.send(item).await.map_err(|_| ())
     }
 
-    /// [`revive_viewer`] on this connection's state; `Ok(true)` = swapped onto
-    /// a fresh process (held credit output is superseded by its snapshot).
-    async fn revive(&mut self) -> std::result::Result<bool, ()> {
-        let revived = revive_viewer(
+    async fn send_text(&mut self, frame: String) -> std::result::Result<(), ()> {
+        self.send_ctrl(WriterItem::Frame(Message::Text(frame.into())))
+            .await
+    }
+
+    fn start_snapshot_with_handle(
+        &mut self,
+        h: Arc<PtyHandle>,
+        lines: usize,
+        grid_force: bool,
+        status: Option<&'static str>,
+    ) {
+        if let Some(prev) = self.snap_task.take() {
+            prev.abort();
+        }
+        let binary = self.binary_snapshots;
+        let capture = pty_capture(&h, lines);
+        self.snap_task = Some(tokio::spawn(async move {
+            let built = off_worker(move || {
+                let (data, epoch, output) = capture();
+                (Snap::build(data, epoch, binary), output)
+            })
+            .await;
+            match built {
+                Some((snap, output)) => BuiltSnapshot {
+                    snap,
+                    output: Some(output),
+                    status,
+                    grid_force,
+                    new_handle: None,
+                    new_exit: None,
+                },
+                None => BuiltSnapshot {
+                    snap: Snap::build(Vec::new(), h.spawn_seq(), false),
+                    output: Some(h.subscribe()),
+                    status,
+                    grid_force,
+                    new_handle: None,
+                    new_exit: None,
+                },
+            }
+        }));
+    }
+
+    async fn finish_snapshot(&mut self, built: BuiltSnapshot) -> std::result::Result<(), ()> {
+        if let Some(h) = built.new_handle {
+            self.handle = Some(h);
+        }
+        if let Some(ex) = built.new_exit {
+            self.exit_rx = Some(ex);
+        }
+        if let Some(output) = built.output {
+            self.out_rx = Some(output);
+        }
+        self.snap_gen = self.snap_gen.wrapping_add(1);
+        let grid = take_grid_frame(&mut self.grid_rx, self.conn_id, built.grid_force);
+        self.send_ctrl(WriterItem::Snapshot {
+            gen: self.snap_gen,
+            status: built.status,
+            grid,
+            snap: built.snap,
+        })
+        .await?;
+        self.superseded();
+        Ok(())
+    }
+
+    /// Swap onto a respawned process immediately and schedule its snapshot off-loop.
+    fn revive(&mut self) -> bool {
+        let Some(fresh) = start_revive(
             self.ctx.as_ref(),
             &self.session_id,
-            &mut self.socket,
             &mut self.handle,
             &mut self.out_rx,
             &mut self.exit_rx,
+        ) else {
+            return false;
+        };
+        self.start_snapshot_with_handle(
+            fresh,
             self.history,
-            self.binary_snapshots,
-        )
-        .await?;
-        if revived {
-            self.superseded();
-        }
-        Ok(revived)
+            false,
+            Some(r#"{"type":"status","status":"running"}"#),
+        );
+        true
     }
 
-    /// Resume the paused stream: held-back output becomes one snapshot.
-    async fn send_resume_snapshot(&mut self) -> std::result::Result<(), ()> {
+    /// Resume the paused stream: held-back output becomes one snapshot off-loop.
+    fn send_resume_snapshot(&mut self) {
         if let (Some(rx), Some(h)) = (self.out_rx.as_mut(), self.handle.as_ref()) {
-            if let Some(frame) =
-                resume_frame(rx, pty_capture(h, self.history), self.binary_snapshots).await
-            {
-                frame.send(&mut self.socket).await?;
-                self.superseded();
+            if drain_backlog(rx) {
+                let h = Arc::clone(h);
+                self.start_snapshot_with_handle(h, self.history, false, None);
             }
         }
-        Ok(())
     }
 
     /// Resize to the client's grid when this viewer holds size authority.
@@ -1947,7 +2186,7 @@ impl TerminalConn {
             }
             ClientFrame::Resume => {
                 if self.flow.resume() {
-                    self.send_resume_snapshot().await?;
+                    self.send_resume_snapshot();
                 }
                 Ok(())
             }
@@ -1956,24 +2195,19 @@ impl TerminalConn {
                 window,
                 binary_snapshots,
             } => {
-                self.binary_snapshots = binary_snapshots;
-                let gate = CreditGate::new(window);
-                self.send_text(gate.grant_frame()).await?;
-                self.credit = Some(gate);
+                if self.credit.is_none() {
+                    self.binary_snapshots = binary_snapshots;
+                    let gate = CreditGate::new(window);
+                    self.send_ctrl(WriterItem::StartCredit(gate.grant_frame()))
+                        .await?;
+                    self.credit = Some(gate);
+                }
                 Ok(())
             }
             ClientFrame::Ack { bytes } => {
                 if let Some(c) = self.credit.as_mut() {
                     let step = c.ack(bytes, tokio::time::Instant::now());
-                    apply_credit_step(
-                        step,
-                        &mut self.socket,
-                        &mut self.out_rx,
-                        self.handle.as_ref(),
-                        self.history,
-                        self.binary_snapshots,
-                    )
-                    .await?;
+                    apply_credit_step(step, self).await?;
                 }
                 Ok(())
             }
@@ -2013,7 +2247,7 @@ impl TerminalConn {
         // sees where the keystroke lands); with nothing live, `input` fails
         // and the notice below says so.
         if self.exit_rx.is_none() {
-            self.revive().await?;
+            self.revive();
         }
         // A view-only viewer typed into a dormant session: this keystroke is
         // the explicit "resume". Wake it and move onto the new process; the
@@ -2023,7 +2257,7 @@ impl TerminalConn {
         if wakes_on_input(self.view_only, user, self.exit_rx.is_some()) {
             match self.ctx.manager().ensure_live(&self.session_id).await {
                 Ok(()) => {
-                    if self.revive().await? {
+                    if self.revive() {
                         self.warned_input = false;
                         return Ok(());
                     }
@@ -2144,19 +2378,11 @@ impl TerminalConn {
         let want = requested_history(lines);
         self.history = want;
         self.resize_if_owner(cols, rows).await;
-        send_grid(&mut self.grid_rx, &mut self.socket, self.conn_id, false).await?;
-        if let (Some(rx), Some(h)) = (self.out_rx.as_mut(), self.handle.as_ref()) {
-            let frame = client_resync_frame(
-                &mut self.flow,
-                rx,
-                pty_capture(h, want),
-                self.binary_snapshots,
-            )
-            .await;
-            frame.send(&mut self.socket).await?;
-            self.superseded();
-        } else {
-            self.flow.resume();
+        self.flow.resume();
+        if let Some(h) = self.handle.as_ref().cloned() {
+            self.start_snapshot_with_handle(h, want, false, None);
+        } else if let Some(grid) = take_grid_frame(&mut self.grid_rx, self.conn_id, false) {
+            self.send_text(grid).await?;
         }
         Ok(())
     }
@@ -2167,42 +2393,23 @@ impl TerminalConn {
         cols: Option<u16>,
         rows: Option<u16>,
     ) -> std::result::Result<(), ()> {
-        // Reproduce the live screen as one coherent frame (what tmux does on
-        // attach) PRECEDED by up to `lines` rows of scrollback history, so
-        // reconnecting restores history above the viewport instead of losing
-        // it. A `lines` of 0 falls back to the full retained depth.
         let want = requested_history(lines);
         self.history = want;
-        // Attach-with-grid (perf 01 F1): reflow to the client's grid FIRST, so
-        // this one snapshot is already at its width (same size-authority rules
-        // as `resize`; a same-size grid is a no-op end to end).
         self.resize_if_owner(cols, rows).await;
-        // `epoch` = PTY spawn counter. When the process was respawned since
-        // the client's last attach (suspend → resume, restart, daemon restart)
-        // the client's local scrollback belongs to the DEAD process — it
-        // resets and rebuilds from this snapshot instead of appending the
-        // fresh screen under stale (possibly narrow-painted) history. Omitted
-        // (0) when no live handle exists. Built off the async worker
-        // (r3-06-02).
-        //
-        // Like `resync`, the snapshot and a NEW subscription are taken under
-        // one emulator lock and swapped in for `out_rx`: every chunk already
-        // queued on the old receiver is in the snapshot, so streaming it after
-        // the snapshot double-applied output (duplicated lines on every
-        // attach/reattach).
-        let frame = match (self.out_rx.as_mut(), self.handle.as_ref()) {
-            (Some(rx), Some(h)) => {
-                resync_frame(rx, pty_capture(h, want), self.binary_snapshots).await
-            }
-            (None, Some(h)) => snapshot_frame(h, want, self.binary_snapshots).await,
-            (_, None) => Snap::build(Vec::new(), 0, false),
-        };
-        // The grid this snapshot is at goes out FIRST.
-        send_grid(&mut self.grid_rx, &mut self.socket, self.conn_id, false).await?;
-        // Sent inline, i.e. before any subsequent live bytes.
-        frame.send(&mut self.socket).await?;
-        // Output held for credit is already in this snapshot.
-        self.superseded();
+        if let Some(h) = self.handle.as_ref().cloned() {
+            self.start_snapshot_with_handle(h, want, false, None);
+        } else {
+            self.snap_gen = self.snap_gen.wrapping_add(1);
+            let grid = take_grid_frame(&mut self.grid_rx, self.conn_id, false);
+            self.send_ctrl(WriterItem::Snapshot {
+                gen: self.snap_gen,
+                status: None,
+                grid,
+                snap: Snap::build(Vec::new(), 0, false),
+            })
+            .await?;
+            self.superseded();
+        }
         Ok(())
     }
 
@@ -2213,7 +2420,8 @@ impl TerminalConn {
         regex: bool,
     ) -> std::result::Result<(), ()> {
         // Cancel any superseded search still running for this socket.
-        if let Some(prev) = self.search_task.take() {
+        if let Some((prev_cancel, prev)) = self.search_task.take() {
+            prev_cancel.store(true, Ordering::Relaxed);
             prev.abort();
         }
         // Server-side search: grep the ring buffer (survives WS reconnects,
@@ -2234,16 +2442,19 @@ impl TerminalConn {
         };
         // Run off the WS select! loop under its own bounded semaphore so live
         // terminal I/O (output, keystrokes, acks, pings) stays responsive.
-        self.search_task = Some(tokio::spawn(async move {
-            let matches = search_scrollback(handle, query.clone(), opts).await;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let task_cancel = Arc::clone(&cancel);
+        let task = tokio::spawn(async move {
+            let matches = search_scrollback(handle, query.clone(), opts, task_cancel).await;
             search_result_frame(&query, matches)
-        }));
+        });
+        self.search_task = Some((cancel, task));
         Ok(())
     }
 }
 
 async fn serve_terminal(
-    mut socket: WebSocket,
+    socket: WebSocket,
     ctx: Arc<dyn SessionsCtx>,
     session_id: Id,
     session: otto_core::domain::Session,
@@ -2260,6 +2471,12 @@ async fn serve_terminal(
     // session's PTY size; resizes from passive viewers (tiles, previews, an
     // idle phone tab) are ignored while a typing owner is attached.
     let conn_id = _attach.conn_id();
+
+    let (sink, mut stream) = socket.split();
+    let (ctrl_tx, ctrl_rx) = mpsc::channel::<WriterItem>(WS_CTRL_QUEUE_CAP);
+    let (out_tx, out_rx_writer) = mpsc::channel::<OutFrame>(WS_OUT_QUEUE_CAP);
+    let refund = Arc::new(CreditRefund::default());
+    let writer = tokio::spawn(run_ws_writer(sink, ctrl_rx, out_rx_writer, refund.clone()));
 
     // Auto-resume: if the session is an exited-but-resumable agent session,
     // spawn it now so the reconnect yields a live terminal instead of a black
@@ -2296,7 +2513,8 @@ async fn serve_terminal(
         r#"{{"type":"status","status":"{}"}}"#,
         current_status.as_str()
     );
-    if send_frame(&mut socket, Message::Text(status_frame.into()))
+    if ctrl_tx
+        .send(WriterItem::Frame(Message::Text(status_frame.into())))
         .await
         .is_err()
     {
@@ -2306,13 +2524,21 @@ async fn serve_terminal(
     // The PTY grid + who sizes it (`grid` frames): sent now and on every
     // change, so this viewer knows when it is drawing another grid's output.
     let mut grid_rx = Some(ctx.manager().grid_watch(&session_id));
-    if send_grid(&mut grid_rx, &mut socket, conn_id, true)
-        .await
-        .is_err()
-    {
-        return;
+    if let Some(grid) = take_grid_frame(&mut grid_rx, conn_id, true) {
+        if ctrl_tx
+            .send(WriterItem::Frame(Message::Text(grid.into())))
+            .await
+            .is_err()
+        {
+            return;
+        }
     }
 
+    // Subscribe to respawns BEFORE capturing the handle: a respawn landing
+    // between the two then stays pending on `spawn_rx` (and revives this
+    // socket once the captured handle exits) instead of being marked seen.
+    let mut spawn_rx = ctx.manager().spawn_watch(&session_id);
+    spawn_rx.borrow_and_update();
     let handle: Option<Arc<PtyHandle>> = ctx.manager().live_handle(&session_id);
     let out_rx = handle.as_ref().map(|h| h.subscribe());
     let exit_rx = handle.as_ref().map(|h| h.on_exit());
@@ -2325,8 +2551,6 @@ async fn serve_terminal(
     ping.reset(); // skip the immediate first tick
     let mut last_inbound = std::time::Instant::now();
     let mut last_output_sent: Option<std::time::Instant> = None;
-    let mut revive_tick = tokio::time::interval(REVIVE_POLL);
-    revive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // Re-authorization runs OFF this loop (investigation H2): every arm here
     // must stay free of SQLite, or a slow statement elsewhere in the daemon
@@ -2352,7 +2576,11 @@ async fn serve_terminal(
     can_input &= *can_rx.borrow_and_update();
 
     let mut conn = TerminalConn {
-        socket,
+        ctrl_tx,
+        out_tx,
+        refund,
+        snap_gen: 0,
+        snap_task: None,
         ctx,
         session_id,
         conn_id,
@@ -2376,6 +2604,7 @@ async fn serve_terminal(
     };
 
     loop {
+        let writer_full = conn.out_tx.capacity() == 0;
         tokio::select! {
             // Capability / revocation verdict from the re-auth task. `None` =
             // the task returned: access was revoked (or the session row is
@@ -2390,8 +2619,8 @@ async fn serve_terminal(
                     }
                     None => {
                         conn.input_q.revoke();
-                        let _ = send_frame(&mut conn.socket, Message::Close(None)).await;
-                        return;
+                        let _ = conn.send_ctrl(WriterItem::Frame(Message::Close(None))).await;
+                        break;
                     }
                 }
             }
@@ -2410,7 +2639,7 @@ async fn serve_terminal(
                         })
                         .to_string();
                         if conn.send_text(frame).await.is_err() {
-                            return;
+                            break;
                         }
                     }
                     Err(_) => {}
@@ -2423,9 +2652,7 @@ async fn serve_terminal(
             _ = flow_deadline(conn.flow.paused_until), if conn.flow.is_paused() => {
                 conn.flow.resume();
                 tracing::debug!(session = %conn.session_id, "terminal ws flow auto-resume (no resume within {FLOW_AUTO_RESUME:?})");
-                if conn.send_resume_snapshot().await.is_err() {
-                    return;
-                }
+                conn.send_resume_snapshot();
             }
 
             // Credit flow control: the client stopped acknowledging while
@@ -2438,16 +2665,39 @@ async fn serve_terminal(
                 c.forgive();
             }
 
-            // Live PTY output → binary frames. Coalesce rapid bursts into one
-            // frame by draining any immediately-available chunks with try_recv.
-            // Disabled while the client has paused this stream (flow control):
-            // the receiver simply stops reading until resume.
-            chunk = next_output(&mut conn.out_rx), if !conn.flow.is_paused() => {
+            // The writer dropped credited bytes the client will never see:
+            // un-charge them (may reopen the window / release the owed
+            // snapshot — no ack is coming for bytes that were never sent).
+            _ = conn.refund.notify.notified() => {
+                if conn.apply_refund().await.is_err() {
+                    break;
+                }
+            }
+
+            // The writer's output queue was full and now has room: wake so
+            // parked live output flows again (the output branch below is
+            // gated on capacity and nothing else would re-poll it).
+            ready = async { conn.out_tx.reserve().await.is_ok() }, if writer_full => {
+                if !ready {
+                    break; // writer gone: the socket is closed
+                }
+            }
+
+            // Completed off-loop snapshot build → queue header + payload atomically.
+            snap_res = next_snapshot_task(&mut conn.snap_task), if conn.snap_task.is_some() => {
+                conn.snap_task = None;
+                if let Ok(built) = snap_res {
+                    if conn.finish_snapshot(built).await.is_err() {
+                        break;
+                    }
+                }
+            }
+
+            // Live PTY output → bounded writer channel. Paused while a snapshot
+            // is building or the writer's output queue is full (never blocks input).
+            chunk = next_output(&mut conn.out_rx), if !conn.flow.is_paused() && conn.snap_task.is_none() && !writer_full => {
                 match chunk {
                     Ok(first) => {
-                        // Adaptive 4 ms burst coalesce: flushes interactive echoes
-                        // after idle and DEC 2026 sync-end frames immediately, and
-                        // merges streaming chunks up to 64 KiB into one WS frame.
                         let idle_before = last_output_sent
                             .is_none_or(|t| t.elapsed() >= COALESCE_IDLE_GAP);
                         let coalesced = match conn.out_rx.as_mut() {
@@ -2457,43 +2707,26 @@ async fn serve_terminal(
                         last_output_sent = Some(std::time::Instant::now());
                         match coalesced {
                             Ok(out) => {
-                                // Credit mode: send only what the window allows (the
-                                // rest is held, or skipped → one snapshot later).
                                 let step = match conn.credit.as_mut() {
                                     Some(c) => c.push(out, tokio::time::Instant::now()),
                                     None => CreditStep::Send(out),
                                 };
-                                if apply_credit_step(step, &mut conn.socket, &mut conn.out_rx, conn.handle.as_ref(), conn.history, conn.binary_snapshots).await.is_err() {
-                                    return;
+                                if apply_credit_step(step, &mut conn).await.is_err() {
+                                    break;
                                 }
                             }
                             Err(n) => {
                                 tracing::debug!(session = %conn.session_id, "terminal ws lagged by {n} chunks during burst coalesce; resyncing from snapshot");
-                                if let (Some(rx), Some(h)) = (conn.out_rx.as_mut(), conn.handle.as_ref()) {
-                                    let frame = resync_frame(rx, pty_capture(h, conn.history), conn.binary_snapshots).await;
-                                    if frame.send(&mut conn.socket).await.is_err() {
-                                        return;
-                                    }
-                                    conn.superseded();
+                                if let Some(h) = conn.handle.as_ref().cloned() {
+                                    conn.start_snapshot_with_handle(h, conn.history, false, None);
                                 }
                             }
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
-                        // This viewer fell behind the broadcast ring and chunks
-                        // were dropped. Dropped bytes are not just missing text:
-                        // TUI erase/repaint sequences vanish with them, leaving
-                        // stale frames on screen until the user reconnects.
-                        // Recover by discarding the entire backlog (its effects
-                        // are already absorbed by the emulator) and pushing a
-                        // fresh full snapshot; the client rebuilds from it.
                         tracing::debug!(session = %conn.session_id, "terminal ws lagged by {n} chunks; resyncing from snapshot");
-                        if let (Some(rx), Some(h)) = (conn.out_rx.as_mut(), conn.handle.as_ref()) {
-                            let frame = resync_frame(rx, pty_capture(h, conn.history), conn.binary_snapshots).await;
-                            if frame.send(&mut conn.socket).await.is_err() {
-                                return;
-                            }
-                            conn.superseded();
+                        if let Some(h) = conn.handle.as_ref().cloned() {
+                            conn.start_snapshot_with_handle(h, conn.history, false, None);
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => {
@@ -2504,7 +2737,7 @@ async fn serve_terminal(
             // The PTY grid or its owner changed (a resize, a claim, the
             // owner leaving, a respawn) → one `grid` frame.
             changed = next_grid(&mut conn.grid_rx) => match changed {
-                Some(g) if conn.send_text(grid_frame(g, conn.conn_id)).await.is_err() => return,
+                Some(g) if conn.send_text(grid_frame(g, conn.conn_id)).await.is_err() => break,
                 Some(_) => {}
                 None => conn.grid_rx = None,
             },
@@ -2513,7 +2746,7 @@ async fn serve_terminal(
                 conn.exit_rx = None;
                 let frame = format!(r#"{{"type":"exit","code":{code}}}"#);
                 if conn.send_text(frame).await.is_err() {
-                    return;
+                    break;
                 }
             }
             _ = ping.tick() => {
@@ -2523,22 +2756,16 @@ async fn serve_terminal(
                     last_inbound = std::time::Instant::now();
                 } else if inbound_expired(last_inbound.elapsed()) {
                     tracing::debug!(session = %conn.session_id, "terminal ws: no client frame within the liveness deadline — closing");
-                    return;
+                    break;
                 }
-                if send_frame(&mut conn.socket, Message::Ping(Bytes::new())).await.is_err() {
-                    return;
+                if conn.send_ctrl(WriterItem::Frame(Message::Ping(Bytes::new()))).await.is_err() {
+                    break;
                 }
             }
-            // Revival: a viewer attached while the session was dead, or whose
-            // process exited mid-watch, would otherwise stay on that dead
-            // screen even after another client / engine respawned the session.
-            // (It used to wait for the output broadcast to close, which never
-            // happens while this loop holds the dead handle — `exit_rx` is the
-            // reliable "my process is gone" signal.) Armed only while dead.
-            _ = revive_tick.tick(), if conn.exit_rx.is_none() || conn.out_rx.is_none() => {
-                if conn.revive().await.is_err() {
-                    return;
-                }
+            // Revival: woken by `spawn_watch` whenever a live process is
+            // registered for this session (zero 1 s polling across dead tiles).
+            _ = next_spawn(&mut spawn_rx), if conn.exit_rx.is_none() || conn.out_rx.is_none() => {
+                conn.revive();
             }
             // Forced disconnect: the session was terminated (admin terminate or
             // share-link revoke). Tell the client and close cleanly. `Lagged`
@@ -2547,14 +2774,11 @@ async fn serve_terminal(
             _ = next_evict(&mut evict_rx) => {
                 conn.input_q.revoke();
                 let frame = r#"{"type":"terminated"}"#;
-                let _ = conn.send_text(frame.to_string()).await;
-                return;
+                let _ = conn.ctrl_tx.try_send(WriterItem::Frame(Message::Text(frame.into())));
+                break;
             }
             // Deferred input frames (budget full): wait for the writer to free
             // room for the oldest, then queue it and whatever fits behind it.
-            // Every other arm keeps running, including reading client frames
-            // (below) — `ack`s must land or output stalls once credit runs out
-            // (perf3 R6). Only past INPUT_DEFER_BYTES does reading pause.
             _ = InputQueue::reserve(
                 conn.input_q.budget.clone(),
                 conn.deferred.front_cost().unwrap_or(1),
@@ -2567,29 +2791,31 @@ async fn serve_terminal(
                 conn.search_task = None;
                 if let Ok(frame) = res {
                     if conn.send_text(frame).await.is_err() {
-                        return;
+                        break;
                     }
                 }
             }
 
             // Client control frames → [`TerminalConn::on_client_frame`].
-            msg = conn.socket.recv(), if conn.deferred.reading() => {
-                let Some(Ok(msg)) = msg else { return };
+            msg = stream.next(), if conn.deferred.reading() => {
+                let Some(Ok(msg)) = msg else { break };
                 // Any frame (a Pong too) proves the peer is alive.
                 last_inbound = std::time::Instant::now();
                 let Message::Text(text) = msg else {
-                    if matches!(msg, Message::Close(_)) { return; }
+                    if matches!(msg, Message::Close(_)) { break; }
                     continue;
                 };
                 let Ok(frame) = serde_json::from_str::<ClientFrame>(text.as_str()) else {
                     continue;
                 };
                 if conn.on_client_frame(frame).await.is_err() {
-                    return;
+                    break;
                 }
             }
         }
     }
+    drop(conn);
+    let _ = tokio::time::timeout(Duration::from_secs(1), writer).await;
 }
 
 #[cfg(test)]
@@ -3925,6 +4151,83 @@ mod tests {
         assert_eq!(g.acked, 64 * KB, "clamped to what was sent");
         assert_eq!(g.ack(5, now), CreditStep::Idle, "a regression is ignored");
         assert_eq!(g.acked, 64 * KB);
+    }
+
+    /// R2 P0: bytes charged to the window but dropped before delivery (the
+    /// writer discarding a superseded generation, a full writer queue) are
+    /// refunded, so repeated resyncs never leak the window shut. Before the
+    /// fix `unacked` stayed above `window / 4` forever and the owed snapshot
+    /// never went out.
+    #[test]
+    fn credit_refund_of_undelivered_bytes_reopens_the_window() {
+        let now = tokio::time::Instant::now();
+        let mut g = CreditGate::new(64 * KB);
+        // A full window charged; the client only ever receives 16 KB of it
+        // (the rest is discarded by the writer after a snapshot).
+        assert_eq!(sent_len(&g.push(vec![0; 64 * 1024], now)), 64 * 1024);
+        assert_eq!(g.ack(16 * KB, now), CreditStep::Idle);
+        g.forgive(); // stall: owes one snapshot once ≤ window/4 unacked
+        assert_eq!(g.ack(16 * KB, now), CreditStep::Idle, "no ack can help");
+        // The writer reports the 48 KB it threw away → the snapshot is due.
+        assert_eq!(g.refund(48 * KB, now), CreditStep::Resync);
+        assert_eq!(g.unacked(), 0);
+        // …and live output streams again at full window.
+        assert_eq!(sent_len(&g.push(vec![1; 64 * 1024], now)), 64 * 1024);
+        // A refund can never drop below what the client already acked.
+        assert_eq!(g.ack(64 * KB, now), CreditStep::Idle);
+        g.refund(u64::MAX, now);
+        assert_eq!(g.sent, g.acked);
+    }
+
+    /// R2 P0: the writer discards frames of a superseded generation and
+    /// reports exactly the credited ones back (uncredited frames are not
+    /// counted by the client either).
+    #[tokio::test]
+    async fn writer_refunds_credited_frames_it_discards() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<Message>::new()));
+        let sink_seen = seen.clone();
+        let sink = Box::pin(futures_util::sink::unfold((), move |(), m: Message| {
+            let s = sink_seen.clone();
+            async move {
+                s.lock().unwrap().push(m);
+                Ok::<_, std::convert::Infallible>(())
+            }
+        }));
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(4);
+        let (out_tx, out_rx) = mpsc::channel(8);
+        let refund = Arc::new(CreditRefund::default());
+        let frame = |gen, n: usize, credited| OutFrame {
+            gen,
+            bytes: Bytes::from(vec![b'x'; n]),
+            credited,
+        };
+        // Queued before the snapshot (gen 0) — superseded once gen 1 lands.
+        out_tx.send(frame(0, 100, true)).await.unwrap();
+        out_tx.send(frame(0, 7, false)).await.unwrap();
+        ctrl_tx
+            .send(WriterItem::Snapshot {
+                gen: 1,
+                status: None,
+                grid: None,
+                snap: Snap::build(Vec::new(), 1, false),
+            })
+            .await
+            .unwrap();
+        out_tx.send(frame(1, 5, true)).await.unwrap();
+        drop(out_tx);
+        run_ws_writer(sink, ctrl_rx, out_rx, refund.clone()).await;
+        drop(ctrl_tx);
+        assert_eq!(refund.take(), 100, "only the credited, discarded frame");
+        let binaries: Vec<usize> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|m| match m {
+                Message::Binary(b) => Some(b.len()),
+                _ => None,
+            })
+            .collect();
+        assert!(binaries.contains(&5) && !binaries.contains(&100));
     }
 
     /// A stalled client is never sent more than the window: the stall

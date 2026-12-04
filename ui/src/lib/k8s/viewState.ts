@@ -130,3 +130,14 @@ export function resourcesPath(clusterId: string, kind?: string, ns?: string, nam
   if (kind && name !== undefined) p += `/${encodeURIComponent(ns || '-')}/${encodeURIComponent(name)}`;
   return p;
 }
+
+/** Resolve a remembered drawer tab against the current target's available tabs,
+ *  falling back to `'overview'` (or the first available tab) when unavailable. */
+export function resolveDrawerTab(
+  requested: K8sDrawerTab,
+  available: readonly { id: K8sDrawerTab }[],
+): K8sDrawerTab {
+  if (available.some((t) => t.id === requested)) return requested;
+  if (available.some((t) => t.id === 'overview')) return 'overview';
+  return available[0]?.id ?? 'overview';
+}

@@ -45,7 +45,11 @@ pub fn takes_step_slot(node: &WorkflowNode) -> bool {
         | "loop"
         | "check"
         | "canvas"
-        | "git_pr" => true,
+        | "git_pr"
+        | "http_request"
+        | "api_run"
+        | "db_query"
+        | "broker_peek" => true,
         "prepare_context" => node
             .params
             .get("prompt")
@@ -150,6 +154,10 @@ pub struct Scheduler {
     order: Vec<usize>,
     /// Relevant incoming edges per node: (source idx, edge id).
     preds: Vec<Vec<(usize, String)>>,
+    successors: Vec<Vec<usize>>,
+    remaining: Vec<usize>,
+    rank: Vec<usize>,
+    ready: std::collections::BTreeSet<(usize, usize)>,
     slotted: Vec<bool>,
     slot: Vec<Slot>,
     errored: Vec<bool>,
@@ -188,6 +196,7 @@ impl Scheduler {
                 .collect()
         });
         let mut preds: Vec<Vec<(usize, String)>> = vec![Vec::new(); ids.len()];
+        let mut successors = vec![Vec::new(); ids.len()];
         for e in &graph.edges {
             let relevant = init.run_set.is_none_or(|set| set.contains(&e.source))
                 || prior_ran
@@ -201,6 +210,7 @@ impl Scheduler {
                 pos_map.get(e.target.as_str()),
             ) {
                 preds[dst_idx].push((src_idx, e.id.clone()));
+                successors[src_idx].push(dst_idx);
             }
         }
         let state_by_id: HashMap<&str, &NodeRunState> = init
@@ -225,9 +235,20 @@ impl Scheduler {
                     .map(consumes_number)
             })
             .collect();
-        let order_idxs = order
+        let order_idxs: Vec<_> = order
             .iter()
             .filter_map(|id| pos_map.get(id.as_str()).copied())
+            .collect();
+        let mut rank = vec![usize::MAX; ids.len()];
+        let remaining: Vec<_> = preds.iter().map(Vec::len).collect();
+        for (position, &idx) in order_idxs.iter().enumerate() {
+            rank[idx] = position;
+        }
+        let ready = order_idxs
+            .iter()
+            .copied()
+            .filter(|&idx| remaining[idx] == 0)
+            .map(|idx| (rank[idx], idx))
             .collect();
         let errored = ids.iter().map(|id| init.errored.contains(id)).collect();
         let has_output = ids.iter().map(|id| init.has_output.contains(id)).collect();
@@ -235,6 +256,10 @@ impl Scheduler {
         Self {
             order: order_idxs,
             preds,
+            successors,
+            remaining,
+            rank,
+            ready,
             slotted: graph.nodes.iter().map(takes_step_slot).collect(),
             slot,
             errored,
@@ -296,10 +321,7 @@ impl Scheduler {
                 });
                 continue;
             }
-            if self.preds[idx]
-                .iter()
-                .any(|(s, _)| self.slot[*s] != Slot::Settled)
-            {
+            if self.remaining[idx] != 0 {
                 break;
             }
             let views: Vec<EdgeView> = self.preds[idx]
@@ -331,6 +353,7 @@ impl Scheduler {
                     self.step_counter += 1;
                     let step_no = self.step_counter;
                     if self.slotted[idx] && self.in_use >= self.cap {
+                        self.ready.remove(&(self.rank[idx], idx));
                         self.cursor += 1;
                         out.push(Start::Queue {
                             idx,
@@ -362,7 +385,7 @@ impl Scheduler {
         if self.slot[idx] == Slot::Running && self.slotted[idx] {
             self.in_use -= 1;
         }
-        self.slot[idx] = Slot::Settled;
+        self.set_settled(idx);
         self.errored[idx] |= outcome.errored;
         self.has_output[idx] |= outcome.has_output;
         self.inactive.extend(outcome.inactive_edges);
@@ -389,22 +412,40 @@ impl Scheduler {
             .as_ref()
             .map(|h| h.idx)
             .or_else(|| self.order.get(self.cursor).copied())?;
-        let ready: Vec<usize> = self.order[self.cursor..]
+        let ready: Vec<_> = self
+            .ready
             .iter()
-            .copied()
-            .filter(|&i| i != blocking && self.slot[i] == Slot::Undecided)
-            .filter(|&i| {
-                self.preds[i]
-                    .iter()
-                    .all(|(s, _)| self.slot[*s] == Slot::Settled)
-            })
+            .map(|&(_, idx)| idx)
+            .filter(|&idx| idx != blocking)
             .collect();
         (!ready.is_empty()).then_some((blocking, ready))
     }
 
     fn decide(&mut self, idx: usize, slot: Slot) {
-        self.slot[idx] = slot;
+        self.ready.remove(&(self.rank[idx], idx));
+        if slot == Slot::Settled {
+            self.set_settled(idx);
+        } else {
+            self.slot[idx] = slot;
+        }
         self.cursor += 1;
+    }
+
+    fn set_settled(&mut self, idx: usize) {
+        if self.slot[idx] == Slot::Settled {
+            return;
+        }
+        self.slot[idx] = Slot::Settled;
+        for &next in &self.successors[idx] {
+            self.remaining[next] -= 1;
+            if self.remaining[next] == 0
+                && self.rank[next] >= self.cursor
+                && self.rank[next] != usize::MAX
+                && self.slot[next] == Slot::Undecided
+            {
+                self.ready.insert((self.rank[next], next));
+            }
+        }
     }
 }
 

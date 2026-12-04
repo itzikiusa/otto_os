@@ -14,17 +14,12 @@
   import { toasts } from '../../lib/toast.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { confirmer } from '../../lib/confirm.svelte';
-  import Icon, { type IconName } from '../../lib/components/Icon.svelte';
+  import Icon from '../../lib/components/Icon.svelte';
   import { isTauri, ui } from '../../lib/stores/ui.svelte';
   import type { Anno, Tool } from './annotations';
+  import { COLOR_NAMES, FONTS, PALETTE, SIZE_NAMES, STROKES, TOOLS, countUndoPoints, isCanvasKeyboardContext, isTypingTarget } from './snipToolbar';
   import LoadState from '../../lib/components/LoadState.svelte'; import Skeleton from '../../lib/components/Skeleton.svelte'; import { announceShown } from '../../lib/announce.svelte';
 
-  // Keep toolbar constants inline so `./annotations` (canvas renderer + PNG
-  // export worker wiring) loads dynamically in parallel with the image fetch,
-  // cutting the eager `page:snip` bundle well below budget.
-  const PALETTE = ['#e5484d', '#f76b15', '#ffe629', '#46a758', '#0090ff', '#8e4ec6', '#1c2024', '#ffffff'] as const;
-  const STROKES = [3, 5, 9] as const;
-  const FONTS = [16, 24, 36] as const;
   type AnnoMod = typeof import('./annotations');
   let annoMod: AnnoMod | null = null;
   let annoModPromise: Promise<AnnoMod> | null = null;
@@ -71,10 +66,13 @@
   // Undo/redo: snapshots of the object list (cheap — plain JSON objects).
   // Raw + capped: an hour of editing kept every snapshot forever (S4).
   const UNDO_CAP = 100;
+  const UNDO_POINT_BUDGET = 150_000;
   let undoStack: Anno[][] = $state.raw([]);
   let redoStack: Anno[][] = $state.raw([]);
   function pushUndo(s: Anno[]): void {
-    undoStack = [...undoStack.slice(-(UNDO_CAP - 1)), s];
+    const next = [...undoStack.slice(-(UNDO_CAP - 1)), s];
+    while (next.length > 1 && countUndoPoints(next) > UNDO_POINT_BUDGET) next.shift();
+    undoStack = next;
   }
 
   // Auto-copy machinery.
@@ -83,6 +81,7 @@
   let copyInFlight: Promise<boolean> | null = null;
   let leavePending: Promise<boolean> | null = null;
   let allowClose = false;
+  let deleting = false;
   // Fingerprint of the annotations last saved successfully — an unchanged
   // state is never re-encoded or re-uploaded. Populated once `./annotations` loads.
   let savedHash = '';
@@ -91,6 +90,7 @@
   let drafting: Anno | null = null;
   let dragMode: 'draw' | 'move' | 'resize' | null = null;
   let dragAnno: Anno | null = null;
+  let dragOffset = { x: 0, y: 0 };
   let dragIdx = -1;
   let dragHandle = 0;
   let dragLast = { x: 0, y: 0 };
@@ -128,26 +128,32 @@
     loading = true;
     missing = false;
     loadError = '';
+    let acquiredUrl: string | null = null;
     try {
       // Load the annotation engine in parallel with the image fetch (0 ms wait).
       const modPromise = ensureAnnoMod();
       // Load the previously saved annotated image when present (404 = never
       // annotated yet → fall back to the original capture) so reopening a snip
       // preserves prior annotations instead of overwriting them on next save.
-      let url: string;
       try {
-        url = await authedBlobUrl(`/snips/${encodeURIComponent(snipId)}/annotated`);
+        acquiredUrl = await authedBlobUrl(`/snips/${encodeURIComponent(snipId)}/annotated`);
       } catch (e) {
         if (e instanceof ApiError && e.status === 404) {
-          url = await snipApi.imageUrl(snipId);
+          acquiredUrl = await snipApi.imageUrl(snipId);
         } else {
           throw e;
         }
       }
       await modPromise;
-      if (destroyed) { URL.revokeObjectURL(url); return; }
+      if (destroyed) {
+        URL.revokeObjectURL(acquiredUrl);
+        acquiredUrl = null;
+        return;
+      }
+      const nextUrl = acquiredUrl;
+      acquiredUrl = null;
       if (imageUrl) URL.revokeObjectURL(imageUrl);
-      imageUrl = url;
+      imageUrl = nextUrl;
       const el = new Image();
       el.onload = () => {
         if (destroyed) return;
@@ -160,8 +166,9 @@
         loadError = 'The image couldn’t be decoded. Retry loading the snip.';
         loading = false;
       };
-      el.src = url;
+      el.src = nextUrl;
     } catch (e) {
+      if (acquiredUrl) URL.revokeObjectURL(acquiredUrl);
       if (destroyed) return;
       missing = e instanceof ApiError && e.status === 404;
       loadError = missing ? '' : e instanceof Error ? e.message : 'Couldn’t load the image. Try again.';
@@ -195,6 +202,7 @@
       if (frameQueued) cancelAnimationFrame(frameQueued);
       if (baseLayer) { baseLayer.width = baseLayer.height = 0; baseLayer = null; }
       if (dragBase) { dragBase.width = dragBase.height = 0; dragBase = null; }
+      if (hlMask) { hlMask.width = hlMask.height = 0; hlMask = null; }
       if (copyTimer) { clearTimeout(copyTimer); copyTimer = null; }
       if (imageUrl) URL.revokeObjectURL(imageUrl);
     };
@@ -210,6 +218,9 @@
   let baseLayer: HTMLCanvasElement | null = null;
   let baseFor: Anno[] | null = null;
   let dragBase: HTMLCanvasElement | null = null;
+  let hlMask: HTMLCanvasElement | null = null;
+  let hlDrawnPts = 0;
+  let hlDrawnId = -1;
   let penDrawnPts = 0;
   let penDrawnId = -1;
 
@@ -239,7 +250,7 @@
     if (!canvasEl || !img || !mod) return;
     const { scale, cw, ch } = displayMetrics;
     const resized = canvasEl.width !== cw || canvasEl.height !== ch;
-    if (resized) { canvasEl.width = cw; canvasEl.height = ch; penDrawnPts = 0; penDrawnId = -1; }
+    if (resized) { canvasEl.width = cw; canvasEl.height = ch; penDrawnPts = 0; penDrawnId = -1; hlDrawnPts = 0; hlDrawnId = -1; }
     const ctx = canvasEl.getContext('2d');
     if (!ctx) return;
     const selIdx = findAnnoIndex(selected);
@@ -255,21 +266,54 @@
       : moving
         ? (dragBase = renderCache(dragBase, true, img, annos.filter((a) => a.id !== selected), cw, ch, scale))
         : null;
-    if (drafting && base) {
+    if (drafting?.tool === 'highlight' && base) {
+      if (!hlMask || hlMask.width !== cw || hlMask.height !== ch || hlDrawnId !== drafting.id) {
+        hlMask ??= document.createElement('canvas');
+        hlMask.width = cw;
+        hlMask.height = ch;
+        hlDrawnId = drafting.id;
+        hlDrawnPts = 0;
+      }
+      const hctx = hlMask.getContext('2d');
+      const len = drafting.points?.length ?? 0;
+      if (hctx && len > hlDrawnPts) {
+        mod.drawPathSegment(hctx, drafting, hlDrawnPts, scale, { lineWidth: Math.max(drafting.stroke * 4, 14) });
+        hlDrawnPts = len;
+      }
+      mod.compositeHighlight(ctx, base, hlMask, cw, ch);
+    } else if (drafting && base) {
+      hlDrawnId = -1; hlDrawnPts = 0;
       mod.renderOver(ctx, base, img, [drafting], scale);
       penDrawnId = drafting.tool === 'pen' ? drafting.id : -1;
       penDrawnPts = drafting.tool === 'pen' ? (drafting.points?.length ?? 0) : 0;
     } else if (moving && base) {
-      penDrawnId = -1; penDrawnPts = 0;
-      mod.renderOver(ctx, base, img, [moving], scale);
+      penDrawnId = -1; penDrawnPts = 0; hlDrawnId = -1; hlDrawnPts = 0;
+      if (dragMode === 'move' && (dragOffset.x !== 0 || dragOffset.y !== 0)) {
+        mod.renderMoved(ctx, base, img, moving, dragOffset.x, dragOffset.y, scale);
+      } else {
+        mod.renderOver(ctx, base, img, [moving], scale);
+      }
     } else {
-      penDrawnId = -1; penDrawnPts = 0;
+      penDrawnId = -1; penDrawnPts = 0; hlDrawnId = -1; hlDrawnPts = 0;
+      if (hlMask) { hlMask.width = hlMask.height = 0; hlMask = null; }
       mod.render(ctx, img, drafting ? [...annos, drafting] : annos, scale);
       if (baseLayer) { baseLayer.width = baseLayer.height = 0; baseLayer = null; baseFor = null; }
     }
     if (!moving && dragBase) { dragBase.width = dragBase.height = 0; dragBase = null; }
     const selDraw = moving ?? sel;
-    if (selDraw) mod.drawSelection(ctx, selDraw, scale);
+    if (selDraw) {
+      const boxDraw = dragMode === 'move' && (dragOffset.x !== 0 || dragOffset.y !== 0)
+        ? { ...selDraw, x1: selDraw.x1 + dragOffset.x, y1: selDraw.y1 + dragOffset.y, x2: selDraw.x2 + dragOffset.x, y2: selDraw.y2 + dragOffset.y, points: undefined }
+        : selDraw;
+      if (dragMode === 'move' && selDraw.points && (dragOffset.x !== 0 || dragOffset.y !== 0)) {
+        ctx.save();
+        ctx.translate(dragOffset.x * scale, dragOffset.y * scale);
+        mod.drawSelection(ctx, selDraw, scale);
+        ctx.restore();
+      } else {
+        mod.drawSelection(ctx, boxDraw, scale);
+      }
+    }
   }
 
   // At most one repaint per frame, however many pointer events / state
@@ -297,21 +341,17 @@
 
   // ── History + auto-copy ────────────────────────────────────────────────────
 
-  function cloneAnnos(): Anno[] {
-    return annos.map((a) => ({ ...a, points: a.points?.slice() }));
-  }
-
   function snapshot(): void {
-    pushUndo(cloneAnnos());
+    pushUndo(annos);
     redoStack = [];
   }
 
   function beginDrag(mode: 'move' | 'resize'): void {
     dragMode = mode;
     dragIdx = findAnnoIndex(selected);
-    const src = dragIdx >= 0 ? annos[dragIdx] : null;
-    dragAnno = src ? { ...src, points: src.points?.slice() } : null;
-    dragSnap = cloneAnnos();
+    dragAnno = dragIdx >= 0 ? annos[dragIdx] : null;
+    dragOffset = { x: 0, y: 0 };
+    dragSnap = annos;
     dragChanged = false;
     dragActive = mode === 'move';
   }
@@ -330,6 +370,7 @@
   }
 
   function scheduleCopy(): void {
+    if (deleting) return;
     copyState = 'pending';
     if (copyTimer) clearTimeout(copyTimer);
     copyTimer = setTimeout(() => void copyNow(), 800);
@@ -339,6 +380,7 @@
   async function copyNow(explicit = false): Promise<boolean> {
     if (copyTimer) { clearTimeout(copyTimer); copyTimer = null; }
     while (copyInFlight) await copyInFlight;
+    if (deleting) return true;
     if (!img) return uploadNeeded(annos, savedHash) === null;
     const snapshot = annos;
     const hash = uploadNeeded(snapshot, savedHash);
@@ -346,9 +388,11 @@
     copyState = 'copying';
     const pending = (async () => {
       try {
+        if (deleting) return true;
         const resp = hash === null
           ? await snipApi.copy(snipId)
           : await snipApi.saveAnnotatedPng(snipId, await flatten(img!, snapshot));
+        if (deleting) return true;
         if (hash !== null) savedHash = hash;
         copyState = resp.copied ? 'copied' : 'failed';
         if (!resp.copied) {
@@ -356,6 +400,7 @@
         }
         return true;
       } catch (e) {
+        if (deleting) return true;
         copyState = 'failed';
         // UX #137: distinguish save/encode failure from clipboard-only failure
         // so we never claim edits are saved when the upload never landed.
@@ -373,10 +418,11 @@
   }
 
   async function drainPersistence(): Promise<boolean> {
+    if (deleting) return true;
     commitText();
     if (copyTimer) { clearTimeout(copyTimer); copyTimer = null; }
     while (copyInFlight) await copyInFlight;
-    while (uploadNeeded(annos, savedHash) !== null) {
+    while (!deleting && uploadNeeded(annos, savedHash) !== null) {
       if (!(await copyNow())) return false;
     }
     return true;
@@ -498,8 +544,8 @@
   }
 
   function resetDragState(): void {
-    dragMode = null; dragAnno = null; dragIdx = -1; dragSnap = null;
-    dragChanged = false; dragActive = false; penDrawnId = -1; penDrawnPts = 0;
+    dragMode = null; dragAnno = null; dragOffset = { x: 0, y: 0 }; dragIdx = -1; dragSnap = null;
+    dragChanged = false; dragActive = false; penDrawnId = -1; penDrawnPts = 0; hlDrawnId = -1; hlDrawnPts = 0;
   }
 
   function onPointerMove(e: PointerEvent): void {
@@ -511,7 +557,11 @@
     } else if (dragMode === 'move' && dragAnno) {
       const dx = p.x - dragLast.x, dy = p.y - dragLast.y;
       dragLast = p;
-      if (dx !== 0 || dy !== 0) { markDragChanged(); dragAnno = mod.moveAnno(dragAnno, dx, dy); requestRedraw(); }
+      if (dx !== 0 || dy !== 0) {
+        markDragChanged();
+        dragOffset = { x: dragOffset.x + dx, y: dragOffset.y + dy };
+        requestRedraw();
+      }
     } else if (dragMode === 'resize' && dragAnno) {
       markDragChanged(); dragAnno = mod.resizeAnno(dragAnno, dragHandle, p.x, p.y); requestRedraw();
     }
@@ -519,7 +569,7 @@
 
   function onPointerUp(e: PointerEvent): void {
     try { canvasEl?.releasePointerCapture(e.pointerId); } catch { /* not captured */ }
-    const mode = dragMode, finished = dragAnno, idx = dragIdx, changed = dragChanged;
+    const mode = dragMode, finished = dragAnno, offset = dragOffset, idx = dragIdx, changed = dragChanged;
     resetDragState();
     if (mode === 'draw' && drafting) {
       const d = drafting; drafting = null;
@@ -528,7 +578,9 @@
       requestRedraw();
     } else if (mode === 'move' || mode === 'resize') {
       if (changed && finished && idx >= 0 && idx < annos.length) {
-        const next = annos.slice(); next[idx] = finished; commit(next);
+        const next = annos.slice();
+        next[idx] = mode === 'move' && annoMod ? annoMod.moveAnno(finished, offset.x, offset.y) : finished;
+        commit(next);
       }
       requestRedraw();
     }
@@ -559,15 +611,16 @@
     const ctx = canvasEl?.getContext('2d');
     const mod = annoMod;
     if (!img || !ctx || !mod) return a;
+    const maxW = Math.max(80, Math.min(img.width - 8, a.maxW ?? img.width - 8));
     ctx.save();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.font = `600 ${a.font}px ui-sans-serif, system-ui, sans-serif`;
-    const lines = (a.text ?? '').split('\n');
-    const width = Math.max(...lines.map(line => ctx.measureText(line).width));
+    const lines = mod.wrapTextLines(ctx, a.text ?? '', maxW);
+    const width = Math.max(...lines.map((line) => ctx.measureText(line).width));
     ctx.restore();
     const x = Math.max(4, Math.min(a.x1, img.width - width - 4));
     const y = Math.max(4, Math.min(a.y1, img.height - a.font * 1.25 * lines.length - 4));
-    return mod.moveAnno(a, x - a.x1, y - a.y1);
+    return mod.moveAnno({ ...a, maxW }, x - a.x1, y - a.y1);
   }
 
   function commitText(): void {
@@ -582,9 +635,12 @@
       }
       return;
     }
+    const r = canvasEl?.getBoundingClientRect();
+    const sx = r && img && r.width > 0 ? r.width / img.width : 1;
+    const wrapW = img ? Math.max(80, Math.min(img.width - 8, Math.round(260 / sx))) : undefined;
     snapshot();
     if (editId !== null) {
-      commit(annos.map((a) => (a.id === editId ? fitTextInImage({ ...a, text }) : a)));
+      commit(annos.map((a) => (a.id === editId ? fitTextInImage({ ...a, text, maxW: a.maxW ?? wrapW }) : a)));
     } else {
       commit([
         ...annos,
@@ -596,6 +652,7 @@
           x2: x,
           y2: y,
           text,
+          maxW: wrapW,
           color,
           stroke: STROKES[strokeIx],
           font: FONTS[fontIx],
@@ -693,10 +750,10 @@
       e.preventDefault();
       if (e.shiftKey) redo();
       else undo();
-    } else if (mod && e.key.toLowerCase() === 'c' && selected === null) {
+    } else if (mod && e.key.toLowerCase() === 'c' && !isTypingTarget(e.target) && !window.getSelection()?.toString()) {
       e.preventDefault();
       void copyNow(true);
-    } else if ((e.key === 'Delete' || e.key === 'Backspace') && selected !== null && isCanvasKeyboardContext(e.target)) {
+    } else if ((e.key === 'Delete' || e.key === 'Backspace') && selected !== null && isCanvasKeyboardContext(e.target, canvasEl)) {
       e.preventDefault();
       snapshot();
       commit(annos.filter((a) => a.id !== selected));
@@ -711,7 +768,7 @@
         e.preventDefault();
         pickTool(t.id);
       }
-    } else if (e.key.startsWith('Arrow') && selected !== null && isCanvasKeyboardContext(e.target)) {
+    } else if (e.key.startsWith('Arrow') && selected !== null && isCanvasKeyboardContext(e.target, canvasEl)) {
       // UX #136: only nudge the selected annotation when focus is on the canvas
       // or document body, never while navigating toolbar buttons or inputs.
       const mod = annoMod;
@@ -723,20 +780,6 @@
       snapshot();
       commit(annos.map((a) => (a.id === selected ? mod.moveAnno(a, dx, dy) : a)));
     }
-  }
-
-  /** A keystroke meant for a field (⌘K palette, a dialog) — not a tool key. */
-  function isTypingTarget(t: EventTarget | null): boolean {
-    const el = t as HTMLElement | null;
-    return !!el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName));
-  }
-
-  /** True when keyboard focus belongs to the canvas (not toolbar/controls). */
-  function isCanvasKeyboardContext(t: EventTarget | null): boolean {
-    const el = t as HTMLElement | null;
-    if (!el || el === canvasEl || el === document.body || el === document.documentElement) return true;
-    if (isTypingTarget(el)) return false;
-    return !el.closest('header, [role="toolbar"], button, a, input, textarea, select');
   }
 
   function pickTool(id: Tool): void {
@@ -795,34 +838,19 @@
       danger: true, confirmLabel: 'Delete snip',
     });
     if (!ok) return;
+    if (copyTimer) { clearTimeout(copyTimer); copyTimer = null; }
+    deleting = true;
+    while (copyInFlight) await copyInFlight;
     try {
       await snipApi.remove(snipId);
       allowClose = true;
       toasts.info('Snip deleted');
       await close();
     } catch (e) {
+      deleting = false;
       toastError('Couldn’t delete', e);
     }
   }
-
-  // Tool icons come from the shared `Icon` set (16-unit viewBox, 1.4 stroke,
-  // round caps) so the rail reads as one set — never a text glyph (they render
-  // at different weights/baselines per font and flip meaning in RTL).
-  const TOOLS: { id: Tool; label: string; icon: IconName; title: string; key: string }[] = [
-    { id: 'select', label: 'Select', icon: 'cursor', title: 'Select / move (V)', key: 'v' },
-    { id: 'rect', label: 'Box', icon: 'rectangle', title: 'Rectangle (R)', key: 'r' },
-    { id: 'ellipse', label: 'Ellipse', icon: 'ellipse', title: 'Ellipse (O)', key: 'o' },
-    { id: 'arrow', label: 'Arrow', icon: 'arrow', title: 'Arrow (A)', key: 'a' },
-    { id: 'line', label: 'Line', icon: 'line', title: 'Line (L)', key: 'l' },
-    { id: 'pen', label: 'Pen', icon: 'edit', title: 'Freehand (P)', key: 'p' },
-    { id: 'highlight', label: 'Highlight', icon: 'marker', title: 'Highlighter (H)', key: 'h' },
-    { id: 'text', label: 'Text', icon: 'text', title: 'Text (T)', key: 't' },
-    { id: 'pixelate', label: 'Blur', icon: 'grid', title: 'Pixelate region (B)', key: 'b' },
-    { id: 'badge', label: 'Step', icon: 'step', title: 'Numbered step (N)', key: 'n' },
-  ];
-  /** Human names for the palette swatches (tooltips/aria — not hex codes). */
-  const COLOR_NAMES = ['Red', 'Orange', 'Yellow', 'Green', 'Blue', 'Purple', 'Black', 'White'];
-  const SIZE_NAMES = ['Small', 'Medium', 'Large'];
 
   const copyLabel = $derived.by(() => {
     switch (copyState) {
@@ -834,7 +862,7 @@
       case 'failed':
         return 'Copy failed';
       default:
-        return 'In clipboard';
+        return 'Ready';
     }
   });
 </script>
@@ -900,9 +928,9 @@
       </button>
     </div>
     <div class="spacer"></div>
-    <span class="snip-copied" role="status" class:ok={copyState === 'copied' || copyState === 'idle'} class:bad={copyState === 'failed'}
+    <span class="snip-copied" role="status" class:ok={copyState === 'copied'} class:bad={copyState === 'failed'}
       title="Every change is copied to the clipboard automatically"
-      >{#if copyState === 'copied' || copyState === 'idle'}<Icon name="check" size={12} />{:else if copyState === 'failed'}<Icon name="warning" size={12} />{/if}{copyLabel}</span
+      >{#if copyState === 'copied'}<Icon name="check" size={12} />{:else if copyState === 'failed'}<Icon name="warning" size={12} />{/if}{copyLabel}</span
     >
     <div class="group actions">
       <button class="btn small ghost snip-action" data-act="close" title="Close the editor (the clipboard keeps the latest copy)" onclick={() => void close()}>Close</button>

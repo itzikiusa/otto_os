@@ -15,7 +15,7 @@
 </script>
 
 {#if chips.length > 0}
-  <div class="cap-strip" aria-label="Agent capabilities" data-testid="pa-capability-strip">
+  <div class="cap-strip" role="group" aria-label="Agent capabilities" data-testid="pa-capability-strip">
     {#each chips as c (c.id)}
       <button
         type="button"
@@ -48,6 +48,9 @@
     font: inherit;
     font-size: var(--fs-xs);
     cursor: pointer;
+  }
+  @media (pointer: coarse) {
+    .cap-chip { min-block-size: var(--hit-min); }
   }
   .cap-chip:hover {
     background: var(--hover);

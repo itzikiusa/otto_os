@@ -46,7 +46,7 @@ pub(crate) async fn log_page_cached(
     git: &LocalGit,
     opts: &LogOpts,
 ) -> Result<Bytes> {
-    let gen = crate::status_cache::generation(repo_id);
+    let gen = crate::status_cache::ref_generation(repo_id);
     let key = format!(
         "{repo_id}\0{gen}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
         opts.limit,
@@ -77,7 +77,7 @@ pub(crate) async fn log_page_cached(
                 .await?
                 .map(Bytes::from)
                 .map_err(|e| Error::Internal(format!("log json: {e}")))?;
-            if crate::status_cache::generation(&repo_id_owned) == gen {
+            if crate::status_cache::ref_generation(&repo_id_owned) == gen {
                 let sz = bytes.len() + cache_key.len();
                 log_pages_cache()
                     .lock()

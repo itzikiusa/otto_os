@@ -8,7 +8,8 @@
   // catalog, the auto-approve rules and the denied requests are its own three.
   // One notice line for an outage, one Retry.
   import { untrack } from 'svelte';
-  import ApprovalActions from '../../lib/components/ApprovalActions.svelte';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import InboxFold from '../../lib/components/InboxFold.svelte';
   import InboxRow from '../../lib/components/InboxRow.svelte';
@@ -42,6 +43,8 @@
     ondecided: () => void;
   }
   let { wsId, approvals, approvalsError, servers, serversLoaded, serversError, onretry, ondecided }: Props = $props();
+
+  const ApprovalActionsLazy = lazyComponent(() => import('../../lib/components/ApprovalActions.svelte'));
 
   let status = $state<McpOttoServerStatus | null>(null);
   let rules = $state<number | null>(null);
@@ -154,8 +157,8 @@
               {#snippet line3()}<span class="ellipsis mono">{argsLine(a)}</span>{#if a.expires_at}<span class="exp">· expires {rel(a.expires_at)}</span>{/if}{/snippet}
             </InboxRow>
             <div class="appr-act">
-              <ApprovalActions busy={busy[a.id] ?? null} disabled={!canDecide(a)} disabledReason={triageBlockedReason(a, auth.me?.id)}
-                denyTarget="this {a.kind === 'human_ask' ? 'request' : 'tool call'}" onapprove={() => decide(a, true)} ondeny={(reason) => decide(a, false, reason)} />
+              <LazyMount lazy={ApprovalActionsLazy} what="approval actions" quiet props={{ busy: busy[a.id] ?? null, disabled: !canDecide(a), disabledReason: triageBlockedReason(a, auth.me?.id),
+                denyTarget: `this ${a.kind === 'human_ask' ? 'request' : 'tool call'}`, onapprove: () => decide(a, true), ondeny: (reason: string) => decide(a, false, reason) }} />
             </div>
           </div>
         {/each}
@@ -184,8 +187,8 @@
               {#snippet line3()}<span class="ellipsis mono">{argsLine(a)}</span>{#if a.expires_at}<span class="exp">· expires {rel(a.expires_at)}</span>{/if}{/snippet}
             </InboxRow>
             <div class="appr-act">
-              <ApprovalActions busy={busy[a.id] ?? null} disabled={!canDecide(a)} disabledReason={triageBlockedReason(a, auth.me?.id)}
-                denyTarget="this {a.kind === 'human_ask' ? 'request' : 'tool call'}" onapprove={() => decide(a, true)} ondeny={(reason) => decide(a, false, reason)} />
+              <LazyMount lazy={ApprovalActionsLazy} what="approval actions" quiet props={{ busy: busy[a.id] ?? null, disabled: !canDecide(a), disabledReason: triageBlockedReason(a, auth.me?.id),
+                denyTarget: `this ${a.kind === 'human_ask' ? 'request' : 'tool call'}`, onapprove: () => decide(a, true), ondeny: (reason: string) => decide(a, false, reason) }} />
             </div>
           </div>
         {/each}
@@ -213,8 +216,8 @@
       {#if open}
         {@const a = open}
         <div class="req-actions">
-  <ApprovalActions size="normal" busy={busy[a.id] ?? null} disabled={!canDecide(a)} disabledReason={triageBlockedReason(a, auth.me?.id)}
-        denyTarget="this {a.kind === 'human_ask' ? 'request' : 'tool call'}" onapprove={() => decide(a, true)} ondeny={(reason) => decide(a, false, reason)} />
+          <LazyMount lazy={ApprovalActionsLazy} what="approval actions" quiet props={{ size: 'normal', busy: busy[a.id] ?? null, disabled: !canDecide(a), disabledReason: triageBlockedReason(a, auth.me?.id),
+            denyTarget: `this ${a.kind === 'human_ask' ? 'request' : 'tool call'}`, onapprove: () => decide(a, true), ondeny: (reason: string) => decide(a, false, reason) }} />
         </div>
       {/if}
     {/snippet}

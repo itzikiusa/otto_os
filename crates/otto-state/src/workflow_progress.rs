@@ -40,6 +40,108 @@ fn clip(value: Option<&Value>, max: usize) -> Value {
         .unwrap_or(Value::Null)
 }
 
+fn compact_checkpoint_output(value: &Value) -> Value {
+    let kind = value.get("kind").and_then(Value::as_str).unwrap_or("");
+    let Some(out) = value.get("output").and_then(Value::as_object) else {
+        return Value::Null;
+    };
+    match kind {
+        "review_run" => {
+            let mut m = serde_json::Map::new();
+            for key in [
+                "review_id",
+                "status",
+                "score",
+                "open",
+                "passed",
+                "findings_count",
+            ] {
+                if let Some(v) = out.get(key) {
+                    m.insert(key.into(), v.clone());
+                }
+            }
+            if let Some(reviews) = out.get("reviews").and_then(Value::as_array) {
+                let compact: Vec<Value> = reviews
+                    .iter()
+                    .take(64)
+                    .filter_map(|r| {
+                        let obj = r.as_object()?;
+                        let mut item = serde_json::Map::new();
+                        for k in ["review_id", "repo_id", "status", "score", "open", "passed"] {
+                            if let Some(v) = obj.get(k) {
+                                item.insert(k.into(), v.clone());
+                            }
+                        }
+                        Some(Value::Object(item))
+                    })
+                    .collect();
+                m.insert("reviews".into(), Value::Array(compact));
+            }
+            if m.is_empty() {
+                Value::Null
+            } else {
+                Value::Object(m)
+            }
+        }
+        "check" => {
+            let Some(verdict) = out.get("verdict") else {
+                return Value::Null;
+            };
+            let Some(criteria) = out.get("criteria").and_then(Value::as_array) else {
+                return Value::Null;
+            };
+            if criteria.len() > 64 {
+                return Value::Null;
+            }
+            let mut m = serde_json::Map::new();
+            m.insert("verdict".into(), verdict.clone());
+            for k in ["all_met", "met", "total"] {
+                if let Some(v) = out.get(k) {
+                    m.insert(k.into(), v.clone());
+                }
+            }
+            if let Some(summary) = out.get("summary") {
+                m.insert("summary".into(), clip(Some(summary), 1024));
+            }
+            let compact_criteria: Vec<Value> = criteria
+                .iter()
+                .filter_map(|c| {
+                    let obj = c.as_object()?;
+                    let mut item = serde_json::Map::new();
+                    for k in [
+                        "id",
+                        "met",
+                        "verify",
+                        "by",
+                        "progress",
+                        "awaiting_human",
+                        "verified_by",
+                    ] {
+                        if let Some(v) = obj.get(k) {
+                            item.insert(k.into(), v.clone());
+                        }
+                    }
+                    if let Some(text) = obj.get("text") {
+                        item.insert("text".into(), clip(Some(text), 256));
+                    }
+                    if let Some(ev) = obj.get("evidence") {
+                        item.insert("evidence".into(), clip(Some(ev), 512));
+                    }
+                    Some(Value::Object(item))
+                })
+                .collect();
+            m.insert("criteria".into(), Value::Array(compact_criteria));
+            let val = Value::Object(m);
+            if serde_json::to_string(&val).is_ok_and(|s| s.len() <= 16 * 1024) {
+                val
+            } else {
+                Value::Null
+            }
+        }
+        _ => Value::Null,
+    }
+}
+
 fn project(value: &Value, checkpoint: bool) -> Result<Value> {
     let mut out = serde_json::Map::new();
     for key in [
@@ -71,7 +173,14 @@ fn project(value: &Value, checkpoint: bool) -> Result<Value> {
         out.insert("input".into(), Value::Null);
     }
     out.insert("error".into(), clip(value.get("error"), 1024));
-    out.insert("output".into(), Value::Null);
+    out.insert(
+        "output".into(),
+        if checkpoint {
+            compact_checkpoint_output(value)
+        } else {
+            Value::Null
+        },
+    );
     out.insert("logs".into(), json!([]));
     out.insert(
         "log_count".into(),
@@ -375,6 +484,16 @@ pub async fn progress(pool: &DbPool, id: &Id, after_rev: Option<i64>) -> Result<
             .begin_read()
             .await
             .map_err(dberr("begin workflow progress"))?;
+        if let Some(after) = after_rev {
+            let rev = sqlx::query_scalar::<_, i64>("SELECT rev FROM workflow_runs WHERE id=?")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(dberr("workflow progress revision"))?;
+            if after == rev {
+                return Ok(json!({"changed": false, "rev": rev}));
+            }
+        }
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {RUN_COLUMNS} FROM workflow_runs WHERE id=?"
         )))
@@ -395,10 +514,7 @@ pub async fn progress(pool: &DbPool, id: &Id, after_rev: Option<i64>) -> Result<
             continue;
         }
         let rev: i64 = row.get("rev");
-        if after_rev == Some(rev) {
-            return Ok(json!({"changed":false,"rev":rev}));
-        }
-        let counts=sqlx::query("SELECT COUNT(*) AS total, COALESCE(SUM(json_extract(summary_json,'$.status')='success'),0) AS done FROM workflow_checkpoints WHERE run_id=?").bind(id).fetch_one(&mut *tx).await.map_err(dberr("checkpoint counts"))?;
+        let counts=sqlx::query("SELECT COUNT(*) AS total, COALESCE(SUM((CASE WHEN json_valid(summary_json) THEN json_extract(summary_json, '$.status') END)='success'),0) AS done FROM workflow_checkpoints INDEXED BY idx_workflow_checkpoints_summary_status WHERE run_id=?").bind(id).fetch_one(&mut *tx).await.map_err(dberr("checkpoint counts"))?;
         let mut run = serde_json::Map::new();
         for key in [
             "id",
@@ -479,19 +595,42 @@ pub async fn checkpoint_page(
     after: i64,
     limit: usize,
 ) -> Result<Value> {
-    // Also repairs archive/direct rows before advertising incomplete summaries.
-    let _ = progress(pool, &id.into(), None).await?;
-    let mut tx = pool
-        .begin_read()
-        .await
-        .map_err(dberr("begin checkpoint page"))?;
-    let row =
-        sqlx::query("SELECT checkpoint_generation,checkpoint_rev FROM workflow_runs WHERE id=?")
+    // Narrow check: repair unprojected checkpoints without parsing/counting
+    // the full run progress snapshot on every page request.
+    let (mut tx, current, checkpoint_rev) = {
+        let mut attempt = 0;
+        loop {
+            let mut tx = pool
+                .begin_read()
+                .await
+                .map_err(dberr("begin checkpoint page"))?;
+            let row = sqlx::query(
+                "SELECT checkpoint_generation, checkpoint_rev,
+                        EXISTS(SELECT 1 FROM workflow_checkpoints WHERE run_id=? AND summary_json IS NULL) AS missing
+                 FROM workflow_runs WHERE id=?",
+            )
+            .bind(id)
             .bind(id)
             .fetch_one(&mut *tx)
             .await
             .map_err(dberr("checkpoint generation"))?;
-    let current: i64 = row.get("checkpoint_generation");
+            let missing: bool = row.get("missing");
+            if missing {
+                tx.rollback()
+                    .await
+                    .map_err(dberr("close checkpoint page snapshot"))?;
+                if attempt > 0 {
+                    return Err(busy());
+                }
+                attempt += 1;
+                repair(pool, id).await?;
+                continue;
+            }
+            let current: i64 = row.get("checkpoint_generation");
+            let checkpoint_rev: i64 = row.get("checkpoint_rev");
+            break (tx, current, checkpoint_rev);
+        }
+    };
     if generation.is_some_and(|g| g != current) {
         return Err(Error::Conflict(
             "checkpoint list reset; reload checkpoints".into(),
@@ -513,8 +652,14 @@ pub async fn checkpoint_page(
         );
     }
     Ok(
-        json!({"checkpoint_rev":row.get::<i64,_>("checkpoint_rev"),"generation":current,"items":items,"next_after":if more {Some(last)} else {None}}),
+        json!({"checkpoint_rev":checkpoint_rev,"generation":current,"items":items,"next_after":if more {Some(last)} else {None}}),
     )
+}
+
+/// The initial bounded set for callers of the ordinary run detail endpoint.
+pub async fn checkpoint_previews(pool: &DbPool, id: &Id) -> Result<Vec<WorkflowCheckpoint>> {
+    let mut page = checkpoint_page(pool, id, None, 0, 200).await?;
+    serde_json::from_value(page["items"].take()).map_err(json_error)
 }
 
 pub async fn detail(pool: &DbPool, id: &str, node: &str, checkpoint: bool) -> Result<Value> {
@@ -527,7 +672,7 @@ pub async fn detail(pool: &DbPool, id: &str, node: &str, checkpoint: bool) -> Re
         .fetch_one(&mut *tx)
         .await
         .map_err(dberr("workflow detail revision"))?;
-    let body = if checkpoint {
+    let raw = if checkpoint {
         let raw: String = sqlx::query_scalar(
             "SELECT checkpoint_json FROM workflow_checkpoints WHERE run_id=? AND node_id=?",
         )
@@ -536,38 +681,51 @@ pub async fn detail(pool: &DbPool, id: &str, node: &str, checkpoint: bool) -> Re
         .fetch_one(&mut *tx)
         .await
         .map_err(dberr("checkpoint detail"))?;
-        serde_json::from_str::<Value>(&raw).map_err(json_error)?
+        raw
     } else {
         let raw: String = sqlx::query_scalar("SELECT nodes_json FROM workflow_runs WHERE id=?")
             .bind(id)
             .fetch_one(&mut *tx)
             .await
             .map_err(dberr("node detail"))?;
-        // Split into raw per-node slices and build a `Value` only for the
-        // match: a run's nodes_json can be tens of MB, and this is fetched
-        // once per viewed log line.
-        #[derive(serde::Deserialize)]
-        struct NodeKey<'a> {
-            #[serde(borrow, default)]
-            node_id: Option<std::borrow::Cow<'a, str>>,
-        }
-        let nodes: Vec<&serde_json::value::RawValue> =
-            serde_json::from_str(&raw).map_err(json_error)?;
-        let hit = nodes
-            .into_iter()
-            .find(|r| {
-                serde_json::from_str::<NodeKey>(r.get())
-                    .is_ok_and(|k| k.node_id.as_deref() == Some(node))
-            })
-            .ok_or_else(|| Error::NotFound("workflow node not found".into()))?;
-        serde_json::from_str::<Value>(hit.get()).map_err(json_error)?
+        raw
     };
-    Ok(json!({"rev":rev,"detail_version":version(&body)?,"body":body}))
+    tx.commit()
+        .await
+        .map_err(dberr("close workflow detail snapshot"))?;
+    let node = node.to_string();
+    tokio::task::spawn_blocking(move || {
+        let body = if checkpoint {
+            serde_json::from_str::<Value>(&raw).map_err(json_error)?
+        } else {
+            // Split into raw per-node slices and build a `Value` only for the
+            // match: a run's nodes_json can be tens of MB, and this is fetched
+            // once per viewed log line.
+            #[derive(serde::Deserialize)]
+            struct NodeKey<'a> {
+                #[serde(borrow, default)]
+                node_id: Option<std::borrow::Cow<'a, str>>,
+            }
+            let nodes: Vec<&serde_json::value::RawValue> =
+                serde_json::from_str(&raw).map_err(json_error)?;
+            let hit = nodes
+                .into_iter()
+                .find(|r| {
+                    serde_json::from_str::<NodeKey>(r.get())
+                        .is_ok_and(|k| k.node_id.as_deref() == Some(node.as_str()))
+                })
+                .ok_or_else(|| Error::NotFound("workflow node not found".into()))?;
+            serde_json::from_str::<Value>(hit.get()).map_err(json_error)?
+        };
+        Ok(json!({"rev": rev, "detail_version": version(&body)?, "body": body}))
+    })
+    .await
+    .map_err(json_error)?
 }
 
 /// Run menu rows intentionally omit node/input/checkpoint bodies.
 pub async fn run_summaries(pool: &DbPool, workflow: &str) -> Result<Vec<Value>> {
-    let rows=sqlx::query("SELECT id,workflow_id,status,started_at,rev FROM workflow_runs WHERE workflow_id=? ORDER BY started_at DESC,id LIMIT 50").bind(workflow).fetch_all(pool).await.map_err(dberr("workflow run summaries"))?;
+    let rows=sqlx::query("SELECT id,workflow_id,status,started_at,rev FROM workflow_runs WHERE workflow_id=? ORDER BY started_at DESC,id DESC LIMIT 50").bind(workflow).fetch_all(pool).await.map_err(dberr("workflow run summaries"))?;
     Ok(rows.iter().map(|row|json!({"id":row.get::<String,_>("id"),"workflow_id":row.get::<String,_>("workflow_id"),"status":row.get::<String,_>("status"),"started_at":row.get::<String,_>("started_at"),"rev":row.get::<i64,_>("rev")})).collect())
 }
 
@@ -890,6 +1048,84 @@ mod tests {
             detail(&pool, &id, "missing", true).await,
             Err(Error::NotFound(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn check_and_review_checkpoint_summaries_include_compact_display_fields() {
+        let (pool, id) = fixture().await;
+        let repo = WorkflowsRepo::new(pool.clone());
+        repo.save_checkpoint(
+            &id,
+            &WorkflowCheckpoint {
+                node_id: "loop#1.0".into(),
+                loop_id: "loop".into(),
+                iteration: 1,
+                step_index: 0,
+                kind: "review_run".into(),
+                name: "review".into(),
+                status: NodeStatus::Success,
+                attempts: 1,
+                input: Value::Null,
+                output: Some(json!({
+                    "review_id": "rev-1",
+                    "score": 88,
+                    "open": 2,
+                    "findings": ["x".repeat(64 * 1024)],
+                    "reviews": [{"review_id": "rev-1", "repo_id": "r1", "markdown": "huge"}]
+                })),
+                updated_at: chrono::Utc::now(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        repo.save_checkpoint(
+            &id,
+            &WorkflowCheckpoint {
+                node_id: "loop#1.1".into(),
+                loop_id: "loop".into(),
+                iteration: 1,
+                step_index: 1,
+                kind: "check".into(),
+                name: "check".into(),
+                status: NodeStatus::Success,
+                attempts: 1,
+                input: Value::Null,
+                output: Some(json!({
+                    "verdict": "continue",
+                    "all_met": false,
+                    "met": 1,
+                    "total": 2,
+                    "summary": "1 of 2 met",
+                    "criteria": [
+                        {"id": "c1", "text": "tests pass", "met": true, "verify": "command", "evidence": "ok"},
+                        {"id": "c2", "text": "lint", "met": false, "verify": "command", "evidence": "e".repeat(4096)}
+                    ]
+                })),
+                updated_at: chrono::Utc::now(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let page = checkpoint_page(&pool, &id, None, 0, 10).await.unwrap();
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["output"]["review_id"], "rev-1");
+        assert!(items[0]["output"].get("findings").is_none());
+        assert!(items[0]["output"]["reviews"][0].get("markdown").is_none());
+        assert_eq!(items[1]["output"]["verdict"], "continue");
+        assert_eq!(items[1]["output"]["all_met"], false);
+        assert_eq!(items[1]["output"]["met"], 1);
+        assert_eq!(items[1]["output"]["total"], 2);
+        assert_eq!(items[1]["output"]["criteria"][0]["id"], "c1");
+        assert!(
+            items[1]["output"]["criteria"][1]["evidence"]
+                .as_str()
+                .unwrap()
+                .len()
+                <= 512
+        );
     }
 }
 

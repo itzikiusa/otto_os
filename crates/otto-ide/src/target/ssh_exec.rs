@@ -55,10 +55,20 @@ impl Drop for ProcessGroupKillGuard {
 /// Read up to `cap` bytes from `reader`, draining any excess to EOF so the
 /// child process never blocks on a full pipe while keeping memory bounded.
 pub(crate) async fn read_pipe_capped<R: AsyncRead + Unpin>(
-    mut reader: R,
+    reader: R,
     cap: usize,
 ) -> std::io::Result<Vec<u8>> {
+    read_pipe_with_truncation(reader, cap)
+        .await
+        .map(|(bytes, _)| bytes)
+}
+
+async fn read_pipe_with_truncation<R: AsyncRead + Unpin>(
+    mut reader: R,
+    cap: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
     let mut out = Vec::new();
+    let mut truncated = false;
     let mut chunk = [0u8; 8192];
     loop {
         let n = reader.read(&mut chunk).await?;
@@ -66,11 +76,12 @@ pub(crate) async fn read_pipe_capped<R: AsyncRead + Unpin>(
             break;
         }
         let room = cap.saturating_sub(out.len());
+        truncated |= n > room;
         if room > 0 {
             out.extend_from_slice(&chunk[..n.min(room)]);
         }
     }
-    Ok(out)
+    Ok((out, truncated))
 }
 
 /// Atomically create a private `0o700` directory under `base` (`O_EXCL`-like:
@@ -172,21 +183,25 @@ impl Drop for SshControlSocket {
     }
 }
 
+/// Timeout and stdout/stderr byte caps for bounded command execution.
+#[derive(Debug, Clone, Copy)]
+pub struct ExecLimits {
+    pub timeout: Duration,
+    pub stdout_cap: usize,
+    pub stderr_cap: usize,
+}
+
 impl TargetManager {
-    /// Execute a bounded command (`program` + `args`) on `target`.
-    pub async fn exec_command(
+    /// Execute a bounded command (`program` + `args`) on `target` with explicit timeout and stdout/stderr caps.
+    pub async fn exec_command_capped(
         &self,
         target: &ResolvedTarget,
         program: &str,
         args: &[String],
         cwd: Option<&str>,
         env: &BTreeMap<String, String>,
-        timeout: Duration,
+        limits: ExecLimits,
     ) -> Result<ExecOutput> {
-        // Single-flight SSH ControlMaster bootstrap: if the control socket does
-        // not exist yet, serialize the first command on this control path so
-        // concurrent probes multiplex over one established master instead of
-        // racing N full SSH handshakes.
         let _master_guard = if let ResolvedTarget::Ssh { spec, actor_id, .. } = target {
             let ctl = self.acquire_ssh_socket(actor_id, spec)?;
             if !Path::new(&ctl.ctl_path).exists() {
@@ -208,7 +223,39 @@ impl TargetManager {
         if preamble.is_none() {
             cmd.stdin(Stdio::null());
         }
-        run_command_bounded(cmd, preamble, timeout).await
+        run_command_bounded_with_caps(
+            cmd,
+            preamble,
+            limits.timeout,
+            limits.stdout_cap,
+            limits.stderr_cap,
+        )
+        .await
+    }
+
+    /// Execute a bounded command (`program` + `args`) on `target`.
+    pub async fn exec_command(
+        &self,
+        target: &ResolvedTarget,
+        program: &str,
+        args: &[String],
+        cwd: Option<&str>,
+        env: &BTreeMap<String, String>,
+        timeout: Duration,
+    ) -> Result<ExecOutput> {
+        self.exec_command_capped(
+            target,
+            program,
+            args,
+            cwd,
+            env,
+            ExecLimits {
+                timeout,
+                stdout_cap: MAX_EXEC_STDOUT_BYTES,
+                stderr_cap: MAX_EXEC_STDERR_BYTES,
+            },
+        )
+        .await
     }
 
     /// Execute a bounded POSIX `sh -c <script>` command on `target`.
@@ -222,6 +269,20 @@ impl TargetManager {
     ) -> Result<ExecOutput> {
         let args = vec!["-c".to_string(), script.to_string()];
         self.exec_command(target, "sh", &args, cwd, env, timeout)
+            .await
+    }
+
+    /// Execute a bounded POSIX `sh -c <script>` command on `target` with explicit timeout and stdout/stderr caps.
+    pub async fn exec_shell_capped(
+        &self,
+        target: &ResolvedTarget,
+        script: &str,
+        cwd: Option<&str>,
+        env: &BTreeMap<String, String>,
+        limits: ExecLimits,
+    ) -> Result<ExecOutput> {
+        let args = vec!["-c".to_string(), script.to_string()];
+        self.exec_command_capped(target, "sh", &args, cwd, env, limits)
             .await
     }
 
@@ -752,8 +813,8 @@ pub(crate) async fn run_command_bounded_with_caps(
         };
         let read_out = async move {
             match stdout {
-                Some(r) => read_pipe_capped(r, stdout_cap).await,
-                None => Ok(Vec::new()),
+                Some(r) => read_pipe_with_truncation(r, stdout_cap).await,
+                None => Ok((Vec::new(), false)),
             }
         };
         let read_err = async move {
@@ -764,7 +825,7 @@ pub(crate) async fn run_command_bounded_with_caps(
         };
         let (fed, out_res, err_res) = tokio::join!(feed, read_out, read_err);
         fed?;
-        let stdout_bytes =
+        let (stdout_bytes, stdout_truncated) =
             out_res.map_err(|e| Error::Upstream(format!("read process stdout: {e}")))?;
         let stderr_bytes =
             err_res.map_err(|e| Error::Upstream(format!("read process stderr: {e}")))?;
@@ -775,6 +836,7 @@ pub(crate) async fn run_command_bounded_with_caps(
         Ok(ExecOutput {
             exit_code: status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+            stdout_truncated,
             stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         })
     };
@@ -789,21 +851,6 @@ pub(crate) async fn run_command_bounded_with_caps(
             timeout.as_secs()
         ))),
     }
-}
-
-async fn run_command_bounded(
-    cmd: Command,
-    preamble: Option<Vec<u8>>,
-    timeout: Duration,
-) -> Result<ExecOutput> {
-    run_command_bounded_with_caps(
-        cmd,
-        preamble,
-        timeout,
-        MAX_EXEC_STDOUT_BYTES,
-        MAX_EXEC_STDERR_BYTES,
-    )
-    .await
 }
 
 #[cfg(test)]

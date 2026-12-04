@@ -18,6 +18,7 @@ import {
 import {
   attachDebugSessionStream,
   debugRevealTarget,
+  mergeRunStreamEvent,
   normalizeIncomingDebugSnapshot,
   refreshWatchValues,
   resetForNewDebugSession,
@@ -107,7 +108,7 @@ export interface DebugAndEnvHost {
       sdk_path?: string | null;
     };
   } | null;
-  recordRunLaunch?(runId: string, memo: { configId?: string; adhoc?: Partial<IdeRunConfig>; keepTestcontainers?: boolean; coverage?: boolean }): void;
+  recordRunLaunch?(runId: string, memo: { configId?: string; adhoc?: Partial<IdeRunConfig>; keepTestcontainers?: boolean; coverage?: boolean; cwd?: string | null }): void;
   activeMavenProfiles: string[];
   activeSpringProfiles: string[];
   buildSkipTests: boolean;
@@ -492,6 +493,7 @@ export async function launchIdeRun(
       adhoc,
       keepTestcontainers: keepTc,
       coverage: wantCoverage || undefined,
+      cwd: selectedCfg?.cwd || rawAdhoc?.cwd || repoInfo.path || host.target.root,
     });
     prevPoller?.stop();
     prevSseCtl?.abort();
@@ -510,15 +512,11 @@ export async function launchIdeRun(
         stopBoth();
       }
     };
-    void streamIdeSse(`/ide/runs/${encodeURIComponent(resp.run.id)}/events`, {}, sseCtl.signal, (raw) => {
+    void streamIdeSse(`/ide/runs/${encodeURIComponent(resp.run.id)}/events?deltas=true`, {}, sseCtl.signal, (raw) => {
       if (stale()) { stopBoth(); return; }
       try {
-        const parsed = JSON.parse(raw) as { run?: IdeRunState } & Partial<IdeRunState>;
-        const runSnap = (parsed.run ?? parsed) as IdeRunState;
-        if (runSnap?.id) {
-          sseActive = true;
-          applyRunState(runSnap);
-        }
+        const nextSnap = mergeRunStreamEvent(host.activeRun, resp.run.id, JSON.parse(raw));
+        if (nextSnap) { sseActive = true; applyRunState(nextSnap); }
       } catch { /* heartbeat */ }
     }, () => { if (stale()) { stopBoth(); return; } sseActive = true; }).catch(() => {}).finally(() => { sseActive = false; });
     pollerRef = pollWhileVisible(async (signal) => {

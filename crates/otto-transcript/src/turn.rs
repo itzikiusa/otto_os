@@ -1080,8 +1080,27 @@ pub struct CodexTail {
 
 impl CodexTail {
     pub fn new(path: impl Into<PathBuf>, after_ordinal: u64) -> Self {
+        Self::at(path, after_ordinal, 0, None)
+    }
+
+    /// Start tailing `path` at a previously scanned `(byte_offset, ino)`
+    /// checkpoint so long resumed Codex rollouts avoid re-reading historical
+    /// lines from byte 0 (`base` remains `0` so file shrinkage/replacement resets
+    /// cleanly to byte 0).
+    pub fn at(
+        path: impl Into<PathBuf>,
+        after_ordinal: u64,
+        byte_offset: u64,
+        ino: Option<u64>,
+    ) -> Self {
         Self {
-            lines: LineTail::new(path.into()),
+            lines: LineTail {
+                path: path.into(),
+                base: 0,
+                offset: byte_offset,
+                partial: Vec::new(),
+                ino,
+            },
             sink: CodexSink {
                 scan: CodexScan::default(),
                 after_ordinal,
@@ -1111,12 +1130,131 @@ impl CodexTail {
     }
 }
 
+/// Snapshot of a codex rollout's highest `ordinal` and complete-line EOF offset.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CodexBaseline {
+    pub ordinal: u64,
+    pub byte_offset: u64,
+    pub ino: Option<u64>,
+}
+
+/// Scan the tail chunk of `path` (falling back to a streaming scan only if no
+/// ordinal appears in the tail 64 KiB) without allocating a whole-file `String`.
+pub fn codex_baseline(path: &Path) -> CodexBaseline {
+    use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return CodexBaseline::default();
+    };
+    let Ok(meta) = f.metadata() else {
+        return CodexBaseline::default();
+    };
+    let len = meta.len();
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        Some(meta.ino())
+    };
+    #[cfg(not(unix))]
+    let ino: Option<u64> = None;
+    if len == 0 {
+        return CodexBaseline {
+            ordinal: 0,
+            byte_offset: 0,
+            ino,
+        };
+    }
+
+    const TAIL_BYTES: u64 = 64 * 1024;
+    let tail_start = len.saturating_sub(TAIL_BYTES);
+    let mut tail_buf = Vec::with_capacity((len - tail_start) as usize);
+    if f.seek(SeekFrom::Start(tail_start)).is_err() || f.read_to_end(&mut tail_buf).is_err() {
+        return CodexBaseline::default();
+    }
+
+    let last_nl = memchr::memrchr(b'\n', &tail_buf);
+    let byte_offset = if let Some(pos) = last_nl {
+        tail_start + pos as u64 + 1
+    } else if tail_start == 0 {
+        0
+    } else {
+        let mut pos = tail_start;
+        let mut probe = vec![0u8; TAIL_BYTES as usize];
+        let mut found_offset = 0u64;
+        while pos > 0 {
+            let start = pos.saturating_sub(TAIL_BYTES);
+            let want = (pos - start) as usize;
+            if f.seek(SeekFrom::Start(start)).is_err() || f.read_exact(&mut probe[..want]).is_err()
+            {
+                break;
+            }
+            if let Some(nl) = memchr::memrchr(b'\n', &probe[..want]) {
+                found_offset = start + nl as u64 + 1;
+                break;
+            }
+            pos = start;
+        }
+        found_offset
+    };
+
+    let parse_line_ord = |line: &str| -> Option<u64> {
+        if !line.contains("\"ordinal\"") {
+            return None;
+        }
+        serde_json::from_str::<serde_json::Value>(line.trim())
+            .ok()?
+            .get("ordinal")?
+            .as_u64()
+    };
+
+    let complete_end_in_tail = last_nl.map_or(tail_buf.len(), |p| p + 1);
+    let first_complete_start = if tail_start == 0 {
+        0usize
+    } else {
+        match memchr::memchr(b'\n', &tail_buf[..complete_end_in_tail]) {
+            Some(nl) => nl + 1,
+            None => complete_end_in_tail,
+        }
+    };
+    let mut max_ord = 0u64;
+    let mut saw_ord = false;
+    if first_complete_start < tail_buf.len() {
+        let slice = String::from_utf8_lossy(&tail_buf[first_complete_start..]);
+        for line in slice.lines() {
+            if let Some(o) = parse_line_ord(line) {
+                saw_ord = true;
+                max_ord = max_ord.max(o);
+            }
+        }
+    }
+    if !saw_ord && tail_start > 0 && f.seek(SeekFrom::Start(0)).is_ok() {
+        let mut reader = BufReader::new(f.take(tail_start));
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if let Some(o) = parse_line_ord(&line) {
+                max_ord = max_ord.max(o);
+            }
+            line.clear();
+        }
+    }
+
+    CodexBaseline {
+        ordinal: max_ord,
+        byte_offset,
+        ino,
+    }
+}
+
 /// The rollout's highest `ordinal` (0 for a missing/empty file) — the submit
 /// baseline, so a prior turn's `task_complete` can't be read as this one's.
 pub fn codex_last_ordinal(rollout: &str) -> u64 {
     rollout
         .lines()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok())
+        .filter_map(|l| {
+            if !l.contains("\"ordinal\"") {
+                return None;
+            }
+            serde_json::from_str::<serde_json::Value>(l.trim()).ok()
+        })
         .filter_map(|v| v.get("ordinal").and_then(|o| o.as_u64()))
         .max()
         .unwrap_or(0)
@@ -1224,5 +1362,41 @@ mod tests {
         let scan = scan_claude(&format!("{USER}\n{skill}\n{compact}\n"));
         assert_eq!(scan.last_user_text.as_deref(), Some("go"));
         assert_eq!(scan.user_turns, 1);
+    }
+
+    #[test]
+    fn codex_baseline_and_tail_at_skips_historical_lines() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("rollout.jsonl");
+        let old = concat!(
+            r#"{"ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}"#,
+            "\n",
+            r#"{"ordinal":2,"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1"}}"#,
+            "\n"
+        );
+        std::fs::write(&p, old).unwrap();
+        let base = codex_baseline(&p);
+        assert_eq!(base.ordinal, 2);
+        assert_eq!(base.byte_offset, old.len() as u64);
+
+        let mut tail = CodexTail::at(&p, base.ordinal, base.byte_offset, base.ino);
+        let initial = tail.poll().unwrap();
+        assert!(initial.latest_turn.is_none());
+
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        writeln!(
+            f,
+            r#"{{"ordinal":3,"type":"event_msg","payload":{{"type":"task_started","turn_id":"t2"}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"ordinal":4,"type":"event_msg","payload":{{"type":"task_complete","turn_id":"t2"}}}}"#
+        )
+        .unwrap();
+        let updated = tail.poll().unwrap();
+        assert_eq!(updated.latest_turn.as_deref(), Some("t2"));
+        assert!(updated.turn_complete);
     }
 }

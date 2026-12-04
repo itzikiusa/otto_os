@@ -56,3 +56,13 @@ export function reportLinkBridge(deps: ReportLinkBridgeDeps): (ev: FrameMessage)
     return true;
   };
 }
+
+const LINK_BRIDGE =
+  "<script>document.addEventListener('click',function(e){var a=e.target&&e.target.closest&&e.target.closest('a[href]');" +
+  "if(!a)return;var h=a.href;if(!/^https?:/i.test(h))return;e.preventDefault();" +
+  "parent.postMessage({type:'otto-insights-open',url:h},'*');},true);<\/script>";
+
+export function withLinkBridge(doc: string): string {
+  const i = doc.toLowerCase().lastIndexOf('</body>');
+  return i >= 0 ? doc.slice(0, i) + LINK_BRIDGE + doc.slice(i) : doc + LINK_BRIDGE;
+}

@@ -242,6 +242,7 @@ pub fn spawn_post_listen_work<F>(
     ready.as_mut().enable();
     otto_core::supervise::spawn_boxed(async move {
         ready.await;
+        ctx.agent_runtime.arm_resumes();
         let t = std::time::Instant::now();
         tokio::join!(
             ctx.plugins.start_enabled(),
@@ -256,6 +257,12 @@ pub fn spawn_post_listen_work<F>(
                 .await;
             },
             async {
+                // Let the UI's initial post-restart HTTP/WS burst complete
+                // before `PRAGMA optimize` / inline compaction takes the sole
+                // SQLite writer connection.
+                if std::env::var("OTTO_E2E_FAST_TIMERS").is_err() {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
                 if !crate::shutdown::is_shutting_down() {
                     super::open::boot_maintenance(&ctx.pool).await;
                 }

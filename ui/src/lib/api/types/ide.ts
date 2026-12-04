@@ -23,7 +23,8 @@ export interface IdeFsEntry {
   path: string;
   kind: IdeFsEntryKind;
   size?: number;
-  mtime?: number | string | null;
+  /** RFC 3339 locally; `ls` text ("Jun 20 12:00") on Remote SSH. */
+  mtime?: string | null;
   git_status?: 'M' | 'A' | 'D' | '?' | string | null;
   language?: string | null;
 }
@@ -554,7 +555,15 @@ export interface IdeRunState {
   started_at?: string | number;
   duration_ms?: number | null;
   output_seq?: number;
+  /** `GET /ide/runs/{id}/events?deltas=true` frames after the first: `output` holds only the lines
+   *  from `output_from_seq` on (`output_delta`), `tests` only new results (`tests_delta`) or
+   *  nothing because they are unchanged (`tests_omitted`). */
+  output_from_seq?: number;
+  output_delta?: boolean;
   output: string[];
+  tests_seq?: number;
+  tests_delta?: boolean;
+  tests_omitted?: boolean;
   tests: IdeTestResult[];
   coverage_pct?: number | null;
   coverage_summary?: string | null;
@@ -613,6 +622,12 @@ export interface IdeTestSession {
   started_at: string;
   duration_ms?: number | null;
   tests: IdeTestResult[];
+  total_tests?: number;
+  passed_count?: number;
+  failed_count?: number;
+  skipped_count?: number;
+  /** A summary row: `tests` is empty, `GET /ide/runs/{id}/history/{session}` returns them. */
+  details_omitted?: boolean;
 }
 
 export interface IdeTestHistoryResp {
@@ -724,6 +739,11 @@ export interface IdeDebugSessionSnapshot {
   inline_values: IdeInlineValue[];
   breakpoints: IdeBreakpoint[];
   output: IdeDebugOutput[];
+  /** Highest output `seq` written. `events?deltas=true` frames after the first carry only new
+   *  entries (`output_delta`) or none because output is unchanged (`output_omitted`). */
+  output_seq?: number;
+  output_delta?: boolean;
+  output_omitted?: boolean;
   error?: string | null;
   /** Next-step class of a start failure next to `error`. */
   error_kind?: 'adapter_missing' | 'toolchain_missing' | 'build_failed' | null;

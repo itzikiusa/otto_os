@@ -24,9 +24,42 @@ async function attempt(what: string, done: string | null, call: () => Promise<un
   }
 }
 
-/** "Retry step" re-runs the step and what follows it; "Retry only this step" just the step. */
-export function retryStep(runId: string, nodeId: string, downstream = true): Promise<boolean> {
-  return attempt('retry the step', 'Retrying the step', () => retryRunNode(runId, nodeId, downstream));
+/** "Retry step" re-runs the step and what follows it after confirming the
+ *  step name and downstream scope; "Retry only this step" just the step. */
+export async function retryStep(
+  runId: string,
+  nodeId: string,
+  downstream = true,
+  opts?: { stepName?: string; canRetryOnly?: boolean },
+): Promise<boolean> {
+  if (!downstream) {
+    return attempt('retry the step', 'Retrying the step', () => retryRunNode(runId, nodeId, false));
+  }
+  const label = opts?.stepName?.trim() || nodeId;
+  const msg = `Re-run “${label}” and all steps after it? Downstream steps — including posts, PR updates, or writes — will run again.`;
+  let includeDownstream = true;
+  if (opts?.canRetryOnly) {
+    const { value } = await confirmer.choose(msg, {
+      title: `Retry from “${label}”?`,
+      options: [
+        { value: 'downstream', label: 'Retry step & downstream', kind: 'primary' },
+        { value: 'only', label: 'Retry this step only', kind: 'normal' },
+      ],
+    });
+    if (!value) return false;
+    includeDownstream = value === 'downstream';
+  } else {
+    const ok = await confirmer.ask(msg, {
+      title: `Retry from “${label}”?`,
+      confirmLabel: 'Retry step & downstream',
+    });
+    if (!ok) return false;
+  }
+  return attempt(
+    'retry the step',
+    includeDownstream ? 'Retrying from this step' : 'Retrying the step',
+    () => retryRunNode(runId, nodeId, includeDownstream),
+  );
 }
 
 /** Stop a running run, after a confirmation. */
@@ -40,8 +73,10 @@ export function cancelQueued(runId: string): Promise<boolean> {
   return attempt('cancel the run', 'Run canceled', () => api.post(`${run(runId)}/cancel`, {}));
 }
 
-export function skipStep(runId: string, nodeId: string): Promise<boolean> {
-  return attempt('skip the step', 'Step skipped', () => api.post(`${run(runId)}/nodes/${encodeURIComponent(nodeId)}/skip`, {}));
+/** Skip a running step, after a confirmation: its agent's work is lost. */
+export async function skipStep(runId: string, nodeId: string): Promise<boolean> {
+  const ok = await confirmer.ask('The step’s agent is stopped and the run continues without its output.', { title: 'Skip this step?', confirmLabel: 'Skip step', danger: true });
+  return ok && attempt('skip the step', 'Step skipped', () => api.post(`${run(runId)}/nodes/${encodeURIComponent(nodeId)}/skip`, {}));
 }
 
 export function pauseRun(runId: string): Promise<boolean> {

@@ -5,6 +5,7 @@
   //   http  — Otto POSTs JSON-RPC to `url` with headers (+ secret headers).
   // Secret env/header values are write-only: they go to the macOS Keychain and
   // are never returned — responses only carry their key names + has_secret.
+  import { untrack } from 'svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { toastError } from '../../lib/toastError';
   import { announce } from '../../lib/announce.svelte';
@@ -16,44 +17,54 @@
   import type {
     CreateMcpControlServerReq,
     McpInjectionRisk,
+    McpServerDetail,
     McpToolAccess,
     McpTransport,
+    UpdateMcpControlServerReq,
   } from '../../lib/api/types';
   import { MCP_SERVER_TEMPLATES, type McpServerTemplate } from './templates';
   import AvailableIn from './AvailableIn.svelte';
-  import { scopeBody, scopeConfirm, widens, type Scope, type ScopeMode } from './serverScope';
+  import { scopeBody, scopeConfirm, scopeMode as inferScopeMode, scopeOf, widens, type Scope, type ScopeMode } from './serverScope';
   import { confirmer } from '../../lib/confirm.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
 
   interface Props {
     wsId: string;
+    server?: McpServerDetail | null;
     onclose: () => void;
     onsaved: () => void;
   }
-  let { wsId, onclose, onsaved }: Props = $props();
+  let { wsId, server = null, onclose, onsaved }: Props = $props();
+  const isEdit = $derived(!!server);
+  const initial = untrack(() => server);
+  const formatKv = (rec: Record<string, string> | undefined): string =>
+    Object.entries(rec ?? {}).map(([k, v]) => `${k}=${v}`).join('\n');
+  const initialScope: Scope = initial ? scopeOf(initial) : { all: false, shared: [] };
 
-  let name = $state('');
+  let name = $state(initial?.name ?? '');
   // Governed: Otto's gateway runs it. Native: the agent CLI launches it from
   // `.mcp.json` (stdio only, nothing governed) through `/mcp-servers`.
   let runs = $state<McpRunMode>('governed');
-  let transport = $state<McpTransport>('stdio');
-  let description = $state('');
+  let transport = $state<McpTransport>((initial?.transport as McpTransport) ?? 'stdio');
+  let description = $state(initial?.description ?? '');
   // stdio
-  let command = $state('');
-  let argsText = $state('');
-  let envText = $state('');
+  let command = $state(initial?.command ?? '');
+  let argsText = $state((initial?.args ?? []).join('\n'));
+  let envText = $state(formatKv(initial?.env));
   let secretEnvText = $state('');
+  let secretEnvDirty = $state(false);
   // http
-  let url = $state('');
-  let headersText = $state('');
+  let url = $state(initial?.url ?? '');
+  let headersText = $state(formatKv(initial?.headers));
   let secretHeadersText = $state('');
+  let secretHeadersDirty = $state(false);
   // governance
-  let injectionRisk = $state<McpInjectionRisk>('medium');
-  let defaultToolAccess = $state<McpToolAccess>('allow');
-  let enabled = $state(false);
+  let injectionRisk = $state<McpInjectionRisk>((initial?.injection_risk as McpInjectionRisk) ?? 'medium');
+  let defaultToolAccess = $state<McpToolAccess>((initial?.default_tool_access as McpToolAccess) ?? 'allow');
+  let enabled = $state(initial?.enabled ?? false);
   let advancedOpen = $state(false);
-  let scope = $state<Scope>({ all: false, shared: [] });
-  let scopeMode = $state<ScopeMode>('this');
+  let scope = $state<Scope>(initialScope);
+  let scopeMode = $state<ScopeMode>(inferScopeMode(initialScope));
   // A direct server is never shared; "Selected" needs a pick.
   const shareable = $derived(runs === 'governed');
   const scopeIncomplete = $derived(shareable && scopeMode === 'selected' && scope.shared.length === 0);
@@ -150,11 +161,56 @@
       announce(invalid, { assertive: true });
       return;
     }
-    if (shareable && widens({ all: false, shared: [] }, scope)) {
+    const baseScope: Scope = server ? scopeOf(server) : { all: false, shared: [] };
+    if (shareable && widens(baseScope, scope)) {
       const c = scopeConfirm(name.trim(), scope, wsName);
       if (!(await confirmer.ask(c.message, { title: c.title, confirmLabel: c.confirmLabel }))) return;
     }
-    if (runs === 'native') return saveNative();
+    if (!isEdit && runs === 'native') return saveNative();
+    if (isEdit && server) {
+      const patch: UpdateMcpControlServerReq = {};
+      const nextName = name.trim();
+      const nextDesc = description.trim() || null;
+      if (nextName !== server.name) patch.name = nextName;
+      if (nextDesc !== (server.description ?? null)) patch.description = nextDesc;
+      if (injectionRisk !== server.injection_risk) patch.injection_risk = injectionRisk;
+      if (defaultToolAccess !== server.default_tool_access) patch.default_tool_access = defaultToolAccess;
+      if (enabled !== server.enabled) patch.enabled = enabled;
+      if (transport === 'stdio') {
+        const nextCmd = command.trim();
+        const nextArgs = parseLines(argsText);
+        const nextEnv = parseKv(envText);
+        if (nextCmd !== server.command) patch.command = nextCmd;
+        if (JSON.stringify(nextArgs) !== JSON.stringify(server.args)) patch.args = nextArgs;
+        if (JSON.stringify(nextEnv) !== JSON.stringify(server.env)) patch.env = nextEnv;
+        if (secretEnvDirty) patch.secret_env = parseKv(secretEnvText);
+      } else {
+        const nextUrl = url.trim();
+        const nextHeaders = parseKv(headersText);
+        if (nextUrl !== (server.url ?? '')) patch.url = nextUrl;
+        if (JSON.stringify(nextHeaders) !== JSON.stringify(server.headers)) patch.headers = nextHeaders;
+        if (secretHeadersDirty) patch.secret_headers = parseKv(secretHeadersText);
+      }
+      if (scope.all !== baseScope.all || JSON.stringify(scope.shared) !== JSON.stringify(baseScope.shared)) {
+        Object.assign(patch, scopeBody(scope));
+      }
+      if (Object.keys(patch).length === 0) {
+        onclose();
+        return;
+      }
+      saving = true;
+      try {
+        await mcpCpApi.cpUpdate(server.id, patch);
+        toasts.success('MCP server updated', nextName);
+        onsaved();
+        onclose();
+      } catch (e) {
+        toastError('Couldn’t update server', e);
+      } finally {
+        saving = false;
+      }
+      return;
+    }
     const body: CreateMcpControlServerReq = {
       name: name.trim(),
       transport,
@@ -188,8 +244,9 @@
   }
 </script>
 
-<Modal title="Add MCP server" width={560} {onclose}>
+<Modal title={isEdit ? `Edit ${server?.name ?? 'MCP server'}` : 'Add MCP server'} width={560} {onclose}>
   <div class="form">
+    {#if !isEdit}
     <label class="field">
       <span>Start from a template <em>(optional)</em></span>
       <select
@@ -212,6 +269,7 @@
         {/if}
       </p>
     {/if}
+    {/if}
 
     <label class="field">
       <span>Name</span>
@@ -219,6 +277,7 @@
       {#if nameError}<span id="mcp-server-name-err" class="field-error">{nameError}</span>{/if}
     </label>
 
+    {#if !isEdit}
     <label class="field">
       <span>Runs</span>
       <select bind:value={runs} data-testid="mcp-server-runs" onchange={() => { if (runs === 'native') transport = 'stdio'; }}>
@@ -237,6 +296,7 @@
         <option value="sse">sse (older HTTP + event stream servers)</option>
       </select>
     </label>
+    {/if}
     {/if}
 
     {#if transport === 'stdio'}
@@ -264,7 +324,7 @@
       </label>
       <label class="field">
         <span>Secret env <em>(KEY=value — stored in Keychain, never shown again)</em></span>
-        <textarea dir="ltr" bind:value={secretEnvText} rows="2" class="mono" placeholder="GITHUB_TOKEN=ghp_…" aria-invalid={envError != null} aria-describedby={envError ? 'mcp-server-env-err' : undefined} oninput={() => (envError = null)}></textarea>
+        <textarea dir="ltr" bind:value={secretEnvText} rows="2" class="mono" placeholder={isEdit && server?.secret_env_keys.length ? `Saved: ${server.secret_env_keys.join(', ')} (leave untouched to keep)` : 'GITHUB_TOKEN=ghp_…'} aria-invalid={envError != null} aria-describedby={envError ? 'mcp-server-env-err' : undefined} oninput={() => { envError = null; secretEnvDirty = true; }}></textarea>
         {#if envError}<span id="mcp-server-env-err" class="field-error">{envError}</span>{/if}
       </label>
     {:else}
@@ -279,7 +339,7 @@
       </label>
       <label class="field">
         <span>Secret headers <em>(stored in Keychain, never shown again)</em></span>
-        <textarea dir="ltr" bind:value={secretHeadersText} rows="2" class="mono" placeholder="Authorization=Bearer …"></textarea>
+        <textarea dir="ltr" bind:value={secretHeadersText} rows="2" class="mono" placeholder={isEdit && server?.secret_header_keys.length ? `Saved: ${server.secret_header_keys.join(', ')} (leave untouched to keep)` : 'Authorization=Bearer …'} oninput={() => (secretHeadersDirty = true)}></textarea>
       </label>
     {/if}
 
@@ -330,7 +390,7 @@
   {#snippet footer()}
     <button class="btn" onclick={onclose} disabled={saving}>Cancel</button>
     <button class="btn primary" onclick={save} disabled={saving || scopeIncomplete} title={scopeIncomplete ? 'Pick at least one workspace' : undefined}>
-      {saving ? 'Adding…' : 'Add server'}
+      {saving ? (isEdit ? 'Saving…' : 'Adding…') : (isEdit ? 'Save changes' : 'Add server')}
     </button>
   {/snippet}
 </Modal>

@@ -33,7 +33,9 @@ test('site credentials are reachable and summaries identify degraded fetches', a
   await page.route('**/browser/page?url=**', r => r.fulfill({ json: { url: 'https://example.invalid/page', title: 'Page', markdown: 'Body', html: '<p>Body</p>', engine: 'plain-fetch', degraded: true } }));
   await page.route('**/browser/summarize', r => r.fulfill({ json: { summary: 'A draft summary', engine: 'plain-fetch', degraded: true } }));
   await page.goto('/#/browser');
-  await page.getByRole('button', { name: 'Site credentials', exact: true }).click();
+  // Off the desktop app (no autofill) Site credentials lives in the header ⋯.
+  await page.getByRole('button', { name: 'More browser actions' }).click();
+  await page.getByRole('menuitem', { name: 'Site credentials…' }).click();
   const modal = page.getByRole('dialog', { name: 'Site credentials', exact: true });
   await expect(modal.getByText('No saved site credentials', { exact: true })).toBeVisible();
   await expect(modal.getByRole('button', { name: 'Add credential', exact: true })).toBeVisible();
@@ -41,7 +43,8 @@ test('site credentials are reachable and summaries identify degraded fetches', a
   await expect(modal).not.toBeVisible();
   await page.getByPlaceholder('e.g. https://example.com').fill('https://example.invalid/page');
   await page.getByPlaceholder('e.g. https://example.com').press('Enter');
-  await page.getByRole('button', { name: 'Summarize this page' }).click();
+  await page.getByRole('button', { name: 'More browser tools' }).click();
+  await page.getByRole('menuitem', { name: 'Summarize this page' }).click();
   await expect(page.locator('.summary')).toContainText('A draft summary');
   await expect(page.locator('.summary')).toContainText('plain-fetch');
   await expect(page.locator('.summary')).toContainText('No JavaScript ran');

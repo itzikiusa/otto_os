@@ -19,6 +19,8 @@
   import { harnessLabel } from '../../../lib/providers';
   import { auth } from '../../../lib/stores/auth.svelte';
   import { now } from '../../../lib/stores/now.svelte';
+  import { loadErrorText } from '../../../lib/loadError';
+  import LoadState from '../../../lib/components/LoadState.svelte';
   import { toastError } from '../../../lib/toastError';
   import { formatDuration } from './workLog';
   import { toasts } from '../../../lib/toast.svelte';
@@ -46,6 +48,8 @@
   const hostOpen = $derived(openChild?.());
 
   let gone = $state(false);
+  let loadError = $state<string | null>(null);
+  let retryTick = $state(0);
   let open = $state(false);
   let stopping = $state(false);
 
@@ -68,9 +72,17 @@
     return untrack(() => runtimeViews.open(child));
   });
   $effect(() => {
+    void retryTick;
     const child = id;
     if (removed || isGone || untrack(() => runtimeThreads.get(child))) return;
-    untrack(() => void runtimeThreads.loadOne(child).catch(() => (gone = true)));
+    loadError = null;
+    untrack(() =>
+      void runtimeThreads.loadOne(child).catch((e: unknown) => {
+        const status = (e as { status?: unknown } | null)?.status;
+        if (status === 404) gone = true;
+        else loadError = loadErrorText(e);
+      }),
+    );
   });
 
   const st = $derived(childState(s, p));
@@ -89,7 +101,7 @@
   const parentAgent = $derived(parentRow ? harnessLabel(parentRow.provider).replace(/ Code$/, '') : null);
   let handing = $state(false);
   let handed = $state(false);
-  const line = $derived(isGone ? 'This thread was deleted' : live ? activityOf(p) : firstLine(answer) || null);
+  const line = $derived(isGone ? 'This thread was deleted' : loadError ? loadError : live ? activityOf(p) : firstLine(answer) || null);
   const elapsed = $derived.by(() => {
     const ms = elapsedMs(p, now());
     return ms === null ? null : formatDuration(ms);
@@ -134,16 +146,19 @@
     {provider}
     {name}
     {sub}
-    tone={isGone ? 'off' : rowTone(st.tone)}
-    status={isGone ? 'Deleted' : st.label}
+    tone={isGone ? 'off' : loadError ? 'failed' : rowTone(st.tone)}
+    status={isGone ? 'Deleted' : loadError ? 'Unavailable' : st.label}
     {elapsed}
     result={line}
     expanded={open}
-    ontoggle={answer || (!p && !live && !isGone && !!s) ? () => { open = !open; if (open) threadMeta.markSeen(id); } : undefined}
-    onstop={live && !isGone && s?.status !== 'closed' && !stopping && !readOnly?.() ? () => void stop() : undefined}
-    onrow={isGone || (!hostOpen && readOnly?.()) ? undefined : (e) => (hostOpen ? hostOpen(id) : openChildThread(id, mainViewKey(e)))}
+    ontoggle={answer || (!p && !live && !isGone && !loadError && !!s) ? () => { open = !open; if (open) threadMeta.markSeen(id); } : undefined}
+    onstop={live && !isGone && !loadError && s?.status !== 'closed' && !stopping && !readOnly?.() ? () => void stop() : undefined}
+    onrow={isGone || loadError || (!hostOpen && readOnly?.()) ? undefined : (e) => (hostOpen ? hostOpen(id) : openChildThread(id, mainViewKey(e)))}
     testid="runtime-child-row-{id}"
   />
+  {#if loadError && !isGone}
+    <LoadState what="this thread" variant="compact" loading={false} error={loadError} empty={false} onretry={() => { loadError = null; retryTick += 1; }} />
+  {/if}
   {#if parentRow && parentRow.status !== 'closed' && answer && !live && !isGone && !readOnly?.()}
     <button
       type="button"

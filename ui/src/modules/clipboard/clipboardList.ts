@@ -29,12 +29,12 @@ export function dayLabel(ms: number, now: number): string {
 }
 
 /** Pinned first, then by the day each entry was last copied (newest first,
- *  as the shell sends them), capped at RENDER_CAP rows. */
-export function groupByDay(entries: readonly ClipEntry[], now: number): ClipGroup[] {
+ *  as the shell sends them), capped at `limit` rows (defaults to RENDER_CAP). */
+export function groupByDay(entries: readonly ClipEntry[], now: number, limit = RENDER_CAP): ClipGroup[] {
   const groups: ClipGroup[] = [];
   const pinned = entries.filter((e) => e.pinned);
   const rest = entries.filter((e) => !e.pinned);
-  for (const e of [...pinned, ...rest].slice(0, RENDER_CAP)) {
+  for (const e of [...pinned, ...rest].slice(0, Math.max(0, limit))) {
     const label = e.pinned ? 'Pinned' : dayLabel(e.last_ms, now);
     const last = groups[groups.length - 1];
     if (last?.label === label) last.items.push(e);

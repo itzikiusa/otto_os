@@ -197,6 +197,11 @@
       delete next[target.path];
       collapsedFiles = next;
     }
+    const grp = fileGroups.find((g) => g.path === target.path);
+    const posInGroup = grp ? grp.items.findIndex((it) => it.flatIdx === navProblemIdx) : -1;
+    if (posInGroup >= GROUP_ITEM_CAP && !showAllGroups[target.path]) {
+      showAllGroups = { ...showAllGroups, [target.path]: true };
+    }
     jumpToProblem(target, navProblemIdx);
     await tick();
     bodyEl?.querySelector<HTMLElement>(`[data-prob-idx="${navProblemIdx}"]`)?.scrollIntoView({

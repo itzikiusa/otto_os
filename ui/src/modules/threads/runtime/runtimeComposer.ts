@@ -454,9 +454,9 @@ export function mapChildThreadSummaries(children: readonly RuntimeSession[]): Li
   return out;
 }
 
-/** ⇧⇥ toggles a structured thread's Plan mode (as on the New thread stage). */
+/** ⌃⇧P toggles a structured thread's Plan mode (preserving Shift+Tab for reverse focus). */
 export function isPlanToggleKey(e: KeyboardEvent): boolean {
-  return e.key === 'Tab' && e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey;
+  return e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey && (e.key === 'P' || e.key === 'p' || e.code === 'KeyP');
 }
 
 export function composerPlaceholderText(
@@ -470,7 +470,7 @@ export function composerPlaceholderText(
   if (closed) return 'Send a message to reopen this thread';
   // The dock above is the one place to answer; typing here still sends.
   if (approvals.size > 0) return 'Answer above, or type to send a message instead';
-  if (plan) return 'Plan mode: the agent researches and proposes, and changes nothing. ⇧⇥ leaves Plan';
+  if (plan) return 'Plan mode: the agent researches and proposes, and changes nothing. ⌃⇧P leaves Plan';
   if (running) return steer ? 'Steer: the agent reads this at its next step' : 'Queue a follow-up for when this turn ends';
   return agentChat ? `Message ${agentChat}…` : 'Ask anything. @ files or agents, / commands';
 }

@@ -41,6 +41,16 @@ export function renderGuideHtml(markdown: string): string {
     }
     const wrap = doc.createElement('div');
     wrap.className = 'table-wrap';
+    wrap.setAttribute('tabindex', '0');
+    wrap.setAttribute('role', 'region');
+    let headingText = '';
+    for (let prev = table.previousElementSibling; prev; prev = prev.previousElementSibling) {
+      if (/^H[1-6]$/.test(prev.tagName)) {
+        headingText = prev.textContent?.trim() ?? '';
+        break;
+      }
+    }
+    wrap.setAttribute('aria-label', headingText ? `${headingText} table` : 'Reference table');
     table.replaceWith(wrap);
     wrap.appendChild(table);
   }

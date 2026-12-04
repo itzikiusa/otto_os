@@ -18,8 +18,6 @@ use std::time::{Duration, Instant};
 
 use crate::resource_cache::ResourceCache;
 use async_trait::async_trait;
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine as _;
 use otto_core::Result;
 use serde_json::Value;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow, PgSslMode};
@@ -54,6 +52,12 @@ const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Rows per decode task handed to the blocking pool.
 const DECODE_CHUNK: usize = 1024;
+/// Raw wire-byte threshold that flushes a decode chunk even when row count is small.
+const DECODE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum in-flight decode tasks and buffered raw bytes awaiting decode so
+/// clipped oversized cells never accumulate unboundedly in raw `PgRow` buffers.
+const MAX_INFLIGHT_DECODE_TASKS: usize = 2;
+const MAX_INFLIGHT_DECODE_BYTES: usize = 8 * 1024 * 1024;
 /// A tail of at most this many cells is decoded inline (a spawn costs more).
 const INLINE_DECODE_CELLS: usize = 16 * 1024;
 
@@ -969,11 +973,14 @@ impl Driver for PostgresDriver {
             .unwrap_or_else(|| "public".to_string());
         let snap = self.completion_snapshot(cfg, &scope).await;
         let sql_ctx = crate::complete::sql::analyze(&ctx.prefix, &ctx.suffix);
-        let items = crate::complete::sql::assemble(&sql_ctx, &snap, KEYWORDS, FUNCTIONS);
-        Ok(CompletionResponse {
-            items,
-            ..Default::default()
-        })
+        let (items, truncated) = crate::complete::sql::assemble_for_prefix(
+            &sql_ctx,
+            &snap,
+            KEYWORDS,
+            FUNCTIONS,
+            &ctx.prefix,
+        );
+        Ok(CompletionResponse { items, truncated })
     }
 
     async fn invalidate_completion_cache(&self, cfg: &ResolvedConfig) {
@@ -994,7 +1001,8 @@ impl Driver for PostgresDriver {
         ctx: &CompletionContext,
     ) -> Vec<crate::types::CompletionItem> {
         let sql_ctx = crate::complete::sql::analyze(&ctx.prefix, &ctx.suffix);
-        crate::complete::sql::assemble(&sql_ctx, snap, KEYWORDS, FUNCTIONS)
+        crate::complete::sql::assemble_for_prefix(&sql_ctx, snap, KEYWORDS, FUNCTIONS, &ctx.prefix)
+            .0
     }
 
     /// Streaming export via sqlx's row cursor (`.fetch`) — one row at a time,
@@ -1035,7 +1043,7 @@ impl Driver for PostgresDriver {
             .map_err(types::upstream)?;
 
         let mut rows = sqlx::query(sqlx::AssertSqlSafe(statement)).fetch(&mut *conn);
-        let mut sink = ExportSink::new(w, format);
+        let mut sink = ExportSink::for_writer(w, format);
         let mut header_written = false;
         let mut decoders: Vec<PgCell> = Vec::new();
         let mut n: usize = 0;
@@ -1062,10 +1070,11 @@ impl Driver for PostgresDriver {
                     .map(|c| pg_cell_decoder(c.type_info().name()))
                     .collect();
             }
+            // Exports carry every byte of a cell: no MAX_CELL_CHARS cap here.
             let cells: Vec<Value> = decoders
                 .iter()
                 .enumerate()
-                .map(|(i, dec)| pg_cell(&row, i, *dec))
+                .map(|(i, dec)| pg_cell_full(&row, i, *dec))
                 .collect();
             sink.write_row(&cells)
                 .map_err(|e| otto_core::Error::Internal(format!("write export row: {e}")))?;
@@ -2016,7 +2025,13 @@ async fn exec_read_conn(
     let mut columns: Vec<Column> = Vec::new();
     let mut decoders: std::sync::Arc<[PgCell]> = std::sync::Arc::from(Vec::new());
     let mut chunk: Vec<PgRow> = Vec::with_capacity(DECODE_CHUNK);
-    let mut decoding: Vec<tokio::task::JoinHandle<(Vec<Vec<Value>>, bool)>> = Vec::new();
+    let mut chunk_bytes = 0usize;
+    type DecodeChunkTask = (usize, tokio::task::JoinHandle<(Vec<Vec<Value>>, bool)>);
+    let mut decoding: std::collections::VecDeque<DecodeChunkTask> =
+        std::collections::VecDeque::new();
+    let mut inflight_bytes = 0usize;
+    let mut out_rows: Vec<Vec<Value>> = Vec::new();
+    let mut cells_truncated = false;
     let mut kept = 0usize;
     let mut truncated = false;
     let mut truncated_reason = None;
@@ -2036,28 +2051,46 @@ async fn exec_read_conn(
                 && types::drain_leftover(&mut stream, types::LEFTOVER_DRAIN_ROWS).await);
             break;
         }
-        // Always keep at least one row so a single huge row still shows.
-        if !budget.charge(raw_row_json_len(&row, &decoders)) && kept > 0 {
+        // Keep at least one row ONCE per response via `charge_row`.
+        if !budget.charge_row(raw_row_json_len(&row, &decoders)) {
             truncated = true;
             truncated_reason = Some(types::TruncatedReason::Bytes);
             unread = true;
             break;
         }
         kept += 1;
+        chunk_bytes = chunk_bytes.saturating_add(raw_row_wire_bytes(&row, decoders.len()));
         chunk.push(row);
-        if chunk.len() >= DECODE_CHUNK {
+        if chunk.len() >= DECODE_CHUNK || chunk_bytes >= DECODE_CHUNK_BYTES {
+            while decoding.len() >= MAX_INFLIGHT_DECODE_TASKS
+                || inflight_bytes >= MAX_INFLIGHT_DECODE_BYTES
+            {
+                let Some((done_bytes, task)) = decoding.pop_front() else {
+                    break;
+                };
+                inflight_bytes = inflight_bytes.saturating_sub(done_bytes);
+                let (rows, capped) = task
+                    .await
+                    .map_err(|e| otto_core::Error::Internal(format!("decode task failed: {e}")))?;
+                out_rows.extend(rows);
+                cells_truncated |= capped;
+            }
             let rows = std::mem::take(&mut chunk);
+            let flushed_bytes = std::mem::take(&mut chunk_bytes);
             let dec = decoders.clone();
-            decoding.push(tokio::task::spawn_blocking(move || {
-                decode_pg_rows(&rows, &dec)
-            }));
+            inflight_bytes = inflight_bytes.saturating_add(flushed_bytes);
+            decoding.push_back((
+                flushed_bytes,
+                tokio::task::spawn_blocking(move || decode_pg_rows(&rows, &dec)),
+            ));
         }
     }
     drop(stream);
 
-    let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(kept);
-    let mut cells_truncated = false;
-    for task in decoding {
+    if out_rows.capacity() < kept {
+        out_rows.reserve(kept - out_rows.len());
+    }
+    for (_, task) in decoding {
         let (rows, capped) = task
             .await
             .map_err(|e| otto_core::Error::Internal(format!("decode task failed: {e}")))?;
@@ -2102,12 +2135,30 @@ fn decode_pg_rows(rows: &[PgRow], decoders: &[PgCell]) -> (Vec<Vec<Value>>, bool
                 .iter()
                 .enumerate()
                 .map(|(i, dec)| {
-                    types::cap_cell_tracked(pg_cell(row, i, *dec), &mut cells_truncated)
+                    types::cap_cell_tracked(
+                        pg_cell(row, i, *dec, types::MAX_CELL_CHARS, &mut cells_truncated),
+                        &mut cells_truncated,
+                    )
                 })
                 .collect()
         })
         .collect();
     (rows, cells_truncated)
+}
+
+/// Actual unclipped raw wire bytes held by one `PgRow`.
+fn raw_row_wire_bytes(row: &PgRow, cols: usize) -> usize {
+    let mut n = 64usize;
+    for i in 0..cols {
+        let len = row
+            .try_get_raw(i)
+            .ok()
+            .filter(|v| !sqlx::ValueRef::is_null(v))
+            .and_then(|v| v.as_bytes().ok().map(<[u8]>::len))
+            .unwrap_or(0);
+        n = n.saturating_add(len.max(16));
+    }
+    n
 }
 
 /// Estimated JSON size of a row from its raw wire bytes (no decoding).
@@ -2183,9 +2234,20 @@ fn pg_cell_decoder(type_name: &str) -> PgCell {
     }
 }
 
+/// Streamed exports preserve the complete cell, independent of preview limits.
+fn pg_cell_full(row: &PgRow, idx: usize, dec: PgCell) -> Value {
+    pg_cell(row, idx, dec, usize::MAX, &mut false)
+}
+
 /// Decode one cell with its column's decoder — the same shaping the cascade
 /// applies to that type; a rejected value falls back to the cascade.
-fn pg_cell(row: &PgRow, idx: usize, dec: PgCell) -> Value {
+fn pg_cell(
+    row: &PgRow,
+    idx: usize,
+    dec: PgCell,
+    limit: usize,
+    cells_truncated: &mut bool,
+) -> Value {
     use sqlx::types::chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
     use sqlx::types::Uuid;
     fn text<T: ToString>(v: Option<T>) -> Value {
@@ -2218,11 +2280,14 @@ fn pg_cell(row: &PgRow, idx: usize, dec: PgCell) -> Value {
             .try_get::<Option<Value>, _>(idx)
             .map(|v| v.unwrap_or(Value::Null))
             .ok(),
-        PgCell::Numeric => Some(raw_text_cell(row.try_get_raw(idx), numeric_text)),
-        PgCell::Bit => Some(raw_text_cell(row.try_get_raw(idx), bit_text)),
+        PgCell::Numeric => Some(raw_text_cell(row.try_get_raw(idx), numeric_text, limit)),
+        PgCell::Bit => Some(raw_text_cell(row.try_get_raw(idx), bit_text, limit)),
         PgCell::Text => row
-            .try_get::<Option<String>, _>(idx)
-            .map(|v| v.map(Value::String).unwrap_or(Value::Null))
+            .try_get::<Option<&str>, _>(idx)
+            .map(|v| {
+                v.map(|s| types::cap_str_limited(s, limit, cells_truncated))
+                    .unwrap_or(Value::Null)
+            })
             .ok(),
         PgCell::TimestampTz => row
             .try_get::<Option<DateTime<Utc>>, _>(idx)
@@ -2237,7 +2302,7 @@ fn pg_cell(row: &PgRow, idx: usize, dec: PgCell) -> Value {
         PgCell::Uuid => row.try_get::<Option<Uuid>, _>(idx).map(text).ok(),
         PgCell::Cascade => None,
     };
-    hit.unwrap_or_else(|| pg_value_to_json(row, idx))
+    hit.unwrap_or_else(|| pg_value_to_json(row, idx, limit, cells_truncated))
 }
 
 async fn exec_write_conn(conn: &mut sqlx::PgConnection, statement: &str) -> Result<QueryResult> {
@@ -2255,7 +2320,7 @@ async fn exec_write_conn(conn: &mut sqlx::PgConnection, statement: &str) -> Resu
 /// strongly typed, so we try each supported type in turn (sqlx rejects an
 /// incompatible `try_get`), formatting temporal/decimal/uuid types as strings and
 /// falling back to base64 bytes then Null.
-fn pg_value_to_json(row: &PgRow, idx: usize) -> Value {
+fn pg_value_to_json(row: &PgRow, idx: usize, limit: usize, cells_truncated: &mut bool) -> Value {
     use sqlx::types::chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
     use sqlx::types::{BigDecimal, Uuid};
 
@@ -2288,8 +2353,10 @@ fn pg_value_to_json(row: &PgRow, idx: usize) -> Value {
             .map(|n| Value::String(n.to_string()))
             .unwrap_or(Value::Null);
     }
-    if let Ok(v) = row.try_get::<Option<String>, _>(idx) {
-        return v.map(Value::String).unwrap_or(Value::Null);
+    if let Ok(v) = row.try_get::<Option<&str>, _>(idx) {
+        return v
+            .map(|s| types::cap_str_limited(s, limit, cells_truncated))
+            .unwrap_or(Value::Null);
     }
     // Temporal types → ISO-ish strings (chrono formats without extra features).
     if let Ok(v) = row.try_get::<Option<DateTime<Utc>>, _>(idx) {
@@ -2377,16 +2444,16 @@ fn pg_value_to_json(row: &PgRow, idx: usize) -> Value {
             .map(|m| Value::String(m.to_string()))
             .unwrap_or(Value::Null);
     }
-    if let Ok(v) = row.try_get::<Option<Vec<u8>>, _>(idx) {
+    if let Ok(v) = row.try_get::<Option<&[u8]>, _>(idx) {
         return match v {
-            Some(bytes) => Value::String(B64.encode(bytes)),
+            Some(bytes) => types::cap_bytes_b64_limited(bytes, limit, cells_truncated),
             None => Value::Null,
         };
     }
     // Last resort — NEVER silently render a non-NULL cell as Null. User-defined
     // enums (binary encoding = the label text), citext, and future types render
     // as text when UTF-8, else base64. Only a true SQL NULL stays Null.
-    raw_cell_fallback(row.try_get_raw(idx))
+    raw_cell_fallback(row.try_get_raw(idx), limit, cells_truncated)
 }
 
 /// A cell Postgres sends as text in the text format and as `binary` bytes
@@ -2395,6 +2462,7 @@ fn pg_value_to_json(row: &PgRow, idx: usize) -> Value {
 fn raw_text_cell(
     raw: std::result::Result<sqlx::postgres::PgValueRef<'_>, sqlx::Error>,
     binary: fn(&[u8]) -> Option<String>,
+    limit: usize,
 ) -> Value {
     use sqlx::postgres::PgValueFormat;
     use sqlx::ValueRef as _;
@@ -2407,7 +2475,7 @@ fn raw_text_cell(
         PgValueFormat::Binary => raw.as_bytes().ok().and_then(binary),
     };
     text.map(Value::String)
-        .unwrap_or_else(|| raw_cell_fallback(Ok(raw)))
+        .unwrap_or_else(|| raw_cell_fallback(Ok(raw), limit, &mut false))
 }
 
 /// Binary NUMERIC as Postgres prints it: the column's display scale (`1.10`,
@@ -2481,17 +2549,18 @@ fn bit_text(b: &[u8]) -> Option<String> {
 /// that routed us here. Errors (no such column) → Null.
 fn raw_cell_fallback(
     raw: std::result::Result<sqlx::postgres::PgValueRef<'_>, sqlx::Error>,
+    limit: usize,
+    cells_truncated: &mut bool,
 ) -> Value {
-    use sqlx::{Value as _, ValueRef as _};
+    use sqlx::ValueRef as _;
     let Ok(raw) = raw else { return Value::Null };
     if raw.is_null() {
         return Value::Null;
     }
-    let owned = sqlx::ValueRef::to_owned(&raw);
-    match owned.try_decode_unchecked::<String>() {
-        Ok(s) => Value::String(s),
-        Err(_) => match owned.try_decode_unchecked::<Vec<u8>>() {
-            Ok(b) => Value::String(B64.encode(b)),
+    match raw.as_str() {
+        Ok(s) => types::cap_str_limited(s, limit, cells_truncated),
+        Err(_) => match raw.as_bytes() {
+            Ok(b) => types::cap_bytes_b64_limited(b, limit, cells_truncated),
             Err(_) => Value::Null,
         },
     }

@@ -18,23 +18,19 @@ function fixture() {
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
 const detail = (id: string) => ({ loop: { id, workspace_id: 'A' }, iterations: [] });
 
-test('closing detail discards queued reruns and late iteration bodies', async () => {
+test('closing detail discards late detail and iteration bodies', async () => {
   const { loops, calls } = fixture();
-  const first = loops.loadDetail('a'); const second = loops.loadDetail('a');
+  const first = loops.loadDetail('a');
   const iteration = loops.loadIteration('a', { idx: 1, status: 'done' });
   loops.closeDetail();
   calls[0].result.resolve(detail('a')); calls[1].result.resolve({ idx: 1, plan: 'old plan' });
   await first; await iteration; await settle();
-  const total = calls.length;
-  // Settle an erroneous rerun so failure never leaves the harness pending.
-  for (const call of calls.slice(2)) call.result.resolve(detail('a'));
-  await second;
-  assert.equal(total, 2, 'close must not launch a queued request');
+  assert.equal(calls.length, 2, 'close must not launch another request');
   assert.equal(loops.detail, null);
   assert.equal(Object.keys(loops.fullIterations).length, 0);
 });
 
-test('opening B invalidates A immediately while B waits for the single-flight request', async () => {
+test('opening B invalidates A immediately while A is still in flight', async () => {
   const { loops, calls } = fixture();
   const a = loops.loadDetail('a'); const b = loops.loadDetail('b');
   calls[0].result.resolve(detail('a')); await a; await settle();

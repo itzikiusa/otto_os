@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  groupItems, hostOf, liveRowWord, matches, rankItems, rowWord, scoreMatch, sectionPath, shortReason, fromConnection, fromCluster, CHECK_FRESH_MS,
+  groupItems, hostOf, liveRowWord, matches, rankItems, resolveActiveSearchItem, rowWord, scoreMatch, sectionPath, shortReason, stepSearchSelection, fromConnection, fromCluster, CHECK_FRESH_MS,
 } from '../src/modules/connections/connectionRows.ts';
 import type { BrokerCluster, Connection, ConnectionSection } from '../src/lib/api/types';
 
@@ -167,4 +167,24 @@ test('fuzzy search matches across punctuation/separators, abbreviations, and fie
   const sExact = scoreMatch(items[0], { q: 'ams - prod', kind: 'all', section: null }, secs)!;
   const sLong = scoreMatch(items[1], { q: 'ams - prod', kind: 'all', section: null }, secs)!;
   assert.ok(sExact > sLong);
+});
+
+test('search selection stays pinned to connection ID when ranked results reorder', () => {
+  const items = [
+    fromConnection(conn({ id: 'c1', name: 'alpha' })),
+    fromConnection(conn({ id: 'c2', name: 'beta' })),
+    fromConnection(conn({ id: 'c3', name: 'gamma' })),
+  ];
+  let activeId = stepSearchSelection(items, null, 1);
+  assert.equal(activeId, 'c2');
+  assert.equal(resolveActiveSearchItem(items, activeId)?.id, 'c2');
+
+  // Reorder rows while keeping the same count: selection must follow ID 'c2', not index 1.
+  const reordered = [items[2], items[0], items[1]];
+  assert.equal(resolveActiveSearchItem(reordered, activeId)?.id, 'c2');
+  // Stepping up from 'c2' (now at index 2) moves to 'c1' (index 1).
+  activeId = stepSearchSelection(reordered, activeId, -1);
+  assert.equal(activeId, 'c1');
+  // If selected ID disappears from filtered results, fall back to first match.
+  assert.equal(resolveActiveSearchItem([items[0], items[2]], 'c2')?.id, 'c1');
 });

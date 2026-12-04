@@ -31,6 +31,7 @@
   const cache = new SchemaVersionCache();
   let generation = 0;
   let listController: AbortController | null = null;
+  let compatController: AbortController | null = null;
   const detailControllers: Record<'A' | 'B', AbortController | null> = { A:null, B:null };
   let detailErrors = $state<Record<'A' | 'B', string | null>>({ A:null, B:null });
   const detailError = $derived(detailErrors.A ?? detailErrors.B);
@@ -39,6 +40,8 @@
   const versionBase = () => `/brokers/clusters/${cluster.id}/schema-registry/subjects/${encodeURIComponent(subject)}/versions`;
   function cancelLoads() {
     listController?.abort(); detailControllers.A?.abort(); detailControllers.B?.abort();
+    compatController?.abort();
+    compatController = null;
   }
   async function selectVersion(side: 'A' | 'B', version: number, reveal = true): Promise<void> {
     detailControllers[side]?.abort();
@@ -72,6 +75,9 @@
   );
   function onCompatInput(): void {
     compatSeq++;
+    compatController?.abort();
+    compatController = null;
+    compatLoading = false;
     compatResult = null;
     checkedSchema = null;
   }
@@ -119,6 +125,9 @@
 
   async function checkCompat() {
     if (!compatSchema.trim()) return;
+    compatController?.abort();
+    const controller = new AbortController();
+    compatController = controller;
     const seq = ++compatSeq;
     const gen = generation;
     const candidate = compatSchema;
@@ -129,15 +138,17 @@
       const res = await api.post<CompatCheckResp>(
         `/brokers/clusters/${cluster.id}/schema-registry/subjects/${encodeURIComponent(subject)}/compatibility`,
         { schema: candidate },
+        controller.signal,
       );
-      if (seq !== compatSeq || gen !== generation || candidate !== compatSchema) return;
+      if (controller.signal.aborted || seq !== compatSeq || gen !== generation || candidate !== compatSchema) return;
       compatResult = res;
       checkedSchema = candidate;
     } catch (e) {
-      if (seq === compatSeq && gen === generation) {
+      if (!controller.signal.aborted && seq === compatSeq && gen === generation) {
         toastError('Couldn’t check compatibility', e);
       }
     } finally {
+      if (compatController === controller) compatController = null;
       if (seq === compatSeq && gen === generation) compatLoading = false;
     }
   }

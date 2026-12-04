@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { loadErrorText } from '../../../lib/loadError';
   import { toastError } from '../../../lib/toastError';
   // Brand Kit → Logos: one tile per logo (full / mark / mono). A logo's asset is
   // an image artifact in the graph (`otto://design/<id>` — the kit `embeds`
@@ -6,8 +7,9 @@
   // project. A slot with no asset shows a generated placeholder in the kit's
   // colours so the kit is usable before the real files arrive.
   import { untrack } from 'svelte';
-  import type { BrandDoc, BrandLogoKind } from '../../../lib/api/types';
+  import type { BrandDoc, BrandLogo, BrandLogoKind } from '../../../lib/api/types';
   import Icon from '../../../lib/components/Icon.svelte';
+  import LoadState from '../../../lib/components/LoadState.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import { fetchContent } from '../../../lib/api/design';
   import { importDesignFile } from '../create';
@@ -29,33 +31,54 @@
   const word = $derived((doc.name || 'Brand').replace(/\s*brand kit\s*$/i, '').trim().slice(0, 18) || 'Brand');
 
   // Object URLs of uploaded logo images, by artifact id.
-  // Use `id in urls` + `inFlight` set so an empty/failed entry never triggers duplicate fetches.
+  // Loading and failures are tracked separately so transient errors stay retryable.
   let urls = $state<Record<string, string>>({});
+  let failed = $state<Record<string, string>>({});
+  let loadingIds = $state<Record<string, boolean>>({});
   const inFlight = new Set<string>();
   let alive = true;
   const wanted = $derived(
     (doc.logos ?? []).map((l) => (l.asset ? parseOttoUri(l.asset)?.artifactId : null)).filter((x): x is string => !!x),
   );
+  function fetchLogo(id: string): void {
+    if (urls[id] || inFlight.has(id)) return;
+    inFlight.add(id);
+    loadingIds = { ...loadingIds, [id]: true };
+    if (id in failed) {
+      const next = { ...failed };
+      delete next[id];
+      failed = next;
+    }
+    fetchContent(id, { asText: false })
+      .then((c) => {
+        if (!alive) {
+          if (c.blobUrl) URL.revokeObjectURL(c.blobUrl);
+          return;
+        }
+        if (c.blobUrl) {
+          urls[id] = c.blobUrl;
+        } else {
+          failed = { ...failed, [id]: 'Empty image response' };
+        }
+      })
+      .catch((err) => {
+        if (alive) failed = { ...failed, [id]: loadErrorText(err) };
+      })
+      .finally(() => {
+        inFlight.delete(id);
+        if (alive && id in loadingIds) {
+          const next = { ...loadingIds };
+          delete next[id];
+          loadingIds = next;
+        }
+      });
+  }
   $effect(() => {
     const ids = wanted;
     untrack(() => {
       for (const id of ids) {
-        if (id in urls || inFlight.has(id)) continue;
-        inFlight.add(id);
-        fetchContent(id, { asText: false })
-          .then((c) => {
-            if (!alive) {
-              if (c.blobUrl) URL.revokeObjectURL(c.blobUrl);
-              return;
-            }
-            urls[id] = c.blobUrl ?? '';
-          })
-          .catch(() => {
-            if (alive) urls[id] = '';
-          })
-          .finally(() => {
-            inFlight.delete(id);
-          });
+        if (id in urls || id in failed || inFlight.has(id)) continue;
+        fetchLogo(id);
       }
     });
   });
@@ -65,11 +88,11 @@
   });
 
   let fileInput = $state<HTMLInputElement | null>(null);
-  let uploadIndex = $state(-1);
+  let uploadTarget = $state<BrandLogo | null>(null);
   let uploading = $state(false);
 
-  function pick(i: number): void {
-    uploadIndex = i;
+  function pick(logo: BrandLogo): void {
+    uploadTarget = logo;
     fileInput?.click();
   }
 
@@ -77,12 +100,18 @@
     const input = e.currentTarget as HTMLInputElement;
     const file = input.files?.[0];
     input.value = '';
-    const i = uploadIndex;
-    if (!file || i < 0 || !doc.logos[i]) return;
+    const target = uploadTarget;
+    uploadTarget = null;
+    if (!file || !target || !doc.logos?.includes(target)) return;
     uploading = true;
     try {
       const id = await importDesignFile(file, { workspaceId, projectId });
-      doc.logos[i].asset = `otto://design/${id}`;
+      if (!alive) return;
+      if (!doc.logos?.includes(target)) {
+        toasts.info('Logo uploaded', `${file.name} was imported, though that logo row had already been removed.`);
+        return;
+      }
+      target.asset = `otto://design/${id}`;
       toasts.success('Logo added', `${file.name} is now a design in this workspace. Save the kit to keep it.`);
     } catch (err) {
       toastError('Couldn’t add the logo', err);
@@ -115,6 +144,10 @@
         <div class="lt-in" style:background={logo.kind === 'mono' ? undefined : pal.surface}>
           {#if aid && urls[aid]}
             <img src={urls[aid]} alt={logo.name} />
+          {:else if aid && failed[aid]}
+            <LoadState what="logo" variant="compact" error={failed[aid]} empty onretry={() => fetchLogo(aid)} />
+          {:else if aid && loadingIds[aid]}
+            <LoadState what="logo" variant="compact" loading empty />
           {:else}
             <svg viewBox={logo.kind === 'mark' ? '0 0 40 40' : '0 0 200 40'} class:mark={logo.kind === 'mark'} role="img" aria-label="{logo.name} (placeholder)">
               <rect x="0" y="0" width="40" height="40" rx="11" fill={logo.kind === 'mono' ? 'currentColor' : pal.primary} />
@@ -137,7 +170,7 @@
               <button class="icon-btn" aria-label="Open the {logo.name} design" title="Open design" onclick={() => openArtifact(aid)}><Icon name="external" size={14} /></button>
             {/if}
             {#if !readonly}
-              <button class="icon-btn" aria-label="{aid ? 'Replace' : 'Upload'} {logo.name}" title={aid ? 'Replace file' : 'Upload file'} onclick={() => pick(i)} disabled={uploading}><Icon name="image" size={14} /></button>
+              <button class="icon-btn" aria-label="{aid ? 'Replace' : 'Upload'} {logo.name}" title={aid ? 'Replace file' : 'Upload file'} onclick={() => pick(logo)} disabled={uploading}><Icon name="image" size={14} /></button>
               <button class="icon-btn" aria-label="Remove {logo.name}" title="Remove" onclick={() => remove(i)}><Icon name="trash" size={14} /></button>
             {/if}
           </div>

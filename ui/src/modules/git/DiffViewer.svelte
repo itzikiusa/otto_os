@@ -30,9 +30,10 @@
   import { PrefetchScheduler, SEARCH_CAP, neighbours, searchPlan } from './diff-prefetch';
   import { lineWords, markWords, type WordRange } from '../../lib/diff/diff-words';
   import {
-    composerDraftKey, dispatchDiffKeydown, fileNavDelta, findNextHunkRow, findNextUnresolvedCommentRow,
+    composerDraftKey, dispatchDiffKeydown, fileNavDelta,
     lineTapRow, onComposerKeydown, revealComposer, stageErrorToast,
   } from './diff-dom';
+  import { buildBlockLayout, buildFileBlock, fileMatchesFast, type FileBlock } from './diffBlockLayout';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { PREF_HIDE_TESTS, PREF_SPLIT, PREF_WRAP, fileStatus, readPref, writePref } from './diff-pr';
   const DiffPrToolbarLazy = lazyComponent(() => import('./DiffPrToolbar.svelte'));
@@ -60,13 +61,12 @@
     FILE_COLLAPSE_LINES,
     ROW_KEY_SEP,
     buildFileRows,
-    estimateRow,
-    fileMatches,
     fileStat,
     findTextOf,
     inHunk,
     indexComments,
     lineAnchor,
+    needsHunks,
     isGenerated,
     prefetchable,
     type ComposerAt,
@@ -283,7 +283,7 @@
   const matchSet = $derived.by(() => {
     if (!search) return null;
     const s = new Set<string>();
-    for (const f of visibleFiles) if (fileMatches(vs.loaded.get(f.path) ?? f, search)) s.add(f.path);
+    for (const f of visibleFiles) if (fileMatchesFast(vs.loaded.get(f.path) ?? f, search)) s.add(f.path);
     return s;
   });
   const filteredFiles = $derived(matchSet ? visibleFiles.filter((f) => matchSet.has(f.path)) : visibleFiles);
@@ -350,7 +350,7 @@
       patchVs({ overrides: next });
       return;
     }
-    const topRow = rows[layout.rowAt(view.top)];
+    const topRow = layout.rowAtIdx(layout.rowAt(view.top));
     const at = Math.max(0, topRow ? files.indexOf(topRow.file) : 0);
     // On-screen first, then below, then above (nearest first).
     const order = [...files.slice(at), ...files.slice(0, at).reverse()];
@@ -379,16 +379,22 @@
     return m;
   });
 
-  // ── Row model (memoized per file + cached height blocks) ──────────────────
-  type FileBlock = { deps: unknown[]; rows: Row[]; mob: boolean; heights: Float64Array };
+  // ── Row model + block-level prefix index (memoized per file) ──────────────
+  // Avoids flattening all 100k rows and rebuilding a full Fenwick tree on
+  // every single file load: unchanged files reuse their exact FileBlock.
   let rowCache = new Map<string, FileBlock>();
   let rowCacheFor: DiffResp | null = null;
+  let measured = new Map<string, number>();
+  let measuredFor: DiffResp | null = null;
+  let measuredMobile = false;
+  let measureVersion = $state(0);
   const sameDeps = (a: unknown[], b: unknown[]) => a.every((x, i) => x === b[i]);
-  const estBlock = (fr: Row[], mob: boolean): Float64Array => { const h = new Float64Array(fr.length); for (let j = 0; j < fr.length; j++) h[j] = estimateRow(fr[j], mob); return h; };
-  const rowModel = $derived.by(() => {
+  const blocks = $derived.by(() => {
+    const mob = isMobile;
     if (rowCacheFor !== diff) { rowCache = new Map(); rowCacheFor = diff; }
-    const st = vs, split = effMode === 'split', canLoad = !!loadFile, mob = isMobile;
-    const out: Row[] = [], blocks: FileBlock[] = [], next = new Map<string, FileBlock>(), files = filteredFiles;
+    if (measuredFor !== diff || measuredMobile !== mob) { measured = new Map(); measuredFor = diff; measuredMobile = mob; }
+    const st = vs, split = effMode === 'split', canLoad = !!loadFile;
+    const out: FileBlock[] = [], next = new Map<string, FileBlock>(), files = filteredFiles;
     for (let fi = 0; fi < files.length; fi++) {
       const file = files[fi], eff = st.loaded.get(file.path) ?? file, collapsed = st.overrides[file.path] ?? defaultCollapsed(file);
       const fc = prMode ? commentIdx.get(file.path) : undefined, composer = st.composer && st.composer.path === file.path ? st.composer : null;
@@ -396,37 +402,21 @@
       const deps = [eff, collapsed, fi === 0, split, fc, uncapped, composer, loadError, forceFull, canLoad];
       const hit = rowCache.get(file.path);
       const block: FileBlock = hit && sameDeps(hit.deps, deps)
-        ? (hit.mob === mob ? hit : { deps, rows: hit.rows, mob, heights: estBlock(hit.rows, mob) })
-        : (() => { const fr = buildFileRows({ file, eff, collapsed, first: fi === 0, split, fc, uncapped, composer, loadError, forceFull, canLoad }); return { deps, rows: fr, mob, heights: estBlock(fr, mob) }; })();
+        ? (hit.mob === mob ? hit : buildFileBlock(file.path, deps, hit.rows, mob, measured))
+        : buildFileBlock(
+            file.path,
+            deps,
+            buildFileRows({ file, eff, collapsed, first: fi === 0, split, fc, uncapped, composer, loadError, forceFull, canLoad }),
+            mob,
+            measured,
+          );
       next.set(file.path, block);
-      blocks.push(block);
-      for (let j = 0; j < block.rows.length; j++) out.push(block.rows[j]);
+      out.push(block);
     }
     rowCache = next;
-    return { rows: out, blocks };
+    return out;
   });
-  const rows: Row[] = $derived(rowModel.rows);
-
-  // ── Variable-height window (G12: Fenwick prefix-sum index) ───────────────
-  // Point height updates cost O(log N) instead of O(N) offset rewrites.
-  let measured = new Map<string, number>();
-  let measuredFor: DiffResp | null = null;
-  let measuredMobile = false;
-  let measureVersion = $state(0);
-  const layout = $derived.by(() => {
-    const { rows: rs, blocks } = rowModel, mob = isMobile;
-    if (measuredFor !== diff || measuredMobile !== mob) { measured = new Map(); measuredFor = diff; measuredMobile = mob; }
-    const n = rs.length, heights = new Float64Array(n), tree = new Float64Array(n + 1);
-    let pos = 0, total = 0, maxBit = 1;
-    for (let b = 0; b < blocks.length; b++) { heights.set(blocks[b].heights, pos); pos += blocks[b].heights.length; }
-    if (measured.size > 0) for (let i = 0; i < n; i++) { const m = measured.get(rs[i].key); if (m !== undefined) heights[i] = m; }
-    for (let i = 1; i <= n; i++) { const h = heights[i - 1]; total += h; tree[i] += h; const p = i + (i & -i); if (p <= n) tree[p] += tree[i]; }
-    while ((maxBit << 1) <= n) maxBit <<= 1;
-    const offsetAt = (i: number): number => { if (i <= 0) return 0; if (i >= n) return total; let s = 0; for (let k = i; k > 0; k -= k & -k) s += tree[k]; return s; };
-    const rowAtY = (y: number): number => { if (n <= 0 || y <= 0) return 0; let idx = 0, acc = 0; for (let bit = maxBit; bit > 0; bit >>= 1) { const nx = idx + bit; if (nx < n && acc + tree[nx] <= y) { idx = nx; acc += tree[nx]; } } return idx; };
-    const addHeight = (i: number, delta: number): void => { heights[i] += delta; total += delta; for (let k = i + 1; k <= n; k += k & -k) tree[k] += delta; };
-    return { heights, n, get total() { return total; }, offsetAt, rowAt: rowAtY, addHeight };
-  });
+  const layout = $derived(buildBlockLayout(blocks));
 
   /** Visible band of the diff body, in body coordinates. */
   let view = $state({ top: 0, h: 1200 });
@@ -458,11 +448,11 @@
   }
   const segs: Seg[] = $derived.by(() => {
     const [s, e] = parseRange(winRange);
-    const rs = rows;
+    const slice = layout.sliceRange(s, e);
     const out: Seg[] = [];
     let g: Seg | null = null;
-    for (let i = s; i < e && i < rs.length; i++) {
-      const r = rs[i];
+    for (let k = 0; k < slice.length; k++) {
+      const { r, i } = slice[k];
       if (inHunk(r)) {
         const gk = `${r.file.path}${ROW_KEY_SEP}g${r.hi}`;
         if (!g || g.key !== gk) {
@@ -478,27 +468,15 @@
     return out;
   });
 
-  // Comment threads, the composer and file-level comments are OVERLAY rows:
-  // always mounted (there are O(comments) of them, not O(lines)), absolutely
-  // positioned at their row offset over an in-flow spacer. Virtualization can
-  // therefore never unmount a reply draft or the focused composer — the
-  // instance is the same whether the row is on screen or not.
   const isOverlay = (r: Row) => r.kind === 'comment' || r.kind === 'composer' || r.kind === 'fcomments';
-  const overlayIdx = $derived.by(() => {
-    const out: number[] = [];
-    if (!prMode) return out;
-    const rs = rows;
-    for (let i = 0; i < rs.length; i++) if (isOverlay(rs[i])) out.push(i);
-    return out;
-  });
   const overlays = $derived.by(() => {
     void measureVersion;
-    return overlayIdx.map((i) => ({ r: rows[i], i, top: layout.offsetAt(i) }));
+    return layout.collectOverlays();
   });
   /** In-flow placeholder height for an overlay row. */
   function spacerH(i: number): number {
     void measureVersion;
-    return layout.heights[i] ?? 0;
+    return layout.heightAt(i);
   }
 
   // ── Viewport tracking: intersect the body with every clipping ancestor ────
@@ -540,7 +518,7 @@
   function captureAnchor(top: number): void {
     if (layout.n === 0) { scrollAnchor = null; return; }
     const i = layout.rowAt(top);
-    const r = rows[i];
+    const r = layout.rowAtIdx(i);
     scrollAnchor = r ? { key: r.key, i, delta: top - layout.offsetAt(i) } : null;
   }
   $effect(() => {
@@ -548,9 +526,7 @@
     untrack(() => {
       const a = scrollAnchor;
       if (!a || !bodyEl) return;
-      const rs = rows;
-      let idx = rs[a.i]?.key === a.key ? a.i : -1;
-      if (idx < 0) for (let j = 0; j < rs.length; j++) if (rs[j].key === a.key) { idx = j; break; }
+      const idx = l.findRowKey(a.key, a.i);
       if (idx < 0) { captureAnchor(view.top); return; }
       const d = l.offsetAt(idx) + a.delta - view.top;
       scrollAnchor = { key: a.key, i: idx, delta: a.delta };
@@ -609,7 +585,6 @@
   $effect(() => () => rowRO?.disconnect());
   function onMeasure(entries: ResizeObserverEntry[]): void {
     const l = layout;
-    const rs = rows;
     const anchor = l.rowAt(view.top);
     let changed = false;
     let aboveDelta = 0;
@@ -619,8 +594,9 @@
       const h = e.borderBoxSize?.[0]?.blockSize ?? (e.target as HTMLElement).offsetHeight;
       if (!h) continue; // hidden host (e.g. an inactive tab) — keep the old value
       measured.set(m.key, h);
-      if (m.i >= l.n || rs[m.i]?.key !== m.key || l.heights[m.i] === h) continue;
-      const delta = h - l.heights[m.i];
+      const curH = l.heightAt(m.i);
+      if (m.i >= l.n || l.rowAtIdx(m.i)?.key !== m.key || curH === h) continue;
+      const delta = h - curH;
       if (m.i < anchor) aboveDelta += delta;
       l.addHeight(m.i, delta);
       changed = true;
@@ -683,21 +659,21 @@
   // Fetch the pending files that are inside the rendered window.
   $effect(() => {
     const [s, e] = parseRange(winRange);
-    const rs = rows;
+    const l = layout;
     const lf = loadFile;
     if (!lf) return;
     untrack(() => {
       // Visible band (and below) first, the overscan above last: with only
       // MAX_LOADS in flight, the file the user is looking at — e.g. the target
       // of a nav jump — must not wait behind the ones above it.
-      const vis = Math.min(Math.max(s, layout.rowAt(view.top)), e);
-      for (let i = vis; i < e && i < rs.length; i++) {
-        const r = rs[i];
-        if (r.kind === 'pending') startLoad(r.file, lf);
+      const vis = Math.min(Math.max(s, l.rowAt(view.top)), e);
+      for (let i = vis; i < e && i < l.n; i++) {
+        const r = l.rowAtIdx(i);
+        if (r?.kind === 'pending') startLoad(r.file, lf);
       }
-      for (let i = s; i < vis && i < rs.length; i++) {
-        const r = rs[i];
-        if (r.kind === 'pending') startLoad(r.file, lf);
+      for (let i = s; i < vis && i < l.n; i++) {
+        const r = l.rowAtIdx(i);
+        if (r?.kind === 'pending') startLoad(r.file, lf);
       }
     });
   });
@@ -726,7 +702,7 @@
         if (batch.errors.size) patch.errors = new Map([...vs.errors, ...batch.errors]);
         patchVs(patch, batch.d);
         // A push that kept a file's +/− counts: the loaded patch is not the one marked viewed.
-        const stale = prMode && viewedStorageKey && diff.whitespace_ignored !== true ? staleViewed(viewedStorageKey, diff.files, viewed, batch.loaded) : [];
+        const stale = prMode && viewedStorageKey && diff.whitespace_ignored !== true ? staleViewed(viewedStorageKey, diff.files, viewed, batch.loaded, byPath) : [];
         if (stale.length > 0) viewedRaw = { for: diff, key: stateKey, v: new Set([...viewed].filter((p) => !stale.includes(p))) };
       });
     }
@@ -822,7 +798,7 @@
   function onBodyTap(e: Event): void {
     const el = lineTapRow(e);
     const m = el ? rowMeta.get(el) : undefined;
-    const r = m ? rows[m.i] : undefined;
+    const r = m ? layout.rowAtIdx(m.i) : undefined;
     if (m && r?.key === m.key && r.kind === 'line' && !wip) gutterClick(r.file.path, r.line, true);
   }
 
@@ -936,12 +912,12 @@
   $effect(() =>
     registerFindProvider({
       root: () => bodyEl ?? null,
-      count: () => rows.length,
-      text: (i) => (rows[i] ? findTextOf(rows[i]) : ''),
+      count: () => layout.n,
+      text: (i) => { const r = layout.rowAtIdx(i); return r ? findTextOf(r) : ''; },
       reveal: async (i) => {
         const b = bodyEl;
         if (!b || i >= layout.n) return;
-        const y = layout.offsetAt(i) + layout.heights[i] / 2;
+        const y = layout.offsetAt(i) + layout.heightAt(i) / 2;
         const sc = activeScroller();
         const br = b.getBoundingClientRect();
         if (sc) sc.scrollTop += br.top - sc.getBoundingClientRect().top + y - sc.clientHeight / 2;
@@ -950,7 +926,7 @@
         await tick();
       },
       rowElement: (i) => {
-        const r = rows[i];
+        const r = layout.rowAtIdx(i);
         return r ? (bodyEl?.querySelector(`[data-rk="${CSS.escape(r.key)}"]`) ?? null) : null;
       },
     }),
@@ -958,8 +934,19 @@
 
   /** A file the user asked to jump to while a search filter hid it (Codex #38). */
   let hiddenJumpPath = $state<string | null>(null);
+  let pendingLineJump: { d: DiffResp; path: string; line: number; side?: 'old' | 'new' | null } | null = null;
   $effect(() => {
     if (!search) hiddenJumpPath = null;
+  });
+  $effect(() => {
+    const pj = pendingLineJump;
+    if (!pj || pj.d !== diff) return;
+    if (vs.loaded.has(pj.path)) {
+      pendingLineJump = null;
+      void scrollToFile(pj.path, pj.line, pj.side);
+    } else if (vs.errors.has(pj.path)) {
+      pendingLineJump = null;
+    }
   });
 
   async function clearSearchAndReveal(path: string): Promise<void> {
@@ -970,31 +957,39 @@
     await scrollToFile(path);
   }
 
-  /** Jump to a file: expand it, then an index jump (instant — a smooth scroll
-   *  across 100k rows would mount every row on the way), then snap to the
-   *  real header once it is mounted and measured. */
-  async function scrollToFile(path: string): Promise<void> {
+  /** Jump to a file (and optional line/side): expand it, wait for lazy hunks
+   *  if jumping to a line, then scroll to the matching row. */
+  async function scrollToFile(path: string, line?: number | null, side?: 'old' | 'new' | null): Promise<void> {
     const f = diff.files.find((x) => x.path === path);
     if (f && isCollapsed(f)) patchVs({ overrides: { ...vs.overrides, [path]: false } });
     await tick();
-    const idx = rows.findIndex((r) => r.kind === 'file' && r.file.path === path);
-    if (idx < 0) {
+    const bIdx = layout.blockIndexByPath.get(path);
+    if (bIdx === undefined) {
       if (f && search) hiddenJumpPath = path;
       return;
     }
     hiddenJumpPath = null;
+    const eff = vs.loaded.get(path) ?? f;
+    if (line != null && eff && needsHunks(eff) && loadFile) {
+      pendingLineJump = { d: diff, path, line, side };
+    } else {
+      pendingLineJump = null;
+    }
+    const idx = line != null ? layout.findLineRow(path, line, side) : layout.blockRowOffsets[bIdx];
+    const targetRow = layout.rowAtIdx(idx);
     const b = bodyEl;
-    if (!b) return;
+    if (!b || !targetRow) return;
+    const isLineHit = line != null && targetRow.kind !== 'file';
     const y = layout.offsetAt(idx);
     const sc = activeScroller();
     const br = b.getBoundingClientRect();
-    if (sc) sc.scrollTop += br.top - sc.getBoundingClientRect().top + y;
-    else window.scrollBy(0, br.top + y);
+    if (sc) sc.scrollTop += br.top - sc.getBoundingClientRect().top + y - (isLineHit ? 72 : 0);
+    else window.scrollBy(0, br.top + y - (isLineHit ? 72 : 0));
     readView();
     await tick();
     requestAnimationFrame(() => {
-      const el = rootEl?.querySelector(`[data-rk="${CSS.escape(`${path}${ROW_KEY_SEP}f`)}"]`);
-      el?.scrollIntoView({ block: 'start' });
+      const el = rootEl?.querySelector(`[data-rk="${CSS.escape(targetRow.key)}"]`);
+      el?.scrollIntoView({ block: isLineHit ? 'center' : 'start' });
     });
   }
 
@@ -1020,7 +1015,7 @@
   }
 
   /** The file at the top of the view (null = none). */
-  const currentPath = $derived(rows[layout.rowAt(view.top + 1)]?.file.path ?? null);
+  const currentPath = $derived(layout.rowAtIdx(layout.rowAt(view.top + 1))?.file.path ?? null);
   // The PR workspace's Files panel and the phone's file stepper mirror these files, marks and jumps (prFilesBridge).
   publishPrFiles(() => (prMode && viewedStorageKey ? { key: prFeedKey(viewedStorageKey), files: visibleFiles, viewed, commentCounts, current: currentPath, jump: scrollToFile, toggleViewed, setAllViewed } : null));
 
@@ -1036,9 +1031,13 @@
   });
   const fileOrder = $derived(visibleFiles.map((f) => f.path));
   let searchAllFor = $state('');
+  let lastSearchPlanned: { d: DiffResp; q: string; all: boolean } | null = null;
   $effect(() => {
-    const at = currentPath, q = search, all = searchAllFor === search;
-    if (prMode && loadFile && diff.files.length > 0) untrack(() => prefetch.planSoon(() => (q ? searchPlan(fileOrder, Math.max(0, fileOrder.indexOf(at ?? '')), unsearched, all ? Infinity : SEARCH_CAP).paths : neighbours(fileOrder, Math.max(0, fileOrder.indexOf(at ?? ''))))));
+    const at = currentPath, q = search, all = searchAllFor === search, d = diff;
+    if (!prMode || !loadFile || d.files.length === 0) return;
+    if (q && lastSearchPlanned && lastSearchPlanned.d === d && lastSearchPlanned.q === q && lastSearchPlanned.all === all) return;
+    lastSearchPlanned = q ? { d, q, all } : null;
+    untrack(() => prefetch.planSoon(() => (q ? searchPlan(fileOrder, Math.max(0, fileOrder.indexOf(at ?? '')), unsearched, all ? Infinity : SEARCH_CAP).paths : neighbours(fileOrder, Math.max(0, fileOrder.indexOf(at ?? ''))))));
   });
   const searchLeft = $derived(search && prMode && loadFile ? searchPlan(fileOrder, 0, unsearched, 0).total : 0);
   /** This search began with more unloaded files than it loads by itself (counted once per term). */
@@ -1075,8 +1074,8 @@
     dispatchDiffKeydown(e, {
       prMode, isMobile, canIgnoreWs, currentPath,
       navFile: navToFile,
-      navHunk: (delta) => void scrollToRowIndex(findNextHunkRow(rows, cur(), delta)),
-      navComment: () => void scrollToRowIndex(findNextUnresolvedCommentRow(rows, cur())),
+      navHunk: (delta) => void scrollToRowIndex(layout.findNextHunk(cur(), delta)),
+      navComment: () => void scrollToRowIndex(layout.findNextUnresolvedComment(cur())),
       toggleSplit: () => { mode = mode === 'split' ? 'unified' : 'split'; },
       toggleWrap, toggleWs, toggleViewed,
     });

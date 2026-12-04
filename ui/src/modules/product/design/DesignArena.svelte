@@ -306,6 +306,7 @@
   /** Overlapping child loads (story switch, list reload) race: only the
    *  newest one commits. Failed children retain their previously loaded rows
    *  and record an inline error with per-child Retry. */
+  const CHILD_LOAD_CONCURRENCY = 4;
   let childSeq = 0;
   async function loadChildren(list: ProductStory[]): Promise<void> {
     const my = ++childSeq;
@@ -315,24 +316,32 @@
       childErrors = {};
       return;
     }
-    const settled = await Promise.allSettled(
-      list.map(async (c) => [c.id, await product.listAttachmentsOf(c.id)] as const),
-    );
-    if (my !== childSeq || !owned()) return;
-    const nextAtts: Record<string, ProductAttachment[]> = {};
-    const nextErrors: Record<string, string> = {};
-    for (let i = 0; i < list.length; i++) {
-      const id = list[i].id;
-      const r = settled[i];
-      if (r.status === 'fulfilled') {
-        nextAtts[id] = r.value[1];
-      } else {
-        if (childAtts[id]) nextAtts[id] = childAtts[id];
-        nextErrors[id] = loadErrorText(r.reason);
-      }
+    const validIds = new Set(list.map((c) => c.id));
+    // Drop entries for children no longer in the epic, keep existing ones until each settles.
+    const prunedAtts: Record<string, ProductAttachment[]> = {};
+    for (const [id, atts] of Object.entries(childAtts)) {
+      if (validIds.has(id)) prunedAtts[id] = atts;
     }
-    childAtts = nextAtts;
-    childErrors = nextErrors;
+    childAtts = prunedAtts;
+    childErrors = {};
+
+    let idx = 0;
+    const worker = async (): Promise<void> => {
+      while (idx < list.length) {
+        const c = list[idx++];
+        if (my !== childSeq || !owned()) return;
+        try {
+          const atts = await product.listAttachmentsOf(c.id);
+          if (my !== childSeq || !owned()) return;
+          childAtts = { ...childAtts, [c.id]: atts };
+        } catch (e) {
+          if (my !== childSeq || !owned()) return;
+          childErrors = { ...childErrors, [c.id]: loadErrorText(e) };
+        }
+      }
+    };
+    const count = Math.min(CHILD_LOAD_CONCURRENCY, list.length);
+    await Promise.all(Array.from({ length: count }, () => worker()));
   }
 
   async function retryChild(child: ProductStory): Promise<void> {

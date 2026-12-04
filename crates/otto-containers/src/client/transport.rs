@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex as StdMutex};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -14,6 +14,7 @@ use otto_core::{Error, Result};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::net::UnixStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::{DockerClient, BACKGROUND_HEADER, KIRI_BACKGROUND_HEADER};
 
@@ -23,12 +24,17 @@ pub(super) const PULL_TIMEOUT: Duration = Duration::from_secs(180);
 
 pub(super) const MAX_JSON_BODY: usize = 16 * 1024 * 1024;
 pub(super) const MAX_LOGS_BODY: usize = 4 * 1024 * 1024;
+/// Hard ceiling on total bytes scanned from a single Docker logs response while
+/// retaining only the newest `MAX_LOGS_BODY` of complete decoded records.
+pub(super) const MAX_LOGS_SCAN_BYTES: usize = 64 * 1024 * 1024;
 const MAX_NDJSON_LINE_BYTES: usize = 256 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 const MAX_IDLE_PER_SOCKET: usize = 8;
 const MAX_IDLE_GLOBAL: usize = 32;
 const IDLE_CONN_TTL: Duration = Duration::from_secs(60);
+const MAX_INFLIGHT_PER_SOCKET: usize = 16;
+const ADMISSION_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct PooledConn {
     sender: http1::SendRequest<Full<Bytes>>,
@@ -37,6 +43,39 @@ struct PooledConn {
 
 static UNIX_POOL: LazyLock<StdMutex<HashMap<PathBuf, Vec<PooledConn>>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+static SOCKET_ADMISSION: LazyLock<StdMutex<HashMap<PathBuf, Arc<Semaphore>>>> =
+    LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+fn admission_semaphore(socket_path: &Path) -> Arc<Semaphore> {
+    let mut map = SOCKET_ADMISSION.lock().unwrap_or_else(|p| p.into_inner());
+    map.entry(socket_path.to_path_buf())
+        .or_insert_with(|| Arc::new(Semaphore::new(MAX_INFLIGHT_PER_SOCKET)))
+        .clone()
+}
+
+async fn acquire_admission(socket_path: &Path, wait_cap: Duration) -> Result<OwnedSemaphorePermit> {
+    let sem = admission_semaphore(socket_path);
+    let budget = wait_cap.min(ADMISSION_WAIT_TIMEOUT);
+    tokio::time::timeout(budget, sem.acquire_owned())
+        .await
+        .map_err(|_| {
+            Error::Upstream(format!(
+                "Docker daemon at {} is busy (concurrency limit {} reached after {}s)",
+                socket_path.display(),
+                MAX_INFLIGHT_PER_SOCKET,
+                budget.as_secs()
+            ))
+        })?
+        .map_err(|_| Error::Internal("Docker socket admission semaphore closed".into()))
+}
+
+/// Only safe, side-effect-free HTTP methods may reuse and auto-retry on a
+/// broken pooled connection. Mutating requests (POST/DELETE/PUT/PATCH) must
+/// never be replayed automatically after transmission starts.
+pub(super) fn is_safe_retryable_method(method: &Method) -> bool {
+    matches!(*method, Method::GET | Method::HEAD)
+}
 
 /// Drop expired or closed idle connections across ALL socket paths and remove
 /// empty buckets so inactive paths never retain stale sockets indefinitely.
@@ -74,8 +113,16 @@ fn evict_oldest_idle(map: &mut HashMap<PathBuf, Vec<PooledConn>>) {
 
 /// Evict any idle keep-alive Unix socket connections cached for `socket_path`.
 pub(crate) fn evict_socket_pool(socket_path: &Path) {
-    let mut map = UNIX_POOL.lock().unwrap_or_else(|p| p.into_inner());
-    map.remove(socket_path);
+    {
+        let mut map = UNIX_POOL.lock().unwrap_or_else(|p| p.into_inner());
+        map.remove(socket_path);
+    }
+    let mut adm = SOCKET_ADMISSION.lock().unwrap_or_else(|p| p.into_inner());
+    adm.retain(|path, sem| {
+        path != socket_path
+            || Arc::strong_count(sem) > 1
+            || sem.available_permits() < MAX_INFLIGHT_PER_SOCKET
+    });
 }
 
 fn checkout_pooled(socket_path: &Path) -> Option<http1::SendRequest<Full<Bytes>>> {
@@ -218,18 +265,24 @@ impl DockerClient {
         hyper::Response<hyper::body::Incoming>,
     )> {
         let body_bytes = body.map(Bytes::from);
-        let (mut sender, reused) = acquire_sender(&self.socket_path).await?;
+        let safe_retryable = is_safe_retryable_method(&method);
+        // Safe reads reuse pooled keep-alive sockets and may auto-retry once if
+        // the idle socket was closed by the daemon. Mutations always open a
+        // fresh Unix socket and NEVER auto-retry after sending, preventing
+        // duplicate creates/restarts/prunes on ambiguous connection errors.
+        let (mut sender, reused) = if safe_retryable {
+            acquire_sender(&self.socket_path).await?
+        } else {
+            (connect_unix(&self.socket_path).await?, false)
+        };
         let req = build_request(&method, path_and_query, body_bytes.as_ref(), background)?;
 
         match sender.send_request(req).await {
             Ok(resp) => Ok((sender, resp)),
             Err(err)
                 if reused
-                    && (method == Method::GET
-                        || method == Method::HEAD
-                        || err.is_closed()
-                        || err.is_canceled()
-                        || err.is_incomplete_message()) =>
+                    && safe_retryable
+                    && (err.is_closed() || err.is_canceled() || err.is_incomplete_message()) =>
             {
                 let mut fresh = connect_unix(&self.socket_path).await?;
                 let retry_req =
@@ -257,7 +310,7 @@ impl DockerClient {
     ) -> Result<RawResp> {
         tokio::time::timeout(
             timeout,
-            self.request_inner(method, path_and_query, body, background, max_body),
+            self.request_inner(method, path_and_query, body, background, timeout, max_body),
         )
         .await
         .map_err(|_| {
@@ -275,8 +328,10 @@ impl DockerClient {
         path_and_query: &str,
         body: Option<Vec<u8>>,
         background: bool,
+        timeout: Duration,
         max_body: usize,
     ) -> Result<RawResp> {
+        let _permit = acquire_admission(&self.socket_path, timeout).await?;
         let (sender, resp) = self
             .send_unix_request(method, path_and_query, body, background)
             .await?;
@@ -315,6 +370,85 @@ impl DockerClient {
         })
     }
 
+    /// Stream raw response body chunks with bounded total scan bytes so tail
+    /// log reads keep the newest complete records without holding the whole
+    /// stream in memory. Returns `Ok(true)` when EOF was reached cleanly, or
+    /// `Ok(false)` if `max_scan_bytes` was hit before EOF.
+    pub(super) async fn stream_bytes<F>(
+        &self,
+        method: Method,
+        path_and_query: &str,
+        background: bool,
+        timeout: Duration,
+        max_scan_bytes: usize,
+        mut on_chunk: F,
+    ) -> Result<bool>
+    where
+        F: FnMut(&[u8]) -> Result<()>,
+    {
+        tokio::time::timeout(timeout, async move {
+            let _permit = acquire_admission(&self.socket_path, timeout).await?;
+            let (sender, resp) = self
+                .send_unix_request(method, path_and_query, None, background)
+                .await?;
+            let close_after = wants_close(&resp);
+            let status = resp.status().as_u16();
+            let mut incoming = resp.into_body();
+
+            if !(200..300).contains(&status) {
+                let mut err_buf = Vec::new();
+                while let Some(frame) = incoming.frame().await {
+                    let frame = frame
+                        .map_err(|e| Error::Upstream(format!("read Docker error body: {e}")))?;
+                    if let Some(chunk) = frame.data_ref() {
+                        let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(err_buf.len());
+                        err_buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+                        if err_buf.len() >= MAX_ERROR_BODY_BYTES {
+                            break;
+                        }
+                    }
+                }
+                check_status(&RawResp {
+                    status,
+                    body: err_buf,
+                    truncated: false,
+                })?;
+                return Ok(true);
+            }
+
+            let mut scanned = 0usize;
+            let mut eof_reached = true;
+            while let Some(frame) = incoming.frame().await {
+                let frame = frame
+                    .map_err(|e| Error::Upstream(format!("read Docker response stream: {e}")))?;
+                if let Some(chunk) = frame.data_ref() {
+                    let remaining = max_scan_bytes.saturating_sub(scanned);
+                    if chunk.len() > remaining {
+                        if remaining > 0 {
+                            on_chunk(&chunk[..remaining])?;
+                        }
+                        eof_reached = false;
+                        break;
+                    }
+                    scanned += chunk.len();
+                    on_chunk(chunk)?;
+                }
+            }
+            if eof_reached && !close_after {
+                checkin_pooled(&self.socket_path, sender);
+            }
+            Ok(eof_reached)
+        })
+        .await
+        .map_err(|_| {
+            Error::Upstream(format!(
+                "Docker daemon request timed out after {}s ({})",
+                timeout.as_secs(),
+                self.socket_path.display()
+            ))
+        })?
+    }
+
     /// Stream an NDJSON response line-by-line with bounded per-line memory so
     /// large multi-layer image pulls never fail or falsely succeed on truncation.
     pub(super) async fn stream_ndjson<F>(
@@ -329,6 +463,7 @@ impl DockerClient {
         F: FnMut(&str) -> Result<()>,
     {
         tokio::time::timeout(timeout, async move {
+            let _permit = acquire_admission(&self.socket_path, timeout).await?;
             let (sender, resp) = self
                 .send_unix_request(method, path_and_query, None, background)
                 .await?;
@@ -421,6 +556,12 @@ impl DockerClient {
             .request(Method::GET, path, None, background, timeout, MAX_JSON_BODY)
             .await?;
         check_status(&resp)?;
+        if resp.truncated {
+            return Err(Error::PayloadTooLarge(format!(
+                "Docker JSON response from {path} exceeded {} MiB safety limit",
+                MAX_JSON_BODY / (1024 * 1024)
+            )));
+        }
         serde_json::from_slice(&resp.body)
             .map_err(|e| Error::Upstream(format!("parse Docker JSON from {path}: {e}")))
     }
@@ -529,5 +670,95 @@ mod pool_tests {
         assert!(map.contains_key(Path::new("/tmp/b.sock")));
         assert!(map.contains_key(Path::new("/tmp/c.sock")));
         drop(peers);
+    }
+
+    #[tokio::test]
+    async fn post_mutation_is_never_replayed_on_broken_response_while_get_retries_stale_pool() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("retry-safety.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let post_hits = Arc::new(AtomicUsize::new(0));
+        let get_hits = Arc::new(AtomicUsize::new(0));
+        let post_srv = post_hits.clone();
+        let get_srv = get_hits.clone();
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let p_cnt = post_srv.clone();
+                let g_cnt = get_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    let first = head.lines().next().unwrap_or("");
+                    if first.starts_with("POST ") {
+                        p_cnt.fetch_add(1, Ordering::SeqCst);
+                        // Drop immediately after receiving POST to simulate incomplete response.
+                        drop(stream);
+                    } else if first.starts_with("GET ") {
+                        let attempt = g_cnt.fetch_add(1, Ordering::SeqCst);
+                        if attempt == 0 {
+                            // First GET returns 200 keep-alive so it enters the pool, then server
+                            // closes the socket right after sending the first response.
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                                .await;
+                            drop(stream);
+                        } else {
+                            let _ = stream
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                                )
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = DockerClient::new(sock.clone());
+        // Seed the idle pool with a keep-alive GET whose server peer immediately closes.
+        let r1 = client
+            .request(Method::GET, "/v1.47/_ping", None, true, DEFAULT_TIMEOUT, 64)
+            .await
+            .unwrap();
+        assert_eq!(r1.status, 200);
+        // Yield so server peer drop propagates.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Second GET safely recovers via fresh connection.
+        let r2 = client
+            .request(Method::GET, "/v1.47/_ping", None, true, DEFAULT_TIMEOUT, 64)
+            .await
+            .unwrap();
+        assert_eq!(r2.status, 200);
+
+        // POST whose response drops MUST fail without replaying a second POST.
+        let err = client
+            .request(
+                Method::POST,
+                "/v1.47/containers/create",
+                Some(b"{}".to_vec()),
+                false,
+                DEFAULT_TIMEOUT,
+                64,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Docker daemon"), "{err}");
+        assert_eq!(
+            post_hits.load(Ordering::SeqCst),
+            1,
+            "POST mutation must never be replayed on ambiguous connection failure"
+        );
+        evict_socket_pool(&sock);
+        srv.abort();
     }
 }

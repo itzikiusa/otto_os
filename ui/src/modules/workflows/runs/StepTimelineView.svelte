@@ -74,6 +74,9 @@
             {:else if s.node.status === 'success'}<Icon name="check" size={12} />
             {:else if s.node.status === 'running'}<Icon name="clock" size={12} />{/if}
             {s.name}
+            {#if s.node.status === 'error'}<span class="sr-only">, failed</span>
+            {:else if s.node.status === 'success'}<span class="sr-only">, done</span>
+            {:else if s.node.status === 'running'}<span class="sr-only">, running</span>{/if}
           </span>
           {#if slow}<Badge label="Slowest" tone="warn" />{/if}
           <span class="tl-dur">{ms > 0 ? stepDuration(ms) : s.node.status === 'skipped' ? 'Skipped' : '—'}</span>

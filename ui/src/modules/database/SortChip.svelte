@@ -13,10 +13,12 @@
     loaded: number | null;
     /** The ORDER BY rewrite, or null when the statement can't be rewritten. */
     serverSql: string | null;
+    /** Database/schema scope this sort will re-run against (for tooltip/clarity). */
+    scopeLabel?: string | null;
     onclear: () => void;
     onserver: (sql: string) => void;
   }
-  let { name, dir, loaded, serverSql, onclear, onserver }: Props = $props();
+  let { name, dir, loaded, serverSql, scopeLabel = null, onclear, onserver }: Props = $props();
 </script>
 
 <button
@@ -35,8 +37,8 @@
   <button
     class="sort-server"
     onclick={() => serverSql && onserver(serverSql)}
-    title="Re-run the query with ORDER BY {name} {dir.toUpperCase()} so the server sorts every row before the limit"
-  >Sort on server</button>
+    title="Re-run the query with ORDER BY {name} {dir.toUpperCase()}{scopeLabel ? ` in ${scopeLabel}` : ''} so the server sorts every row before the limit"
+  >Sort on server{scopeLabel ? ` (${scopeLabel})` : ''}</button>
 {/if}
 
 <style>

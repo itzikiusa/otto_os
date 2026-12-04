@@ -17,8 +17,7 @@ function host(over: Record<string, unknown> = {}) {
   const h = {
     target: { kind: 'local', root: '/p' },
     projectRoots: [{ path: '/p' }, { path: '/q' }],
-    additionalRoots: ['/q'],
-    expandedDirs: { '/p': true, '/p/src': true, '/p/closed': false } as Record<string, boolean>,
+    expandedDirs: { '/p': true, '/p/src': true, '/p/closed': false, '/q': true } as Record<string, boolean>,
     childrenByDir: { '/p': [], '/p/src': [], '/q': [] } as Record<string, unknown>,
     collabIsGuest: false,
     relisted,
@@ -50,10 +49,12 @@ function poster() {
 const plain = (v: unknown) => JSON.parse(JSON.stringify(v));
 const tickAll = () => new Promise((r) => setTimeout(r, 0));
 
-test('shown folders: primary root, expanded folders, open attached roots — not collapsed ones', () => {
+test('shown folders: expanded folders and roots only — roots are collapsed by default', () => {
   assert.deepEqual(plain(shownDirs(host())), ['/p', '/p/src', '/q']);
-  // An attached root the person collapsed is not shown.
-  assert.deepEqual(plain(shownDirs(host({ expandedDirs: { '/p/src': true, '/q': false } }))), ['/p', '/p/src']);
+  // A root the person collapsed is not shown.
+  assert.deepEqual(plain(shownDirs(host({ expandedDirs: { '/p/src': true, '/q': false } }))), ['/p/src']);
+  // Unset = collapsed, for the primary root and a loaded attached root alike (matches the tree).
+  assert.deepEqual(plain(shownDirs(host({ expandedDirs: {} }))), []);
 });
 
 test('the lease is posted when what the tree shows changes, re-posted on the heartbeat, released on leave', async () => {

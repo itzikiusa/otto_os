@@ -20,8 +20,26 @@
   import Icon, { type IconName } from '../../lib/components/Icon.svelte';
   import FolderPicker from '../../lib/components/FolderPicker.svelte';
   import { TableWindow } from '../../lib/tableWindow.svelte';
-  import { tick, untrack } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
+  import { api } from '../../lib/api/client';
+  import {
+    buildCrumbs,
+    createTokenGate,
+    filterAndSortSftpEntries,
+    getRememberedSftpCwd,
+    HOST_PATH_DENIED,
+    humanSize,
+    isConflictError,
+    isTextLike,
+    joinRemotePath,
+    rememberSftpCwd,
+    scpSnippet,
+    TRANSFER_STATUS,
+    uploadWithOverwrite,
+    WRITE_DENIED,
+    type SortCol,
+  } from './sftpBrowserHelpers';
 
   interface Props {
     conn: Connection;
@@ -44,6 +62,9 @@
   // Text-viewer modal state (stores full remote path so Download never rebuilds from current cwd).
   let viewing: { name: string; path: string; entry: SftpEntry; text: string; truncated: boolean; binary?: boolean } | null = $state(null);
   let viewerWrap = $state(false);
+  const readGate = createTokenGate();
+  const busyTokens = new Map<string, number>();
+  const uploadAbort = new AbortController();
 
   // Path bar (Go to folder: ⌘L / ⇧⌘G), dotfiles filter, sorting, keyboard selection, and failed-path retry.
   let pathEditOpen = $state(false);
@@ -51,7 +72,6 @@
   let pathInputEl = $state<HTMLInputElement | null>(null);
   let lastRequestedPath = $state<string | null>(null);
   let showDotfiles = $state(true);
-  type SortCol = 'name' | 'size' | 'mtime' | 'perms';
   let sortCol = $state<SortCol>('name');
   let sortDir = $state<'asc' | 'desc'>('asc');
   let selectedName = $state<string | null>(null);
@@ -78,29 +98,12 @@
 
   // Search box — filters the current directory's listing by name (case-insensitive).
   let query = $state('');
-  const shownEntries = $derived.by(() => {
-    const q = query.trim().toLowerCase();
-    const list = view.entries.filter((e) => {
-      if (!showDotfiles && e.name.startsWith('.')) return false;
-      if (q && !e.name.toLowerCase().includes(q)) return false;
-      return true;
-    });
-    const dirMul = sortDir === 'asc' ? 1 : -1;
-    return [...list].sort((a, b) => {
-      // Keep directories grouped first when sorting by name.
-      if (sortCol === 'name') {
-        const aDir = a.kind === 'dir' ? 0 : 1;
-        const bDir = b.kind === 'dir' ? 0 : 1;
-        if (aDir !== bDir) return aDir - bDir;
-        return a.name.localeCompare(b.name) * dirMul;
-      }
-      if (sortCol === 'size') return ((a.size ?? 0) - (b.size ?? 0)) * dirMul || a.name.localeCompare(b.name);
-      if (sortCol === 'mtime') return (a.mtime ?? '').localeCompare(b.mtime ?? '') * dirMul || a.name.localeCompare(b.name);
-      return (a.perms ?? '').localeCompare(b.perms ?? '') * dirMul || a.name.localeCompare(b.name);
-    });
-  });
+  const shownEntries = $derived(
+    filterAndSortSftpEntries(view.entries, { query, showDotfiles, sortCol, sortDir }),
+  );
 
   function navigateTo(path: string): void {
+    readGate.invalidate();
     lastRequestedPath = path;
     selectedName = null;
     void sftp.navigate(conn.id, path);
@@ -112,7 +115,12 @@
     const parent = idx <= 0 ? '/' : trimmed.slice(0, idx);
     navigateTo(parent);
   }
+  async function refreshDir(): Promise<void> {
+    readGate.invalidate();
+    await sftp.refresh(conn.id);
+  }
   function retryFolder(): void {
+    readGate.invalidate();
     if (lastRequestedPath) void sftp.navigate(conn.id, lastRequestedPath);
     else void sftp.refresh(conn.id);
   }
@@ -128,6 +136,9 @@
     pathEditOpen = false;
     if (next) navigateTo(next);
   }
+  let listRowsEl = $state<HTMLDivElement | null>(null);
+  const selectedIndex = $derived(selectedName ? shownEntries.findIndex((x) => x.name === selectedName) : -1);
+  const activeOptionId = $derived(selectedIndex >= 0 ? `sftp-opt-${selectedIndex}` : undefined);
   async function revealRow(idx: number, name: string): Promise<void> {
     if (listEl) {
       const headH = listEl.querySelector<HTMLElement>('.head')?.getBoundingClientRect().height ?? 30;
@@ -151,10 +162,7 @@
         ? CSS.escape(name)
         : name.replace(/["\\]/g, '\\$&');
     const rowEl = listEl?.querySelector<HTMLElement>(`.sftp-row.entry[data-entry-name="${escaped}"]`);
-    if (rowEl) {
-      rowEl.scrollIntoView?.({ block: 'nearest' });
-      rowEl.focus({ preventScroll: true });
-    }
+    rowEl?.scrollIntoView?.({ block: 'nearest' });
   }
   function onSftpKeydown(e: KeyboardEvent): void {
     if ((e.metaKey || e.ctrlKey) && (e.key.toLowerCase() === 'l' || (e.shiftKey && e.key.toLowerCase() === 'g'))) {
@@ -166,6 +174,27 @@
     const target = e.target as HTMLElement | null;
     if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return;
     if (viewing || downloadFor || uploadOpen) return;
+    if (e.key === 'Backspace' && view.cwd && view.cwd !== '/') {
+      if (target?.closest('button, a, select')) return;
+      e.preventDefault();
+      goUp();
+    }
+  }
+  const SORT_COLS: { col: SortCol; label: string; cls: string }[] = [
+    { col: 'name', label: 'Name', cls: 'name' },
+    { col: 'size', label: 'Size', cls: 'size' },
+    { col: 'mtime', label: 'Modified', cls: 'mtime' },
+    { col: 'perms', label: 'Perms', cls: 'perms mono' },
+  ];
+  function onListFocus(e: FocusEvent): void {
+    if (e.target === listRowsEl && !selectedName && shownEntries.length > 0) {
+      selectedName = shownEntries[0].name;
+    }
+  }
+  function onListKeydown(e: KeyboardEvent): void {
+    if (viewing || downloadFor || uploadOpen || pathEditOpen) return;
+    const target = e.target as HTMLElement | null;
+    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return;
     if (e.key === 'ArrowDown' && shownEntries.length > 0) {
       e.preventDefault();
       const idx = selectedName ? shownEntries.findIndex((x) => x.name === selectedName) : -1;
@@ -185,26 +214,10 @@
         void revealRow(prevIdx, prev.name);
       }
     } else if (e.key === 'Enter' && selectedName) {
-      // Scope Enter activation strictly to the file list (never hijack toolbar,
-      // breadcrumb, sort, or row-action buttons).
-      if (!target || !listEl?.contains(target)) return;
-      if (target.closest('button, a, select, summary, [role="menuitem"]')) return;
+      if (target && target !== listRowsEl && target.closest('button, a, select, summary, [role="menuitem"]')) return;
       const entry = shownEntries.find((x) => x.name === selectedName);
       if (entry) { e.preventDefault(); onRowActivate(entry); }
-    } else if (e.key === 'Backspace' && view.cwd && view.cwd !== '/') {
-      if (target?.closest('button, a, select')) return;
-      e.preventDefault();
-      goUp();
     }
-  }
-
-  function scpSnippet(remotePath: string): string {
-    const p = (conn.params ?? {}) as Record<string, unknown>;
-    const host = String(p.host ?? conn.name).trim();
-    const user = String(p.user ?? '').trim();
-    const port = p.port != null && String(p.port) !== '' ? String(p.port) : '';
-    const quoted = `'${remotePath.replace(/'/g, "'\\''")}'`;
-    return `scp${port ? ` -P ${port}` : ''} ${user ? `${user}@` : ''}${host}:${quoted} .`;
   }
 
   function rowMenu(event: MouseEvent, e: SftpEntry): void {
@@ -213,7 +226,7 @@
     const remotePath = sftp.childPath(conn.id, e.name);
     ctxMenu.show(event, [
       { label: 'Copy remote path', icon: 'copy', action: () => void copyWithToast(remotePath, 'Remote path') },
-      { label: 'Copy scp command', icon: 'terminal', action: () => void copyWithToast(scpSnippet(remotePath), 'scp command') },
+      { label: 'Copy scp command', icon: 'terminal', action: () => void copyWithToast(scpSnippet(conn, remotePath), 'scp command') },
       { separator: true },
       ...(isTextLike(e) ? [{ label: 'View', icon: 'eye' as const, disabled: !!busy[e.name], action: () => void openViewer(e) }] : []),
       ...(e.kind !== 'dir' ? [{ label: 'Download', icon: 'fetch' as const, disabled: !!busy[e.name] || !auth.isRoot, title: auth.isRoot ? undefined : HOST_PATH_DENIED, action: () => (downloadFor = { entry: e, path: remotePath }) }] : []),
@@ -251,9 +264,15 @@
     tw.reset(listEl);
   });
 
-  // Initial load: resolve the remote home/working dir then list it.
+  // Initial load: resolve the last remembered dir (if any) or remote home dir.
   $effect(() => {
-    if (!view.attempted && !view.loading) void sftp.list(conn.id);
+    const id = conn.id;
+    if (!view.attempted && !view.loading) {
+      void sftp.list(id, untrack(() => getRememberedSftpCwd(id)));
+    }
+  });
+  $effect(() => {
+    if (view.cwd) rememberSftpCwd(conn.id, view.cwd);
   });
 
   // Share the store's ONE transfer poller per connection instead of stacking
@@ -274,47 +293,8 @@
     query = '';
   });
 
-  function isTextLike(e: SftpEntry): boolean {
-    // Offer the viewer for small-ish files and symlinks not explicitly targeting a dir; backend caps at 1 MiB.
-    if (e.kind === 'file') return e.size <= 1024 * 1024;
-    if (e.kind === 'symlink') return !e.symlink_target?.endsWith('/');
-    return false;
-  }
-
-  // Transfer status enum → words (the raw value read "timed_out").
-  const TRANSFER_STATUS: Record<SftpTransfer['status'], string> = {
-    running: 'Running', finalizing: 'Finalizing', completed: 'Completed', cancelled: 'Canceled',
-    failed: 'Failed', timed_out: 'Timed out', outcome_unknown: 'Outcome unknown',
-  };
-  const WRITE_DENIED = "You don’t have write access to this connection’s files";
-  // Downloads/uploads read or write a file on the Otto host computer (S6-302).
-  const HOST_PATH_DENIED = "Only the root user can transfer files to or from the Otto host computer";
-
-  function humanSize(bytes: number): string {
-    if (bytes < 1024) return `${bytes} B`;
-    const units = ['KB', 'MB', 'GB', 'TB'];
-    let v = bytes / 1024;
-    let i = 0;
-    while (v >= 1024 && i < units.length - 1) {
-      v /= 1024;
-      i++;
-    }
-    return `${v >= 100 ? v.toFixed(0) : v.toFixed(1)} ${units[i]}`;
-  }
-
   // Breadcrumb segments of the current absolute path.
   const crumbs = $derived(buildCrumbs(view.cwd));
-  function buildCrumbs(cwd: string): { label: string; path: string }[] {
-    if (!cwd) return [];
-    const parts = cwd.split('/').filter(Boolean);
-    const out: { label: string; path: string }[] = [{ label: '/', path: '/' }];
-    let acc = '';
-    for (const part of parts) {
-      acc += `/${part}`;
-      out.push({ label: part, path: acc });
-    }
-    return out;
-  }
 
   function onRowActivate(e: SftpEntry): void {
     selectedName = e.name;
@@ -329,16 +309,23 @@
   }
 
   async function openViewer(e: SftpEntry, opts?: { fallbackToNav?: boolean; path?: string }): Promise<void> {
+    const token = readGate.next();
     const path = opts?.path ?? sftp.childPath(conn.id, e.name);
+    busyTokens.set(e.name, token);
     busy = { ...busy, [e.name]: true };
     try {
       const resp = await sftp.readText(conn.id, path);
+      if (!readGate.isCurrent(token)) return;
       viewing = { name: e.name, path, entry: e, ...resp };
     } catch (err) {
+      if (!readGate.isCurrent(token)) return;
       if (opts?.fallbackToNav) navigateTo(path);
       else toastError('Couldn’t read the file', err);
     } finally {
-      busy = { ...busy, [e.name]: false };
+      if (busyTokens.get(e.name) === token) {
+        busyTokens.delete(e.name);
+        busy = { ...busy, [e.name]: false };
+      }
     }
   }
 
@@ -358,14 +345,30 @@
     }
   }
 
+  async function runOverwriteUpload(localPath: string, remotePath: string): Promise<void> {
+    await uploadWithOverwrite(conn.id, localPath, remotePath, {
+      signal: uploadAbort.signal,
+      postTransfer: async (id, lp, rp) => {
+        const started = await api.post<SftpTransfer>(`/connections/${id}/sftp/transfers?overwrite=true`, {
+          direction: 'upload', local_path: lp, remote_path: rp,
+        });
+        void sftp.loadTransfers(id);
+        return started;
+      },
+      loadTransfers: (id) => sftp.loadTransfers(id),
+      getTransfers: (id) => sftp.state(id).transfers,
+    });
+  }
+
   async function doUpload(localPath: string): Promise<void> {
     uploadOpen = false;
     // Freeze the confirmed remote target BEFORE any confirmation dialog so a
     // directory change while the modal is open can never redirect the upload.
     const frozenDir = view.cwd || '/';
     const base = localPath.split(/[\\/]/).pop() ?? '';
-    const frozenRemotePath = frozenDir.endsWith('/') ? `${frozenDir}${base}` : `${frozenDir}/${base}`;
+    const frozenRemotePath = joinRemotePath(frozenDir, base);
     const targetHostLabel = `${conn.name}${frozenDir ? ` · ${frozenDir}` : ''}`;
+    let confirmedOverwrite = false;
     if (!isProd && base && view.entries.some((e) => e.name === base)) {
       const ok = await confirmer.ask(`“${base}” already exists in ${frozenDir} on ${targetHostLabel}. Uploading replaces it.`, {
         title: 'Replace the existing file?',
@@ -373,6 +376,7 @@
         danger: true,
       });
       if (!ok) return;
+      confirmedOverwrite = true;
     }
     if (isProd) {
       const ok = await confirmProd({
@@ -382,39 +386,57 @@
         what: `${localPath} → ${frozenRemotePath} (an existing file with the same name is overwritten)`,
       });
       if (!ok) return;
+      confirmedOverwrite = true;
     }
     try {
-      if ((sftp.state(conn.id).cwd || '/') === frozenDir) {
-        await sftp.upload(conn.id, localPath);
+      if (confirmedOverwrite) {
+        await runOverwriteUpload(localPath, frozenRemotePath);
       } else {
-        // Upload directly to the exact confirmed path without relying on current cwd.
-        await sftp.uploadTo(conn.id, localPath, frozenRemotePath);
+        try {
+          if ((sftp.state(conn.id).cwd || '/') === frozenDir) {
+            await sftp.upload(conn.id, localPath);
+          } else {
+            await sftp.uploadTo(conn.id, localPath, frozenRemotePath);
+          }
+        } catch (err) {
+          if (!isConflictError(err)) throw err;
+          const ok = await confirmer.ask(`“${base}” already exists in ${frozenDir} on ${targetHostLabel}. Uploading replaces it.`, {
+            title: 'Replace the existing file?',
+            confirmLabel: 'Replace',
+            danger: true,
+          });
+          if (!ok) return;
+          await runOverwriteUpload(localPath, frozenRemotePath);
+        }
       }
       toasts.success('Uploaded', `${localPath} → ${frozenRemotePath}`);
-      await sftp.refresh(conn.id);
+      if ((sftp.state(conn.id).cwd || '/') === frozenDir) await refreshDir();
     } catch (err) {
       toastError('Couldn’t upload the file', err);
     }
   }
 
   async function newFolder(): Promise<void> {
-    const name = await confirmer.promptText('New folder name', {
-      title: 'New folder',
+    const frozenDir = view.cwd || '/';
+    const targetHostLabel = `${conn.name} · ${frozenDir}`;
+    const name = await confirmer.promptText(`New folder name in ${frozenDir}`, {
+      title: `New folder · ${frozenDir}`,
       confirmLabel: 'Create',
     });
     if (!name) return;
+    const targetPath = joinRemotePath(frozenDir, name);
     if (isProd) {
       const ok = await confirmProd({
         env: conn.environment,
         verb: 'Create folder',
-        where: `SFTP ${hostLabel()}`,
-        what: `Create folder “${name}” in ${view.cwd || '/'}`,
+        where: `SFTP ${targetHostLabel}`,
+        what: `Create folder “${name}” (${targetPath})`,
       });
       if (!ok) return;
     }
     try {
-      await sftp.mkdir(conn.id, name);
-      await sftp.refresh(conn.id);
+      await api.post(`/connections/${conn.id}/sftp/mkdir`, { path: targetPath });
+      if ((sftp.state(conn.id).cwd || '/') === frozenDir) await refreshDir();
     } catch (err) {
       toastError('Couldn’t create the item', err);
     }
@@ -439,7 +461,7 @@
     const path = sftp.childPath(conn.id, e.name);
     try {
       await sftp.rename(conn.id, path, next);
-      await sftp.refresh(conn.id);
+      await refreshDir();
     } catch (err) {
       toastError('Couldn’t rename the item', err);
     }
@@ -460,7 +482,7 @@
     const path = sftp.childPath(conn.id, e.name);
     try {
       await sftp.remove(conn.id, path, isDir);
-      await sftp.refresh(conn.id);
+      await refreshDir();
     } catch (err) {
       toastError('Couldn’t delete the item', err);
     }
@@ -472,7 +494,16 @@
     return 'file';
   }
 
+  function releaseBrowser(): void {
+    readGate.invalidate();
+    uploadAbort.abort();
+    if (view.cwd) rememberSftpCwd(conn.id, view.cwd);
+    sftp.reset(conn.id);
+  }
+  onDestroy(releaseBrowser);
+
   function close(): void {
+    releaseBrowser();
     onclose();
   }
 </script>
@@ -502,7 +533,7 @@
         class="btn small"
         title="Refresh"
         aria-label="Refresh"
-        onclick={() => sftp.refresh(conn.id)}
+        onclick={() => void refreshDir()}
       >
         <Icon name="refresh" size={13} />
       </button>
@@ -615,42 +646,39 @@
         <div class="dim pad">{query.trim() ? `No files match “${query.trim()}”.` : 'Only hidden dotfiles in this directory.'}</div>
       {:else}
         <div class="head sftp-row" role="row">
-          <span class="cell name" role="columnheader" aria-sort={ariaSort('name')}>
-            <button type="button" class="sort-btn" onclick={() => toggleSort('name')}>
-              Name {#if sortCol === 'name'}<Icon name={sortDir === 'asc' ? 'chevronUp' : 'chevronDown'} size={12} />{/if}
-            </button>
-          </span>
-          <span class="cell size" role="columnheader" aria-sort={ariaSort('size')}>
-            <button type="button" class="sort-btn" onclick={() => toggleSort('size')}>
-              Size {#if sortCol === 'size'}<Icon name={sortDir === 'asc' ? 'chevronUp' : 'chevronDown'} size={12} />{/if}
-            </button>
-          </span>
-          <span class="cell mtime" role="columnheader" aria-sort={ariaSort('mtime')}>
-            <button type="button" class="sort-btn" onclick={() => toggleSort('mtime')}>
-              Modified {#if sortCol === 'mtime'}<Icon name={sortDir === 'asc' ? 'chevronUp' : 'chevronDown'} size={12} />{/if}
-            </button>
-          </span>
-          <span class="cell perms mono" role="columnheader" aria-sort={ariaSort('perms')}>
-            <button type="button" class="sort-btn" onclick={() => toggleSort('perms')}>
-              Perms {#if sortCol === 'perms'}<Icon name={sortDir === 'asc' ? 'chevronUp' : 'chevronDown'} size={12} />{/if}
-            </button>
-          </span>
+          {#each SORT_COLS as c (c.col)}
+            <span class={`cell ${c.cls}`} role="columnheader" aria-sort={ariaSort(c.col)}>
+              <button type="button" class="sort-btn" onclick={() => toggleSort(c.col)}>
+                {c.label} {#if sortCol === c.col}<Icon name={sortDir === 'asc' ? 'chevronUp' : 'chevronDown'} size={12} />{/if}
+              </button>
+            </span>
+          {/each}
           <span class="cell actions"></span>
         </div>
+        <div
+          class="list-rows"
+          role="listbox"
+          aria-label="Directory entries"
+          tabindex={shownEntries.length > 0 ? 0 : -1}
+          aria-activedescendant={activeOptionId}
+          bind:this={listRowsEl}
+          onkeydown={onListKeydown}
+          onfocus={onListFocus}
+        >
         {#if win.top}<div class="tw-spacer" aria-hidden="true" style="height:{win.top}px"></div>{/if}
-        {#each rowsWindow as e (e.name)}
+        {#each rowsWindow as e, offset (e.name)}
+          {@const rowTab = selectedName === e.name ? 0 : -1}
           <div
-            role="row"
-            tabindex="-1"
+            id={`sftp-opt-${win.start + offset}`}
+            role="option"
+            aria-selected={selectedName === e.name}
+            tabindex={-1}
             class="sftp-row entry"
             class:selected={selectedName === e.name}
             data-entry-name={e.name}
             oncontextmenu={(ev) => rowMenu(ev, e)}
           >
-            <button
-              class="cell name nav"
-              onclick={() => onRowActivate(e)}
-            >
+            <button class="cell name nav" tabindex={-1} onclick={() => onRowActivate(e)}>
               <Icon name={iconFor(e)} size={13} />
               <span class="ellipsis" dir="ltr" title={e.name}>{e.name}</span>
               {#if e.symlink_target}<span class="link-to dim ellipsis" dir="ltr" title={e.symlink_target}>→ {e.symlink_target}</span>{/if}
@@ -660,56 +688,19 @@
             <span class="cell perms mono dim" dir="ltr">{e.perms}</span>
             <span class="cell actions">
               {#if isTextLike(e)}
-                <button
-                  class="icon-btn"
-                  title="View"
-                  aria-label="View"
-                  disabled={busy[e.name]}
-                  onclick={() => openViewer(e)}
-                >
-                  <Icon name="eye" size={13} />
-                </button>
+                <button class="icon-btn" title="View" aria-label="View" tabindex={rowTab} disabled={busy[e.name]} onclick={() => openViewer(e)}><Icon name="eye" size={13} /></button>
               {/if}
               {#if e.kind !== 'dir'}
-                <button
-                  class="icon-btn"
-                  title={auth.isRoot ? 'Download' : HOST_PATH_DENIED}
-                  aria-label="Download"
-                  disabled={busy[e.name] || !auth.isRoot}
-                  onclick={() => (downloadFor = { entry: e, path: sftp.childPath(conn.id, e.name) })}
-                >
-                  <Icon name="fetch" size={13} />
-                </button>
+                <button class="icon-btn" title={auth.isRoot ? 'Download' : HOST_PATH_DENIED} aria-label="Download" tabindex={rowTab} disabled={busy[e.name] || !auth.isRoot} onclick={() => (downloadFor = { entry: e, path: sftp.childPath(conn.id, e.name) })}><Icon name="fetch" size={13} /></button>
               {/if}
-              <button
-                class="icon-btn"
-                title={canWrite ? 'Rename' : WRITE_DENIED}
-                aria-label="Rename"
-                disabled={!canWrite} onclick={() => renameEntry(e)}
-              >
-                <Icon name="edit" size={13} />
-              </button>
-              <button
-                class="icon-btn"
-                title={canWrite ? 'Delete' : WRITE_DENIED}
-                aria-label="Delete"
-                disabled={!canWrite} onclick={() => deleteEntry(e)}
-              >
-                <Icon name="trash" size={13} />
-              </button>
-              <button
-                class="icon-btn"
-                title="More actions"
-                aria-label="More actions for {e.name}"
-                aria-haspopup="menu"
-                onclick={(ev) => rowMenu(ev, e)}
-              >
-                <Icon name="more" size={13} />
-              </button>
+              <button class="icon-btn" title={canWrite ? 'Rename' : WRITE_DENIED} aria-label="Rename" tabindex={rowTab} disabled={!canWrite} onclick={() => renameEntry(e)}><Icon name="edit" size={13} /></button>
+              <button class="icon-btn" title={canWrite ? 'Delete' : WRITE_DENIED} aria-label="Delete" tabindex={rowTab} disabled={!canWrite} onclick={() => deleteEntry(e)}><Icon name="trash" size={13} /></button>
+              <button class="icon-btn" title="More actions" aria-label="More actions for {e.name}" aria-haspopup="menu" tabindex={rowTab} onclick={(ev) => rowMenu(ev, e)}><Icon name="more" size={13} /></button>
             </span>
           </div>
         {/each}
         {#if win.bottom}<div class="tw-spacer" aria-hidden="true" style="height:{win.bottom}px"></div>{/if}
+        </div>
       {/if}
     </div>
   </div>

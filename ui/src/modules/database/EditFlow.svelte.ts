@@ -1,16 +1,5 @@
-// The inline-edit flow behind the results views: editability detection, cell
-// drafts and dotted-path ops parked as pending changes, row selection + delete,
-// "Copy as INSERT", the cell viewer / whole-document (and insert) editor, and
-// the Review-SQL modal that every write funnels through. ONE instance per
-// ResultsGrid; the views (GridView / VerticalView / VerticalTree / JsonView /
-// CellViewer / DocEditor / ReviewModal) read and call it through their `flow`
-// prop.
-// Runes live on class fields only — a `.svelte.ts` class must not create
-// effects at construction — so ResultsGrid keeps two thin `$effect`s: one that
-// pushes the inputs via `update()`, one that re-runs `resolveTarget()` on the
-// statement / connection / column-shape dependencies. Every public method is a
-// plain prototype method (unbound): call it as `() => flow.method()`, never
-// pass `flow.method` itself as a handler.
+// Inline-edit flow for results views (drafts, delete/duplicate, CellViewer, DocEditor, ReviewModal).
+// Plain prototype methods only — call as `() => flow.method()`.
 import type { QueryResult, DbForeignKey, DbEngine } from '../../lib/api/types';
 import { loadErrorText } from '../../lib/loadError';
 import { toasts } from '../../lib/toast.svelte';
@@ -40,6 +29,8 @@ import { InsertFlow } from './insert-flow.svelte';
 import { applyPatchAtPath, flattenPaths, valueKind } from '../../lib/jsonTree/expansion-plan';
 import { toastError } from '../../lib/toastError';
 import { affectedCheck, batchFailure, completedRows, reviewBatchSql, unmatchedReport, type BatchFailure } from './review-batch';
+import { reconcileReviewDrafts, type ReviewTargetInfo } from './review-reconcile';
+import { resolveDeleteTargets } from './delete-guard';
 import { plural } from '../../lib/plural';
 
 export type { TypedKind, TypedValue, RowPatch, DiffLine } from './edit-types';
@@ -697,17 +688,10 @@ export class EditFlow {
 
   // ── Review-SQL modal (shared by cell edits + row duplication) ──────────────
   // The textarea is the source of truth for what runs.
-  reviewSql: { title: string; sql: string; diff?: DiffLine[] } | null = $state(null);
+  reviewSql: { title: string; sql: string; diff?: DiffLine[]; target?: ReviewTargetInfo } | null = $state(null);
   runningReview: boolean = $state(false);
-  /** The pending drafts the open review was built from (`reviewPending` only;
-   *  null for delete / duplicate / doc reviews). Patches are copy-on-write, so
-   *  identity says a row wasn't re-edited after the review opened. */
   private reviewCovers: ReadonlyMap<number, RowPatch> | null = null;
-  /** The row each statement of the BUILT review writes (in order), and the
-   *  text it was built as: a batch that fails partway maps its completed
-   *  statements back to drafts only while the text is still that one. */
   private reviewStmtRows: { sql: string; rows: readonly number[] } | null = null;
-  /** Why the last review run stopped partway — shown in the open modal. */
   reviewError: string | null = $state(null);
 
   openReview(
@@ -717,7 +701,15 @@ export class EditFlow {
     covers: ReadonlyMap<number, RowPatch> | null = null,
     stmtRows: readonly number[] | null = null,
   ): void {
-    this.reviewSql = { title, sql, diff };
+    const conn = database.connections?.find((c) => c.id === this.connectionId) ?? database.selectedConn;
+    const target: ReviewTargetInfo = {
+      connId: this.connectionId ?? null,
+      connName: conn?.name ?? 'this connection',
+      environment: conn?.environment ?? null,
+      readOnly: conn?.read_only ?? false,
+      scope: this.scopeNode() ?? null,
+    };
+    this.reviewSql = { title, sql, diff, target };
     this.reviewCovers = covers;
     this.reviewStmtRows = covers && stmtRows ? { sql, rows: stmtRows } : null;
     this.reviewError = null;
@@ -733,9 +725,9 @@ export class EditFlow {
   }
   /** Drop the drafts a successful edit review wrote (see {@link reviewCovers});
    *  `only` limits it to the rows a partly-failed batch did write. */
-  private clearCoveredDrafts(only?: ReadonlySet<number>): void {
+  private clearCoveredDrafts(only?: ReadonlySet<number>, finish = false): void {
     const covers = this.reviewCovers;
-    if (!only) {
+    if (!only || finish) {
       this.reviewCovers = null;
       this.reviewStmtRows = null;
     }
@@ -782,32 +774,27 @@ export class EditFlow {
 
   async runReview(): Promise<void> {
     if (!this.reviewSql || !this.connectionId) return;
+    const expectedConn = this.reviewSql.target?.connId ?? this.connectionId;
+    if (expectedConn && database.selectedConnId !== expectedConn) {
+      this.reviewError = 'Active connection changed — switch back to run against the original target.';
+      return;
+    }
     const sql = this.reviewSql.sql.trim();
     if (!sql) return;
     this.runningReview = true;
-    // The tab (and connection) this grid belongs to: the post-apply refresh
-    // runs in the ACTIVE tab, so it must only run while that is still this one.
     const tabId = database.tab?.id;
     const connId = database.selectedConnId;
     try {
-      // Scope to the database the result RAN in (not the selector's current
-      // value; `null` = "no scope", as it ran), through the store so the
-      // production / read-only write-gate (typed confirmation) applies.
       const scope = this.scopeNode();
-      // MySQL / Postgres: a multi-statement edit runs all-or-nothing.
       const batch = reviewBatchSql(this.engine, sql);
       this.reviewError = null;
       const res = await database.runManagedStatement(batch.sql, scope);
       if ('canceled' in res) {
-        // Nothing ran — keep the modal. Only a plain dismissal toasts (the gate
-        // explained a mistyped name; a stale run is silent, like direct runs).
         if (res.canceled === 'declined') toasts.info('Write canceled');
         return;
       }
-      // A batch that stopped on an error is still a 200 — not "Applied".
       const failure = batchFailure(res, batch.atomic);
       if (failure) return this.reportPartialReview(failure, batch.atomic, sql);
-      // Nor is an UPDATE / DELETE that matched no row (MySQL / Postgres counts).
       const miss = affectedCheck(this.engine, res, batch.atomic, sql);
       if (miss?.unmatched.length) return this.reportUnmatched(miss.unmatched, miss.unmatchedStmts, sql);
       toasts.success('Applied', 'Statement ran successfully');
@@ -816,8 +803,11 @@ export class EditFlow {
         if (/^\s*(?:CREATE|ALTER|DROP|RENAME|TRUNCATE)\b/i.test(sql)) database.objects?.invalidateCache?.(connId);
       }
       if (miss?.multi.length) toasts.warn('An edit changed more than one row', `${plural(miss.multi.length, 'UPDATE')} matched several rows — the key may not be unique.`);
-      // Clear covered drafts BEFORE refresh (skipped/failed refresh must not re-apply).
-      this.clearCoveredDrafts();
+      const rec = reconcileReviewDrafts(this.engine, this.reviewStmtRows?.sql, this.reviewStmtRows?.rows, sql);
+      this.clearCoveredDrafts(rec.appliedRows ?? undefined, true);
+      if (rec.keptRows > 0) {
+        toasts.info('Kept un-applied edits', `${plural(rec.keptRows, 'edited row')} stayed pending because its SQL was modified or removed.`);
+      }
       this.reviewSql = null;
       if (database.tab?.id !== tabId || database.selectedConnId !== connId) {
         toasts.info('Applied in another tab', 'Re-run that tab to see the change.');
@@ -902,8 +892,10 @@ export class EditFlow {
     if (built) this.openReview(built.title, built.sql);
     else toasts.info('Row deletion unavailable', 'These rows cannot be deleted safely from the results editor. You can still edit values.');
   }
-  deleteSelected(): void {
-    this.deleteRows([...this.selected].filter((i) => i >= 0 && i < this.liveRows.length));
+  deleteSelected(visibleSet?: ReadonlySet<number>): void {
+    void resolveDeleteTargets(this.selected, this.liveRows.length, visibleSet).then((rows) => {
+      if (rows?.length) this.deleteRows(rows);
+    });
   }
 
   // ── Generate SQL from selected rows (0003b) ────────────────────────────────

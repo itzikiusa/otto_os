@@ -6,11 +6,13 @@
 //! was changed or cleared meanwhile or the thread was closed.
 
 use chrono::{DateTime, Utc};
-use otto_core::agent_runtime::RuntimeSession;
+use otto_core::agent_runtime::{
+    RuntimePromptReq, RuntimeSession, RuntimeSessionStatus, ERROR_CLASS_USAGE_LIMIT,
+};
 use otto_core::{Id, Result};
 use serde_json::Value;
 
-use super::super::AgentRuntime;
+use super::super::{AgentRuntime, Starting};
 
 /// The session-meta key holding the armed resume time (sent to clients
 /// with the thread meta, `provider_session.updated` `thread`).
@@ -31,6 +33,14 @@ pub fn resume_at_in(meta: Option<&Value>) -> Option<DateTime<Utc>> {
         .map(|t| t.with_timezone(&Utc))
 }
 
+pub(in crate::runtime) fn clear_resume_meta(session: &mut RuntimeSession) {
+    if let Some(Value::Object(meta)) = session.meta.as_mut() {
+        if meta.remove(RESUME_AT).is_some() && meta.is_empty() {
+            session.meta = None;
+        }
+    }
+}
+
 impl AgentRuntime {
     /// Arm the thread's one resume at `at`, or cancel it (`None`).
     pub async fn set_resume_at(
@@ -46,10 +56,13 @@ impl AgentRuntime {
         // Under the timers' lock: the old timer goes, and none of them can
         // check-and-clear between this write and the new arm.
         let mut timers = self.inner.resume_timers.lock().await;
+        if at.is_some() && self.get(id).await?.status == RuntimeSessionStatus::Closed {
+            return Err(otto_core::Error::Conflict("the session is closed".into()));
+        }
+        let s = self.update_thread_meta(id, patch).await?;
         if let Some(old) = timers.remove(id) {
             old.abort();
         }
-        let s = self.update_thread_meta(id, patch).await?;
         if let Some(t) = at {
             timers.insert(id.clone(), self.arm_resume(id.clone(), t));
         }
@@ -65,13 +78,6 @@ impl AgentRuntime {
         }
     }
 
-    /// Drop the thread's armed timer (it closed or was deleted).
-    pub(in crate::runtime) async fn drop_resume_timer(&self, id: &Id) {
-        if let Some(t) = self.inner.resume_timers.lock().await.remove(id) {
-            t.abort();
-        }
-    }
-
     /// Sleep until `at`, then resume if it is still the armed time. The task
     /// holds the runtime weakly; the caller keeps its abort handle.
     fn arm_resume(&self, id: Id, at: DateTime<Utc>) -> tokio::task::AbortHandle {
@@ -80,39 +86,50 @@ impl AgentRuntime {
             tokio::time::sleep((at - Utc::now()).to_std().unwrap_or_default()).await;
             let Some(inner) = me.upgrade() else { return };
             let rt = AgentRuntime { inner };
-            {
+            let Ok(live) = rt.live(&id).await else { return };
+            // Order the timer with manual prompts and close/reopen before
+            // consuming the durable arm. A re-arm can still cancel this task
+            // while it waits for prompt admission.
+            let _prompt = live.prompt_lock.lock().await;
+            let starting = {
                 let mut timers = rt.inner.resume_timers.lock().await;
                 let Ok(rec) = rt.inner.repo.get(&id).await else {
                     return;
                 };
                 if rec.closed || resume_at_of(&rec.session) != Some(at) {
-                    return; // cancelled, re-armed for another time, or closed
+                    return;
                 }
-                timers.remove(&id);
+                let limited = live.lock().session.last_error_class.as_deref()
+                    == Some(ERROR_CLASS_USAGE_LIMIT);
+                // Stop can still interrupt admission after the arm clears.
+                let starting = limited.then(|| Starting::new(&live));
                 let clear = serde_json::Map::from_iter([(RESUME_AT.into(), Value::Null)]);
+                timers.remove(&id);
                 if rt.update_thread_meta(&id, clear).await.is_err() {
                     return;
                 }
-            }
-            // Only a thread still stopped on its limit (the person may have
-            // sent something themselves meanwhile).
-            let limited = rt.get(&id).await.is_ok_and(|s| {
-                s.last_error_class.as_deref()
-                    == Some(otto_core::agent_runtime::ERROR_CLASS_USAGE_LIMIT)
-            });
-            if limited {
-                let _ = rt.prompt(&id, RESUME_TEXT).await;
+                starting
+            };
+            if starting.is_some() {
+                let req = RuntimePromptReq::of(RESUME_TEXT);
+                // The arm was consumed above. The ordinary prompt entry point
+                // could cancel a newer arm the person just set.
+                let _ = otto_telemetry::context::measure_result(
+                    "threads.prompt",
+                    otto_core::heap(|| rt.prompt_locked(&id, &live, &req)),
+                )
+                .await;
             }
         })
         .abort_handle()
     }
 
-    /// After `recover`: re-arm every stored resume (one already due fires
-    /// now). Returns `touched` unchanged, so `recover` can hand it on.
-    pub(in crate::runtime) fn arm_resumes(&self, touched: usize) -> usize {
+    /// Re-arm persisted resumes after recovery. An overdue timer fires now,
+    /// so the daemon calls this once it can issue new session credentials.
+    pub fn arm_resumes(&self) {
         let rt = self.clone();
         tokio::spawn(async move {
-            let Ok(ids) = rt.inner.repo.session_ids().await else {
+            let Ok(ids) = rt.inner.repo.armed_resume_ids().await else {
                 return;
             };
             for sid in ids {
@@ -127,7 +144,6 @@ impl AgentRuntime {
                 }
             }
         });
-        touched
     }
 }
 

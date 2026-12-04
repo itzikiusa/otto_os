@@ -743,6 +743,23 @@ impl AdmissionGate {
         all
     }
 
+    /// Fast check for non-head waiters: avoids sampling machine load or
+    /// scanning the live-process table when `ticket` is behind another waiter.
+    pub fn wait_if_not_head(&self, ticket: u64) -> Option<Poll> {
+        let mut st = self.state();
+        if st.queue.front().is_some_and(|w| w.ticket == ticket) {
+            return None;
+        }
+        let Some(pos) = st.queue.iter().position(|w| w.ticket == ticket) else {
+            return Some(Poll::Gone);
+        };
+        let reason = AdmissionWait::Queue { ahead: pos };
+        let w = &mut st.queue[pos];
+        w.reason = Some(reason.clone());
+        w.waited_once = true;
+        Some(Poll::Wait(reason))
+    }
+
     /// One admission attempt for `ticket` at `now`. Only the head of the
     /// queue can be admitted; on success it leaves the queue and holds a
     /// reservation until its permit is dropped.
@@ -753,6 +770,19 @@ impl AdmissionGate {
         policy: &AdmissionPolicy,
         now: Instant,
     ) -> Poll {
+        {
+            let mut st = self.state();
+            if st.queue.front().is_none_or(|w| w.ticket != ticket) {
+                let Some(pos) = st.queue.iter().position(|w| w.ticket == ticket) else {
+                    return Poll::Gone;
+                };
+                let reason = AdmissionWait::Queue { ahead: pos };
+                let w = &mut st.queue[pos];
+                w.reason = Some(reason.clone());
+                w.waited_once = true;
+                return Poll::Wait(reason);
+            }
+        }
         let (_, gated_live) = self.live_counts();
         let mut st = self.state();
         let Some(pos) = st.queue.iter().position(|w| w.ticket == ticket) else {

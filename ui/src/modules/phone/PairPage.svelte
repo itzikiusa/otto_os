@@ -4,17 +4,20 @@
   // the 6-digit comparison code the Mac also shows → wait for the person on
   // the Mac to approve → store the device token like a normal login token and
   // land on the requested route (a session or thread), signed in.
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import { announce } from '../../lib/announce.svelte';
   import { phoneApi } from '../../lib/api/phone';
   import { ApiError, setToken } from '../../lib/api/client';
+  import { claimNonceFor, clearClaimNonce } from './claimNonce';
   import { loadPairState, savePairState, secondsLeft, validNext, type PairState } from '../../lib/phonePair';
   import { loadErrorText } from '../../lib/loadError';
   import { now } from '../../lib/stores/now.svelte';
 
   type Phase = 'claiming' | 'waiting' | 'approved' | 'denied' | 'expired' | 'not-tailnet' | 'invalid' | 'throttled' | 'error';
+
+  const POLL_TIMEOUT_MS = 10_000;
 
   let pairState = $state<PairState | null>(loadPairState());
   let phase = $state<Phase>('claiming');
@@ -22,8 +25,14 @@
   let reconnecting = $state(false);
   let stopped = false;
   let pollInFlight = false;
+  let pollAgain = false;
+  let pollAbort: AbortController | null = null;
   let deadlinePolled = false;
   let pollFailures = 0;
+  let flowGen = 0;
+  let pollGen = 0;
+  let activeCode: string | null = untrack(() => pairState?.code ?? null);
+  let claimNonce = '';
   let timer: ReturnType<typeof setTimeout> | null = null;
 
   const left = $derived(secondsLeft(pairState?.expiresAt, now()));
@@ -49,20 +58,26 @@
   }
 
   async function claim(): Promise<void> {
+    const myFlow = flowGen;
     const s = pairState;
     if (s?.pairingId && s.pollSecret) {
       phase = 'waiting';
-      void poll();
+      void poll({ force: true });
       return;
     }
     if (!s?.code) {
       phase = 'invalid';
       return;
     }
+    // Persisted per code: a reload / lost response retries the same idempotent claim.
+    activeCode = s.code;
+    claimNonce = claimNonceFor(s.code);
+    const nonce = claimNonce;
     phase = 'claiming';
     errorText = '';
     try {
-      const r = await phoneApi.claim(s.code);
+      const r = await phoneApi.claim(s.code, nonce);
+      if (stopped || myFlow !== flowGen) return;
       // The code is spent: keep only the poll handle.
       persist({
         code: null,
@@ -72,21 +87,27 @@
         confirmCode: r.confirm_code,
         expiresAt: r.expires_at,
       });
+      claimNonce = '';
+      clearClaimNonce();
       pollFailures = 0;
       deadlinePolled = false;
       reconnecting = false;
       phase = 'waiting';
-      void poll();
+      void poll({ force: true });
     } catch (e) {
+      if (stopped || myFlow !== flowGen) return;
       // Codex UX #129: only clear the one-time code on permanent rejection
       // (invalid / already used / expired). Preserve it on transient errors,
       // 429 throttle, or not-tailnet so Try again can re-claim without a new QR scan.
       if (e instanceof ApiError && (e.status === 404 || e.status === 410 || e.status === 409)) {
         persist(null);
+        claimNonce = '';
+        clearClaimNonce();
         phase = 'invalid';
       } else if (e instanceof ApiError && e.status === 403) {
         phase = 'not-tailnet';
       } else if (e instanceof ApiError && e.status === 429) {
+        errorText = e.message;
         phase = 'throttled';
       } else {
         phase = 'error';
@@ -96,14 +117,33 @@
   }
 
   async function poll(opts: { force?: boolean } = {}): Promise<void> {
-    if (stopped || pollInFlight) return;
+    if (stopped) return;
+    // One poll at a time: a second poll racing the first would invalidate it and
+    // drop its (possibly approved, single-use) result. A forced request made
+    // while one is in flight is re-run right after it settles instead.
+    if (pollInFlight) {
+      if (opts.force) pollAgain = true;
+      return;
+    }
     if (typeof document !== 'undefined' && document.hidden && !opts.force) return;
     const s = pairState;
     if (!s?.pairingId || !s.pollSecret) return;
+    const myFlow = typeof flowGen === 'number' ? flowGen : 0;
+    const myPoll = typeof pollGen === 'number' ? ++pollGen : 0;
+    const timeoutMs = typeof POLL_TIMEOUT_MS === 'number' ? POLL_TIMEOUT_MS : 10_000;
     pollInFlight = true;
+    pollAgain = false;
+    // The timeout aborts the request itself (not just the wait), so a hung poll
+    // can't linger and consume an approval whose token nobody will receive.
+    const ctl = new AbortController();
+    pollAbort = ctl;
+    const pollTimer = setTimeout(() => ctl.abort(new Error('Poll timed out')), timeoutMs);
+    let rerun = false;
     try {
-      const r = await phoneApi.poll(s.pairingId, s.pollSecret);
+      const r = await phoneApi.poll(s.pairingId, s.pollSecret, ctl.signal);
       if (stopped) return;
+      if (typeof flowGen === 'number' && myFlow !== flowGen) return;
+      if (typeof pollGen === 'number' && myPoll !== pollGen) return;
       pollFailures = 0;
       reconnecting = false;
       if (r.status === 'approved' && r.token) {
@@ -124,6 +164,8 @@
       }
     } catch (e) {
       if (stopped) return;
+      if (typeof flowGen === 'number' && myFlow !== flowGen) return;
+      if (typeof pollGen === 'number' && myPoll !== pollGen) return;
       // Clear pollSecret ONLY on an authoritative missing/gone response.
       // Transient network errors (even past the original displayed deadline,
       // when Mac approval may have extended the server's collection window)
@@ -142,11 +184,28 @@
         phase = 'not-tailnet';
         return;
       }
+      if (e instanceof ApiError && e.status === 429) {
+        clearPollTimer();
+        reconnecting = false;
+        if (typeof errorText === 'string') errorText = e.message;
+        phase = 'throttled';
+        return;
+      }
       // Transient network blip: back off and surface reconnect status.
       pollFailures++;
       reconnecting = true;
     } finally {
-      pollInFlight = false;
+      clearTimeout(pollTimer);
+      if (pollAbort === ctl) pollAbort = null;
+      if (typeof pollGen !== 'number' || myPoll === pollGen) {
+        pollInFlight = false;
+        rerun = pollAgain;
+        pollAgain = false;
+      }
+    }
+    if (rerun && !stopped) {
+      void poll({ force: true });
+      return;
     }
     schedulePoll();
   }
@@ -157,10 +216,8 @@
   $effect(() => {
     if (phase === 'waiting' && pairState?.expiresAt && left <= 0 && !deadlinePolled) {
       deadlinePolled = true;
-      if (!pollInFlight) {
-        clearPollTimer();
-        void poll({ force: true });
-      }
+      clearPollTimer();
+      void poll({ force: true });
     }
   });
 
@@ -183,8 +240,32 @@
     }
   });
 
+  function checkReplacementCode(): void {
+    const latest = loadPairState();
+    if (!latest?.code || latest.code === activeCode) return;
+    flowGen++;
+    pollGen++;
+    clearPollTimer();
+    pollAbort?.abort();
+    pollAbort = null;
+    pollInFlight = false;
+    pollAgain = false;
+    pollFailures = 0;
+    deadlinePolled = false;
+    reconnecting = false;
+    activeCode = latest.code;
+    claimNonce = '';
+    pairState = latest;
+    void claim();
+  }
+
   onMount(() => {
+    const onHash = (): void => {
+      // Router captures `#/pair/<code>` into pairState on hashchange; inspect on next microtask.
+      queueMicrotask(checkReplacementCode);
+    };
     const onVis = (): void => {
+      checkReplacementCode();
       if (stopped || phase !== 'waiting') return;
       if (document.hidden) {
         clearPollTimer();
@@ -192,10 +273,17 @@
         void poll();
       }
     };
+    window.addEventListener('hashchange', onHash);
+    window.addEventListener('focus', checkReplacementCode);
     document.addEventListener('visibilitychange', onVis);
     void claim();
     return () => {
       stopped = true;
+      flowGen++;
+      pollGen++;
+      pollAbort?.abort();
+      window.removeEventListener('hashchange', onHash);
+      window.removeEventListener('focus', checkReplacementCode);
       document.removeEventListener('visibilitychange', onVis);
       clearPollTimer();
     };
@@ -221,7 +309,7 @@
         {/if}
       </p>
       {#if reconnecting}
-        <button class="btn small" onclick={() => { clearPollTimer(); void poll(); }}>Reconnect now</button>
+        <button class="btn small" onclick={() => { clearPollTimer(); void poll({ force: true }); }}>Reconnect now</button>
       {/if}
       <p class="pair-hint">Didn’t start this? Don’t approve it on the Mac — the code expires on its own.</p>
     {:else if phase === 'approved'}
@@ -246,7 +334,7 @@
         tone="error"
         icon="warning"
         title="Too many attempts"
-        body="Wait a minute, then try again or scan a fresh code from the Mac."
+        body={errorText ? `${errorText}. Try again after the wait or scan a fresh code from the Mac.` : 'Wait up to 10 minutes, then try again or scan a fresh code from the Mac.'}
         actionLabel={pairState?.code || pairState?.pollSecret ? 'Try again' : undefined}
         onaction={pairState?.code || pairState?.pollSecret ? () => void claim() : undefined}
       />

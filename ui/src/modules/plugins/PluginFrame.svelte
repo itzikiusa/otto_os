@@ -48,32 +48,50 @@
   let starting = $state(false);
   let probeError = $state<string | null>(null);
   let frameLoaded = $state(false);
+  let appReady = $state(false);
   let probeSeq = 0;
+  let probeAbort: AbortController | null = null;
+  let bootTimer: ReturnType<typeof setTimeout> | null = null;
 
-  async function probeUrl(url: string): Promise<Response> {
+  const PROBE_TIMEOUT_MS = 8000;
+  const BOOT_TIMEOUT_MS = 6000;
+
+  function clearBootTimer(): void {
+    if (bootTimer) {
+      clearTimeout(bootTimer);
+      bootTimer = null;
+    }
+  }
+
+  async function probeUrl(url: string, signal: AbortSignal): Promise<Response> {
     // HEAD (V8): the probe only needs the status; a GET downloaded the whole
     // entry once here and again when the iframe loaded it. Axum answers HEAD
     // on GET routes; anything that refuses it (405) falls back to a GET.
-    const r = await fetch(url, { method: 'HEAD', cache: 'no-store' });
-    if (r.status === 405 || r.status === 501) return fetch(url, { cache: 'no-store' });
+    const r = await fetch(url, { method: 'HEAD', cache: 'no-store', signal });
+    if (r.status === 405 || r.status === 501) return fetch(url, { cache: 'no-store', signal });
     return r;
   }
 
   async function check(forceRefresh = false): Promise<void> {
     const seq = ++probeSeq;
     const url = src;
+    probeAbort?.abort();
+    const ctrl = new AbortController();
+    probeAbort = ctrl;
+    const timer = setTimeout(() => ctrl.abort(new DOMException('Plugin page probe timed out', 'TimeoutError')), PROBE_TIMEOUT_MS);
+    clearBootTimer();
     frameLoaded = false;
+    appReady = false;
     if (!slugOk) {
+      clearTimeout(timer);
       probeError = null;
       probe = 'missing';
       return;
     }
     const cached = plugins.get(slug);
-    // A06: when runtime status is already cached and running, revalidate the
-    // plugin list in the background instead of serializing first paint behind
-    // both a list fetch and an asset probe.
     const statusPromise = plugins.load();
     if (!forceRefresh && cached?.running === false) {
+      clearTimeout(timer);
       probeError = null;
       probe = 'stopped';
       void statusPromise;
@@ -82,8 +100,8 @@
     probe = 'loading';
     try {
       const r = cached && !forceRefresh
-        ? await probeUrl(url)
-        : (await Promise.all([probeUrl(url), statusPromise]))[0];
+        ? await probeUrl(url, ctrl.signal)
+        : (await Promise.all([probeUrl(url, ctrl.signal), statusPromise]))[0];
       if (seq !== probeSeq) return;
       if (r.ok) {
         probeError = null;
@@ -101,31 +119,61 @@
       if (seq !== probeSeq) return;
       probeError = loadErrorText(e);
       probe = 'error';
+    } finally {
+      clearTimeout(timer);
+      if (probeAbort === ctrl) probeAbort = null;
     }
   }
 
   $effect(() => {
     void src;
     untrack(() => void check());
+    return () => {
+      probeSeq++;
+      probeAbort?.abort();
+      probeAbort = null;
+      clearBootTimer();
+    };
   });
 
-  // Observe helper process exit independently while the plugin page is open:
-  // both reactively from `plugins.list` and via a light visibility-aware check.
+  // Observe helper process exit, external recovery, and disable/removal while open.
   const pluginEntry = $derived(plugins.get(slug));
   $effect(() => {
     if (probe === 'ok' && pluginEntry && pluginEntry.running === false) {
       probe = 'stopped';
       probeError = null;
+      frameLoaded = false;
+      appReady = false;
+    } else if (probe === 'stopped' && pluginEntry?.running === true) {
+      untrack(() => void check(true));
     }
   });
   $effect(() => {
     if (!slugOk || (probe !== 'ok' && probe !== 'stopped')) return;
     const p = pollWhileVisible(
-      async () => {
+      async (signal) => {
         await plugins.load();
+        if (signal.aborted) return true;
         const cur = plugins.get(slug);
-        if (probe === 'ok' && cur && cur.running === false) {
+        if (!cur) {
+          // Confirm absence via HEAD/GET probe so a transient list error never tears down the frame.
+          try {
+            const r = await probeUrl(src, signal);
+            if (!signal.aborted && r.status === 404) {
+              probe = 'missing';
+              probeError = null;
+              frameLoaded = false;
+              appReady = false;
+            }
+          } catch { /* ignore transient probe error */ }
+          return true;
+        }
+        if (probe === 'ok' && cur.running === false) {
           probe = 'stopped';
+          frameLoaded = false;
+          appReady = false;
+        } else if (probe === 'stopped' && cur.running === true) {
+          void check(true);
         }
         return true;
       },
@@ -243,10 +291,25 @@
     frameKeyAbort = null;
   });
 
+  function markAppReady(): void {
+    appReady = true;
+    clearBootTimer();
+  }
+
+  function frameHasMountedContent(): boolean {
+    try {
+      const body = frame?.contentDocument?.body;
+      return !!body && (body.childElementCount > 0 || (body.textContent?.trim().length ?? 0) > 0);
+    } catch {
+      return true;
+    }
+  }
+
   function onload() {
     frameLoaded = true;
     frameKeyAbort?.abort();
     frameKeyAbort = null;
+    clearBootTimer();
     if (!slugOk) return;
     try {
       const controller = new AbortController();
@@ -258,12 +321,37 @@
         },
         { signal: controller.signal },
       );
+      frame?.contentWindow?.addEventListener(
+        'error',
+        () => {
+          if (!appReady && !frameHasMountedContent()) {
+            clearBootTimer();
+            probeError = `Couldn’t initialize ${name}’s page.`;
+            probe = 'error';
+          }
+        },
+        { signal: controller.signal },
+      );
     } catch { /* cross-origin */ }
     postPluginInit(slug, (extra) => postTheme('otto:init', extra), {
       baseUrl: baseUrl(),
       token: getToken(),
       providers: agentProviders(),
     });
+    if (frameHasMountedContent()) {
+      markAppReady();
+    } else {
+      const seq = probeSeq;
+      bootTimer = setTimeout(() => {
+        if (seq !== probeSeq || appReady) return;
+        if (frameHasMountedContent()) {
+          markAppReady();
+        } else {
+          probeError = `${name}’s page loaded but did not finish starting.`;
+          probe = 'error';
+        }
+      }, BOOT_TIMEOUT_MS);
+    }
   }
 
   $effect(() => {
@@ -278,7 +366,9 @@
   function onMessage(ev: MessageEvent) {
     if (ev.origin !== origin) return;
     const action = pluginFrameAction(ev, frame?.contentWindow);
-    if (action?.kind === 'focus-leave') {
+    if (action?.kind === 'ready') {
+      markAppReady();
+    } else if (action?.kind === 'focus-leave') {
       document.querySelector<HTMLElement>('.plugin-page .icon-btn')?.focus();
     } else if (action?.kind === 'keydown') {
       relayKey(action.init);
@@ -318,7 +408,7 @@
         onload={onload}
         allow="clipboard-write"
       ></iframe>
-      {#if !frameLoaded}
+      {#if !appReady}
         <div class="pf-loading"><LoadState what={name} variant="page" loading empty /></div>
       {/if}
     </div>

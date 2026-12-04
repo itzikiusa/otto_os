@@ -158,30 +158,17 @@ pub fn match_repo_path(target: &str, repos: &[(String, String)]) -> Option<Strin
 /// For a `git worktree` checkout at `path`, the main worktree directory (the
 /// origin repo): `git -C <path> rev-parse --path-format=absolute
 /// --git-common-dir` yields the shared `…/.git`, whose parent is the origin repo.
-/// `None` when `path` isn't a git repo / git is unavailable. Runs on a blocking
-/// thread so it never stalls the async runtime.
-#[allow(clippy::disallowed_methods)] // the git subprocess runs inside spawn_blocking
+/// `None` when the checkout cannot be verified.
 pub async fn git_main_worktree(path: &str) -> Option<String> {
-    let path = path.to_string();
-    tokio::task::spawn_blocking(move || {
-        let out = otto_git::hardened_std_command()
-            .arg("-C")
-            .arg(&path)
-            .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let common = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if common.is_empty() {
-            return None;
-        }
-        Path::new(&common)
-            .parent()
-            .map(|x| x.to_string_lossy().into_owned())
-    })
+    let git = otto_git::LocalGit::new(path);
+    let common = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        git.run(&["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+    )
     .await
-    .ok()
-    .flatten()
+    .ok()?
+    .ok()?;
+    Path::new(common.trim())
+        .parent()
+        .map(|root| root.to_string_lossy().into_owned())
 }

@@ -24,7 +24,7 @@
   import { ui } from '../../lib/stores/ui.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { confirmProd } from '../../lib/confirmProd';
-  import { isProdApiEnv } from './prodGuard';
+  import { isProdApiEnv, isProdApiUrl, NO_ENV_SENTINEL, resolveTemplateUrl } from './prodGuard';
   import { toasts } from '../../lib/toast.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { rel } from '../../lib/stores/now.svelte';
@@ -238,15 +238,30 @@
       datasetError = `Dataset rows aren’t valid: ${loadErrorText(e)}`;
       return;
     }
-    const targetEnv = environmentId
-      ? (apiClient.environments.find((e) => e.id === environmentId) ?? null)
-      : apiClient.activeEnv;
-    if (isProdApiEnv(targetEnv?.name)) {
+    const explicitNone = environmentId === NO_ENV_SENTINEL;
+    const targetEnv = explicitNone
+      ? null
+      : environmentId
+        ? (apiClient.environments.find((e) => e.id === environmentId) ?? null)
+        : apiClient.activeEnv;
+    if (!explicitNone && environmentId && !targetEnv) {
+      toasts.error('Environment unavailable', 'The selected environment no longer exists. Pick another environment.');
+      return;
+    }
+    const envVars = targetEnv?.variables ?? {};
+    const prodStepUrl = steps
+      .map((s) => req(s.request_id)?.url ?? '')
+      .map((u) => resolveTemplateUrl(u, envVars))
+      .find((u) => isProdApiUrl(u));
+    if (isProdApiEnv(targetEnv?.name) || prodStepUrl) {
+      const where = targetEnv && isProdApiEnv(targetEnv.name)
+        ? `Environment “${targetEnv.name}”`
+        : `Production target ${prodStepUrl}`;
       const ok = await confirmProd({
         env: 'prod',
         verb: 'Run automation',
         title: 'Run automation on production?',
-        where: `Environment “${targetEnv!.name}”`,
+        where,
         what: `Automation “${automation.name}” (${plural(steps.length, 'step')}${dataset.length ? ` × ${plural(dataset.length, 'dataset row')}` : ''})`,
         danger: true,
       });
@@ -254,7 +269,11 @@
     }
     historyRunGen++;
     historyRun = null;
-    await apiClient.runAutomation(automation.id, { environment_id: environmentId || null, stop_on_failure: stopOnFailure, dataset });
+    // Always submit the exact confirmed environment ID (or the explicit
+    // no-environment sentinel) so active-env changes between confirmation and
+    // dispatch can never redirect the run to a different environment.
+    const confirmedEnvId = targetEnv ? targetEnv.id : NO_ENV_SENTINEL;
+    await apiClient.runAutomation(automation.id, { environment_id: confirmedEnvId, stop_on_failure: stopOnFailure, dataset });
     showReport();
   }
 
@@ -352,10 +371,20 @@
   // a11y-6-01: the run error line is plain text; the live run's error is
   // spoken once, assertively, where it first appears (an opened past run is
   // read on demand, not announced).
+  const runStatus = $derived(
+    runDetails && runDetails.automation_id === automationId ? runDetails.status : null,
+  );
+  const runStopped = $derived(runStatus === 'cancelled' || runStatus === 'interrupted');
+  const selectedEnvLabel = $derived(
+    environmentId === NO_ENV_SENTINEL
+      ? 'no environment'
+      : apiClient.environments.find((e) => e.id === environmentId)?.name || apiClient.activeEnv?.name || 'no environment',
+  );
   let spokenRunError = '';
   $effect(() => {
     const err = !historyRun && runDetails?.automation_id === automationId ? runDetails.error ?? '' : '';
-    if (err && err !== spokenRunError) announce(`Run failed: ${err}`, { assertive: true });
+    const prefix = runStatus === 'cancelled' ? 'Run canceled' : runStatus === 'interrupted' ? 'Run interrupted' : 'Run failed';
+    if (err && err !== spokenRunError) announce(`${prefix}: ${err}`, { assertive: true });
     spokenRunError = err;
   });
   const lost = $derived(!historyRun && !apiClient.running && !!showRun && apiClient.runLost != null && apiClient.currentRun?.id === apiClient.runLost);
@@ -371,12 +400,24 @@
       <div class="vh-text">
         <h2>{automation.name}{#if dirty}<span class="unsaved" title="Unsaved changes"> · edited</span>{/if}</h2>
         <p>Runs saved requests in order. Each step can <strong>check</strong> the response and <strong>save values</strong> from it (like a token or an id) as <code>{'{{variables}}'}</code> for the steps after it. Saved values only live for the run; environments aren’t changed.</p>
-        <p>Run sends {steps.length} saved {steps.length === 1 ? 'request' : 'requests'} per dataset row to their configured URLs, using <strong>{apiClient.environments.find(e => e.id === environmentId)?.name || apiClient.activeEnv?.name || 'no environment'}</strong>. These calls leave this Mac and can change data on the destination servers.</p>
+        <p>Run sends {steps.length} saved {steps.length === 1 ? 'request' : 'requests'} per dataset row to their configured URLs, using <strong>{selectedEnvLabel}</strong>. These calls leave this Mac and can change data on the destination servers.</p>
       </div>
       <div class="vh-actions">
         {#if showRun}
-          <button class="chip result" class:ok={!apiClient.running && !lost && showRun.passed} class:bad={!apiClient.running && !lost && !showRun.passed} onclick={showReport} title={lost ? 'Lost track of this run — refresh run history to see how it ended' : 'Show the last run’s results'}>
-            {apiClient.running ? 'Running…' : lost ? 'Lost track of this run' : showRun.passed ? 'Last run passed' : 'Last run failed'} · {passedCount}/{showRun.steps.length}
+          {@const chipRunning = !historyRun && apiClient.running}
+          {@const chipLabel = chipRunning
+            ? 'Running…'
+            : lost
+              ? 'Lost track of this run'
+              : runStatus === 'cancelled'
+                ? 'Last run canceled'
+                : runStatus === 'interrupted'
+                  ? 'Last run interrupted'
+                  : showRun.passed
+                    ? 'Last run passed'
+                    : 'Last run failed'}
+          <button class="chip result" class:ok={!chipRunning && !lost && !runStopped && showRun.passed} class:bad={!chipRunning && !lost && !runStopped && !showRun.passed} onclick={showReport} title={lost ? 'Lost track of this run — refresh run history to see how it ended' : 'Show the last run’s results'}>
+            {chipLabel} · {passedCount}/{showRun.steps.length}
           </button>
         {/if}
         <button class="icon-btn" onclick={menu} aria-label="Automation options" title="Automation options"><Icon name="more" size={14} /></button>
@@ -394,7 +435,8 @@
       <label class="opt">
         <span>Environment</span>
         <select class="input" bind:value={environmentId} disabled={apiClient.running}>
-          <option value="">The active one when the run starts{apiClient.activeEnv ? ` (${apiClient.activeEnv.name})` : ''}</option>
+          <option value="">Active environment ({apiClient.activeEnv ? apiClient.activeEnv.name : 'none'})</option>
+          <option value={NO_ENV_SENTINEL}>No environment</option>
           {#each apiClient.environments as environment (environment.id)}<option value={environment.id}>{environment.name}</option>{/each}
         </select>
       </label>
@@ -505,9 +547,19 @@
             <button type="button" class="btn small past-run-back" onclick={() => { historyRunGen++; historyRun = null; }}>Back to live run</button>
           </div>
         {/if}
-        <div class="report-banner" class:ok={!lost && showRun.passed} class:fail={!lost && !showRun.passed}>
-          <Icon name={!lost && showRun.passed ? 'check' : 'warning'} size={14} />
-          {!historyRun && apiClient.running ? 'Running…' : lost ? 'Lost track of this run — refresh run history to see how it ended' : showRun.passed ? 'All steps passed' : 'Run failed'}
+        <div class="report-banner" class:ok={!lost && !runStopped && showRun.passed} class:fail={!lost && !runStopped && !showRun.passed}>
+          <Icon name={!lost && !runStopped && showRun.passed ? 'check' : 'warning'} size={14} />
+          {!historyRun && apiClient.running
+            ? 'Running…'
+            : lost
+              ? 'Lost track of this run — refresh run history to see how it ended'
+              : runStatus === 'cancelled'
+                ? 'Run canceled'
+                : runStatus === 'interrupted'
+                  ? 'Run interrupted'
+                  : showRun.passed
+                    ? 'All steps passed'
+                    : 'Run failed'}
           <span class="rb-meta">{passedCount} of {showRun.steps.length} steps passed</span>
         </div>
         {#if runDetails && runDetails.automation_id === automationId}

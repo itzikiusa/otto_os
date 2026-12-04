@@ -67,13 +67,14 @@
         class="tab-main"
         role="tab"
         aria-selected={selected}
+        aria-controls={selected ? 'browser-tabpanel' : undefined}
         tabindex={selected || (!browser.activeId && idx === 0) ? 0 : -1}
         onclick={() => browser.select(tab.id)}
         onkeydown={(e) => onTabKeydown(e, idx)}
         onauxclick={(e) => { if (e.button === 1) void close(e, tab.id); }}
         title={tab.title ? `${tab.title}\n${tab.url}` : tab.url}
       >
-        <Icon name="globe" size={12} />
+        <Icon name={tab.mode === 'live' ? 'globe' : 'file'} size={12} />
         <span class="title">{tab.title || tab.url}</span>
       </button>
       <button
@@ -167,11 +168,9 @@
     color: inherit;
     border-radius: var(--radius-s);
     cursor: pointer;
-    opacity: 0.6;
   }
   .close:hover,
   .close:focus-visible {
-    opacity: 1;
     background: color-mix(in srgb, var(--text) 12%, transparent);
   }
   .new {

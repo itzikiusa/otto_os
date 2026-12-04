@@ -68,6 +68,43 @@ pub fn ancestors(graph: &WorkflowGraph, node: &str) -> HashSet<String> {
     set
 }
 
+/// Reverse adjacency for a scheduler walking the same graph repeatedly.
+pub struct AncestorIndex {
+    incoming: Vec<Vec<usize>>,
+}
+
+impl AncestorIndex {
+    pub fn new(graph: &WorkflowGraph) -> Self {
+        let by_id: HashMap<_, _> = graph
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(index, node)| (node.id.as_str(), index))
+            .collect();
+        let mut incoming = vec![Vec::new(); graph.nodes.len()];
+        for edge in &graph.edges {
+            if let (Some(&source), Some(&target)) = (
+                by_id.get(edge.source.as_str()),
+                by_id.get(edge.target.as_str()),
+            ) {
+                incoming[target].push(source);
+            }
+        }
+        Self { incoming }
+    }
+
+    pub fn of(&self, node: usize) -> HashSet<usize> {
+        let mut stack = self.incoming[node].clone();
+        let mut visited = HashSet::new();
+        while let Some(index) = stack.pop() {
+            if visited.insert(index) {
+                stack.extend(&self.incoming[index]);
+            }
+        }
+        visited
+    }
+}
+
 fn reachable(
     graph: &WorkflowGraph,
     start: &str,

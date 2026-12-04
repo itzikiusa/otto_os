@@ -1442,6 +1442,9 @@ pub struct RetryRunNodeReq {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct RunWorkflowReq {
+    /// Version of the definition reviewed by the caller.
+    #[serde(default)]
+    pub expected_version: Option<i64>,
     #[serde(default)]
     pub input: Option<Value>,
     /// Start execution from this node (it plus everything downstream). When
@@ -1520,6 +1523,9 @@ pub struct WorkflowVersionSummary {
 /// Request body for `POST /workflows/{id}/versions/{v}/restore`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct RestoreVersionReq {
+    /// Version of the current definition the caller intends to replace.
+    #[serde(default)]
+    pub expected_version: Option<i64>,
     /// Optional note recorded on the new version created by the restore.
     #[serde(default)]
     pub note: Option<String>,

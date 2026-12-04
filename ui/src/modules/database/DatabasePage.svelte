@@ -34,6 +34,7 @@
   import DbSavedHistorySidebar from './DbSavedHistorySidebar.svelte';
   import { editorBar } from './workbenchBar.svelte';
   import { comparePin, toggleCompare } from './comparePin.svelte';
+  import { closeDbWithGuard } from './conn-close';
   import { KIND_LABEL, type KindWithLabel } from '../../lib/database/kindLabel';
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { buildDbCliSnippet, cliLabelForKind } from '../../lib/database/cliSnippet';
@@ -56,11 +57,7 @@
   import { registry } from '../../lib/commands.svelte';
   import type { BrokerCluster, Connection } from '../../lib/api/types';
 
-  // Secondary views and the SSH/Kafka/SFTP panes load on first open, not with
-  // the page: xterm, the Kafka viewer (+ lag alerts) and ~4.7k lines of
-  // builder/structure/diagram used to ride in the page chunk every DB open
-  // paid for. The common views are warmed on idle after first paint; the
-  // terminal/Kafka/SFTP chunks only when a pane of that kind opens.
+  // Secondary views and SSH/Kafka/SFTP panes load on first open (common views prefetch on idle).
   const QueryBuilderLazy = lazyComponent(() => import('./QueryBuilder.svelte'));
   const StructureLazy = lazyComponent(() => import('./StructureView.svelte'));
   const DiagramLazy = lazyComponent(() => import('./DiagramView.svelte'));
@@ -132,7 +129,7 @@
       ...(auth.isRoot || connectionAccess(c,'manage_access','admin') ? [{ label: 'Access', icon: 'key', action: () => {accessFor=c;} }] : []),
     ];
   }
-  const tabCloseItems = (target: WorkbenchTabRef): MenuItem[] => workbenchTabCloseMenuItems(allWorkbenchTabs, target, { selectedDbId: database.selectedConnId, closeDb: (id) => database.closeConnection(id), closeKafka: closeKafkaTab, closeSsh: (id) => sshTabs.close(id) });
+  const tabCloseItems = (target: WorkbenchTabRef): MenuItem[] => workbenchTabCloseMenuItems(allWorkbenchTabs, target, { selectedDbId: database.selectedConnId, closeDb: (id) => void closeDbWithGuard(id), closeKafka: closeKafkaTab, closeSsh: (id) => sshTabs.close(id) });
   function connMenu(e: MouseEvent, c: Connection): void {
     ctxMenu.show(e, [...connItems(c), { separator: true }, ...tabCloseItems({ kind: 'db', id: c.id })]);
   }
@@ -161,7 +158,7 @@
       ...connItems(c),
       { separator: true },
       ...(viewport.navDrawer ? [{ label: 'All connections', icon: 'plug' as const, action: showConnections }] : []),
-      { label: 'Close connection', icon: 'x', title: 'Close this connection (its query tabs come back when you open it again)', action: () => database.closeConnection(c.id) },
+      { label: 'Close connection', icon: 'x', title: 'Close this connection (its query tabs come back when you open it again)', action: () => void closeDbWithGuard(c.id) },
     ];
   }
 
@@ -652,7 +649,7 @@
               <span class="conn-tab-word" aria-hidden="true" title={st.error}>Can’t connect</span>
             {/if}
             <button class="conn-tab-more" onclick={(e) => connMenu(e, c)} aria-haspopup="menu" aria-label="More actions for {c.name}" title="More actions for {c.name}"><Icon name="more" size={12} /></button>
-            <button class="conn-tab-close" onclick={(e) => { e.stopPropagation(); database.closeConnection(c.id); }} aria-label="Close connection tab" title="Close connection tab"><Icon name="x" size={12} /></button>
+            <button class="conn-tab-close" onclick={(e) => { e.stopPropagation(); void closeDbWithGuard(c.id); }} aria-label="Close connection tab" title="Close connection tab"><Icon name="x" size={12} /></button>
           </div>
         {/each}
         {#each brokers.openClusters as cl (cl.id)}
@@ -796,6 +793,7 @@
     connectionId: req.connId,
     node: req.node,
     canExport: resourceAccess.can('connection', req.connId, 'db_export', 'database', 'view', databaseAccessChild(req.node ?? undefined)),
+    mask: !!database.tab?.mask,
     initialFormat: req.format,
     initialMaxRows: req.maxRows,
     requestedBy: req.agentLabel,

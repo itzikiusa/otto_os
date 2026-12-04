@@ -12,6 +12,7 @@
   import { quietCadence } from '../../lib/pollBackoff';
   import type { ClusterMetrics, ClusterOverview, Id } from '../../lib/api/types';
   import { metricsUnreachable, rateText, totalText } from './brokerFigures';
+  import { fetchClusterMetricsShared } from './overviewMetricsFeed';
   import { brokers, type ClusterView } from '../../lib/stores/brokers.svelte';
 
   interface Props {
@@ -71,8 +72,7 @@
     let lastTotal: number | null = null;
     const poller = pollWhileVisible(
       (signal) =>
-        api
-          .get<ClusterMetrics>(`/brokers/clusters/${id}/metrics`, signal)
+        fetchClusterMetricsShared(id, signal)
           .then((m) => {
             if (!alive) return;
             metrics = m;

@@ -4,7 +4,7 @@
   // (its own composer for follow-ups) with two quiet actions — open it as a
   // normal thread, or dismiss it. Loaded lazily by ThreadInspector.
   import { enterSends } from '../../lib/enterSends';
-  import { fetchTranscript } from '../../lib/stores/transcript.svelte';
+  import { fetchTranscript, transcript } from '../../lib/stores/transcript.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { toastError } from '../../lib/toastError';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -54,9 +54,13 @@
   ] as const;
 
   async function sendLastReplyToMain(): Promise<void> {
-    if (!side || !main) return;
+    const sourceSide = side;
+    const targetMain = main;
+    if (!sourceSide || !targetMain) return;
     try {
-      const t = await fetchTranscript({ sessionId: side.id }, { limit: 20 });
+      const t = await fetchTranscript({ sessionId: sourceSide.id }, { limit: 20 });
+      // Cancel if the user switched threads or side chats while the transcript loaded.
+      if (side?.id !== sourceSide.id || main?.id !== targetMain.id) return;
       const lastText = [...t.turns]
         .reverse()
         .filter((turn) => turn.role === 'assistant')
@@ -73,10 +77,10 @@
         return;
       }
       await relayToThread({
-        fromSessionId: side.id,
-        target: main.id,
+        fromSessionId: sourceSide.id,
+        target: targetMain.id,
         text: lastText,
-        workspaceId: main.workspace_id,
+        workspaceId: targetMain.workspace_id,
       });
     } catch (e) {
       toastError('Couldn’t send reply to main thread', e);
@@ -87,6 +91,9 @@
     const targetMain = main;
     if (!targetMain || busy || !q.trim()) return;
     const targetId = targetMain.id;
+    // Keep the pending question in this thread's draft until startSideChat succeeds.
+    questionByThread.set(targetId, q);
+    if (mainId === targetId && !question.trim()) question = q;
     busy = true;
     try {
       const created = await startSideChat(targetMain, q);
@@ -115,8 +122,18 @@
     const req = threads.sideAsk;
     if (!req || req.mainId !== mainId || !main) return;
     threads.sideAsk = null;
-    if (side) void ws.sendInput(side.id, req.question).catch((e) => toastError('Couldn’t send to the side chat', e));
-    else void ask(req.question);
+    if (side) {
+      const targetSideId = side.id;
+      void ws.sendInput(targetSideId, req.question).catch((e) => {
+        // Recover the failed /btw question into the side chat's draft if nothing newer was typed.
+        if (!transcript.draft(targetSideId).trim()) transcript.setDraft(targetSideId, req.question);
+        toastError('Couldn’t send to the side chat', e);
+      });
+    } else {
+      question = req.question;
+      questionByThread.set(req.mainId, req.question);
+      void ask(req.question);
+    }
   });
 
   function onKey(e: KeyboardEvent): void {

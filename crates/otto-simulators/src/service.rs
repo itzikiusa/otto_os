@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use otto_core::keyed_lock::KeyedLocks;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock};
 
 use crate::android;
 use crate::detect::{detect_all, HostDiscovery};
@@ -77,6 +77,10 @@ pub struct SimulatorsService {
     capture_locks: KeyedLocks<String>,
     /// Per-device lock preventing concurrent colliding boot/shutdown/restart calls.
     lifecycle_locks: KeyedLocks<String>,
+    /// Per-device activity notifiers waking idle screencast producers on input/changes.
+    activity_notifiers: Arc<RwLock<HashMap<String, Arc<Notify>>>>,
+    /// Shared capture producers keyed by `(device_id, format)`.
+    stream_hub: Arc<crate::ws::StreamHub>,
     installer: Arc<InstallManager>,
 }
 
@@ -125,7 +129,30 @@ impl SimulatorsService {
             adb_start_lock: Arc::new(Mutex::new(())),
             capture_locks: KeyedLocks::new(),
             lifecycle_locks: KeyedLocks::new(),
+            activity_notifiers: Arc::new(RwLock::new(HashMap::new())),
+            stream_hub: Arc::new(crate::ws::StreamHub::default()),
             installer,
+        }
+    }
+
+    pub(crate) fn stream_hub(&self) -> &Arc<crate::ws::StreamHub> {
+        &self.stream_hub
+    }
+
+    pub(crate) async fn activity_notifier(&self, device_id: &str) -> Arc<Notify> {
+        if let Some(n) = self.activity_notifiers.read().await.get(device_id) {
+            return n.clone();
+        }
+        let mut guard = self.activity_notifiers.write().await;
+        guard
+            .entry(device_id.to_string())
+            .or_insert_with(|| Arc::new(Notify::new()))
+            .clone()
+    }
+
+    pub(crate) async fn notify_device_activity(&self, device_id: &str) {
+        if let Some(n) = self.activity_notifiers.read().await.get(device_id) {
+            n.notify_waiters();
         }
     }
 
@@ -317,6 +344,8 @@ impl SimulatorsService {
     ) -> otto_core::Result<SimDevicesResp> {
         let disc = self.discovery(refresh).await;
         let mut devices = Vec::new();
+        let mut ios_error = None;
+        let mut android_error = None;
         match platform {
             None => {
                 let (ios_res, and_res) = tokio::join!(
@@ -327,12 +356,14 @@ impl SimulatorsService {
                     Ok(ios_devs) => devices.extend(ios_devs),
                     Err(err) => {
                         tracing::warn!(platform = "ios", error = %err, "failed to list iOS simulators");
+                        ios_error = Some(err.to_string());
                     }
                 }
                 match and_res {
                     Ok(and_devs) => devices.extend(and_devs),
                     Err(err) => {
                         tracing::warn!(platform = "android", error = %err, "failed to list Android devices");
+                        android_error = Some(err.to_string());
                     }
                 }
             }
@@ -355,6 +386,8 @@ impl SimulatorsService {
         Ok(SimDevicesResp {
             devices,
             status: disc.status,
+            ios_error,
+            android_error,
         })
     }
 
@@ -582,8 +615,9 @@ impl SimulatorsService {
         auto_forward_localhost: bool,
     ) -> otto_core::Result<OpenSimUrlResp> {
         let target = self.require_booted_target(raw_id).await?;
+        let target_id = target.id().to_string();
         let disc = self.discovery(false).await;
-        match target {
+        let res = match target {
             BootedTarget::Ios { udid, .. } => {
                 ios::open_url(self.runner.as_ref(), &disc.ios_tools, &udid, url).await
             }
@@ -597,7 +631,11 @@ impl SimulatorsService {
                 )
                 .await
             }
+        };
+        if res.is_ok() {
+            self.notify_device_activity(&target_id).await;
         }
+        res
     }
 
     pub async fn screenshot(
@@ -684,6 +722,8 @@ impl SimulatorsService {
         };
         if res.is_err() {
             self.invalidate_device_cache().await;
+        } else {
+            self.notify_device_activity(target.id()).await;
         }
         res
     }
@@ -694,6 +734,7 @@ impl SimulatorsService {
         orientation: Orientation,
     ) -> otto_core::Result<ActionOkResp> {
         let target = self.require_booted_target(raw_id).await?;
+        let target_id = target.id().to_string();
         let disc = self.discovery(false).await;
         match target {
             BootedTarget::Ios { udid, .. } => {
@@ -701,6 +742,7 @@ impl SimulatorsService {
                     ios::set_orientation(self.runner.as_ref(), &disc.ios_tools, &udid, orientation)
                         .await?;
                 self.record_ios_orientation(&udid, orientation).await;
+                self.notify_device_activity(&target_id).await;
                 Ok(res)
             }
             BootedTarget::Android { serial, .. } => {
@@ -712,6 +754,7 @@ impl SimulatorsService {
                 )
                 .await?;
                 self.invalidate_device_cache().await;
+                self.notify_device_activity(&target_id).await;
                 Ok(res)
             }
         }
@@ -723,8 +766,9 @@ impl SimulatorsService {
         appearance: Appearance,
     ) -> otto_core::Result<ActionOkResp> {
         let target = self.require_booted_target(raw_id).await?;
+        let target_id = target.id().to_string();
         let disc = self.discovery(false).await;
-        match target {
+        let res = match target {
             BootedTarget::Ios { udid, .. } => {
                 ios::set_appearance(self.runner.as_ref(), &disc.ios_tools, &udid, appearance).await
             }
@@ -737,7 +781,11 @@ impl SimulatorsService {
                 )
                 .await
             }
+        };
+        if res.is_ok() {
+            self.notify_device_activity(&target_id).await;
         }
+        res
     }
 
     pub async fn set_status_bar(
@@ -910,24 +958,32 @@ impl SimulatorsService {
         let target = self.require_booted_target(raw_id).await?;
         let device_id = target.id().to_string();
         let disc = self.discovery(false).await;
-        let raw = match target {
+        let (lines, truncated) = match target {
             BootedTarget::Ios { udid, .. } => {
                 let debug =
                     min_level.is_some_and(|l| l.rank() <= crate::ws::LogLevel::Debug.rank());
-                ios::recent_logs(self.runner.as_ref(), &disc.ios_tools, &udid, debug).await?
+                ios::controls::recent_logs_ring(
+                    self.runner.as_ref(),
+                    &disc.ios_tools,
+                    &udid,
+                    debug,
+                    filter,
+                    min_level,
+                    max_lines,
+                )
+                .await?
             }
             BootedTarget::Android { serial, .. } => {
-                android::recent_logs(
+                let raw = android::recent_logs(
                     self.runner.as_ref(),
                     &disc.android_tools,
                     &serial,
                     max_lines,
                 )
-                .await?
+                .await?;
+                crate::ws::parse_and_filter_logs(&raw, filter, min_level, max_lines)
             }
         };
-        let (lines, truncated) =
-            crate::ws::parse_and_filter_logs(&raw, filter, min_level, max_lines);
         Ok(crate::ws::RecentLogsResp {
             device_id,
             lines,

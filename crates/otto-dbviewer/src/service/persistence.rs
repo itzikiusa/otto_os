@@ -81,6 +81,15 @@ impl DbViewerService {
         Ok(entry)
     }
 
+    /// Visible connections in a workspace for the given caller.
+    pub async fn list_visible_connections(
+        &self,
+        ws: &Id,
+        user_id: &Id,
+    ) -> Result<Vec<otto_core::domain::Connection>> {
+        self.connections.list_visible_for(ws, user_id).await
+    }
+
     /// History for a connection scoped to a single user — non-admin view.
     pub async fn list_history_for_user(
         &self,
@@ -92,6 +101,117 @@ impl DbViewerService {
         self.repo
             .list_history_for_user(conn_id, user_id, limit)
             .await
+    }
+
+    /// Merged cursor-paginated history across multiple already-authorized
+    /// connections in a single SQLite query.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn list_merged_history(
+        &self,
+        conn_ids: &[Id],
+        user_id: &Id,
+        is_root: bool,
+        search: Option<&str>,
+        before_created_at: Option<&str>,
+        before_id: Option<&str>,
+        limit: i64,
+    ) -> Result<(Vec<HistoryEntry>, bool)> {
+        use sqlx::Row as _;
+        if conn_ids.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+        let limit = limit.clamp(1, 200);
+        let placeholders = vec!["?"; conn_ids.len()].join(", ");
+        let mut sql = format!(
+            "SELECT id, connection_id, ok, duration_ms, row_count, error, user_id, \
+             created_at, substr(statement, 1, 16384) AS statement, length(statement) AS statement_len \
+             FROM db_query_history WHERE connection_id IN ({placeholders})"
+        );
+        if !is_root {
+            sql.push_str(" AND user_id = ?");
+        }
+        let search_plain = search
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        if search_plain.is_some() {
+            sql.push_str(
+                " AND (instr(lower(statement), ?) > 0 OR instr(lower(coalesce(error, '')), ?) > 0)",
+            );
+        }
+        let cursor = before_created_at
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .zip(before_id.map(str::trim).filter(|s| !s.is_empty()));
+        if cursor.is_some() {
+            sql.push_str(" AND (created_at < ? OR (created_at = ? AND id < ?))");
+        }
+        sql.push_str(" ORDER BY created_at DESC, id DESC LIMIT ?");
+
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for cid in conn_ids {
+            q = q.bind(cid);
+        }
+        if !is_root {
+            q = q.bind(user_id);
+        }
+        if let Some(ref pat) = search_plain {
+            q = q.bind(pat).bind(pat);
+        }
+        if let Some((ts, id)) = cursor {
+            q = q.bind(ts).bind(ts).bind(id);
+        }
+        q = q.bind(limit + 1);
+
+        let rows = q
+            .fetch_all(&self.connections.pool())
+            .await
+            .map_err(|e| Error::Internal(format!("list merged history: {e}")))?;
+
+        let has_more = rows.len() as i64 > limit;
+        let take = rows.len().min(limit as usize);
+        let mut entries = Vec::with_capacity(take);
+        for row in &rows[..take] {
+            let created_raw: String = row
+                .try_get("created_at")
+                .map_err(|e| Error::Internal(format!("history created_at: {e}")))?;
+            let created_at = chrono::DateTime::parse_from_rfc3339(&created_raw)
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+                .or_else(|_| {
+                    chrono::NaiveDateTime::parse_from_str(&created_raw, "%Y-%m-%d %H:%M:%S").map(
+                        |ndt| {
+                            chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(
+                                ndt,
+                                chrono::Utc,
+                            )
+                        },
+                    )
+                })
+                .map_err(|e| {
+                    Error::Internal(format!("parse history created_at '{created_raw}': {e}"))
+                })?;
+            let stmt: String = row.try_get("statement").unwrap_or_default();
+            let full_len: i64 = row.try_get("statement_len").unwrap_or(stmt.len() as i64);
+            let statement_len =
+                (full_len > otto_state::db_explorer::HISTORY_PREVIEW_CHARS).then_some(full_len);
+            entries.push(HistoryEntry {
+                id: row
+                    .try_get("id")
+                    .map_err(|e| Error::Internal(e.to_string()))?,
+                connection_id: row
+                    .try_get("connection_id")
+                    .map_err(|e| Error::Internal(e.to_string()))?,
+                statement: stmt,
+                ok: row.try_get::<i64, _>("ok").unwrap_or(0) != 0,
+                duration_ms: row.try_get("duration_ms").unwrap_or(0),
+                row_count: row.try_get("row_count").unwrap_or(0),
+                error: row.try_get("error").ok().flatten(),
+                user_id: row.try_get("user_id").ok().flatten(),
+                created_at,
+                statement_len,
+            });
+        }
+        Ok((entries, has_more))
     }
 
     /// All dashboards for a workspace — root / ws-Admin view.

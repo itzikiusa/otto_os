@@ -19,7 +19,9 @@ export const phoneApi = {
   revokeAll: () => api.post<{ revoked: number }>('/phone/devices/revoke-all'),
   me: () => api.get<{ device: PhoneDevice | null }>('/phone/device/me'),
   unpairSelf: () => api.del<void>('/phone/device/me'),
-  claim: (code: string) => api.post<PairClaimResult>('/phone/pair/claim', { code }),
-  poll: (pairingId: string, pollSecret: string) =>
-    api.bg.post<PairPollResult>('/phone/pair/poll', { pairing_id: pairingId, poll_secret: pollSecret }),
+  /** `claimNonce` (16–128 ASCII chars) makes a retry of the same claim idempotent. */
+  claim: (code: string, claimNonce?: string) =>
+    api.post<PairClaimResult>('/phone/pair/claim', { code, claim_nonce: claimNonce }),
+  poll: (pairingId: string, pollSecret: string, signal?: AbortSignal) =>
+    api.bg.post<PairPollResult>('/phone/pair/poll', { pairing_id: pairingId, poll_secret: pollSecret }, signal),
 };

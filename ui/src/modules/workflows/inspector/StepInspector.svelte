@@ -14,6 +14,7 @@
   import DataCondition from './DataCondition.svelte';
   import GitPr from './GitPr.svelte';
   import NodeParams from './NodeParams.svelte';
+  import type { RawParamsDraft } from './RawParams.svelte';
   import PostReviewComments from './PostReviewComments.svelte';
   import RetryFields from './RetryFields.svelte';
   import ReviewRun from './ReviewRun.svelte';
@@ -38,18 +39,20 @@
     onzoom: (field: string, label: string) => void;
     onduplicate?: (id: string) => void;
     ondelete?: (id: string) => void;
+    rawDraft?: RawParamsDraft | null;
+    onrawchange?: (draft: RawParamsDraft | null) => void;
   }
-  let { node, graph, types, wsId, pickers, defaultProvider, workflowName, onedit, onzoom, onduplicate, ondelete }: Props = $props();
+  let { node, graph, types, wsId, pickers, defaultProvider, workflowName, onedit, onzoom, onduplicate, ondelete, rawDraft = null, onrawchange }: Props = $props();
   const ids = $props.id();
 
   function openStepActions(e: MouseEvent): void {
     const items: MenuItem[] = [];
     if (onduplicate && node.kind !== 'manual_trigger') {
-      items.push({ label: 'Duplicate step', icon: 'copy', action: () => onduplicate(node.id) });
+      items.push({ label: 'Duplicate step', icon: 'copy', hint: '⌘D', action: () => onduplicate(node.id) });
     }
     items.push({ label: 'Copy step ID', icon: 'code', action: () => void copyWithToast(node.id, 'Step ID') });
     if (ondelete && node.kind !== 'manual_trigger') {
-      items.push({ separator: true }, { label: 'Delete step', icon: 'trash', danger: true, action: () => ondelete(node.id) }); // ui-guards: allow
+      items.push({ separator: true }, { label: 'Delete step', icon: 'trash', danger: true, hint: '⌫', action: () => ondelete(node.id) }); // ui-guards: allow
     }
     ctxMenu.showAt(e.currentTarget as HTMLElement, items, { align: 'end' });
   }
@@ -76,7 +79,7 @@
   <label class="si-name-l" for="{ids}-name">Name</label>
   <input dir="auto" id="{ids}-name" class="si-name" type="text" value={node.name} oninput={(e) => { const v = e.currentTarget.value; onedit((n) => (n.name = v)); }} />
 
-  <NodeParams {node} {set} setParams={(p) => onedit((n) => (n.params = p))} {wsId} {pickers} {workflowName} {onzoom}
+  <NodeParams {node} {set} setParams={(p) => onedit((n) => (n.params = p))} {wsId} {pickers} {workflowName} {onzoom} {rawDraft} {onrawchange} {types}
     body={OWN.has(node.kind) ? editorForm : undefined} />
 
   {#if node.kind !== 'manual_trigger' && node.kind !== 'agent_prompt'}

@@ -10,7 +10,7 @@
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
-  import AutomateGuide from '../../lib/components/AutomateGuide.svelte';
+  import AutomateGuide from '../../lib/components/LazyAutomateGuide.svelte';
   import AutomateGuideButton from '../../lib/components/AutomateGuideButton.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import RelTime from '../../lib/components/RelTime.svelte';
@@ -39,9 +39,11 @@
   import { api } from '../../lib/api/client';
   import { loadErrorText } from '../../lib/loadError';
   import type { EmailSenderResp, Integration, Workflow } from '../../lib/api/types';
-  import { copyText } from '../../lib/clipboard';
+  import { copyWithToast } from '../../lib/clipboard';
+  import { harnessLabel } from '../../lib/providerRegistry';
   import { convertOutcome } from './convertOutcome';
   import { runReason, runSummary } from './runRow';
+  import { destLabel, destTitle } from './destLabel';
   import { takeStagedTaskDraft } from './actionDraft';
   import FiresNextRadar from './FiresNextRadar.svelte';
   import AutomateTasksTabs from '../../lib/components/AutomateTasksTabs.svelte';
@@ -145,9 +147,10 @@
   let alive = true;
   onDestroy(() => { alive = false; formGeneration++; });
   $effect(() => router.guard(() => canLeaveForm()));
-  /** Destination the task had when the edit began ('' for a new task) — a
-   *  save only re-confirms delivery when the destination is new or changed. */
-  let originalDest = $state('');
+  /** What the task delivered when the edit began ('' for a new task): a save
+   *  re-confirms when delivery resumes or what/where/when it sends changes. */
+  let originalDelivery = $state('');
+  function deliveryKey(): string { return JSON.stringify([buildDestination(), fEnabled, fPrompt, buildSchedule(), tzSent, fWorkflowId]); }
 
   // Workflows in this workspace, for the "Hand off to a workflow" picker.
   let wfOptions = $state<Workflow[]>([]);
@@ -245,6 +248,9 @@
     }
   }
   const tzOk = $derived(tzValid(fTimezone));
+  /** Interval tasks hide the field, so a stale invalid zone there falls back. */
+  const tzSent = $derived(fCadence === 'interval' && !tzOk ? browserTz : fTimezone.trim() || 'UTC');
+  const canEdit = $derived(ws.myRole !== 'viewer'); // mutation routes need Editor+
   /** Standard 5-field cron (minute hour day-of-month month day-of-week). */
   const cronFieldCount = $derived(fCronExpr.trim() ? fCronExpr.trim().split(/\s+/).length : 0);
 
@@ -285,7 +291,7 @@
   // form or losing the task drops the row verbs.
   $effect(() => {
     const commands: Command[] = [];
-    if (ws.currentId) {
+    if (ws.currentId && canEdit) {
       commands.push({
         id: 'scheduled-tasks.new',
         title: 'New scheduled task…',
@@ -298,7 +304,7 @@
       const task = expandedId
         ? (list.find((t) => t.id === expandedId) ?? null)
         : (list.length === 1 ? list[0] : null);
-      if (task) {
+      if (task && canEdit) {
         commands.push(
           { id: 'scheduled-tasks.run', title: `Run ${task.name} once`, group: 'Scheduled Tasks', keywords: 'run now', run: () => void runNow(task) },
           { id: 'scheduled-tasks.toggle', title: task.enabled ? `Pause ${task.name}` : `Resume ${task.name}`, group: 'Scheduled Tasks', run: () => void toggle(task) },
@@ -354,7 +360,7 @@
     resetForm();
     creating = true;
     editId = null;
-    originalDest = '';
+    originalDelivery = '';
     formSnapshot = formState();
   }
 
@@ -409,6 +415,7 @@
   });
 
   function applyPreset(id: string): void {
+    resetForm(); // Blank, or a switch, never keeps the last preset's hidden settings
     const p = presets.find((x) => x.id === id);
     if (!p) return;
     fName = p.name;
@@ -471,7 +478,7 @@
     fUrl = (d.url as string) ?? '';
     fEnabled = t.enabled;
     fCwd = t.cwd ?? '';
-    originalDest = JSON.stringify(buildDestination());
+    originalDelivery = deliveryKey();
     showAdvanced = !!(fSkill || (fCwd && fProvider !== 'shell') || fSandbox !== 'none' || fMaxRetries || fNotifyOnChange);
     formSnapshot = formState();
   }
@@ -502,6 +509,7 @@
   // `next_run_at`) for the next fires of the UNSAVED schedule, so `0 9 * * 0`
   // typed for Monday reads "Sun …" before Save — same idea as the workflow
   // trigger preview, but live (debounced) instead of behind a button.
+  const previewSeq = latestOnly();
   let firePreview = $state<{ key: string; times: string[]; tz: string; error: string } | null>(null);
   const previewKey = $derived.by(() => {
     if (!(creating || editId)) return '';
@@ -510,7 +518,7 @@
     } else if (!tzOk) return '';
     if (fCadence === 'cron' && cronFieldCount !== 5) return '';
     if (fCadence === 'once' && !fRunAt) return '';
-    return JSON.stringify([buildSchedule(), fTimezone.trim() || 'UTC']);
+    return JSON.stringify([buildSchedule(), tzSent]);
   });
   $effect(() => {
     const key = previewKey;
@@ -520,13 +528,14 @@
     }
     const [schedule, timezone] = JSON.parse(key) as [Record<string, unknown>, string];
     const timer = setTimeout(() => {
+      const t = previewSeq.begin(); // A→B→A: only the newest request may land
       scheduledTasksApi
         .preview(schedule, timezone)
         .then((r) => {
-          if (alive && previewKey === key) firePreview = { key, times: r.next_fire_times, tz: timezone, error: '' };
+          if (t.current && alive && previewKey === key) firePreview = { key, times: r.next_fire_times, tz: timezone, error: '' };
         })
         .catch((e: unknown) => {
-          if (alive && previewKey === key) {
+          if (t.current && alive && previewKey === key) {
             firePreview = { key, times: [], tz: timezone, error: loadErrorText(e) };
           }
         });
@@ -554,6 +563,7 @@
   /** Provider <select> change: a known provider sets the slug directly; "Custom…"
    * clears it (only when currently a known provider) so the slug text field shows. */
   function onProviderSelect(v: string): void {
+    fModel = ''; // the old provider's model means nothing to the new one
     if (v === 'custom') {
       if (PROVIDERS.includes(fProvider)) fProvider = '';
     } else {
@@ -644,7 +654,7 @@
       schedule: buildSchedule(),
       destination: buildDestination(),
       enabled: fEnabled,
-      timezone: fTimezone.trim() || 'UTC',
+      timezone: tzSent,
       sandbox: fSandbox,
       max_retries: fMaxRetries,
       notify_on_change: fNotifyOnChange,
@@ -655,8 +665,8 @@
     const generation = formGeneration;
     const submittedId = editId;
     const submitted = formState();
-    const destination = JSON.stringify(body.destination);
-    const outward = fDestType !== 'none' && destination !== originalDest ? {
+    const delivery = deliveryKey();
+    const outward = fDestType !== 'none' && fEnabled && delivery !== originalDelivery ? {
       verb: submittedId ? 'Save and deliver' : 'Create and deliver',
       title: 'Deliver reports outside Otto?',
       where: destWhere(),
@@ -676,13 +686,12 @@
       // Acknowledge exactly what was submitted. Keep edits made while saving,
       // and adopt a created id so the next save updates this same task.
       formSnapshot = submitted;
-      originalDest = destination;
+      originalDelivery = delivery;
       creating = false;
       editId = formState() === submitted ? null : savedId;
     } catch (e) {
       if (ownsForm()) {
         error = `Couldn’t save the task. ${loadErrorText(e)}`;
-        toastError('Couldn’t save the task', e);
       }
     } finally {
       if (ownsForm()) busy = false;
@@ -765,6 +774,7 @@
     try {
       await scheduledTasks.remove(t.id);
       if (expandedId === t.id) expandedId = null;
+      void focusAppContent(); // the row and its ⋯ trigger are gone
       toasts.success('Scheduled task deleted', t.name);
     } catch (e) {
       toastError(`Couldn’t delete “${t.name}”`, e);
@@ -841,8 +851,21 @@
     }
   }
 
-  function openSession(sessionId: string | null | undefined): void {
-    if (sessionId) ws.navigateToSession(sessionId);
+  /** A run row keeps View report inline; the rest go in its ⋯ menu. */
+  function runMenu(e: MouseEvent, r: ScheduledTaskRun, t: ScheduledTask): void {
+    const items: MenuItem[] = [];
+    if (r.session_id) items.push({ label: 'Open session', icon: 'terminal', action: () => ws.navigateToSession(r.session_id!) });
+    if (r.workflow_run_id) items.push({ label: 'Open workflow run', icon: 'split', action: () => void openWorkflowRun(r.workflow_run_id!, t.workflow_id) });
+    if (r.status === 'running' && canEdit) items.push({ label: 'Stop run…', icon: 'stop', danger: true, action: () => void stopRun(r, t) });
+    ctxMenu.show(e, items);
+  }
+
+  /** Close drops the text and ignores a load still in flight. */
+  function closeReport(): void {
+    reportSeq.cancel();
+    reportOpen = false;
+    reportText = reportHtml = '';
+    reportRun = null;
   }
 
   const reportSeq = latestOnly();
@@ -867,30 +890,6 @@
     }
   }
 
-  /** Where the report goes, in words. */
-  function destLabel(t: ScheduledTask): string {
-    const d = t.destination ?? {};
-    switch (d.type as string) {
-      case 'slack':
-        return 'Sends to Slack';
-      case 'telegram':
-        return 'Sends to Telegram';
-      case 'email':
-        return d.to ? `Emails ${d.to as string}` : 'Sends by email';
-      case 'webhook':
-        return 'Posts to a webhook';
-      default:
-        return 'Report kept in Otto';
-    }
-  }
-
-  function destTitle(t: ScheduledTask): string {
-    const d = t.destination ?? {};
-    if (d.type === 'webhook' && d.url) return String(d.url);
-    if ((d.type === 'slack' || d.type === 'telegram') && d.chat_id) return `Chat / channel ${String(d.chat_id)}`;
-    return destLabel(t);
-  }
-
   function loadedRuns(taskId: string): ScheduledTaskRun[] {
     return scheduledTasks.runsByTask[taskId] ?? [];
   }
@@ -903,7 +902,7 @@
   let wasStale = false; // rows show "Reconnecting…" inline (silent): say it once, at the edge
   $effect(() => { const stale = events.state !== 'connected' && list.some(taskRunLive); if (stale && !wasStale) announce('Reconnecting — live run status may be stale.'); wasStale = stale; });
   function taskRunLive(t: ScheduledTask): boolean {
-    if (runningIds[t.id]) return true;
+    if (runningIds[t.id] || runIsLive(t.last_status ?? '')) return true;
     return loadedRuns(t.id).some((r) => runIsLive(r.status));
   }
 
@@ -949,7 +948,7 @@
         <Icon name="refresh" size={12} /> Refresh
       </button>
     {/if}
-    {#if !(creating || editId) && ws.currentId && list.length > 0}
+    {#if !(creating || editId) && ws.currentId && list.length > 0 && canEdit}
       <button class="btn small primary" onclick={startCreate}><Icon name="plus" size={12} /> New task</button>
     {/if}
   {/snippet}
@@ -1009,7 +1008,7 @@
               value={PROVIDERS.includes(fProvider) ? fProvider : 'custom'}
               onchange={(e) => onProviderSelect((e.currentTarget as HTMLSelectElement).value)}
             >
-              {#each PROVIDERS as p (p)}<option value={p}>{p}</option>{/each}
+              {#each PROVIDERS as p (p)}<option value={p}>{harnessLabel(p)}</option>{/each}
               <option value="custom">Custom…</option>
             </select>
           </label>
@@ -1082,7 +1081,7 @@
           <label class="field">
             <span>Runs once at (in the timezone)</span>
             <input id="sched-run-at" class="input" type="datetime-local" bind:value={fRunAt}
-              aria-invalid={!fRunAt}
+              aria-invalid={fieldError?.id === 'sched-run-at'}
               aria-describedby={fieldError?.id === 'sched-run-at' ? 'sched-run-at-err' : undefined} />
             {#if fieldError?.id === 'sched-run-at'}<small id="sched-run-at-err" class="field-hint bad" use:announceShown={{ text: fieldError.message, assertive: true }}>{fieldError.message}</small>{/if}
           </label>
@@ -1265,7 +1264,7 @@
     <FiresNextRadar wsId={ws.currentId} tasks={list} onopentask={(id) => void expandLinked(id)} />
     <LoadState what="scheduled tasks" variant="page" loading={scheduledTasks.loadingList} error={scheduledTasks.listError} empty={list.length === 0} onretry={() => ws.currentId && void scheduledTasks.loadList(ws.currentId)}>
       {#snippet emptyView()}
-        <EmptyState variant="page" icon="calendar" title="No scheduled tasks yet" body="A workspace task runs a prompt on a cadence and delivers its report. Agent routines live with each agent under Agents." actionLabel="New task" actionIcon="plus" onaction={startCreate}>
+        <EmptyState variant="page" icon="calendar" title="No scheduled tasks yet" body="A workspace task runs a prompt on a cadence and delivers its report. Agent routines live with each agent under Agents." actionLabel={canEdit ? 'New task' : undefined} actionIcon="plus" onaction={startCreate}>
           <AutomateGuide current="scheduled-tasks" open />
         </EmptyState>
       {/snippet}
@@ -1294,14 +1293,14 @@
                 </div>
               </div>
               <div class="task-actions">
-                {#if !t.enabled}<button class="btn small" onclick={() => void toggle(t)} title="Resume this schedule"><Icon name="play" size={12} /> Resume</button>{/if}
+                {#if canEdit}{#if !t.enabled}<button class="btn small" onclick={() => void toggle(t)} title="Resume this schedule"><Icon name="play" size={12} /> Resume</button>{/if}
                 <button class="btn small" onclick={() => runNow(t)} disabled={live} title={destLabel(t) === 'Report kept in Otto' ? 'Run once now' : `Run once now — ${destLabel(t).toLowerCase()}`}>
                   <Icon name="play" size={12} /> {runningIds[t.id] ? 'Starting…' : live ? 'Running…' : t.enabled ? 'Run now' : 'Run once'}
-                </button>
+                </button>{/if}
                 <button class="btn small ghost" onclick={() => toggleRuns(t)} aria-expanded={expandedId === t.id} aria-controls="runs-{t.id}">
                   <Icon name={expandedId === t.id ? 'chevronUp' : 'chevronDown'} size={12} /> Runs
                 </button>
-                <button class="icon-btn" onclick={(e) => rowMenu(e, t)} aria-label="More actions for {t.name}" title="More actions" aria-haspopup="menu"><Icon name="more" size={14} /></button>
+                {#if canEdit}<button class="icon-btn" onclick={(e) => rowMenu(e, t)} aria-label="More actions for {t.name}" title="More actions" aria-haspopup="menu"><Icon name="more" size={14} /></button>{/if}
               </div>
             </div>
             {#if live && events.state !== 'connected'}<p class="reconnect">Reconnecting — this run’s status may be stale.</p>{/if}
@@ -1315,13 +1314,10 @@
                     <span class="run-when"><RelTime iso={r.started_at} /></span>
                     <span class="run-sum" class:none={!r.summary} title={r.summary || undefined}>{runSummary(r)}</span>
                     {#if r.report_rel}<button class="btn small" onclick={() => viewReport(r, t.name)}>View report</button>{/if}
-                    {#if r.session_id}<button class="btn small" title="Open the agent session this run drove" onclick={() => openSession(r.session_id)}>Open session</button>{/if}
-                    {#if r.status === 'running'}<button class="btn small danger" title="Stop this run (its agent session, shell command or workflow run is stopped)" onclick={() => void stopRun(r, t)}>Stop…</button>{/if}
+                    {#if r.session_id || r.workflow_run_id || (r.status === 'running' && canEdit)}<button class="icon-btn" onclick={(e) => runMenu(e, r, t)} aria-label="More actions for this run" title="More actions" aria-haspopup="menu"><Icon name="more" size={14} /></button>{/if}
                     {#if (r.attempts ?? 1) > 1}<Badge tone="warn" label={plural(r.attempts ?? 1, 'attempt')} />{/if}
                     {#if r.delivered}<Badge tone="ok" label="Delivered" />{/if}
                     {#if r.skipped_delivery}<Badge label="No change" title="Not delivered: the report is unchanged since the last run" />{/if}
-                    {#if r.delivery_error}<Badge tone="warn" label="Delivery failed" title={r.delivery_error ?? undefined} />{/if}
-                    {#if r.workflow_run_id}<button class="btn small" title={`Open the workflow this run launched (run ${r.workflow_run_id})`} onclick={() => void openWorkflowRun(r.workflow_run_id!, t.workflow_id)}>Workflow run</button>{/if}
                     {#if r.status === 'error' && r.error}<p class="run-err" role="note"><Icon name="warning" size={12} /> {runReason(r.error)}</p>
                     {:else if (r.status === 'skipped' || r.status === 'canceled') && r.error}<p class="run-err note" role="note">{runReason(r.error)}</p>{/if}
                     {#if r.delivery_error}<p class="run-err warn" role="note">Not delivered: {r.delivery_error}</p>{/if}
@@ -1337,7 +1333,7 @@
   {/if}
 
   {#if reportOpen}
-    <Modal title={reportTaskName ? `Report — ${reportTaskName}` : 'Report'} width={760} onclose={() => (reportOpen = false)}>
+    <Modal title={reportTaskName ? `Report — ${reportTaskName}` : 'Report'} width={760} onclose={closeReport}>
       {#if reportLoading || reportError}
         <LoadState
           what="the report"
@@ -1364,12 +1360,12 @@
             <button type="button" class:active={!reportRaw} aria-pressed={!reportRaw} onclick={() => (reportRaw = false)}>Formatted</button>
             <button type="button" class:active={reportRaw} aria-pressed={reportRaw} onclick={() => (reportRaw = true)}>Plain text</button>
           </div>
-          <button class="btn" onclick={async () => (await copyText(reportText)) ? toasts.success('Report copied') : toasts.error('Couldn’t copy the report', 'Select the text and copy it manually.')}>
+          <button class="btn" onclick={() => void copyWithToast(reportText, 'the report')}>
             <Icon name="copy" size={12} /> Copy
           </button>
           <span class="grow"></span>
         {/if}
-        <button class="btn" onclick={() => (reportOpen = false)}>Close</button>
+        <button class="btn" onclick={closeReport}>Close</button>
       {/snippet}
     </Modal>
   {/if}

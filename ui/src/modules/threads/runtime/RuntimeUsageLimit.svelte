@@ -59,8 +59,7 @@
     busy = true;
     try {
       const s = await api.post<RuntimeSession>(`/runtime-sessions/${encodeURIComponent(sessionId)}/resume-at`, { at: at ? new Date(at).toISOString() : null } satisfies ResumeAtReq);
-      const row = runtimeThreads.byId[sessionId];
-      if (row) runtimeThreads.byId[sessionId] = { ...row, meta: s.meta ?? null };
+      runtimeThreads.patchMeta(sessionId, s.meta ?? null);
     } catch (e) {
       toastError(at ? 'Couldn’t schedule the resume' : 'Couldn’t cancel the resume', e);
     } finally {

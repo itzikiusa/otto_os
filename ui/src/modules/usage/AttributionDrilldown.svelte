@@ -4,12 +4,14 @@
   // cost + tokens per group. Loads only while this view is open; the page's
   // one Export saves the rows shown (handed out through `onrows`).
   import { api } from '../../lib/api/client';
+  import { usage } from '../../lib/api/usage.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { copyAsJson } from '../../lib/components/exporters';
+  import { scrollFocus } from './scrollFocus';
   import type { AttributionRow, AttributionDim } from './types';
   import { DIM_LABELS } from './types';
   import { formatCount, formatUsd } from '../../lib/metric-format';
@@ -17,6 +19,8 @@
   // The current look-back window; `onrows` hands the rows and dimension shown
   // to the page so its Export saves exactly what is on screen.
   let { days = 30, onrows }: { days?: number; onrows?: (rows: AttributionRow[], dim: AttributionDim) => void } = $props();
+  const rawRetentionDays = $derived(usage.status?.retention_days ?? null);
+  const partialRetention = $derived(rawRetentionDays !== null && rawRetentionDays > 0 && days > rawRetentionDays);
   let selectedDim: AttributionDim = $state('origin');
   let rows: AttributionRow[] = $state([]);
   $effect(() => onrows?.(rows, selectedDim));
@@ -129,6 +133,12 @@
     </div>
   </div>
 
+  {#if partialRetention}
+    <p class="retention-note" data-testid="attribution-partial-retention">
+      Work-item totals use raw events, which are retained for the last {rawRetentionDays} days. Earlier dates in this {days}-day window are not included.
+    </p>
+  {/if}
+
   <LoadState
     what="cost attribution"
     {loading}
@@ -140,12 +150,12 @@
     {#snippet emptyView()}
       <EmptyState
         icon="chart"
-        title="No tagged usage by {DIM_LABELS[selectedDim].toLowerCase()} in the last {days} days"
+        title="No tagged usage by {DIM_LABELS[selectedDim].toLowerCase()} in the last {partialRetention ? rawRetentionDays : days} days"
         body={ATTRIBUTION_EMPTY_BODY}
       />
     {/snippet}
-    <div class="attr-table-wrap">
-      <table class="attr-table">
+    <div class="attr-table-wrap" use:scrollFocus role="region" aria-label="Cost by {DIM_LABELS[selectedDim].toLowerCase()} table">
+      <table class="attr-table" aria-label="Cost by {DIM_LABELS[selectedDim].toLowerCase()}">
         <thead>
           <tr>
             <th scope="col" class="col-key">{DIM_LABELS[selectedDim]}</th>
@@ -228,6 +238,17 @@
 
   .attr-table-wrap {
     overflow-x: auto;
+    border-radius: var(--radius-s);
+  }
+  .attr-table-wrap:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: 2px;
+  }
+  .retention-note {
+    margin: 0 0 8px;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+    line-height: 1.45;
   }
   .attr-table {
     width: 100%;

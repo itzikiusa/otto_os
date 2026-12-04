@@ -38,7 +38,7 @@
     setExpansionMode,
     type ExpansionState,
   } from '../../lib/jsonTree/expansion-plan';
-  import { ALT_BATCH, cellStr, copyWithToast, isComplex, prettyJson, SET_EMPTY, SET_NULL } from './results-format';
+  import { ALT_BATCH, cellStr, copyWithToast, isComplex, prettyJson, SET_EMPTY, SET_NULL, VERTICAL_FIELD_STEP } from './results-format';
   import { LineIndex, revealSteps, type FindTop, type RevealState } from '../../lib/jsonTree/json-find';
 
   interface Props {
@@ -57,6 +57,7 @@
     /** Total rows in the view (the "Showing first N of M rows" note). */
     totalRows: number;
     onshowmore: () => void;
+    oncopyall?: () => void;
     /** Shared nested-document expansion state (ResultsGrid's `$state`); a
      *  local one is used when absent so the view works standalone. */
     expansion?: ExpansionState;
@@ -78,6 +79,7 @@
     viewCap,
     totalRows,
     onshowmore,
+    oncopyall,
     expansion,
     oncompare,
     findRows,
@@ -452,6 +454,17 @@
     }
     ctxMenu.show(e, items);
   }
+  const fieldCaps = new SvelteMap<number, number>();
+  function fieldLimit(idx: number): number {
+    return fieldCaps.get(idx) ?? VERTICAL_FIELD_STEP;
+  }
+  function showMoreFields(idx: number): void {
+    fieldCaps.set(idx, fieldLimit(idx) + VERTICAL_FIELD_STEP);
+  }
+  $effect(() => {
+    void result;
+    fieldCaps.clear();
+  });
 </script>
 
 <div class="alt-view" bind:this={viewEl}>
@@ -464,8 +477,15 @@
         class="vv-tool"
         disabled={objRows.length === 0}
         onclick={() => copyWithToast(prettyJson(objRows.map((r) => r.obj)), ['Copied', `${objRows.length} records copied as JSON`])}
-        title="Copy all drawn records as a JSON array"
-      >Copy all JSON</button>
+        title="Copy the {objRows.length} drawn records as a JSON array"
+      >{objRows.length < totalRows ? `Copy shown JSON (${objRows.length})` : 'Copy all JSON'}</button>
+      {#if oncopyall && objRows.length < totalRows}
+        <button
+          class="vv-tool"
+          onclick={oncopyall}
+          title="Copy all {totalRows.toLocaleString()} filtered records as a JSON array"
+        >Copy all filtered ({totalRows.toLocaleString()})</button>
+      {/if}
       {#if canEdit}<span class="vv-hint dim"><Icon name="edit" size={12} />double-click or Enter to edit · right-click, ⋯ or ⇧F10 for more</span>{/if}
     </div>
   {/if}
@@ -479,6 +499,7 @@
   {#if viewTruncated}<div class="alt-note dim" data-find-skip>Showing first {viewCap} of {totalRows} rows.</div>{/if}
   {#each objRows as { obj, idx }, ri (idx)}
     {@const plan = plans[ri] ?? new Set<string>()}
+    {@const flim = fieldLimit(idx)}
     <div class="vrec" class:compare-pick={comparePick === idx} data-jrec={ri}>
       <div class="vrec-head mono" data-find-skip>
         <span>#{ri + 1}</span>
@@ -492,7 +513,7 @@
         {/if}
       </div>
       <div class="vfields" role="tree" aria-label="Record {ri + 1} fields">
-      {#each result.columns as c, vci (vci)}
+      {#each result.columns.slice(0, flim) as c, vci (vci)}
         {@const cv = columnValue(idx, vci, obj[uniqueColNames[vci]])}
         <VerticalTree
           value={cv.value}
@@ -511,6 +532,13 @@
           reveal={reveals.get(idx)}
         />
       {/each}
+      {#if result.columns.length > flim}
+        <div class="vfield-more" data-find-skip>
+          <button type="button" class="vv-tool" onclick={() => showMoreFields(idx)}>
+            Show +{Math.min(VERTICAL_FIELD_STEP, result.columns.length - flim)} fields ({flim} of {result.columns.length})
+          </button>
+        </div>
+      {/if}
       {#each phantomFields(idx) as [k] (k)}
         <VerticalTree value={undefined} path={k} depth={0} label={k} expansion={exp} {plan} editable={canEdit} rowIdx={idx} colIdx={-1} {flow} {engine} onfieldmenu={mini ? undefined : fieldMenu} phantom />
       {/each}

@@ -32,12 +32,13 @@ pub async fn write_previous_context(
             node.review_ids.join(", ")
         ));
         if let Some(output) = &node.output {
-            let text = serde_json::to_string_pretty(output).unwrap_or_default();
-            // Keep evidence discoverable even when the inline handoff is large.
-            // Each full output is a separate file; no finding is silently cut.
+            let text = crate::context::RunContextFiles::bounded_pretty_json(
+                output,
+                crate::context::OUTPUT_JSON_CAP,
+            );
             let file = format!("previous-{}.json", crate::context::slug(&node.node_id));
             if files.write_named(&file, &text) {
-                report.push_str(&format!("Full previous output: {file}\n\n"));
+                report.push_str(&format!("Previous output: {file}\n\n"));
             }
         }
     }
@@ -56,7 +57,7 @@ pub async fn previous_review_for_target(
 ) -> Option<Id> {
     let store = WorkflowsRepo::new(pool.clone());
     let previous = store.get_run(&prior.to_string()).await.ok()?;
-    let current = store.get_run(run_id).await.ok()?;
+    let current = store.run_head(run_id, false).await.ok()??;
     if previous.workspace_id != current.workspace_id || previous.workflow_id != current.workflow_id
     {
         return None;
@@ -70,30 +71,18 @@ pub async fn previous_review_for_target(
     }
     if in_loop {
         let logical_step = logical_review_step(node_id);
-        let mut checkpoints = store.checkpoints(&previous.id).await.ok()?;
-        checkpoints.sort_by_key(|checkpoint| checkpoint.updated_at);
-        for checkpoint in checkpoints {
-            if checkpoint.kind == "review_run"
-                && logical_review_step(&checkpoint.node_id) == logical_step
-            {
-                if let Some(output) = checkpoint.output {
-                    ids.extend(review_ids_from_output(&output));
-                }
+        for (checkpoint, output) in store.review_checkpoint_outputs(&previous.id).await.ok()? {
+            if logical_review_step(&checkpoint) == logical_step {
+                ids.extend(review_ids_from_output(&output));
             }
         }
     }
     ids.reverse();
-    for id in ids {
-        if let Ok(review) = otto_state::ReviewsRepo::new(pool.clone())
-            .get_review(&id)
-            .await
-        {
-            if &review.repo_id == repo_id {
-                return Some(id);
-            }
-        }
-    }
-    None
+    otto_state::ReviewsRepo::new(pool.clone())
+        .first_candidate_for_repo(&ids, repo_id)
+        .await
+        .ok()
+        .flatten()
 }
 
 fn review_ids_from_output(output: &Value) -> Vec<Id> {
@@ -148,16 +137,31 @@ pub async fn previous_for_launch(
     (run_id, node_id, in_loop, repo_id, target): (&Id, &str, bool, &Id, usize),
 ) -> Option<Id> {
     if params.get("chain_iterations").and_then(Value::as_bool) == Some(true) {
-        let checkpoints = WorkflowsRepo::new(pool.clone())
-            .checkpoints(run_id)
-            .await
-            .ok()?;
-        if let Some(id) = previous_iteration_review(&checkpoints, node_id, target) {
-            return Some(id);
+        if let Some(wanted) = previous_iteration_checkpoint_id(node_id, target) {
+            if let Ok(Some(cp)) = WorkflowsRepo::new(pool.clone())
+                .checkpoint(run_id, &wanted)
+                .await
+            {
+                if let Some(id) = cp
+                    .output
+                    .as_ref()
+                    .and_then(|o| o.get("review_id"))
+                    .and_then(Value::as_str)
+                {
+                    return Some(id.to_string());
+                }
+            }
         }
     }
     let prior = run_input.get(crate::rereview::PREVIOUS_RUN_KEY)?.as_str()?;
     previous_review_for_target(pool, run_id, prior, node_id, in_loop, repo_id).await
+}
+
+fn previous_iteration_checkpoint_id(node_id: &str, target: usize) -> Option<String> {
+    let (lp, at) = node_id.rsplit_once('#')?;
+    let (i, k) = at.split_once('.')?;
+    let i = i.parse::<u64>().ok().filter(|i| *i > 1)?;
+    Some(format!("{lp}#{}.{k}#review.{target}", i - 1))
 }
 
 /// `chain_iterations` (DR-103): the review that iteration i − 1 of the same
@@ -170,10 +174,7 @@ pub fn previous_iteration_review(
     node_id: &str,
     target: usize,
 ) -> Option<Id> {
-    let (lp, at) = node_id.rsplit_once('#')?;
-    let (i, k) = at.split_once('.')?;
-    let i = i.parse::<u64>().ok().filter(|i| *i > 1)?;
-    let wanted = format!("{lp}#{}.{k}#review.{target}", i - 1);
+    let wanted = previous_iteration_checkpoint_id(node_id, target)?;
     checkpoints
         .iter()
         .find(|c| c.node_id == wanted)?

@@ -8,10 +8,25 @@
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import {
-    parseCsvOrJsonlTable,
     resolveCsvDelimiter,
     type CsvDelimiter,
   } from '../../../lib/components/cm-ide-csv';
+  import {
+    applyGridUndoEntry,
+    getTableCell,
+    getTableRow,
+    insertRowInTable,
+    makeUndoEntry,
+    patchCellLocally,
+    parseSparseTable,
+    pushBoundedUndo,
+    removeRowInTable,
+    rowMatchesFilter,
+    serializeSparseTable,
+    tableRowCount,
+    type GridUndoEntry,
+    type SparseCsvTable,
+  } from './ideCsvModel';
   import { idePreferences } from '../../../lib/idePreferences.svelte';
   import { copyWithToast } from '../../../lib/clipboard';
   import { rowMenu } from '../../../lib/rowMenu';
@@ -29,12 +44,13 @@
 
   const ROW_HEIGHT = 28;
   const OVERSCAN = 8;
+  const COL_WIDTH = 160;
+  const OVERSCAN_COLS = 3;
+  const COL_VIRTUALIZE_THRESHOLD = 24;
+  const ROWNUM_WIDTH = 46;
   const MAX_UNDO = 24;
+  const MAX_UNDO_BYTES = 4 * 1024 * 1024;
   const CSV_COLLATOR = new Intl.Collator(undefined, { numeric: false, sensitivity: 'variant' });
-
-  type GridUndoEntry =
-    | { kind: 'cell'; rowIdx: number; colIdx: number; prev: string; next: string }
-    | { kind: 'full'; prevContent: string; nextContent: string };
 
   let filterQuery = $state('');
   let stickyHeader = $state(true);
@@ -44,10 +60,18 @@
   let selectedRow = $state(0);
   let editingCell = $state<{ rowIdx: number; colIdx: number; draft: string } | null>(null);
   let scrollTop = $state(0);
+  let scrollLeft = $state(0);
   let viewportHeight = $state(420);
+  let viewportWidth = $state(960);
+  let tableRev = $state(0);
   let rootEl = $state<HTMLDivElement | undefined>(undefined);
   let scrollerEl = $state<HTMLDivElement | undefined>(undefined);
   let scrollRaf = 0;
+
+  let cachedTable: SparseCsvTable | null = null;
+  let cachedModeKey = '';
+  let cachedRev = 0;
+  let lastLocalContent: string | null = null;
 
   let undoStack = $state<GridUndoEntry[]>([]);
   let redoStack = $state<GridUndoEntry[]>([]);
@@ -58,6 +82,7 @@
     scrollRaf = requestAnimationFrame(() => {
       scrollRaf = 0;
       scrollTop = el.scrollTop;
+      scrollLeft = el.scrollLeft;
     });
   }
   $effect(() => () => { if (scrollRaf) { cancelAnimationFrame(scrollRaf); scrollRaf = 0; } });
@@ -79,17 +104,32 @@
             : 'CSV (,)',
   );
 
-  const table = $derived(
-    parseCsvOrJsonlTable(content, { isJsonl, delimiter, firstRowHeader }),
-  );
+  const table = $derived.by((): SparseCsvTable => {
+    void tableRev;
+    const modeKey = `${isJsonl ? 1 : 0}:${delimiter}:${firstRowHeader ? 1 : 0}`;
+    if (cachedTable && cachedModeKey === modeKey && lastLocalContent === content) {
+      // Edits and undo patch the cached table in place: a new object per `tableRev` lets the
+      // rows, sort, filter and stats that read it recompute.
+      if (cachedRev !== tableRev) { cachedTable = { ...cachedTable }; cachedRev = tableRev; }
+      return cachedTable;
+    }
+    const parsed = parseSparseTable(content, { isJsonl, delimiter, firstRowHeader });
+    cachedTable = parsed;
+    cachedModeKey = modeKey;
+    cachedRev = tableRev;
+    lastLocalContent = content;
+    return parsed;
+  });
 
-  // Filtered + sorted row index mapping into `table.rows` (Schwartzian transform + hoisted Collator).
+  const totalParsedRows = $derived(tableRowCount(table));
+
+  // Filtered + sorted row index mapping (sparse JSONL + RFC-4180 aware).
   const visibleRowIndices = $derived.by((): number[] => {
-    const { rows } = table;
+    const rowLen = tableRowCount(table);
     const q = filterQuery.trim().toLowerCase();
     const indices: number[] = [];
-    for (let i = 0; i < rows.length; i++) {
-      if (!q || rows[i].some((cell) => cell.toLowerCase().includes(q))) indices.push(i);
+    for (let i = 0; i < rowLen; i++) {
+      if (!q || rowMatchesFilter(table, i, q)) indices.push(i);
     }
     if (sortCol !== null) {
       const col = sortCol;
@@ -97,7 +137,7 @@
       const keyed = new Array<{ idx: number; str: string; num: number; isNum: boolean }>(indices.length);
       for (let i = 0; i < indices.length; i++) {
         const idx = indices[i];
-        const str = rows[idx]?.[col] ?? '';
+        const str = getTableCell(table, idx, col);
         const num = str !== '' ? Number(str) : NaN;
         keyed[i] = { idx, str, num, isNum: str !== '' && Number.isFinite(num) };
       }
@@ -119,6 +159,29 @@
   const topPadPx = $derived(startOffsetIdx * ROW_HEIGHT);
   const bottomPadPx = $derived(Math.max(0, (totalRows - endOffsetIdx) * ROW_HEIGHT));
 
+  const virtualizeCols = $derived(table.headers.length > COL_VIRTUALIZE_THRESHOLD);
+  const startColIdx = $derived.by(() => {
+    if (!virtualizeCols) return 0;
+    const x = Math.max(0, scrollLeft - ROWNUM_WIDTH);
+    return Math.max(0, Math.floor(x / COL_WIDTH) - OVERSCAN_COLS);
+  });
+  const endColIdx = $derived.by(() => {
+    const count = table.headers.length;
+    if (!virtualizeCols) return count;
+    const x = Math.max(0, scrollLeft - ROWNUM_WIDTH);
+    return Math.min(count, Math.ceil((x + viewportWidth) / COL_WIDTH) + OVERSCAN_COLS);
+  });
+  const visibleColIndices = $derived.by(() => {
+    const out: number[] = [];
+    for (let c = startColIdx; c < endColIdx; c++) out.push(c);
+    return out;
+  });
+  const leftColPadPx = $derived(virtualizeCols ? startColIdx * COL_WIDTH : 0);
+  const rightColPadPx = $derived(virtualizeCols ? Math.max(0, (table.headers.length - endColIdx) * COL_WIDTH) : 0);
+  const totalRenderedCols = $derived(
+    1 + (leftColPadPx > 0 ? 1 : 0) + visibleColIndices.length + (rightColPadPx > 0 ? 1 : 0),
+  );
+
   // Column aggregate statistics for active column (capped scan at 50k rows -> <2ms).
   const colStats = $derived.by(() => {
     const col = Math.min(selectedCol, Math.max(0, table.headers.length - 1));
@@ -131,7 +194,7 @@
     let min = Infinity;
     let max = -Infinity;
     for (let i = 0; i < scanCap; i++) {
-      const raw = (table.rows[visibleRowIndices[i]]?.[col] ?? '').trim();
+      const raw = getTableCell(table, visibleRowIndices[i], col).trim();
       if (!raw) continue;
       nonEmpty++;
       if (uniq.size < 10_000) uniq.add(raw);
@@ -159,86 +222,49 @@
     const el = scrollerEl;
     if (!el || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver((entries) => {
-      const h = entries[0]?.contentRect.height;
-      if (h && h > 0) viewportHeight = h;
+      const rect = entries[0]?.contentRect;
+      if (rect?.height && rect.height > 0) viewportHeight = rect.height;
+      if (rect?.width && rect.width > 0) viewportWidth = rect.width;
     });
     ro.observe(el);
     return () => ro.disconnect();
   });
 
-  function formatRfc4180Cell(val: string, delim: CsvDelimiter): string {
-    if (val.includes('"') || val.includes('\n') || val.includes('\r') || val.includes(delim)) {
-      return `"${val.replace(/"/g, '""')}"`;
-    }
-    return val;
-  }
-
-  function serializeTable(headers: string[], rows: string[][]): string {
-    if (isJsonl) {
-      return `${rows
-        .map((r) => {
-          const obj: Record<string, unknown> = {};
-          headers.forEach((h, idx) => {
-            const raw = r[idx] ?? '';
-            const num = Number(raw);
-            obj[h] = raw !== '' && Number.isFinite(num) && String(num) === raw ? num : raw;
-          });
-          return JSON.stringify(obj);
-        })
-        .join('\n')}\n`;
-    }
-    const lines: string[] = [];
-    if (firstRowHeader) {
-      lines.push(headers.map((h) => formatRfc4180Cell(h, delimiter)).join(delimiter));
-    }
-    for (let i = 0; i < rows.length; i++) {
-      const r = rows[i];
-      const padded: string[] = [];
-      for (let c = 0; c < headers.length; c++) padded.push(formatRfc4180Cell(r[c] ?? '', delimiter));
-      lines.push(padded.join(delimiter));
-    }
-    return lines.length > 0 ? `${lines.join('\n')}\n` : '';
-  }
-
-  function patchCellAndSerialize(rowIdx: number, colIdx: number, val: string): string {
-    const nextRows = table.rows.slice();
-    const rowCopy = [...(nextRows[rowIdx] ?? [])];
-    while (rowCopy.length <= colIdx) rowCopy.push('');
-    rowCopy[colIdx] = val;
-    nextRows[rowIdx] = rowCopy;
-    return serializeTable(table.headers, nextRows);
-  }
-
-  function commitTableMutation(nextHeaders: string[], nextRows: string[][]): void {
-    if (readOnly || !onchange) return;
-    const nextContent = serializeTable(nextHeaders, nextRows);
-    undoStack = [...undoStack.slice(-(MAX_UNDO - 1)), { kind: 'full', prevContent: content, nextContent }];
-    redoStack = [];
+  function emitStructuralChange(): void {
+    if (!onchange) return;
+    const nextContent = serializeSparseTable(table);
+    lastLocalContent = null;
+    tableRev += 1;
     onchange(nextContent);
+  }
+
+  function applyEntry(entry: GridUndoEntry, dir: 'undo' | 'redo'): void {
+    if (!onchange) return;
+    const { nextContent, structural } = applyGridUndoEntry(table, content, entry, dir);
+    lastLocalContent = structural ? null : nextContent;
+    tableRev += 1;
+    onchange(nextContent);
+  }
+
+  function pushUndo(entry: GridUndoEntry): void {
+    undoStack = pushBoundedUndo(undoStack, redoStack, entry, MAX_UNDO, MAX_UNDO_BYTES);
+    redoStack = [];
   }
 
   function undoGrid(): void {
     if (readOnly || !onchange || undoStack.length === 0) return;
     const entry = undoStack[undoStack.length - 1];
     undoStack = undoStack.slice(0, -1);
-    redoStack = [...redoStack.slice(-(MAX_UNDO - 1)), entry];
-    if (entry.kind === 'cell') {
-      onchange(patchCellAndSerialize(entry.rowIdx, entry.colIdx, entry.prev));
-    } else {
-      onchange(entry.prevContent);
-    }
+    redoStack = pushBoundedUndo(redoStack, undoStack, entry, MAX_UNDO, MAX_UNDO_BYTES);
+    applyEntry(entry, 'undo');
   }
 
   function redoGrid(): void {
     if (readOnly || !onchange || redoStack.length === 0) return;
     const entry = redoStack[redoStack.length - 1];
     redoStack = redoStack.slice(0, -1);
-    undoStack = [...undoStack.slice(-(MAX_UNDO - 1)), entry];
-    if (entry.kind === 'cell') {
-      onchange(patchCellAndSerialize(entry.rowIdx, entry.colIdx, entry.next));
-    } else {
-      onchange(entry.nextContent);
-    }
+    undoStack = pushBoundedUndo(undoStack, redoStack, entry, MAX_UNDO, MAX_UNDO_BYTES);
+    applyEntry(entry, 'redo');
   }
 
   function toggleSort(colIdx: number): void {
@@ -257,7 +283,7 @@
     if (readOnly) return;
     selectedRow = rowIdx;
     selectedCol = colIdx;
-    editingCell = { rowIdx, colIdx, draft: table.rows[rowIdx]?.[colIdx] ?? '' };
+    editingCell = { rowIdx, colIdx, draft: getTableCell(table, rowIdx, colIdx) };
   }
 
   function commitCellEdit(): void {
@@ -265,32 +291,48 @@
     if (!ed) return;
     editingCell = null;
     if (readOnly || !onchange) return;
-    const prevVal = table.rows[ed.rowIdx]?.[ed.colIdx] ?? '';
+    const prevVal = getTableCell(table, ed.rowIdx, ed.colIdx);
     if (ed.draft === prevVal) return;
-    undoStack = [...undoStack.slice(-(MAX_UNDO - 1)), { kind: 'cell', rowIdx: ed.rowIdx, colIdx: ed.colIdx, prev: prevVal, next: ed.draft }];
-    redoStack = [];
-    onchange(patchCellAndSerialize(ed.rowIdx, ed.colIdx, ed.draft));
+    pushUndo(makeUndoEntry({ kind: 'cell', rowIdx: ed.rowIdx, colIdx: ed.colIdx, prev: prevVal, next: ed.draft }));
+    const { nextContent } = patchCellLocally(table, content, ed.rowIdx, ed.colIdx, ed.draft);
+    lastLocalContent = nextContent;
+    tableRev += 1;
+    onchange(nextContent);
   }
 
   function addRow(): void {
     if (readOnly) return;
+    const rowIdx = tableRowCount(table);
     const emptyRow = table.headers.map(() => '');
-    commitTableMutation(table.headers, [...table.rows, emptyRow]);
+    insertRowInTable(table, rowIdx, emptyRow);
+    pushUndo(makeUndoEntry({ kind: 'addRow', rowIdx, row: emptyRow }));
+    emitStructuralChange();
   }
 
   function deleteSelectedRow(): void {
-    if (readOnly || table.rows.length === 0) return;
-    const idx = Math.max(0, Math.min(table.rows.length - 1, selectedRow));
-    const nextRows = table.rows.filter((_, i) => i !== idx);
-    commitTableMutation(table.headers, nextRows);
+    const count = tableRowCount(table);
+    if (readOnly || count === 0) return;
+    const idx = Math.max(0, Math.min(count - 1, selectedRow));
+    const removed = getTableRow(table, idx);
+    const record = table.isJsonl ? table.jsonlRecords[idx] : undefined;
+    removeRowInTable(table, idx);
+    pushUndo(makeUndoEntry({ kind: 'deleteRow', rowIdx: idx, row: removed, record }));
+    emitStructuralChange();
   }
 
   function addColumn(): void {
     if (readOnly) return;
-    const name = `col_${table.headers.length + 1}`;
-    const nextHeaders = [...table.headers, name];
-    const nextRows = table.rows.map((r) => [...r, '']);
-    commitTableMutation(nextHeaders, nextRows);
+    const colIdx = table.headers.length;
+    const name = `col_${colIdx + 1}`;
+    table.headers.push(name);
+    if (!table.isJsonl) {
+      for (const row of table.rows) {
+        while (row.length < colIdx) row.push('');
+        row.push('');
+      }
+    }
+    pushUndo(makeUndoEntry({ kind: 'addCol', colIdx, header: name }));
+    emitStructuralChange();
   }
 
   function formatDisplayCell(val: string): string {
@@ -362,7 +404,7 @@
         class="icon-btn"
         aria-label="Delete selected row"
         title="Delete selected row"
-        disabled={table.rows.length === 0}
+        disabled={totalParsedRows === 0}
         onclick={deleteSelectedRow}
       >
         <Icon name="trash" size={12} />
@@ -406,8 +448,12 @@
         <thead class:is-sticky={stickyHeader}>
           <tr>
             <th class="csv-rownum-head">#</th>
-            {#each table.headers as h, colIdx (`h:${colIdx}`)}
-              <th class:is-active-col={selectedCol === colIdx}>
+            {#if leftColPadPx > 0}
+              <th aria-hidden="true" class="csv-hspacer" style:inline-size={`${leftColPadPx}px`} style:min-inline-size={`${leftColPadPx}px`}></th>
+            {/if}
+            {#each visibleColIndices as colIdx (`h:${colIdx}`)}
+              {@const h = table.headers[colIdx] ?? ''}
+              <th class:is-active-col={selectedCol === colIdx} class:is-fixed-col={virtualizeCols}>
                 <button
                   type="button"
                   class="csv-col-btn"
@@ -421,14 +467,16 @@
                 </button>
               </th>
             {/each}
+            {#if rightColPadPx > 0}
+              <th aria-hidden="true" class="csv-hspacer" style:inline-size={`${rightColPadPx}px`} style:min-inline-size={`${rightColPadPx}px`}></th>
+            {/if}
           </tr>
         </thead>
         <tbody>
           {#if topPadPx > 0}
-            <tr aria-hidden="true"><td colspan={table.headers.length + 1} style:block-size={`${topPadPx}px`} class="csv-spacer"></td></tr>
+            <tr aria-hidden="true"><td colspan={totalRenderedCols} style:block-size={`${topPadPx}px`} class="csv-spacer"></td></tr>
           {/if}
           {#each virtualSlice as realRowIdx (realRowIdx)}
-            {@const row = table.rows[realRowIdx] ?? []}
             {@const srcLine = table.rowStartLines[realRowIdx] ?? realRowIdx + (isJsonl || !firstRowHeader ? 1 : 2)}
             <tr class:is-selected-row={selectedRow === realRowIdx}>
               <td class="csv-rownum">
@@ -442,12 +490,16 @@
                   {realRowIdx + 1}
                 </button>
               </td>
-              {#each table.headers as _h, colIdx (`c:${realRowIdx}:${colIdx}`)}
-                {@const val = row[colIdx] ?? ''}
+              {#if leftColPadPx > 0}
+                <td aria-hidden="true" class="csv-spacer"></td>
+              {/if}
+              {#each visibleColIndices as colIdx (`c:${realRowIdx}:${colIdx}`)}
+                {@const val = getTableCell(table, realRowIdx, colIdx)}
                 {@const isEditing = editingCell?.rowIdx === realRowIdx && editingCell?.colIdx === colIdx}
                 <td
                   class="csv-cell"
                   class:is-active-col={selectedCol === colIdx}
+                  class:is-fixed-col={virtualizeCols}
                 >
                   {#if isEditing && editingCell}
                     {#if editingCell.draft.includes('\n') || editingCell.draft.includes('\r')}
@@ -517,10 +569,13 @@
                   {/if}
                 </td>
               {/each}
+              {#if rightColPadPx > 0}
+                <td aria-hidden="true" class="csv-spacer"></td>
+              {/if}
             </tr>
           {/each}
           {#if bottomPadPx > 0}
-            <tr aria-hidden="true"><td colspan={table.headers.length + 1} style:block-size={`${bottomPadPx}px`} class="csv-spacer"></td></tr>
+            <tr aria-hidden="true"><td colspan={totalRenderedCols} style:block-size={`${bottomPadPx}px`} class="csv-spacer"></td></tr>
           {/if}
         </tbody>
       </table>
@@ -597,6 +652,9 @@
   }
   .csv-rownum-head,
   .csv-rownum {
+    position: sticky;
+    inset-inline-start: 0;
+    z-index: 1;
     inline-size: 46px;
     min-inline-size: 46px;
     text-align: end;
@@ -606,6 +664,21 @@
     border-inline-end: 1px solid var(--border);
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
+  }
+  .csv-table thead th.csv-rownum-head {
+    z-index: calc(var(--z-sticky) + 1);
+    background: var(--surface-2);
+  }
+  .csv-hspacer {
+    padding: 0;
+    border: none;
+    background: transparent;
+  }
+  th.is-fixed-col,
+  td.is-fixed-col {
+    inline-size: 160px;
+    min-inline-size: 160px;
+    max-inline-size: 160px;
   }
   .csv-col-btn {
     display: flex;

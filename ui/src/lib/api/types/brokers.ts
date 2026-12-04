@@ -205,6 +205,8 @@ export interface ConsumeReq {
   /** Live tail: consume ONLY these partitions, each from its own offset, in
    * one request. Overrides `start` / `partition`. */
   start_offsets?: { partition: number; offset: number }[] | null;
+  /** Hydrate exactly these records (export of the displayed messages). */
+  exact_offsets?: { partition: number; offset: number }[] | null;
 }
 
 export interface DecodedPayload {
@@ -253,6 +255,10 @@ export interface ConsumeResp {
   /** The filtered scan stopped at its 50,000-message cap before the range
    *  ended — more matches may exist further on. Absent when false. */
   scan_capped?: boolean;
+  /** Continuation cursors `(partition, next offset)` when the scan stopped
+   *  before exhausting the ranges (budget, limit, scan cap or timeout);
+   *  partitions not listed were read to their high watermark. */
+  next_offsets?: { partition: number; offset: number }[];
 }
 
 export interface ProduceReq {

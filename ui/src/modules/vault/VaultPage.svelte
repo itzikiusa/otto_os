@@ -19,6 +19,7 @@
   import PageBody from '../../lib/components/PageBody.svelte';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
+  import { pageNav } from '../../lib/components/side/pageNav.svelte';
   import { DetailOpen } from '../../lib/components/side/detailOpen.svelte';
   import Tabs from '../../lib/components/Tabs.svelte';
   import { onTabKey } from '../../lib/tabKeys';
@@ -32,11 +33,10 @@
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { DocsAgentsLazy, FileViewerLazy, GraphLazy, NewNoteDialogLazy, RecoveryLazy, SearchPanelLazy, SwitcherLazy, TagsPanelLazy } from './lazyViews';
   import NoteView from './NoteView.svelte';
-  import RightPanel from './RightPanel.svelte';
   import SearchIndexChip, { rebuildSearchIndex } from './SearchIndexChip.svelte';
   import { clearVaultAssetCache, readingStats } from './noteDomHelpers';
   import { vault } from './vault.svelte';
-  import { handleVaultChord, openVaultTabMenu } from './vaultTabMenu';
+  import { handleVaultChord, openVaultSwitcherMenu, openVaultTabMenu } from './vaultTabMenu';
   import { consumeVaultDeepLink } from './ottoRefs';
   import { registerVaultPort } from '../../lib/uiCommands/vaultPort';
   import PathField from '../../lib/components/PathField.svelte';
@@ -58,6 +58,7 @@
     { id: 'refine', label: 'Refine with Otto' },
   ] as const;
   const RefineLazy = lazyComponent(() => import('./RefineDrawer.svelte'));
+  const RightPanelLazy = lazyComponent(() => import('./RightPanel.svelte'));
   function toggleRefine(): void {
     if (detailsShown && detailView === 'refine') return setDetails(false);
     detailView = 'refine';
@@ -117,35 +118,15 @@
   }
 
   function vaultMenu(e: MouseEvent): void {
-    ctxMenu.show(e, [
-      ...vault.vaults.map((v) => ({
-        label: v.name,
-        checked: v.id === vault.current?.id,
-        action: () => void vault.select(v.id),
-      })),
-      { separator: true },
-      { label: 'Add vault…', icon: 'plus', action: () => (createOpen = true) },
-      ...(vault.current
-        ? [
-            {
-              label: 'OKF mode (validation + templates)',
-              checked: vault.current.okf,
-              action: () => void vault.toggleOkf(),
-            },
-            { label: 'Rescan', icon: 'refresh', action: () => void vault.rescan() },
-            {
-              // Reversible (the files, their edit history and trash all live
-              // in the folder; re-adding it rebuilds the index), so no confirm
-              // — the toast says what happened and how to undo it.
-              label: 'Unregister vault',
-              icon: 'x',
-              action: () => {
-                if (vault.current) void vault.unregister(vault.current.id);
-              },
-            },
-          ]
-        : []),
-    ]);
+    openVaultSwitcherMenu(e, {
+      vaults: vault.vaults,
+      current: vault.current,
+      onSelect: (id) => void vault.select(id),
+      onAdd: () => (createOpen = true),
+      onToggleOkf: () => void vault.toggleOkf(),
+      onRescan: () => void vault.rescan(),
+      onUnregister: (id) => void vault.unregister(id),
+    });
   }
 
   function onKeydown(e: KeyboardEvent): void {
@@ -237,6 +218,10 @@
   $effect(() => {
     const seq = vault.openIntentSeq;
     if (seq > 0) untrack(() => (phoneBack = false));
+  });
+  $effect(() => {
+    const seq = vault.listRevealSeq;
+    if (seq > 0) untrack(() => { phoneBack = true; pageNav.show?.onclick(); });
   });
   // The empty rule: a vault with nothing in it has no list pane; the
   // content's "This vault is empty" owns the page.
@@ -558,7 +543,7 @@
                   <LazyMount lazy={RefineLazy} what="refine" variant="panel" props={{ path: vault.notePath }} />
                 {/key}
               {:else}
-                <RightPanel />
+                <LazyMount lazy={RightPanelLazy} what="note details" variant="panel" />
               {/if}
             </div>
           </DetailPane>
@@ -629,11 +614,13 @@
   </Modal>
 {/if}
 
-{#if newNoteOpen && NewNoteDialogLazy.component}
-  <NewNoteDialogLazy.component bind:open={newNoteOpen} bind:dir={newNoteDir} />
+{#if newNoteOpen}
+  {#if NewNoteDialogLazy.component}<NewNoteDialogLazy.component bind:open={newNoteOpen} bind:dir={newNoteDir} />
+  {:else}<Modal title="New note" onclose={() => (newNoteOpen = false)}><LoadState what="new note dialog" variant="compact" loading={!NewNoteDialogLazy.error} error={NewNoteDialogLazy.error} empty onretry={() => NewNoteDialogLazy.retry()} /></Modal>{/if}
 {/if}
-{#if vault.switcherOpen && SwitcherLazy.component}
-  <SwitcherLazy.component />
+{#if vault.switcherOpen}
+  {#if SwitcherLazy.component}<SwitcherLazy.component />
+  {:else}<Modal title="Quick switcher" onclose={() => (vault.switcherOpen = false)}><LoadState what="quick switcher" variant="compact" loading={!SwitcherLazy.error} error={SwitcherLazy.error} empty onretry={() => SwitcherLazy.retry()} /></Modal>{/if}
 {/if}
 
 <style>

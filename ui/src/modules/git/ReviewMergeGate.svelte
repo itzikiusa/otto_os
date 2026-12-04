@@ -20,13 +20,21 @@
 
   const blockers = $derived(review.blocker_count ?? 0);
   const ready = $derived(review.status === 'done' && blockers === 0);
+  const readinessBlocks = $derived(
+    readiness !== null && (readiness.ci_status === 'failure' || readiness.mergeable === false || readiness.unresolved_total > 0),
+  );
+  const mergeReady = $derived(ready && readiness !== null && !readinessBlocks);
   const CI_TEXT: Record<string, string> = { none: 'No CI checks', pending: 'CI pending', success: 'CI passed', failure: 'CI failed' };
 </script>
 
 {#if review.blocker_count != null || review.verdict != null}
-  <div class="mg-gate" class:mg-ok={ready} class:mg-blocked={!ready} data-testid="review-merge-gate">
-    {#if ready}
-      <Icon name="check" size={13} /> Merge-ready — no critical or high findings open
+  <div class="mg-gate" class:mg-ok={ready && !readinessBlocks} class:mg-warn={ready && readinessBlocks} class:mg-blocked={!ready} data-testid="review-merge-gate">
+    {#if mergeReady}
+      <Icon name="check" size={13} /> Merge-ready — review blockers, CI, and merge checks passed
+    {:else if ready && readinessBlocks}
+      <Icon name="warning" size={13} /> Review blockers cleared — merge checks below still need attention
+    {:else if ready}
+      <Icon name="check" size={13} /> Review blockers cleared — no critical or high findings open
     {:else}
       <Icon name="zap" size={13} /> {plural(blockers, 'blocker')} before merge
     {/if}
@@ -73,6 +81,7 @@
     font-size: var(--fs-xs); font-weight: 500;
   }
   .mg-ok { background: var(--success-soft); border: 1px solid color-mix(in srgb, var(--success) 40%, var(--border)); color: var(--success); }
+  .mg-warn { background: var(--warning-soft); border: 1px solid color-mix(in srgb, var(--warning) 40%, var(--border)); color: var(--warning); }
   .mg-blocked { background: var(--danger-soft); border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--border)); color: var(--danger); }
   .mg-verdict { margin-inline-start: auto; font-weight: 400; opacity: 0.8; }
   .mg-summary { flex-basis: 100%; font-weight: 400; color: var(--text); }

@@ -33,13 +33,13 @@
     const m: PreviewMode[] = [];
     if (req.kind === 'diff') return ['diff'] as PreviewMode[];
     if (kind !== 'code') m.push('preview');
-    m.push('source');
+    if (kind !== 'image') m.push('source');
     if (req.kind === 'file' && req.diff) m.push('diff');
     return m;
   });
   function initialMode(r: PreviewReq): PreviewMode {
     if (r.kind === 'diff') return 'diff';
-    if (r.kind === 'file' && r.line) return 'source';
+    if (r.kind === 'file' && r.line && previewKind(r.path) !== 'image') return 'source';
     if (r.kind === 'code') return (r.file ? previewKind(r.file) : previewKindForLang(r.lang)) !== 'code' ? 'preview' : 'source';
     return previewKind(r.path) !== 'code' ? 'preview' : 'source';
   }

@@ -52,7 +52,7 @@ pub struct OpenSimUrlResp {
     pub forwarded_ports: Vec<u16>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScreenshotFormat {
     #[default]

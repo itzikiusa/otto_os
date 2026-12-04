@@ -18,10 +18,14 @@
 //! `phone.device.{paired,rename,revoke,revoke_all,unpair}`. Codes, secrets and
 //! tokens are never written to the audit log or tracing.
 
-use std::sync::Arc;
+use std::collections::{hash_map::DefaultHasher, HashMap};
+use std::hash::Hasher;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Extension, Json, Router};
@@ -45,7 +49,7 @@ use crate::{tailscale, PhoneCtx};
 /// Error → JSON `Problem`, plus a 429 for the throttle.
 pub enum PhoneErr {
     Api(Error),
-    RateLimited,
+    RateLimited(u64),
 }
 
 impl From<Error> for PhoneErr {
@@ -54,13 +58,32 @@ impl From<Error> for PhoneErr {
     }
 }
 
+fn format_retry_wait(secs: u64) -> String {
+    let secs = secs.max(1);
+    if secs < 60 {
+        return format!(
+            "too many attempts — wait {secs} second{}",
+            if secs == 1 { "" } else { "s" }
+        );
+    }
+    let mins = secs.div_ceil(60);
+    format!(
+        "too many attempts — wait about {mins} minute{}",
+        if mins == 1 { "" } else { "s" }
+    )
+}
+
 impl IntoResponse for PhoneErr {
     fn into_response(self) -> Response {
+        let retry_after = match &self {
+            PhoneErr::RateLimited(secs) => Some((*secs).max(1)),
+            PhoneErr::Api(_) => None,
+        };
         let (status, code, message) = match self {
-            PhoneErr::RateLimited => (
+            PhoneErr::RateLimited(secs) => (
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limited".to_string(),
-                "too many attempts — wait a few minutes".to_string(),
+                format_retry_wait(secs),
             ),
             PhoneErr::Api(e) => {
                 let status = match &e {
@@ -75,7 +98,13 @@ impl IntoResponse for PhoneErr {
                 (status, e.code().to_string(), e.to_string())
             }
         };
-        (status, Json(Problem { code, message })).into_response()
+        let mut resp = (status, Json(Problem { code, message })).into_response();
+        if let Some(secs) = retry_after {
+            if let Ok(val) = HeaderValue::from_str(&secs.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+        }
+        resp
     }
 }
 
@@ -155,13 +184,10 @@ fn on_mac() -> bool {
 /// A public phone route's peer: the tailnet only (fail closed when unknown).
 fn tailnet_peer() -> PResult<RequestPeer> {
     match otto_core::auth::request_peer() {
-        Some(p) if p.kind == PeerKind::Tailnet => {
-            if Throttle::global().allow(p.ip) {
-                Ok(p)
-            } else {
-                Err(PhoneErr::RateLimited)
-            }
-        }
+        Some(p) if p.kind == PeerKind::Tailnet => match Throttle::global().check(p.ip) {
+            Ok(()) => Ok(p),
+            Err(retry_after) => Err(PhoneErr::RateLimited(retry_after)),
+        },
         _ => Err(Error::Forbidden(
             "pairing only works from a device on your tailnet (open the link over Tailscale)"
                 .into(),
@@ -270,10 +296,14 @@ async fn create_pairing(
                 .ok_or_else(|| Error::Invalid("next must be a session or thread route".into()))?,
         ),
     };
-    let st = tailscale::status(ctx.tailscale().as_ref()).await;
-    let serving = st.serving.ok_or_else(|| {
-        Error::Conflict("Phone access is off — turn it on in Settings → Phone access".into())
-    })?;
+    let serving = tailscale::serving_only(ctx.tailscale().as_ref())
+        .await
+        .map_err(|_| {
+            Error::Conflict("Phone access is off — turn it on in Settings → Phone access".into())
+        })?
+        .ok_or_else(|| {
+            Error::Conflict("Phone access is off — turn it on in Settings → Phone access".into())
+        })?;
     let repo = DevicesRepo::new(ctx.pool());
     let (id, code, expires_at) = repo.create_pairing(&user.id, next.as_deref()).await?;
     let mut url = format!("{}/#/pair/{code}", serving.url.trim_end_matches('/'));
@@ -458,9 +488,59 @@ async fn unpair_me(
 // Public phone handlers
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
+struct CachedClaim {
+    at: Instant,
+    result: PairClaimResult,
+}
+
+const CLAIM_CACHE_TTL: Duration = Duration::from_secs(120);
+const CLAIM_CACHE_MAX: usize = 256;
+
+type ClaimReplayCache = StdMutex<HashMap<(IpAddr, u64, String), CachedClaim>>;
+
+fn claim_replay_cache() -> &'static ClaimReplayCache {
+    static CACHE: OnceLock<ClaimReplayCache> = OnceLock::new();
+    CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn code_digest(code: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    h.write(code.as_bytes());
+    h.finish()
+}
+
+fn lookup_cached_claim(ip: IpAddr, code: &str, nonce: &str) -> Option<PairClaimResult> {
+    let key = (ip, code_digest(code), nonce.to_string());
+    let mut guard = claim_replay_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    guard.retain(|_, v| v.at.elapsed() < CLAIM_CACHE_TTL);
+    guard.get(&key).map(|v| v.result.clone())
+}
+
+fn store_cached_claim(ip: IpAddr, code: &str, nonce: &str, result: &PairClaimResult) {
+    let mut guard = claim_replay_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    guard.retain(|_, v| v.at.elapsed() < CLAIM_CACHE_TTL);
+    if guard.len() >= CLAIM_CACHE_MAX {
+        return;
+    }
+    guard.insert(
+        (ip, code_digest(code), nonce.to_string()),
+        CachedClaim {
+            at: Instant::now(),
+            result: result.clone(),
+        },
+    );
+}
+
 #[derive(Deserialize)]
 struct ClaimReq {
     code: String,
+    #[serde(default)]
+    claim_nonce: Option<String>,
 }
 
 async fn claim(
@@ -475,7 +555,24 @@ async fn claim(
         .map(|s| s.chars().take(400).collect::<String>());
     let label = crate::ua::device_label(ua.as_deref().unwrap_or(""));
     let code = req.code.trim();
+    let claim_nonce = req
+        .claim_nonce
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| n.len() >= 16 && n.len() <= 128 && n.is_ascii());
     let well_formed = code.len() == 64 && code.bytes().all(|b| b.is_ascii_hexdigit());
+    if well_formed {
+        if let Some(nonce) = claim_nonce {
+            // Replay of the same (peer, code, nonce): hand back the same
+            // pairing. Never `poll` here — a poll of an approved pairing
+            // consumes it and mints the device token, which this response
+            // would discard; the phone's own poll reports the true state
+            // (pending / approved / denied / expired).
+            if let Some(cached) = lookup_cached_claim(peer.ip, code, nonce) {
+                return Ok(Json(cached));
+            }
+        }
+    }
     let res = if well_formed {
         DevicesRepo::new(ctx.pool())
             .claim(code, &label, ua.as_deref(), &peer.ip.to_string())
@@ -492,12 +589,16 @@ async fn claim(
                 json!({ "device_label": label }),
             ))
             .await;
-            Ok(Json(PairClaimResult {
+            let result = PairClaimResult {
                 pairing_id: c.pairing_id,
                 poll_secret: c.poll_secret,
                 confirm_code: c.confirm_code,
                 expires_at: c.expires_at,
-            }))
+            };
+            if let Some(nonce) = claim_nonce {
+                store_cached_claim(peer.ip, code, nonce, &result);
+            }
+            Ok(Json(result))
         }
         Err(e @ Error::NotFound(_)) => {
             Throttle::global().fail(peer.ip);
@@ -994,6 +1095,112 @@ mod tests {
         )
         .await;
         assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn claim_with_same_nonce_and_peer_is_idempotent_while_pending() {
+        let (ctx, u) = setup(SERVED).await;
+        let (_, created) = call(
+            &ctx,
+            Some(person(&u)),
+            local(),
+            "POST",
+            "/phone/pairings",
+            json!({}),
+        )
+        .await;
+        let code = created["code"].as_str().unwrap().to_string();
+        let phone = Some(peer(PeerKind::Tailnet, "100.111.7.125"));
+        let nonce = "nonce-1234567890abcdef";
+        let (s1, c1) = call(
+            &ctx,
+            None,
+            phone.clone(),
+            "POST",
+            "/phone/pair/claim",
+            json!({"code": code, "claim_nonce": nonce}),
+        )
+        .await;
+        assert_eq!(s1, StatusCode::OK);
+        let (s2, c2) = call(
+            &ctx,
+            None,
+            phone,
+            "POST",
+            "/phone/pair/claim",
+            json!({"code": code, "claim_nonce": nonce}),
+        )
+        .await;
+        assert_eq!(s2, StatusCode::OK);
+        assert_eq!(c1["pairing_id"], c2["pairing_id"]);
+        assert_eq!(c1["poll_secret"], c2["poll_secret"]);
+        // Different peer IP still fails with 404.
+        let (s3, _) = call(
+            &ctx,
+            None,
+            Some(peer(PeerKind::Tailnet, "100.111.7.126")),
+            "POST",
+            "/phone/pair/claim",
+            json!({"code": code, "claim_nonce": nonce}),
+        )
+        .await;
+        assert_eq!(s3, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn claim_retry_after_approval_does_not_consume_the_token() {
+        let (ctx, u) = setup(SERVED).await;
+        let (_, created) = call(
+            &ctx,
+            Some(person(&u)),
+            local(),
+            "POST",
+            "/phone/pairings",
+            json!({}),
+        )
+        .await;
+        let code = created["code"].as_str().unwrap().to_string();
+        let id = created["id"].as_str().unwrap().to_string();
+        let phone = Some(peer(PeerKind::Tailnet, "100.111.7.127"));
+        let nonce = "nonce-retry-after-approve-1";
+        let body = json!({"code": code, "claim_nonce": nonce});
+        let (s1, c1) = call(
+            &ctx,
+            None,
+            phone.clone(),
+            "POST",
+            "/phone/pair/claim",
+            body.clone(),
+        )
+        .await;
+        assert_eq!(s1, StatusCode::OK);
+        let (s, _) = call(
+            &ctx,
+            Some(person(&u)),
+            local(),
+            "POST",
+            &format!("/phone/pairings/{id}/approve"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        // Lost-response retry of the claim after approval.
+        let (s2, c2) = call(&ctx, None, phone.clone(), "POST", "/phone/pair/claim", body).await;
+        assert_eq!(s2, StatusCode::OK, "{c2}");
+        assert_eq!(c1["pairing_id"], c2["pairing_id"]);
+        assert_eq!(c1["poll_secret"], c2["poll_secret"]);
+        // The approval is still there for the phone's own poll.
+        let (_, p) = call(
+            &ctx,
+            None,
+            phone,
+            "POST",
+            "/phone/pair/poll",
+            json!({"pairing_id": c2["pairing_id"], "poll_secret": c2["poll_secret"]}),
+        )
+        .await;
+        assert_eq!(p["status"], "approved", "{p}");
+        assert_eq!(p["token"].as_str().unwrap().len(), 64);
     }
 
     #[tokio::test]

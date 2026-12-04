@@ -956,19 +956,62 @@ pub fn scan_source(source: ImportSource) -> ImportScanResult {
     }
 }
 
-/// Cheap presence + count for a tool (used by the `sources` endpoint).
+/// Cheap presence probe for a tool (used by the `sources` endpoint).
+/// Checks default locations with `stat` only — never reads or parses config
+/// files and bounds project-dir probing so the chooser avoids doing the full
+/// scan work before a user picks a tool.
 pub fn source_status(source: ImportSource) -> SourceStatus {
-    let scan = scan_source(source);
-    let present = scan.path.is_some();
-    // No file found at all → unknown count; otherwise report the parsed count
-    // (which may be 0 for a present-but-empty config).
-    let count = present.then_some(scan.connections.len());
+    source_status_in(&home(), source)
+}
+
+fn source_status_in(home_dir: &Path, source: ImportSource) -> SourceStatus {
+    let path = probe_source_path(home_dir, source);
+    let present = path.is_some();
     SourceStatus {
         source,
         label: source.label().to_string(),
         present,
-        path: scan.path,
-        count,
+        path,
+        count: None,
+    }
+}
+
+#[allow(clippy::disallowed_methods)] // sync helper: only reached via source_status, which http.rs runs in spawn_blocking
+fn probe_source_path(home_dir: &Path, source: ImportSource) -> Option<String> {
+    match source {
+        ImportSource::MysqlWorkbench => {
+            let path = home_dir.join("Library/Application Support/MySQL/Workbench/connections.xml");
+            path.is_file().then(|| path.to_string_lossy().into_owned())
+        }
+        ImportSource::Nosqlbooster => {
+            let path =
+                home_dir.join("Library/Application Support/NoSQLBooster for MongoDB/app.json");
+            path.is_file().then(|| path.to_string_lossy().into_owned())
+        }
+        ImportSource::Dbeaver => {
+            let base = home_dir.join("Library/DBeaverData");
+            for ws in glob_dirs(&base, "workspace") {
+                for cand in dbeaver_candidates(&ws) {
+                    if cand.is_file() {
+                        return Some(cand.to_string_lossy().into_owned());
+                    }
+                }
+            }
+            None
+        }
+        ImportSource::Datagrip => {
+            let jb = home_dir.join("Library/Application Support/JetBrains");
+            for ide in glob_dirs(&jb, "DataGrip") {
+                let xml = ide.join("options/dataSources.xml");
+                if xml.is_file() {
+                    return Some(xml.to_string_lossy().into_owned());
+                }
+            }
+            find_idea_datasources_in(home_dir, 1, MAX_IDEA_SCAN_DIRS)
+                .into_iter()
+                .next()
+                .map(|p| p.to_string_lossy().into_owned())
+        }
     }
 }
 
@@ -1139,20 +1182,28 @@ const SKIP_DIRS: &[&str] = &[
 
 /// Max `.idea/dataSources.xml` files to collect during the bounded scan.
 const MAX_IDEA_FILES: usize = 50;
-
+/// Max directories to visit during the bounded project-level DataGrip scan so
+/// a miss on a large home directory cannot walk unbounded subtrees.
+const MAX_IDEA_SCAN_DIRS: usize = 2_000;
 /// Bounded BFS of `$HOME` (maxdepth 4) for `.idea/dataSources.xml`, skipping
-/// the heavy/system dirs in [`SKIP_DIRS`]. Capped at [`MAX_IDEA_FILES`].
-#[allow(clippy::disallowed_methods)] // sync helper: only reached via scan_source, which http.rs runs in spawn_blocking
+/// the heavy/system dirs in [`SKIP_DIRS`]. Capped at [`MAX_IDEA_FILES`] and
+/// [`MAX_IDEA_SCAN_DIRS`].
 fn find_idea_datasources() -> Vec<PathBuf> {
-    let root = home();
+    find_idea_datasources_in(&home(), MAX_IDEA_FILES, MAX_IDEA_SCAN_DIRS)
+}
+
+#[allow(clippy::disallowed_methods)] // sync helper: only reached via scan_source / source_status, which http.rs runs in spawn_blocking
+fn find_idea_datasources_in(root: &Path, max_files: usize, max_dirs: usize) -> Vec<PathBuf> {
     let mut found = Vec::new();
+    let mut visited_dirs = 0usize;
     // (dir, depth)
     let mut queue: std::collections::VecDeque<(PathBuf, usize)> = std::collections::VecDeque::new();
-    queue.push_back((root, 0));
+    queue.push_back((root.to_path_buf(), 0));
     while let Some((dir, depth)) = queue.pop_front() {
-        if found.len() >= MAX_IDEA_FILES || depth > 4 {
+        if found.len() >= max_files || depth > 4 || visited_dirs >= max_dirs {
             continue;
         }
+        visited_dirs += 1;
         let rd = match std::fs::read_dir(&dir) {
             Ok(rd) => rd,
             Err(_) => continue,
@@ -1170,7 +1221,7 @@ fn find_idea_datasources() -> Vec<PathBuf> {
                 let xml = p.join("dataSources.xml");
                 if xml.is_file() {
                     found.push(xml);
-                    if found.len() >= MAX_IDEA_FILES {
+                    if found.len() >= max_files {
                         return found;
                     }
                 }

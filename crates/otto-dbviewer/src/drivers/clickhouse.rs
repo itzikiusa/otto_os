@@ -3268,11 +3268,14 @@ impl Driver for ClickhouseDriver {
 
         let snap = self.completion_snapshot(cfg, &scope_db).await;
         let sql_ctx = crate::complete::sql::analyze(&ctx.prefix, &ctx.suffix);
-        let items = crate::complete::sql::assemble(&sql_ctx, &snap, KEYWORDS, FUNCTIONS);
-        Ok(CompletionResponse {
-            items,
-            ..Default::default()
-        })
+        let (items, truncated) = crate::complete::sql::assemble_for_prefix(
+            &sql_ctx,
+            &snap,
+            KEYWORDS,
+            FUNCTIONS,
+            &ctx.prefix,
+        );
+        Ok(CompletionResponse { items, truncated })
     }
 
     async fn invalidate_completion_cache(&self, cfg: &ResolvedConfig) {
@@ -3293,7 +3296,8 @@ impl Driver for ClickhouseDriver {
         ctx: &CompletionContext,
     ) -> Vec<crate::types::CompletionItem> {
         let sql_ctx = crate::complete::sql::analyze(&ctx.prefix, &ctx.suffix);
-        crate::complete::sql::assemble(&sql_ctx, snap, KEYWORDS, FUNCTIONS)
+        crate::complete::sql::assemble_for_prefix(&sql_ctx, snap, KEYWORDS, FUNCTIONS, &ctx.prefix)
+            .0
     }
 
     async fn insert_formatted(
@@ -3345,6 +3349,11 @@ impl Driver for ClickhouseDriver {
         // HTTP `FORMAT` passthrough; a cap becomes a LIMIT (the capped reader
         // counts decoded JSON rows, which a binary body does not have).
         if format.is_binary() {
+            if w.is_masked() {
+                return Err(types::invalid(
+                    "masked export is not supported for Parquet, Arrow or ORC — choose CSV, TSV, JSON or NDJSON",
+                ));
+            }
             if transport_for(cfg) != Transport::Http {
                 return Err(types::invalid(
                     "Parquet, Arrow and ORC exports need the ClickHouse HTTP port (8123/8443)",
@@ -3366,7 +3375,21 @@ impl Driver for ClickhouseDriver {
 
         // JSONEachRow can stream a single array directly with
         // output_format_json_array_of_rows: no whole-result decode or byte cap.
+        // When PII masking is enabled, decode rows via `export_http_capped` so
+        // `ExportSink` redacts every cell before serialization.
         if transport_for(cfg) == Transport::Http {
+            if w.is_masked() {
+                return self
+                    .export_http_capped(
+                        cfg,
+                        sql,
+                        active_db,
+                        format,
+                        max_rows.unwrap_or(usize::MAX),
+                        w,
+                    )
+                    .await;
+            }
             let ch_format = format.clickhouse_format().unwrap_or("JSONEachRow");
             return self
                 .export_http_format(cfg, sql, active_db, ch_format, max_rows, format, w)
@@ -3397,7 +3420,7 @@ impl ClickhouseDriver {
         let id = new_query_id();
         let query = format!("/* otto-query:{id} */\n{}", capped_sql(sql, max_rows));
         let mut stream = client.query_raw(query, None).await.map_err(native_err)?;
-        let mut sink = ExportSink::new(w, format);
+        let mut sink = ExportSink::for_writer(w, format);
         let mut header = false;
         let mut count = 0usize;
         while let Some(block) = stream.next().await {
@@ -3466,7 +3489,7 @@ impl ClickhouseDriver {
         let mut names: Option<Vec<String>> = None;
         let mut header = false;
         let mut rows = 0usize;
-        let mut sink = ExportSink::new(w, format);
+        let mut sink = ExportSink::for_writer(w, format);
         let result: Result<()> = async {
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk.map_err(req_err)?;

@@ -100,3 +100,28 @@ test('flatten cleans up pending entry on synchronous worker postMessage error an
     g.createImageBitmap = origCreateBitmap;
   }
 });
+
+test('non-resizable tools (text, badge, pen, highlight) expose no resize handles while shapes do', async () => {
+  const { hitHandle, isResizable } = await import('../src/modules/snip/annotations.ts');
+  const base = { x1: 10, y1: 10, x2: 110, y2: 60, color: '#e5484d', stroke: 3, font: 16 };
+  assert.equal(isResizable({ id: 1, tool: 'rect', ...base }), true);
+  assert.equal(hitHandle({ id: 1, tool: 'rect', ...base }, 6, 6), 0);
+
+  for (const tool of ['text', 'badge', 'pen', 'highlight'] as const) {
+    const a: Anno = {
+      id: 2,
+      tool,
+      ...base,
+      ...(tool === 'pen' || tool === 'highlight' ? { points: [{ x: 10, y: 10 }, { x: 110, y: 60 }] } : {}),
+    };
+    assert.equal(isResizable(a), false, `${tool} must not be resizable`);
+    assert.equal(hitHandle(a, 6, 6), null, `${tool} must not hit resize handle`);
+  }
+});
+
+test('wrapTextLines wraps long lines within maxW to match textarea editing', async () => {
+  const { wrapTextLines } = await import('../src/modules/snip/annotations.ts');
+  const fakeCtx = { measureText: (s: string) => ({ width: s.length * 10 }) } as unknown as CanvasRenderingContext2D;
+  assert.deepEqual(wrapTextLines(fakeCtx, 'hello world from otto', 110), ['hello world', 'from otto']);
+  assert.deepEqual(wrapTextLines(fakeCtx, 'a\nb', 110), ['a', 'b']);
+});

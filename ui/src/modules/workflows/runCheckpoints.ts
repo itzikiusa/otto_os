@@ -1,7 +1,8 @@
 // Revision- and generation-aware checkpoint state shared between the run step
 // list (loop rounds) and GoalCard (ARCH-1). Keeps loop checkpoints live as
-// iterations advance or after an in-place retry, and requests full checkpoint
-// detail ONLY for the `check` and `review_run` outputs those views actually read.
+// iterations advance or after an in-place retry, consumes compact summary fields
+// when provided on checkpoint pages, and requests full checkpoint detail ONLY for
+// `check` and `review_run` rows whose display fields are still missing.
 // Pure; unit-tested in ui/unit/workflowLoopRounds.test.ts.
 import type { WorkflowCheckpoint, WorkflowRun } from '../../lib/api/types';
 import { isCheckOutput } from './goal/goalCheck.ts';
@@ -11,6 +12,12 @@ export interface CheckpointStamp {
   rev: number;
   generation: number;
 }
+
+export type EnrichedCheckpoint = WorkflowCheckpoint & {
+  summary?: Record<string, unknown> | null;
+  check_summary?: Record<string, unknown> | null;
+  review_summary?: Record<string, unknown> | null;
+};
 
 export function checkpointStamp(run: Pick<WorkflowRun, 'id' | 'checkpoint_rev' | 'checkpoint_generation'>): CheckpointStamp {
   return {
@@ -40,12 +47,64 @@ export function needsCheckpointRefresh(
   return false;
 }
 
+function asObj(v: unknown): Record<string, unknown> | null {
+  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+}
+
+/** Promote additive compact check/review summary fields into `cp.output` when
+ *  `cp.output` is absent so GoalCard and loopRounds consume them without extra GETs. */
+export function normalizeCheckpointSummary(cp: WorkflowCheckpoint): WorkflowCheckpoint {
+  if (cp.output != null) return cp;
+  const extra = cp as EnrichedCheckpoint;
+  if (cp.kind === 'check') {
+    const sum = asObj(extra.check_summary) ?? asObj(extra.summary);
+    if (!sum) return cp;
+    const criteria = Array.isArray(sum.criteria) ? sum.criteria : [];
+    const met = typeof sum.met === 'number' ? sum.met : criteria.filter((c) => Boolean((c as { met?: unknown })?.met)).length;
+    const total = typeof sum.total === 'number' ? sum.total : criteria.length;
+    const allMet = typeof sum.all_met === 'boolean' ? sum.all_met : (total > 0 && met >= total);
+    const verdict = typeof sum.verdict === 'string' ? sum.verdict : allMet ? 'achieved' : 'continue';
+    return {
+      ...cp,
+      output: {
+        criteria,
+        all_met: allMet,
+        met,
+        total,
+        progress_pct: typeof sum.progress_pct === 'number' ? sum.progress_pct : (total > 0 ? Math.round((met / total) * 100) : 0),
+        verdict,
+        feedback: typeof sum.feedback === 'string' ? sum.feedback : '',
+        feedback_md: typeof sum.feedback_md === 'string' ? sum.feedback_md : '',
+        repeat_signature: typeof sum.repeat_signature === 'string' ? sum.repeat_signature : '',
+        repeated_failures: typeof sum.repeated_failures === 'number' ? sum.repeated_failures : 0,
+      },
+    };
+  }
+  if (cp.kind === 'review_run') {
+    const sum = asObj(extra.review_summary) ?? asObj(extra.summary);
+    if (!sum) return cp;
+    return { ...cp, output: sum };
+  }
+  return cp;
+}
+
+function hasCompactCheckTotals(output: unknown): boolean {
+  const o = asObj(output);
+  if (!o) return false;
+  return typeof o.met === 'number' && typeof o.total === 'number';
+}
+
 /** Whether a checkpoint row needs its full detail body loaded for StepList or GoalCard.
- *  Only `check` (settled, missing CheckOutput) and `review_run` (missing review_id/score/open)
- *  outputs are used by those views; agent/script/delay/condition bodies are skipped. */
+ *  Only `check` (settled, missing CheckOutput / compact totals) and `review_run`
+ *  (missing review_id/score/open) outputs are used by those views; agent/script/delay/condition
+ *  bodies and rows explicitly marked `has_output === false` are skipped. */
 export function needsCheckpointDetail(cp: WorkflowCheckpoint): boolean {
-  if (cp.kind === 'check') return cp.status === 'success' && !isCheckOutput(cp.output);
-  if (cp.kind === 'review_run') return cp.output == null;
+  if (cp.has_output === false) return false;
+  const normalized = normalizeCheckpointSummary(cp);
+  if (normalized.kind === 'check') {
+    return normalized.status === 'success' && !isCheckOutput(normalized.output) && !hasCompactCheckTotals(normalized.output);
+  }
+  if (normalized.kind === 'review_run') return normalized.output == null;
   return false;
 }
 
@@ -58,7 +117,8 @@ export function mergeCheckpointDetails(
 ): { merged: WorkflowCheckpoint[]; toFetch: WorkflowCheckpoint[] } {
   const merged: WorkflowCheckpoint[] = [];
   const toFetch: WorkflowCheckpoint[] = [];
-  for (const item of items) {
+  for (const rawItem of items) {
+    const item = normalizeCheckpointSummary(rawItem);
     const hit = cached.get(item.node_id);
     if (
       hit &&

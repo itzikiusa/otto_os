@@ -18,7 +18,7 @@ use std::process::Stdio;
 
 use otto_core::{Error, Result};
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 /// Connect-timeout (seconds) handed to `sftp -o ConnectTimeout`.
@@ -311,12 +311,124 @@ impl SftpSession {
     /// [`Self::list`] keeping at most `max` entries; the flag is `true` when
     /// the directory held more (a 100k-entry spool/maildir/`/tmp` would
     /// otherwise ship a multi-MB JSON array the UI can't lay out).
+    ///
+    /// Streams stdout incrementally and stops reading / terminates the `sftp`
+    /// child as soon as `max + 1` entries are observed so oversized directories
+    /// do not allocate full stdout buffers before capping.
     pub async fn list_capped(&self, path: &str, max: usize) -> Result<(Vec<SftpEntry>, bool)> {
         // Listing an explicit directory makes OpenSSH prefix every filename
         // with that path. Enter it first so returned identities are basenames.
         let batch = format!("cd {}\nls -la", quote_path_checked(path)?);
-        let out = self.run(&batch).await?;
-        Ok(parse_longname_listing_capped(&out, max))
+        match tokio::time::timeout(META_TIMEOUT, self.list_capped_inner(&batch, max)).await {
+            Ok(result) => result,
+            Err(_) => {
+                self.reset_master().await;
+                Err(Error::Upstream(format!(
+                    "SFTP operation timed out after {}s — the connection may have dropped \
+                     (sleep or network change); Otto reset it, so retry",
+                    META_TIMEOUT.as_secs()
+                )))
+            }
+        }
+    }
+
+    async fn list_capped_inner(&self, batch: &str, max: usize) -> Result<(Vec<SftpEntry>, bool)> {
+        let mut cmd = Command::new(&self.program);
+        cmd.args(self.base_args())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let child = cmd
+            .spawn()
+            .map_err(|e| Error::Upstream(format!("failed to start sftp: {e}")))?;
+        let mut child_guard = ProbeChild(Some(child));
+        let child = child_guard.0.as_mut().expect("sftp child");
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+
+        let write_stdin = async move {
+            stdin.write_all(batch.as_bytes()).await?;
+            // Trailing newline + EOF so the last command runs and sftp exits.
+            stdin.write_all(b"\n").await?;
+            stdin.shutdown().await?;
+            drop(stdin);
+            Ok::<(), std::io::Error>(())
+        };
+        let read_stdout = stream_listing_stdout(stdout, max);
+        let read_stderr = bounded_stderr_drain(stderr);
+        tokio::pin!(write_stdin);
+        tokio::pin!(read_stdout);
+        tokio::pin!(read_stderr);
+
+        let mut stdin_done = false;
+        let mut stdout_res: Option<std::io::Result<(Vec<SftpEntry>, bool)>> = None;
+        let mut stderr_res: Option<std::io::Result<Vec<u8>>> = None;
+
+        while stdout_res.is_none() || stderr_res.is_none() || !stdin_done {
+            tokio::select! {
+                res = &mut write_stdin, if !stdin_done => {
+                    stdin_done = true;
+                    // BrokenPipe is expected if sftp exited early (e.g. connect failure);
+                    // stderr diagnosis below carries the real reason.
+                    if let Err(e) = res {
+                        if e.kind() != std::io::ErrorKind::BrokenPipe {
+                            return Err(Error::Upstream(format!("sftp stdin write: {e}")));
+                        }
+                    }
+                }
+                res = &mut read_stdout, if stdout_res.is_none() => {
+                    match res {
+                        Ok((entries, true)) => {
+                            let mut child = child_guard.0.take().expect("sftp child");
+                            let _ = child.start_kill();
+                            let _ = child.wait().await;
+                            return Ok((entries, true));
+                        }
+                        other => stdout_res = Some(other),
+                    }
+                }
+                res = &mut read_stderr, if stderr_res.is_none() => {
+                    stderr_res = Some(res);
+                }
+            }
+        }
+
+        let (entries, truncated) = stdout_res
+            .expect("stdout result")
+            .map_err(|e| Error::Upstream(format!("sftp stdout read: {e}")))?;
+        let stderr_bytes = stderr_res
+            .expect("stderr result")
+            .map_err(|e| Error::Upstream(format!("sftp stderr read: {e}")))?;
+        let mut child = child_guard.0.take().expect("sftp child");
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| Error::Upstream(format!("sftp wait: {e}")))?;
+        if status.success() {
+            Ok((entries, truncated))
+        } else {
+            let diagnosis = crate::diagnose::diagnose(&String::from_utf8_lossy(&stderr_bytes));
+            let msg = if diagnosis.is_empty() {
+                format!("sftp exited with {status}")
+            } else {
+                diagnosis.to_string()
+            };
+            Err(Error::Upstream(msg))
+        }
+    }
+
+    /// Check whether a remote path already exists (`file`, `dir`, or `symlink`).
+    /// Returns `Ok(false)` only on an authoritative not-found error; transport,
+    /// auth, and permission errors are propagated.
+    pub async fn exists(&self, path: &str) -> Result<bool> {
+        let batch = file_probe_command(path)?;
+        match self.run(&batch).await {
+            Ok(_) => Ok(true),
+            Err(Error::Upstream(msg)) if is_sftp_not_found(&msg) => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     /// Best-effort exact-file metadata, bounded independently of transfers and
@@ -434,6 +546,18 @@ impl SftpSession {
     /// Remove a remote directory.
     pub async fn rmdir(&self, path: &str) -> Result<()> {
         let batch = format!("rmdir {}", quote_path_checked(path)?);
+        self.run(&batch).await.map(|_| ())
+    }
+
+    /// Atomically publish a staged file at an unused destination. OpenSSH's
+    /// hardlink extension fails if `to` already exists. Unsupported servers
+    /// fail the operation without replacing the destination.
+    pub async fn publish_no_replace(&self, from: &str, to: &str) -> Result<()> {
+        let batch = format!(
+            "ln {} {}",
+            quote_path_checked(from)?,
+            quote_path_checked(to)?
+        );
         self.run(&batch).await.map(|_| ())
     }
 
@@ -607,7 +731,6 @@ impl Drop for ProbeChild {
 async fn bounded_probe_output(
     mut stream: impl tokio::io::AsyncRead + Unpin,
 ) -> std::io::Result<Vec<u8>> {
-    use tokio::io::AsyncReadExt;
     const LIMIT: usize = 32 * 1024;
     let mut output = Vec::new();
     let mut buffer = [0u8; 4096];
@@ -621,6 +744,91 @@ async fn bounded_probe_output(
         }
         output.extend_from_slice(&buffer[..count]);
     }
+}
+
+/// Drain stderr while capping retained bytes so a noisy `sftp` process can
+/// never block on a full pipe or allocate unbounded memory.
+async fn bounded_stderr_drain(
+    mut stream: impl tokio::io::AsyncRead + Unpin,
+) -> std::io::Result<Vec<u8>> {
+    const LIMIT: usize = 64 * 1024;
+    let mut output = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        let count = stream.read(&mut buffer).await?;
+        if count == 0 {
+            return Ok(output);
+        }
+        if output.len() < LIMIT {
+            let take = (LIMIT - output.len()).min(count);
+            output.extend_from_slice(&buffer[..take]);
+        }
+    }
+}
+
+/// Incrementally parse `ls -la` stdout lines, stopping as soon as an entry past
+/// `max` is observed so oversized directories never buffer all stdout.
+async fn stream_listing_stdout(
+    mut stream: impl tokio::io::AsyncRead + Unpin,
+    max: usize,
+) -> std::io::Result<(Vec<SftpEntry>, bool)> {
+    const MAX_LINE_BYTES: usize = 64 * 1024;
+    let mut entries = Vec::new();
+    let mut line_buf = Vec::new();
+    let mut oversized_line = false;
+    let mut read_buf = [0u8; 8192];
+
+    loop {
+        let count = stream.read(&mut read_buf).await?;
+        if count == 0 {
+            if !oversized_line && !line_buf.is_empty() {
+                let raw = String::from_utf8_lossy(&line_buf);
+                let line = raw.strip_suffix('\r').unwrap_or(&raw);
+                if let Some(entry) = parse_longname_line(line) {
+                    if entries.len() >= max {
+                        return Ok((entries, true));
+                    }
+                    entries.push(entry);
+                }
+            }
+            return Ok((entries, false));
+        }
+
+        let mut chunk = &read_buf[..count];
+        while !chunk.is_empty() {
+            if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                if !oversized_line && line_buf.len() + pos <= MAX_LINE_BYTES {
+                    line_buf.extend_from_slice(&chunk[..pos]);
+                    let raw = String::from_utf8_lossy(&line_buf);
+                    let line = raw.strip_suffix('\r').unwrap_or(&raw);
+                    if let Some(entry) = parse_longname_line(line) {
+                        if entries.len() >= max {
+                            return Ok((entries, true));
+                        }
+                        entries.push(entry);
+                    }
+                }
+                line_buf.clear();
+                oversized_line = false;
+                chunk = &chunk[pos + 1..];
+            } else {
+                if !oversized_line {
+                    if line_buf.len() + chunk.len() > MAX_LINE_BYTES {
+                        line_buf.clear();
+                        oversized_line = true;
+                    } else {
+                        line_buf.extend_from_slice(chunk);
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
+fn is_sftp_not_found(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("not found") || lower.contains("no such file")
 }
 
 fn parse_file_size(output: &str, path: &str) -> Option<u64> {
@@ -764,61 +972,65 @@ fn parse_longname_listing(out: &str) -> Vec<SftpEntry> {
     parse_longname_listing_capped(out, usize::MAX).0
 }
 
+fn parse_longname_line(raw: &str) -> Option<SftpEntry> {
+    let trimmed = raw.trim_start();
+    if !looks_like_mode(trimmed) {
+        return None;
+    }
+    // Consume just the eight metadata fields. The separator after the
+    // timestamp is ONE space; everything after it belongs to the filename,
+    // including leading, repeated and trailing spaces. OpenSSH formats its
+    // own long listing and does not add -F indicators or symlink targets.
+    let mut rest = trimmed;
+    let mut fields = Vec::with_capacity(8);
+    for column in 0..8 {
+        let end = rest.find(char::is_whitespace)?;
+        fields.push(&rest[..end]);
+        rest = if column == 7 {
+            &rest[end + 1..]
+        } else {
+            rest[end..].trim_start()
+        };
+    }
+    if fields.len() != 8 || rest.is_empty() {
+        return None;
+    }
+    let perms = fields[0].to_string();
+    let size = fields[4].parse().unwrap_or(0);
+    let mtime = Some(fields[5..8].join(" "));
+    let kind = match perms.as_bytes()[0] {
+        b'd' => "dir",
+        b'l' => "symlink",
+        b'-' => "file",
+        _ => "other",
+    }
+    .to_string();
+    let name = rest.to_string();
+    if name == "." {
+        return None;
+    }
+    Some(SftpEntry {
+        name,
+        kind,
+        size,
+        mtime,
+        perms,
+        symlink_target: None,
+    })
+}
+
 /// Parse at most `max` entries; the flag reports that a further entry existed.
+#[cfg(test)]
 fn parse_longname_listing_capped(out: &str, max: usize) -> (Vec<SftpEntry>, bool) {
     let mut entries = Vec::new();
     for raw in out.lines() {
-        let trimmed = raw.trim_start();
-        if !looks_like_mode(trimmed) {
+        let Some(entry) = parse_longname_line(raw) else {
             continue;
-        }
-        // Consume just the eight metadata fields. The separator after the
-        // timestamp is ONE space; everything after it belongs to the filename,
-        // including leading, repeated and trailing spaces. OpenSSH formats its
-        // own long listing and does not add -F indicators or symlink targets.
-        let mut rest = trimmed;
-        let mut fields = Vec::with_capacity(8);
-        for column in 0..8 {
-            let Some(end) = rest.find(char::is_whitespace) else {
-                break;
-            };
-            fields.push(&rest[..end]);
-            rest = if column == 7 {
-                &rest[end + 1..]
-            } else {
-                rest[end..].trim_start()
-            };
-        }
-        if fields.len() != 8 || rest.is_empty() {
-            continue;
-        }
-        let perms = fields[0].to_string();
-        let size = fields[4].parse().unwrap_or(0);
-        let mtime = Some(fields[5..8].join(" "));
-        let kind = match perms.as_bytes()[0] {
-            b'd' => "dir",
-            b'l' => "symlink",
-            b'-' => "file",
-            _ => "other",
-        }
-        .to_string();
-        let name = rest.to_string();
-        let symlink_target = None;
-
-        if name == "." {
-            continue;
-        }
+        };
         if entries.len() >= max {
             return (entries, true);
         }
-        entries.push(SftpEntry {
-            name,
-            kind,
-            size,
-            mtime,
-            perms,
-            symlink_target,
-        });
+        entries.push(entry);
     }
     (entries, false)
 }
@@ -1356,6 +1568,76 @@ mod file_size_tests {
             assert!(error.contains("output limit"), "{error}");
         }
     }
+    #[tokio::test]
+    async fn list_capped_streams_and_stops_child_at_cap() {
+        let mut session = fixture("");
+        let pid_path = session.ctl_dir.join("list-pid");
+        let quoted = format!("'{}'", pid_path.to_string_lossy().replace('\'', "'\\''"));
+        std::fs::write(
+            &session.program,
+            format!(
+                "#!/usr/bin/env python3\nimport os, sys, time\n\
+                 open({quoted}, 'w').write(str(os.getpid()))\n\
+                 sys.stdin.read()\n\
+                 i = 0\n\
+                 while True:\n    print(f'-rw-r--r-- 1 me staff {{i}} Jun 20 12:00 f{{i}}', flush=True)\n    i += 1\n    if i > 25:\n        time.sleep(0.05)\n"
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&session.program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let started = std::time::Instant::now();
+        let (entries, truncated) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.list_capped("/var/spool/huge", 20),
+        )
+        .await
+        .expect("list_capped must stop without waiting for infinite stdout")
+        .unwrap();
+        assert!(truncated);
+        assert_eq!(entries.len(), 20);
+        assert_eq!(entries[0].name, "f0");
+        assert_eq!(entries[19].name, "f19");
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        let pid = std::fs::read_to_string(&pid_path).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let status = tokio::process::Command::new("kill")
+                    .args(["-0", pid.trim()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await
+                    .unwrap();
+                if !status.success() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // Clean session drop
+        session.probe_timeout = std::time::Duration::from_secs(1);
+    }
+
+    #[tokio::test]
+    async fn exists_reports_present_missing_and_propagates_errors() {
+        let missing = fixture(
+            "sys.stdin.read()\nsys.stderr.write('Can\\'t ls: \"/remote/missing\" not found\\n')\nsys.exit(1)",
+        );
+        assert!(!missing.exists("/remote/missing").await.unwrap());
+
+        let present =
+            fixture("sys.stdin.read()\nprint('-rw-r--r-- 1 1 1 10 Sep 13 10:00 /remote/file')");
+        assert!(present.exists("/remote/file").await.unwrap());
+
+        let denied = fixture(
+            "sys.stdin.read()\nsys.stderr.write('me@h: Permission denied (publickey).\\n')\nsys.exit(255)",
+        );
+        assert!(denied.exists("/remote/file").await.is_err());
+    }
+
     #[tokio::test]
     async fn file_size_timeout_and_cancellation_reap_owned_child() {
         for abort in [false, true] {

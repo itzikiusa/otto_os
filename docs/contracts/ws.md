@@ -268,7 +268,7 @@ while the viewport is scrolled up (a rebuild yanks it to the bottom).
 - **JSON text frames**:
 
 ```json
-{"type":"credit","window":1048576}                  // grant for a client `credit` offer; binary frames after it count against `window`
+{"type":"credit","window":1048576}                  // one grant per socket; subsequent live output bytes count against the window
 {"type":"scrollback","data":"<base64 bytes>","epoch":3}  // response to scrollback request; send BEFORE live bytes resume.
 {"type":"scrollback","epoch":3,"binary":true,"len":1834012}  // binary form (perf 01 N3), only to a client whose `credit`
                                                     // offer carried "binary_snapshots":true and only for a non-empty
@@ -294,15 +294,20 @@ while the viewport is scrolled up (a rebuild yanks it to the bottom).
 {"type":"terminated"}                               // session force-terminated (admin terminate / share-link revoke); socket closes immediately after
 {"type":"error","code":"forbidden","message":"..."}
 {"type":"error","code":"input_failed","message":"..."} // input not delivered: no live process, or the process is not reading
-                                                    // its terminal (not drained in 15 s — already-queued bytes are still
-                                                    // delivered in order). Sent once per failing stretch. Input is never
-                                                    // dropped for volume: past 1 MiB queued per socket the server stops
+                                                    // its terminal (not drained in 15 s). Timeout cancels a write only
+                                                    // before its first chunk starts. A started write drains in order
+                                                    // while the PTY and input authorization remain valid. Sent once per
+                                                    // failing stretch. Past 1 MiB queued per socket the server stops
                                                     // reading client frames until the PTY drains (TCP backpressure), and
                                                     // consecutive queued frames are coalesced into one PTY write.
 {"type":"search_result","query":"foo","matches":[{"line":42,"text":"foo bar baz"},...]}  // up to 200 matches; always valid JSON
                                                     // (text is ANSI-stripped but may contain tabs/C0 bytes, JSON-escaped)
 {"type":"probe_ack","id":7,"echo":{"last_ms":3.2,"avg_ms":4.1,"max_ms":48.0,"samples":120}}  // reply to `probe`; `echo` null with no live PTY
 ```
+
+A viewer acknowledges cumulative live bytes it received under the grant.
+Dropping queued frames superseded by a snapshot returns their bytes to the
+window. The viewer keeps its cumulative acknowledgment counter across snapshots.
 
 #### Latency probe (`probe` / `probe_ack`)
 
@@ -346,9 +351,10 @@ upgrade is refused with 404.
 
 **Auth** (validated BEFORE the upgrade): `Sec-WebSocket-Protocol: otto-bearer,
 <token>` (server echoes `otto-bearer`); `?token=` is refused (401).
-Share-scoped and MCP-only tokens → 403. The caller must hold `Feature::Browser`
-≥ View **and** be the session's owner, a workspace Admin of the tab's workspace,
-or root (anyone else → 404, so a session's existence doesn't leak). Driving
+Share-scoped and MCP-only tokens → 403. Browser origins must match the
+request authority or qualify under Otto's desktop and development origin policy.
+The caller must hold `Feature::Browser` ≥ View, have workspace Viewer access,
+and be the session's owner, a workspace Admin or root. Driving
 (every input/nav/resize/control/dialog frame) additionally needs workspace
 **editor** + `Feature::Browser` ≥ Edit; a watch-only viewer's input frames are
 dropped and one `{"type":"error","code":"forbidden"}` is sent. The grant is
@@ -357,6 +363,10 @@ socket closes with `{"type":"closed","reason":"revoked"}`; a lost Edit only
 narrows to watch-only).
 
 Frames are capped at 256 KiB client → server. At most 8 viewers per session.
+Output writes have a 5-second deadline. Input is limited to 16 queued commands
+per viewer and a shared 2 MiB budget per session. The queue prioritizes
+discrete input over motion and replies with `input_busy` if a discrete command
+cannot be accepted. Unresponsive and non-acknowledging connections are detached.
 
 ### Server → client
 
@@ -383,15 +393,17 @@ viewport CSS px as `x = px * device_width / drawn_width`,
 `y = py * device_height / drawn_height`). **Backpressure:** the client acks
 every frame it has DRAWN with `{"type":"ack","seq":42}`; the daemon keeps at
 most 2 un-acked frames in flight per viewer and otherwise holds only the
-**newest** frame (older ones are dropped, never queued). JPEG quality and frame
-rate adapt to each viewer's ack latency (quality 35–80, every 1st–3rd frame);
-a client that never acks gets one frame and then nothing.
+**newest** frame (older ones are dropped, never queued). The stream adapts JPEG
+quality, resolution and frame rate to viewer progress. A newly attached viewer
+can receive the latest frame without restarting capture. Hidden viewers receive
+no frames, and capture stops when the last visible viewer hides or detaches.
 
 **JSON text frames:**
 
 ```json
 {"type":"state","session":{…BrowserLiveSession…}}           // on attach, and on every change (url/title/loading/history/controller/viewers/state)
 {"type":"cursor","cursor":"pointer"}                          // CSS cursor under the pointer (default|pointer|text|move|grab|grabbing|not-allowed|wait|progress|crosshair|help|col-resize|row-resize|ew-resize|ns-resize|…)
+{"type":"clipboard","text":"selected text"}                   // copy or cut selection, only to the initiating viewer; capped at 100 000 characters
 {"type":"dialog","dialog_type":"alert|confirm|prompt|beforeunload","message":"…","default_prompt":"…","url":"…"}   // a JS dialog is blocking the page; answer with a `dialog` frame (auto-dismissed after 60 s)
 {"type":"blocked","host":"10.0.0.1","reason":"ssrf"}          // a navigation/redirect was refused by the SSRF guard (host only)
 {"type":"popup","url":"https://…"}                            // the page tried to open a new window; the popup is closed — the client may open `url` in a new tab
@@ -409,6 +421,7 @@ a client that never acks gets one frame and then nothing.
 
 ```json
 {"type":"ack","seq":42}
+{"type":"visibility","visible":false}
 {"type":"mouse","action":"move|down|up|wheel","x":412.5,"y":88,"button":"left|middle|right|back|forward|none","buttons":1,"click_count":1,"delta_x":0,"delta_y":120,"modifiers":0}
 {"type":"key","action":"down|up","key":"a","code":"KeyA","text":"a","key_code":65,"location":0,"repeat":false,"modifiers":0}
 {"type":"text","text":"日本"}                                    // committed IME / insertText
@@ -553,12 +566,13 @@ Query: `?fps=1..10` (default `2`), `?format=png|jpeg` (default `png`).
   - `{"type":"hello","device":SimDevice,"fps":2,"can_drive":true}`
   - `{"type":"state","device":SimDevice}`
   - `{"type":"error","code":"...","message":"..."}`
+  - `{"type":"warning","code":"busy","message":"Input queue is full. Try the action again."}` is transient. The next drive action can still be accepted.
   - `{"type":"closed","reason":"revoked"}`
 - **Server → Client (binary frames)**: identical envelope to `/ws/browser/{tab_id}/live`:
   `[version: u8 = 1][header_len: u32 BE][UTF-8 JSON SimFrameHeader][image bytes]`
   where `SimFrameHeader` is `{"seq":u64,"mime":"image/png","width":u32,"height":u32,"orientation":"portrait"|"landscape"|...,"timestamp_ms":i64}`.
 - **Client → Server (text JSON, max 64 KiB)**:
-  - Viewer controls: `ack { seq }`, `set_fps { fps }`, `pause`, `resume`, `snapshot`.
+  - Viewer controls: `ack { seq }`, `set_fps { fps }`, `pause`, `resume`, `snapshot`. A snapshot requests a fresh capture even while paused and follows the normal frame credit window.
   - Drive actions (require `Browser:Edit`): `tap`, `swipe`, `text`, `key_event` (Android: `HOME`, `BACK`, `APP_SWITCH`, `ENTER`, `DEL`, `FORWARD_DEL`, `TAB`, `SPACE`, `ESCAPE`, `POWER`, `MENU`, `VOLUME_*`, `DPAD_*`, `CAMERA`, `SEARCH`, `MEDIA_PLAY_PAUSE`, `WAKEUP`, `SLEEP`, or `0..=320`; iOS with `idb`: `HOME`, `LOCK`/`POWER`, `SIRI`, `APPLE_PAY`), `open_url`, `orientation`, `appearance`.
 
 ## 1e. Mobile Simulators logs — `WS /ws/simulators/{id}/logs`
@@ -1791,7 +1805,7 @@ published on the streaming path, never through the internal bus.
   `RuntimeSnapshot.mcp_servers`), `command_output.delta {item_id, chunk}`,
   `turn.terminal {turn_id, status: completed|interrupted|cancelled|failed,
   failure?, reason?}` (`reason: "stalled"` = the stall watchdog stopped it),
-  `session.closed {}` (thread closed and moved to History), and
+  `session.closed {}` (thread closed and moved to History, including automatic close of a cold session), and
   `session.deleted {}` (thread permanently deleted).
   Entities are sent WHOLE (replace by id); `turn_item.type` ∈ `user_message |
   assistant_message | reasoning | todo_list | file_change |

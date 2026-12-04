@@ -11,7 +11,7 @@ use otto_core::{Error, Result};
 use crate::types::{IdeReplaceReq, IdeReplaceResp, IdeSearchReq, IdeSearchResp};
 
 use super::super::search::{
-    build_matcher, collect_local_files_multi, replace_local_sync, replace_remote_ssh,
+    build_matcher, collect_local_files_multi_cancellable, replace_local_sync, replace_remote_ssh,
     search_local_sync_cancellable, search_remote_ssh,
 };
 use super::super::{
@@ -32,8 +32,23 @@ impl TargetManager {
                 let root_clone = root.clone();
                 let extra_clone = additional_roots.clone();
                 let restricted = !*is_root_user;
+                let cancel = Arc::new(AtomicBool::new(false));
+                struct CancelOnDrop(Arc<AtomicBool>);
+                impl Drop for CancelOnDrop {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Relaxed);
+                    }
+                }
+                let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
                 tokio::task::spawn_blocking(move || {
-                    collect_local_files_multi(&root_clone, &extra_clone, restricted, None, cap)
+                    collect_local_files_multi_cancellable(
+                        &root_clone,
+                        &extra_clone,
+                        restricted,
+                        None,
+                        cap,
+                        Some(&cancel),
+                    )
                 })
                 .await
                 .map_err(|e| Error::Internal(format!("list_files join: {e}")))?

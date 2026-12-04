@@ -128,5 +128,8 @@ export async function stopFamily(id: string, background = false): Promise<void> 
   }
 }
 
-/** The composer's Stop. */
-export const interruptTurn = (id: string): Promise<void> => stopFamily(id);
+/** Stop only this thread's current turn (never interrupts independent subagents). */
+export async function interruptTurn(id: string): Promise<void> {
+  await runtimeThreads.interrupt(id);
+  await runtimeThreads.loadOne(id).catch(() => {});
+}

@@ -81,11 +81,11 @@ class ThreadMeta {
         // Ended in front of the person: seen (after the row took the outcome).
         if (focused() === ev.session_id) setTimeout(() => this.markSeen(ev.session_id), 0);
       } else if (ev.type === 'provider_session.updated') {
-        const row = runtimeThreads.byId[ev.session_id];
+        const row = runtimeThreads.get(ev.session_id);
         if (!row) return;
         const meta: Record<string, unknown> = { ...(row.meta ?? {}) };
         for (const k of [...THREAD_KEYS, 'resume_at']) delete meta[k]; // resume_at: "Resume at reset"
-        runtimeThreads.byId[ev.session_id] = { ...row, meta: { ...meta, ...(ev.provider_session.thread ?? {}) } };
+        runtimeThreads.patchMeta(ev.session_id, { ...meta, ...(ev.provider_session.thread ?? {}) });
       }
     });
     return () => {
@@ -145,8 +145,7 @@ class ThreadMeta {
     try {
       if (runtimeThreads.get(id)) {
         const r = await api.patch<RuntimeSession>(`/runtime-sessions/${encodeURIComponent(id)}`, { meta: patch });
-        const row = runtimeThreads.byId[id];
-        if (row) runtimeThreads.byId[id] = { ...row, meta: r.meta ?? null };
+        runtimeThreads.patchMeta(id, r.meta ?? null);
       } else {
         await ws.updateSessionMeta(id, { ...patch });
       }

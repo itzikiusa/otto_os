@@ -21,26 +21,36 @@ import type {
 } from '../src/lib/api/types/containers.ts';
 import {
   SECRET_MASK,
+  applyPullStreamEvent,
   buildOfflineDetail,
+  clampLogLineText,
   composeProjectOf,
+  computeStackStats,
+  containerActionConfirm,
   containerHealthInfo,
   containerStateInfo,
   dedupePorts,
   displayEnvEntry,
+  enforceLogRetentionBudget,
   engineKindLabel,
   extractIncrementalLogLines,
   filterContainers,
   filterImages,
+  filterIndexedContainers,
   filterLogLines,
   filterNetworks,
   filterVolumes,
+  flattenContainerGroups,
   formatLogsForCopy,
   formatPortMapping,
   formatPortsSummary,
   groupContainersByProject,
   imageDisplayName,
+  imageUsageState,
+  indexContainers,
   lastLogSinceSeconds,
   maskEnvValue,
+  paginateItems,
   parseCommandArgs,
   parseCommandArgsResult,
   parseEnvLines,
@@ -48,6 +58,9 @@ import {
   pickInitialContainer,
   portUrl,
   runtimeStateInfo,
+  stackActionConfirm,
+  volumeUsageState,
+  type ImagePullJob,
 } from '../src/modules/containers/containers-util.ts';
 import { buildContainerCommands } from '../src/lib/uiCommands/containers.ts';
 
@@ -490,9 +503,14 @@ describe('ContainersController behavioral flows', () => {
     }
   }
 
-  function loadController(apiOverrides: Record<string, unknown> = {}) {
+  function loadController(
+    apiOverrides: Record<string, unknown> = {},
+    clientOverrides: Record<string, unknown> = {},
+    confirmImpl?: (body: string, opts: unknown) => Promise<boolean>,
+  ) {
     const remembered = new Map<string, string>();
     const toastCalls: string[] = [];
+    const confirmCalls: Array<{ body: string; opts: unknown }> = [];
     const mod = loadSource(
       new URL('../src/modules/containers/containersStore.svelte.ts', import.meta.url),
       {
@@ -525,13 +543,27 @@ describe('ContainersController behavioral flows', () => {
             ...apiOverrides,
           },
         },
-        '../../lib/api/client': { ApiError: FakeApiError },
-        '../../lib/confirm.svelte': { confirmer: { ask: async () => true, promptText: async () => null } },
+        '../../lib/api/client': {
+          ApiError: FakeApiError,
+          isAbortError: (e: unknown) => e instanceof Error && e.name === 'AbortError',
+          postNdjsonStream: async () => {},
+          ...clientOverrides,
+        },
+        '../../lib/confirm.svelte': {
+          confirmer: {
+            ask: async (body: string, opts: unknown) => {
+              confirmCalls.push({ body, opts });
+              return confirmImpl ? confirmImpl(body, opts) : true;
+            },
+            promptText: async () => null,
+          },
+        },
         '../../lib/toast.svelte': {
           toasts: {
             success: (t: string) => toastCalls.push(`ok:${t}`),
             info: (t: string) => toastCalls.push(`info:${t}`),
             warn: (t: string) => toastCalls.push(`warn:${t}`),
+            error: (t: string) => toastCalls.push(`err:${t}`),
           },
         },
         '../../lib/toastError': { toastError: (t: string) => toastCalls.push(`err:${t}`) },
@@ -544,7 +576,7 @@ describe('ContainersController behavioral flows', () => {
       {},
       { relative: true },
     );
-    return { ctrl: new mod.ContainersController(), remembered, toastCalls };
+    return { ctrl: new mod.ContainersController(), remembered, toastCalls, confirmCalls };
   }
 
   it('loads status/containers, picks running container initially, and ignores stale boot responses', async () => {
@@ -611,13 +643,115 @@ describe('ContainersController behavioral flows', () => {
     assert.ok(ctrl.containersError?.includes('socket closed'));
     assert.equal(ctrl.containersLoading, false);
   });
+
+  it('refreshes active inventory concurrently without waiting for status/contexts/runtime when connected', async () => {
+    const statusGate = deferred<ContainersStatusResp>();
+    let listCalls = 0;
+    let statusCalls = 0;
+    const { ctrl } = loadController({
+      status: () => {
+        statusCalls += 1;
+        if (statusCalls === 1) {
+          return Promise.resolve({
+            available: true,
+            active_context: 'kiri',
+            socket_path: '/tmp/kiri.sock',
+            engine_kind: 'kiri',
+            containers_running: 1,
+            containers_paused: 0,
+            containers_stopped: 0,
+            images_count: 1,
+            docker_cli_available: true,
+          });
+        }
+        return statusGate.promise;
+      },
+      list: async () => {
+        listCalls += 1;
+        return { containers: [makeContainer({ id: 'c1', name: 'api' })], stacks: [] };
+      },
+    });
+
+    await ctrl.refreshActiveTab();
+    assert.equal(listCalls, 1);
+
+    // Second refresh when already connected must start list immediately while status is still pending.
+    const pendingRefresh = ctrl.refreshActiveTab();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(listCalls, 2);
+
+    statusGate.resolve({
+      available: true,
+      active_context: 'kiri',
+      socket_path: '/tmp/kiri.sock',
+      engine_kind: 'kiri',
+      containers_running: 1,
+      containers_paused: 0,
+      containers_stopped: 0,
+      images_count: 1,
+      docker_cli_available: true,
+    });
+    await pendingRefresh;
+  });
+
+  it('confirms stop/restart/stack-restart and refreshes after partial system prune failures', async () => {
+    let stopCalls = 0;
+    let listCalls = 0;
+    const { ctrl, toastCalls, confirmCalls } = loadController(
+      {
+        stop: async () => {
+          stopCalls += 1;
+        },
+        list: async () => {
+          listCalls += 1;
+          return {
+            containers: [
+              makeContainer({ id: 'c1', name: 'web', state: 'running', compose_project: 'shop' }),
+              makeContainer({ id: 'c2', name: 'worker', state: 'exited', compose_project: 'shop' }),
+            ],
+            stacks: [],
+          };
+        },
+        systemPrune: async () => ({
+          containers_deleted: ['old-1'],
+          images_deleted: [],
+          networks_deleted: ['stale'],
+          volumes_deleted: [],
+          space_reclaimed_bytes: 2048,
+          errors: [{ phase: 'images', error: 'disk busy' }],
+        }),
+      },
+      {},
+      async (body) => !body.includes('Stop container'),
+    );
+
+    await ctrl.refreshActiveTab();
+    // Declined stop confirmation must NOT dispatch stop.
+    await ctrl.handleContainerAction(ctrl.containers[0], 'stop');
+    assert.equal(stopCalls, 0);
+    assert.ok(confirmCalls.some((c) => c.body.includes('Stop container “web”')));
+
+    // Partial system prune reports warning AND refreshes active inventory.
+    const beforePruneLists = listCalls;
+    await ctrl.handleSystemPrune();
+    assert.ok(toastCalls.some((t) => t.startsWith('warn:System prune partially completed')));
+    assert.ok(listCalls > beforePruneLists);
+  });
 });
 
-describe('ContainerTerminalTab openShell race across container switches', () => {
-  it('discards stale exec session when containerId switches while openShell is in flight', async () => {
+describe('ContainerTerminalTab openShell race and closeShell teardown recovery', () => {
+  it('discards stale exec session when containerId switches and keeps sessionId on failed closeShell for retry', async () => {
     const execA = deferred<{ id: string }>();
     const execB = deferred<{ id: string }>();
     const deletedSessions: string[] = [];
+    let failNextDelete = false;
+    class FakeApiError extends Error {
+      status: number;
+      constructor(status: number, message: string) {
+        super(message);
+        this.status = status;
+      }
+    }
 
     const state = componentFunctions(
       new URL('../src/modules/containers/ContainerTerminalTab.svelte', import.meta.url),
@@ -628,9 +762,12 @@ describe('ContainerTerminalTab openShell race across container switches', () => 
         sessionId: null as string | null,
         status: null as string | null,
         opening: false,
+        closing: false,
         error: '',
+        closeError: '',
         customCommand: '',
         openSeq: 0,
+        ApiError: FakeApiError,
         ws: { currentId: 'ws-1' },
         NO_WORKSPACE: 'No workspace selected',
         parseCommandArgs,
@@ -641,6 +778,10 @@ describe('ContainerTerminalTab openShell race across container switches', () => 
         api: {
           del: async (path: string) => {
             deletedSessions.push(path);
+            if (failNextDelete) {
+              failNextDelete = false;
+              throw new Error('daemon timeout');
+            }
           },
         },
       },
@@ -668,10 +809,22 @@ describe('ContainerTerminalTab openShell race across container switches', () => 
     await openB;
     assert.equal(state.sessionId, 'sess-B');
     assert.equal(state.opening, false);
+
+    // Failed explicit closeShell keeps sessionId intact and surfaces closeError for retry.
+    failNextDelete = true;
+    assert.equal(await state.closeShell(), false);
+    assert.equal(state.sessionId, 'sess-B');
+    assert.equal(state.closing, false);
+    assert.match(state.closeError, /daemon timeout/);
+
+    // Retrying closeShell succeeds and clears sessionId + error.
+    assert.equal(await state.closeShell(), true);
+    assert.equal(state.sessionId, null);
+    assert.equal(state.closeError, '');
   });
 });
 
-describe('ContainerDetail toggleSecret across container switches', () => {
+describe('ContainerDetail single-key secret reveal and discard', () => {
   function makeDetail(id: string, secretValue: string, masked: boolean): ContainerDetail {
     return {
       id,
@@ -694,33 +847,37 @@ describe('ContainerDetail toggleSecret across container switches', () => {
       working_dir: '/',
       hostname: id,
       ports: [],
-      env: [{ key: 'DB_PASSWORD', value: secretValue, secret: true, masked }],
+      env: [
+        { key: 'DB_PASSWORD', value: secretValue, secret: true, masked },
+        { key: 'OTHER_SECRET', value: SECRET_MASK, secret: true, masked: true },
+      ],
       mounts: [],
       networks: [],
       labels: {},
     };
   }
 
-  it('calls revealSecrets and ignores stale response after switching containers', async () => {
+  it('requests a single key, never stores plaintext on detail, ignores stale switches, and discards on hide', async () => {
     const revealA = deferred<ContainerDetail>();
     const revealB = deferred<ContainerDetail>();
-    const revealCalls: string[] = [];
+    const revealCalls: Array<{ path: string; body: unknown }> = [];
 
     const state = componentFunctions(
       new URL('../src/modules/containers/ContainerDetail.svelte', import.meta.url),
-      ['toggleSecret'],
+      ['clearRevealTimer', 'clearRevealedSecrets', 'toggleSecret'],
       {
+        SECRET_REVEAL_TTL_MS: 60_000,
         container: makeContainer({ id: 'container-A', name: 'a' }),
         detail: makeDetail('container-A', SECRET_MASK, true),
-        secretsLoaded: false,
         revealingSecret: false,
-        revealedKeys: new Set<string>(),
+        revealedValues: new Map<string, string>(),
+        revealTimers: new Map<string, ReturnType<typeof setTimeout>>(),
         loadSeq: 1,
         toastError: () => {},
-        containersApi: {
-          revealSecrets: (id: string) => {
-            revealCalls.push(id);
-            return id === 'container-A' ? revealA.promise : revealB.promise;
+        api: {
+          post: (path: string, body: unknown) => {
+            revealCalls.push({ path, body });
+            return path.includes('container-A') ? revealA.promise : revealB.promise;
           },
         },
       },
@@ -728,29 +885,34 @@ describe('ContainerDetail toggleSecret across container switches', () => {
 
     const pendingA = state.toggleSecret('DB_PASSWORD');
     assert.equal(state.revealingSecret, true);
-    assert.deepEqual(revealCalls, ['container-A']);
+    assert.equal(revealCalls.length, 1);
+    assert.equal(revealCalls[0].path, '/containers/container-A/secrets/reveal');
+    assert.equal((revealCalls[0].body as { key: string }).key, 'DB_PASSWORD');
 
     // Switch to Container B before revealA completes.
     state.container = makeContainer({ id: 'container-B', name: 'b' });
     state.detail = makeDetail('container-B', SECRET_MASK, true);
-    state.secretsLoaded = false;
-    state.revealedKeys = new Set<string>();
+    state.clearRevealedSecrets();
     state.loadSeq += 1;
 
     revealA.resolve(makeDetail('container-A', 'secret-A', false));
     await pendingA;
     assert.equal(state.detail.id, 'container-B');
-    assert.equal(state.secretsLoaded, false);
-    assert.equal(state.revealedKeys.has('DB_PASSWORD'), false);
+    assert.equal(state.revealedValues.size, 0);
 
-    // Now reveal on Container B cleanly.
+    // Reveal DB_PASSWORD on Container B: detail stays masked, ONLY DB_PASSWORD is held in revealedValues.
     const pendingB = state.toggleSecret('DB_PASSWORD');
     revealB.resolve(makeDetail('container-B', 'secret-B', false));
     await pendingB;
-    assert.equal(state.detail.env[0].value, 'secret-B');
-    assert.equal(state.secretsLoaded, true);
-    assert.equal(state.revealedKeys.has('DB_PASSWORD'), true);
+    assert.equal(state.detail.env[0].value, SECRET_MASK);
+    assert.equal(state.revealedValues.get('DB_PASSWORD'), 'secret-B');
+    assert.equal(state.revealedValues.has('OTHER_SECRET'), false);
     assert.equal(state.revealingSecret, false);
+
+    // Toggling off immediately discards plaintext from browser state.
+    await state.toggleSecret('DB_PASSWORD');
+    assert.equal(state.revealedValues.size, 0);
+    state.clearRevealedSecrets();
   });
 });
 
@@ -875,5 +1037,138 @@ describe('RunContainerModal initialImage seeding and clearing', () => {
     const sameSecLine = { stream: 'stdout', timestamp: '2026-01-01T00:00:02.900000000Z', text: 'line-3b' };
     const sameSecOverlap = extractIncrementalLogLines(existing, [existing[2], sameSecLine], sinceSec!, 2, true);
     assert.deepEqual(sameSecOverlap, { added: [sameSecLine], gap: false });
+  });
+});
+
+describe('containers perf, retention, full-stack scope, and usage-unknown helpers', () => {
+  it('preserves full-stack counts under filters and flattens open stacks for virtualization', () => {
+    const all: ContainerSummary[] = [
+      makeContainer({ id: '1', name: 'app-web', state: 'running', compose_project: 'app' }),
+      makeContainer({ id: '2', name: 'app-worker', state: 'exited', compose_project: 'app' }),
+      makeContainer({ id: '3', name: 'app-db', state: 'running', compose_project: 'app' }),
+    ];
+    const indexed = indexContainers(all);
+    const fullStats = computeStackStats(all);
+    assert.deepEqual(fullStats.get('app'), { running: 2, total: 3 });
+
+    // Filter to running only: filtered group has 2/2, but full stack is 2/3 so Start remains enabled.
+    const filtered = filterIndexedContainers(indexed, '', 'running').map((i) => i.container);
+    const groups = groupContainersByProject(filtered);
+    const flat = flattenContainerGroups(groups, {}, fullStats);
+    assert.equal(flat.length, 3); // 1 group header + 2 running rows
+    assert.equal(flat[0].kind, 'group');
+    if (flat[0].kind === 'group') {
+      assert.equal(flat[0].group.totalCount, 2);
+      assert.equal(flat[0].fullRunning, 2);
+      assert.equal(flat[0].fullTotal, 3);
+      assert.equal(flat[0].isFiltered, true);
+    }
+
+    // Collapsing hides child rows from flattened virtual list.
+    const folded = flattenContainerGroups(groups, { 'stack:app': true }, fullStats);
+    assert.equal(folded.length, 1);
+  });
+
+  it('enforces per-line and total retained byte budgets and matches large near-identical bursts in linear time', () => {
+    const clamped = clampLogLineText('x'.repeat(20_000), 100);
+    assert.equal(clamped.clamped, true);
+    assert.ok(clamped.text.length < 130);
+
+    const bigLines = Array.from({ length: 20 }, (_, i) => ({
+      stream: 'stdout',
+      timestamp: `2026-01-01T00:00:${String(i).padStart(2, '0')}.000Z`,
+      text: `row-${i}-${'a'.repeat(500)}`,
+    }));
+    const bounded = enforceLogRetentionBudget(bigLines, 5000, 4096);
+    assert.equal(bounded.trimmedByBytes, true);
+    assert.ok(bounded.lines.length < bigLines.length);
+    assert.ok(bounded.lines.at(-1)?.text.startsWith('row-19-'));
+
+    // Adversarial near-matching 3,000-line burst: linear KMP completes swiftly and matches exact suffix.
+    const ts = '2026-01-01T00:00:05.000000000Z';
+    const sinceSec = Math.floor(Date.parse(ts) / 1000);
+    const existing = Array.from({ length: 3000 }, () => ({ stream: 'stdout', timestamp: ts, text: 'repeat' }));
+    existing[2999] = { stream: 'stdout', timestamp: ts, text: 'marker' };
+    const incoming = [
+      ...existing.slice(1500),
+      { stream: 'stdout', timestamp: '2026-01-01T00:00:06.000000000Z', text: 'fresh' },
+    ];
+    const t0 = performance.now();
+    const res = extractIncrementalLogLines(existing, incoming, sinceSec, 5000, false);
+    const elapsedMs = performance.now() - t0;
+    assert.equal(res.gap, false);
+    assert.equal(res.added.length, 1);
+    assert.equal(res.added[0].text, 'fresh');
+    assert.ok(elapsedMs < 500, `expected linear overlap matching, took ${elapsedMs.toFixed(1)}ms`);
+  });
+
+  it('paginates resource tables cleanly, distinguishes unknown usage, and updates pull progress', () => {
+    const page2 = paginateItems(Array.from({ length: 120 }, (_, i) => i), 2, 50);
+    assert.equal(page2.page, 2);
+    assert.equal(page2.pageCount, 3);
+    assert.equal(page2.start, 51);
+    assert.equal(page2.end, 100);
+    assert.equal(page2.items.length, 50);
+    assert.equal(paginateItems([1, 2], 9, 50).page, 1);
+
+    const unknownVol: VolumeSummary & { usage_unknown?: boolean } = {
+      name: 'mystery',
+      driver: 'local',
+      mountpoint: '/data',
+      scope: 'local',
+      labels: {},
+      in_use: false,
+      usage_unknown: true,
+    };
+    assert.equal(volumeUsageState(unknownVol), 'unknown');
+    assert.equal(filterVolumes([unknownVol], '', true).length, 0);
+
+    const unknownImg: ImageSummary & { usage_unknown?: boolean } = {
+      id: 'sha256:u1',
+      short_id: 'u1',
+      repo_tags: ['app:1'],
+      repo_digests: [],
+      created: 1,
+      size_bytes: 100,
+      containers: -1,
+      dangling: false,
+      in_use: false,
+      usage_unknown: true,
+    };
+    assert.equal(imageUsageState(unknownImg), 'unknown');
+
+    assert.ok(containerActionConfirm({ name: 'api', state: 'running' }, 'stop', 'Kiri')?.danger);
+    assert.ok(containerActionConfirm({ name: 'api', state: 'running' }, 'restart', 'Kiri')?.danger);
+    assert.match(
+      stackActionConfirm('shop', 'restart', 'Kiri', { running: 2, total: 4 })?.body ?? '',
+      /4 containers \(2 running\)/,
+    );
+
+    let job: ImagePullJob = {
+      reference: 'alpine:3.20',
+      status: 'running',
+      summary: 'Connecting…',
+      layers: {},
+      digest: null,
+      error: null,
+      events: [],
+    };
+    job = applyPullStreamEvent(job, {
+      phase: 'progress',
+      reference: 'alpine:3.20',
+      id: 'abc123',
+      status: 'Downloading',
+      current: 50,
+      total: 100,
+    });
+    assert.equal(job.layers['abc123'].status, 'Downloading');
+    const done = applyPullStreamEvent(job, {
+      phase: 'done',
+      reference: 'alpine:3.20',
+      status: 'Pulled',
+      digest: 'sha256:deadbeef',
+    });
+    assert.equal(done.status, 'done');
+    assert.equal(done.digest, 'sha256:deadbeef');
   });
 });

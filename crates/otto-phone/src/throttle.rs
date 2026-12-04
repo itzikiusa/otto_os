@@ -39,11 +39,16 @@ impl Throttle {
 
     /// Count one request; `false` = refuse it (429).
     pub fn allow(&self, ip: IpAddr) -> bool {
+        self.check(ip).is_ok()
+    }
+
+    /// Count one request, returning the remaining window wait seconds on 429.
+    pub fn check(&self, ip: IpAddr) -> Result<(), u64> {
         let mut slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
         if slots.len() >= MAX_KEYS && !slots.contains_key(&ip) {
             slots.retain(|_, s| s.start.is_some_and(|t| t.elapsed() < WINDOW));
             if slots.len() >= MAX_KEYS {
-                return false;
+                return Err(WINDOW.as_secs());
             }
         }
         let s = slots.entry(ip).or_default();
@@ -54,10 +59,15 @@ impl Throttle {
             };
         }
         if s.failures >= CLAIM_FAILURES || s.requests >= REQUESTS_PER_WINDOW {
-            return false;
+            let remaining = s
+                .start
+                .map(|t| WINDOW.saturating_sub(t.elapsed()).as_secs())
+                .unwrap_or(WINDOW.as_secs())
+                .max(1);
+            return Err(remaining);
         }
         s.requests += 1;
-        true
+        Ok(())
     }
 
     /// Record a bad code from `ip`.
@@ -81,6 +91,8 @@ mod tests {
             t.fail(a);
         }
         assert!(!t.allow(a));
+        let wait = t.check(a).unwrap_err();
+        assert!((1..=WINDOW.as_secs()).contains(&wait));
         assert!(t.allow(b));
     }
 

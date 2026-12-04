@@ -758,7 +758,17 @@ pub struct IdeRunState {
     pub duration_ms: Option<u64>,
     #[serde(default)]
     pub output_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_from_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub output_delta: bool,
     pub output: Vec<String>,
+    #[serde(default)]
+    pub tests_seq: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tests_delta: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tests_omitted: bool,
     pub tests: Vec<IdeTestCaseResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage_pct: Option<f64>,
@@ -806,7 +816,18 @@ pub struct IdeTestSession {
     pub started_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    #[serde(default)]
     pub tests: Vec<IdeTestCaseResult>,
+    #[serde(default)]
+    pub total_tests: usize,
+    #[serde(default)]
+    pub passed_count: usize,
+    #[serde(default)]
+    pub failed_count: usize,
+    #[serde(default)]
+    pub skipped_count: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub details_omitted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

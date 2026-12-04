@@ -21,6 +21,38 @@ export interface AllHistoryRow extends DbHistoryEntry {
   connName: string;
 }
 
+export interface AllHistoryCursor {
+  before_created_at: string;
+  before_id: string;
+}
+
+export interface AllHistoryPageResp {
+  items: AllHistoryRow[];
+  connections: { id: string; name: string }[];
+  next_cursor: AllHistoryCursor | null;
+  skipped: number;
+}
+
+export function buildAllHistoryPath(opts: {
+  connectionIds: readonly string[];
+  connId?: string;
+  search?: string;
+  cursor?: AllHistoryCursor | null;
+  limit?: number;
+}): string {
+  const params = new URLSearchParams();
+  if (opts.connId) params.set('connection_id', opts.connId);
+  else if (opts.connectionIds.length > 0) params.set('connection_ids', opts.connectionIds.join(','));
+  const q = opts.search?.trim();
+  if (q) params.set('search', q);
+  if (opts.cursor) {
+    params.set('before_created_at', opts.cursor.before_created_at);
+    params.set('before_id', opts.cursor.before_id);
+  }
+  params.set('limit', String(opts.limit ?? ALL_HISTORY_PER_CONN));
+  return `/db/history?${params.toString()}`;
+}
+
 /** The connections to read: most recently opened first (never-opened last,
  *  by name), capped. */
 export function historyConnections<C extends ConnLike>(conns: readonly C[], max = ALL_HISTORY_CONNECTIONS): C[] {

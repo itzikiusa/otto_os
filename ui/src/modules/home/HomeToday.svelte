@@ -23,6 +23,8 @@
   import { now, rel } from '../../lib/stores/now.svelte';
   import { today, type TodayRow } from './today.svelte';
 
+  let { paused = false }: { paused?: boolean } = $props();
+
   const ROWS = 5;
   let expanded = $state<Record<string, boolean>>({});
 
@@ -32,6 +34,7 @@
   // its load AFTER the requests went out — and started a new one: three
   // full Today loads before Home's first paint.
   $effect(() => {
+    if (paused) return;
     untrack(() => today.start());
     return () => today.stop();
   });
@@ -42,7 +45,7 @@
   let seenWs: string | undefined;
   $effect(() => {
     const key = ws.listSettled ? `ws:${ws.currentId}` : 'pending';
-    if (seenWs !== undefined && key !== seenWs) today.refresh();
+    if (!paused && seenWs !== undefined && key !== seenWs) today.refresh();
     seenWs = key;
   });
 

@@ -67,6 +67,7 @@ describe('JenkinsConsole controller capture during build launch', () => {
       new URL('../src/modules/ci/jenkins/JenkinsConsole.svelte', import.meta.url),
       ['confirmBuild', 'follow'],
       {
+        mounted: true,
         ctrl: { id: 'ctrl-A', name: 'Alpha', environment: 'dev' },
         selected: 'team/app',
         jobView: { parameters: [] },
@@ -74,7 +75,17 @@ describe('JenkinsConsole controller capture during build launch', () => {
         paramsError: '',
         paramsOpen: true,
         queued: null,
+        popAnchor: null,
+        queuePoller: null,
         jobLabel: (full: string) => full,
+        isProdEnv: (env: string) => env === 'prod',
+        isCtrl: (id: string) => () => state.mounted && state.ctrl.id === id,
+        statusStore: { load: async () => {} },
+        stopQueueFollow: () => {},
+        startQueueFollow: (controllerId: string) => {
+          queuePolledOn.push(controllerId);
+          return { stop() {} };
+        },
         confirmProd: async () => true,
         jenkinsApi: {
           startBuild: (controllerId: string) => {
@@ -87,7 +98,9 @@ describe('JenkinsConsole controller capture during build launch', () => {
           },
         },
         toasts: { success: () => {}, info: () => {} },
-        toastError: () => {},
+        toastError: (msg: string, e: unknown) => {
+          assert.fail(`unexpected toastError(${msg}): ${String(e)}`);
+        },
         loadErrorText: (e: unknown) => String(e),
         loadStatus: async () => {},
         loadJobBuilds: async () => {},

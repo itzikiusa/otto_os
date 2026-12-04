@@ -1,18 +1,21 @@
 <script lang="ts">
   // The Runs tab's foot (goal.md §5.2): "Older goal loops (n)", only when the
-  // workspace has loops from before goals were folded into Workflows.
-  import { api } from '../../../lib/api/client';
-  import type { GoalLoop } from '../../../lib/api/types';
+  // workspace has loops from before goals were folded into Workflows. No loop
+  // is made any more, so the shared list is read once per workspace (the
+  // Older goal loops page reuses it) instead of on every Workflows visit. The
+  // store loads on demand, off the Workflows first paint.
   import { router } from '../../../lib/router.svelte';
 
+  type LoopsStore = (typeof import('../../../lib/stores/loops.svelte'))['loops'];
+  let loops = $state.raw<LoopsStore | null>(null);
+  void import('../../../lib/stores/loops.svelte').then((m) => (loops = m.loops));
+
   let { workspaceId }: { workspaceId: string } = $props();
-  let count = $state(0);
 
   $effect(() => {
-    const w = workspaceId;
-    count = 0;
-    api.get<GoalLoop[]>(`/workspaces/${encodeURIComponent(w)}/goal-loops`).then((rows) => { if (w === workspaceId) count = rows.length; }, () => {});
+    if (loops && loops.listWs !== workspaceId) void loops.loadList(workspaceId);
   });
+  const count = $derived(loops?.listWs === workspaceId ? loops.list.length : 0);
 </script>
 
 {#if count > 0}

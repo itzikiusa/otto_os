@@ -5,6 +5,7 @@
   import { untrack } from 'svelte';
   import { personalAgentsApi } from '../../lib/api/personalAgents';
   import { confirmer } from '../../lib/confirm.svelte';
+  import { guardUnsaved } from '../../lib/leaveGuard';
   import { toasts } from '../../lib/toast.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import Icon from '../../lib/components/Icon.svelte';
@@ -38,7 +39,10 @@
   let error = $state<string | null>(null);
   let loading = $state(true);
   let filter = $state<PersonalAgentMemorySource | 'all'>('all');
-  let editingLine = $state<number | null>(null);
+  /** The item being edited, by identity (line + raw): a reload that moves
+   *  lines never hands the draft to a different item. */
+  let editingKey = $state<string | null>(null);
+  const keyOf = (i: PersonalAgentMemoryItem): string => `${i.line}:${i.raw}`;
   let draft = $state('');
   let busy = $state(false);
 
@@ -68,7 +72,7 @@
       if (dataFor !== id) {
         data = null;
         error = null;
-        editingLine = null;
+        editingKey = null;
         draft = '';
         busy = false;
       }
@@ -83,6 +87,8 @@
     if (filter !== 'all' && !sources.includes(filter)) filter = 'all';
   });
   const shown = $derived((data?.items ?? []).filter((i) => filter === 'all' || i.source === filter));
+  const editingItem = $derived(editingKey === null ? undefined : data?.items.find((i) => keyOf(i) === editingKey));
+  $effect(() => guardUnsaved(() => !!editingItem && draft !== editingItem.text, { what: 'a memory' }));
 
   async function submit(item: PersonalAgentMemoryItem, text: string | null): Promise<void> {
     if (!data || dataFor !== agentId) return;
@@ -98,7 +104,7 @@
       if (id !== agentId) return;
       data = next;
       dataFor = id;
-      editingLine = null;
+      editingKey = null;
       draft = '';
     } catch (e) {
       if (id !== agentId) return;
@@ -137,19 +143,19 @@
       </div>
     {/if}
     <ul class="list">
-      {#each shown as item (item.line + ':' + item.raw)}
+      {#each shown as item (keyOf(item))}
         <li class="item">
           <span class="chip src" title="Learned from">{SOURCE_LABEL[item.source]}</span>
-          {#if editingLine === item.line}
+          {#if editingKey === keyOf(item)}
             <input dir="auto" class="grow" bind:value={draft} aria-label="Memory text" disabled={busy}
-              onkeydown={(e) => { if (e.key === 'Enter') void submit(item, draft); if (e.key === 'Escape') editingLine = null; }} />
-            <button class="btn small" disabled={busy} onclick={() => (editingLine = null)}>Cancel</button>
+              onkeydown={(e) => { if (e.key === 'Enter') void submit(item, draft); if (e.key === 'Escape') editingKey = null; }} />
+            <button class="btn small" disabled={busy} onclick={() => (editingKey = null)}>Cancel</button>
             <button class="btn small primary" disabled={busy || !draft.trim()} onclick={() => void submit(item, draft)}>Save</button>
           {:else}
             <span class="grow text">{item.text}</span>
             {#if item.section}<span class="meta">{item.section}</span>{/if}
             {#if editable}
-              <button class="icon-btn" aria-label="Edit memory" title="Edit" onclick={() => { editingLine = item.line; draft = item.text; }}><Icon name="edit" size={13} /></button>
+              <button class="icon-btn" aria-label="Edit memory" title="Edit" onclick={() => { editingKey = keyOf(item); draft = item.text; }}><Icon name="edit" size={13} /></button>
               <button class="icon-btn" aria-label="Forget memory" title="Forget" onclick={() => void forget(item)}><Icon name="trash" size={13} /></button>
             {/if}
           {/if}

@@ -101,18 +101,25 @@ impl SessionManager {
                 return policy;
             }
         }
-        let sample = self.admission.monitor().current().await;
-        let mut values: [Option<serde_json::Value>; 5] = Default::default();
-        let keys = [
-            admission::ADMISSION_ENABLED_SETTING,
-            admission::BACKGROUND_MAX_LIVE_SETTING,
-            admission::PRESSURE_FLOOR_SETTING,
-            admission::MAX_LOAD_PER_CORE_SETTING,
-            admission::MAX_WAIT_SETTING,
-        ];
-        for (value, key) in values.iter_mut().zip(keys) {
-            *value = self.resource_setting(key).await;
+        let _inflight = self.admission_policy_fill.lock().await;
+        if let Some((at, policy)) = *self
+            .admission_policy_cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+        {
+            if at.elapsed() < SETTINGS_TTL {
+                return policy;
+            }
         }
+        let (sample, v0, v1, v2, v3, v4) = tokio::join!(
+            self.admission.monitor().current(),
+            self.resource_setting(admission::ADMISSION_ENABLED_SETTING),
+            self.resource_setting(admission::BACKGROUND_MAX_LIVE_SETTING),
+            self.resource_setting(admission::PRESSURE_FLOOR_SETTING),
+            self.resource_setting(admission::MAX_LOAD_PER_CORE_SETTING),
+            self.resource_setting(admission::MAX_WAIT_SETTING),
+        );
+        let values = [v0, v1, v2, v3, v4];
         let policy = AdmissionPolicy::from_settings(
             sample.cores,
             sample.ram_bytes,
@@ -391,11 +398,16 @@ impl SessionManager {
         let mut announced = false;
         let mut told = None;
         loop {
-            let sample = gate.monitor().current().await;
             // Before the poll: a release in between still wakes us.
             let changed = gate.changed();
             let now = std::time::Instant::now();
-            match gate.poll(ticket, &sample, &policy, now) {
+            let poll = if let Some(non_head) = gate.wait_if_not_head(ticket) {
+                non_head
+            } else {
+                let sample = gate.monitor().current().await;
+                gate.poll(ticket, &sample, &policy, now)
+            };
+            match poll {
                 Poll::Admitted(a) => {
                     queued.disarm();
                     if let Some(reason) = &a.overdue {

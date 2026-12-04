@@ -398,10 +398,10 @@ enum ProgressItem {
     Text(String),
     File {
         name: String,
-        text: String,
+        path: std::path::PathBuf,
         caption: String,
     },
-    Status(String),
+    StatusUpdated,
     Post(String),
     Flush(tokio::sync::oneshot::Sender<()>),
 }
@@ -410,16 +410,10 @@ enum ProgressItem {
 /// multi-megabyte chat upload; the full file stays in the run's context dir.
 const PROGRESS_FILE_CAP: usize = 1024 * 1024;
 
-/// A best-effort sink for human-facing progress lines streamed back to the chat
-/// thread that triggered the run. Cloneable + cheap; a *disabled* sink (manual UI
-/// run, or webhook-only trigger) silently drops everything. Messages are sent
-/// non-blocking over a channel and posted, in order, by a single pump task so the
-/// engine never blocks on Slack/Telegram latency. In the `live` style (§9.4) a
-/// text line is dropped here — the status card says it — and step files carry
-/// their caption.
 #[derive(Clone)]
 struct ProgressSink {
-    tx: Option<tokio::sync::mpsc::UnboundedSender<ProgressItem>>,
+    tx: Option<tokio::sync::mpsc::Sender<ProgressItem>>,
+    latest_status: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     live: bool,
     target: Option<(Channel, String, Option<String>)>,
 }
@@ -428,62 +422,53 @@ impl ProgressSink {
     fn disabled() -> Self {
         Self {
             tx: None,
+            latest_status: std::sync::Arc::new(std::sync::Mutex::new(None)),
             live: false,
             target: None,
         }
     }
     fn send(&self, item: ProgressItem) {
         if let Some(tx) = &self.tx {
-            let _ = tx.send(item);
+            let _ = tx.try_send(item);
         }
     }
-    /// Queue a progress line (no-op when disabled, and in the live style).
     fn post(&self, msg: impl Into<String>) {
         if !self.live {
             self.send(ProgressItem::Text(msg.into()));
         }
     }
-    /// The live status card's newest text (live style only).
     fn status(&self, text: String) {
-        if self.live {
-            self.send(ProgressItem::Status(text));
+        if self.live && self.tx.is_some() {
+            let mut slot = self.latest_status.lock().unwrap_or_else(|e| e.into_inner());
+            let notify = slot.is_none();
+            *slot = Some(text);
+            drop(slot);
+            if notify {
+                self.send(ProgressItem::StatusUpdated);
+            }
         }
     }
-    /// A new post in the live thread (needs-you; edits do not notify).
     fn announce(&self, text: String) {
         if self.live {
             self.send(ProgressItem::Post(text));
         }
     }
-    /// Queue a step's `.md` handoff file as a chat attachment, captioned in
-    /// the live style (no-op when disabled or the file doesn't exist —
-    /// attachments never fail a step).
     fn post_step_file_as(
         &self,
         files: &crate::workflow_context::RunContextFiles,
         base_name: &str,
         caption: String,
     ) {
+        if self.live && crate::workflow_context::is_iteration_handoff(base_name) {
+            return;
+        }
         let Some(path) = self.tx.as_ref().and(files.step_md_path(base_name)) else {
             return;
         };
-        let Ok(mut text) = std::fs::read_to_string(&path) else {
-            return;
-        };
-        if text.len() > PROGRESS_FILE_CAP {
-            let mut end = PROGRESS_FILE_CAP;
-            while end > 0 && !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            text.truncate(end);
-            text.push_str(
-                "\n… [truncated for chat — the full file is in the run's context directory]",
-            );
-        }
         let name = format!("{base_name}.md");
         self.send(ProgressItem::File {
             name,
-            text,
+            path,
             caption,
         });
     }
@@ -511,9 +496,12 @@ impl ProgressSink {
             return;
         };
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        if tx.send(ProgressItem::Flush(done_tx)).is_ok() {
-            let _ = done_rx.await;
-        }
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            if tx.send(ProgressItem::Flush(done_tx)).await.is_ok() {
+                let _ = done_rx.await;
+            }
+        })
+        .await;
     }
 }
 
@@ -539,9 +527,16 @@ fn spawn_progress_pump(
             .filter(|s| !s.is_empty())
             .map(str::to_string),
     );
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ProgressItem>();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<ProgressItem>(64);
+    let latest_status = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let pump_status = latest_status.clone();
     let redact = |s: &str| otto_core::redact::redact_text(s).value;
+    let mut prelude = CHAT_PRELUDE
+        .try_with(|slot| slot.borrow_mut().take())
+        .ok()
+        .flatten();
     let handle = tokio::spawn(async move {
+        run::chat::drain(&mut prelude).await;
         let thread = match target.chat.trim().is_empty() {
             true => None,
             false => run::chat::thread(&ctx, &run_id, &target, style).await,
@@ -569,17 +564,18 @@ fn spawn_progress_pump(
                 ProgressItem::Text(msg) => thread.line(&redact(&msg)).await,
                 ProgressItem::File {
                     name,
-                    text,
+                    path,
                     caption,
                 } => {
+                    let Ok(text) =
+                        otto_workflows::context::read_chat_file(&path, PROGRESS_FILE_CAP).await
+                    else {
+                        continue;
+                    };
                     let (text, caption) = (redact(&text), redact(&caption));
                     thread.step_file(&name, text.as_bytes(), &caption).await;
                 }
-                ProgressItem::Status(text) => {
-                    if thread.status(redact(&text)).await {
-                        run::chat::persist(&ctx, &run_id, &thread).await;
-                    }
-                }
+                ProgressItem::StatusUpdated => {}
                 ProgressItem::Post(text) => {
                     if thread.post(&redact(&text)).await {
                         run::chat::persist(&ctx, &run_id, &thread).await;
@@ -587,6 +583,12 @@ fn spawn_progress_pump(
                 }
                 ProgressItem::Flush(done) => {
                     let _ = done.send(());
+                }
+            }
+            let text = pump_status.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(text) = text {
+                if thread.status(redact(&text)).await {
+                    run::chat::persist(&ctx, &run_id, &thread).await;
                 }
             }
         }
@@ -598,6 +600,7 @@ fn spawn_progress_pump(
     (
         ProgressSink {
             tx: Some(tx),
+            latest_status,
             live,
             target: Some(dest),
         },
@@ -662,7 +665,7 @@ use otto_workflows::resume::{classify_resume, settle_interrupted_nodes, ResumeDe
 /// [`sweep_stale_run_worktrees`] (back-to-pending rows keep their worktrees).
 pub async fn reconcile_interrupted_runs(ctx: &ServerCtx) -> (usize, usize) {
     let repo = WorkflowsRepo::new(ctx.pool.clone());
-    let rows = match repo.interrupted_runs().await {
+    let rows = match repo.interrupted_run_headers().await {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("workflow recovery: listing interrupted runs: {e}");
@@ -670,17 +673,19 @@ pub async fn reconcile_interrupted_runs(ctx: &ServerCtx) -> (usize, usize) {
         }
     };
     let (mut resumed, mut settled) = (0, 0);
-    for (mut run, scope_json) in rows {
-        match repo.checkpoints(&run.id).await {
+    for (id, scope_json) in rows {
+        let Ok(mut run) = repo.get_run(&id).await else {
+            continue;
+        };
+        match repo.goal_checkpoints(&run.id).await {
             Ok(checkpoints) => run.checkpoints = checkpoints,
             Err(error) => {
                 tracing::warn!(run = %run.id, "cannot inspect loop checkpoints: {error}");
                 // No evidence permits replay; the classifier rejects loops.
             }
         }
-        let prior_scope: Option<RunScope> = scope_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok());
+        let prior_scope: std::result::Result<Option<RunScope>, _> =
+            scope_json.as_deref().map(serde_json::from_str).transpose();
         // Workflow-level gates first: policy, retry cap, orphaned definition.
         let loaded = match repo.definition_for_run(&run).await {
             Ok(wf) => match ctx.workspaces.get(&wf.workspace_id).await {
@@ -693,6 +698,10 @@ pub async fn reconcile_interrupted_runs(ctx: &ServerCtx) -> (usize, usize) {
             Err(e) => ResumeDecision::Fail {
                 nodes: run.nodes.clone(),
                 error: format!("Interrupted by a daemon restart and cannot resume: {e}"),
+            },
+            Ok(_) if prior_scope.is_err() => ResumeDecision::Fail {
+                nodes: run.nodes.clone(),
+                error: "Interrupted by a daemon restart and the persisted execution scope could not be read.".into(),
             },
             Ok((wf, _)) if wf.on_restart == "fail" => ResumeDecision::Fail {
                 nodes: run.nodes.clone(),
@@ -707,7 +716,7 @@ pub async fn reconcile_interrupted_runs(ctx: &ServerCtx) -> (usize, usize) {
                 ),
             },
             Ok((wf, _)) => {
-                let mut d = classify_resume(&wf.graph, &run, prior_scope);
+                let mut d = classify_resume(&wf.graph, &run, prior_scope.ok().flatten());
                 // Done-file oracle: the interrupted agent step may have
                 // actually FINISHED between the last progress write and the
                 // crash — its handoff `.md` (written by the agent, cleared
@@ -794,7 +803,15 @@ pub async fn reconcile_interrupted_runs(ctx: &ServerCtx) -> (usize, usize) {
                 // Tell the chat thread that started it — its last message was
                 // otherwise "▶ … started" forever.
                 if let Ok((wf, _)) = &loaded {
-                    spawn_recovery_delivery(ctx, wf, &run.id, &nodes, RunStatus::Error, &run.input);
+                    spawn_recovery_delivery(
+                        ctx,
+                        wf,
+                        &run.id,
+                        &nodes,
+                        RunStatus::Error,
+                        &run.input,
+                        None,
+                    );
                 }
                 settled += 1;
             }
@@ -803,6 +820,12 @@ pub async fn reconcile_interrupted_runs(ctx: &ServerCtx) -> (usize, usize) {
                 nodes,
                 error,
             } => {
+                let attachment = match (&loaded, status) {
+                    (Ok((wf, _)), RunStatus::Success) => {
+                        run::finalize::recover_final_output(ctx, wf, &run.id, &nodes).await
+                    }
+                    _ => None,
+                };
                 let rev = repo
                     .update_run(&run.id, status, &nodes, error.as_deref(), true)
                     .await
@@ -819,7 +842,9 @@ pub async fn reconcile_interrupted_runs(ctx: &ServerCtx) -> (usize, usize) {
                     false,
                 );
                 if let Ok((wf, _)) = &loaded {
-                    spawn_recovery_delivery(ctx, wf, &run.id, &nodes, status, &run.input);
+                    spawn_recovery_delivery(
+                        ctx, wf, &run.id, &nodes, status, &run.input, attachment,
+                    );
                 }
                 settled += 1;
             }
@@ -841,11 +866,21 @@ fn spawn_recovery_delivery(
     nodes: &[NodeRunState],
     status: RunStatus,
     input: &Value,
+    attachment: Option<Vec<u8>>,
 ) {
     let (ctx, wf, nodes, input) = (ctx.clone(), wf.clone(), nodes.to_vec(), input.clone());
     let run_id = run_id.clone();
     otto_core::supervise::spawn_boxed(async move {
-        deliver_run_result(&ctx, &wf, &run_id, &nodes, status, &input, None).await;
+        deliver_run_result(
+            &ctx,
+            &wf,
+            &run_id,
+            &nodes,
+            status,
+            &input,
+            attachment.as_deref(),
+        )
+        .await;
     });
 }
 
@@ -900,52 +935,63 @@ async fn adopt_finished_step(
     if state.thread.as_ref().is_some_and(|t| t.runner == "threads") {
         return;
     }
-    let (dir, slug, started_at) = (
-        ctx.data_dir.join("workflow-context").join(&run.id),
-        crate::workflow_context::slug(node_display_name(node)),
-        state.started_at,
-    );
-    // Directory scan + file read: blocking pool, not a runtime worker.
-    let found = crate::offload::blocking(move || find_step_handoff(&dir, &slug, started_at)).await;
-    let Some(content) = found else {
+    let Some(started_at) = state.started_at else {
         return;
     };
-    // R1: the file alone is NOT proof. An agent may write its handoff while its
-    // sub-agents are still running (or mid-turn) — adopting that marks the step
-    // done with the work unfinished, which is the bug this batch fixes. Ask the
-    // turn oracle about the interrupted session before believing the file.
-    for sid in state.sessions.clone() {
-        let Ok(s) = ctx.manager.get(&sid).await else {
+    let Some(base) = state.step_file.clone().or_else(|| {
+        state.step_no.map(|step_no| {
+            crate::workflow_context::step_base_name(
+                step_no as usize,
+                node_display_name(node),
+                None,
+                None,
+            )
+        })
+    }) else {
+        return;
+    };
+    let repo = WorkflowsRepo::new(ctx.pool.clone());
+    let receipt = repo
+        .handoff_completed_at(&run.id, &state.node_id, &base)
+        .await
+        .ok()
+        .flatten();
+    let dir = ctx.data_dir.join("workflow-context").join(&run.id);
+    let found = crate::offload::blocking(move || find_step_handoff(&dir, &base, started_at)).await;
+    let Some((content, modified)) = found else {
+        return;
+    };
+    let mut completed = receipt.is_some_and(|at| at >= modified);
+    for sid in state.sessions.last().into_iter() {
+        let Ok(s) = ctx.manager.get(sid).await else {
             continue;
         };
-        if s.provider != "claude" {
-            continue;
-        }
-        let Some(psid) = s.provider_session_id.clone() else {
+        let Some(psid) = s.provider_session_id.filter(|_| s.provider == "claude") else {
             continue;
         };
-        let cwd = s.cwd.clone();
-        // Whole-file read + parse, once per interrupted step — off the runtime.
+        let cwd = s.cwd;
         let scan = crate::offload::blocking(move || {
             let cwd = std::fs::canonicalize(&cwd)
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or(cwd);
             let path = otto_orchestrator::claude_pty::session_jsonl_path(&cwd, &psid);
-            std::fs::read_to_string(&path)
-                .ok()
-                .map(|jsonl| turn_oracle::scan_claude(&jsonl))
+            turn_oracle::ClaudeTail::new(path).poll()
         })
         .await;
-        let Some(scan) = scan else {
-            continue;
-        };
-        if !scan.pending.is_empty() || !scan.tail_is_assistant_end_turn {
-            state.logs.push(format!(
-                "⚠ handoff found after restart but the session had {} tasks pending / an open turn — re-running the step",
-                scan.pending.len()
-            ));
-            return;
+        if let Some(scan) = scan {
+            if scan
+                .last_message_at
+                .is_some_and(|at| at >= std::time::SystemTime::from(modified))
+                && scan.pending.is_empty()
+                && scan.tail_is_assistant_end_turn
+                && scan.api_error.is_none()
+            {
+                completed = true;
+            }
         }
+    }
+    if !completed {
+        return;
     }
     state.status = NodeStatus::Success;
     state.error = None;
@@ -967,6 +1013,7 @@ tokio::task_local! {
     /// whole time, queueing every other workflow behind it.
     /// Beside it, the gate it came from: a long-lane run re-takes from its own lane.
     static RUN_PERMIT: std::cell::RefCell<(&'static tokio::sync::Semaphore, Option<tokio::sync::SemaphorePermit<'static>>)>;
+    static CHAT_PRELUDE: std::cell::RefCell<Option<tokio::task::JoinHandle<()>>>;
 }
 
 /// Give this task's run-gate permit back while the run is parked. Returns
@@ -1084,12 +1131,16 @@ async fn park_until_permit_or_cancel<'a>(
     use tokio::sync::broadcast::error::RecvError;
     let mut cancels = otto_state::workflows::subscribe_cancels();
     let repo = WorkflowsRepo::new(pool.clone());
-    // A cancel that landed before we subscribed.
-    if repo.is_canceled(run_id).await {
-        return None;
-    }
     let acquire = gate.acquire();
     tokio::pin!(acquire);
+    let canceled = tokio::select! {
+        biased;
+        permit = &mut acquire => return permit.ok(),
+        canceled = repo.is_canceled(run_id) => canceled,
+    };
+    if canceled {
+        return None;
+    }
     loop {
         tokio::select! {
             permit = &mut acquire => return permit.ok(),
@@ -1144,8 +1195,6 @@ pub fn spawn_run(
             {
                 tracing::error!(%run_id, "persisting run scope failed: {e}");
                 let nodes = prior_nodes.as_deref().unwrap_or(&[]);
-                // Conditional: a user Cancel that landed first stays canceled
-                // (no error overwrite, no misleading "error" event).
                 let Ok(Some(rev)) = WorkflowsRepo::new(ctx.pool.clone())
                     .update_run_if(
                         &run_id,
@@ -1159,7 +1208,6 @@ pub fn spawn_run(
                 else {
                     return;
                 };
-                // Announce it: open run views otherwise kept showing "queued".
                 emit_run_updated(
                     &ctx,
                     &workflow.workspace_id,
@@ -1174,137 +1222,113 @@ pub fn spawn_run(
                 return;
             }
         }
-        // Goals and `lane: long` runs queue in their own lane (G12, DR-111).
+        let ws_id = workflow.workspace_id.clone();
+        let wf_name = workflow.name.clone();
         let lane = otto_workflows::run_queue::lane_of(&workflow.graph);
         let _ = WorkflowsRepo::new(ctx.pool.clone())
             .set_run_lane(&run_id, lane)
             .await;
         let (gate, mut parked_at) = (otto_workflows::run_queue::gate_for(lane), None);
+        // Drop large workflow/input/prior_nodes payloads before parking in the
+        // queue; reload on admission so 1,000 queued tasks keep minimal RAM.
+        let mut payload = Some((workflow, input, prior_nodes));
+        let mut queued_notice = None;
         let permit = match gate.try_acquire() {
             Ok(p) => p,
             Err(_) => {
                 parked_at = Some(Instant::now());
-                // Parked. Announce the (still all-pending) run so the sidebar
-                // list picks it up; rev 0 makes clients refetch rather than
-                // trust the event's empty node counts.
                 tracing::info!(
-                    %run_id, workflow = %workflow.name,
+                    %run_id, workflow = %wf_name,
                     "workflow run queued ({} already executing)", max_parallel_runs()
                 );
-                emit_run_updated(
-                    &ctx,
-                    &workflow.workspace_id,
-                    &run_id,
-                    "pending",
-                    None,
-                    0,
-                    None,
-                    &[],
-                    false,
-                );
-                // Watch for a cancel while parked: the driver guard is alive
-                // all along, and a retry of the canceled run answered 409
-                // "still stopping" for as long as the queue stayed full.
-                run::chat::queued_card(&ctx, &workflow, &run_id, &input, false).await;
+                emit_run_updated(&ctx, &ws_id, &run_id, "pending", None, 0, None, &[], false);
+                if let Some((wf, inp, _)) = payload.take() {
+                    if resolve_chat_target(&wf, &inp).is_some() {
+                        let (ctx, run_id) = (ctx.clone(), run_id.clone());
+                        queued_notice = Some(otto_core::supervise::spawn_boxed(async move {
+                            run::chat::queued_card(&ctx, &wf, &run_id, &inp, false).await;
+                        }));
+                    }
+                }
                 match park_until_permit_or_cancel(gate, &ctx.pool, &run_id).await {
                     Some(p) => p,
                     None => {
-                        // Canceled while queued (or the gate closed): its card says so.
-                        run::chat::queued_card(&ctx, &workflow, &run_id, &input, true).await;
+                        run::chat::drain(&mut queued_notice).await;
+                        let repo = WorkflowsRepo::new(ctx.pool.clone());
+                        if let Ok(r) = repo.get_run(&run_id).await {
+                            if let Ok(wf) = repo.definition_for_run(&r).await {
+                                run::chat::queued_card(&ctx, &wf, &run_id, &r.input, true).await;
+                            }
+                        }
                         return;
                     }
                 }
             }
         };
-        // Canceled (or otherwise settled) while it sat in the queue → skip.
         let pinned_repo = WorkflowsRepo::new(ctx.pool.clone());
-        let workflow = match pinned_repo.get_run(&run_id).await {
-            Ok(r) if r.status == RunStatus::Pending => {
-                match pinned_repo.definition_for_run(&r).await {
-                    Ok(definition) => definition,
-                    Err(error) => {
-                        // Conditional: never overwrite a cancel that landed
-                        // after the Pending read above.
-                        let Ok(Some(rev)) = pinned_repo
-                            .update_run_if(
-                                &run_id,
-                                &[RunStatus::Pending, RunStatus::Running],
-                                RunStatus::Error,
-                                &r.nodes,
-                                Some(&error.to_string()),
-                                true,
-                            )
-                            .await
-                        else {
-                            return;
-                        };
-                        emit_run_updated(
-                            &ctx,
-                            &workflow.workspace_id,
-                            &run_id,
-                            "error",
-                            None,
-                            rev,
-                            None,
-                            &r.nodes,
-                            false,
-                        );
-                        return;
-                    }
+        let admitted = async {
+            if let Some((wf, _, _)) = &payload {
+                match pinned_repo.pending_run_version(&run_id).await? {
+                    Some(Some(pinned)) if pinned == wf.version => return Ok(payload.take()),
+                    None => return Ok(None),
+                    _ => {}
                 }
             }
-            Ok(r) => {
-                tracing::info!(%run_id, status = ?r.status, "queued workflow run settled before start — skipping");
-                return;
+            let run = pinned_repo.get_run(&run_id).await?;
+            if run.status != RunStatus::Pending {
+                return Ok(None);
             }
+            let definition = pinned_repo.definition_for_run(&run).await?;
+            let (input, prior) = match payload.take() {
+                Some((_, input, prior)) => (input, prior),
+                None => (run.input, (!run.nodes.is_empty()).then_some(run.nodes)),
+            };
+            Ok::<_, otto_core::Error>(Some((definition, input, prior)))
+        }
+        .await;
+        let (workflow, input, prior_nodes) = match admitted {
+            Ok(Some(payload)) => payload,
+            Ok(None) => return,
             Err(e) => {
-                // Leaving the row `pending` here (a transient DB error) parked
-                // it until the next restart — and `has_active_run` blocked
-                // every schedule/event trigger of the workflow meanwhile.
                 tracing::warn!(%run_id, "queued workflow run unavailable — failing it: {e}");
-                let rev = pinned_repo
-                    .update_run_if(
-                        &run_id,
-                        &[RunStatus::Pending],
-                        RunStatus::Error,
-                        prior_nodes.as_deref().unwrap_or(&[]),
-                        Some(&format!("could not start the queued run: {e}")),
-                        true,
-                    )
+                if let Ok(Some(rev)) = pinned_repo
+                    .fail_pending_run(&run_id, &format!("could not start the queued run: {e}"))
                     .await
-                    .ok()
-                    .flatten();
-                if let Some(rev) = rev {
-                    emit_run_updated(
-                        &ctx,
-                        &workflow.workspace_id,
-                        &run_id,
-                        "error",
-                        None,
-                        rev,
-                        None,
-                        prior_nodes.as_deref().unwrap_or(&[]),
-                        false,
-                    );
+                {
+                    emit_run_updated(&ctx, &ws_id, &run_id, "error", None, rev, None, &[], false);
                 }
                 return;
             }
         };
-        // A queued chat run's thread hears "Started" before any step does.
-        let waited = parked_at.map(|t| t.elapsed());
-        let style = run::chat::style(&workflow, &input);
-        otto_workflows::run_queue::announce_dequeued(
-            &ctx, &workflow, &run_id, &input, waited, style,
-        )
-        .await;
-        // The permit rides in a task-local so a parked approval gate can hand
-        // it back (see RUN_PERMIT); it is released when the run ends.
-        RUN_PERMIT
+        let prelude = parked_at
+            .filter(|_| resolve_chat_target(&workflow, &input).is_some())
+            .map(|at| {
+                let (ctx, workflow, run_id, input) =
+                    (ctx.clone(), workflow.clone(), run_id.clone(), input.clone());
+                otto_core::supervise::spawn_boxed(async move {
+                    run::chat::drain(&mut queued_notice).await;
+                    let style = run::chat::style(&workflow, &input);
+                    otto_workflows::run_queue::announce_dequeued(
+                        &ctx,
+                        &workflow,
+                        &run_id,
+                        &input,
+                        Some(at.elapsed()),
+                        style,
+                    )
+                    .await;
+                })
+            });
+        // The task-local permit can be released while waiting on a person.
+        CHAT_PRELUDE
             .scope(
-                std::cell::RefCell::new((gate, Some(permit))),
-                otto_core::heap(move || {
-                    run_workflow(ctx, ws, workflow, run_id, input, scope, prior_nodes)
-                }),
+                std::cell::RefCell::new(prelude),
+                RUN_PERMIT.scope(
+                    std::cell::RefCell::new((gate, Some(permit))),
+                    otto_core::heap(move || {
+                        run_workflow(ctx, ws, workflow, run_id, input, scope, prior_nodes)
+                    }),
+                ),
             )
             .await;
     });
@@ -1448,7 +1472,15 @@ pub(crate) async fn sweep_orphaned_runs(ctx: &ServerCtx, prev: &HashSet<Id>) -> 
             // its worktrees provisioned.
             kill_run_sessions(ctx, &nodes).await;
             if let Ok(wf) = repo.get(&run.workflow_id).await {
-                spawn_recovery_delivery(ctx, &wf, &run.id, &nodes, RunStatus::Error, &run.input);
+                spawn_recovery_delivery(
+                    ctx,
+                    &wf,
+                    &run.id,
+                    &nodes,
+                    RunStatus::Error,
+                    &run.input,
+                    None,
+                );
             }
             clear_skip_markers(ctx, &id);
             reap_run_worktrees(ctx, &id).await;
@@ -1489,6 +1521,7 @@ impl Drop for DriverGuard {
 /// once on daemon startup, after [`reconcile_interrupted_runs`] has resumed or
 /// settled every run with node progress. Returns how many runs were re-enqueued.
 pub async fn resume_queued_runs(ctx: &ServerCtx) -> usize {
+    use futures_util::StreamExt as _;
     let repo = WorkflowsRepo::new(ctx.pool.clone());
     let ids = match repo.queued_run_ids().await {
         Ok(ids) => ids,
@@ -1497,57 +1530,36 @@ pub async fn resume_queued_runs(ctx: &ServerCtx) -> usize {
             return 0;
         }
     };
+    // Fetch a bounded set in parallel, but launch in the original FIFO order.
+    let loaded = futures_util::stream::iter(ids)
+        .map(|id| {
+            let repo = &repo;
+            async move {
+                let result = async {
+                    let run = repo.get_run(&id).await?;
+                    let workflow = repo.definition_for_run(&run).await?;
+                    let (workspace, scope) = tokio::try_join!(
+                        ctx.workspaces.get(&workflow.workspace_id),
+                        repo.run_scope(&id),
+                    )?;
+                    Ok::<_, otto_core::Error>((run, workflow, workspace, scope))
+                }
+                .await;
+                (id, result)
+            }
+        })
+        .buffered(8);
+    tokio::pin!(loaded);
     let mut resumed = 0;
-    for id in ids {
-        let Ok(run) = repo.get_run(&id).await else {
-            continue;
-        };
-        // Workflow/workspace gone (deleted while queued) → the run can never
-        // execute; settle it instead of leaving a forever-pending row.
-        let loaded = match repo.definition_for_run(&run).await {
-            Ok(wf) => match ctx.workspaces.get(&wf.workspace_id).await {
-                Ok(ws) => Ok((wf, ws)),
-                Err(e) => Err(e),
-            },
-            Err(e) => Err(e),
-        };
-        match loaded {
-            Ok((wf, ws)) => {
-                let scope = match repo.run_scope(&run.id).await {
-                    Ok(scope) => scope,
-                    Err(error) => {
-                        let _ = repo
-                            .update_run(
-                                &run.id,
-                                RunStatus::Error,
-                                &[],
-                                Some(&error.to_string()),
-                                true,
-                            )
-                            .await;
-                        continue;
-                    }
-                };
-                spawn_run(
-                    ctx.clone(),
-                    ws,
-                    wf,
-                    run.id.clone(),
-                    run.input.clone(),
-                    scope,
-                    None,
-                );
+    while let Some((id, result)) = loaded.next().await {
+        match result {
+            Ok((run, workflow, workspace, scope)) => {
+                spawn_run(ctx.clone(), workspace, workflow, id, run.input, scope, None);
                 resumed += 1;
             }
             Err(e) => {
                 let _ = repo
-                    .update_run(
-                        &id,
-                        RunStatus::Error,
-                        &[],
-                        Some(&format!("queued run can no longer start: {e}")),
-                        true,
-                    )
+                    .fail_pending_run(&id, &format!("queued run can no longer start: {e}"))
                     .await;
             }
         }
@@ -1639,21 +1651,13 @@ async fn run_workflow_with_budget(
     );
     rs.reconstruct_branches(&order, &workflow.graph, &files, &input);
 
-    // Record which workflow version this run executed (best-effort).
-    let _ = repo.set_run_version(&run_id, workflow.version).await;
-    run::admission::mark_running(&ctx, &repo, &workflow, &run_id, &mut rs).await;
+    if !run::admission::mark_running(&ctx, &repo, &workflow, &run_id, &mut rs).await {
+        return;
+    }
     let (progress, progress_pump) =
         run::admission::open_progress(&ctx, &run_id, &workflow, &input, order.len(), rs.canceled);
 
-    // Active execution budget is enforced during nodes and retry backoff,
-    // including loop children, rather than only at top-level boundaries.
-    // The budget is per EXECUTION (a fresh run, a retry-a-step, a restart
-    // resume) and excludes time parked at a `human_approval` gate. It used to
-    // be anchored to the row's `started_at`, which failed every approval given
-    // after 10h (the gate itself waits up to 24h) and every retry of a run
-    // older than 10h before it executed a single node. A crash-looping daemon
-    // still can't extend a run indefinitely: restart resumes are capped at
-    // MAX_RESUME_ATTEMPTS.
+    // The budget covers this execution, excluding parked approvals.
     let cx = run::schedule::RunCx {
         ctx: &ctx,
         ws: &ws,
@@ -1689,20 +1693,8 @@ async fn run_workflow_with_budget(
     .await;
 }
 
-/// Sleep a retry backoff of `total`, polling the run row every couple of
-/// seconds; `true` as soon as the run is canceled (also when it already is).
 async fn backoff_canceled(repo: &WorkflowsRepo, run_id: &Id, total: Duration) -> bool {
-    let deadline = Instant::now() + total;
-    loop {
-        if repo.is_canceled(run_id).await {
-            return true;
-        }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return false;
-        }
-        tokio::time::sleep(left.min(Duration::from_secs(2))).await;
-    }
+    otto_workflows::checkpoint::sleep_or_canceled(repo, run_id, total, None).await
 }
 
 /// The canceled finalize of [`run_workflow`]: cancel the run's reviews, kill
@@ -1722,19 +1714,8 @@ async fn stop_run_reviews(
         .iter()
         .flat_map(|s| s.review_ids.iter().cloned())
         .collect();
-    if let Ok(checkpoints) = repo.checkpoints(run_id).await {
-        for checkpoint in checkpoints {
-            if checkpoint.kind == "review_run" {
-                if let Some(id) = checkpoint
-                    .output
-                    .as_ref()
-                    .and_then(|out| out.get("review_id"))
-                    .and_then(Value::as_str)
-                {
-                    ids.insert(id.to_owned());
-                }
-            }
-        }
+    if let Ok(reviews) = repo.checkpoint_review_ids(run_id).await {
+        ids.extend(reviews);
     }
     for id in ids {
         if let Ok(review) = ctx.reviews_store.get_review(&id).await {
@@ -1750,13 +1731,15 @@ async fn finalize_canceled_run(
     run_id: &Id,
     states: &mut [NodeRunState],
     input: &Value,
+    pump: &mut Option<tokio::task::JoinHandle<()>>,
 ) {
+    kill_run_sessions(ctx, states).await;
+    stop_run_reviews(ctx, repo, &workflow.workspace_id, run_id, states).await;
     // A Pause that landed after the driver's own hold check holds the run.
-    if run::hold::settle_held(ctx, repo, workflow, run_id, states, input).await {
+    if run::hold::settle_held(ctx, repo, workflow, run_id, states, input, pump).await {
         return;
     }
-    stop_run_reviews(ctx, repo, &workflow.workspace_id, run_id, states).await;
-    kill_run_sessions(ctx, states).await;
+    step_thread::retain_run(ctx, states, false).await;
     for s in states.iter_mut() {
         if matches!(s.status, NodeStatus::Pending | NodeStatus::Running) {
             s.status = NodeStatus::Skipped;
@@ -1787,6 +1770,10 @@ async fn finalize_canceled_run(
         }
     };
     let ov = run::finalize::store_overview(repo, workflow, run_id, rev).await;
+    let at = (&workflow.workspace_id, run_id, "canceled", rev);
+    emit_run_updated_with(ctx, at, None, None, states, false, ov.as_ref());
+    release_run_permit();
+    run::chat::drain(pump).await;
     deliver_run_result(
         ctx,
         workflow,
@@ -1797,8 +1784,6 @@ async fn finalize_canceled_run(
         None,
     )
     .await;
-    let at = (&workflow.workspace_id, run_id, "canceled", rev);
-    emit_run_updated_with(ctx, at, None, None, states, false, ov.as_ref());
     clear_skip_markers(ctx, run_id);
     reap_run_worktrees(ctx, run_id).await;
 }
@@ -1868,16 +1853,20 @@ async fn deliver_run_result(
     if run::chat::style(workflow, input) == otto_workflows::chat_status::ChatUpdates::Live {
         let repo = WorkflowsRepo::new(ctx.pool.clone());
         if let Ok(mut run) = repo.get_run(run_id).await {
-            if otto_workflows::goal_progress::has_goal_checks(&workflow.graph) {
-                run.checkpoints = repo.checkpoints(run_id).await.unwrap_or_default();
+            if run.overview.is_none()
+                && otto_workflows::goal_progress::has_goal_checks(&workflow.graph)
+            {
+                run.checkpoints = repo.goal_checkpoints(run_id).await.unwrap_or_default();
             }
-            let ov = otto_workflows::overview::run_overview(
-                &run,
-                &workflow.graph,
-                None,
-                None,
-                run.finished_at.unwrap_or_else(chrono::Utc::now),
-            );
+            let ov = run.overview.take().unwrap_or_else(|| {
+                otto_workflows::overview::run_overview(
+                    &run,
+                    &workflow.graph,
+                    None,
+                    None,
+                    run.finished_at.unwrap_or_else(chrono::Utc::now),
+                )
+            });
             let view = run::chat::view(workflow);
             brief = otto_workflows::chat_status::render_final(
                 &view,
@@ -1906,6 +1895,7 @@ async fn deliver_run_result(
         ),
     };
 
+    let mut failures = Vec::new();
     // --- chat (Slack / Telegram) ---
     if let (Some(ch), Some(chat)) = (channel, chat) {
         let chan = match ch {
@@ -1928,13 +1918,14 @@ async fn deliver_run_result(
                     };
                     if let (true, Some(adapter)) = (sent, adapter) {
                         if let Err(e) = adapter.upload(chat, thread, attach_name, &bytes).await {
-                            tracing::debug!("workflow result: summary upload failed: {e}");
+                            failures.push("chat attachment");
+                            tracing::warn!(%run_id, "workflow result: summary upload failed: {e}");
                         }
                     } else {
-                        tracing::debug!("workflow result: chat send failed (token missing?)");
+                        failures.push("chat message");
                     }
                 }
-                _ => tracing::debug!("workflow result: no {ch} integration for workspace"),
+                _ => failures.push("chat integration"),
             }
         }
     }
@@ -1944,8 +1935,12 @@ async fn deliver_run_result(
         if let Err(e) =
             crate::scheduled_tasks_engine::deliver_webhook(url, &brief, attach_name, &bytes).await
         {
-            tracing::debug!("workflow result: webhook delivery failed: {e}");
+            failures.push("result webhook");
+            tracing::warn!(%run_id, "workflow result: webhook delivery failed: {e}");
         }
+    }
+    if !failures.is_empty() {
+        run::chat::notice_delivery_failure(ctx, workflow, run_id, &failures).await;
     }
 }
 
@@ -2056,6 +2051,7 @@ async fn execute_inner_attempt(
     log_tx: &tokio::sync::mpsc::UnboundedSender<String>,
     activity_tx: &tokio::sync::mpsc::UnboundedSender<NodeActivity>,
     progress: &ProgressSink,
+    active_deadline: impl std::future::Future<Output = ()>,
 ) -> Result<(Value, Vec<String>)> {
     if env.budget.expired() {
         return Err(otto_core::Error::Upstream(
@@ -2070,7 +2066,10 @@ async fn execute_inner_attempt(
         session_tx,
         log_tx,
         |local_tx| async move {
-            execute_node(
+            tokio::select! {
+                biased;
+                () = active_deadline => Err(otto_core::Error::Invalid(otto_workflows::checkpoint::ACTIVE_LIMIT.into())),
+                result = execute_node(
                 ctx,
                 ws,
                 user,
@@ -2082,8 +2081,8 @@ async fn execute_inner_attempt(
                 log_tx,
                 activity_tx,
                 progress,
-            )
-            .await
+                ) => result,
+            }
         },
     )
     .await
@@ -2140,7 +2139,7 @@ where
         }
     }
     let mut cleanup = Vec::new();
-    if stop_step_sessions_wanted(&node.kind, &node.params) {
+    if result.is_err() || stop_step_sessions_wanted(&node.kind, &node.params) {
         for id in sessions {
             stop_step_session(ctx, &id, &env.run_id, &mut cleanup).await;
         }
@@ -2459,6 +2458,10 @@ async fn provision_wf_worktrees(
     entries: &mut [crate::workflow_context::RepoEntry],
     synced: &HashMap<String, otto_git::branch_sync::SyncReport>,
 ) -> (Option<String>, Vec<String>) {
+    let _lease = otto_workflows::run_worktrees::WORKTREE_LOCKS
+        .lock(run_id)
+        .await;
+    let mut bases = HashMap::new();
     let mut primary: Option<String> = None;
     let mut failures: Vec<String> = Vec::new();
     let canon = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| std::path::PathBuf::from(p));
@@ -2474,12 +2477,19 @@ async fn provision_wf_worktrees(
         if base.is_empty() || canon(worktree) != canon(&repo.path) {
             continue;
         }
+        if bases
+            .insert(canon(&repo.path), base.to_owned())
+            .is_some_and(|prior| prior != base)
+        {
+            failures.push(format!("{} has more than one base in this run", repo.name));
+            continue;
+        }
         let synced = synced.get(repo_id).and_then(|r| r.resolved(base));
         match otto_workflows::run_worktrees::provision(
             &ctx.data_dir,
             run_id,
             &repo.path,
-            &repo.name,
+            (repo_id, &repo.name),
             base,
             synced,
         )
@@ -2505,6 +2515,14 @@ async fn provision_wf_worktrees(
 /// runs are reaped by the next sweep once their sessions are gone (or the
 /// reopen TTL has passed).
 async fn reap_run_worktrees(ctx: &ServerCtx, run_id: &str) {
+    let _lease = otto_workflows::run_worktrees::WORKTREE_LOCKS
+        .lock(run_id)
+        .await;
+    let repo = WorkflowsRepo::new(ctx.pool.clone());
+    if !matches!(repo.active_or_held_run_ids_in(&[run_id.into()]).await, Ok(ids) if ids.is_empty())
+    {
+        return;
+    }
     let dir = ctx.data_dir.join("workflow-runs").join(run_id);
     let Some(worktrees) = otto_workflows::run_worktrees::list_dirs(&dir).await else {
         otto_workflows::run_refs::release_pr_heads(&ctx.data_dir, run_id).await;
@@ -2527,28 +2545,33 @@ async fn reap_run_worktrees(ctx: &ServerCtx, run_id: &str) {
 pub async fn sweep_stale_run_worktrees(ctx: &ServerCtx) {
     // One sweep at a time: it also runs at every run end (deferred reaps), and
     // two sweeps committing/removing the same worktree would race.
-    static SWEEP: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    let Ok(_sweeping) = SWEEP.get_or_init(|| tokio::sync::Mutex::new(())).try_lock() else {
+    static SWEEP: OnceLock<tokio::sync::Mutex<Option<Instant>>> = OnceLock::new();
+    let Ok(mut last) = SWEEP.get_or_init(Default::default).try_lock() else {
         return;
     };
-    let dirs = otto_workflows::run_worktrees::list_dirs(&ctx.data_dir.join("workflow-runs")).await;
-    for dir in dirs.unwrap_or_default() {
-        let run_id = dir
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        // Active and held runs keep their worktrees (a held run resumes in them).
-        let active: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT id FROM workflow_runs WHERE id = ? AND (status IN ('pending','running') OR {})",
-            otto_state::workflows::HOLD_SQL
-        )))
-        .bind(&run_id)
-        .fetch_optional(&ctx.pool)
+    if last.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+        return;
+    }
+    let dirs = otto_workflows::run_worktrees::list_dirs(&ctx.data_dir.join("workflow-runs"))
         .await
-        .ok()
-        .flatten();
-        if active.is_none() {
+        .unwrap_or_default();
+    let run_ids: Vec<String> = dirs
+        .iter()
+        .filter_map(|d| d.file_name().map(|n| n.to_string_lossy().to_string()))
+        .collect();
+    let active_ids = match WorkflowsRepo::new(ctx.pool.clone())
+        .active_or_held_run_ids_in(&run_ids)
+        .await
+    {
+        Ok(ids) => ids,
+        Err(e) => {
+            tracing::warn!("wf reap: could not identify protected runs: {e}");
+            return;
+        }
+    };
+    *last = Some(Instant::now());
+    for run_id in run_ids {
+        if !active_ids.contains(&run_id) {
             reap_run_worktrees(ctx, &run_id).await;
         }
     }
@@ -2566,18 +2589,25 @@ const RUN_WORKTREE_REOPEN_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// run's end. Sessions elsewhere (review fleets, interactive ones) never hold.
 async fn run_worktrees_in_use(ctx: &ServerCtx, run_id: &str, dir: &std::path::Path) -> bool {
     use otto_core::domain::SessionStatus;
-    let Ok(run) = WorkflowsRepo::new(ctx.pool.clone())
-        .get_run(&run_id.to_string())
+    let (finished_at, sessions) = match WorkflowsRepo::new(ctx.pool.clone())
+        .run_session_refs(run_id)
         .await
-    else {
-        return false;
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return false,
+        Err(e) => {
+            tracing::warn!(%run_id, "wf reap: could not check session references: {e}");
+            return true;
+        }
     };
     let ttl = chrono::Duration::from_std(RUN_WORKTREE_REOPEN_TTL)
         .unwrap_or_else(|_| chrono::Duration::hours(24));
-    let reopen_window = run.finished_at.is_none_or(|f| chrono::Utc::now() - f < ttl);
-    for sid in run.nodes.iter().flat_map(|n| n.sessions.iter()) {
-        let Ok(s) = ctx.manager.get(sid).await else {
-            continue;
+    let reopen_window = finished_at.is_none_or(|f| chrono::Utc::now() - f < ttl);
+    for sid in &sessions {
+        let s = match ctx.manager.get(sid).await {
+            Ok(s) => s,
+            Err(otto_core::Error::NotFound(_)) => continue,
+            Err(_) => return true,
         };
         if !std::path::Path::new(&s.cwd).starts_with(dir) {
             continue;
@@ -2843,11 +2873,12 @@ mod progress_flush_tests {
     /// flushing for the pump's own destination must wait for the Flush barrier.
     #[tokio::test]
     async fn flush_for_skips_unrelated_destinations_and_waits_for_matching_one() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let sink = ProgressSink {
             tx: Some(tx),
             live: false,
             target: Some((Channel::Slack, "C1".into(), Some("T1".into()))),
+            latest_status: std::sync::Arc::new(std::sync::Mutex::new(None)),
         };
         // Different channel, different chat, different thread: none enqueue a Flush.
         for (ch, chat, thread) in [

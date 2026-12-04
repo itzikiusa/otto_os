@@ -3,7 +3,8 @@
   // upstream — the local commits a Create PR would send (T3 0.1.6 "review
   // local commits in the Diff pane"): all of them as one range, or one commit.
   import { focusRow, focusSettled } from './changesFocus';
-  import { buildSplitRows, indexNotesByLine, kindLabel, kindTone, notesForLine } from './changesHelpers';
+  import { tick } from 'svelte';
+  import { indexNotesByLine, kindLabel, kindTone, notesForLine, windowHunks } from './changesHelpers';
   import { api, isAbortError } from '../../lib/api/client';
   import { copyWithToast } from '../../lib/clipboard';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -50,6 +51,8 @@
   }
 
   const MAX_COMMITS = 50;
+  /** Diff lines rendered (and highlighted) per step of a long file. */
+  const LINE_STEP = 1000;
 
   let status = $state.raw<RepoStatusResp | null>(null);
   let summaryByPath = $state.raw<Record<string, { added: number; deleted: number }>>({});
@@ -75,6 +78,9 @@
   let diffMode = $state<'unified' | 'split'>('unified');
   let diffPaneEl = $state<HTMLDivElement | null>(null);
   let hunkCursor = $state(0);
+  /** `target\0path` whose per-file cap (`too_large`) the person lifted with "Load full". */
+  let fullFor = $state<string | null>(null);
+  let lineBudget = $state(LINE_STEP);
   let hlReady = $state(false);
   $effect(() => { void ensureHljs().then(() => (hlReady = true)); });
 
@@ -116,7 +122,9 @@
     const total = activeFileDiff?.hunks.length ?? 0;
     if (total === 0) return;
     hunkCursor = (hunkCursor + delta + total) % total;
-    diffPaneEl?.querySelector<HTMLElement>(`[data-hunk-idx="${hunkCursor}"]`)?.scrollIntoView({ block: 'start' });
+    const idx = hunkCursor;
+    if (idx >= shownDiff.shown.length) lineBudget = activeFileDiff!.hunks.slice(0, idx + 1).reduce((n, h) => n + h.lines.length, 0);
+    void tick().then(() => diffPaneEl?.querySelector<HTMLElement>(`[data-hunk-idx="${idx}"]`)?.scrollIntoView({ block: 'start' }));
   }
   async function stageFile(path: string): Promise<void> {
     if (!repo) return;
@@ -153,25 +161,32 @@
     const loadedFor = activeScope === 'commits' ? null : statusFor;
     if (focusSettled({ hit: !!hit, loading: statusLoading, loadedFor, repoId: repo?.id ?? null })) threads.changesFocus = null;
   });
-  // Keep a valid selection as the list changes.
+  // Keep a valid selection as the list changes (wait for refresh to finish before clearing).
   $effect(() => {
+    if (statusLoading && rows.length === 0) return;
     if (rows.length === 0) selectedPath = null;
     else if (!selectedPath || !rows.some((r) => r.path === selectedPath)) selectedPath = rows[0].path;
   });
 
   // Load working-tree status + numstat summary for the active repo.
+  let lastStatusRepoId: string | null = null;
   $effect(() => {
     void threadId;
     const repoId = repo?.id ?? null;
     void statusRetry;
     if (!repoId) {
+      lastStatusRepoId = null;
       status = null;
       summaryByPath = {};
       return;
     }
     const ctl = new AbortController();
-    status = null;
-    summaryByPath = {};
+    // Preserve previous rows while refreshing the same repo so selection and note drafts survive.
+    if (repoId !== lastStatusRepoId) {
+      lastStatusRepoId = repoId;
+      status = null;
+      summaryByPath = {};
+    }
     statusLoading = true;
     statusError = null;
     void Promise.all([
@@ -268,7 +283,9 @@
     const path = selectedPath;
     const target = diffTarget;
     const oldPath = selectedRow?.oldPath ?? null;
+    const full = fullFor === `${target}\0${path}`;
     hunkCursor = 0;
+    lineBudget = LINE_STEP;
     if (!repoId || !path || !target) {
       diffResp = null;
       diffError = null;
@@ -281,7 +298,7 @@
     diffError = null;
     const q = `target=${encodeURIComponent(target)}&path=${encodeURIComponent(path)}${
       oldPath && oldPath !== path && target !== 'working' ? `&old_path=${encodeURIComponent(oldPath)}` : ''
-    }`;
+    }${full ? '&full=true' : ''}`;
     void api
       .get<DiffResp>(`/repos/${repoId}/diff?${q}`, ctl.signal)
       .then((res) => {
@@ -300,18 +317,33 @@
 
   const activeFileDiff = $derived(diffResp?.files[0] ?? null);
   const activeLang = $derived(hlReady && activeFileDiff ? langFromPath(activeFileDiff.path) : null);
+  const shownDiff = $derived(activeFileDiff ? windowHunks(activeFileDiff.hunks, lineBudget, diffMode === 'split') : { shown: [], hidden: 0 });
 
   const notes = $derived(reviewNotes.for(threadId));
   const fileNotes = $derived(repo && activeFileDiff ? notes.filter((n) => n.repoId === repo.id && n.target === (diffTarget ?? 'working') && n.path === activeFileDiff.path) : []);
   const noteIdx = $derived(indexNotesByLine(fileNotes));
   let pending = $state<{ hunk: number; from: number; to: number } | null>(null);
+  let noteDrafts = new Map<string, string>();
+  let userPickedMode = false;
+  $effect(() => {
+    if (!userPickedMode && (viewport.isPhone || viewport.isTablet) && diffMode === 'split') diffMode = 'unified';
+  });
   /** A phone (upright or on its side): the note box is a sheet, not inline. */
   const sheet = $derived(viewport.isPhone || viewport.isShort);
+  let lastDiffScope = '';
   $effect(() => {
-    void activeFileDiff;
-    pending = null;
+    const scope = `${threadId ?? ''}:${repo?.id ?? ''}:${diffTarget ?? ''}:${selectedPath ?? ''}`;
+    if (scope !== lastDiffScope) {
+      lastDiffScope = scope;
+      pending = null;
+    }
   });
-  const pendingLines = $derived(pending && activeFileDiff ? activeFileDiff.hunks[pending.hunk].lines.slice(Math.min(pending.from, pending.to), Math.max(pending.from, pending.to) + 1) : []);
+  const pendingKey = $derived(
+    pending && activeFileDiff
+      ? `${threadId ?? ''}:${repo?.id ?? ''}:${diffTarget ?? 'working'}:${activeFileDiff.path}:${pending.hunk}:${Math.min(pending.from, pending.to)}:${Math.max(pending.from, pending.to)}`
+      : '',
+  );
+  const pendingLines = $derived(pending && activeFileDiff && activeFileDiff.hunks[pending.hunk] ? activeFileDiff.hunks[pending.hunk].lines.slice(Math.min(pending.from, pending.to), Math.max(pending.from, pending.to) + 1) : []);
   const pendingWhere = $derived(activeFileDiff && pendingLines.length ? `${activeFileDiff.path} · ${noteWhere(noteAnchor(pendingLines))}` : '');
   const picked = (h: number, l: number): boolean => !!pending && pending.hunk === h && l >= Math.min(pending.from, pending.to) && l <= Math.max(pending.from, pending.to);
   const editorAt = (h: number, l: number): boolean => !!pending && !sheet && pending.hunk === h && l === Math.max(pending.from, pending.to);
@@ -321,7 +353,12 @@
   }
   function saveNote(comment: string): void {
     if (!repo || !activeFileDiff || !threadId || !pendingLines.length) return;
+    if (pendingKey) noteDrafts.delete(pendingKey);
     reviewNotes.add(threadId, { repoId: repo.id, target: diffTarget ?? 'working', path: activeFileDiff.path, comment, ...noteAnchor(pendingLines) });
+    pending = null;
+  }
+  function cancelNote(): void {
+    if (pendingKey) noteDrafts.delete(pendingKey);
     pending = null;
   }
   function splitRowNotes(pair: { left: DiffLine | null; right: DiffLine | null }): ReviewNote[] {
@@ -500,7 +537,7 @@
             class:active={diffMode === 'split'}
             aria-pressed={diffMode === 'split'}
             onkeydown={onTabKey}
-            onclick={() => (diffMode = 'split')}
+            onclick={() => { userPickedMode = true; diffMode = 'split'; }}
           >
             Split
           </button>
@@ -627,9 +664,15 @@
             onretry={() => diffRetry++}
           >
             {#snippet emptyView()}
-              <p class="tch-diff-empty">
-                {activeFileDiff?.is_binary ? 'Binary file changed.' : 'Select a changed file to inspect its hunks.'}
-              </p>
+              {#if activeFileDiff?.too_large}
+                <p class="tch-diff-empty">Too large to show.
+                  <button type="button" class="btn small" data-testid="diff-load-full" onclick={() => (fullFor = `${diffTarget}\0${selectedPath}`)}>Load full</button>
+                </p>
+              {:else}
+                <p class="tch-diff-empty">
+                  {activeFileDiff?.is_binary ? 'Binary file changed.' : 'Select a changed file to inspect its hunks.'}
+                </p>
+              {/if}
             {/snippet}
 
             {#if activeFileDiff}
@@ -647,12 +690,12 @@
                 {/if}
               </div>
               <div class="tch-hunks mono hljs" dir="ltr">
-                {#each activeFileDiff.hunks as hunk, hIdx (hIdx)}
+                {#each shownDiff.shown as { hunk, hIdx, lines, split } (hIdx)}
                   <div class="tch-hunk-head" data-hunk-idx={hIdx}><span>{hunk.header}</span>
                     {#if oncontext && threadId}<button type="button" class="btn small ghost" data-testid="diff-hunk-context-{hIdx}" onclick={() => addDiff({ hunk: hIdx })}>Add hunk to chat</button>{/if}
                   </div>
-                  {#if diffMode === 'unified'}
-                    {#each hunk.lines as ln, lIdx (lIdx)}
+                  {#if !split}
+                    {#each lines as ln, lIdx (lIdx)}
                       <div class="tch-line {ln.origin}" class:picked={picked(hIdx, lIdx)}>
                         <span class="tch-ln">{ln.old_line ?? ''}</span>
                         {#if oncontext && threadId}
@@ -662,10 +705,10 @@
                         <span class="tch-code">{@html highlightLine(ln.content || ' ', activeLang)}</span>
                       </div>
                       {#each notesForLine(noteIdx, ln) as n (n.id)}{@render noteCard(n)}{/each}
-                      {#if editorAt(hIdx, lIdx)}<DiffNoteEditor where={pendingWhere} onsave={saveNote} oncancel={() => (pending = null)} onplain={oncontext ? plainLines : undefined} />{/if}
+                      {#if editorAt(hIdx, lIdx)}<DiffNoteEditor where={pendingWhere} initial={pendingKey ? (noteDrafts.get(pendingKey) ?? '') : ''} onchange={(v) => { if (pendingKey) noteDrafts.set(pendingKey, v); }} onsave={saveNote} oncancel={cancelNote} onplain={oncontext ? plainLines : undefined} />{/if}
                     {/each}
                   {:else}
-                    {#each buildSplitRows(hunk.lines) as pair, pIdx (pIdx)}
+                    {#each split as pair, pIdx (pIdx)}
                       {@const endIdx = pair.right ? pair.rightIdx : pair.leftIdx}
                       <div class="tch-split-row" class:picked={(pair.leftIdx >= 0 && picked(hIdx, pair.leftIdx)) || (pair.rightIdx >= 0 && picked(hIdx, pair.rightIdx))}>
                         <div class="tch-half {pair.left?.origin ?? 'empty'}">
@@ -682,11 +725,16 @@
                         </div>
                       </div>
                       {#each splitRowNotes(pair) as n (n.id)}{@render noteCard(n)}{/each}
-                      {#if editorAt(hIdx, endIdx) || (pair.left && pair.right && editorAt(hIdx, pair.leftIdx))}<DiffNoteEditor where={pendingWhere} onsave={saveNote} oncancel={() => (pending = null)} onplain={oncontext ? plainLines : undefined} />{/if}
+                      {#if editorAt(hIdx, endIdx) || (pair.left && pair.right && editorAt(hIdx, pair.leftIdx))}<DiffNoteEditor where={pendingWhere} initial={pendingKey ? (noteDrafts.get(pendingKey) ?? '') : ''} onchange={(v) => { if (pendingKey) noteDrafts.set(pendingKey, v); }} onsave={saveNote} oncancel={cancelNote} onplain={oncontext ? plainLines : undefined} />{/if}
                     {/each}
                   {/if}
                 {/each}
               </div>
+              {#if shownDiff.hidden > 0}
+                <p class="tch-diff-empty">
+                  <button type="button" class="btn small" data-testid="diff-show-more" onclick={() => (lineBudget += LINE_STEP)}>Show {Math.min(LINE_STEP, shownDiff.hidden)} more of {plural(shownDiff.hidden, 'hidden line')}</button>
+                </p>
+              {/if}
             {/if}
           </LoadState>
         </div>
@@ -731,7 +779,7 @@
   .tch-ln { inline-size: 36px; padding-inline: 4px; text-align: end; color: var(--text-dim); user-select: none; flex-shrink: 0; }
   .tch-sig { inline-size: 16px; text-align: center; color: var(--text-dim); user-select: none; flex-shrink: 0; }
   .tch-code { padding-inline-end: 12px; }
-  .tch-split-row { display: grid; grid-template-columns: repeat(2, minmax(220px, 1fr)); border-block-end: 1px solid var(--separator); }
-  .tch-half { display: flex; white-space: pre; overflow-x: auto; }
+  .tch-split-row { display: grid; grid-template-columns: repeat(2, minmax(max-content, 1fr)); min-width: max-content; border-block-end: 1px solid var(--separator); }
+  .tch-half { display: flex; white-space: pre; }
   .tch-half + .tch-half { border-inline-start: 1px solid var(--border); }
 </style>

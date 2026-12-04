@@ -14,7 +14,7 @@
   // via "Ask Otto", (2) directly in the Code panel, (3) — nothing is converted to
   // Mermaid/Excalidraw; this stays D2. Pan/zoom the preview.
   import { PAN_LABEL } from './panKeys';
-  import { PanZoom, type Transform } from './pointerZoom';
+  import { CANVAS_PAN_HELP, PanZoom, type Transform } from './pointerZoom';
   import { toastAgentEdit } from './agentUndo';
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';
@@ -30,6 +30,7 @@
   import type { CanvasDoc, CanvasFormat } from '../../lib/canvas/types';
   import { docFromAssist } from './assistDoc';
   import Icon from '../../lib/components/Icon.svelte';
+  import LoadState from '../../lib/components/LoadState.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import CodeEditor from '../../lib/components/CodeEditor.svelte';
 
@@ -47,8 +48,10 @@
   let content = $state<HTMLDivElement | null>(null);
   let svgHtml = $state('');
   let renderError = $state('');
+  let renderErrorKind = $state<'startup' | 'compile' | null>(null);
   let notD2 = $state(false);
   let generating = $state(false);
+  let exportingPng = $state(false);
   let codeOpen = $state(false);
   // Seeded synchronously (not in onMount) — canvas.rawDoc is already populated
   // by the store's open() before this component mounts, and the render $effect
@@ -133,6 +136,7 @@
     if (!text) {
       svgHtml = '';
       renderError = '';
+      renderErrorKind = null;
       notD2 = false;
       lastRendered = '';
       return;
@@ -143,6 +147,7 @@
       notD2 = true;
       svgHtml = '';
       renderError = '';
+      renderErrorKind = null;
       return;
     }
     notD2 = false;
@@ -150,16 +155,19 @@
     if (text === lastRendered && sketch === lastRenderedSketch && dark === lastRenderedDark) {
       // Undo back to the last valid diagram hits cache: clear any prior syntax error.
       renderError = '';
+      renderErrorKind = null;
       return;
     }
     const out = await renderD2(`cv-${sceneId ?? 'x'}-${token}`, text, { sketch, dark, isStale: () => token !== renderToken });
     if (token !== renderToken) return; // superseded
     if (out.error || !out.svg) {
       renderError = out.error || 'Couldn’t render the diagram';
+      renderErrorKind = out.errorKind ?? 'compile';
       announce(`Diagram error: ${renderError}`);
       return; // keep the last good SVG on screen
     }
     renderError = '';
+    renderErrorKind = null;
     lastRendered = text;
     lastRenderedSketch = sketch;
     lastRenderedDark = dark;
@@ -206,10 +214,28 @@
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
+  function retryRender(): void {
+    lastRendered = '';
+    renderError = '';
+    renderErrorKind = null;
+    void renderNow(pendingCode ?? canvas.source ?? '');
+  }
+
   async function downloadPng(): Promise<void> {
+    if (exportingPng) return;
     const svg = await exportSvg();
     if (!svg) return;
-    svgToPngDownload(svg, `${fileBase()}.png`);
+    exportingPng = true;
+    try {
+      const res = await svgToPngDownload(svg, `${fileBase()}.png`);
+      if (res.scaledDown) {
+        toasts.info('Exported scaled PNG', `Capped to ${res.width}×${res.height} px to stay within raster limits.`);
+      }
+    } catch (e) {
+      toastError('Couldn’t export PNG', e);
+    } finally {
+      exportingPng = false;
+    }
   }
   async function copySource(): Promise<void> {
     const ok = await copyText(pendingCode ?? canvas.source ?? '');
@@ -338,7 +364,7 @@
         class:grabbing={dragging}
         role="application"
         aria-label={PAN_LABEL}
-        title="Drag to pan · scroll to zoom · arrow keys pan when focused (Shift = bigger steps)"
+        title={CANVAS_PAN_HELP}
         bind:this={surface}
         {@attach (el) => pz.attach(el)}
       >
@@ -362,9 +388,13 @@
         {/if}
 
         {#if renderError}
-          <div class="err">
-            <Icon name="x" size={14} /> Diagram error: {renderError}
-          </div>
+          {#if renderErrorKind === 'startup'}
+            <div class="err"><LoadState what="the D2 renderer" variant="compact" error={renderError} empty onretry={retryRender} /></div>
+          {:else}
+            <div class="err">
+              <Icon name="x" size={14} /> Diagram error: {renderError}
+            </div>
+          {/if}
         {/if}
       </div>
 
@@ -403,7 +433,7 @@
           <button onclick={downloadSvg} title="Download SVG" aria-label="Download SVG">
             <Icon name="file" size={14} />
           </button>
-          <button onclick={downloadPng} title="Download PNG" aria-label="Download PNG">
+          <button onclick={() => void downloadPng()} disabled={exportingPng} title={exportingPng ? 'Exporting PNG…' : 'Download PNG'} aria-label="Download PNG">
             <Icon name="image" size={14} />
           </button>
           <button onclick={() => void copySource()} title="Copy source" aria-label="Copy source">

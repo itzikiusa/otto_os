@@ -5,7 +5,7 @@
 //! sandbox wrapper. Terminal output is kept up to its byte limit and also
 //! streamed into the tool row as it arrives.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -26,8 +26,69 @@ const MAX_TERMINALS: usize = 16;
 const DEFAULT_BYTE_LIMIT: usize = 1 << 20;
 const MAX_FILE_BYTES: u64 = 8 << 20;
 
+#[derive(Default)]
+struct OutputRing {
+    chunks: VecDeque<String>,
+    bytes: usize,
+    truncated: bool,
+}
+
+impl OutputRing {
+    fn push(&mut self, chunk: &str, limit: usize) {
+        if chunk.is_empty() {
+            return;
+        }
+        if limit == 0 {
+            self.truncated = true;
+            return;
+        }
+        if chunk.len() >= limit {
+            self.chunks.clear();
+            let mut start = chunk.len() - limit;
+            while !chunk.is_char_boundary(start) {
+                start += 1;
+            }
+            let tail = &chunk[start..];
+            self.bytes = tail.len();
+            self.chunks.push_back(tail.to_string());
+            self.truncated = true;
+            return;
+        }
+        self.bytes += chunk.len();
+        self.chunks.push_back(chunk.to_string());
+        while self.bytes > limit {
+            let front_len = self.chunks.front().map_or(0, String::len);
+            if self.bytes - front_len >= limit {
+                self.chunks.pop_front();
+                self.bytes -= front_len;
+                self.truncated = true;
+            } else {
+                let excess = self.bytes - limit;
+                if let Some(front) = self.chunks.front_mut() {
+                    let mut cut = excess;
+                    while !front.is_char_boundary(cut) {
+                        cut += 1;
+                    }
+                    front.drain(..cut);
+                    self.bytes -= cut;
+                    self.truncated = true;
+                }
+                break;
+            }
+        }
+    }
+
+    fn render(&self) -> (String, bool) {
+        let mut out = String::with_capacity(self.bytes);
+        for chunk in &self.chunks {
+            out.push_str(chunk);
+        }
+        (out, self.truncated)
+    }
+}
+
 struct Terminal {
-    output: Mutex<(String, bool)>,
+    output: Mutex<OutputRing>,
     exit: watch::Receiver<Option<(Option<i32>, Option<String>)>>,
     /// The command's process group (it leads its own): a kill reaches
     /// everything it started, also after the shell itself exited.
@@ -237,7 +298,7 @@ async fn run(
                 .map_err(|e| format!("could not start {program}: {e}"))?;
             let (tx, rx) = watch::channel(None);
             let t = Arc::new(Terminal {
-                output: Mutex::new((String::new(), false)),
+                output: Mutex::new(OutputRing::default()),
                 exit: rx,
                 pgid: child.id().map(|p| p as i32),
                 gone: Default::default(),
@@ -285,15 +346,7 @@ async fn run(
                         let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
                         {
                             let mut o = t.output.lock().unwrap_or_else(|e| e.into_inner());
-                            o.0.push_str(&chunk);
-                            if o.0.len() > limit {
-                                let mut cut = o.0.len() - limit;
-                                while !o.0.is_char_boundary(cut) {
-                                    cut += 1;
-                                }
-                                o.0.drain(..cut);
-                                o.1 = true;
-                            }
+                            o.push(&chunk, limit);
                         }
                         deliver(&inner, &live, epoch, |d| d.on_client_output(&tid, &chunk));
                     }
@@ -322,7 +375,7 @@ async fn run(
         }
         ClientOp::TerminalOutput { terminal_id } => {
             let t = term(&terminal_id)?;
-            let (output, truncated) = t.output.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let (output, truncated) = t.output.lock().unwrap_or_else(|e| e.into_inner()).render();
             let exit = t
                 .exit
                 .borrow()
@@ -460,7 +513,7 @@ mod tests {
         // drain), so a later release never signals its reused id.
         let (_tx, exit) = watch::channel(None);
         let t = Terminal {
-            output: Mutex::new((String::new(), false)),
+            output: Mutex::new(OutputRing::default()),
             exit,
             pgid: Some(left),
             gone: Default::default(),
@@ -501,5 +554,18 @@ mod tests {
             std::fs::metadata(root.path().join("b.txt")).unwrap().len(),
             big.len() as u64
         );
+    }
+
+    #[test]
+    fn output_ring_truncates_across_chunks_on_utf8_boundaries() {
+        let mut ring = OutputRing::default();
+        ring.push("aaaa", 6);
+        ring.push("bb", 6);
+        ring.push("€€", 6); // 6 bytes total -> drops "aaaa" and "bb" cleanly
+        assert_eq!(ring.render(), ("€€".into(), true));
+
+        let mut ring2 = OutputRing::default();
+        ring2.push("123€456", 5); // trims "123€" past the 3-byte '€' cleanly -> "456"
+        assert_eq!(ring2.render(), ("456".into(), true));
     }
 }

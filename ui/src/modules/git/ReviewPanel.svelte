@@ -45,6 +45,7 @@
   import { reviewBus } from '../../lib/events.svelte';
   import { appLive } from '../../lib/live';
   import { snippetLinesFor } from './reviewSnippetIndex';
+  import { collectSnippetPaths, sameReviewPayload } from './reviewPanelHelpers';
   import { handleEditKeydown, repoReviewConfigBadge, shouldCollapseReviewInputs } from './gitUiHelpers';
   import { copyWithToast } from '../../lib/clipboard';
   import { prFilesBridge, prFilesKey } from './prFilesBridge.svelte';
@@ -60,14 +61,9 @@
   let review: Review | null = $state.raw(null);
   // History: all past runs (newest first); review is always history[0] when set
   let history: Review[] = $state.raw([]);
-  /** JSON of the last review adopted from a poll/bus fetch: an unchanged
-   *  response is dropped instead of re-rendering every comment card. */
-  let lastReviewJson = '';
   let lastAdopted: Review | null = null;
   function adoptReview(r: Review): boolean {
-    const json = JSON.stringify(r);
-    if (review !== null && review === lastAdopted && json === lastReviewJson) return false;
-    lastReviewJson = json;
+    if (review !== null && review === lastAdopted && sameReviewPayload(lastAdopted, r)) return false;
     lastAdopted = r;
     review = r;
     history = history.length > 0 ? [r, ...history.slice(1)] : [r];
@@ -157,7 +153,15 @@
   let snippetFiles: Map<string, FileDiff> = $state.raw(new Map());
   let diffLoading = false;
   let diffAbort: AbortController | null = null;
-  onDestroy(() => diffAbort?.abort());
+  let reviewFetchAbort: AbortController | null = null;
+  let reviewFetchInflight: Promise<Review | null> | null = null;
+  const diffFailed = new Set<string>();
+  const SNIPPET_INITIAL_FILE_CAP = 20;
+  let historyLimit = $state(20);
+  onDestroy(() => {
+    diffAbort?.abort();
+    reviewFetchAbort?.abort();
+  });
   // Per-comment collapse state: true = expanded (default for draft)
   let diffExpanded: Record<string, boolean> = $state({});
 
@@ -196,12 +200,26 @@
     void refreshFromBus(evReviewId, evStatus);
   });
 
+  async function fetchLatestReview(generation: number): Promise<Review | null> {
+    if (reviewFetchInflight) return reviewFetchInflight;
+    const ctl = new AbortController();
+    reviewFetchAbort = ctl;
+    const p = api.get<Review>(`/repos/${repoId}/prs/${prNumber}/review`, ctl.signal)
+      .then((r) => (disposed || generation !== reviewGeneration || ctl.signal.aborted ? null : r))
+      .finally(() => {
+        if (reviewFetchAbort === ctl) reviewFetchAbort = null;
+        if (reviewFetchInflight === p) reviewFetchInflight = null;
+      });
+    reviewFetchInflight = p;
+    return p;
+  }
+
   /** Re-fetch the review when the WS bus fires. */
   async function refreshFromBus(evReviewId: string, evStatus: string): Promise<void> {
     const generation = reviewGeneration;
     try {
-      const r = await api.get<Review>(`/repos/${repoId}/prs/${prNumber}/review`);
-      if (disposed || generation !== reviewGeneration) return;
+      const r = await fetchLatestReview(generation);
+      if (!r) return;
       adoptReview(r);
       pollStale = false;
       // Kill the fallback poll if the review is now terminal.
@@ -272,8 +290,8 @@
         // Start the fallback poll while waiting for WS events.
         schedulePoll();
       }
-      lastReviewJson = review ? JSON.stringify(review) : '';
       lastAdopted = review;
+      historyLimit = 20;
       if (review?.status === 'done') {
         if (review.comments.length > 0) void loadDiff(rid, num);
         // Load persistent findings + merge-readiness for the done review.
@@ -296,17 +314,16 @@
     diffAbort?.abort();
     diffAbort = null;
     diffLoading = false;
+    diffFailed.clear();
     snippetFiles = new Map();
   }
 
-  /** Fetch the files the current review's comments point at (summary first
-   *  for rename pairing, then one per-file request each, 4 at a time). */
-  async function loadDiff(rid: string, num: number): Promise<void> {
+  async function loadDiff(rid: string, num: number, onlyPaths?: string[]): Promise<void> {
     const r = review;
-    if (!r || diffLoading) return;
-    const want = new Set<string>();
-    for (const c of r.comments) if (c.path !== null && c.line !== null && !snippetFiles.has(c.path)) want.add(c.path);
-    if (want.size === 0) return;
+    if (!r || (diffLoading && !onlyPaths)) return;
+    const cappedWant = collectSnippetPaths(r, snippetFiles, diffFailed, isDiffExpanded, SNIPPET_INITIAL_FILE_CAP, onlyPaths);
+    if (cappedWant.length === 0) return;
+    const wantSet = new Set(cappedWant);
     diffLoading = true;
     const ctl = new AbortController();
     diffAbort = ctl;
@@ -314,23 +331,30 @@
     try {
       const sum = await prDiffSummary(rid, num, ctl.signal);
       if (stale()) return;
-      const files = sum.files.filter((f) => want.has(f.path));
+      const byPath = new Map(sum.files.map((f) => [f.path, f]));
+      const files = cappedWant.map((p) => byPath.get(p)).filter((f): f is FileDiff => !!f && wantSet.has(f.path));
       const got = new Map(snippetFiles);
       for (let i = 0; i < files.length; i += 4) {
+        const batchFiles = files.slice(i, i + 4);
         const batch = await Promise.all(
-          files.slice(i, i + 4).map((f) =>
+          batchFiles.map((f) =>
             f.hunks.length > 0 && !f.hunks_omitted
               ? Promise.resolve(f)
               : prDiffFile(rid, num, f, false, ctl.signal).catch((e: unknown) => {
                   if (isAbortError(e)) throw e;
-                  return null; // non-blocking: that snippet simply won't show
+                  return null;
                 }),
           ),
         );
         if (stale()) return;
-        for (const f of batch) if (f && f.hunks.length > 0) got.set(f.path, f);
+        let addedAny = false;
+        for (let k = 0; k < batch.length; k++) {
+          const f = batch[k];
+          if (f && f.hunks.length > 0) { got.set(f.path, f); addedAny = true; }
+          else diffFailed.add(batchFiles[k].path);
+        }
+        if (addedAny) snippetFiles = new Map(got);
       }
-      snippetFiles = got;
     } catch {
       // non-blocking: diff preview simply won't show
     } finally {
@@ -676,7 +700,7 @@
     handleEditKeydown(e, { busy: !!actionBusy[c.id], onCancel: () => stopEditing(c.id), onSave: () => void saveEdit(c) });
   function openLoc(e: MouseEvent, path: string, line: number | null): void {
     if (e.shiftKey) { void copyWithToast(line !== null ? `${path}:${line}` : path, 'Location'); return; }
-    void prFilesBridge.open(prFilesKey(repoId, prNumber), path);
+    void prFilesBridge.open(prFilesKey(repoId, prNumber), path, line);
   }
 
   async function saveEdit(c: ReviewComment): Promise<void> {
@@ -721,9 +745,12 @@
     return c.state === 'draft';
   }
 
-  function toggleDiff(id: string, defaultExpanded: boolean): void {
-    const current = id in diffExpanded ? diffExpanded[id] : defaultExpanded;
-    diffExpanded = { ...diffExpanded, [id]: !current };
+  function toggleDiff(id: string, defaultExpanded: boolean, path?: string | null): void {
+    const next = !(id in diffExpanded ? diffExpanded[id] : defaultExpanded);
+    diffExpanded = { ...diffExpanded, [id]: next };
+    if (next && path && !snippetFiles.has(path) && !diffFailed.has(path)) {
+      void loadDiff(repoId, prNumber, [path]);
+    }
   }
 
   function isDiffExpanded(id: string, defaultExpanded: boolean): boolean {
@@ -1048,17 +1075,17 @@
             {/if}
 
             <!-- Diff snippet -->
-            {#if snippetLines !== null}
+            {#if snippetLines !== null || (c.path !== null && c.line !== null && !snippetFiles.has(c.path) && !diffFailed.has(c.path))}
               <div class="rp-diff-toggle-row">
                 <button
                   class="rp-diff-toggle"
-                  onclick={() => toggleDiff(c.id, defaultExpanded)}
+                  onclick={() => toggleDiff(c.id, defaultExpanded, c.path)}
                   aria-expanded={expanded}
                 >
                   <Icon name={expanded ? 'chevronDown' : 'chevronRight'} size={12} /> {expanded ? 'Hide diff' : 'Show diff'}
                 </button>
               </div>
-              {#if expanded}
+              {#if expanded && snippetLines !== null}
                 <div class="rp-diff-snippet" dir="ltr">
                   {#each snippetLines as dl}
                     {@const isTarget = (dl.new_line !== null && dl.new_line === c.line) || (dl.new_line === null && dl.old_line !== null && dl.old_line === c.line)}
@@ -1072,6 +1099,11 @@
                       <span class="rp-diff-content">{dl.content}</span>
                     </div>
                   {/each}
+          {#if history.length - 1 > historyLimit}
+            <button type="button" class="btn small ghost" onclick={() => (historyLimit += 20)}>
+              Show older reviews ({history.length - 1 - historyLimit} more)
+            </button>
+          {/if}
                 </div>
               {/if}
             {/if}
@@ -1094,7 +1126,7 @@
       </button>
       {#if headerOpen}
         <div class="rp-history-list">
-          {#each history.slice(1) as run, i (run.id)}
+          {#each history.slice(1, 1 + historyLimit) as run, i (run.id)}
             {@const isOpen = !!historyExpanded[i]}
             <div class="rp-history-run card">
               <button
@@ -1142,11 +1174,21 @@
                         </div>
                       </div>
                     {/each}
+          {#if history.length - 1 > historyLimit}
+            <button type="button" class="btn small ghost" onclick={() => (historyLimit += 20)}>
+              Show older reviews ({history.length - 1 - historyLimit} more)
+            </button>
+          {/if}
                   {/if}
                 </div>
               {/if}
             </div>
           {/each}
+          {#if history.length - 1 > historyLimit}
+            <button type="button" class="btn small ghost" onclick={() => (historyLimit += 20)}>
+              Show older reviews ({history.length - 1 - historyLimit} more)
+            </button>
+          {/if}
         </div>
       {/if}
     </div>
@@ -1521,65 +1563,15 @@
   }
 
   /* History section */
-  .rp-history {
-    margin-top: 20px;
-    border-top: 1px solid var(--border);
-    padding-top: 10px;
-  }
-  .rp-history-toggle {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    background: none;
-    border: none;
-    cursor: pointer;
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    color: var(--text-dim);
-    padding: 0;
-    line-height: 1.4;
-  }
-  .rp-history-toggle:hover {
-    color: var(--text);
-  }
-  .rp-history-list {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    margin-top: 8px;
-  }
-  .rp-history-run {
-    padding: 0;
-    overflow: hidden;
-  }
-  .rp-history-run-header {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    width: 100%;
-    background: none;
-    border: none;
-    cursor: pointer;
-    padding: 8px 12px;
-    text-align: start;
-    flex-wrap: wrap;
-  }
-  .rp-history-run-header:hover {
-    background: var(--hover);
-  }
-  .rp-history-run-body {
-    padding: 4px 8px 8px;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-  .rp-history-comment {
-    padding: 8px 12px;
-    opacity: 0.85;
-  }
-
+  .rp-history { margin-top: 20px; border-top: 1px solid var(--border); padding-top: 10px; }
+  .rp-history-toggle { display: inline-flex; align-items: center; gap: 4px; background: none; border: none; cursor: pointer; font-size: var(--fs-xs); font-weight: 600; color: var(--text-dim); padding: 0; line-height: 1.4; }
+  .rp-history-toggle:hover { color: var(--text); }
+  .rp-history-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+  .rp-history-run { padding: 0; overflow: hidden; }
+  .rp-history-run-header { display: flex; align-items: center; gap: 8px; width: 100%; background: none; border: none; cursor: pointer; padding: 8px 12px; text-align: start; flex-wrap: wrap; }
+  .rp-history-run-header:hover { background: var(--hover); }
+  .rp-history-run-body { padding: 4px 8px 8px; display: flex; flex-direction: column; gap: 6px; }
+  .rp-history-comment { padding: 8px 12px; opacity: 0.85; }
   .rp-launch-action { margin-block-start: 12px; }
-  @media (pointer: coarse), (max-width: 1024px) {
-    .rp-diff-toggle { min-block-size: var(--hit-min); }
-  }
+  @media (pointer: coarse), (max-width: 1024px) { .rp-diff-toggle { min-block-size: var(--hit-min); } }
 </style>

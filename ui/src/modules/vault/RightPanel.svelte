@@ -10,7 +10,7 @@
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   const PropertiesLazy = lazyComponent(() => import('./PropertiesEditor.svelte'));
   import KnowledgeMetadata from './KnowledgeMetadata.svelte';
-  import { slugifyHeading } from '../../lib/render/markdown';
+  import { resolverFrom, slugifyHeading } from '../../lib/render/markdown';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { plural } from '../../lib/plural';
@@ -44,19 +44,32 @@
     });
   });
 
-  function openOrCreateOutgoing(dstPath: string | null, rawTarget: string, newTab = false): void {
+  async function openOrCreateOutgoing(dstPath: string | null, rawTarget: string, newTab = false): Promise<void> {
     linkPreview.hide();
-    if (dstPath) {
-      if (/\.md$/i.test(dstPath)) void vault.open(dstPath, { newTab });
-      else void vault.openFile(dstPath, { newTab });
+    let resolved = dstPath;
+    const raw = rawTarget.split('#')[0]?.trim() ?? '';
+    if (!resolved && raw) {
+      resolved = resolverFrom(vault.note?.outgoing ?? [])(raw);
+      if (!resolved && vault.current) {
+        const hits = await vault.switcherQuery(raw).catch(() => []);
+        const want = raw.replace(/\.md$/i, '').toLowerCase();
+        const exact = hits.find((h) => {
+          const p = h.path.replace(/\.md$/i, '').toLowerCase();
+          const base = p.split('/').pop() ?? p;
+          return p === want || base === want || h.title.toLowerCase() === want || h.alias?.toLowerCase() === want;
+        });
+        if (exact) resolved = exact.path;
+      }
+    }
+    if (resolved) {
+      if (/\.md$/i.test(resolved)) void vault.open(resolved, { newTab });
+      else void vault.openFile(resolved, { newTab });
       return;
     }
-    const raw = rawTarget.split('#')[0]?.trim() ?? '';
     if (!raw) return;
     const p = raw.endsWith('.md') ? raw : `${raw}.md`;
-    void confirmer.ask(`Create “${p}”?`, { title: 'Create note', confirmLabel: 'Create', danger: false }).then((ok) => {
-      if (ok) void vault.createNote(p, `# ${raw}\n\n`);
-    });
+    const ok = await confirmer.ask(`Create “${p}”?`, { title: 'Create note', confirmLabel: 'Create', danger: false });
+    if (ok) void vault.createNote(p, `# ${raw}\n\n`);
   }
 
   const LIST_PAGE = 100;
@@ -101,9 +114,20 @@
 
   const OKF_FIELDS = new Set(['type', 'title', 'description', 'resource', 'tags', 'timestamp', 'generated', 'verified', 'sources', 'usage_window', 'status', 'stale_after', 'computation', 'executor', 'attester']);
 
-  function jumpToHeading(text: string): void {
+  const outlineHeadings = $derived.by(() => {
+    const counts = new Map<string, number>();
+    return (vault.note?.meta.headings ?? []).map((h) => {
+      const slug = slugifyHeading(h.text);
+      const occ = counts.get(slug) ?? 0;
+      counts.set(slug, occ + 1);
+      const id = occ > 0 ? `h-${slug}--${occ + 1}` : `h-${slug}`;
+      return { ...h, occ, id };
+    });
+  });
+
+  function jumpToHeading(text: string, occ: number, line?: number): void {
     // Keep user in their current view mode (Read / Split / Edit) instead of forcing Read!
-    vault.scrollToHeading(text);
+    vault.scrollToHeading(text, occ, line);
   }
 
   function openFinding(path: string, newTab = false): void {
@@ -147,7 +171,11 @@
       >
         {#snippet emptyView()}<div class="none">No linked mentions</div>{/snippet}
         {#if filteredBacklinks.length === 0 && backlinkFilter.trim()}
-          <div class="none">No matching backlinks</div>
+          <div class="none">
+            {hiddenBacklinks > 0
+              ? `No matches in the ${vault.backlinks.length.toLocaleString()} loaded backlinks (${hiddenBacklinks.toLocaleString()} more not yet loaded).`
+              : 'No matching backlinks'}
+          </div>
         {/if}
         {#each filteredBacklinks as bl (bl.path + bl.kind)}
           <button
@@ -222,15 +250,14 @@
       {#if (vault.note?.meta.headings.length ?? 0) === 0}
         <div class="none">No headings in this note</div>
       {:else}
-        {#each vault.note?.meta.headings ?? [] as h, i (i)}
-          {@const hid = `h-${slugifyHeading(h.text)}`}
+        {#each outlineHeadings as h, i (i)}
           <button
             type="button"
             class="item outline"
-            class:active-h={vault.activeHeadingId === hid}
+            class:active-h={vault.activeHeadingId === h.id}
             style="padding-inline-start: {10 + (h.level - 1) * 12}px"
             title={h.text}
-            onclick={() => jumpToHeading(h.text)}
+            onclick={() => jumpToHeading(h.text, h.occ, h.line)}
           >
             <div class="t">{h.text}</div>
           </button>

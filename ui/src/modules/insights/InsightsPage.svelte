@@ -22,7 +22,7 @@
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import type { InsightReport } from '../../lib/api/types';
-  import { scheduleCopy } from './scheduleStatus';
+  import { failingSchedules, scheduleCopy } from './scheduleStatus';
   import { toasts } from '../../lib/toast.svelte';
   import { router } from '../../lib/router.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
@@ -39,20 +39,27 @@
   import { downloadJson, downloadText } from '../../lib/components/exporters';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
-  import CapabilitiesPage from './CapabilitiesPage.svelte';
-  import ReportDetail, { type Kpi } from './ReportDetail.svelte';
-  import type { ViewMode } from './ReportDetail.svelte';
-  import { capabilitiesApi } from './capabilities';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
+  import type { Kpi, ViewMode } from './ReportDetail.svelte';
   import type { SupportBundle } from './capabilities';
+  const CapabilitiesLazy = lazyComponent(() => import('./CapabilitiesPage.svelte'));
+  const ReportDetailLazy = lazyComponent(() => import('./ReportDetail.svelte'));
   import { escapeHtml } from '../../lib/html';
-  import { METRIC_KEYS, delta, itemStatus, parseSummaryCached,
+  import { METRIC_KEYS, delta, parseSummaryCached,
     periodKey, reportMetrics, type MetricKey, type ParsedSummary } from './insightsParse';
+  import {
+    METRIC_LABEL,
+    buildRowStats,
+    createInsightsDerivations,
+    kindLabel,
+    statText,
+    statTitle,
+    summarizeActions,
+  } from './insightsListHelpers';
   import { insightsStore as s, type InsightsFilter } from './insightsStore.svelte';
 
-  // ---------------------------------------------------------------------------
   // Routing
-  // ---------------------------------------------------------------------------
-
   const tab = $derived(router.parts[1] === 'health' ? 'health' : 'reports');
 
   /** `daily:20260923_20260923` when the route names one report. */
@@ -73,6 +80,7 @@
     if (bundleLoading) return;
     bundleLoading = true;
     try {
+      const { capabilitiesApi } = await import('./capabilities');
       const bundle: SupportBundle = await capabilitiesApi.bundle();
       const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
       downloadJson(bundle, `otto-support-bundle-${ts}.json`);
@@ -91,14 +99,17 @@
   // Reports: load (backed by singleton insightsStore so state survives navigation)
   // ---------------------------------------------------------------------------
 
-  let mounted = false;
+  let mountedReports = false;
   $effect(() => {
-    if (mounted) return;
-    mounted = true;
+    if (tab !== 'reports') return;
+    if (mountedReports) return;
+    mountedReports = true;
     s.mount(untrack(() => routeKey));
   });
 
   const emptySchedule = $derived(scheduleCopy(s.schedule));
+  const scheduleFailures = $derived(failingSchedules(s.schedule));
+  let scheduleWarnDismissed = $state(false);
 
   function load(): Promise<void> {
     return s.load(routeKey, true);
@@ -113,24 +124,10 @@
   // ---------------------------------------------------------------------------
 
   const keyOf = (r: InsightReport): string => periodKey(r);
-
-  const parsedByKey = $derived.by(() => {
-    const m = new Map<string, ParsedSummary>();
-    for (const r of s.reports) {
-      const k = keyOf(r);
-      m.set(k, parseSummaryCached(s.fullMdMap.get(k) ?? r.summary));
-    }
-    return m;
-  });
+  const derivations = createInsightsDerivations();
+  const parsedByKey = $derived(derivations.deriveParsed(s.reports, s.fullMdMap));
   const seriesByKey = $derived(new Map(s.index.series.map((x) => [x.periodKey, x])));
-  const metricsByKey = $derived.by(() => {
-    const m = new Map<string, ReturnType<typeof reportMetrics>>();
-    for (const r of s.reports) {
-      const k = keyOf(r);
-      m.set(k, reportMetrics(parsedByKey.get(k)?.metrics ?? {}, seriesByKey.get(k)));
-    }
-    return m;
-  });
+  const metricsByKey = $derived(derivations.deriveMetrics(s.reports, parsedByKey, seriesByKey));
 
   function metricsOf(r: InsightReport) {
     return metricsByKey.get(keyOf(r)) ?? reportMetrics(parsedByKey.get(keyOf(r))?.metrics ?? {}, seriesByKey.get(keyOf(r)));
@@ -152,8 +149,11 @@
   const visibleKinds = $derived(kinds.filter((k) => k.id === 'all' || (counts[k.id] ?? 0) > 0));
   const filtered = $derived(s.filter === 'all' ? s.reports : s.reports.filter((r) => r.kind === s.filter));
 
+  const ROW_WINDOW = 200;
   const selectedIndex = $derived(s.selectedKey ? filtered.findIndex((r) => keyOf(r) === s.selectedKey) : -1);
-  const shownRows = $derived(filtered.slice(0, Math.max(s.listShown, selectedIndex + 1)));
+  const windowEnd = $derived(Math.min(filtered.length, Math.max(s.listShown, selectedIndex + 1)));
+  const windowStart = $derived(Math.max(0, windowEnd - ROW_WINDOW));
+  const shownRows = $derived(filtered.slice(windowStart, windowEnd));
   /** Phone: list/detail is push navigation — the report is pushed ("‹ Reports"). */
   let phoneDetail = $state(false);
   $effect(() => { phoneDetail = routeKey !== null; });
@@ -212,13 +212,6 @@
   // same kind, and a trend over the last 12 of that kind.
   // ---------------------------------------------------------------------------
 
-  const METRIC_LABEL: Record<MetricKey, string> = {
-    sessions: 'Sessions',
-    turns: 'Turns',
-    toolErrors: 'Tool errors',
-    spend: 'Spend',
-    achievement: 'Achievement',
-  };
   const TREND_LEN = 12;
 
   function sameKind(r: InsightReport): InsightReport[] {
@@ -305,6 +298,10 @@
     }
   }
 
+  function markdownReadyOf(r: InsightReport): boolean {
+    const k = keyOf(r);
+    return s.fullMdMap.has(k) && !s.summaryError[k] && !s.summaryReads.has(k);
+  }
   function markdownOf(r: InsightReport): string {
     return s.fullMdMap.get(keyOf(r)) ?? r.summary;
   }
@@ -312,7 +309,17 @@
     return `insights-${r.kind}-${r.period_start}${r.period_end !== r.period_start ? `_${r.period_end}` : ''}`;
   }
   function exportMd(r: InsightReport): void {
-    downloadText(markdownOf(r), `${fileStem(r)}.md`, 'text/markdown');
+    const text = markdownOf(r);
+    if (!markdownReadyOf(r) || !text.trim()) {
+      if (s.summaryError[keyOf(r)]) {
+        toastError('Summary couldn’t be loaded yet', s.summaryError[keyOf(r)]);
+        s.retrySummary(r);
+      } else {
+        toasts.info('Summary is still loading', 'Try exporting again once the full summary finishes loading.');
+      }
+      return;
+    }
+    downloadText(text, `${fileStem(r)}.md`, 'text/markdown');
     toasts.success('Summary exported', `${fileStem(r)}.md`);
   }
   async function downloadHtml(r: InsightReport): Promise<void> {
@@ -398,38 +405,12 @@
   // List-row helpers
   // ---------------------------------------------------------------------------
 
-  function kindLabel(k: string): string {
-    return k === 'adhoc' ? 'Ad-hoc' : k[0].toUpperCase() + k.slice(1);
-  }
-
-  const ROW_STATS: MetricKey[] = ['sessions', 'toolErrors', 'achievement'];
   function rowStats(r: InsightReport) {
-    const cur = metricsOf(r).values;
     const prev = previousOf(r);
-    const pv = prev ? metricsOf(prev).values : {};
-    return ROW_STATS.filter((k) => cur[k] != null).map((k) => ({ key: k, value: cur[k]!, d: delta(k, cur[k], pv[k]) }));
+    return buildRowStats(metricsOf(r).values, prev ? metricsOf(prev).values : {});
   }
-  function statText(k: MetricKey, v: number): string {
-    const n = Math.round(v);
-    if (k === 'achievement') return `${n}% achieved`;
-    if (k === 'toolErrors') return `${n.toLocaleString()} ${n === 1 ? 'error' : 'errors'}`;
-    return `${n.toLocaleString()} ${n === 1 ? 'session' : 'sessions'}`;
-  }
-  function statTitle(k: MetricKey, v: number): string {
-    return `${METRIC_LABEL[k]}: ${k === 'achievement' ? `${Math.round(v)}%` : Math.round(v).toLocaleString()}`;
-  }
-  function actionSummary(r: InsightReport): { total: number; regressed: number; improved: number; fresh: number } {
-    const acts = parsedByKey.get(keyOf(r))?.actions ?? [];
-    let regressed = 0;
-    let improved = 0;
-    let fresh = 0;
-    for (const a of acts) {
-      const st = itemStatus(a, s.index.ledger);
-      if (st === 'regressed') regressed++;
-      else if (st === 'improved' || st === 'closed') improved++;
-      else if (st === 'new') fresh++;
-    }
-    return { total: acts.length, regressed, improved, fresh };
+  function actionSummary(r: InsightReport) {
+    return summarizeActions(parsedByKey.get(keyOf(r)), s.index.ledger);
   }
   $effect(() => { if (s.runFailReason) announce(`${s.runFailKind === 'ended' ? 'The insights run didn’t publish a report.' : 'Couldn’t start the insights run.'} ${s.runFailReason}`, { assertive: true }); });
 </script>
@@ -439,23 +420,27 @@
     {#if selected}
       {@const parsed = parsedByKey.get(keyOf(selected)) ?? parseSummaryCached(selected.summary)}
       {@const prev = previousOf(selected)}
-      <ReportDetail
-        report={selected}
-        {parsed}
-        markdown={markdownOf(selected)}
-        summaryError={s.summaryError[keyOf(selected)] ?? null} summaryLoading={s.summaryReads.has(keyOf(selected))}
-        onretrysummary={() => s.retrySummary(selected)}
-        {kpis}
-        compareLabel={prev ? periodShort(prev) : null}
-        ledger={s.index.ledger}
-        {mode}
-        onmode={setMode}
-        onopenwindow={() => openWindow(selected)}
-        onexportmd={() => exportMd(selected)}
-        ondownloadhtml={() => downloadHtml(selected)}
+      <LazyMount
+        lazy={ReportDetailLazy}
+        what="this report"
+        variant="page"
+        props={{
+          report: selected, parsed, markdown: markdownOf(selected),
+          summaryError: s.summaryError[keyOf(selected)] ?? null,
+          summaryLoading: s.summaryReads.has(keyOf(selected)),
+          summaryReady: markdownReadyOf(selected),
+          onretrysummary: () => s.retrySummary(selected),
+          kpis, compareLabel: prev ? periodShort(prev) : null,
+          ledger: s.index.ledger, mode, onmode: setMode,
+          onopenwindow: () => openWindow(selected),
+          onexportmd: () => exportMd(selected),
+          ondownloadhtml: () => downloadHtml(selected),
+        }}
       />
     {:else if routeKey && s.routeLoadingKey === routeKey}
       <Skeleton rows={4} height={36} label="report" />
+    {:else if routeKey && s.routeError[routeKey]}
+      <LoadState what="this report" variant="page" error={s.routeError[routeKey]} empty onretry={() => void s.retryRouteReport(routeKey)} />
     {:else if routeKey}
       <EmptyState variant="page" icon="gauge" title="This report isn’t on disk" body="It may have been removed from the insights folder. Open the list to pick another period.">
         <button class="btn ghost" onclick={() => router.go('insights')}>Show all reports</button>
@@ -507,12 +492,24 @@
   <div class="sr-only" role="status">{s.pollRunId ? 'Generating the report' : ''}</div>
   {#if tab === 'health'}
     <PageBody width="readable">
-      <CapabilitiesPage />
+      <LazyMount lazy={CapabilitiesLazy} what="capabilities" variant="page" />
     </PageBody>
   {:else}
     <PageBody fill padded={false}>
-      {#if s.runFailReason || s.pollRunId}
+      {#if s.runFailReason || s.pollRunId || (s.reports.length > 0 && scheduleFailures.length > 0 && !scheduleWarnDismissed)}
         <div class="banners">
+          {#if s.reports.length > 0 && scheduleFailures.length > 0 && !scheduleWarnDismissed}
+            {@const sf = scheduleFailures[0]}
+            <div class="banner warn">
+              <Icon name="warning" size={14} />
+              <div class="banner-body">
+                <strong>Scheduled {sf.cadence} reports failed ({sf.period}).</strong>
+                <span>{sf.error}</span>
+              </div>
+              <button class="btn small" onclick={() => router.go('settings/insights')}>Schedule settings</button>
+              <button class="icon-btn" onclick={() => (scheduleWarnDismissed = true)} aria-label="Dismiss schedule warning" title="Dismiss"><Icon name="x" size={14} /></button>
+            </div>
+          {/if}
           {#if s.runFailReason}
             <div class="banner warn">
               <Icon name="warning" size={14} />
@@ -589,6 +586,11 @@
                   {/each}
                 </div>
               {/snippet}
+              {#if windowStart > 0}
+                <button class="btn small ghost more-reports" onclick={() => (s.listShown = Math.max(ROW_WINDOW, windowStart))}>
+                  Show newer reports
+                </button>
+              {/if}
               {#each shownRows as r (keyOf(r))}
                 {@const p = parsedByKey.get(keyOf(r))}
                 {@const acts = actionSummary(r)}

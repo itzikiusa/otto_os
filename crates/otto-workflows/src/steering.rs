@@ -1,11 +1,10 @@
 //! Steering notes for a running or held run (goal.md §2.4), ported from
 //! otto-automation's `goal_loop_steering`: queued in
 //! `<context dir>/steering.json` (atomic write + rename) by
-//! `POST /workflow-runs/{id}/steer` or the chat `note` op, and taken and
-//! cleared by the next agent step that starts, which gets a `[steering]`
-//! prompt section.
+//! `POST /workflow-runs/{id}/steer`, then claimed and acknowledged after the
+//! next agent turn completes successfully.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use otto_core::{Error, Result};
@@ -27,6 +26,8 @@ pub struct Note {
 /// Serializes queue and take, so a note queued while a step takes the queue
 /// is never lost.
 static LOCK: Mutex<()> = Mutex::new(());
+static CLAIMS: otto_core::keyed_lock::KeyedLocks<PathBuf> =
+    otto_core::keyed_lock::KeyedLocks::new();
 
 /// A trimmed note, or why it is refused.
 pub fn validate(raw: &str) -> Result<String> {
@@ -64,25 +65,52 @@ pub fn queue(dir: &Path, raw: &str, by: &str) -> Result<Vec<Note>> {
         text,
         by: by.to_string(),
     });
-    let bytes = serde_json::to_vec(&notes).map_err(|e| Error::Internal(e.to_string()))?;
+    write_queue(dir, &notes)?;
+    Ok(notes)
+}
+
+fn write_queue(dir: &Path, notes: &[Note]) -> Result<()> {
+    let bytes = serde_json::to_vec(notes).map_err(|e| Error::Internal(e.to_string()))?;
     let tmp = dir.join(format!("{FILE}.tmp.{}", otto_core::new_id()));
     std::fs::write(&tmp, bytes)
         .and_then(|()| std::fs::rename(&tmp, dir.join(FILE)))
         .map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             Error::Internal(format!("write steering notes: {e}"))
-        })?;
-    Ok(notes)
+        })
 }
 
-/// Take and clear the queue.
-pub fn take(dir: &Path) -> Vec<Note> {
-    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+pub struct Claim {
+    dir: PathBuf,
+    notes: Vec<Note>,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+/// Keep the on-disk queue intact until an agent has finished the turn.
+pub fn claim(dir: &Path) -> Option<Claim> {
+    let guard = CLAIMS.try_lock(dir)?;
     let notes = peek(dir);
-    if !notes.is_empty() {
-        let _ = std::fs::remove_file(dir.join(FILE));
+    (!notes.is_empty()).then(|| Claim {
+        dir: dir.into(),
+        notes,
+        _guard: guard,
+    })
+}
+
+impl Claim {
+    pub fn section(&self) -> String {
+        section(&self.notes)
     }
-    notes
+
+    pub fn acknowledge(self) -> Result<Vec<otto_core::workflows::HumanEntry>> {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let notes = peek(&self.dir);
+        let remaining = notes.strip_prefix(self.notes.as_slice()).ok_or_else(|| {
+            Error::Conflict("steering queue changed while delivering notes".into())
+        })?;
+        write_queue(&self.dir, remaining)?;
+        Ok(entries(&self.notes))
+    }
 }
 
 /// Queue a note on a run that is going or held (`POST /workflow-runs/{id}/steer`);
@@ -115,11 +143,8 @@ pub async fn queue_for_run(
         .collect())
 }
 
-/// The starting step's take: its `[steering]` section and one `steer`
-/// entry per note for the node's `human_log`.
-pub fn take_entries(dir: &Path) -> (String, Vec<otto_core::workflows::HumanEntry>) {
-    let notes = take(dir);
-    let entries = notes
+fn entries(notes: &[Note]) -> Vec<otto_core::workflows::HumanEntry> {
+    notes
         .iter()
         .map(|n| otto_core::workflows::HumanEntry {
             kind: "steer".into(),
@@ -131,8 +156,7 @@ pub fn take_entries(dir: &Path) -> (String, Vec<otto_core::workflows::HumanEntry
             by: n.by.clone(),
             at: chrono::Utc::now(),
         })
-        .collect();
-    (section(&notes), entries)
+        .collect()
 }
 
 /// The `[steering]` prompt section ("" for no notes).
@@ -168,11 +192,15 @@ mod tests {
         let q = queue(dir.path(), "skip the UI", "Ben").unwrap();
         assert_eq!(q.len(), 2);
         assert_eq!(q[0].text, "focus on the auth tests");
-        let taken = take(dir.path());
-        assert_eq!(taken, q);
-        assert!(peek(dir.path()).is_empty());
-        assert!(take(dir.path()).is_empty());
-        let s = section(&taken);
+        let first = claim(dir.path()).unwrap();
+        assert!(claim(dir.path()).is_none());
+        drop(first);
+        assert_eq!(peek(dir.path()), q);
+        let second = claim(dir.path()).unwrap();
+        let s = second.section();
+        queue(dir.path(), "after the claim", "Ann").unwrap();
+        assert_eq!(second.acknowledge().unwrap().len(), 2);
+        assert_eq!(peek(dir.path())[0].text, "after the claim");
         assert!(s.contains("[steering]\nNotes from Ann, Ben while this run was going"));
         assert!(s.contains("1. focus on the auth tests\n2. skip the UI"));
         assert!(section(&[]).is_empty());

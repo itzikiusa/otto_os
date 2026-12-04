@@ -1,9 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { byCreated, byRecent, groupAgentSessions, matchesQuery, sessionListStatus, type SessionListStatus } from '../src/modules/agents/agentsInbox.ts';
+import {
+  agentsInboxPrefsKey, byCreated, byRecent, groupAgentSessions, matchesQuery, nextNeedsYouSession,
+  parseAgentsInboxPreferences, sessionListStatus, visibleInboxThreads, type SessionListStatus,
+} from '../src/modules/agents/agentsInbox.ts';
 import type { Session } from '../src/lib/api/types';
 import { SCRATCH_ID } from '../src/lib/stores/sessionBuckets.ts';
 import { componentFunctions } from './componentFunctions.ts';
+import { loadSource } from './sourceHarness.ts';
 
 const s = (id: string, at = '2026-11-24T00:00:00Z', extra: Partial<Session> = {}): Session =>
   ({ id, title: id, provider: 'claude', cwd: '/w/' + id, created_at: at, last_active_at: at, ...extra }) as unknown as Session;
@@ -153,3 +157,220 @@ for (const [name, query, needsYouFilter] of [
     assert.equal(state.isCollapsed(group), true, 'clearing filters restores the saved fold');
   });
 }
+
+test('visibleInboxThreads returns the same array when not hiding (no per-render copy)', () => {
+  const list = [{ id: 'a' }, { id: 'b' }];
+  assert.equal(visibleInboxThreads(list, false), list);
+  assert.deepEqual(visibleInboxThreads(list, true), []);
+});
+
+test('agentsInboxState reads localStorage once per key, not on every preferences read', () => {
+  let reads = 0;
+  const store = new Map<string, string>([['otto_agents_inbox:user-a', JSON.stringify({ hideThreads: true })]]);
+  const inbox = loadSource(
+    new URL('../src/modules/agents/agentsInboxState.svelte.ts', import.meta.url),
+    {
+      '../../lib/storage': { lsGet: (k: string) => { reads++; return store.get(k) ?? null; }, lsSet: (k: string, v: string) => void store.set(k, v) },
+      '../../lib/stores/auth.svelte': { auth: { me: { id: 'user-a' } } },
+    },
+    {},
+    { relative: true },
+  ).agentsInboxState;
+  for (let i = 0; i < 5; i++) assert.equal(inbox.hideThreads, true);
+  assert.equal(reads, 1);
+});
+
+test('parseAgentsInboxPreferences defaults hideThreads to false and preserves legacy preferences', () => {
+  assert.deepEqual(parseAgentsInboxPreferences(null), { groupBy: 'workspace', collapsed: [], hideThreads: false });
+  assert.deepEqual(parseAgentsInboxPreferences('{not-json'), { groupBy: 'workspace', collapsed: [], hideThreads: false });
+  assert.deepEqual(
+    parseAgentsInboxPreferences(JSON.stringify({ groupBy: 'status', collapsed: ['ws-1', 42] })),
+    { groupBy: 'status', collapsed: ['ws-1'], hideThreads: false },
+    'legacy saved JSON without hideThreads defaults hideThreads to false',
+  );
+  assert.deepEqual(
+    parseAgentsInboxPreferences(JSON.stringify({ groupBy: 'none', collapsed: ['ws-a'], hideThreads: true })),
+    { groupBy: 'none', collapsed: ['ws-a'], hideThreads: true },
+  );
+  assert.equal(parseAgentsInboxPreferences(JSON.stringify({ hideThreads: 'yes' })).hideThreads, false);
+  assert.equal(agentsInboxPrefsKey('u-42'), 'otto_agents_inbox:u-42');
+  assert.equal(agentsInboxPrefsKey(null), 'otto_agents_inbox:anonymous');
+  assert.equal(agentsInboxPrefsKey(undefined), 'otto_agents_inbox:anonymous');
+});
+
+test('agentsInboxState persists hideThreads per signed-in user alongside groupBy and collapsed', () => {
+  const store = new Map<string, string>();
+  store.set('otto_agents_inbox:user-a', JSON.stringify({ groupBy: 'status', collapsed: ['ws-old'] }));
+  const auth = { me: { id: 'user-a' } as { id: string } | null };
+  const loadInboxState = () =>
+    loadSource(
+      new URL('../src/modules/agents/agentsInboxState.svelte.ts', import.meta.url),
+      {
+        '../../lib/storage': {
+          lsGet: (k: string) => store.get(k) ?? null,
+          lsSet: (k: string, v: string) => { store.set(k, v); },
+        },
+        '../../lib/stores/auth.svelte': { auth },
+      },
+      {},
+      { relative: true },
+    ).agentsInboxState;
+
+  const inbox = loadInboxState();
+  assert.equal(inbox.hideThreads, false, 'default is false so threads remain visible until opted in');
+  assert.equal(inbox.preferences.groupBy, 'status');
+  assert.deepEqual([...inbox.preferences.collapsed], ['ws-old']);
+
+  inbox.setHideThreads(true);
+  assert.equal(inbox.hideThreads, true);
+  assert.deepEqual(JSON.parse(store.get('otto_agents_inbox:user-a')!), {
+    groupBy: 'status',
+    collapsed: ['ws-old'],
+    hideThreads: true,
+  });
+
+  // Switching signed-in users isolates preferences per user.
+  auth.me = { id: 'user-b' };
+  assert.equal(inbox.hideThreads, false);
+  assert.equal(inbox.preferences.groupBy, 'workspace');
+
+  // Returning to user-a (and even after a full reload) restores hideThreads: true.
+  auth.me = { id: 'user-a' };
+  assert.equal(inbox.hideThreads, true);
+  const reloaded = loadInboxState();
+  assert.equal(reloaded.hideThreads, true);
+  assert.equal(reloaded.preferences.groupBy, 'status');
+
+  // Turning Hide threads off persists false immediately without losing grouping or folds.
+  reloaded.setHideThreads(false);
+  assert.equal(reloaded.hideThreads, false);
+  assert.deepEqual(JSON.parse(store.get('otto_agents_inbox:user-a')!), {
+    groupBy: 'status',
+    collapsed: ['ws-old'],
+    hideThreads: false,
+  });
+});
+
+test('hideThreads excludes runtime threads from live list, workspace counts, History, and ⌥⌘N attention order', () => {
+  const pty1 = s('pty-1', recent, { workspace_id: 'ws-a', created_at: recent });
+  const pty2 = s('pty-2', old, { workspace_id: 'ws-a', created_at: old });
+  const threadA = s('thr-a', latest, { workspace_id: 'ws-a', created_at: latest });
+  const threadB = s('thr-b', latest, { workspace_id: 'ws-b', created_at: latest });
+  const archivedPty = s('arch-pty', old, { workspace_id: 'ws-a', archived: true });
+  const archivedThread = s('arch-thr', latest, { workspace_id: 'ws-b', archived: true });
+
+  const labels: Record<string, string> = { 'ws-a': 'Alpha', 'ws-b': 'Beta' };
+  const live = (hideThreads: boolean) => {
+    const visibleThreads = visibleInboxThreads([threadA, threadB], hideThreads);
+    const all = [pty1, pty2, ...visibleThreads];
+    const groups = groupAgentSessions(all, () => 'idle', 'workspace', 'ws-a', false, (id) => labels[id] ?? id);
+    return { total: all.length, groups };
+  };
+
+  const shown = live(false);
+  assert.equal(shown.total, 4);
+  assert.deepEqual(
+    shown.groups.map((g) => [g.key, g.sessions.length, g.sessions.map((x) => x.id)]),
+    [
+      ['ws-a', 3, ['thr-a', 'pty-1', 'pty-2']],
+      ['ws-b', 1, ['thr-b']],
+    ],
+  );
+
+  const hidden = live(true);
+  assert.equal(hidden.total, 2, 'total Sessions count excludes hidden threads');
+  assert.deepEqual(
+    hidden.groups.map((g) => [g.key, g.sessions.length, g.sessions.map((x) => x.id)]),
+    [['ws-a', 2, ['pty-1', 'pty-2']]],
+    'workspace counts exclude threads and omit thread-only workspaces',
+  );
+
+  // History excludes archived threads when hideThreads is enabled and restores them when off.
+  assert.deepEqual([archivedPty, ...visibleInboxThreads([archivedThread], true)].map((x) => x.id), ['arch-pty']);
+  assert.deepEqual([archivedPty, ...visibleInboxThreads([archivedThread], false)].map((x) => x.id), ['arch-pty', 'arch-thr']);
+
+  // ⌥⌘N skips waiting runtime threads when hideThreads is enabled.
+  const waiting = new Set(['thr-a', 'pty-2']);
+  const poolHidden = [pty1, pty2, ...visibleInboxThreads([threadA, threadB], true)];
+  const poolShown = [pty1, pty2, ...visibleInboxThreads([threadA, threadB], false)];
+  assert.equal(nextNeedsYouSession(poolHidden, null, (id) => waiting.has(id))?.id, 'pty-2');
+  assert.equal(nextNeedsYouSession(poolHidden, 'pty-2', (id) => waiting.has(id)), null);
+  assert.equal(nextNeedsYouSession(poolShown, 'pty-2', (id) => waiting.has(id))?.id, 'thr-a');
+});
+
+test('AgentsInbox sortMenu exposes Hide threads toggle and AgentsPage openNextNeedsYou skips hidden threads', async () => {
+  let shownItems: Array<{ label?: string; checked?: boolean; action?: () => void }> = [];
+  let hideThreads = false;
+  const setCalls: boolean[] = [];
+  const sortCtx = componentFunctions(new URL('../src/modules/agents/AgentsInbox.svelte', import.meta.url), ['sortMenu'], {
+    multiWorkspace: true,
+    SESSION_GROUPING_LABELS: { workspace: 'Workspace', status: 'Status', none: 'None' },
+    grouping: 'workspace',
+    sessionOrder: { mode: 'recent', setMode() {}, reset() {} },
+    manualSort: false,
+    canUsage: false,
+    byRecent: (x: unknown[]) => x,
+    ws: { allWorkspaces: true, needsYouFilter: false, plainAgentSessions: [], setAllWorkspaces() {} },
+    hideThreads,
+    agentsInboxState: {
+      patchPreferences() {},
+      setHideThreads(next: boolean) {
+        setCalls.push(next);
+        hideThreads = next;
+      },
+    },
+    ctxMenu: {
+      showAt(_el: unknown, items: typeof shownItems) {
+        shownItems = items;
+      },
+    },
+  });
+  sortCtx.sortMenu({ currentTarget: {} });
+  const item = shownItems.find((i) => i.label === 'Hide threads');
+  assert.ok(item, 'sortMenu includes Hide threads checkbox item');
+  assert.equal(item.checked, false);
+  item.action?.();
+  assert.deepEqual(setCalls, [true]);
+
+  // AgentsPage openNextNeedsYou skips thread feeds and runtime threads when hideThreads is on.
+  const pty1 = s('pty-1', recent, { workspace_id: 'ws-a' });
+  const thread1 = s('thr-1', latest, { workspace_id: 'ws-a' });
+  const navigated: string[] = [];
+  const toastsInfo: string[] = [];
+  let ensuredFeeds = 0;
+  const pageCtx = componentFunctions(new URL('../src/modules/agents/AgentsPage.svelte', import.meta.url), ['openNextNeedsYou'], {
+    agentsInboxState: { hideThreads: true },
+    rt: { rows: () => [thread1] },
+    nav: { threadClass: () => 'needs', threadLastKnownState: () => ({ key: 'needs' }) },
+    ensureThreadFeeds: async () => { ensuredFeeds++; },
+    isForeground: () => true,
+    SCRATCH_WORKSPACE_ID: SCRATCH_ID,
+    visibleInboxThreads,
+    nextNeedsYouSession,
+    ws: {
+      multiWorkspaceScope: false,
+      currentId: 'ws-a',
+      plainAgentSessions: [pty1],
+      scratchSessions: [],
+      otherAgentSessions: [],
+      activeSessionId: null,
+      unread: {},
+      needsYou: {},
+      openInWorkspace() {},
+      openSession() {},
+      navigateToSession(id: string) { navigated.push(id); },
+    },
+    toasts: { info(title: string) { toastsInfo.push(title); } },
+  });
+
+  const jumpedWhenHidden = await pageCtx.openNextNeedsYou();
+  assert.equal(jumpedWhenHidden, false, 'does not jump to a waiting thread when Hide threads is enabled');
+  assert.equal(ensuredFeeds, 0);
+  assert.deepEqual(navigated, []);
+  assert.deepEqual(toastsInfo, ['All caught up']);
+
+  pageCtx.agentsInboxState.hideThreads = false;
+  const jumpedWhenShown = await pageCtx.openNextNeedsYou();
+  assert.equal(jumpedWhenShown, true, 'jumps to the waiting thread once Hide threads is turned off');
+  assert.deepEqual(navigated, ['thr-1']);
+});

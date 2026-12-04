@@ -23,17 +23,20 @@ export function agentCapabilityChips(
   if (autonomy?.proactive.enabled) {
     chips.push({
       id: 'mode',
-      label: `Autonomous · ${autonomy.proactive.runs_per_day}/day`,
-      tone: 'accent',
-      title: `Can start up to ${autonomy.proactive.runs_per_day} proactive runs per day on its standing goals`,
+      // A paused agent starts nothing on its own: say so, not its budget.
+      label: agent.enabled ? `Autonomous · ${autonomy.proactive.runs_per_day}/day` : 'Autonomous · paused',
+      tone: agent.enabled ? 'accent' : 'neutral',
+      title: agent.enabled
+        ? `Can start up to ${autonomy.proactive.runs_per_day} proactive runs per day on its standing goals`
+        : 'Background work is paused with the agent; resume it to start proactive runs again',
       tab: 'autonomy',
     });
   } else if (allReadOnly) {
     chips.push({
       id: 'mode',
-      label: 'Read-only',
+      label: 'Routines read-only',
       tone: 'neutral',
-      title: 'All active routines are confined to read-only mode',
+      title: 'Its active routines only read and report; chat and Run now can still be directed',
       tab: 'routines',
     });
   } else {

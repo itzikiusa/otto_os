@@ -13,7 +13,7 @@
   // is already known about their health (lib/stores/connectionList.svelte.ts);
   // nothing is tested because the list rendered — Test is in the row's ⋯.
   // Its own small chunk: forms, dialogs and the workbench load on first use.
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   import InboxRow from '../../lib/components/InboxRow.svelte';
@@ -25,13 +25,14 @@
   import Icon from '../../lib/components/Icon.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { connectionList } from '../../lib/stores/connectionList.svelte';
+  import { sftp } from '../../lib/stores/sftp.svelte';
   import { brokers } from '../../lib/stores/brokers.svelte';
   import { workbenchOpenState } from '../../lib/stores/workbenchOpenState.svelte';
   import { orderedWorkbenchTabs, workbenchTabCloseMenuItems, type WorkbenchTabRef } from '../../lib/database/workbenchTabs';
   import { ws, DB_PANE_ID } from '../../lib/stores/workspace.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
-  import { engineGlyph } from '../../lib/stores/database/model';
+  import { engineGlyph } from '../../lib/database/engineGlyph';
   import { api } from '../../lib/api/client';
   import { router } from '../../lib/router.svelte';
   import { registry } from '../../lib/commands.svelte';
@@ -41,7 +42,7 @@
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';
   import { copyWithToast } from '../../lib/clipboard';
-  import { splitUriPassword } from './connectionUri';
+  import { connectionUriWithoutPassword } from './connectionUri';
   import { popoutItems } from '../../lib/popoutMenu';
   import { lsGet, lsSet } from '../../lib/storage';
   import { plural } from '../../lib/plural';
@@ -51,7 +52,7 @@
   import type { BrokerCluster, Connection, ConnectionKind, ConnectionSection, DbTestResult, TestConnectionResp } from '../../lib/api/types';
   import {
     KIND_LABEL, KIND_ORDER, buildSectionIndex, fromCluster, fromConnection, groupItems, liveRowWord, rankItems,
-    type ListItem,
+    resolveActiveSearchItem, stepSearchSelection, type ListItem,
   } from './connectionRows';
   import OpenSessionsStrip, { type OpenSessionItem } from './OpenSessionsStrip.svelte';
 
@@ -244,22 +245,32 @@
       ? [{ key: 'search', label: null, items: shown, section: null }]
       : groupItems(shown, connectionList.sections, narrowed, isConnectedItem),
   );
-  let searchIdx = $state(0);
+  let listEl = $state<HTMLDivElement | null>(null);
+  let activeSearchId = $state<string | null>(null);
   $effect(() => {
     void q;
-    void shown.length;
-    searchIdx = 0;
+    activeSearchId = null;
   });
-  const activeSearchItem = $derived(hasQuery && shown.length > 0 ? shown[Math.min(searchIdx, shown.length - 1)] : null);
+  const activeSearchItem = $derived(hasQuery ? resolveActiveSearchItem(shown, activeSearchId) : null);
+  const searchOptionId = (id: string): string => `conn-search-opt-${id}`;
+  async function scrollSearchRowIntoView(id: string): Promise<void> {
+    await tick();
+    const escaped =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(id)
+        : id.replace(/["\\]/g, '\\$&');
+    listEl?.querySelector<HTMLElement>(`.conn-row[data-connection-id="${escaped}"]`)?.scrollIntoView?.({ block: 'nearest' });
+  }
   function onSearchKeydown(e: KeyboardEvent): void {
     // Never confirm a match while an IME composition is active.
     if (e.isComposing || e.keyCode === 229) return;
-    if (e.key === 'ArrowDown' && hasQuery && shown.length > 0) {
+    if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && hasQuery && shown.length > 0) {
       e.preventDefault();
-      searchIdx = (searchIdx + 1) % shown.length;
-    } else if (e.key === 'ArrowUp' && hasQuery && shown.length > 0) {
-      e.preventDefault();
-      searchIdx = (searchIdx - 1 + shown.length) % shown.length;
+      const nextId = stepSearchSelection(shown, activeSearchId, e.key === 'ArrowDown' ? 1 : -1);
+      if (nextId) {
+        activeSearchId = nextId;
+        void scrollSearchRowIntoView(nextId);
+      }
     } else if (e.key === 'Enter' && activeSearchItem) {
       e.preventDefault();
       open(activeSearchItem);
@@ -303,11 +314,17 @@
   let clusterForm = $state<{ cluster: BrokerCluster | null } | null>(null);
   let sftpFor = $state<Connection | null>(null);
   let accessFor = $state<Connection | null>(null);
+  function closeSftp(): void {
+    const id = sftpFor?.id;
+    sftpFor = null;
+    if (id) sftp.reset(id);
+  }
   // A new identity (sign-out, token swap) must not keep the old one's forms or access editor open.
   $effect(() =>
     resourceAccess.subscribe((change) => {
       if (change.type !== 'reset' || !change.identity) return;
       form = clusterForm = null;
+      if (sftpFor) sftp.reset(sftpFor.id);
       sftpFor = accessFor = null;
       importOpen = false;
       q = '';
@@ -401,34 +418,6 @@
       const { [c.id]: _, ...rest } = testing;
       testing = rest;
     }
-  }
-
-  /** Build a shareable connection URI with credentials omitted (never includes password). */
-  function connectionUriWithoutPassword(c: Connection): string | null {
-    const p = (c.params ?? {}) as Record<string, unknown>;
-    if (c.kind === 'custom') return null;
-    if (c.kind === 'mongodb') {
-      const raw = String(p.conn_string ?? '').trim();
-      if (!raw) return null;
-      const split = splitUriPassword(raw);
-      return split ? split.template.replace(':{secret}@', '@') : raw;
-    }
-    const hostRaw = String(p.host ?? '').trim();
-    if (!hostRaw) return null;
-    const host = hostRaw.includes(':') && !hostRaw.startsWith('[') ? `[${hostRaw}]` : hostRaw;
-    const port = p.port !== undefined && p.port !== null && String(p.port) !== '' ? `:${p.port}` : '';
-    const user = String(p.user ?? '').trim();
-    const db = String(p.db ?? p.database ?? '').trim();
-    const tls = (p.tls as Record<string, unknown> | undefined) ?? undefined;
-    const tlsOn = tls?.mode === 'required' || tls?.mode === 'preferred' || p.secure === true;
-    const scheme =
-      c.kind === 'redis' ? (tlsOn ? 'rediss' : 'redis')
-      : c.kind === 'clickhouse' ? (tlsOn ? 'clickhouse+https' : 'clickhouse')
-      : c.kind === 'postgres' ? 'postgresql'
-      : c.kind;
-    const authPart = user ? `${encodeURIComponent(user)}@` : '';
-    const dbPart = db ? `/${encodeURIComponent(db)}` : '';
-    return `${scheme}://${authPart}${host}${port}${dbPart}`;
   }
 
   async function openBesideAgents(c: Connection): Promise<void> {
@@ -613,7 +602,21 @@
     {#if !isEmpty}
       <div class="conn-search" role="search">
         <Icon name="search" size={14} />
-        <input class="conn-search-input" type="search" bind:value={q} onkeydown={onSearchKeydown} placeholder="Search connections" aria-label="Search connections" spellcheck="false" dir="auto" />
+        <input
+          class="conn-search-input"
+          type="search"
+          role="combobox"
+          aria-autocomplete="list"
+          aria-expanded={hasQuery && shown.length > 0}
+          aria-controls={hasQuery && shown.length > 0 ? 'conn-search-listbox' : undefined}
+          aria-activedescendant={activeSearchItem ? searchOptionId(activeSearchItem.id) : undefined}
+          bind:value={q}
+          onkeydown={onSearchKeydown}
+          placeholder="Search connections"
+          aria-label="Search connections"
+          spellcheck="false"
+          dir="auto"
+        />
         <button class="btn small ghost" aria-haspopup="menu" onclick={filterMenu} data-testid="conn-filter">
           <Icon name="filter" size={12} /> Filter
         </button>
@@ -675,7 +678,13 @@
       {#if shown.length === 0 && narrowed}
         <EmptyState icon="search" title="No matches" body="No connection matches this search or filter." actionLabel="Clear" actionKind="secondary" onaction={() => { q = ''; setKind('all'); section = null; }} />
       {:else}
-        <div class="conn-list">
+        <div
+          class="conn-list"
+          bind:this={listEl}
+          id={hasQuery ? 'conn-search-listbox' : undefined}
+          role={hasQuery ? 'listbox' : undefined}
+          aria-label={hasQuery ? 'Matching connections' : undefined}
+        >
           {#each groups as g (g.key)}
             {#if g.label === null}
               {@render rows(g.items)}
@@ -706,7 +715,13 @@
     {@const w = testing[item.id] ? null : liveRowWord(ls.live, ls.latencyMs, check, now, (at) => rel(at))}
     {@const env = envWord(item)}
     {@const secLabel = hasQuery ? pathOfSection(item.sectionId) : ''}
-    <div class="conn-row" data-connection-id={item.id}>
+    <div
+      class="conn-row"
+      data-connection-id={item.id}
+      id={hasQuery ? searchOptionId(item.id) : undefined}
+      role={hasQuery ? 'option' : undefined}
+      aria-selected={hasQuery ? activeSearchItem?.id === item.id : undefined}
+    >
       <InboxRow
         twoLine
         onPage
@@ -760,7 +775,7 @@
     props={{ cluster: clusterForm.cluster, onclose: () => { clusterForm = null; if (ws.currentId) void brokers.load(ws.currentId, { withSections: false }); } }} />
 {/if}
 {#if sftpFor}
-  <LazyMount lazy={SftpLazy} what="the SFTP browser" quiet onerror={() => (sftpFor = null)} props={{ conn: sftpFor, onclose: () => (sftpFor = null) }} />
+  <LazyMount lazy={SftpLazy} what="the SFTP browser" quiet onerror={closeSftp} props={{ conn: sftpFor, onclose: closeSftp }} />
 {/if}
 {#if accessFor}
   <Modal title={`Access · ${accessFor.name}`} width={820} onclose={() => (accessFor = null)}>

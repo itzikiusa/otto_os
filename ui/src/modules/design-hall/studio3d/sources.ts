@@ -31,9 +31,12 @@ export function versionFor(a: DesignArtifact, sel: OttoUri['selector']): string 
 
 /** Model blobs kept warm when no scene holds them (most recently used). */
 const MODEL_CACHE_MAX = 12;
+const MODEL_CACHE_MAX_BYTES = 48 * 1024 * 1024;
 
 interface ModelEntry {
   url: Promise<string>;
+  /** Estimated blob byte size once resolved (0 if unknown / mock). */
+  bytes: number;
   /** Live scenes holding this blob (never revoked while > 0). */
   holders: number;
   /** Dropped from the cache while held: revoke on the last release. */
@@ -44,9 +47,9 @@ interface ModelEntry {
  * Model blob URLs by resolved version (`<artifact>@<version id>`, so
  * `@latest` and `@approved` follow new versions and a version is fetched
  * once whichever selector named it). A small LRU: an entry no live scene
- * holds is revoked once more than {@link MODEL_CACHE_MAX} are cached, and
- * {@link releaseModelCache} (Design Hall teardown) revokes them all — a GLB
- * pins its bytes in the WebContent process until its URL is revoked.
+ * holds is revoked once more than {@link MODEL_CACHE_MAX} or {@link MODEL_CACHE_MAX_BYTES}
+ * are cached, and {@link releaseModelCache} (Design Hall teardown) revokes them all —
+ * a GLB pins its bytes in the WebContent process until its URL is revoked.
  */
 const modelCache = new Map<string, ModelEntry>();
 
@@ -56,11 +59,25 @@ function revoke(e: ModelEntry): void {
   }, () => {});
 }
 
+async function measureBlobBytes(url: string): Promise<number> {
+  if (typeof fetch !== 'function' || !url.startsWith('blob:')) return 0;
+  try {
+    const resp = await fetch(url);
+    const blob = await resp.blob();
+    return blob.size;
+  } catch {
+    return 0;
+  }
+}
+
 function trimModelCache(): void {
+  let totalBytes = 0;
+  for (const e of modelCache.values()) totalBytes += e.bytes;
   for (const [key, e] of modelCache) {
-    if (modelCache.size <= MODEL_CACHE_MAX) return;
+    if (modelCache.size <= MODEL_CACHE_MAX && totalBytes <= MODEL_CACHE_MAX_BYTES) return;
     if (e.holders > 0) continue;
     modelCache.delete(key);
+    totalBytes -= e.bytes;
     revoke(e);
   }
 }
@@ -79,11 +96,21 @@ async function acquire(ref: string): Promise<{ key: string; entry: ModelEntry }>
   let entry = modelCache.get(key);
   if (entry) modelCache.delete(key); // re-inserted below: most recently used
   else {
-    entry = { url: load(), holders: 0, orphan: false };
+    entry = { url: load(), bytes: 0, holders: 0, orphan: false };
     const mine = entry;
-    entry.url.catch(() => {
-      if (modelCache.get(key) === mine) modelCache.delete(key);
-    });
+    entry.url.then(
+      (u) => {
+        void measureBlobBytes(u).then((sz) => {
+          if (sz > 0) {
+            mine.bytes = sz;
+            trimModelCache();
+          }
+        });
+      },
+      () => {
+        if (modelCache.get(key) === mine) modelCache.delete(key);
+      },
+    );
   }
   entry.holders += 1;
   modelCache.set(key, entry);
@@ -100,11 +127,15 @@ function releaseEntry(key: string, entry: ModelEntry): void {
 
 /**
  * A scene's hold on its model blobs: `resolve(ref)` gives a blob URL for a
- * gltf reference that stays valid until `release()` (the scene's teardown —
- * `embed.destroy()`, ArtifactStage and Studio3D unmount).
+ * gltf reference that stays valid until `releaseRef(ref)` (when the ref
+ * leaves the scene) or `release()` (the scene's teardown).
  */
-export function modelScope(): { resolve: (ref: string) => Promise<string>; release: () => void } {
-  const held: { key: string; entry: ModelEntry }[] = [];
+export function modelScope(): {
+  resolve: (ref: string) => Promise<string>;
+  releaseRef: (ref: string) => void;
+  release: () => void;
+} {
+  const held = new Map<string, { key: string; entry: ModelEntry; count: number }>();
   let released = false;
   return {
     async resolve(ref) {
@@ -114,12 +145,27 @@ export function modelScope(): { resolve: (ref: string) => Promise<string>; relea
         releaseEntry(h.key, h.entry);
         throw new Error('The 3D view was closed');
       }
-      held.push(h);
+      const existing = held.get(ref);
+      if (existing && existing.entry === h.entry) {
+        // Deduplicate per-ref hold inside this scope and release the extra acquire.
+        existing.count += 1;
+        releaseEntry(h.key, h.entry);
+      } else {
+        if (existing) releaseEntry(existing.key, existing.entry);
+        held.set(ref, { key: h.key, entry: h.entry, count: 1 });
+      }
       return h.entry.url;
+    },
+    releaseRef(ref) {
+      const existing = held.get(ref);
+      if (!existing) return;
+      held.delete(ref);
+      releaseEntry(existing.key, existing.entry);
     },
     release() {
       released = true;
-      for (const h of held.splice(0)) releaseEntry(h.key, h.entry);
+      for (const h of held.values()) releaseEntry(h.key, h.entry);
+      held.clear();
     },
   };
 }

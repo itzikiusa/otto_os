@@ -130,7 +130,7 @@ test('the sidebar is an inbox: status words, needs you first, Working and Histor
   await expect(word(page, 'idle')).toHaveText(/^(now|\d+[smhd])$/);
 
   // Needs you, then failed, then finished unread, then the rest — flat across projects.
-  const order = await main.locator(':scope > [data-testid^="thread-row-"]').evaluateAll((els) => els.map((e) => e.getAttribute('data-testid')!.slice('thread-row-'.length)));
+  const order = await main.locator('[data-testid^="thread-row-"]').evaluateAll((els) => els.map((e) => e.getAttribute('data-testid')!.slice('thread-row-'.length)));
   const mine = order.filter((id) => Object.values(ids).includes(id)); // other specs' threads share the daemon
   expect(mine.slice(0, 2).sort()).toEqual([ids.approval, ids.question].sort());
   expect(mine.slice(2)).toEqual([ids.failed, ids.done, ids.idle]);

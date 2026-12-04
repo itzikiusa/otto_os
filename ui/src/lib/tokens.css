@@ -305,6 +305,7 @@ html[data-theme='native'][data-scheme='dark'] {
   --text-dim: #b9b9bf;
   --accent-text: color-mix(in srgb, var(--accent) 47%, var(--text));
   --term-bg: #131318;
+  --control-border: #808089;
 }
 
 /* ---------- Pro Dark theme ---------- */

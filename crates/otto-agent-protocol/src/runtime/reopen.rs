@@ -6,9 +6,23 @@ use chrono::Utc;
 use otto_core::agent_runtime::{ProviderSessionStatus, RuntimeSession, RuntimeSessionStatus};
 use otto_core::{Id, Result};
 
-use super::{set_session_status, AgentRuntime, PersistOp};
+use super::{set_session_status, AgentRuntime, Live, PersistOp};
 
 impl AgentRuntime {
+    /// An older daemon could close the thread and leave its dead timer in meta.
+    /// Clear that legacy arm before reopening while the prompt lock is held.
+    async fn clear_closed_resume(&self, id: &Id, live: &Live) -> Result<()> {
+        let armed = {
+            let st = live.lock();
+            st.session.status == RuntimeSessionStatus::Closed
+                && super::usage_hook::resume_at::resume_at_of(&st.session).is_some()
+        };
+        if armed {
+            self.set_resume_at(id, None).await?;
+        }
+        Ok(())
+    }
+
     /// Revive a closed or dormant session: it takes prompts again and its agent is
     /// respawned now, resuming the provider's own thread (`native_thread_id`).
     /// A provider that cannot resume it (its process dies before it is
@@ -18,6 +32,7 @@ impl AgentRuntime {
     pub async fn reopen(&self, id: &Id) -> Result<RuntimeSession> {
         let live = self.live(id).await?;
         let _prompt = live.prompt_lock.lock().await;
+        self.clear_closed_resume(id, &live).await?;
         {
             let mut st = live.lock();
             if st.session.status == RuntimeSessionStatus::Closed {
@@ -51,6 +66,7 @@ impl AgentRuntime {
     pub async fn reopen_dormant(&self, id: &Id) -> Result<RuntimeSession> {
         let live = self.live(id).await?;
         let _prompt = live.prompt_lock.lock().await;
+        self.clear_closed_resume(id, &live).await?;
         let s = {
             let mut st = live.lock();
             if st.session.status == RuntimeSessionStatus::Closed {
@@ -73,6 +89,7 @@ impl AgentRuntime {
         let live = self.live(id).await?;
         let (s, resume_key, need_bg_watch) = {
             let _prompt = live.prompt_lock.lock().await;
+            self.clear_closed_resume(id, &live).await?;
             {
                 let mut st = live.lock();
                 if st.session.status == RuntimeSessionStatus::Closed {

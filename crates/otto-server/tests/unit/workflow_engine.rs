@@ -320,7 +320,6 @@ async fn orphan_sweep_errors_driverless_runs_after_two_passes() {
     // reaped by the sweep, as a canceled run's would be.
     let run_dir = ctx.data_dir.join("workflow-runs").join(&orphan.id);
     std::fs::create_dir_all(&run_dir).unwrap();
-    std::fs::write(run_dir.join("run-brief.md"), "x").unwrap();
     sweep_orphaned_runs(&ctx, &first).await;
     assert!(!run_dir.exists(), "orphan's run dir is reaped");
     let swept = repo.get_run(&orphan.id).await.unwrap();

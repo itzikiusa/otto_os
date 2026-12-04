@@ -3,7 +3,9 @@
   import { formatBytes } from '../../lib/metric-format';
   import { plural } from '../../lib/plural';
   import { toastError } from '../../lib/toastError';
+  import { loadErrorText } from '../../lib/loadError';
   import Badge from '../../lib/components/Badge.svelte';
+  import LoadState from '../../lib/components/LoadState.svelte';
   // Story body, editable draft or Jira details, with metadata under a phone disclosure.
   import { untrack } from 'svelte';
   import StoryDetails from './StoryDetails.svelte';
@@ -17,7 +19,7 @@
   import { product } from '../../lib/stores/product.svelte';
   import { renderMarkdown } from '../../lib/md';
   import { toasts } from '../../lib/toast.svelte';
-  import { AttachmentUrls } from './attachmentUrls.svelte';
+  import { acquireStoryAttachments, observeNearViewport, type AttachmentUrls } from './attachmentUrls.svelte';
   import * as issues from '../../lib/api/issues';
   import type { ProductStoryVersion } from './types';
   import type { ProductAttachment } from './types';
@@ -95,34 +97,22 @@
     attachments: false,
   });
 
-  // Attachment object URL cache: id → url
+  // Attachment object URL cache: id → url / loading / error
   let attachmentUrls = $state<Record<string, string>>({});
   let attachmentLoading = $state<Record<string, boolean>>({});
-  // Track all created object URLs for revocation on unmount.
+  let attachmentErrors = $state<Record<string, string>>({});
   let createdObjectUrls: string[] = [];
-
+  let versionError = $state<{ id: string; message: string } | null>(null);
   const isJira = $derived(story?.source_kind === 'jira');
   const isDraft = $derived(story?.source_kind === 'draft');
   const isConfluence = $derived(story?.source_kind === 'confluence');
-
-
-
-  // AttachmentsPanel instance (bound for the Jira / Confluence layouts).
   let panelRef = $state<{ uploadBlob: (blob: Blob, opts?: { filename?: string; kind?: string }) => Promise<ProductAttachment> } | null>(null);
 
-  // ── Body preview: attachment token resolution ─────────────────────────────
-  // Resolved authed blob URLs for `attachment:<id>` refs found in renderedBody
-  // (attachmentUrls.svelte.ts, shared with AttachmentsPanel: de-duplicated
-  // in-flight fetches, revoked on reset). Separate from the Jira attachmentUrls.
-  const bodyAtts = new AttachmentUrls();
-  /** Bumped per resolve pass and on story change — a pass that settles after a
-   *  newer one (or after a switch) drops its result and frees its blobs. */
+  // Shared story-scoped ref-counted object-URL cache (shared with AttachmentsPanel).
+  let bodyLease = acquireStoryAttachments(product.selectedId);
+  let bodyAtts = $state<AttachmentUrls>(bodyLease.cache);
   let resolveSeq = 0;
-
-  // HTML of renderedBody with markdown image tokens rewritten to <img> tags with blob URLs.
   let resolvedBody = $state('');
-
-  // Track the last rendered body to avoid redundant re-resolution.
   let lastResolvedInput = $state('');
 
 
@@ -189,12 +179,10 @@
   // ── Reset per-story state on a story switch ──────────────────────────────
 
   $effect(() => {
-    // Track selectedId so this re-runs on story change.
-    product.selectedId;
+    const sid = product.selectedId;
     viewingVersion = null;
+    versionError = null;
     versionsLoaded = false;
-    // Reset Jira state (issue, dev status, editor; loading flags too, S18-02).
-    // Inline editors close so A's text can never be saved "to B" (S18-01).
     ji.reset();
     editingTitle = false;
     titleDraft = '';
@@ -204,15 +192,14 @@
     collapsed = { details: false, links: false, development: true, comments: false, history: true, attachments: false };
     newCommentBody = '';
     postingComment = false;
-    // Revoke old Jira attachment object URLs.
-    for (const url of createdObjectUrls) {
-      URL.revokeObjectURL(url);
-    }
+    for (const url of createdObjectUrls) URL.revokeObjectURL(url);
     createdObjectUrls = [];
     attachmentUrls = {};
     attachmentLoading = {};
-    // Revoke body-preview attachment token object URLs.
-    bodyAtts.reset();
+    attachmentErrors = {};
+    bodyLease.release();
+    bodyLease = acquireStoryAttachments(sid);
+    bodyAtts = bodyLease.cache;
     resolvedBody = '';
     lastResolvedInput = '';
   });
@@ -220,10 +207,8 @@
   // Cleanup object URLs on unmount.
   $effect(() => {
     return () => {
-      for (const url of createdObjectUrls) {
-        URL.revokeObjectURL(url);
-      }
-      bodyAtts.dispose();
+      for (const url of createdObjectUrls) URL.revokeObjectURL(url);
+      bodyLease.release();
     };
   });
 
@@ -382,6 +367,10 @@
     if (!story || attachmentUrls[attId] || attachmentLoading[attId]) return;
     const s = story;
     attachmentLoading = { ...attachmentLoading, [attId]: true };
+    if (attachmentErrors[attId]) {
+      const { [attId]: _drop, ...rest } = attachmentErrors;
+      attachmentErrors = rest;
+    }
     try {
       const url = await issues.attachmentBlobUrl(s.account_id, s.source_key, attId);
       if (!onStory(s)) {
@@ -391,22 +380,18 @@
       createdObjectUrls.push(url);
       attachmentUrls = { ...attachmentUrls, [attId]: url };
     } catch (e) {
-      console.warn('[OverviewTab] attachment load failed', attId, e);
+      if (onStory(s)) attachmentErrors = { ...attachmentErrors, [attId]: loadErrorText(e) };
     } finally {
       if (onStory(s)) attachmentLoading = { ...attachmentLoading, [attId]: false };
     }
   }
 
+  function observeJiraImage(el: HTMLElement, attId: string) {
+    return observeNearViewport(el, () => void loadAttachmentUrl(attId));
+  }
+
   function toggleSection(key: string): void {
     collapsed = { ...collapsed, [key]: !collapsed[key] };
-    // Lazy-load attachment previews when section opens.
-    if (key === 'attachments' && !collapsed[key] && issueFull) {
-      for (const att of issueFull.attachments) {
-        if (att.mime.startsWith('image/') || att.mime === 'application/pdf') {
-          void loadAttachmentUrl(att.id);
-        }
-      }
-    }
   }
 
   async function loadVersions(): Promise<void> {
@@ -419,20 +404,24 @@
     }
   }
 
-  async function onVersionChange(e: Event): Promise<void> {
-    const vid = (e.target as HTMLSelectElement).value;
+  async function selectVersion(vid: string): Promise<void> {
     if (!vid) {
       viewingVersion = null;
+      versionError = null;
       return;
     }
     versionLoading = true;
+    versionError = null;
     try {
       viewingVersion = await product.getVersion(vid);
     } catch (err) {
-      toastError('Couldn’t load version', err);
+      versionError = { id: vid, message: loadErrorText(err) };
     } finally {
       versionLoading = false;
     }
+  }
+  function onVersionChange(e: Event): void {
+    void selectVersion((e.target as HTMLSelectElement).value);
   }
 
   async function refresh(): Promise<void> {
@@ -635,6 +624,7 @@
         <select
           id="ov-version-select"
           class="ver-select"
+          value={viewingVersion?.id ?? ''}
           onchange={onVersionChange}
           onfocus={loadVersions}
           disabled={versionLoading}
@@ -648,6 +638,9 @@
         </select>
         {#if versionLoading}
           <span class="spinner" role="img" aria-label="Loading the version" title="Loading the version"></span>
+        {/if}
+        {#if versionError}
+          <LoadState what="that version" variant="compact" error={versionError.message} empty onretry={() => versionError && void selectVersion(versionError.id)} />
         {/if}
       </div>
 
@@ -855,13 +848,15 @@
                           </div>
 
                           {#if att.mime.startsWith('image/')}
-                            <div class="att-preview">
+                            <div class="att-preview" use:observeJiraImage={att.id}>
                               {#if attachmentUrls[att.id]}
                                 <img
                                   class="att-img"
                                   src={attachmentUrls[att.id]}
                                   alt={att.filename}
                                 />
+                              {:else if attachmentErrors[att.id]}
+                                <LoadState what={att.filename} variant="compact" error={attachmentErrors[att.id]} empty onretry={() => void loadAttachmentUrl(att.id)} />
                               {:else}
                                 <button
                                   class="att-load-btn"
@@ -880,6 +875,8 @@
                                   src={attachmentUrls[att.id]}
                                   title={att.filename}
                                 ></iframe>
+                              {:else if attachmentErrors[att.id]}
+                                <LoadState what={att.filename} variant="compact" error={attachmentErrors[att.id]} empty onretry={() => void loadAttachmentUrl(att.id)} />
                               {:else}
                                 <button
                                   class="att-load-btn"

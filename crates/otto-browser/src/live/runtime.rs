@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::json;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{watch, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 
 use crate::cdp::CdpError;
@@ -21,8 +21,8 @@ use crate::cdp::CdpError;
 use super::chrome::LaunchSpec;
 use super::hooks::{LiveAudit, LiveHooks};
 use super::install::{
-    self, current_platform, effective_sha256, is_installed, pin_for, resolve_binary, BinarySource,
-    DittoExtractor, Extractor, FailingFetcher, Fetcher, InstallJob, InstallState, ReqwestFetcher,
+    self, effective_sha256, is_installed, pin_for, BinarySource, DittoExtractor, EngineDiscovery,
+    Extractor, FailingFetcher, Fetcher, InstallJob, InstallState, ReqwestFetcher, ResolvedBinary,
 };
 use super::process::{ChromeProcess, ProcessKey};
 use super::proxy::GuardProxy;
@@ -36,7 +36,7 @@ const SWEEP_EVERY: Duration = Duration::from_secs(20);
 
 #[derive(Debug, thiserror::Error)]
 pub enum LiveError {
-    #[error("remote live view is not supported on this platform (mac-arm64 only)")]
+    #[error("no compatible Chromium found and no managed download is available on this host")]
     Unsupported,
     #[error("no Chromium build is installed — enable remote live view first")]
     NotInstalled,
@@ -84,6 +84,10 @@ pub struct BuildStatus {
 #[derive(Debug, Clone, Serialize)]
 pub struct LiveStatus {
     pub platform_supported: bool,
+    pub download_supported: bool,
+    pub install_allowed: bool,
+    pub ready: bool,
+    pub selected_build: Option<ChromeBuild>,
     pub builds: Vec<BuildStatus>,
     pub settings: LiveSettings,
     pub install: Option<InstallJob>,
@@ -95,9 +99,12 @@ pub struct LiveRuntime {
     data_dir: PathBuf,
     hooks: Arc<dyn LiveHooks>,
     settings: RwLock<LiveSettings>,
+    settings_update: AsyncMutex<()>,
+    discovery: EngineDiscovery,
+    network_policy: watch::Sender<bool>,
     procs: AsyncMutex<HashMap<ProcessKey, Arc<ChromeProcess>>>,
     sessions: StdMutex<HashMap<String, Arc<LiveSession>>>,
-    open_lock: AsyncMutex<()>,
+    open_lock: Arc<AsyncMutex<()>>,
     proxy: AsyncMutex<Option<Arc<GuardProxy>>>,
     install: StdMutex<Option<InstallJob>>,
     installing: AtomicBool,
@@ -151,10 +158,13 @@ impl LiveRuntime {
         Arc::new(Self {
             data_dir,
             hooks,
+            network_policy: watch::channel(settings.allow_local).0,
             settings: RwLock::new(settings),
+            settings_update: AsyncMutex::new(()),
+            discovery: EngineDiscovery::from_host(),
             procs: AsyncMutex::new(HashMap::new()),
             sessions: StdMutex::new(HashMap::new()),
-            open_lock: AsyncMutex::new(()),
+            open_lock: Arc::new(AsyncMutex::new(())),
             proxy: AsyncMutex::new(None),
             install: StdMutex::new(None),
             installing: AtomicBool::new(false),
@@ -172,32 +182,50 @@ impl LiveRuntime {
         self.settings.read().map(|s| s.clone()).unwrap_or_default()
     }
 
+    pub async fn lock_settings_update(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.settings_update.lock().await
+    }
+
     /// Replace the settings (validated by the caller). Running processes keep
     /// the build/headed mode they were launched with.
     pub fn set_settings(&self, s: LiveSettings) {
         if let Ok(mut g) = self.settings.write() {
+            self.network_policy.send_if_modified(|allow| {
+                let changed = *allow != s.allow_local;
+                *allow = s.allow_local;
+                changed
+            });
             *g = s;
         }
     }
 
     pub async fn status(&self) -> LiveStatus {
-        let platform = current_platform();
+        let platform = self.discovery.platform;
+        let settings = self.settings();
+        let available = self.discovery.available(&self.data_dir);
+        let selected_build = select_binary(&available, settings.build).map(|b| b.build);
         let builds = ChromeBuild::ALL
             .iter()
-            .filter_map(|b| {
-                let pin = pin_for(*b, platform.unwrap_or("mac-arm64"))?;
-                let resolved = platform.and(resolve_binary(&self.data_dir, *b));
-                Some(BuildStatus {
+            .map(|b| {
+                let pin = platform.and_then(|platform| pin_for(*b, platform));
+                let resolved = available.iter().find(|bin| bin.build == *b);
+                BuildStatus {
                     build: *b,
-                    version: pin.version.to_string(),
-                    platform: pin.platform.to_string(),
+                    version: resolved
+                        .and_then(|bin| bin.version.clone())
+                        .or_else(|| {
+                            pin.filter(|_| resolved.is_none())
+                                .map(|p| p.version.to_string())
+                        })
+                        .unwrap_or_default(),
+                    platform: platform.unwrap_or(std::env::consts::OS).to_string(),
                     installed: resolved.is_some(),
-                    download_bytes: pin.size,
-                    label: pin.label.to_string(),
-                    sha256_pinned: effective_sha256(pin).is_some(),
-                    path: resolved.as_ref().map(|(p, _)| p.display().to_string()),
-                    source: resolved.map(|(_, s)| s),
-                })
+                    download_bytes: pin.map_or(0, |p| p.size),
+                    label: pin.map_or(b.as_str(), |p| p.label).to_string(),
+                    sha256_pinned: pin.and_then(effective_sha256).is_some(),
+                    path: resolved.map(|bin| bin.path.display().to_string()),
+                    source: resolved.map(|bin| bin.source),
+                }
             })
             .collect();
         let processes = self
@@ -208,13 +236,40 @@ impl LiveRuntime {
             .filter(|p| !p.is_dead())
             .count();
         LiveStatus {
-            platform_supported: platform.is_some(),
+            platform_supported: platform.is_some() || selected_build.is_some(),
+            download_supported: platform.is_some(),
+            install_allowed: false,
+            ready: selected_build.is_some(),
+            selected_build,
             builds,
-            settings: self.settings(),
+            settings,
             install: self.install.lock().ok().and_then(|j| j.clone()),
             processes,
             sessions: self.live_session_count(),
         }
+    }
+
+    /// Match an Ask request to the caller's live document. If multiple
+    /// sessions have the same URL, their authenticated page state may differ.
+    pub async fn page_text_for(
+        &self,
+        workspace_id: &str,
+        owner_id: &str,
+        url: &str,
+    ) -> Option<super::session::PageText> {
+        let tabs = self.sessions_in(workspace_id);
+        let mut matches = tabs
+            .into_iter()
+            .filter(|s| s.owner_id == owner_id && s.is_live() && s.info().url == url);
+        let session = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        session
+            .page_text()
+            .await
+            .ok()
+            .filter(|page| page.url == url)
     }
 
     // --------------------------------------------------------------- install
@@ -223,7 +278,7 @@ impl LiveRuntime {
     /// Returns the job as it starts — or an `installed` job when there is
     /// nothing to do.
     pub fn start_install(self: &Arc<Self>, build: ChromeBuild) -> Result<InstallJob, LiveError> {
-        let platform = current_platform().ok_or(LiveError::Unsupported)?;
+        let platform = self.discovery.platform.ok_or(LiveError::Unsupported)?;
         let pin = *pin_for(build, platform).ok_or(LiveError::Unsupported)?;
         if is_installed(&self.data_dir, &pin) {
             let mut job = InstallJob::new(&pin);
@@ -330,13 +385,38 @@ impl LiveRuntime {
         self: &Arc<Self>,
         p: OpenParams,
     ) -> Result<(Arc<LiveSession>, bool), LiveError> {
+        self.open_with_local_window(p, false).await
+    }
+
+    pub async fn open_with_local_window(
+        self: &Arc<Self>,
+        p: OpenParams,
+        local_window_allowed: bool,
+    ) -> Result<(Arc<LiveSession>, bool), LiveError> {
+        let serial = self.open_lock.clone().lock_owned().await;
+        let runtime = self.clone();
+        // Keep lifecycle ownership through setup even if the HTTP caller
+        // disconnects while Chrome is creating a target or a context.
+        tokio::spawn(async move { runtime.open_serial(p, local_window_allowed, serial).await })
+            .await
+            .map_err(|e| LiveError::Engine(format!("live tab setup ended: {e}")))?
+    }
+
+    async fn open_serial(
+        self: &Arc<Self>,
+        mut p: OpenParams,
+        local_window_allowed: bool,
+        serial: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<(Arc<LiveSession>, bool), LiveError> {
         self.ensure_janitor();
         if !valid_profile_name(&p.profile) {
             return Err(LiveError::Invalid(
                 "profile must be \"ephemeral\" or match [a-z0-9_-]{1,40}".into(),
             ));
         }
-        let _serial = self.open_lock.lock().await;
+        if !self.hooks.tab_exists(&p.tab_id).await {
+            return Err(LiveError::NotFound);
+        }
         if let Some(existing) = self.session(&p.tab_id) {
             if existing.is_live() {
                 if existing.owner_id != p.owner_id {
@@ -344,9 +424,15 @@ impl LiveRuntime {
                         "another user owns this tab's live session".into(),
                     ));
                 }
-                if let Some(url) = &p.url {
+                if existing.headed() && !local_window_allowed {
+                    return Err(LiveError::Conflict(
+                        "this live tab has a window on the Otto host".into(),
+                    ));
+                }
+                drop(serial);
+                if let Some(url) = p.url {
                     existing
-                        .navigate(super::protocol::NavAction::Goto, Some(url.clone()))
+                        .navigate(super::protocol::NavAction::Goto, Some(url))
                         .await?;
                 }
                 return Ok((existing, false));
@@ -360,29 +446,48 @@ impl LiveRuntime {
         if self.live_session_count() >= settings.max_sessions as usize {
             return Err(LiveError::TooMany(settings.max_sessions));
         }
-        let (binary, _source) = match resolve_binary(&self.data_dir, settings.build) {
-            Some(b) => b,
-            None if current_platform().is_none() => return Err(LiveError::Unsupported),
+        let available = self.discovery.available(&self.data_dir);
+        let binary = match select_binary(&available, settings.build) {
+            Some(b) => b.clone(),
+            None if self.discovery.configured.is_some() => {
+                return Err(LiveError::Engine(
+                    "OTTO_CHROME_BIN is not executable".into(),
+                ));
+            }
+            None if self.discovery.platform.is_none() => return Err(LiveError::Unsupported),
             None => return Err(LiveError::NotInstalled),
         };
-        let key = ProcessKey::for_profile(&p.workspace_id, &p.owner_id, &p.profile);
-        let proc = self.process_for(key, binary, &settings).await?;
+        let headed = local_window_allowed && settings.headed && binary.build.supports_headed();
+        let mut key = ProcessKey::for_profile(&p.workspace_id, &p.owner_id, &p.profile);
+        if headed && key.is_ephemeral() {
+            key = ProcessKey::EphemeralHeaded;
+        }
+        let proc = self.process_for(key, binary, headed, &settings).await?;
         // Re-arm after every insert: the janitor exits once nothing is left
         // to sweep, and may have done so between the call above and here.
         self.ensure_janitor();
+        let initial_url = p.url.take();
         let session =
             LiveSession::create(proc, p, self.data_dir.clone(), self.hooks.clone()).await?;
+        if !self.hooks.tab_exists(&session.tab_id).await {
+            session.close("closed").await;
+            return Err(LiveError::NotFound);
+        }
         if settings.guard_spa_mutations {
             session.set_guard_spa_mutations(true);
         }
         if let Ok(mut s) = self.sessions.lock() {
             s.insert(session.tab_id.clone(), session.clone());
         }
+        if let Some(url) = initial_url {
+            drop(session.start_initial_navigation(url));
+        }
+        drop(serial);
         self.ensure_janitor();
         self.audit(
             "browser.live.open",
             &session,
-            json!({"build": settings.build.as_str(), "headed": settings.headed}),
+            json!({"build": session.info().build.as_str(), "headed": session.info().headed}),
         )
         .await;
         Ok((session, true))
@@ -394,6 +499,7 @@ impl LiveRuntime {
 
     /// Close a tab's session (no-op when none).
     pub async fn close(&self, tab_id: &str, reason: &'static str) -> bool {
+        let _opening = self.open_lock.lock().await;
         let Some(s) = self.remove(tab_id) else {
             return false;
         };
@@ -440,7 +546,7 @@ impl LiveRuntime {
             return Ok(p.clone());
         }
         let p = Arc::new(
-            GuardProxy::start()
+            GuardProxy::with_policy(self.network_policy.subscribe())
                 .await
                 .map_err(|e| LiveError::Engine(format!("start the guard proxy: {e}")))?,
         );
@@ -451,35 +557,49 @@ impl LiveRuntime {
     async fn process_for(
         &self,
         key: ProcessKey,
-        binary: PathBuf,
+        binary: ResolvedBinary,
+        headed: bool,
         settings: &LiveSettings,
     ) -> Result<Arc<ChromeProcess>, LiveError> {
         let mut procs = self.procs.lock().await;
         if let Some(p) = procs.get(&key) {
             if !p.is_dead() {
+                if p.headed && !headed {
+                    return Err(LiveError::Conflict(
+                        "this profile is running in a window on the Otto host".into(),
+                    ));
+                }
                 return Ok(p.clone());
             }
             procs.remove(&key);
         }
-        if procs.len() >= MAX_PROCESSES {
+        let evicted = if procs.len() >= MAX_PROCESSES {
             let idle = procs
                 .iter()
                 .find(|(_, p)| p.session_count() == 0 || p.is_dead())
                 .map(|(k, _)| k.clone());
             match idle.and_then(|k| procs.remove(&k)) {
-                Some(p) => p.shutdown().await,
+                Some(p) => Some(p),
                 None => {
                     return Err(LiveError::Conflict(format!(
                         "at most {MAX_PROCESSES} browser profiles can run at once — close a live tab first"
                     )))
                 }
             }
+        } else {
+            None
+        };
+        // open_lock owns process admission across launch and eviction.
+        // Status reads the registry without waiting for the Chrome handshake.
+        drop(procs);
+        if let Some(p) = evicted {
+            p.shutdown().await;
         }
         let proxy = self.proxy().await?;
         let spec = LaunchSpec {
-            binary,
-            build: settings.build,
-            headed: settings.headed,
+            binary: binary.path,
+            build: binary.build,
+            headed,
             user_data_dir: key.user_data_dir(&self.data_dir),
             viewport: Viewport::default(),
             extra_args: proxy.chrome_args(),
@@ -490,8 +610,15 @@ impl LiveRuntime {
                 .join(key.log_name()),
         };
         let downloads = key.downloads_dir(&self.data_dir);
-        let proc = ChromeProcess::start(key.clone(), spec, settings.downloads, downloads).await?;
-        procs.insert(key, proc.clone());
+        let proc = ChromeProcess::start(
+            key.clone(),
+            spec,
+            settings.downloads,
+            downloads,
+            self.network_policy.subscribe(),
+        )
+        .await?;
+        self.procs.lock().await.insert(key, proc.clone());
         Ok(proc)
     }
 
@@ -603,10 +730,18 @@ impl LiveRuntime {
     }
 }
 
+fn select_binary(available: &[ResolvedBinary], preferred: ChromeBuild) -> Option<&ResolvedBinary> {
+    available
+        .iter()
+        .find(|b| b.build == preferred)
+        .or_else(|| available.first())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::live::hooks::NoopHooks;
+    use install::current_platform;
 
     #[test]
     fn stale_cleanup_cannot_remove_a_reopened_session() {
@@ -751,11 +886,15 @@ mod tests {
     }
 
     fn rt(dir: &std::path::Path) -> Arc<LiveRuntime> {
-        LiveRuntime::new(
+        let mut runtime = LiveRuntime::new(
             dir.to_path_buf(),
             Arc::new(NoopHooks),
             LiveSettings::default(),
-        )
+        );
+        let discovery = &mut Arc::get_mut(&mut runtime).unwrap().discovery;
+        discovery.configured = None;
+        discovery.system.clear();
+        runtime
     }
 
     fn params(profile: &str) -> OpenParams {
@@ -770,13 +909,171 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn opens_with_only_the_managed_lighter_engine_installed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let Some(platform) = install::current_platform() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = pin_for(ChromeBuild::ChromeHeadlessShell, platform).unwrap();
+        let exe = install::managed_exe(tmp.path(), pin);
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        let script = r#"#!/usr/bin/python3
+import json, os, sys
+assert '--headless=new' not in sys.argv
+request = b''
+while chunk := os.read(3, 4096):
+    request += chunk
+    while b'\x00' in request:
+        msg, request = request.split(b'\x00', 1)
+        call = json.loads(msg)
+        result = {
+            'Browser.getVersion': {'product': 'HeadlessChrome/149.0.0.0'},
+            'Target.createBrowserContext': {'browserContextId': 'context'},
+            'Target.createTarget': {'targetId': 'target'},
+            'Target.attachToTarget': {'sessionId': 'session'},
+            'Page.getFrameTree': {'frameTree': {'frame': {'id': 'target'}}},
+        }.get(call['method'], {})
+        if 'id' in call:
+            os.write(4, json.dumps({'id': call['id'], 'result': result}).encode() + b'\x00')
+"#;
+        std::fs::write(&exe, script).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            install::build_dir(tmp.path(), pin).join(install::INSTALLED_MARKER),
+            pin.sha256,
+        )
+        .unwrap();
+        let rt = rt(tmp.path());
+        let status = rt.status().await;
+        assert_eq!(
+            status.selected_build,
+            Some(ChromeBuild::ChromeHeadlessShell)
+        );
+        let (session, created) = rt.open(params("ephemeral")).await.unwrap();
+        assert!(created);
+        assert_eq!(session.info().build, ChromeBuild::ChromeHeadlessShell);
+        rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unpinned_hosts_resolve_both_system_and_configured_chromium() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut rt = rt(tmp.path());
+        let discovery = &mut Arc::get_mut(&mut rt).unwrap().discovery;
+        discovery.platform = None;
+        discovery.system = vec![PathBuf::from("/usr/bin/true")];
+        let status = rt.status().await;
+        assert!(status.platform_supported && status.ready && !status.download_supported);
+        assert_eq!(status.selected_build, Some(ChromeBuild::Chrome));
+        assert_eq!(status.builds[0].source, Some(BinarySource::System));
+        Arc::get_mut(&mut rt).unwrap().discovery.configured = Some(PathBuf::from("/usr/bin/true"));
+        let status = rt.status().await;
+        assert_eq!(status.builds[0].source, Some(BinarySource::Env));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires OTTO_TEST_CHROME_BIN with a full Chromium-family browser"]
+    async fn system_chromium_streams_a_local_development_page_and_reaps_on_close() {
+        use super::super::protocol::ClientMsg;
+        use super::super::session::ViewerOut;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut rt = rt(tmp.path());
+        let discovery = &mut Arc::get_mut(&mut rt).unwrap().discovery;
+        discovery.platform = None;
+        discovery.system = vec![PathBuf::from(
+            std::env::var_os("OTTO_TEST_CHROME_BIN").unwrap(),
+        )];
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = format!(
+            "http://localhost:{}/",
+            listener.local_addr().unwrap().port()
+        );
+        let web = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut request = [0; 4096];
+                    if stream.read(&mut request).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let body = "<!doctype html><html><head><title>Dev fixture</title></head><body><h1>Visible page text</h1></body></html>";
+                    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        let (session, _) = rt
+            .open(OpenParams {
+                url: Some(url.clone()),
+                ..params("ephemeral")
+            })
+            .await
+            .unwrap();
+        let mut viewer = session.attach("u1", true).unwrap();
+        let first_frame = tokio::time::timeout(Duration::from_secs(15), async {
+            let mut loaded = false;
+            let mut framed = false;
+            while let Some(output) = viewer.recv().await {
+                match output {
+                    ViewerOut::Frame(frame) => {
+                        let end = 5 + u32::from_be_bytes(frame[1..5].try_into().unwrap()) as usize;
+                        let head: serde_json::Value =
+                            serde_json::from_slice(&frame[5..end]).unwrap();
+                        assert_eq!(&frame[end..end + 2], &[0xff, 0xd8]);
+                        viewer
+                            .handle(ClientMsg::Ack {
+                                seq: head["seq"].as_u64().unwrap(),
+                            })
+                            .await;
+                        framed = true;
+                    }
+                    ViewerOut::Text(text) => {
+                        let msg: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        loaded |=
+                            msg["session"]["url"] == url && msg["session"]["loading"] == false;
+                    }
+                }
+                if framed && loaded {
+                    return;
+                }
+            }
+            panic!("viewer ended before the development page loaded");
+        })
+        .await;
+        if let Err(error) = first_frame {
+            let info = session.info();
+            let log = std::fs::read_to_string(tmp.path().join("browser/logs/chrome-ephemeral.log"))
+                .unwrap_or_default();
+            rt.shutdown().await;
+            panic!("waiting for a live development page: {error}; {info:?}\n{log}");
+        }
+        let page = rt.page_text_for("w1", "u1", &url).await.unwrap();
+        assert_eq!(page.title, "Dev fixture", "body: {}", page.text);
+        assert_eq!(page.text, "Visible page text");
+        viewer
+            .handle(ClientMsg::Visibility { visible: false })
+            .await;
+        assert!(session.idle_for(Instant::now()).is_some());
+        drop(viewer);
+        assert!(rt.close("tab1", "closed").await);
+        assert!(rt.session("tab1").is_none());
+        rt.shutdown().await;
+        assert_eq!(rt.status().await.processes, 0);
+        web.abort();
+    }
+
+    #[tokio::test]
     async fn status_reports_both_builds_uninstalled_on_a_fresh_data_dir() {
         let tmp = tempfile::tempdir().unwrap();
         let st = rt(tmp.path()).status().await;
         assert_eq!(st.builds.len(), 2);
-        if std::env::var(install::ENV_BIN).is_err() {
-            assert!(st.builds.iter().all(|b| !b.installed));
-        }
+        assert!(st.builds.iter().all(|b| !b.installed));
         assert_eq!(st.sessions, 0);
         assert_eq!(st.processes, 0);
         assert_eq!(st.settings, LiveSettings::default());
@@ -784,9 +1081,6 @@ mod tests {
 
     #[tokio::test]
     async fn opening_without_an_engine_is_refused_before_any_launch() {
-        if std::env::var(install::ENV_BIN).is_ok() {
-            return; // a developer machine pointing at a real Chrome
-        }
         let tmp = tempfile::tempdir().unwrap();
         let r = rt(tmp.path()).open(params("ephemeral")).await;
         assert!(matches!(

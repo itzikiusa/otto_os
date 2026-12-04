@@ -73,6 +73,10 @@ async function pick(page: Page, name: string): Promise<void> {
   if (!(await popover(page).isVisible())) await switcher(page).click();
   await popover(page).getByTestId('ide-workspace-option').filter({ hasText: name }).first().click();
   await expect(switcher(page)).toContainText(name);
+  // New project roots start collapsed by default; expand the root to confirm its file loaded.
+  const rootItem = page.getByTestId('ide-project-tree').getByRole('treeitem').filter({ hasText: name }).first();
+  await expect(rootItem).toBeVisible({ timeout: 15_000 });
+  if ((await rootItem.getAttribute('aria-expanded')) === 'false') await rootItem.click();
   await expect(page.getByTestId('ide-project-tree').getByText(`${name}.txt`)).toBeVisible({ timeout: 15_000 });
 }
 

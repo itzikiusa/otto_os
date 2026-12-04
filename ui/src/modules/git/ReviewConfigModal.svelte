@@ -14,6 +14,7 @@
   } from '../../lib/api/types';
   import { toastError } from '../../lib/toastError';
   import { toasts } from '../../lib/toast.svelte';
+  import { confirmer } from '../../lib/confirm.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import Icon from '../../lib/components/Icon.svelte';
@@ -79,6 +80,12 @@
   let editBase: ReviewConfig | null = null;
   let editAdvanced: ReviewAdvanced = $state(advancedOf(null));
   let skillPresets: ReviewerPreset[] = $state([]);
+  /** Preserve per-scope unsaved drafts while toggling between Global and Repo tabs. */
+  let scopeDrafts: Record<'global' | 'repo', { cfg: ReviewConfig; presetId: string } | null> = {
+    global: null,
+    repo: null,
+  };
+  let activeLoadedBaseline: ReviewConfig | null = null;
 
   let addAgentBtnEl = $state<HTMLButtonElement | null>(null);
   let addPresetBtnEl = $state<HTMLButtonElement | null>(null);
@@ -87,9 +94,10 @@
 
   const PROVIDER_OPTIONS = $derived(agentProviders());
 
-  function seedEditFields(cfg: ReviewConfig): void {
+  function seedEditFields(cfg: ReviewConfig, baseline: ReviewConfig = cfg): void {
     const fallback = defaultAgentProvider();
     editBase = cfg;
+    activeLoadedBaseline = baseline;
     editAdvanced = advancedOf(cfg);
     crossProviderCheck = cfg.cross_provider_check ?? false;
     editAgents = cfg.agents.map((a) => normalizeReviewAgent({ ...a }, fallback));
@@ -122,6 +130,7 @@
           normalizeReviewAgent({ ...p }, fallback),
         );
         // Open on the scope the repo actually reviews with.
+        scopeDrafts = { global: null, repo: null };
         configScope = binding.scope === 'global' ? 'global' : 'repo';
         selectedPresetId = binding.preset_id ?? '';
         seedEditFields(configScope === 'global' ? cfg : binding.config);
@@ -141,10 +150,33 @@
     };
   });
 
+  function isCurrentScopeDirty(): boolean {
+    if (!activeLoadedBaseline) return false;
+    const current = currentEditConfig(configScope === 'global');
+    const base =
+      configScope === 'global'
+        ? { ...activeLoadedBaseline, custom_presets: editPresets.map((a) => syncProviders(a, defaultAgentProvider())) }
+        : { ...activeLoadedBaseline, custom_presets: [] };
+    return !sameReviewConfig(current, base, defaultAgentProvider());
+  }
+
   function setConfigScope(scope: 'global' | 'repo'): void {
     if (scope === configScope) return;
+    scopeDrafts[configScope] = {
+      cfg: currentEditConfig(configScope === 'global'),
+      presetId: selectedPresetId,
+    };
     configScope = scope;
-    if (scope === 'global') {
+    const draft = scopeDrafts[scope];
+    if (draft) {
+      selectedPresetId = draft.presetId;
+      const fallbackCfg = scope === 'global' ? globalCfg : repoCfg?.config;
+      const presetBaseline =
+        scope === 'repo' && draft.presetId
+          ? namedPresets.find((x) => x.id === draft.presetId)?.config ?? fallbackCfg
+          : fallbackCfg;
+      seedEditFields(draft.cfg, presetBaseline ?? draft.cfg);
+    } else if (scope === 'global') {
       if (globalCfg) seedEditFields(globalCfg);
     } else if (repoCfg) {
       selectedPresetId = repoCfg.preset_id ?? '';
@@ -152,10 +184,26 @@
     }
   }
 
-  function pickNamedPreset(id: string): void {
+  async function pickNamedPreset(id: string, selectEl?: HTMLSelectElement): Promise<void> {
+    if (id === selectedPresetId) return;
+    const prevId = selectedPresetId;
+    if (isCurrentScopeDirty()) {
+      const ok = await confirmer.ask(
+        'Switching presets will discard your unsaved edits in this tab.',
+        { title: 'Discard unsaved edits?', confirmLabel: 'Switch preset', cancelLabel: 'Keep editing', danger: true },
+      );
+      if (!ok) {
+        if (selectEl) selectEl.value = prevId;
+        return;
+      }
+    }
     selectedPresetId = id;
     const p = namedPresets.find((x) => x.id === id);
-    if (p) seedEditFields(p.config);
+    if (p) {
+      seedEditFields(p.config);
+    } else if (repoCfg) {
+      seedEditFields(repoCfg.config);
+    }
   }
 
   function buildConfigFromEditState(presets: ReviewAgentCfg[]): ReviewConfig {
@@ -188,10 +236,14 @@
       const next = await api.del<RepoReviewConfigResp>(`/repos/${repoId}/review-config`);
       if (disposed) return;
       repoCfg = next;
+      scopeDrafts.repo = null;
       onupdated?.(next);
       configScope = 'global';
       selectedPresetId = '';
-      if (globalCfg) seedEditFields(globalCfg);
+      if (globalCfg) {
+        const gDraft = scopeDrafts.global;
+        seedEditFields(gDraft ? gDraft.cfg : globalCfg, globalCfg);
+      }
       toasts.success('Repo now uses the global review config');
     } catch (e) {
       toastError('Couldn’t revert to global', e);
@@ -247,17 +299,19 @@
     }
   }
 
-  async function persistPresets(presets: ReviewAgentCfg[]): Promise<void> {
+  async function persistPresets(presets: ReviewAgentCfg[]): Promise<boolean> {
+    if (!globalCfg) return false;
     try {
       const synced = presets.map((a) => syncProviders(a, defaultAgentProvider()));
-      const cfg: ReviewConfig =
-        configScope === 'repo' && globalCfg
-          ? { ...globalCfg, custom_presets: synced }
-          : buildConfigFromEditState(presets);
+      // Only update custom_presets on the saved global config so unsaved edits
+      // to agents/summarizer in the modal aren't silently committed as a side effect.
+      const cfg: ReviewConfig = { ...globalCfg, custom_presets: synced };
       await api.put('/settings/pr-review', cfg);
       if (!disposed) globalCfg = cfg;
+      return true;
     } catch (e) {
       toastError('Couldn’t persist presets', e);
+      return false;
     }
   }
 
@@ -275,13 +329,18 @@
       prompt: agent.prompt,
       ...(agent.skill ? { skill: agent.skill } : {}),
     };
+    const prev = editPresets;
     const existing = editPresets.findIndex((p) => p.name === copy.name);
     const next =
       existing >= 0
         ? editPresets.map((p, idx) => (idx === existing ? copy : p))
         : [...editPresets, copy];
     editPresets = next;
-    await persistPresets(next);
+    const ok = await persistPresets(next);
+    if (!ok) {
+      if (!disposed) editPresets = prev;
+      return;
+    }
     if (!disposed) toasts.success('Saved to presets');
   }
 
@@ -290,6 +349,7 @@
   }
 
   async function removePreset(i: number): Promise<void> {
+    const prev = editPresets;
     const next = editPresets.filter((_, idx) => idx !== i);
     editPresets = next;
     // Restore focus before/after async persist so removing the chip never
@@ -301,7 +361,8 @@
     } else {
       addPresetBtnEl?.focus();
     }
-    await persistPresets(next);
+    const ok = await persistPresets(next);
+    if (!ok && !disposed) editPresets = prev;
   }
 
   function addPreset(p: ReviewerPreset): void {
@@ -406,7 +467,10 @@
             aria-label="Review preset"
             class="cfg-select cfg-preset-select"
             value={selectedPresetId}
-            onchange={(e) => pickNamedPreset((e.currentTarget as HTMLSelectElement).value)}
+            onchange={(e) => {
+              const sel = e.currentTarget as HTMLSelectElement;
+              void pickNamedPreset(sel.value, sel);
+            }}
           >
             <option value="">Custom — this repo only</option>
             {#each namedPresets as p (p.id)}
@@ -615,125 +679,38 @@
     flex-direction: column;
     gap: 8px;
   }
-  .cfg-agent-actions {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    flex-shrink: 0;
-    align-items: flex-end;
+  .cfg-agent-actions { display: flex; flex-direction: column; gap: 4px; flex-shrink: 0; align-items: flex-end; }
+  .cfg-save-preset { font-size: var(--fs-xs); padding: 2px 6px; white-space: nowrap; }
+  .cfg-field { display: flex; flex-direction: column; gap: 2px; }
+  .cfg-label { font-size: var(--fs-xs); color: var(--text-dim); font-weight: 500; }
+  .cfg-input, .cfg-select, .cfg-textarea {
+    width: 100%; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-s);
+    color: var(--text); font-size: var(--fs-s); padding: 4px 8px; box-sizing: border-box;
   }
-  .cfg-save-preset {
-    font-size: var(--fs-xs);
-    padding: 2px 6px;
-    white-space: nowrap;
-  }
-  .cfg-field {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .cfg-label {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    font-weight: 500;
-  }
-  .cfg-input,
-  .cfg-select,
-  .cfg-textarea {
-    width: 100%;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    color: var(--text);
-    font-size: var(--fs-s);
-    padding: 4px 8px;
-    box-sizing: border-box;
-  }
-  .cfg-textarea {
-    resize: vertical;
-    font-family: var(--font-mono);
-    font-size: var(--fs-xs);
-    line-height: 1.5;
-  }
-  .cfg-remove {
-    flex-shrink: 0;
-  }
-  .cfg-provider-checks {
-    display: flex;
-    gap: 12px;
-    flex-wrap: wrap;
-    padding: 4px 0;
-  }
-  .cfg-check-label {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: var(--fs-s);
-    cursor: pointer;
-    user-select: none;
-  }
-  .cfg-presets-title {
-    margin-block-start: 16px;
-  }
-  .cfg-presets-list {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin-block-end: 4px;
-  }
+  .cfg-textarea { resize: vertical; font-family: var(--font-mono); font-size: var(--fs-xs); line-height: 1.5; }
+  .cfg-remove { flex-shrink: 0; }
+  .cfg-provider-checks { display: flex; gap: 12px; flex-wrap: wrap; padding: 4px 0; }
+  .cfg-check-label { display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-s); cursor: pointer; user-select: none; }
+  .cfg-presets-title { margin-block-start: 16px; }
+  .cfg-presets-list { display: flex; flex-wrap: wrap; gap: 6px; margin-block-end: 4px; }
   .cfg-preset-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    padding-block: 2px;
-    padding-inline: 10px 8px;
-    font-size: var(--fs-xs);
+    display: inline-flex; align-items: center; gap: 4px; background: var(--surface-2); border: 1px solid var(--border);
+    border-radius: 999px; padding-block: 2px; padding-inline: 10px 8px; font-size: var(--fs-xs);
   }
-  .cfg-preset-name {
-    max-width: 180px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
+  .cfg-preset-name { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .cfg-preset-action {
-    background: none;
-    border: none;
-    cursor: pointer;
-    padding: 0 2px;
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    line-height: 1;
-    display: inline-flex;
-    align-items: center;
+    background: none; border: none; cursor: pointer; padding: 0 2px; font-size: var(--fs-xs);
+    color: var(--text-dim); line-height: 1; display: inline-flex; align-items: center;
   }
-  .cfg-preset-action:hover {
-    color: var(--text);
-  }
-  .cfg-preset-del:hover {
-    color: var(--danger);
-  }
+  .cfg-preset-action:hover { color: var(--text); }
+  .cfg-preset-del:hover { color: var(--danger); }
 
   @media (max-width: 1024px) {
-    .cfg-preset-action {
-      min-width: var(--hit-min);
-      min-height: var(--hit-min);
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-    }
+    .cfg-preset-action { min-width: var(--hit-min); min-height: var(--hit-min); display: inline-flex; align-items: center; justify-content: center; }
   }
   @media (max-width: 640px) {
     .cfg-agent-row { flex-direction: column; }
-    .cfg-agent-actions {
-      flex-direction: row;
-      align-items: center;
-      align-self: stretch;
-    }
-    .cfg-add-row { flex-wrap: wrap; }
-    .cfg-add-btn { flex: 1 1 auto; }
-    .cfg-check-label { padding: 4px 0; }
+    .cfg-agent-actions { flex-direction: row; align-items: center; align-self: stretch; }
+    .cfg-add-row { flex-wrap: wrap; } .cfg-add-btn { flex: 1 1 auto; } .cfg-check-label { padding: 4px 0; }
   }
 </style>

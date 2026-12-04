@@ -167,6 +167,13 @@ export function openIdeOverflowTabsMenu(anchor: HTMLElement | null): void {
       disabled: ide.closedTabPaths.length === 0,
       action: () => void ide.reopenClosedTab(),
     },
+    {
+      label: 'Close current file',
+      icon: 'x',
+      pinned: true,
+      disabled: !ide.activePath || Boolean(ide.activeTab && isIdeTabPinned(ide.activeTab)),
+      action: () => { if (ide.activePath) void ide.closeTab(ide.activePath); },
+    },
     { label: 'Close unmodified tabs', pinned: true, action: () => void closeUnmodifiedIdeTabs() },
     { label: 'Close all tabs', icon: 'x', pinned: true, action: () => void closeAllIdeTabs() },
   );

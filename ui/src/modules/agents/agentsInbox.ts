@@ -4,6 +4,35 @@ import type { InboxClass } from '../../lib/statusWords';
 export const SESSION_GROUPING_LABELS = { workspace: 'Workspace', status: 'Status', none: 'None' } as const;
 export type SessionGrouping = keyof typeof SESSION_GROUPING_LABELS;
 
+export interface AgentsInboxPreferences {
+  groupBy: SessionGrouping;
+  collapsed: string[];
+  hideThreads: boolean;
+}
+
+export function agentsInboxPrefsKey(userId: string | null | undefined): string {
+  return `otto_agents_inbox:${userId ?? 'anonymous'}`;
+}
+
+export function parseAgentsInboxPreferences(raw: string | null): AgentsInboxPreferences {
+  try {
+    const saved = JSON.parse(raw ?? 'null') as Partial<AgentsInboxPreferences> | null;
+    return {
+      groupBy: saved?.groupBy === 'status' || saved?.groupBy === 'none' ? saved.groupBy : 'workspace',
+      collapsed: Array.isArray(saved?.collapsed) ? saved.collapsed.filter((id) => typeof id === 'string') : [],
+      hideThreads: saved?.hideThreads === true,
+    };
+  } catch {
+    return { groupBy: 'workspace', collapsed: [], hideThreads: false };
+  }
+}
+
+/** Return structured runtime threads for the Agents inbox, or an empty list
+ *  when the user has enabled "Hide threads". */
+export function visibleInboxThreads<T>(threads: readonly T[], hideThreads: boolean): T[] {
+  return hideThreads ? [] : (threads as T[]);
+}
+
 export const SESSION_LIST_STATUS_LABELS = { needs: 'Needs you', working: 'Working', idle: 'Idle', done: 'Done' } as const;
 export type SessionListStatus = keyof typeof SESSION_LIST_STATUS_LABELS;
 const STATUS_ORDER = Object.keys(SESSION_LIST_STATUS_LABELS) as SessionListStatus[];

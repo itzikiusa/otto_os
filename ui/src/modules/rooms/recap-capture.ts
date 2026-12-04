@@ -26,6 +26,9 @@ export class RoomRecapCapture {
   // Reused offscreen canvases for screen sampling & 32x18 change fingerprinting.
   private sampleCanvas: HTMLCanvasElement | null = null;
   private tinyCanvas: HTMLCanvasElement | null = null;
+  // Serialize draw+encode+retry across all screen slots so concurrent samples
+  // never overwrite sampleCanvas mid-toBlob.
+  private sampleChain: Promise<void> = Promise.resolve();
   private sources: () => ReadonlyMap<string, RoomRecapAudioSource>;
   private streams: () => ReadonlyMap<string, MediaStream>;
   private onStatus: (status: RecapCaptureStatus) => void;
@@ -108,14 +111,21 @@ export class RoomRecapCapture {
         slot = {generation: source.generation, video, fingerprint: null, sampled: 0, busy: false, created: Date.now()}; this.screens.set(source.id, slot);
       }
       if (slot.video.readyState < 2 && Date.now() - slot.created > 5000) this.gap('screen', `No decoded frame is available for ${source.title}.`, source.id);
-      if (!slot.busy && Date.now() - slot.sampled >= 15000 && slot.video.readyState >= 2) void this.sample(source, slot);
+      if (!slot.busy && Date.now() - slot.sampled >= 15000 && slot.video.readyState >= 2) {
+        slot.busy = true;
+        slot.sampled = Date.now();
+        const task = () => this.sample(source, slot);
+        this.sampleChain = this.sampleChain.then(task, task);
+      }
     }
     this.status.audioSources = this.audio.size; this.status.screenSources = this.screens.size; this.emit();
   }
   private async sample(source: RoomPresentation, slot: ScreenSlot): Promise<void> {
-    const epoch = this.epoch; slot.busy = true; slot.sampled = Date.now();
+    const epoch = this.epoch;
     try {
+      if (this.epoch !== epoch || this.screens.get(source.id) !== slot) return;
       const video = slot.video;
+      if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
       const factor = Math.min(1, 1280 / video.videoWidth, 720 / video.videoHeight);
       const canvas = (this.sampleCanvas ??= document.createElement('canvas'));
       const w = Math.max(1, Math.round(video.videoWidth * factor));
@@ -129,7 +139,12 @@ export class RoomRecapCapture {
       for (let i = 0; i < fingerprint.length; i++) fingerprint[i] = Math.round((pixels[i * 4] + pixels[i * 4 + 1] + pixels[i * 4 + 2]) / 3);
       if (!changedFrame(slot.fingerprint, fingerprint)) return;
       let blob: Blob | null = null;
-      for (const quality of [.65, .45, .25]) { blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', quality)); if (blob && blob.size <= 256 * 1024) break; }
+      for (const quality of [.65, .45, .25]) {
+        if (this.epoch !== epoch || this.screens.get(source.id) !== slot) return;
+        blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', quality));
+        if (blob && blob.size <= 256 * 1024) break;
+      }
+      if (this.epoch !== epoch || this.screens.get(source.id) !== slot) return;
       if (!blob || blob.size > 256 * 1024) { this.gap('screen', 'A screen sample exceeded the capture size limit.', source.id); return; }
       const bytes = new Uint8Array(await blob.arrayBuffer());
       if (this.epoch !== epoch || this.screens.get(source.id) !== slot) return;

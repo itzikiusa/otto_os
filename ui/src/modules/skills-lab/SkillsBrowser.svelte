@@ -67,38 +67,76 @@
   let partialError = $state<string | null>(null);
   let bodies = $state.raw<Record<string, string>>(initialBrowser.bodies);
 
-  async function loadAll(): Promise<void> {
+  type CatalogSource = 'library' | 'bundled' | 'provider';
+  const ALL_SOURCES: CatalogSource[] = ['library', 'bundled', 'provider'];
+  const SOURCE_ERR_LABEL: Record<CatalogSource, string> = {
+    library: 'your library',
+    bundled: 'the bundled catalog',
+    provider: 'the Claude / Codex / Antigravity skill folders',
+  };
+  let failedSources = $state<CatalogSource[]>([]);
+  let sourceErrorMsg = $state<Record<string, string>>({});
+  let loadSeq = 0;
+
+  function syncLoadStatus(): void {
+    if (failedSources.length === 3 && library.length === 0 && bundled.length === 0 && providerSkills.length === 0) {
+      loadError = sourceErrorMsg[failedSources[0]] ?? 'Couldn’t load skills';
+      partialError = null;
+    } else if (failedSources.length > 0) {
+      loadError = null;
+      const names = failedSources.map((s) => SOURCE_ERR_LABEL[s]).join(' or ');
+      partialError = `Couldn’t read ${names} — those copies are missing from the list.`;
+    } else {
+      loadError = null;
+      partialError = null;
+    }
+  }
+
+  async function loadAll(targets: CatalogSource[] = ALL_SOURCES): Promise<void> {
+    const seq = ++loadSeq;
     loadError = null;
-    const [lib, bun, prov] = await Promise.allSettled([
-      skillLabApi.listLibrary(),
-      skillLabApi.listBundled(),
-      skillLabApi.listProvider(),
-    ]);
-    if (lib.status === 'rejected' && bun.status === 'rejected' && prov.status === 'rejected') {
-      loadError = loadErrorText(lib.reason);
-    }
-    const failed = [
-      lib.status === 'rejected' ? 'your library' : '',
-      bun.status === 'rejected' ? 'the bundled catalog' : '',
-      prov.status === 'rejected' ? 'the Claude / Codex / Antigravity skill folders' : '',
-    ].filter(Boolean);
-    partialError = !loadError && failed.length > 0 ? `Couldn’t read ${failed.join(' or ')} — those copies are missing from the list.` : null;
-    library = lib.status === 'fulfilled' ? lib.value : [];
-    bundled = bun.status === 'fulfilled' ? bun.value : [];
-    providerSkills = prov.status === 'fulfilled' ? prov.value : [];
-    if (!loadError) {
-      skillsLabState.browser.library = library;
-      skillsLabState.browser.bundled = bundled;
-      skillsLabState.browser.providerSkills = providerSkills;
-      skillsLabState.browser.loaded = true;
-    }
-    loading = false;
+    failedSources = failedSources.filter((s) => !targets.includes(s));
+    syncLoadStatus();
+    let settledCount = 0;
+    const tasks = targets.map(async (src) => {
+      try {
+        if (src === 'library') {
+          const v = await skillLabApi.listLibrary();
+          if (seq !== loadSeq) return;
+          library = v;
+          skillsLabState.browser.library = v;
+        } else if (src === 'bundled') {
+          const v = await skillLabApi.listBundled();
+          if (seq !== loadSeq) return;
+          bundled = v;
+          skillsLabState.browser.bundled = v;
+        } else {
+          const v = await skillLabApi.listProvider();
+          if (seq !== loadSeq) return;
+          providerSkills = v;
+          skillsLabState.browser.providerSkills = v;
+        }
+        skillsLabState.browser.loaded = true;
+        loading = false;
+      } catch (e) {
+        if (seq !== loadSeq) return;
+        sourceErrorMsg = { ...sourceErrorMsg, [src]: loadErrorText(e) };
+        if (!failedSources.includes(src)) failedSources = [...failedSources, src];
+      } finally {
+        settledCount += 1;
+        if (seq === loadSeq) {
+          syncLoadStatus();
+          if (settledCount === targets.length) loading = false;
+        }
+      }
+    });
+    await Promise.all(tasks);
   }
   let retrying = $state(false);
   async function retryLoad(): Promise<void> {
     retrying = true;
     try {
-      await loadAll();
+      await loadAll(failedSources.length > 0 ? [...failedSources] : ALL_SOURCES);
     } finally {
       retrying = false;
     }
@@ -449,7 +487,7 @@
             <p class="bundled-sum dim" data-testid="bundled-summary">{bundledInstalled} of {bundled.length} bundled skills installed{bundledUpdates ? ` · ${bundledUpdates} with an update` : ''}</p>
           {/if}
           {#if partialError}
-            <LoadState what="some skills" variant="compact" error={partialError} onretry={loadAll} />
+            <LoadState what="some skills" variant="compact" error={partialError} onretry={() => void retryLoad()} />
           {/if}
           <div bind:this={listEl} data-testid="skill-list" onkeydown={onListKey} role="presentation">
             {#each shownByCat as [cat, items] (cat)}

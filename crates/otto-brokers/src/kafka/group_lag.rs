@@ -219,6 +219,38 @@ impl KafkaClient {
             AllOffsetsProbe::AuthDenied(err) => return Err(err),
             AllOffsetsProbe::Fallback => {}
         }
+        self.committed_offsets_for_parts(group, parts)
+    }
+
+    /// Like [`Self::group_committed_offsets`], but fetches `lag_partitions()`
+    /// lazily into `parts_cache` ONLY when the broker falls back from
+    /// `ListConsumerGroupOffsets` (`partitions = NULL`). Avoids fetching
+    /// cluster-wide partition metadata for a single group detail or alert sweep.
+    pub fn group_committed_offsets_lazy(
+        &self,
+        group: &str,
+        parts_cache: &mut Option<Vec<(String, i32)>>,
+    ) -> Result<Vec<(String, i32, i64)>> {
+        match self.list_all_committed_offsets(group) {
+            AllOffsetsProbe::Ok(commits) => return Ok(commits),
+            AllOffsetsProbe::AuthDenied(err) => return Err(err),
+            AllOffsetsProbe::Fallback => {}
+        }
+        let parts = match parts_cache {
+            Some(p) => p.as_slice(),
+            None => {
+                let fetched = self.lag_partitions()?;
+                parts_cache.insert(fetched).as_slice()
+            }
+        };
+        self.committed_offsets_for_parts(group, parts)
+    }
+
+    fn committed_offsets_for_parts(
+        &self,
+        group: &str,
+        parts: &[(String, i32)],
+    ) -> Result<Vec<(String, i32, i64)>> {
         if parts.is_empty() {
             return Ok(Vec::new());
         }

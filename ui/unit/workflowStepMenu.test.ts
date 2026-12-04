@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { componentFunctions } from './componentFunctions.ts';
 
-function menu(runStatus: string, nodeStatus: string): string[] {
+function menu(runStatus: string, nodeStatus: string, prefix = 'Retry'): string[] {
   let shown: { label?: string }[] = [];
   const pane = componentFunctions(new URL('../src/modules/workflows/runs/StepPane.svelte', import.meta.url), ['stepMenu'], {
     run: { id: 'r1', status: runStatus },
@@ -17,7 +17,7 @@ function menu(runStatus: string, nodeStatus: string): string[] {
   pane.stepMenu({ currentTarget: {} });
   // Built here, not in the component's realm, so deepEqual compares plain arrays.
   const labels: string[] = [];
-  for (const i of shown) if (i.label?.startsWith('Retry')) labels.push(i.label);
+  for (const i of shown) if (i.label?.startsWith(prefix)) labels.push(i.label);
   return labels;
 }
 
@@ -31,4 +31,8 @@ test('a settled run offers the retry each step can take', () => {
 
 test('a live run offers no retry', () => {
   assert.deepEqual(menu('running', 'error'), []);
+});
+
+test('a running step offers Skip (which confirms) and nothing else', () => {
+  assert.deepEqual(menu('running', 'running', ''), ['Skip this step…']);
 });

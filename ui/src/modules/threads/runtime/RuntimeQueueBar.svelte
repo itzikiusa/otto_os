@@ -15,6 +15,7 @@
   import { queuedLabel, queuedRow } from './queueRows';
   import { stopSummary } from './taskStop';
   import { taskStops } from './taskStops.svelte';
+  import { loadErrorText } from '../../../lib/loadError';
   import { toasts } from '../../../lib/toast.svelte';
   import type { PromptDelivery, QueuedPrompt } from '../../../lib/api/types';
   import { backgroundStripText, type AgentTask } from './agentTasks';
@@ -121,21 +122,35 @@
       const restoreAtts = popped.attachments;
       const restoreSettings = popped.settings ?? {};
       let restored = false;
-      toasts.push('info', 'Removed queued message', undefined, 7000, {
-        action: {
-          label: 'Undo',
-          run: () => {
-            if (restored) return;
-            restored = true;
-            // Re-enqueue only the removed prompt atomically; never unqueue unrelated
-            // trailing prompts whose data would be lost if re-enqueuing fails.
-            void requeueEntry(targetSessionId, restoreText, restoreAtts, restoreSettings).catch((err) => {
-              restored = false;
-              toastError('Couldn’t restore queued message', err);
-            });
+      const showUndoToast = (isRetry = false, reason?: string): void => {
+        toasts.push(
+          isRetry ? 'error' : 'info',
+          isRetry ? 'Couldn’t restore queued message' : 'Removed queued message',
+          reason,
+          isRetry ? 12000 : 7000,
+          {
+            action: isRetry
+              ? {
+                  label: 'Move to draft',
+                  run: () => onedit(restoreText, restoreAtts, targetSessionId, restoreSettings),
+                }
+              : {
+                  label: 'Undo',
+                  run: () => {
+                    if (restored) return;
+                    restored = true;
+                    // Re-enqueue only the removed prompt atomically; if re-enqueue fails,
+                    // keep the message and attachments recoverable via Move to draft.
+                    void requeueEntry(targetSessionId, restoreText, restoreAtts, restoreSettings).catch((err) => {
+                      restored = false;
+                      showUndoToast(true, loadErrorText(err));
+                    });
+                  },
+                },
           },
-        },
-      });
+        );
+      };
+      showUndoToast(false);
     } catch (e) {
       toastError('Couldn’t remove the queued message', e);
     }

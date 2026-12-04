@@ -127,6 +127,9 @@ export interface SimDevice {
 export interface SimDevicesResp {
   devices: SimDevice[];
   status: SimulatorsStatus;
+  /** Listing that platform failed: its devices are missing, not absent. */
+  ios_error?: string | null;
+  android_error?: string | null;
 }
 
 export interface SimRuntime {

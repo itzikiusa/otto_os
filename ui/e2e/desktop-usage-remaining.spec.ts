@@ -7,7 +7,7 @@
 import { test, expect } from '@playwright/test';
 import { apiCtx } from './seed';
 import { openPage, expectAccessible } from './helpers';
-import { cannedLimits, claudeLimits, remaining, routeLimits, seedCodexLimits } from './usage-remaining-fixture';
+import { cannedLimits, claudeLimits, remaining, routeLimits, seedCodexLimits, unrouteLimits } from './usage-remaining-fixture';
 
 test.describe('usage remaining limits (desktop)', () => {
   test.beforeEach(({}, info) => {
@@ -85,7 +85,7 @@ test.describe('usage remaining limits (desktop)', () => {
     const section = remaining(page);
     await expect(section.getByTestId('load-error')).toContainText('Couldn’t load remaining limits');
     // Retry re-asks; once the daemon answers, the rows replace the error.
-    await page.unroute('**/api/v1/usage/limits');
+    await unrouteLimits(page);
     await routeLimits(page, cannedLimits());
     await section.getByRole('button', { name: 'Retry' }).click();
     await expect(section.getByTestId('limits-row-codex:account:acc-work')).toBeVisible();

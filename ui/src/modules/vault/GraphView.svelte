@@ -31,12 +31,14 @@
   import { DetailOpen } from '../../lib/components/side/detailOpen.svelte';
   import type { GraphWorkerIn, GraphWorkerOut } from './graph.worker';
   import { carrySeed } from './graphSeed';
-  import { truncationNote, type TruncationNote } from './graphTruncation';
+  import { buildCsrAdjacency, buildGroupColors, EMPTY_GRAPH_PAYLOAD, payloadSig, truncationNote, type TruncationNote } from './graphTruncation';
+  import GraphAccessList, { type GraphListItem } from './GraphAccessList.svelte';
 
   let { local = false, onNewNote }: { local?: boolean; onNewNote?: () => void } = $props();
 
   // ── Budgets / constants ─────────────────────────────────────────────────
   const EDGE_DRAW_BUDGET = 150_000; // past this: stride-sample edges + fade
+  const HOVER_EDGE_BUDGET = 2_000; // cap highlighted hub edges per frame
   const LABEL_BUDGET = 200; // labels per frame (top-degree first)
   const LABEL_SCAN_CAP = 20_000; // max label-order entries scanned per frame
   const GRID_CELL_MIN = 64; // spatial-grid cell in world units (grows to cap cells)
@@ -64,8 +66,10 @@
   let rawN = 0;
   let rawE = 0;
   // Raw adjacency (CSR) — rebuilt per payload, walked by the anchor BFS.
-  let rawAdjOff = new Int32Array(1);
-  let rawAdjList = new Int32Array(0);
+  let rawAdjOff: Int32Array<ArrayBufferLike> = new Int32Array(1);
+  let rawAdjList: Int32Array<ArrayBufferLike> = new Int32Array(0);
+  let rawDeg: Uint32Array<ArrayBufferLike> = new Uint32Array(0);
+  let rawCleanEdges = true;
 
   // ── Projected data (what actually renders) ──────────────────────────────
   let paths: string[] = [];
@@ -75,17 +79,18 @@
   let groupsArr = new Uint16Array(0);
   let groupLabels: string[] = [];
   let edgeW: Float32Array | null = null; // per-edge weight (rollup only)
+  let maxEdgeW = 1;
   let edges = new Uint32Array(0); // flat [a,b,…] kept for rendering
   let n = 0;
   let E = 0;
-  let deg = new Uint32Array(0);
+  let deg: Uint32Array<ArrayBufferLike> = new Uint32Array(0);
   let radii = new Float32Array(0); // world radius per node
-  let adjOff = new Int32Array(0); // CSR adjacency: neighbors of i are
-  let adjList = new Int32Array(0); //   adjList[adjOff[i] .. adjOff[i+1])
+  let adjOff: Int32Array<ArrayBufferLike> = new Int32Array(0); // CSR adjacency: neighbors of i are
+  let adjList: Int32Array<ArrayBufferLike> = new Int32Array(0); //   adjList[adjOff[i] .. adjOff[i+1])
   let labelOrder = new Uint32Array(0); // node indices, degree-descending
   let pos: Float32Array<ArrayBuffer> | null = null; // latest tick [x0,y0,…] (worker-owned buffers)
   let matched: Uint8Array | null = null; // title-filter match per node (null = no filter)
-  let hoverSet = new Set<number>(); // hovered node + its neighbors
+  let hoverMark = new Uint8Array(0); // reusable mark buffer for hovered node + neighbors
 
   // ── UI state ────────────────────────────────────────────────────────────
   let loading = $state(false);
@@ -230,13 +235,8 @@
     buildColors();
   }
 
-  /** Stable HSL palette from group index: golden-angle hue walk, sat/lum tuned
-   *  per scheme so clusters read on both dark and light backgrounds. */
   function buildColors(): void {
-    groupColors = groupLabels.map((_, gi) => {
-      const hue = (gi * 137.508) % 360;
-      return theme.dark ? `hsl(${hue.toFixed(1)}, 62%, 62%)` : `hsl(${hue.toFixed(1)}, 60%, 42%)`;
-    });
+    groupColors = buildGroupColors(groupLabels, theme.dark);
   }
 
   // ── Worker ──────────────────────────────────────────────────────────────
@@ -293,23 +293,11 @@
     rawIndex = new Map();
     for (let i = 0; i < rawN; i++) rawIndex.set(rawPaths[i], i);
 
-    // Raw CSR adjacency — the anchor BFS walks this, never the edge list.
-    const d = new Uint32Array(rawN);
-    for (let e = 0; e < rawE; e++) {
-      d[rawEdges[e * 2]]++;
-      d[rawEdges[e * 2 + 1]]++;
-    }
-    rawAdjOff = new Int32Array(rawN + 1);
-    for (let i = 0; i < rawN; i++) rawAdjOff[i + 1] = rawAdjOff[i] + d[i];
-    rawAdjList = new Int32Array(rawE * 2);
-    {
-      const cur = Int32Array.from(rawAdjOff.subarray(0, rawN));
-      for (let e = 0; e < rawE; e++) {
-        const a = rawEdges[e * 2], b = rawEdges[e * 2 + 1];
-        rawAdjList[cur[a]++] = b;
-        rawAdjList[cur[b]++] = a;
-      }
-    }
+    const csr = buildCsrAdjacency(rawN, rawE, rawEdges);
+    rawCleanEdges = csr.clean;
+    rawDeg = csr.deg;
+    rawAdjOff = csr.adjOff;
+    rawAdjList = csr.adjList;
 
     buildFacets();
     // Drop selections and anchors the new payload no longer contains, so a
@@ -455,18 +443,21 @@
       pWeight.push(1);
     }
 
-    // 4. Edges. The plain path stays allocation-light (map + emit); rollup
-    // aggregates parallel links into one weighted edge per pair.
+    // 4. Edges. Unfiltered & unrolled graphs reuse rawEdges directly without copying.
     let pEdges: Uint32Array<ArrayBuffer>;
     let pWeights: Float32Array | null = null;
     if (!rolled) {
-      const out: number[] = [];
-      for (let e = 0; e < rawE; e++) {
-        const a = projOf[rawEdges[e * 2]], b = projOf[rawEdges[e * 2 + 1]];
-        if (a < 0 || b < 0 || a === b) continue;
-        out.push(a, b);
+      if (!svcSel.size && !typeSel.size && !tagSel.size && !anchorPaths.length && rawCleanEdges) {
+        pEdges = rawEdges;
+      } else {
+        const out: number[] = [];
+        for (let e = 0; e < rawE; e++) {
+          const a = projOf[rawEdges[e * 2]], b = projOf[rawEdges[e * 2 + 1]];
+          if (a < 0 || b < 0 || a === b) continue;
+          out.push(a, b);
+        }
+        pEdges = Uint32Array.from(out);
       }
-      pEdges = Uint32Array.from(out);
     } else {
       const agg = new Map<number, number>();
       const P = pPaths.length;
@@ -528,37 +519,28 @@
     const carry = carryNext ? carrySeed(paths, pos, pPaths) : null;
     carryNext = false;
     paths = pPaths; titles = pTitles; metas = pMetas; flagsArr = pFlags; edges = pEdges; edgeW = pWeights;
+    maxEdgeW = 1;
+    if (edgeW) for (let e = 0; e < edgeW.length; e++) if (edgeW[e] > maxEdgeW) maxEdgeW = edgeW[e];
     projServiceKeys = pServiceKeys; projTypeKeys = pTypeKeys;
     applyColors();
     n = paths.length; E = edges.length >> 1; nodeCount = n; edgeCount = E;
 
-    // Degrees → world radii (clamped sqrt curve) + CSR adjacency for hover
-    // highlighting (neighbors of one node without scanning 2M edges).
-    deg = new Uint32Array(n);
-    for (let e = 0; e < E; e++) {
-      deg[edges[e * 2]]++;
-      deg[edges[e * 2 + 1]]++;
+    // Degrees + CSR adjacency (reused from raw when unfiltered & unrolled).
+    if (edges === rawEdges && rawCleanEdges && n === rawN) {
+      deg = rawDeg; adjOff = rawAdjOff; adjList = rawAdjList;
+    } else {
+      const csr = buildCsrAdjacency(n, E, edges);
+      deg = csr.deg; adjOff = csr.adjOff; adjList = csr.adjList;
     }
     radii = new Float32Array(n);
     for (let i = 0; i < n; i++) {
-      // A rolled node sizes by the notes BEHIND it, not by its own degree —
-      // otherwise a 400-note service reads the same as a 3-note one.
       radii[i] =
         pFlags[i] & F_GROUP
           ? Math.min(30, Math.max(5, 4 + Math.sqrt(pWeight[i] ?? 1) * 1.4))
           : Math.min(12, Math.max(1.5, 1.5 + Math.sqrt(deg[i]) * 0.6));
     }
-    adjOff = new Int32Array(n + 1);
-    for (let i = 0; i < n; i++) adjOff[i + 1] = adjOff[i] + deg[i];
-    adjList = new Int32Array(E * 2);
-    {
-      const cur = Int32Array.from(adjOff.subarray(0, n));
-      for (let e = 0; e < E; e++) {
-        const a = edges[e * 2], b = edges[e * 2 + 1];
-        adjList[cur[a]++] = b;
-        adjList[cur[b]++] = a;
-      }
-    }
+    if (hoverMark.length < n) hoverMark = new Uint8Array(n);
+    else hoverMark.fill(0);
     // Label priority: highest-degree nodes first.
     labelOrder = Uint32Array.from({ length: n }, (_, i) => i);
     labelOrder = labelOrder.sort((a, b) => deg[b] - deg[a]);
@@ -596,41 +578,10 @@
   }
 
   // ── Fetch (own data via vaultGraph; only the SERVER-side toggles refetch) ─
-  const EMPTY_PAYLOAD: VaultGraphPayload = {
-    paths: [], titles: [], types: [], type_labels: [], services: [], service_labels: [],
-    tag_off: [0], tag_ids: [], tag_labels: [], flags: [], edges: [], truncated: false,
-  };
   let reqSeq = 0;
-  // A PRIMITIVE change token: effects reading it re-run only when its value
-  // changes — not whenever the status poll hands back an equal object.
-  // Keyed on the GRAPH generation (V1): a body-only autosave moves
-  // `generation` but not the graph's shape, so it no longer refetches.
   const gen = $derived(
     vault.status?.graph_generation ?? vault.status?.generation ?? vault.status?.last_scan_at ?? null,
   );
-  /** FNV-1a over everything `ingest` reads: an identical refetch (an edit that
-   *  moved no link, title, tag or type) must not restart the layout. */
-  function payloadSig(p: VaultGraphPayload): string {
-    let h = 0x811c9dc5;
-    const mix = (x: number): void => {
-      h = Math.imul(h ^ x, 0x01000193);
-    };
-    const str = (t: string | null | undefined): void => {
-      const u = t ?? '';
-      for (let i = 0; i < u.length; i++) mix(u.charCodeAt(i));
-      mix(0x1f);
-    };
-    for (const a of [p.flags, p.types, p.services, p.tag_off, p.tag_ids, p.edges]) {
-      mix(a.length);
-      for (let i = 0; i < a.length; i++) mix(a[i]);
-    }
-    for (const a of [p.paths, p.titles, p.type_labels, p.service_labels, p.tag_labels]) {
-      mix(a.length);
-      for (const t of a) str(t);
-    }
-    mix(p.truncated ? 1 : 0);
-    return `${p.paths.length}:${p.edges.length}:${h >>> 0}`;
-  }
   let lastPayloadSig = '';
   let carryNext = false;
   let lastQueryKey = '';
@@ -645,7 +596,7 @@
       : { tags: showTags, orphans: showOrphans, ghosts: showGhosts, reserved: showReserved, mode: 'full' };
     if (!v || !wsId || (local && !path)) {
       reqSeq++; lastPayloadSig = ''; lastVaultKey = ''; lastQueryKey = ''; fetched = null;
-      ingest(EMPTY_PAYLOAD); return;
+      ingest(EMPTY_GRAPH_PAYLOAD); return;
     }
     const vaultKey = `${wsId}:${v.id}`, queryKey = JSON.stringify([wsId, v.id, q]);
     // Skip duplicate initial fetch when `vault.status` arrives (`null -> first non-null`) for the same vault/query.
@@ -654,7 +605,7 @@
     }
     const seq = ++reqSeq;
     fetched = { vaultKey, queryKey, gen: curGen, retry: curRetry };
-    if (lastVaultKey && lastVaultKey !== vaultKey) { lastPayloadSig = ''; ingest(EMPTY_PAYLOAD); }
+    if (lastVaultKey && lastVaultKey !== vaultKey) { lastPayloadSig = ''; ingest(EMPTY_GRAPH_PAYLOAD); }
     loading = true;
     errorMsg = '';
     vaultGraph(wsId, v.id, q)
@@ -912,14 +863,40 @@
   // ── Hover ───────────────────────────────────────────────────────────────
   function setHover(i: number): void {
     if (i === hoverIdx) return;
+    if (hoverIdx >= 0 && hoverIdx < hoverMark.length) {
+      hoverMark[hoverIdx] = 0;
+      for (let s = adjOff[hoverIdx]; s < adjOff[hoverIdx + 1]; s++) hoverMark[adjList[s]] = 0;
+    }
     hoverIdx = i;
-    hoverSet = new Set<number>();
-    if (i >= 0) {
-      hoverSet.add(i);
-      for (let s = adjOff[i]; s < adjOff[i + 1]; s++) hoverSet.add(adjList[s]);
+    if (i >= 0 && i < hoverMark.length) {
+      hoverMark[i] = 1;
+      for (let s = adjOff[i]; s < adjOff[i + 1]; s++) hoverMark[adjList[s]] = 1;
       hoverTip = { ...hoverTip, title: titles[i] ?? '', meta: metas[i] ?? '' };
     }
     invalidate();
+  }
+
+  function readListItem(idx: number): GraphListItem | null {
+    const o = idx < labelOrder.length ? labelOrder[idx] : idx;
+    if (o >= n) return null;
+    const f = flagsArr[o];
+    return {
+      index: o, path: paths[o], title: titles[o] || paths[o], meta: metas[o] ?? '',
+      degree: deg[o] ?? 0, isGroup: Boolean(f & F_GROUP), isGhost: Boolean(f & F_GHOST), isTag: Boolean(f & F_TAG),
+    };
+  }
+  function onListOpen(item: GraphListItem, newTab: boolean): void {
+    if (item.isGroup) toggleGroup(item.title);
+    else if (item.isTag) vault.searchTag(item.title.replace(/^#/, ''));
+    else if (item.isGhost) {
+      const p = item.path.endsWith('.md') ? item.path : `${item.path}.md`;
+      void confirmer.ask(`Create “${p}”?`, { title: 'Create note', confirmLabel: 'Create', danger: false }).then((ok) => {
+        if (ok) void vault.createNote(p, `# ${item.title}\n\n`);
+      });
+    } else void vault.open(item.path, { newTab });
+  }
+  function onListCopy(item: GraphListItem): void {
+    void copyWithToast(`[[${item.path.replace(/\.md$/i, '')}]]`, 'wikilink');
   }
 
   // ── Camera helpers ──────────────────────────────────────────────────────
@@ -982,23 +959,26 @@
     ctx.strokeStyle = theme.dim;
     ctx.globalAlpha = eAlpha;
     if (edgeW) {
-      // Rolled up: a few hundred edges, each carrying a link count — worth one
-      // stroke apiece so weight reads as thickness. Batching would flatten it.
-      let maxW = 1;
-      for (let e = 0; e < E; e++) if (edgeW[e] > maxW) maxW = edgeW[e];
+      // Rolled up: apply draw budget and batch into 4 width buckets.
       ctx.globalAlpha = Math.max(eAlpha, dimming ? 0.05 : 0.22);
-      for (let e = 0; e < E; e++) {
-        const a = edges[e * 2], b = edges[e * 2 + 1];
-        const xa = pos[a * 2], ya = pos[a * 2 + 1];
-        const xb = pos[b * 2], yb = pos[b * 2 + 1];
-        if ((xa < wx0 && xb < wx0) || (xa > wx1 && xb > wx1)) continue;
-        if ((ya < wy0 && yb < wy0) || (ya > wy1 && yb > wy1)) continue;
-        const t = Math.sqrt(edgeW[e] / maxW); // sqrt: one hub link can't drown the rest
-        ctx.lineWidth = Math.max(0.5, linkWidth * (0.5 + t * 3.5) * Math.min(1.5, k));
+      const scaleK = Math.min(1.5, k);
+      for (let bucket = 0; bucket < 4; bucket++) {
+        ctx.lineWidth = Math.max(0.5, linkWidth * (0.5 + (bucket / 3) * 3.5) * scaleK);
         ctx.beginPath();
-        ctx.moveTo(xa * k + ox, ya * k + oy);
-        ctx.lineTo(xb * k + ox, yb * k + oy);
-        ctx.stroke();
+        let any = false;
+        for (let e = 0; e < E; e += stride) {
+          const b = Math.min(3, Math.floor(Math.sqrt(edgeW[e] / maxEdgeW) * 3.99));
+          if (b !== bucket) continue;
+          const a = edges[e * 2], bNode = edges[e * 2 + 1];
+          const xa = pos[a * 2], ya = pos[a * 2 + 1];
+          const xb = pos[bNode * 2], yb = pos[bNode * 2 + 1];
+          if ((xa < wx0 && xb < wx0) || (xa > wx1 && xb > wx1)) continue;
+          if ((ya < wy0 && yb < wy0) || (ya > wy1 && yb > wy1)) continue;
+          ctx.moveTo(xa * k + ox, ya * k + oy);
+          ctx.lineTo(xb * k + ox, yb * k + oy);
+          any = true;
+        }
+        if (any) ctx.stroke();
       }
     } else {
       ctx.lineWidth = Math.max(0.4, linkWidth * Math.min(1.5, k));
@@ -1016,19 +996,24 @@
       ctx.stroke();
     }
 
-    // Hovered node's edges: second batched path, accent, full strength
-    // (drawn from adjacency — no edge scan).
+    // Hovered node's edges: second batched path, culled + degree-budgeted.
     if (hoverIdx >= 0) {
       const i = hoverIdx;
-      const sx = pos[i * 2] * k + ox, sy = pos[i * 2 + 1] * k + oy;
+      const x0 = pos[i * 2], y0 = pos[i * 2 + 1];
+      const sx = x0 * k + ox, sy = y0 * k + oy;
+      const start = adjOff[i], end = adjOff[i + 1];
+      const hStride = Math.max(1, Math.ceil((end - start) / HOVER_EDGE_BUDGET));
       ctx.strokeStyle = theme.accent;
       ctx.globalAlpha = 0.85;
       ctx.lineWidth = Math.max(0.7, linkWidth * Math.min(2, k));
       ctx.beginPath();
-      for (let s = adjOff[i]; s < adjOff[i + 1]; s++) {
+      for (let s = start; s < end; s += hStride) {
         const nb = adjList[s];
+        const xb = pos[nb * 2], yb = pos[nb * 2 + 1];
+        if ((x0 < wx0 && xb < wx0) || (x0 > wx1 && xb > wx1)) continue;
+        if ((y0 < wy0 && yb < wy0) || (y0 > wy1 && yb > wy1)) continue;
         ctx.moveTo(sx, sy);
-        ctx.lineTo(pos[nb * 2] * k + ox, pos[nb * 2 + 1] * k + oy);
+        ctx.lineTo(xb * k + ox, yb * k + oy);
       }
       ctx.stroke();
     }
@@ -1047,7 +1032,7 @@
       const sr = Math.max(radii[i] * nodeScale * k, 0.7);
       const sx = x * k + ox, sy = y * k + oy;
       let a = 1;
-      if (hoverIdx >= 0) a = hoverSet.has(i) ? 1 : 0.12;
+      if (hoverIdx >= 0) a = hoverMark[i] ? 1 : 0.12;
       if (matched) a = Math.min(a, matched[i] ? 1 : 0.1);
       ctx.globalAlpha = a;
       const fill = f & F_GHOST ? ghostFill : (groupColors[groupsArr[i]] ?? theme.accent);
@@ -1111,7 +1096,7 @@
         const x = pos[i * 2], y = pos[i * 2 + 1];
         if (x < wx0 || x > wx1 || y < wy0 || y > wy1) continue;
         let a = fade * 0.85;
-        if (hoverIdx >= 0 && !hoverSet.has(i)) a *= 0.25;
+        if (hoverIdx >= 0 && !hoverMark[i]) a *= 0.25;
         if (matched && !matched[i]) a *= 0.2;
         ctx.globalAlpha = a;
         ctx.fillText(titles[i], x * k + ox, y * k + oy + radii[i] * nodeScale * k + 3);
@@ -1457,6 +1442,17 @@
           <button type="button" class="link" onclick={() => (filter = '')}>Clear</button>
         </div>
       {/if}
+      {#key dataRev}
+        <GraphAccessList
+          {nodeCount}
+          {filter}
+          readItem={readListItem}
+          onOpen={onListOpen}
+          onFocus={(item) => addAnchor(item.path)}
+          onCopy={onListCopy}
+          onHover={setHover}
+        />
+      {/key}
 
       <div class="sec">
         Focus

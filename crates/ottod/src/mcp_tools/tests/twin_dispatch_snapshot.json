@@ -406,6 +406,88 @@
       "rows": 0
     }
   },
+  "otto_close_session {\"session_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAV\"}": {
+    "args": {
+      "session_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+    },
+    "requests": [
+      [
+        "POST",
+        "/mcp/otto-tools/invoke",
+        {
+          "tool": "otto.close_session",
+          "arguments": {
+            "session_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+          },
+          "wait_seconds": 300
+        }
+      ]
+    ],
+    "result": {
+      "ok": {
+        "decision": "pending_approval",
+        "executed": false,
+        "approval_id": "test-approval"
+      },
+      "rows": 0
+    }
+  },
+  "otto_close_session {\"session_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"mode\":\"archive\"}": {
+    "args": {
+      "session_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      "mode": "archive"
+    },
+    "requests": [
+      [
+        "POST",
+        "/mcp/otto-tools/invoke",
+        {
+          "tool": "otto.close_session",
+          "arguments": {
+            "session_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "mode": "archive"
+          },
+          "wait_seconds": 300
+        }
+      ]
+    ],
+    "result": {
+      "ok": {
+        "decision": "pending_approval",
+        "executed": false,
+        "approval_id": "test-approval"
+      },
+      "rows": 0
+    }
+  },
+  "otto_close_session {\"session_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"mode\":\"delete\"}": {
+    "args": {
+      "session_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      "mode": "delete"
+    },
+    "requests": [
+      [
+        "POST",
+        "/mcp/otto-tools/invoke",
+        {
+          "tool": "otto.close_session",
+          "arguments": {
+            "session_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "mode": "delete"
+          },
+          "wait_seconds": 300
+        }
+      ]
+    ],
+    "result": {
+      "ok": {
+        "decision": "pending_approval",
+        "executed": false,
+        "approval_id": "test-approval"
+      },
+      "rows": 0
+    }
+  },
   "otto_list_product_stories {}": {
     "args": {},
     "requests": [

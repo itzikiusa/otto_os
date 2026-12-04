@@ -24,7 +24,7 @@ const LOOP_STATUS: Record<string, Omit<StatusInfo, 'key'>> = {
 export function iterationStatus(run: StatusInfo, verdict: string | null | undefined): StatusInfo {
   if (verdict === 'achieved') return { key: 'met', label: 'Goal met', tone: 'success' };
   if (verdict === 'continue') return { key: 'continuing', label: 'Continuing', tone: 'neutral', hint: 'The goal is not met yet; the next iteration carries on' };
-  if (verdict === 'blocked') return { key: 'blocked', label: 'Blocked', tone: 'warning', hint: 'Needs you: answer the open decision, then Resume' };
+  if (verdict === 'blocked') return { key: 'blocked', label: 'Blocked', tone: 'warning', hint: 'Stopped on an open decision. Continue it as a goal' };
   return run;
 }
 

@@ -3,7 +3,23 @@
 // capped log buffer.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { appendLog, emptyLog, jobLabel, keepLoaded, landingStage, logRows, openingJob, stripAnsi, visibleRows, buildStatus } from '../src/modules/ci/jenkins/jenkinsModel.ts';
+import {
+  appendLog,
+  buildStatus,
+  computePopoverPlacement,
+  emptyLog,
+  isRebuildCauseFor,
+  jobLabel,
+  keepLoaded,
+  landingStage,
+  logRows,
+  openingJob,
+  stageAccessibleLabel,
+  stageTooltip,
+  stripAnsi,
+  visibleRows,
+  type PagedJenkinsJob,
+} from '../src/modules/ci/jenkins/jenkinsModel.ts';
 import type { JenkinsJob, JenkinsStage } from '../src/lib/api/types/jenkins.ts';
 
 const job = (full: string, kind: JenkinsJob['kind'], extra: Partial<JenkinsJob> = {}): JenkinsJob => ({
@@ -104,4 +120,119 @@ test('a console line loses every escape sequence', () => {
   assert.equal(stripAnsi('see \u001b]8;;https://x.test\u001b\\the docs\u001b]8;;\u001b\\ now'), 'see the docs now');
   assert.equal(stripAnsi('\u001b]0;title\u0007\u001b(Bline\u001b='), 'line');
   assert.equal(stripAnsi('plain [1;31m text'), 'plain [1;31m text');
+});
+
+test('long lines without newlines cannot defeat log byte retention', () => {
+  const buf = emptyLog();
+  // Stream 3 chunks of 100 chars without any newline under a 64-byte line cap.
+  appendLog(buf, 'a'.repeat(100), 100, 64, 256);
+  appendLog(buf, 'b'.repeat(100), 100, 64, 256);
+  appendLog(buf, 'c'.repeat(50) + '\nnext line\n', 100, 64, 256);
+  assert.equal(buf.partial, '');
+  assert.equal(buf.partialTruncated, false);
+  assert.equal(buf.lines.length, 2);
+  assert.ok(buf.lines[0].startsWith('a'.repeat(64)));
+  assert.ok(buf.lines[0].includes('truncated'));
+  assert.equal(buf.lines[1], 'next line');
+  assert.equal(buf.omittedBytes, (100 - 64) + 100 + 50);
+
+  // Total byte cap evicts oldest lines even when line count is below `keep`.
+  const buf2 = emptyLog();
+  for (let i = 0; i < 20; i++) {
+    appendLog(buf2, `L${String(i).padStart(2, '0')}-${'x'.repeat(40)}\n`, 100, 64, 200);
+  }
+  assert.ok(buf2.bytes <= 200, `expected <= 200 bytes, got ${buf2.bytes}`);
+  assert.ok(buf2.dropped > 0);
+  assert.ok(buf2.lines[buf2.lines.length - 1].startsWith('L19-'));
+});
+
+test('rebuild correlation rejects prefix matches like #123 for #12', () => {
+  assert.equal(isRebuildCauseFor(['Rebuilt #12'], 12, 'rebuild'), true);
+  assert.equal(isRebuildCauseFor(['Rebuilt #123'], 12, 'rebuild'), false);
+  assert.equal(isRebuildCauseFor(['Replayed #120'], 12, 'replay'), false);
+  assert.equal(isRebuildCauseFor(['Replayed #12 by alice'], 12, 'replay'), true);
+  assert.equal(isRebuildCauseFor(['Replayed #12'], 12, 'rebuild'), false);
+  assert.equal(
+    isRebuildCauseFor([{ short_description: 'Rebuilt #12', original_number: 12 }], 12, 'rebuild'),
+    true,
+  );
+  assert.equal(
+    isRebuildCauseFor([{ short_description: 'Rebuilt #123', original_number: 123 }], 12, 'rebuild'),
+    false,
+  );
+});
+
+test('keepLoaded preserves folder pagination metadata and loaded extra pages', () => {
+  const prev: PagedJenkinsJob[] = [
+    {
+      name: 'team',
+      full_name: 'team',
+      kind: 'folder',
+      class: 'x',
+      children_has_more: true,
+      children_next_offset: 600,
+      children: [
+        { name: 'a', full_name: 'team/a', kind: 'pipeline', class: 'x' },
+        { name: 'b', full_name: 'team/b', kind: 'pipeline', class: 'x' },
+      ],
+    },
+  ];
+  const next: PagedJenkinsJob[] = [
+    {
+      name: 'team',
+      full_name: 'team',
+      kind: 'folder',
+      class: 'x',
+      children_has_more: true,
+      children_next_offset: 500,
+      children: [{ name: 'a', full_name: 'team/a', kind: 'pipeline', class: 'x' }],
+    },
+  ];
+  const merged = keepLoaded(next, prev);
+  assert.deepEqual(
+    merged[0].children?.map((c) => c.full_name),
+    ['team/a', 'team/b'],
+  );
+  assert.equal(merged[0].children_has_more, true);
+  assert.equal(merged[0].children_next_offset, 600);
+});
+
+test('keepLoaded revives an exhausted folder cursor when the fresh read reports more', () => {
+  const kid = (n: string): PagedJenkinsJob => ({ name: n, full_name: `team/${n}`, kind: 'pipeline', class: 'x' });
+  // Every page was loaded before (cursor exhausted); jobs were added since.
+  const prev: PagedJenkinsJob[] = [
+    { name: 'team', full_name: 'team', kind: 'folder', class: 'x', children_has_more: false, children: [kid('a'), kid('b'), kid('c')] },
+  ];
+  const next: PagedJenkinsJob[] = [
+    { name: 'team', full_name: 'team', kind: 'folder', class: 'x', children_has_more: true, children_next_offset: 1, children: [kid('a')] },
+  ];
+  const merged = keepLoaded(next, prev);
+  assert.deepEqual(merged[0].children?.map((c) => c.name), ['a', 'b', 'c']);
+  assert.equal(merged[0].children_has_more, true, 'Load more stays offered');
+  assert.equal(merged[0].children_next_offset, 3, 'resumes after the loaded rows');
+});
+
+test('matrix stage accessible labels include full branch ancestry', () => {
+  assert.equal(
+    stageAccessibleLabel(['Matrix', 'OS=linux'], 'Build', 'Failed', '2 s'),
+    'Matrix › OS=linux › Build: Failed, 2 s',
+  );
+  assert.equal(
+    stageTooltip(['Matrix', 'OS=mac'], 'Build', 'Succeeded', '1 s'),
+    'Matrix › OS=mac › Build · Succeeded · 1 s',
+  );
+  assert.equal(stageAccessibleLabel([], 'Checkout', 'Succeeded', '0.5 s'), 'Checkout: Succeeded, 0.5 s');
+});
+
+test('popover placement clamps inside small and resized viewports', () => {
+  const placed = computePopoverPlacement(
+    { left: 900, top: 700, bottom: 724 },
+    { width: 400, height: 300 },
+    260,
+    340,
+  );
+  assert.ok(placed.x >= 8 && placed.x + 340 <= 400 - 8, `x out of bounds: ${JSON.stringify(placed)}`);
+  assert.ok(placed.y >= 8, `y negative: ${JSON.stringify(placed)}`);
+  assert.ok(placed.maxH <= 300 - 16, `maxH exceeds viewport: ${JSON.stringify(placed)}`);
+  assert.ok(placed.y + Math.min(260, placed.maxH) <= 300 - 8, `bottom overflows: ${JSON.stringify(placed)}`);
 });

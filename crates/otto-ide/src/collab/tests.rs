@@ -56,9 +56,10 @@ async fn full_room_lifecycle_roles_cursors_buffers_and_shared_debug() {
                 peer_id: created.host_peer_id.clone(),
                 peer_secret: created.invite_token.clone(),
                 path: "main.go".into(),
-                content: "hijacked\n".into(),
+                content: Some("hijacked\n".into()),
                 base_version: None,
                 save: false,
+                edits: Vec::new(),
             },
             false,
         ),
@@ -145,9 +146,10 @@ async fn full_room_lifecycle_roles_cursors_buffers_and_shared_debug() {
         peer_id: joined.peer_id.clone(),
         peer_secret: joined.peer_secret.clone(),
         path: "main.go".into(),
-        content: "package main\n".into(),
+        content: Some("package main\n".into()),
         base_version: None,
         save: false,
+        edits: Vec::new(),
     };
     assert!(matches!(
         hub.apply_edit(&created.room.id, &edit_req, false),
@@ -209,7 +211,7 @@ async fn full_room_lifecycle_roles_cursors_buffers_and_shared_debug() {
             &created.room.id,
             &IdeCollabEditReq {
                 base_version: Some(1),
-                content: "package main\nfunc main() {}\n".into(),
+                content: Some("package main\nfunc main() {}\n".into()),
                 ..edit_req.clone()
             },
             false,
@@ -235,7 +237,7 @@ async fn full_room_lifecycle_roles_cursors_buffers_and_shared_debug() {
 
     let stale_req = IdeCollabEditReq {
         base_version: Some(1),
-        content: "stale\n".into(),
+        content: Some("stale\n".into()),
         save: true,
         ..edit_req.clone()
     };
@@ -283,6 +285,10 @@ async fn full_room_lifecycle_roles_cursors_buffers_and_shared_debug() {
         steps: vec![],
         current_step: None,
         targets: vec![],
+        state_version: 1,
+        output_seq: 0,
+        output_delta: false,
+        output_omitted: false,
     };
     hub.publish_debug_snapshot(
         Some(&IdeTargetSpec::local("/tmp/shared-repo")),
@@ -331,6 +337,10 @@ async fn full_room_lifecycle_roles_cursors_buffers_and_shared_debug() {
         steps: vec![],
         current_step: None,
         targets: vec![],
+        state_version: 1,
+        output_seq: 0,
+        output_delta: false,
+        output_omitted: false,
     };
     hub.publish_debug_snapshot(
         Some(&IdeTargetSpec::local("/tmp/shared-repo")),
@@ -505,9 +515,10 @@ fn room_caps_idle_ttl_and_buffer_eviction_invariants_hold() {
                 peer_id: host_peer_id.clone(),
                 peer_secret: host_peer_secret.clone(),
                 path: p.into(),
-                content: five_mib.clone(),
+                content: Some(five_mib.clone()),
                 base_version: None,
                 save,
+                edits: Vec::new(),
             },
             save,
         )
@@ -530,9 +541,10 @@ fn room_caps_idle_ttl_and_buffer_eviction_invariants_hold() {
                 peer_id: host_peer_id.clone(),
                 peer_secret: host_peer_secret.clone(),
                 path: format!("file_{i:02}.rs"),
-                content: "fn main() {}\n".into(),
+                content: Some("fn main() {}\n".into()),
                 base_version: None,
                 save: true,
+                edits: Vec::new(),
             },
             true,
         )
@@ -663,9 +675,10 @@ async fn a_stalled_reader_bounds_the_bytes_the_event_ring_pins() {
         peer_id: room.host_peer_id.clone(),
         peer_secret: room.host_peer_secret.clone(),
         path: format!("f{n}.txt"),
-        content: big.clone(),
+        content: Some(big.clone()),
         base_version: None,
         save: false,
+        edits: Vec::new(),
     };
     let fits = MAX_ROOM_EVENT_BYTES / MAX_SHARED_BUFFER_BYTES;
     for n in 0..fits {

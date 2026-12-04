@@ -23,7 +23,9 @@ use std::time::Duration;
 
 use otto_core::{Error, Result};
 use tokio::fs;
-use tokio::process::{Child, Command};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout, Instant};
 
 use crate::client::{classify_kiri_vm_state, evict_socket_pool, DockerClient, InfoProbe};
@@ -34,6 +36,8 @@ use crate::types::{InstallRuntimeReq, RuntimeStatusResp};
 const START_READY_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_GRACE_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_KIRI_LOG_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_KIRI_LOG_ROTATIONS: usize = 2;
 
 const ENTITLEMENT_NOTE: &str = "On macOS, the embedded `kiri` binary (not `ottod` or `Otto.app`) \
 must be signed with `com.apple.security.virtualization` and accompanied by guest kernel assets \
@@ -44,6 +48,7 @@ pub(crate) struct ManagedProcess {
     pub(crate) child: Child,
     pub(crate) pid: u32,
     pub(crate) socket_path: PathBuf,
+    pub(crate) log_task: Option<JoinHandle<()>>,
 }
 
 /// Instance-scoped registry of managed Kiri daemons keyed by `data_dir`.
@@ -407,17 +412,12 @@ pub(crate) async fn start_runtime_locked(
         if located.source == "data_dir" {
             crate::install::ensure_macos_virtualization_signature(&located.path).await?;
         }
-        let (stdout, stderr) = prepare_kiri_log_fds(data_dir, &socket_path).await?;
-        let child = spawn_kiri_daemon(
-            &located,
-            &socket_path,
-            data_dir,
-            home,
-            allow_system,
-            stdout,
-            stderr,
-        )
-        .await?;
+        let sink = prepare_kiri_log_sink(data_dir, &socket_path).await?;
+        let mut child =
+            spawn_kiri_daemon(&located, &socket_path, data_dir, home, allow_system).await?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let log_task = tokio::spawn(pump_kiri_logs(stdout, stderr, sink));
         let pid = child.id().unwrap_or(0);
         {
             let mut map = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -427,6 +427,7 @@ pub(crate) async fn start_runtime_locked(
                     child,
                     pid,
                     socket_path: socket_path.clone(),
+                    log_task: Some(log_task),
                 },
             );
         }
@@ -445,29 +446,139 @@ pub(crate) async fn start_runtime_locked(
     .await
 }
 
-async fn prepare_kiri_log_fds(data_dir: &Path, socket_path: &Path) -> Result<(Stdio, Stdio)> {
+struct RotatingLogSink {
+    path: PathBuf,
+    max_bytes: u64,
+    max_rotations: usize,
+    file: fs::File,
+    current_bytes: u64,
+}
+
+impl RotatingLogSink {
+    async fn open(path: PathBuf, max_bytes: u64, max_rotations: usize) -> Result<Self> {
+        if let Some(log_dir) = path.parent() {
+            fs::create_dir_all(log_dir)
+                .await
+                .map_err(|e| Error::Internal(format!("create kiri log dir: {e}")))?;
+        }
+        let existing_len = fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0);
+        if existing_len >= max_bytes {
+            rotate_log_files(&path, max_rotations).await;
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .await
+            .map_err(|e| Error::Internal(format!("open kiri log {}: {e}", path.display())))?;
+        let current_bytes = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+        Ok(Self {
+            path,
+            max_bytes: max_bytes.max(1024),
+            max_rotations,
+            file,
+            current_bytes,
+        })
+    }
+
+    async fn write_chunk(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let slice = if data.len() as u64 > self.max_bytes {
+            &data[data.len() - self.max_bytes as usize..]
+        } else {
+            data
+        };
+        if self.current_bytes > 0
+            && self.current_bytes.saturating_add(slice.len() as u64) > self.max_bytes
+        {
+            let _ = self.file.flush().await;
+            rotate_log_files(&self.path, self.max_rotations).await;
+            if let Ok(fresh) = fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&self.path)
+                .await
+            {
+                self.file = fresh;
+                self.current_bytes = 0;
+            }
+        }
+        if self.file.write_all(slice).await.is_ok() {
+            let _ = self.file.flush().await;
+            self.current_bytes = self.current_bytes.saturating_add(slice.len() as u64);
+        }
+    }
+}
+
+fn rotated_log_path(base: &Path, index: usize) -> PathBuf {
+    let mut os = base.as_os_str().to_os_string();
+    os.push(format!(".{index}"));
+    PathBuf::from(os)
+}
+
+async fn rotate_log_files(base: &Path, max_rotations: usize) {
+    if max_rotations == 0 {
+        let _ = fs::remove_file(base).await;
+        return;
+    }
+    let _ = fs::remove_file(rotated_log_path(base, max_rotations)).await;
+    for idx in (1..max_rotations).rev() {
+        let from = rotated_log_path(base, idx);
+        let to = rotated_log_path(base, idx + 1);
+        let _ = fs::rename(&from, &to).await;
+    }
+    let _ = fs::rename(base, rotated_log_path(base, 1)).await;
+}
+
+async fn pump_kiri_logs(
+    mut stdout: Option<ChildStdout>,
+    mut stderr: Option<ChildStderr>,
+    mut sink: RotatingLogSink,
+) {
+    let mut out_buf = [0u8; 8192];
+    let mut err_buf = [0u8; 8192];
+    loop {
+        match (&mut stdout, &mut stderr) {
+            (Some(out), Some(err)) => {
+                tokio::select! {
+                    res = out.read(&mut out_buf) => match res {
+                        Ok(0) | Err(_) => stdout = None,
+                        Ok(n) => sink.write_chunk(&out_buf[..n]).await,
+                    },
+                    res = err.read(&mut err_buf) => match res {
+                        Ok(0) | Err(_) => stderr = None,
+                        Ok(n) => sink.write_chunk(&err_buf[..n]).await,
+                    },
+                }
+            }
+            (Some(out), None) => match out.read(&mut out_buf).await {
+                Ok(0) | Err(_) => stdout = None,
+                Ok(n) => sink.write_chunk(&out_buf[..n]).await,
+            },
+            (None, Some(err)) => match err.read(&mut err_buf).await {
+                Ok(0) | Err(_) => stderr = None,
+                Ok(n) => sink.write_chunk(&err_buf[..n]).await,
+            },
+            (None, None) => break,
+        }
+    }
+}
+
+async fn prepare_kiri_log_sink(data_dir: &Path, socket_path: &Path) -> Result<RotatingLogSink> {
     if let Some(parent) = socket_path.parent() {
         fs::create_dir_all(parent)
             .await
             .map_err(|e| Error::Internal(format!("create kiri socket dir: {e}")))?;
     }
-    let log_path = log_file_path(data_dir);
-    if let Some(log_dir) = log_path.parent() {
-        fs::create_dir_all(log_dir)
-            .await
-            .map_err(|e| Error::Internal(format!("create kiri log dir: {e}")))?;
-    }
-    let log_file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .await
-        .map_err(|e| Error::Internal(format!("open kiri log {}: {e}", log_path.display())))?;
-    let std_log_out = log_file.into_std().await;
-    let std_log_err = std_log_out
-        .try_clone()
-        .map_err(|e| Error::Internal(format!("clone kiri log fd: {e}")))?;
-    Ok((Stdio::from(std_log_out), Stdio::from(std_log_err)))
+    RotatingLogSink::open(
+        log_file_path(data_dir),
+        MAX_KIRI_LOG_BYTES,
+        MAX_KIRI_LOG_ROTATIONS,
+    )
+    .await
 }
 
 async fn spawn_kiri_daemon(
@@ -476,15 +587,13 @@ async fn spawn_kiri_daemon(
     data_dir: &Path,
     home: Option<&Path>,
     allow_system: bool,
-    stdout: Stdio,
-    stderr: Stdio,
 ) -> Result<Child> {
     let mut cmd = Command::new(&located.path);
     cmd.arg("daemon")
         .env("KIRI_SOCKET", socket_path)
         .stdin(Stdio::null())
-        .stdout(stdout)
-        .stderr(stderr)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
 
     if let Some(h) = home {
@@ -528,7 +637,10 @@ async fn wait_for_kiri_ready(
             .await);
         }
 
-        if let Some(exit_status) = check_exited(registry, data_dir) {
+        if let Some((exit_status, log_task)) = check_exited(registry, data_dir) {
+            if let Some(task) = log_task {
+                let _ = timeout(Duration::from_millis(250), task).await;
+            }
             let tail = read_log_tail(log_path).await;
             // Killed at once: macOS refusing the binary's code signature.
             let why = match exit_status.to_string().contains("signal: 9") {
@@ -596,6 +708,9 @@ pub(crate) async fn terminate_managed_process(mut proc: ManagedProcess) {
         let _ = proc.child.start_kill();
         let _ = timeout(Duration::from_secs(2), proc.child.wait()).await;
     }
+    if let Some(task) = proc.log_task.take() {
+        let _ = timeout(Duration::from_millis(250), task).await;
+    }
 }
 
 /// Gracefully stop the embedded `kiri daemon` (SIGTERM for Otto-managed
@@ -653,17 +768,25 @@ pub(crate) async fn shutdown_all_managed(registry: &ManagedRegistry) {
         map.drain().collect()
     };
     for (_, proc) in drained {
+        let sock = proc.socket_path.clone();
         terminate_managed_process(proc).await;
+        evict_socket_pool(&sock);
     }
 }
 
-fn check_exited(registry: &ManagedRegistry, data_dir: &Path) -> Option<String> {
+fn check_exited(
+    registry: &ManagedRegistry,
+    data_dir: &Path,
+) -> Option<(String, Option<JoinHandle<()>>)> {
     let mut map = registry.lock().unwrap_or_else(|p| p.into_inner());
     let entry = map.get_mut(data_dir)?;
     match entry.child.try_wait() {
         Ok(Some(status)) => {
-            map.remove(data_dir);
-            Some(status.to_string())
+            let removed = map.remove(data_dir);
+            Some((
+                status.to_string(),
+                removed.and_then(|mut p| p.log_task.take()),
+            ))
         }
         _ => None,
     }
@@ -682,7 +805,7 @@ async fn save_kiri_context(data_dir: &Path, socket_path: &Path) -> Result<()> {
 
 async fn read_log_tail(log_path: &Path) -> String {
     use std::io::SeekFrom;
-    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    use tokio::io::AsyncSeekExt;
 
     const TAIL_BYTES: u64 = 8 * 1024;
     let Ok(mut file) = fs::File::open(log_path).await else {
@@ -709,4 +832,28 @@ async fn read_log_tail(log_path: &Path) -> String {
         .chars()
         .take(400)
         .collect()
+}
+
+#[cfg(test)]
+mod log_rotation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rotating_log_sink_caps_size_and_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("logs").join("kiri.log");
+        let mut sink = RotatingLogSink::open(base.clone(), 1024, 2).await.unwrap();
+        let chunk = vec![b'a'; 600];
+        for _ in 0..8 {
+            sink.write_chunk(&chunk).await;
+        }
+        let main_len = fs::metadata(&base).await.unwrap().len();
+        assert!(main_len <= 1024, "active log exceeded cap: {main_len}");
+        assert!(rotated_log_path(&base, 1).exists());
+        assert!(rotated_log_path(&base, 2).exists());
+        assert!(
+            !rotated_log_path(&base, 3).exists(),
+            "retention must not exceed max_rotations"
+        );
+    }
 }

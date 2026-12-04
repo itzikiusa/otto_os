@@ -68,34 +68,54 @@
   // replaced wholesale, so raw loses nothing.
   let choices = $state.raw<(string[] | null)[]>([]);
 
+  let loadedIdentity = '';
+  let fileRenderEpoch = $state(0);
+  let paneEl: HTMLDivElement | null = null;
+  let loadSeq = 0;
+
   $effect(() => {
-    // Re-load whenever the selected file changes.
+    // Re-load whenever the selected file changes (or the user triggers reload).
     const id = repoId;
     const p = path;
+    const identity = `${id}\0${p}`;
     void reloadKey;
+    const isSameFileReload = identity === loadedIdentity && untrack(() => file !== null);
     const saved = untrack(() => initialChoices);
+    loadedIdentity = identity;
+    const mine = ++loadSeq;
     loading = true;
     loadError = null;
-    staleOnDisk = false;
-    file = null;
-    choices = [];
+    if (!isSameFileReload) {
+      staleOnDisk = false;
+      file = null;
+      choices = [];
+    }
     void git
       .getConflictFile(id, p)
       .then((f) => {
+        if (mine !== loadSeq) return;
         file = f as LoadedConflictFile;
+        staleOnDisk = false;
+        fileRenderEpoch++;
         const conflictCount = f.segments.filter((s) => s.kind === 'conflict').length;
-        if (saved && saved.length === conflictCount) {
+        if (!isSameFileReload && saved && saved.length === conflictCount) {
           choices = [...saved];
         } else {
           choices = new Array(conflictCount).fill(null);
+          if (isSameFileReload) onchoiceschange?.(choices);
         }
         current = 0;
       })
       .catch((e) => {
-        loadError = loadErrorText(e);
+        if (mine !== loadSeq) return;
+        if (isSameFileReload) {
+          toastError('Couldn’t reload conflict', e);
+        } else {
+          loadError = loadErrorText(e);
+        }
       })
       .finally(() => {
-        loading = false;
+        if (mine === loadSeq) loading = false;
       });
   });
 
@@ -162,8 +182,18 @@
     goTo(current + delta);
   }
 
+  function isEditableTarget(target: EventTarget | null): boolean {
+    const el = target as HTMLElement | null;
+    if (!el) return false;
+    const tag = el.tagName;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
+  }
+
   function onPaneKeydown(e: KeyboardEvent): void {
     if (!e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return;
+    if (!paneEl || isEditableTarget(e.target)) return;
+    const targetNode = e.target as Node | null;
+    if (!paneEl.contains(document.activeElement) && !(targetNode && paneEl.contains(targetNode))) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       goToUnresolved(1);
@@ -252,10 +282,16 @@
     finally { saving = false; }
   }
 
-  function reloadFromDisk(): void {
+  async function reloadFromDisk(skipConfirm = false): Promise<void> {
+    if (!skipConfirm && choices.some((c) => c !== null)) {
+      const ok = await confirmer.ask('Reload from disk and discard your conflict choices for this file?', {
+        title: 'Discard conflict choices?',
+        confirmLabel: 'Reload from disk',
+        danger: true,
+      });
+      if (!ok) return;
+    }
     staleOnDisk = false;
-    choices = [];
-    onchoiceschange?.([]);
     reloadKey++;
   }
 
@@ -285,7 +321,7 @@
           `${path} changed on disk (for example in the IDE) since this conflict view opened. Reload it to keep those edits instead of overwriting them?`,
           { title: 'File changed on disk', confirmLabel: 'Reload file', cancelLabel: 'Keep open', danger: false },
         );
-        if (reload) reloadFromDisk();
+        if (reload) reloadFromDisk(true);
       } else {
         toastError('Couldn’t resolve the file', e);
       }
@@ -297,7 +333,7 @@
 
 <svelte:window onkeydown={onPaneKeydown} />
 
-<div class="pane">
+<div class="pane" bind:this={paneEl} tabindex="-1">
   <div class="pane-head">
     <span class="mono pane-path" title={path}>{path}</span>
     <button
@@ -321,7 +357,7 @@
     <button
       type="button"
       class="icon-btn"
-      onclick={reloadFromDisk}
+      onclick={() => void reloadFromDisk()}
       disabled={loading || saving}
       title="Reload conflict from disk"
       aria-label="Reload conflict from disk"
@@ -368,7 +404,7 @@
           Binary file — choose a whole side above, or keep your edited working file.
         </div>
       {:else}
-        {#each file.segments as seg, si (si)}
+        {#each file.segments as seg, si (`${fileRenderEpoch}:${si}`)}
           {#if seg.kind === 'context'}
             {#if seg.lines.length > 0}
               <pre class="context mono">{seg.lines.join('\n')}</pre>

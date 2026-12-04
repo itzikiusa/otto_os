@@ -120,6 +120,20 @@ pub struct Reply {
     pub body: Vec<u8>,
 }
 
+/// Result of streaming a bounded tail (or post-offset suffix) of a text endpoint.
+#[derive(Debug)]
+pub struct TailReply {
+    pub body: Vec<u8>,
+    /// Total raw bytes consumed from the upstream body stream.
+    pub total_bytes: u64,
+    /// Complete lines discarded before `body` while maintaining the rolling tail window.
+    pub dropped_lines: usize,
+    /// `true` when earlier bytes were trimmed or the stream hit its byte/time budget.
+    pub truncated: bool,
+    /// `true` when `skip_bytes > 0` was skipped cleanly and `body` holds only bytes after it.
+    pub incremental: bool,
+}
+
 impl Reply {
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
@@ -302,6 +316,119 @@ impl JenkinsClient {
     /// bounded slice of a console log that may be hundreds of MiB.
     pub async fn get_prefix(&self, path: &str, cap: usize) -> JResult<(Reply, bool)> {
         self.read(Method::GET, path, None, cap, true).await
+    }
+
+    /// Stream `path` while keeping at most `keep_bytes` of tail bytes in memory,
+    /// discarding the first `skip_bytes` without buffering. An initial tail
+    /// reads through EOF within `timeout`; a follow also caps new bytes at
+    /// `max_read_bytes`.
+    pub async fn get_tail(
+        &self,
+        path: &str,
+        skip_bytes: u64,
+        keep_bytes: usize,
+        max_read_bytes: usize,
+        timeout: Duration,
+    ) -> JResult<TailReply> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut resp = self.begin(Method::GET, path, None, timeout).await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.chunk().await.ok().flatten().unwrap_or_default();
+            return Err(self.status_error(status, path, &body));
+        }
+
+        let keep = keep_bytes.max(1024);
+        let cap_hint = resp
+            .content_length()
+            .map(|n| (n.saturating_sub(skip_bytes) as usize).min(keep))
+            .unwrap_or(0);
+        let mut buf = Vec::with_capacity(cap_hint);
+        // Offset into the log reached so far (skipped + kept bytes).
+        let mut total_bytes: u64 = 0;
+        // Bytes past `skip_bytes` read so far: the only ones `max_read_bytes`
+        // budgets. Skipped bytes are never buffered (the timeout bounds them),
+        // so a live follow past 8 MiB keeps advancing instead of stalling at
+        // the read cap.
+        let mut read_after_skip: u64 = 0;
+        let mut skip_remaining = skip_bytes;
+        let mut dropped_lines: usize = 0;
+        let mut truncated = false;
+        let read_cap = if skip_bytes == 0 {
+            u64::MAX
+        } else {
+            max_read_bytes as u64
+        };
+
+        loop {
+            let chunk_res = match tokio::time::timeout_at(deadline, resp.chunk()).await {
+                Ok(res) => res,
+                Err(_) => {
+                    if total_bytes == 0 || skip_remaining > 0 {
+                        return Err(JenkinsError::Unreachable(format!(
+                            "Timed out reading {path} from Jenkins."
+                        )));
+                    }
+                    truncated = true;
+                    break;
+                }
+            };
+            let Some(chunk) = chunk_res.map_err(|e| self.transport_error(&e))? else {
+                break;
+            };
+            if chunk.is_empty() {
+                continue;
+            }
+            // Split the chunk into the part still inside the skipped prefix and
+            // the part that is budgeted.
+            let skipped_here = (chunk.len() as u64).min(skip_remaining);
+            skip_remaining -= skipped_here;
+            total_bytes += skipped_here;
+            let rest = &chunk[skipped_here as usize..];
+            if rest.is_empty() {
+                continue;
+            }
+            let remaining_read = read_cap.saturating_sub(read_after_skip);
+            if remaining_read == 0 {
+                truncated = true;
+                break;
+            }
+            let hit_read_cap = (rest.len() as u64) > remaining_read;
+            let slice = if hit_read_cap {
+                &rest[..remaining_read as usize]
+            } else {
+                rest
+            };
+            total_bytes += slice.len() as u64;
+            read_after_skip += slice.len() as u64;
+            buf.extend_from_slice(slice);
+
+            if buf.len() > keep {
+                let excess = buf.len() - keep;
+                if let Some(rel) = buf[excess..].iter().position(|&b| b == b'\n') {
+                    let cut = excess + rel + 1;
+                    dropped_lines += buf[..cut].iter().filter(|&&b| b == b'\n').count();
+                    buf.drain(..cut);
+                } else {
+                    buf.drain(..excess);
+                }
+                truncated = true;
+            }
+
+            if hit_read_cap {
+                truncated = true;
+                break;
+            }
+        }
+
+        let incremental = skip_bytes > 0 && skip_remaining == 0;
+        Ok(TailReply {
+            body: buf,
+            total_bytes,
+            dropped_lines,
+            truncated,
+            incremental,
+        })
     }
 
     /// GET `path` with its body left to the caller to stream (an artefact of
@@ -645,6 +772,41 @@ mod tests {
         assert!(matches!(e, JenkinsError::Redirected(_)), "{e:?}");
         assert_eq!(other_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(c.get("hop").await.unwrap().text(), "ok");
+    }
+
+    /// A 11 MB stage log: a live follow from past the old 8 MiB read cap keeps
+    /// advancing to the end (skipped bytes are not budgeted), and a fresh tail
+    /// read ends at the real last line instead of at the 8 MiB mark.
+    #[tokio::test]
+    async fn get_tail_budgets_bytes_after_the_skip_not_the_offset() {
+        let log: String = (0..1_100_000u32).map(|i| format!("{i:09}\n")).collect();
+        let total = log.len() as u64;
+        let (port, _) = serve(move |_| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{log}",
+                log.len()
+            )
+        })
+        .await;
+        let c = JenkinsClient::new(&target(&format!("http://127.0.0.1:{port}/"), true)).unwrap();
+        let cap = 8 * 1024 * 1024;
+        let t = Duration::from_secs(20);
+
+        let follow = c
+            .get_tail("log", 9 * 1024 * 1024, 4096, cap, t)
+            .await
+            .unwrap();
+        assert!(follow.incremental);
+        assert_eq!(
+            follow.total_bytes, total,
+            "offset must reach the end of the log"
+        );
+        assert!(String::from_utf8_lossy(&follow.body).ends_with("001099999\n"));
+
+        let fresh = c.get_tail("log", 0, 4096, cap, t).await.unwrap();
+        assert_eq!(fresh.total_bytes, total);
+        assert!(String::from_utf8_lossy(&fresh.body).ends_with("001099999\n"));
+        assert!(fresh.truncated, "the kept window dropped older lines");
     }
 
     #[test]

@@ -81,6 +81,20 @@ fn row_to_review(r: &sqlx::sqlite::SqliteRow, comments: Vec<ReviewComment>) -> R
 // ---------------------------------------------------------------------------
 
 impl ReviewsRepo {
+    /// Choose the first stored candidate for the repository without loading review bodies.
+    pub async fn first_candidate_for_repo(&self, ids: &[Id], repo_id: &Id) -> Result<Option<Id>> {
+        let ids = serde_json::to_string(ids).map_err(|e| Error::Internal(e.to_string()))?;
+        sqlx::query_scalar(
+            "SELECT r.id FROM json_each(?) candidate JOIN reviews r ON r.id=candidate.value
+             WHERE r.repo_id=? ORDER BY candidate.key LIMIT 1",
+        )
+        .bind(ids)
+        .bind(repo_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(dberr("previous review"))
+    }
+
     pub async fn set_scope_plan(
         &self,
         id: &Id,

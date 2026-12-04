@@ -24,8 +24,9 @@
   import type { McpServerDetail } from '../../lib/api/types';
   import { mcpUiState } from './mcpUiState.svelte';
   import McpHome from './McpHome.svelte';
+  import { mcpCpExtraApi } from './cp-api';
   import { pendingOf } from './mcpHome';
-  import type { McpApproval } from '../../lib/api/types';
+  import type { McpApproval, McpApprovalCursor } from '../../lib/api/types';
   import { EVENT_COMPLETE_SAFETY_MS } from '../../lib/live';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
@@ -76,20 +77,28 @@
   let servers = $state<McpServerDetail[]>(
     untrack(() => (ws.currentId && mcpUiState.wsId === ws.currentId && mcpUiState.loaded ? mcpUiState.servers : [])),
   );
+  let serversWsId = $state<string | null>(
+    untrack(() => (ws.currentId && mcpUiState.wsId === ws.currentId && mcpUiState.loaded ? ws.currentId : null)),
+  );
+  const scopedServers = $derived(serversWsId === wsId ? servers : []);
   let loading = $state(false);
   /** Failed server-list load — ServersTab renders it inline with Retry. */
   let loadError = $state<string | null>(null);
-  /** The pending requests (only those, never 200 decided rows): the badge
-   *  and the landing's rows read this one list. */
+  /** The pending requests (shared across the badge, landing, and Approvals queue). */
   let approvals = $state<McpApproval[] | null>(null);
   let approvalsError = $state<string | null>(null);
-  const pending = $derived(pendingOf(approvals ?? []).length);
+  let approvalsCount = $state<number | null>(null);
+  let approvalsHasMore = $state(false);
+  let approvalsNextOffset = $state(0);
+  let approvalsNextCursor = $state<McpApprovalCursor | null>(null);
+  const pending = $derived(approvalsCount ?? pendingOf(approvals ?? []).length);
 
   async function loadServers(background = false): Promise<void> {
     const generation = ++loadGeneration;
     const id = wsId;
     if (!id) {
       servers = [];
+      serversWsId = null;
       loading = false;
       return;
     }
@@ -98,6 +107,7 @@
       const result = await mcpCpApi.cpList(id);
       if (generation !== loadGeneration || wsId !== id) return;
       servers = result;
+      serversWsId = id;
       loadError = null;
       mcpUiState.setServers(result, (items) => initialSelection('mcp-servers', items, (s) => s.id));
     } catch (e) {
@@ -115,7 +125,15 @@
 
   async function loadApprovals(): Promise<boolean> {
     try {
-      approvals = await mcpCpApi.cpApprovals('pending');
+      const [page, countRes] = await Promise.all([
+        mcpCpExtraApi.approvalsPaged({ status: 'pending', limit: 200, offset: 0 }),
+        mcpCpApi.cpApprovalsCount('pending').catch(() => null),
+      ]);
+      approvals = page.rows;
+      approvalsHasMore = page.has_more;
+      approvalsNextOffset = page.next_offset;
+      approvalsNextCursor = page.next_cursor ?? null;
+      approvalsCount = countRes?.count ?? null;
       approvalsError = null;
       return true;
     } catch (e) {
@@ -130,12 +148,19 @@
     const changed = untrack(() => mcpUiState.syncWorkspace(id));
     if (!id) {
       servers = [];
+      serversWsId = null;
       loading = false;
       loadError = null;
       return;
     }
+    if (changed) {
+      servers = [];
+      serversWsId = null;
+      loadError = null;
+    }
     if (!changed && untrack(() => mcpUiState.loaded)) {
       servers = untrack(() => mcpUiState.servers);
+      serversWsId = id;
       loading = false;
       void loadServers(true);
       return;
@@ -214,8 +239,8 @@
           {wsId}
           {approvals}
           {approvalsError}
-          {servers}
-          serversLoaded={mcpUiState.loaded}
+          servers={scopedServers}
+          serversLoaded={mcpUiState.loaded && serversWsId === wsId}
           serversError={loadError}
           onretry={() => { reloadApprovals(); void loadServers(false); }}
           ondecided={reloadApprovals}
@@ -233,12 +258,12 @@
             body="MCP servers that run through Otto, and their tools, belong to a workspace."
           />
         {:else}
-          <LazyMount lazy={ServersTab} what="the external servers" props={{ wsId, servers, loading, error: loadError, selectedServerId: mcpUiState.selectedServerId, onReload: () => loadServers(false), onPatch: patchServer, onSelect: (id: string | null) => (mcpUiState.selectedServerId = id) }} />
+          <LazyMount lazy={ServersTab} what="the external servers" props={{ wsId, servers: scopedServers, loading, error: loadError, selectedServerId: mcpUiState.selectedServerId, onReload: () => loadServers(false), onPatch: patchServer, onSelect: (id: string | null) => (mcpUiState.selectedServerId = id) }} />
         {/if}
       {:else}
         <div class="activity">
-          <LazyMount lazy={ApprovalsTab} what="approvals" variant="panel" props={{ ondecided: reloadApprovals }} />
-          <LazyMount lazy={AuditTab} what="the audit log" variant="panel" props={{ servers }} />
+          <LazyMount lazy={ApprovalsTab} what="approvals" variant="panel" props={{ pendingApprovals: approvals, pendingApprovalsError: approvalsError, pendingTotalCount: pending, pendingHasMore: approvalsHasMore, pendingNextOffset: approvalsNextOffset, pendingNextCursor: approvalsNextCursor, ondecided: reloadApprovals }} />
+          <LazyMount lazy={AuditTab} what="the audit log" variant="panel" props={{ servers: scopedServers }} />
         </div>
       {/if}
     {/key}

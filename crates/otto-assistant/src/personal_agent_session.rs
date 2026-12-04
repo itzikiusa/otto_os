@@ -39,7 +39,7 @@ pub(crate) async fn run_pty_session(
     let ws = ctx.workspaces().get(&agent.workspace_id).await?;
 
     // The agent writes its report here; the watcher returns its contents.
-    let out_path = crate::personal_agent_threads::report_path(ctx, agent, run_id);
+    let out_path = crate::personal_agent_threads::report_path(cwd, run_id);
     if let Some(p) = out_path.parent() {
         let _ = tokio::fs::create_dir_all(p).await;
     }

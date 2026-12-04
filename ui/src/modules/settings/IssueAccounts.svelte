@@ -70,8 +70,8 @@
   function expiryLabel(iso: string): string {
     const day = 86_400_000;
     const diff = new Date(iso).getTime() - Date.now();
-    const days = Math.ceil(diff / day);
-    if (days < 0) return 'expired';
+    if (diff <= 0) return 'expired';
+    const days = Math.floor(diff / day);
     if (days === 0) return 'expires today';
     if (days === 1) return 'expires in 1 day';
     if (days <= 30) return `expires in ${days} days`;
@@ -83,8 +83,8 @@
     if (!iso) return '';
     const day = 86_400_000;
     const diff = new Date(iso).getTime() - Date.now();
+    if (diff <= 0) return 'expired';
     const days = Math.ceil(diff / day);
-    if (days < 0) return 'expired';
     if (days <= 14) return 'soon';
     return '';
   }
@@ -152,6 +152,11 @@
   function closeModal(): void {
     addOpen = false;
     editing = null;
+    token = '';
+    label = '';
+    baseUrl = '';
+    email = '';
+    tokenExpiresAt = '';
   }
 
   async function create(): Promise<void> {

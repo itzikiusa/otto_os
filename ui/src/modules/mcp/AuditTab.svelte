@@ -45,12 +45,16 @@
   /** Rows per request. The server pages the ledger BEFORE its per-row
    *  visibility check, so `offset` counts ledger rows, not shown ones. */
   const PAGE = 200;
+  const MAX_RENDERED_ROWS = 200;
   let nextOffset = 0;
   let hasMore = $state(false);
   let loadingMore = $state(false);
   let moreError = $state<string | null>(null);
   /** Bumped per (re)load so a stale "load more" never appends to new filters. */
   let generation = 0;
+  let seenIds: Set<string> | undefined;
+  let windowStart = $state(0);
+  const visibleRows = $derived(rows.slice(windowStart, windowStart + MAX_RENDERED_ROWS));
 
   /** The filters of the rows on screen: Load more pages THEM, never a tool
    *  name typed into the box but not yet applied. */
@@ -85,6 +89,7 @@
     filtered = !!(applied.server || applied.tool || applied.decision);
     loading = true;
     moreError = null;
+    if (typeof windowStart !== 'undefined') windowStart = 0;
     // A page still loading for the old filters is dropped by the generation
     // guard, which also skips its `loadingMore = false` — clear it here or
     // Load more stays disabled until the tab remounts.
@@ -92,6 +97,9 @@
     try {
       const page = await mcpCpApi.cpAudit(query(0));
       if (gen !== generation) return;
+      if (typeof seenIds !== 'undefined') {
+        seenIds = new Set(page.rows.map((r) => r.id));
+      }
       rows = page.rows;
       // The server reads PAGE ledger rows and THEN drops the ones this caller
       // can't see, so a short (even empty) page doesn't mean the end: it says
@@ -106,8 +114,7 @@
     }
   }
 
-  /** The next page, appended (rows already shown — e.g. shifted by new calls
-   *  landing on top — are skipped by id). */
+  /** The next page, appended incrementally (rows already shown are skipped by id). */
   async function loadMore(): Promise<void> {
     if (loadingMore) return;
     const gen = generation;
@@ -115,8 +122,22 @@
     try {
       const page = await mcpCpApi.cpAudit(query(nextOffset));
       if (gen !== generation) return;
-      const seen = new Set(rows.map((r) => r.id));
-      rows = [...rows, ...page.rows.filter((r) => !seen.has(r.id))];
+      const seen = typeof seenIds !== 'undefined' && seenIds ? seenIds : new Set(rows.map((r) => r.id));
+      const added: McpCallLogRow[] = [];
+      for (const r of page.rows) {
+        if (!seen.has(r.id)) {
+          seen.add(r.id);
+          added.push(r);
+        }
+      }
+      if (typeof seenIds !== 'undefined') seenIds = seen;
+      if (added.length > 0) {
+        const nextRows = [...rows, ...added];
+        rows = nextRows;
+        if (typeof windowStart !== 'undefined' && typeof MAX_RENDERED_ROWS !== 'undefined' && nextRows.length > MAX_RENDERED_ROWS) {
+          windowStart = Math.max(0, nextRows.length - MAX_RENDERED_ROWS);
+        }
+      }
       nextOffset = page.next_offset;
       hasMore = page.has_more;
       moreError = null;
@@ -232,7 +253,14 @@
           <span class="num">Latency</span>
           <span class="num">Bytes</span>
         </div>
-        {#each rows as r (r.id)}
+        {#if rows.length > MAX_RENDERED_ROWS}
+          <div class="window-bar">
+            <span class="count">Showing {windowStart + 1}–{Math.min(rows.length, windowStart + MAX_RENDERED_ROWS)} of {rows.length}</span>
+            <button class="btn small" disabled={windowStart === 0} onclick={() => (windowStart = Math.max(0, windowStart - MAX_RENDERED_ROWS))}>Newer</button>
+            <button class="btn small" disabled={windowStart + MAX_RENDERED_ROWS >= rows.length} onclick={() => (windowStart = Math.min(rows.length - MAX_RENDERED_ROWS, windowStart + MAX_RENDERED_ROWS))}>Older</button>
+          </div>
+        {/if}
+        {#each visibleRows as r (r.id)}
           <!-- Each cell carries its column name (`.cl`): visually hidden while the
                header row shows, inline once rows stack on a phone. -->
           <div class="arow">
@@ -260,20 +288,23 @@
           </div>
         {/each}
       </div>
-      {#if hasMore || moreError}
-        <div class="more">
-          {#if moreError}<span class="bad-text">{moreError}</span>{/if}
-          <button
-            class="btn small"
-            data-testid="mcp-audit-more"
-            disabled={loadingMore}
-            onclick={() => void loadMore()}
-          >
-            {loadingMore ? 'Loading more rows…' : moreError ? 'Retry' : 'Load more'}
-          </button>
-        </div>
-      {/if}
     </LoadState>
+    {#if !loading && !loadError && (hasMore || moreError)}
+      <div class="more">
+        {#if moreError}<span class="bad-text">{moreError}</span>{/if}
+        {#if rows.length === 0 && hasMore && !moreError}
+          <span class="count">No visible rows in this batch — more entries exist in the ledger.</span>
+        {/if}
+        <button
+          class="btn small"
+          data-testid="mcp-audit-more"
+          disabled={loadingMore}
+          onclick={() => void loadMore()}
+        >
+          {loadingMore ? 'Loading more rows…' : moreError ? 'Retry' : 'Load more'}
+        </button>
+      </div>
+    {/if}
   {/if}
 </div>
 
@@ -468,6 +499,14 @@
     justify-content: center;
     gap: 10px;
     padding: 12px 14px;
+  }
+  .window-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-2);
   }
   .bad-text {
     color: var(--danger);

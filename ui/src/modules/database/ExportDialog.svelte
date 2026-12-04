@@ -15,8 +15,8 @@
   import { database } from '../../lib/stores/database.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import type { DbExportFormat, ExportToPathResp } from '../../lib/api/types';
-  import { postNdjsonStream } from '../../lib/api/client';
-  import { postForBlob } from '../../lib/api/files';
+  import { postNdjsonStream, rawRequest } from '../../lib/api/client';
+  import { downloadBlobUrl } from '../../lib/downloadBlob';
   import Modal from '../../lib/components/Modal.svelte';
   import FolderPicker from '../../lib/components/FolderPicker.svelte';
   import { fmtBytes } from './results-format';
@@ -36,6 +36,8 @@
     node?: string | null;
     /** Export permission on the connection — re-checked before each run. */
     canExport: boolean;
+    /** Apply server-side PII masking (`otto_core::redact`) to match the displayed grid. */
+    mask?: boolean;
     /** Prefill (an agent's `otto.ui_db_export`): the format / row limit to
      *  start from. The person still picks the folder + name and confirms. */
     initialFormat?: DbExportFormat;
@@ -51,6 +53,7 @@
     connectionId,
     node,
     canExport,
+    mask = false,
     initialFormat,
     initialMaxRows,
     requestedBy,
@@ -76,7 +79,7 @@
     { value: 'orc', label: 'ORC' },
   ];
   const clickhouse = $derived(database.capabilities?.engine === 'clickhouse');
-  const EXPORT_FORMATS = $derived(clickhouse ? [...TEXT_FORMATS, ...BINARY_FORMATS] : TEXT_FORMATS);
+  const EXPORT_FORMATS = $derived(clickhouse && !mask ? [...TEXT_FORMATS, ...BINARY_FORMATS] : TEXT_FORMATS);
   const EXT_BY_FORMAT: Record<DbExportFormat, string> = {
     csv: 'csv',
     csv_with_names: 'csv',
@@ -122,7 +125,11 @@
   let pickingDir = $state(false);
   // A prefill (initialFormat / initialMaxRows) is read once, at mount.
   // svelte-ignore state_referenced_locally
-  let exportFormat = $state<DbExportFormat>(initialFormat ?? loadFormat());
+  let exportFormat = $state<DbExportFormat>(
+    mask && ['parquet', 'arrow', 'orc'].includes((initialFormat ?? loadFormat()))
+      ? 'csv_with_names'
+      : (initialFormat ?? loadFormat()),
+  );
   let exportDir = $state<string>(loadDir());
   let exportName = $state(defaultExportName());
   // svelte-ignore state_referenced_locally
@@ -159,41 +166,92 @@
   }
 
   /** Stream the uncapped result through the daemon and save it as a browser
-   *  download (`POST …/db/export`) — no daemon-disk access, so not root-only. */
+   *  download (`POST …/db/export`) — streams directly to disk via File System
+   *  Access (`showSaveFilePicker`) when available, else reads the stream with
+   *  live byte progress instead of buffering blindly via `resp.blob()`. */
   async function runDownload(): Promise<void> {
     if (!canExport || writeVerb || !connectionId || !statement || exportingPath || limitError) return;
     const name = exportName.trim() || defaultExportName();
     const rawLimit = String(exportLimit ?? '').trim();
+    const savePicker = (
+      window as unknown as {
+        showSaveFilePicker?: (opts: { suggestedName?: string }) => Promise<{
+          createWritable: () => Promise<WritableStream<Uint8Array>>;
+        }>;
+      }
+    ).showSaveFilePicker;
+    let writable: WritableStream<Uint8Array> | null = null;
+    if (typeof savePicker === 'function') {
+      try {
+        const handle = await savePicker({ suggestedName: name });
+        writable = await handle.createWritable();
+      } catch (e) {
+        if (e instanceof DOMException && e.name === 'AbortError') {
+          toasts.info('Export canceled');
+          return;
+        }
+        writable = null;
+      }
+    }
     exportingPath = true;
-    exportProgress = null;
+    exportProgress = { bytes: 0 };
     exportAbort = new AbortController();
+    let totalBytes = 0;
     try {
-      const blob = await postForBlob(
-        `/connections/${connectionId}/db/export`,
-        {
+      const resp = await rawRequest('long', `/connections/${connectionId}/db/export`, {
+        method: 'POST',
+        body: JSON.stringify({
           statement,
           node: (node === undefined ? database.activeDb : node) ?? undefined,
           format: exportFormat,
           max_rows: rawLimit ? Number(rawLimit) : undefined,
-        },
-        exportAbort.signal,
-      );
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = name;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1500);
+          mask: mask || undefined,
+        }),
+        contentType: 'application/json',
+        signal: exportAbort.signal,
+      });
+      if (writable && resp.body) {
+        const counter = new TransformStream<Uint8Array, Uint8Array>({
+          transform(chunk, ctrl) {
+            totalBytes += chunk.byteLength;
+            exportProgress = { bytes: totalBytes };
+            ctrl.enqueue(chunk);
+          },
+        });
+        await resp.body.pipeThrough(counter).pipeTo(writable, { signal: exportAbort.signal });
+        writable = null;
+      } else if (resp.body) {
+        const reader = resp.body.getReader();
+        const parts: BlobPart[] = [];
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            parts.push(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength));
+            totalBytes += value.byteLength;
+            exportProgress = { bytes: totalBytes };
+          }
+        }
+        const blob = new Blob(parts, { type: resp.headers.get('content-type') || 'application/octet-stream' });
+        totalBytes = blob.size;
+        downloadBlobUrl(URL.createObjectURL(blob), name, true);
+      } else {
+        const blob = await resp.blob();
+        totalBytes = blob.size;
+        downloadBlobUrl(URL.createObjectURL(blob), name, true);
+      }
       lsSet(LS_FORMAT, exportFormat);
       onclose();
-      toasts.success('Exported', `${fmtBytes(blob.size)} → ${name}`);
+      toasts.success('Exported', `${fmtBytes(totalBytes)} → ${name}`);
     } catch (e) {
+      if (writable) {
+        try { await writable.abort(); } catch { /* ignore cleanup abort */ }
+      }
       if (e instanceof DOMException && e.name === 'AbortError') toasts.info('Export canceled');
       else toastError('Couldn’t export', e);
     } finally {
       exportingPath = false;
+      exportProgress = null;
       exportAbort = null;
     }
   }
@@ -226,6 +284,7 @@
           local_path: localPath,
           max_rows: maxRows,
           overwrite,
+          mask: mask || undefined,
         },
         (msg) => {
           const m = msg as Record<string, unknown>;
@@ -308,6 +367,11 @@
       Re-runs the statement and <strong>streams</strong> every row (not just the rows on screen).
       Download it, or — for sets too large for the browser — write it straight to a file on the Otto host.
     </p>
+    {#if mask}
+      <p class="exp-mask" data-testid="export-mask-note">
+        <Icon name="lock" size={12} />PII masking is active — sensitive values will be redacted in the exported file.
+      </p>
+    {/if}
 
     <div class="exp-row" role="radiogroup" aria-label="Save to">
       <span class="exp-label">Save to</span>
@@ -458,6 +522,17 @@
     font-size: var(--fs-s);
     line-height: 1.5;
     color: var(--text-dim);
+  }
+  .exp-mask {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    padding: 6px 8px;
+    border-radius: var(--radius-s);
+    background: var(--warning-soft);
+    color: var(--warning);
+    font-size: var(--fs-s);
   }
   .exp-row {
     display: flex;

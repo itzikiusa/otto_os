@@ -19,6 +19,7 @@
   import { announceShown } from '../../lib/announce.svelte';
   import { onDesktopEvent, useGlassWindow, type DesktopEvent } from '../../lib/desktop';
   import { clip, type ClipEntry, type ClipKind, type ClipStatus } from '../../lib/clipboardHistory';
+  import { createClipBlobStore } from './clipBlobs';
   import {
     KIND_LABEL, RENDER_CAP, dayLabel, formatSize, groupByDay, moveSelection, pasteLabel, title,
   } from './clipboardList';
@@ -41,19 +42,25 @@
   let previewSeq = 0;
   /** Blob URLs: `t:<id>` thumbnails, `f:<id>` full images, `i:<bundle>` app icons. */
   const urls = new SvelteMap<string, string>();
-  const requested = new Set<string>();
+  const blobStore = createClipBlobStore(urls);
   let filterEl: HTMLInputElement | undefined = $state();
+  let listEl: HTMLDivElement | undefined = $state();
   let actionsBtn: HTMLButtonElement | undefined = $state();
 
   /** Monotonic query generation vs. settled generation so Enter / double-click
-   *  never paste a stale row from before the current search settled. */
+   *  never paste or mutate a stale row from before the current search settled. */
   let queryGen = $state(0);
   let settledGen = $state(0);
-  const resultsSettled = $derived(settledGen === queryGen);
+  let settledOkGen = $state(0);
+  const resultsSettled = $derived(!loadError && settledGen === queryGen && settledOkGen === queryGen);
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
+  let renderLimit = $state(RENDER_CAP);
+  let panelHidden = false;
+  let dirtyWhileHidden = false;
 
-  const groups = $derived(groupByDay(entries, Date.now()));
+  const groups = $derived(groupByDay(entries, Date.now(), renderLimit));
   const flat = $derived(groups.flatMap((g) => g.items));
+  const hasListbox = $derived(!loadError && !!status?.enabled && entries.length > 0);
   const selIdx = $derived.by(() => {
     if (flat.length === 0) return -1;
     if (selectedId) {
@@ -73,13 +80,7 @@
       }
       if (e.source?.bundle_id) keep.add(`i:${e.source.bundle_id}`);
     }
-    for (const [k, u] of [...urls.entries()]) {
-      if (!keep.has(k)) {
-        URL.revokeObjectURL(u);
-        urls.delete(k);
-        requested.delete(k);
-      }
-    }
+    blobStore.pruneStale(keep);
   }
 
   let seq = 0;
@@ -97,11 +98,18 @@
       pruneStaleBlobs(list);
       loadError = '';
       settledGen = targetGen;
+      settledOkGen = targetGen;
+      if (opts.resetSelection) renderLimit = RENDER_CAP;
       if (opts.resetSelection || !selectedId || !list.some((e) => e.id === selectedId)) {
         selectedId = list[0]?.id ?? null;
       }
     } catch (e) {
       if (mine === seq) {
+        entries = [];
+        selectedId = null;
+        previewText = '';
+        previewError = '';
+        previewLoading = false;
         loadError = loadErrorText(e);
         settledGen = targetGen;
       }
@@ -144,58 +152,83 @@
 
   $effect(() => syncFilter(query, kind));
 
-  function blob(key: string, load: () => Promise<ArrayBuffer>, onError?: (err: unknown) => void): void {
-    if (urls.has(key) || requested.has(key)) return;
-    requested.add(key);
-    void load()
-      .then((buf) => {
-        const u = URL.createObjectURL(new Blob([buf], { type: 'image/png' }));
-        urls.set(key, u);
-      })
-      .catch((err) => {
-        requested.delete(key);
-        onError?.(err);
-      });
-  }
-
   function forgetBlobs(): void {
-    for (const u of urls.values()) URL.revokeObjectURL(u);
-    urls.clear();
-    requested.clear();
+    blobStore.clearAll();
   }
 
-  $effect(() => {
-    for (const e of flat) {
-      if (e.kind === 'image') blob(`t:${e.id}`, () => clip.image(e.id, true));
-      const b = e.source?.bundle_id;
-      if (b) blob(`i:${b}`, () => clip.icon(b));
-    }
-  });
+  function hidePanel(): void {
+    panelHidden = true;
+    blobStore.releaseFullPreviews();
+    void clip.hide();
+  }
+
+  function observeThumb(node: HTMLElement, id: string | null) {
+    let currentId = id;
+    let observer: IntersectionObserver | null = null;
+    const requestThumb = () => {
+      if (!currentId) return;
+      const targetId = currentId;
+      void blobStore.load(`t:${targetId}`, () => clip.image(targetId, true)).catch(() => {});
+    };
+    const attach = () => {
+      observer?.disconnect();
+      observer = null;
+      if (!currentId) return;
+      if (typeof IntersectionObserver !== 'undefined' && listEl) {
+        observer = new IntersectionObserver(
+          (items) => {
+            if (items.some((item) => item.isIntersecting)) {
+              requestThumb();
+              observer?.disconnect();
+              observer = null;
+            }
+          },
+          { root: listEl, rootMargin: '160px 0px' },
+        );
+        observer.observe(node);
+      } else {
+        requestThumb();
+      }
+    };
+    attach();
+    return {
+      update(nextId: string | null) {
+        if (nextId !== currentId) {
+          currentId = nextId;
+          attach();
+        }
+      },
+      destroy() {
+        observer?.disconnect();
+        observer = null;
+      },
+    };
+  }
 
   function loadPreview(e: ClipEntry): void {
     const my = ++previewSeq;
     previewError = '';
+    if (e.source?.bundle_id) {
+      const b = e.source.bundle_id;
+      void blobStore.load(`i:${b}`, () => clip.icon(b)).catch(() => {});
+    }
     if (e.kind === 'image') {
       const key = `f:${e.id}`;
+      blobStore.setActiveFullKey(key);
       if (urls.has(key)) {
         previewLoading = false;
         return;
       }
       previewLoading = true;
-      requested.delete(key);
-      requested.add(key);
-      void clip
-        .image(e.id, false)
-        .then((buf) => {
-          const u = URL.createObjectURL(new Blob([buf], { type: 'image/png' }));
-          urls.set(key, u);
+      void blobStore
+        .load(key, () => clip.image(e.id, false), { isFull: true, priority: true })
+        .then(() => {
           if (my === previewSeq) {
             previewLoading = false;
             previewError = '';
           }
         })
         .catch((err) => {
-          requested.delete(key);
           if (my === previewSeq) {
             previewLoading = false;
             previewError = loadErrorText(err);
@@ -203,6 +236,7 @@
         });
       return;
     }
+    blobStore.setActiveFullKey(null);
     previewText = e.text;
     previewLoading = true;
     void clip
@@ -225,6 +259,7 @@
   $effect(() => {
     const e = current;
     if (!e) {
+      blobStore.setActiveFullKey(null);
       previewError = '';
       previewLoading = false;
       previewText = '';
@@ -233,18 +268,25 @@
     loadPreview(e);
   });
 
-  async function act(how: 'paste' | 'copy'): Promise<void> {
+  async function act(how: 'paste' | 'copy', expectedId?: string, expectedGen?: number): Promise<void> {
     if (!resultsSettled) return;
+    if (expectedGen !== undefined && queryGen !== expectedGen) return;
     const e = current;
     if (!e) return;
+    if (expectedId !== undefined && e.id !== expectedId) return;
     note = '';
     try {
       const pasted = await clip.paste(e.id, how === 'paste');
-      if (how === 'copy') void clip.hide();
+      if (how === 'copy') hidePanel();
       else if (!pasted) note = 'accessibility';
     } catch (err) {
       note = `Couldn’t ${how}: ${loadErrorText(err)}`;
     }
+  }
+
+  async function runEntryAction(entryId: string, expectedGen: number, what: () => Promise<unknown>): Promise<void> {
+    if (!resultsSettled || queryGen !== expectedGen || current?.id !== entryId) return;
+    await run(what);
   }
 
   async function run(what: () => Promise<unknown>): Promise<void> {
@@ -270,13 +312,14 @@
   function openActions(): void {
     if (!actionsBtn) return;
     const e = current;
+    const capturedGen = queryGen;
     const items: MenuItem[] = [
       ...(e
         ? [
-            { label: pasteLabel(status?.target ?? null), icon: 'send', hint: '↵', disabled: !resultsSettled, action: () => void act('paste') },
-            { label: 'Copy to Clipboard', icon: 'copy', disabled: !resultsSettled, action: () => void act('copy') },
-            { label: e.pinned ? 'Unpin' : 'Pin', icon: 'pin', action: () => void run(() => clip.pin(e.id, !e.pinned)) },
-            { label: 'Delete Entry', icon: 'trash', action: () => void run(() => clip.remove(e.id)) },
+            { label: pasteLabel(status?.target ?? null), icon: 'send', hint: '↵', disabled: !resultsSettled, action: () => void act('paste', e.id, capturedGen) },
+            { label: 'Copy to Clipboard', icon: 'copy', disabled: !resultsSettled, action: () => void act('copy', e.id, capturedGen) },
+            { label: e.pinned ? 'Unpin' : 'Pin', icon: 'pin', disabled: !resultsSettled, action: () => void runEntryAction(e.id, capturedGen, () => clip.pin(e.id, !e.pinned)) },
+            { label: 'Delete Entry', icon: 'trash', disabled: !resultsSettled, action: () => void runEntryAction(e.id, capturedGen, () => clip.remove(e.id)) },
             { separator: true },
           ]
         : []),
@@ -294,23 +337,34 @@
     const inList = t === filterEl || t === document.body || !!t?.closest('.list');
     if (e.key === 'Escape') {
       e.preventDefault();
-      void clip.hide();
+      hidePanel();
     } else if (e.key === 'k' && e.metaKey) {
       e.preventDefault();
       openActions();
     } else if (inList && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
       e.preventDefault();
       if (flat.length === 0) return;
+      if (e.key === 'ArrowDown' && selIdx >= flat.length - 1 && flat.length < entries.length) {
+        renderLimit += RENDER_CAP;
+        void tick().then(() => {
+          const nextIdx = moveSelection(Math.max(0, selIdx), 1, flat.length);
+          selectedId = flat[nextIdx]?.id ?? null;
+          void tick().then(() => document.getElementById(`clip-${selectedId}`)?.scrollIntoView({ block: 'nearest' }));
+        });
+        return;
+      }
       const nextIdx = moveSelection(Math.max(0, selIdx), e.key === 'ArrowDown' ? 1 : -1, flat.length);
       selectedId = flat[nextIdx]?.id ?? null;
       void tick().then(() => document.getElementById(`clip-${selectedId}`)?.scrollIntoView({ block: 'nearest' }));
     } else if (inList && e.key === 'Enter' && !e.isComposing) {
       e.preventDefault();
-      if (resultsSettled) void act('paste');
+      if (resultsSettled && current) void act('paste');
     }
   }
 
   async function shown(): Promise<void> {
+    panelHidden = false;
+    dirtyWhileHidden = false;
     if (searchTimer) {
       clearTimeout(searchTimer);
       searchTimer = null;
@@ -320,6 +374,7 @@
     kind = '';
     note = '';
     selectedId = null;
+    renderLimit = RENDER_CAP;
     const gen = ++queryGen;
     await refresh({ gen, resetSelection: true });
     filterEl?.focus();
@@ -337,16 +392,36 @@
     const on = (name: DesktopEvent, cb: () => void) =>
       void onDesktopEvent(name, cb).then((off) => (disposed ? off() : offs.push(off)));
     on('otto://clipboard-shown', () => void shown());
-    on('otto://clipboard-changed', () => void refresh());
+    on('otto://clipboard-changed', () => {
+      if (panelHidden || document.visibilityState === 'hidden') {
+        dirtyWhileHidden = true;
+        return;
+      }
+      void refresh();
+    });
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        panelHidden = true;
+        blobStore.releaseFullPreviews();
+      } else {
+        panelHidden = false;
+        if (dirtyWhileHidden) {
+          dirtyWhileHidden = false;
+          void refresh();
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
     filterEl?.focus();
     return () => {
       disposed = true;
+      document.removeEventListener('visibilitychange', onVisibility);
       if (searchTimer) {
         clearTimeout(searchTimer);
         searchTimer = null;
       }
       offs.forEach((off) => off());
-      forgetBlobs();
+      blobStore.dispose();
     };
   });
 </script>
@@ -364,9 +439,9 @@
       placeholder="Type to filter entries…"
       aria-label="Filter entries"
       role="combobox"
-      aria-expanded="true"
-      aria-controls="clip-list"
-      aria-activedescendant={current ? `clip-${current.id}` : undefined}
+      aria-expanded={hasListbox}
+      aria-controls={hasListbox ? 'clip-list' : undefined}
+      aria-activedescendant={hasListbox && resultsSettled && current ? `clip-${current.id}` : undefined}
       disabled={!status?.enabled}
     />
     <select class="input kind" bind:value={kind} aria-label="Type" disabled={!status?.enabled}>
@@ -378,8 +453,14 @@
     </select>
   </header>
 
+  <span class="sr-only" aria-live="polite">
+    {#if resultsSettled && status?.enabled && (query || kind)}
+      {entries.length} {entries.length === 1 ? 'entry' : 'entries'}
+    {/if}
+  </span>
+
   {#if loadError}
-    <EmptyState tone="error" icon="warning" title="Couldn’t load clipboard history" body={loadError} actionLabel="Retry" onaction={() => void refresh()} />
+    <EmptyState tone="error" icon="warning" title="Couldn’t load clipboard history" body={loadError} actionLabel="Retry" onaction={() => void refresh({ gen: queryGen, resetSelection: true })} />
   {:else if !status}
     <div class="pad"><Skeleton rows={6} height={28} label="clipboard history" /></div>
   {:else if !status.enabled}
@@ -413,7 +494,7 @@
       {/if}
     {:else}
       <div class="main">
-        <div class="list" id="clip-list" role="listbox" aria-label="Entries">
+        <div class="list" id="clip-list" role="listbox" aria-label="Entries" bind:this={listEl}>
           {#each groups as g (g.label)}
             <!-- The shared list look (app.css "Side surfaces": section head, row,
                  selected tint); the filter field keeps focus and walks it
@@ -431,6 +512,7 @@
                     role="option"
                     aria-selected={isSel}
                     tabindex="-1"
+                    use:observeThumb={e.kind === 'image' ? e.id : null}
                     onclick={() => (selectedId = e.id)}
                     ondblclick={() => { if (resultsSettled) void act('paste'); }}
                   >
@@ -446,8 +528,13 @@
               {/each}
             </div>
           {/each}
-          {#if entries.length > RENDER_CAP}
-            <p class="more">Showing {RENDER_CAP} of {entries.length}. Type to narrow it down.</p>
+          {#if flat.length < entries.length}
+            <div class="more-row">
+              <p class="more">Showing {flat.length} of {entries.length}.</p>
+              <button class="btn small ghost" onclick={() => (renderLimit += RENDER_CAP)}>
+                Show {Math.min(RENDER_CAP, entries.length - flat.length)} more
+              </button>
+            </div>
           {/if}
         </div>
 
@@ -590,10 +677,25 @@
   .row-title {
     flex: 1;
   }
-  .more {
+  .more-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
     margin: 8px;
+  }
+  .more {
+    margin: 0;
     font-size: var(--fs-s);
     color: var(--text-dim);
+  }
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
   .preview {
     flex: 1;

@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use axum::extract::ws::Utf8Bytes;
 use dashmap::DashMap;
 use tokio::io::{AsyncBufRead, AsyncWrite};
 use tokio::sync::mpsc;
@@ -131,7 +132,7 @@ pub fn process_spawner() -> Spawner {
 pub(super) enum Ctl {
     Attach {
         client: u64,
-        tx: mpsc::Sender<String>,
+        tx: mpsc::Sender<Utf8Bytes>,
     },
     Detach {
         client: u64,
@@ -180,6 +181,7 @@ impl EvictReason {
 pub(super) struct Data {
     pub(super) client: u64,
     pub(super) text: String,
+    pub(super) reserved_bytes: usize,
 }
 
 pub(super) struct Entry {
@@ -187,6 +189,8 @@ pub(super) struct Entry {
     pub(super) child_pid: Option<u32>,
     pub(super) ctl: mpsc::UnboundedSender<Ctl>,
     pub(super) data: mpsc::Sender<Data>,
+    pub(super) ingress_bytes: Arc<AtomicUsize>,
+    pub(super) ingress_drained: Arc<tokio::sync::Notify>,
     pub(super) open_docs: Arc<AtomicUsize>,
     pub(super) active_clients: Arc<AtomicUsize>,
     pub(super) last_active: Arc<AtomicU64>,
@@ -229,21 +233,85 @@ pub struct Attached {
     client: u64,
     pub root: String,
     pub lang: String,
-    pub rx: mpsc::Receiver<String>,
+    pub rx: mpsc::Receiver<Utf8Bytes>,
     ctl: mpsc::UnboundedSender<Ctl>,
     data: mpsc::Sender<Data>,
     active_clients: Arc<AtomicUsize>,
+    ingress_bytes: Arc<AtomicUsize>,
+    ingress_drained: Arc<tokio::sync::Notify>,
+    ingress_cap: usize,
 }
 
 impl Attached {
+    fn try_reserve_ingress(&self, len: usize) -> bool {
+        let mut cur = self.ingress_bytes.load(Ordering::Acquire);
+        loop {
+            // Always admit at least 1 frame when current ingress backlog is 0 so a
+            // single large frame never deadlocks.
+            if cur != 0 && cur.saturating_add(len) > self.ingress_cap {
+                return false;
+            }
+            let next = cur.saturating_add(len);
+            match self.ingress_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     pub async fn send(&self, text: String) -> bool {
-        self.data
-            .send(Data {
-                client: self.client,
-                text,
-            })
-            .await
-            .is_ok()
+        let len = text.len();
+        loop {
+            if self.data.is_closed() {
+                return false;
+            }
+            let notified = self.ingress_drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.try_reserve_ingress(len) {
+                struct IngressGuard<'a> {
+                    bytes: &'a AtomicUsize,
+                    drained: &'a tokio::sync::Notify,
+                    amount: usize,
+                }
+                impl Drop for IngressGuard<'_> {
+                    fn drop(&mut self) {
+                        if self.amount > 0 {
+                            self.bytes.fetch_sub(self.amount, Ordering::AcqRel);
+                            self.drained.notify_waiters();
+                        }
+                    }
+                }
+                let mut guard = IngressGuard {
+                    bytes: &self.ingress_bytes,
+                    drained: &self.ingress_drained,
+                    amount: len,
+                };
+                let res = self
+                    .data
+                    .send(Data {
+                        client: self.client,
+                        text,
+                        reserved_bytes: len,
+                    })
+                    .await;
+                if res.is_ok() {
+                    guard.amount = 0;
+                    return true;
+                }
+                return false;
+            }
+            tokio::select! {
+                biased;
+                _ = self.data.closed() => return false,
+                _ = &mut notified => {}
+            }
+        }
     }
 }
 
@@ -534,6 +602,8 @@ impl LspPool {
                         let active_clients = Arc::clone(&e.active_clients);
                         let ctl = e.ctl.clone();
                         let data = e.data.clone();
+                        let ingress_bytes = Arc::clone(&e.ingress_bytes);
+                        let ingress_drained = Arc::clone(&e.ingress_drained);
                         drop(entries);
                         if self.rss_probe_override.is_some() {
                             self.enforce_rss_budget(Some(&key));
@@ -546,6 +616,9 @@ impl LspPool {
                             ctl,
                             data,
                             active_clients,
+                            ingress_bytes,
+                            ingress_drained,
+                            ingress_cap: self.write_cap,
                         });
                     }
                     entries.remove(&key);
@@ -584,6 +657,8 @@ impl LspPool {
         let open_docs = Arc::new(AtomicUsize::new(0));
         let active_clients = Arc::new(AtomicUsize::new(1));
         let last_active = Arc::new(AtomicU64::new(init_tick));
+        let ingress_bytes = Arc::new(AtomicUsize::new(0));
+        let ingress_drained = Arc::new(tokio::sync::Notify::new());
         let (ctl, ctl_rx) = mpsc::unbounded_channel();
         let (data, data_rx) = mpsc::channel(DATA_CAPACITY);
         let _ = ctl.send(Ctl::Attach { client, tx: out_tx });
@@ -598,6 +673,8 @@ impl LspPool {
                     child_pid,
                     ctl: ctl.clone(),
                     data: data.clone(),
+                    ingress_bytes: Arc::clone(&ingress_bytes),
+                    ingress_drained: Arc::clone(&ingress_drained),
                     open_docs: Arc::clone(&open_docs),
                     active_clients: Arc::clone(&active_clients),
                     last_active: Arc::clone(&last_active),
@@ -627,6 +704,8 @@ impl LspPool {
             io,
             ctl_rx,
             data_rx,
+            Arc::clone(&ingress_bytes),
+            Arc::clone(&ingress_drained),
             open_docs,
             Arc::clone(&active_clients),
             last_active,
@@ -642,6 +721,9 @@ impl LspPool {
             ctl,
             data,
             active_clients,
+            ingress_bytes,
+            ingress_drained,
+            ingress_cap: self.write_cap,
         })
     }
 
@@ -717,6 +799,8 @@ impl LspPool {
         let open_docs = Arc::new(AtomicUsize::new(0));
         let active_clients = Arc::new(AtomicUsize::new(0));
         let last_active = Arc::new(AtomicU64::new(init_tick));
+        let ingress_bytes = Arc::new(AtomicUsize::new(0));
+        let ingress_drained = Arc::new(tokio::sync::Notify::new());
         let (ctl, ctl_rx) = mpsc::unbounded_channel();
         let (data, data_rx) = mpsc::channel(DATA_CAPACITY);
 
@@ -730,6 +814,8 @@ impl LspPool {
                     child_pid,
                     ctl,
                     data,
+                    ingress_bytes: Arc::clone(&ingress_bytes),
+                    ingress_drained: Arc::clone(&ingress_drained),
                     open_docs: Arc::clone(&open_docs),
                     active_clients: Arc::clone(&active_clients),
                     last_active: Arc::clone(&last_active),
@@ -754,6 +840,8 @@ impl LspPool {
             io,
             ctl_rx,
             data_rx,
+            ingress_bytes,
+            ingress_drained,
             open_docs,
             active_clients,
             last_active,

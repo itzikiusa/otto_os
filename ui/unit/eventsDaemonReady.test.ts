@@ -244,3 +244,32 @@ test('events: stop() cancels pending 350 ms deferred background resync', () => {
   h.events.stop();
   assert.equal(h.timers.size, 0, 'deferred resync timer cleared on stop()');
 });
+
+test('events: smooth reconnect ladder stays responsive across a 1–5 s restart and resets on open', () => {
+  const h = setup();
+  h.events.start();
+  h.sockets[0].onopen();
+  const delays: number[] = [];
+  for (let i = 0; i < 6; i++) {
+    h.sockets[h.sockets.length - 1].onclose();
+    assert.equal(h.timers.size, 1);
+    const [id, t] = [...h.timers.entries()][0];
+    delays.push(t.ms);
+    h.timers.delete(id);
+    t.fn();
+  }
+  // Ladder [250, 250, 350, 500, 750, 1000] ±25% — stays under 1.25 s through 6 attempts.
+  assert.ok(delays[0] >= 187 && delays[0] <= 313, `attempt 0: ${delays[0]}`);
+  assert.ok(delays[1] >= 187 && delays[1] <= 313, `attempt 1: ${delays[1]}`);
+  assert.ok(delays[2] >= 262 && delays[2] <= 438, `attempt 2: ${delays[2]}`);
+  assert.ok(delays[3] >= 375 && delays[3] <= 625, `attempt 3: ${delays[3]}`);
+  assert.ok(delays[4] >= 562 && delays[4] <= 938, `attempt 4: ${delays[4]}`);
+  assert.ok(delays[5] >= 750 && delays[5] <= 1250, `attempt 5: ${delays[5]}`);
+
+  // Opening resets the ladder back to step 0 (~250 ms).
+  h.sockets[h.sockets.length - 1].onopen();
+  h.flushTimer((ms) => ms === 350);
+  h.sockets[h.sockets.length - 1].onclose();
+  const resetDelay = [...h.timers.values()][0].ms;
+  assert.ok(resetDelay >= 187 && resetDelay <= 313, `reset delay: ${resetDelay}`);
+});

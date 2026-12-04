@@ -961,16 +961,36 @@ impl Driver for MysqlDriver {
             .filter(|s| !s.is_empty())
             .unwrap_or_default();
 
-        // Cached, context-aware completion. The snapshot (databases + tables +
-        // index-ranked columns) is built once per (connection, db) and reused
-        // until refresh; only the cheap pure analysis runs per keystroke.
-        let snap = self.completion_snapshot(cfg, &scope_db).await;
         let sql_ctx = crate::complete::sql::analyze(&ctx.prefix, &ctx.suffix);
-        let items = crate::complete::sql::assemble(&sql_ctx, &snap, KEYWORDS, FUNCTIONS);
-        Ok(CompletionResponse {
-            items,
-            ..Default::default()
-        })
+        // Catalog names (databases, table/view names, routines) load without
+        // downloading columns or index statistics for every table.
+        let names_snap = self.completion_snapshot(cfg, &scope_db).await;
+
+        let (items, truncated) = if matches!(
+            sql_ctx.expect,
+            crate::complete::sql::SqlExpect::Column { .. }
+        ) && !scope_db.is_empty()
+        {
+            let col_snap = self
+                .completion_column_snapshot(cfg, &scope_db, &sql_ctx, &names_snap)
+                .await;
+            crate::complete::sql::assemble_for_prefix(
+                &sql_ctx,
+                &col_snap,
+                KEYWORDS,
+                FUNCTIONS,
+                &ctx.prefix,
+            )
+        } else {
+            crate::complete::sql::assemble_for_prefix(
+                &sql_ctx,
+                &names_snap,
+                KEYWORDS,
+                FUNCTIONS,
+                &ctx.prefix,
+            )
+        };
+        Ok(CompletionResponse { items, truncated })
     }
 
     async fn invalidate_completion_cache(&self, cfg: &ResolvedConfig) {
@@ -991,7 +1011,8 @@ impl Driver for MysqlDriver {
         ctx: &CompletionContext,
     ) -> Vec<crate::types::CompletionItem> {
         let sql_ctx = crate::complete::sql::analyze(&ctx.prefix, &ctx.suffix);
-        crate::complete::sql::assemble(&sql_ctx, snap, KEYWORDS, FUNCTIONS)
+        crate::complete::sql::assemble_for_prefix(&sql_ctx, snap, KEYWORDS, FUNCTIONS, &ctx.prefix)
+            .0
     }
 
     /// Streaming export: use sqlx's row CURSOR (`.fetch(&mut conn)`) so the
@@ -1042,7 +1063,7 @@ impl Driver for MysqlDriver {
         // A real cursor over the wire: each `try_next().await` fetches the next
         // row; nothing buffers the whole result.
         let mut rows = sqlx::raw_sql(sqlx::AssertSqlSafe(statement)).fetch_many(&mut *conn);
-        let mut sink = ExportSink::new(w, format);
+        let mut sink = ExportSink::for_writer(w, format);
 
         let mut header_written = false;
         let mut decoders: Vec<CellDecoder> = Vec::new();
@@ -1074,10 +1095,11 @@ impl Driver for MysqlDriver {
                     break;
                 }
             }
+            // Exports carry every byte of a cell: no MAX_CELL_CHARS cap here.
             let cells: Vec<Value> = decoders
                 .iter()
                 .enumerate()
-                .map(|(i, dec)| mysql_cell(&row, i, *dec))
+                .map(|(i, dec)| mysql_cell_full(&row, i, *dec))
                 .collect();
             sink.write_row(&cells)
                 .map_err(|e| otto_core::Error::Internal(format!("write export row: {e}")))?;
@@ -1672,16 +1694,16 @@ impl MysqlDriver {
             .await
     }
 
-    /// Introspect `information_schema` into a [`SchemaSnapshot`]: databases, the
-    /// scoped db's tables/views, and columns ranked by index membership
-    /// (PRIMARY → Pk, unique → Unique, other index → Index) so completion can put
-    /// indexed columns first. Four bulk queries, paid once per refresh.
+    /// Introspect ONLY catalog names (`schemata`, `tables`, `routines`) into a
+    /// lightweight [`SchemaSnapshot`]. Columns and index ranks are fetched
+    /// lazily only for selected in-scope tables so table-name suggestions never
+    /// download or cache wide-catalog column metadata.
     async fn build_completion_snapshot(
         &self,
         cfg: &ResolvedConfig,
         db: &str,
     ) -> Option<crate::complete::SchemaSnapshot> {
-        use crate::complete::{FieldSnap, ObjKind, ObjectSnap, Rank, RoutineSnap, SchemaSnapshot};
+        use crate::complete::{ObjKind, ObjectSnap, RoutineSnap, SchemaSnapshot};
 
         let pool = self.pool(cfg).await.ok()?;
 
@@ -1703,17 +1725,9 @@ impl MysqlDriver {
             });
         }
 
-        // Five INDEPENDENT information_schema introspections: databases, the
-        // scoped db's tables/views, its columns, its routines, and its index
-        // membership. They were once run sequentially — five serial round-trips,
-        // which over a remote / tunneled MySQL (a real RTT per query) is what made
-        // the FIRST completion after a (re)connect stall ~1s+. Fire them all
-        // concurrently so the cold snapshot build costs ~one round-trip of
-        // wall-clock instead of five; the pool is sized (POOL_MAX_CONNECTIONS) to
-        // run them in a single wave. Per-query failures still degrade to empty
-        // (`unwrap_or_default`), exactly as before; only a failed schemata list
-        // (the one hard dependency) aborts the whole snapshot.
-        let (databases, tables, cols, routines_raw, stats) = tokio::join!(
+        // Three lightweight catalog-name queries (at most 3 concurrent queries,
+        // leaving half the pool free for user queries).
+        let (databases, tables, routines_raw) = tokio::join!(
             sqlx::query_as::<_, (String,)>(
                 "SELECT CAST(schema_name AS CHAR) FROM information_schema.schemata ORDER BY schema_name",
             )
@@ -1724,36 +1738,28 @@ impl MysqlDriver {
             )
             .bind(db)
             .fetch_all(&pool),
-            sqlx::query_as::<_, (String, String, String)>(
-                "SELECT CAST(table_name AS CHAR), CAST(column_name AS CHAR), CAST(column_type AS CHAR) \
-                 FROM information_schema.columns WHERE table_schema = ? \
-                 ORDER BY table_name, ordinal_position",
-            )
-            .bind(db)
-            .fetch_all(&pool),
-            // Stored procedures / functions — for routine-name completion after
-            // `SHOW CREATE PROCEDURE`/`FUNCTION`, `CALL`, `DROP PROCEDURE`/`FUNCTION`.
             sqlx::query_as::<_, (String, String)>(
                 "SELECT CAST(routine_name AS CHAR), CAST(routine_type AS CHAR) \
                  FROM information_schema.routines WHERE routine_schema = ? ORDER BY routine_name",
             )
             .bind(db)
             .fetch_all(&pool),
-            // (table, column) → strongest index rank, from information_schema.statistics
-            // (which lists every index member column, so composite-index members all rank).
-            sqlx::query_as::<_, (String, String, String, i64)>(
-                "SELECT CAST(table_name AS CHAR), CAST(column_name AS CHAR), \
-                 CAST(index_name AS CHAR), non_unique FROM information_schema.statistics \
-                 WHERE table_schema = ?",
-            )
-            .bind(db)
-            .fetch_all(&pool),
         );
 
-        // Databases is the one hard dependency; the rest degrade to empty.
         let databases: Vec<String> = databases.ok()?.into_iter().map(|(d,)| d).collect();
-        let tables = tables.unwrap_or_default();
-        let cols = cols.unwrap_or_default();
+        let objects: Vec<ObjectSnap> = tables
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, ttype)| ObjectSnap {
+                name,
+                kind: if ttype.eq_ignore_ascii_case("VIEW") {
+                    ObjKind::View
+                } else {
+                    ObjKind::Table
+                },
+                fields: Vec::new(),
+            })
+            .collect();
         let routines: Vec<RoutineSnap> = routines_raw
             .unwrap_or_default()
             .into_iter()
@@ -1762,66 +1768,180 @@ impl MysqlDriver {
                 is_function: rtype.eq_ignore_ascii_case("FUNCTION"),
             })
             .collect();
-        let stats = stats.unwrap_or_default();
-
-        let mut rank: HashMap<(String, String), Rank> = HashMap::new();
-        for (t, c, idx, non_unique) in stats {
-            let r = if idx.eq_ignore_ascii_case("PRIMARY") {
-                Rank::Pk
-            } else if non_unique == 0 {
-                Rank::Unique
-            } else {
-                Rank::Index
-            };
-            let key = (t.to_ascii_lowercase(), c.to_ascii_lowercase());
-            let entry = rank.entry(key).or_insert(r);
-            if crate::complete::rank_strength(r) > crate::complete::rank_strength(*entry) {
-                *entry = r;
-            }
-        }
-
-        // Group columns by table (preserving ordinal order from the query).
-        let mut by_table: HashMap<String, Vec<FieldSnap>> = HashMap::new();
-        let mut order: Vec<String> = Vec::new();
-        for (t, c, ty) in cols {
-            let key = (t.to_ascii_lowercase(), c.to_ascii_lowercase());
-            let r = rank.get(&key).copied().unwrap_or(Rank::Plain);
-            by_table.entry(t.clone()).or_insert_with(|| {
-                order.push(t.clone());
-                Vec::new()
-            });
-            by_table
-                .get_mut(&t)
-                .unwrap()
-                .push(FieldSnap::new(c, Some(ty), r));
-        }
-
-        let mut objects: Vec<ObjectSnap> = Vec::new();
-        for (name, ttype) in tables {
-            let kind = if ttype.eq_ignore_ascii_case("VIEW") {
-                ObjKind::View
-            } else {
-                ObjKind::Table
-            };
-            let fields = by_table.remove(&name).unwrap_or_default();
-            objects.push(ObjectSnap { name, kind, fields });
-        }
-        // Any tables that appeared only in columns (shouldn't happen, but be safe).
-        for name in order {
-            if let Some(fields) = by_table.remove(&name) {
-                objects.push(ObjectSnap {
-                    name,
-                    kind: ObjKind::Table,
-                    fields,
-                });
-            }
-        }
 
         Some(SchemaSnapshot {
             databases,
             objects,
             routines,
         })
+    }
+
+    /// Build a column-completion snapshot for ONLY the tables referenced by
+    /// `sql_ctx`, pulling cached per-table field lists and batch-fetching missing
+    /// tables' columns + index ranks from `information_schema` (never the whole
+    /// database catalog).
+    async fn completion_column_snapshot(
+        &self,
+        cfg: &ResolvedConfig,
+        db: &str,
+        sql_ctx: &crate::complete::sql::SqlCtx,
+        names_snap: &crate::complete::SchemaSnapshot,
+    ) -> crate::complete::SchemaSnapshot {
+        use crate::complete::{FieldSnap, ObjKind, ObjectSnap, Rank, SchemaSnapshot};
+
+        let cache_key = cfg.cache_key();
+        let mut target_names: Vec<String> = Vec::new();
+        let push_target = |raw: &str, out: &mut Vec<String>| {
+            let resolved = names_snap
+                .object(raw)
+                .map(|o| o.name.clone())
+                .unwrap_or_else(|| raw.to_string());
+            if !out.iter().any(|x| x.eq_ignore_ascii_case(&resolved)) {
+                out.push(resolved);
+            }
+        };
+        if let crate::complete::sql::SqlExpect::Column { qualifier: Some(q) } = &sql_ctx.expect {
+            let resolved_q = sql_ctx
+                .tables
+                .iter()
+                .find(|t| {
+                    t.alias
+                        .as_deref()
+                        .is_some_and(|a| a.eq_ignore_ascii_case(q))
+                        || t.name.eq_ignore_ascii_case(q)
+                })
+                .map(|t| t.name.as_str())
+                .unwrap_or(q.as_str());
+            push_target(resolved_q, &mut target_names);
+        } else {
+            for t in &sql_ctx.tables {
+                push_target(&t.name, &mut target_names);
+            }
+        }
+        target_names.truncate(16);
+
+        // No FROM tables in scope yet: reuse cached tables or a small bounded sample.
+        if target_names.is_empty() {
+            let cached = self.completions.cached_fields_for_db(&cache_key, db, 16);
+            if !cached.is_empty() {
+                return SchemaSnapshot {
+                    databases: names_snap.databases.clone(),
+                    objects: cached
+                        .into_iter()
+                        .map(|(name, fields)| ObjectSnap {
+                            name,
+                            kind: ObjKind::Table,
+                            fields: (*fields).clone(),
+                        })
+                        .collect(),
+                    routines: Vec::new(),
+                };
+            }
+            for o in names_snap.objects.iter().take(6) {
+                target_names.push(o.name.clone());
+            }
+        }
+
+        let mut objects: Vec<ObjectSnap> = Vec::with_capacity(target_names.len());
+        let mut missing: Vec<String> = Vec::new();
+        for name in &target_names {
+            if let Some(fields) = self.completions.get_fields(&cache_key, db, name) {
+                let kind = names_snap
+                    .object(name)
+                    .map(|o| o.kind)
+                    .unwrap_or(ObjKind::Table);
+                objects.push(ObjectSnap {
+                    name: name.clone(),
+                    kind,
+                    fields: (*fields).clone(),
+                });
+            } else if names_snap.objects.is_empty() || names_snap.object(name).is_some() {
+                missing.push(name.clone());
+            }
+        }
+
+        if !missing.is_empty() {
+            if let Ok(pool) = self.pool(cfg).await {
+                let mut col_qb = sqlx::QueryBuilder::<sqlx::MySql>::new(
+                    "SELECT CAST(table_name AS CHAR), CAST(column_name AS CHAR), CAST(column_type AS CHAR) \
+                     FROM information_schema.columns WHERE table_schema = ",
+                );
+                col_qb.push_bind(db).push(" AND table_name IN (");
+                let mut sep = col_qb.separated(", ");
+                for name in &missing {
+                    sep.push_bind(name.as_str());
+                }
+                col_qb.push(") ORDER BY table_name, ordinal_position");
+
+                let mut stat_qb = sqlx::QueryBuilder::<sqlx::MySql>::new(
+                    "SELECT CAST(table_name AS CHAR), CAST(column_name AS CHAR), \
+                     CAST(index_name AS CHAR), non_unique FROM information_schema.statistics \
+                     WHERE table_schema = ",
+                );
+                stat_qb.push_bind(db).push(" AND table_name IN (");
+                let mut sep = stat_qb.separated(", ");
+                for name in &missing {
+                    sep.push_bind(name.as_str());
+                }
+                stat_qb.push(")");
+
+                let (cols_res, stats_res) = tokio::join!(
+                    col_qb
+                        .build_query_as::<(String, String, String)>()
+                        .fetch_all(&pool),
+                    stat_qb
+                        .build_query_as::<(String, String, String, i64)>()
+                        .fetch_all(&pool),
+                );
+                let mut rank: HashMap<(String, String), Rank> = HashMap::new();
+                for (t, c, idx, non_unique) in stats_res.unwrap_or_default() {
+                    let r = if idx.eq_ignore_ascii_case("PRIMARY") {
+                        Rank::Pk
+                    } else if non_unique == 0 {
+                        Rank::Unique
+                    } else {
+                        Rank::Index
+                    };
+                    let key = (t.to_ascii_lowercase(), c.to_ascii_lowercase());
+                    let entry = rank.entry(key).or_insert(r);
+                    if crate::complete::rank_strength(r) > crate::complete::rank_strength(*entry) {
+                        *entry = r;
+                    }
+                }
+                let mut by_table: HashMap<String, Vec<FieldSnap>> = HashMap::new();
+                for (t, c, ty) in cols_res.unwrap_or_default() {
+                    let key = (t.to_ascii_lowercase(), c.to_ascii_lowercase());
+                    let r = rank.get(&key).copied().unwrap_or(Rank::Plain);
+                    by_table
+                        .entry(t.to_ascii_lowercase())
+                        .or_default()
+                        .push(FieldSnap::new(c, Some(ty), r));
+                }
+                for name in missing {
+                    let fields = by_table
+                        .remove(&name.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let ttl = if fields.is_empty() {
+                        crate::complete::COMPLETION_NEGATIVE_TTL
+                    } else {
+                        crate::complete::COMPLETION_TTL
+                    };
+                    self.completions
+                        .put_fields_ttl(&cache_key, db, &name, fields.clone(), ttl);
+                    let kind = names_snap
+                        .object(&name)
+                        .map(|o| o.kind)
+                        .unwrap_or(ObjKind::Table);
+                    objects.push(ObjectSnap { name, kind, fields });
+                }
+            }
+        }
+
+        SchemaSnapshot {
+            databases: names_snap.databases.clone(),
+            objects,
+            routines: Vec::new(),
+        }
     }
 
     /// Get (or lazily build + cache) the pool for `cfg`. The cache is keyed by
@@ -2493,6 +2613,13 @@ async fn run_script(
 
 /// Rows per decode task handed to the blocking pool.
 const DECODE_CHUNK: usize = 1024;
+/// Raw wire-byte threshold that flushes a decode chunk even when row count is small
+/// (e.g. narrow rows carrying multi-MB text/blob cells).
+const DECODE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum in-flight decode tasks and buffered raw bytes awaiting decode so
+/// clipped oversized cells never accumulate unboundedly in raw `MySqlRow` buffers.
+const MAX_INFLIGHT_DECODE_TASKS: usize = 2;
+const MAX_INFLIGHT_DECODE_BYTES: usize = 8 * 1024 * 1024;
 /// A tail of at most this many cells is decoded inline (a spawn costs more).
 const INLINE_DECODE_CELLS: usize = 16 * 1024;
 
@@ -2539,7 +2666,13 @@ async fn exec_read_conn(
     let mut columns: Vec<Column> = Vec::new();
     let mut decoders: std::sync::Arc<[CellDecoder]> = std::sync::Arc::from(Vec::new());
     let mut chunk: Vec<MySqlRow> = Vec::new();
-    let mut decoding: Vec<tokio::task::JoinHandle<(Vec<Vec<Value>>, bool)>> = Vec::new();
+    let mut chunk_bytes = 0usize;
+    type DecodeChunkTask = (usize, tokio::task::JoinHandle<(Vec<Vec<Value>>, bool)>);
+    let mut decoding: std::collections::VecDeque<DecodeChunkTask> =
+        std::collections::VecDeque::new();
+    let mut inflight_bytes = 0usize;
+    let mut decoded_rows: Vec<Vec<Value>> = Vec::new();
+    let mut decoded_cells_truncated = false;
     let mut kept = 0usize;
     let mut truncated = false;
     let mut truncated_reason = None;
@@ -2557,6 +2690,8 @@ async fn exec_read_conn(
                 let (rows, cells_truncated) = finish_read_rows(
                     std::mem::take(&mut chunk),
                     std::mem::take(&mut decoding),
+                    std::mem::take(&mut decoded_rows),
+                    decoded_cells_truncated,
                     decoders.clone(),
                     kept,
                 )
@@ -2571,6 +2706,9 @@ async fn exec_read_conn(
                 result.stats.row_count = result.rows.len();
                 results.push(result);
                 kept = 0;
+                chunk_bytes = 0;
+                inflight_bytes = 0;
+                decoded_cells_truncated = false;
                 decoders = std::sync::Arc::from(Vec::new());
                 continue;
             }
@@ -2590,27 +2728,53 @@ async fn exec_read_conn(
                 && types::drain_leftover(&mut stream, types::LEFTOVER_DRAIN_ROWS).await);
             break;
         }
-        // Budget on the raw wire size, per row, BEFORE decoding. Always keep
-        // at least one row so a single huge row still shows.
-        if !budget.charge(raw_row_json_len(&row, &decoders)) && kept > 0 {
+        // Budget on the clipped wire size, per row, BEFORE decoding. The
+        // first-row exception applies ONCE per response via `charge_row`.
+        if !budget.charge_row(raw_row_json_len(&row, &decoders)) {
             truncated = true;
             truncated_reason = Some(types::TruncatedReason::Bytes);
             unread = true;
             break;
         }
         kept += 1;
+        let row_wire_bytes = raw_row_wire_bytes(&row, decoders.len());
+        chunk_bytes = chunk_bytes.saturating_add(row_wire_bytes);
         chunk.push(row);
-        if chunk.len() >= DECODE_CHUNK {
+        if chunk.len() >= DECODE_CHUNK || chunk_bytes >= DECODE_CHUNK_BYTES {
+            while decoding.len() >= MAX_INFLIGHT_DECODE_TASKS
+                || inflight_bytes >= MAX_INFLIGHT_DECODE_BYTES
+            {
+                let Some((done_bytes, task)) = decoding.pop_front() else {
+                    break;
+                };
+                inflight_bytes = inflight_bytes.saturating_sub(done_bytes);
+                let (rows, capped) = task
+                    .await
+                    .map_err(|e| otto_core::Error::Internal(format!("decode task failed: {e}")))?;
+                decoded_rows.extend(rows);
+                decoded_cells_truncated |= capped;
+            }
             let rows = std::mem::take(&mut chunk);
+            let flushed_bytes = std::mem::take(&mut chunk_bytes);
             let dec = decoders.clone();
-            decoding.push(tokio::task::spawn_blocking(move || {
-                decode_rows(&rows, &dec)
-            }));
+            inflight_bytes = inflight_bytes.saturating_add(flushed_bytes);
+            decoding.push_back((
+                flushed_bytes,
+                tokio::task::spawn_blocking(move || decode_rows(&rows, &dec)),
+            ));
         }
     }
     drop(stream);
     if truncated || !columns.is_empty() {
-        let (rows, cells_truncated) = finish_read_rows(chunk, decoding, decoders, kept).await?;
+        let (rows, cells_truncated) = finish_read_rows(
+            chunk,
+            decoding,
+            decoded_rows,
+            decoded_cells_truncated,
+            decoders,
+            kept,
+        )
+        .await?;
         let mut result = QueryResult {
             cells_truncated,
             columns,
@@ -2628,16 +2792,21 @@ async fn exec_read_conn(
     })
 }
 
+type MySqlDecodeChunkTask = (usize, tokio::task::JoinHandle<(Vec<Vec<Value>>, bool)>);
+
 /// Finish one native rowset before starting the next schema/decoder set.
 async fn finish_read_rows(
     chunk: Vec<MySqlRow>,
-    decoding: Vec<tokio::task::JoinHandle<(Vec<Vec<Value>>, bool)>>,
+    decoding: std::collections::VecDeque<MySqlDecodeChunkTask>,
+    mut out_rows: Vec<Vec<Value>>,
+    mut cells_truncated: bool,
     decoders: std::sync::Arc<[CellDecoder]>,
     kept: usize,
 ) -> Result<(Vec<Vec<Value>>, bool)> {
-    let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(kept);
-    let mut cells_truncated = false;
-    for task in decoding {
+    if out_rows.capacity() < kept {
+        out_rows.reserve(kept - out_rows.len());
+    }
+    for (_, task) in decoding {
         let (rows, capped) = task
             .await
             .map_err(|e| otto_core::Error::Internal(format!("decode task failed: {e}")))?;
@@ -2670,7 +2839,12 @@ fn decode_row(row: &MySqlRow, decoders: &[CellDecoder], cells_truncated: &mut bo
     decoders
         .iter()
         .enumerate()
-        .map(|(i, dec)| types::cap_cell_tracked(mysql_cell(row, i, *dec), cells_truncated))
+        .map(|(i, dec)| {
+            types::cap_cell_tracked(
+                mysql_cell(row, i, *dec, types::MAX_CELL_CHARS, cells_truncated),
+                cells_truncated,
+            )
+        })
         .collect()
 }
 
@@ -2683,6 +2857,22 @@ fn decode_rows(rows: &[MySqlRow], decoders: &[CellDecoder]) -> (Vec<Vec<Value>>,
         .map(|row| decode_row(row, decoders, &mut cells_truncated))
         .collect();
     (rows, cells_truncated)
+}
+
+/// Actual unclipped raw wire bytes held by one `MySqlRow` (used to bound
+/// buffered `MySqlRow` chunks separately from the clipped display budget).
+fn raw_row_wire_bytes(row: &MySqlRow, cols: usize) -> usize {
+    let mut n = 64usize;
+    for i in 0..cols {
+        let len = row
+            .try_get_raw(i)
+            .ok()
+            .filter(|v| !sqlx::ValueRef::is_null(v))
+            .and_then(|v| <&[u8] as sqlx::Decode<sqlx::MySql>>::decode(v).ok())
+            .map_or(0, <[u8]>::len);
+        n = n.saturating_add(len.max(16));
+    }
+    n
 }
 
 /// Estimated JSON size of a row, from its raw wire bytes (no decoding): text
@@ -2735,7 +2925,7 @@ async fn exec_write_conn(
                     current.truncated = true;
                     continue;
                 }
-                if !budget.charge(raw_row_json_len(&row, &decoders)) && !current.rows.is_empty() {
+                if !budget.charge_row(raw_row_json_len(&row, &decoders)) {
                     current.truncated = true;
                     current.truncated_reason = Some(types::TruncatedReason::Bytes);
                     continue;
@@ -2838,9 +3028,20 @@ fn column_decoders(row: &MySqlRow) -> Vec<CellDecoder> {
         .collect()
 }
 
+/// Streamed exports preserve the complete cell, independent of preview limits.
+fn mysql_cell_full(row: &MySqlRow, idx: usize, dec: CellDecoder) -> Value {
+    mysql_cell(row, idx, dec, usize::MAX, &mut false)
+}
+
 /// Decode one cell with its column's decoder. A decoder that unexpectedly
 /// rejects the value falls back to the typed cascade — never to Null.
-fn mysql_cell(row: &MySqlRow, idx: usize, dec: CellDecoder) -> Value {
+fn mysql_cell(
+    row: &MySqlRow,
+    idx: usize,
+    dec: CellDecoder,
+    limit: usize,
+    cells_truncated: &mut bool,
+) -> Value {
     use sqlx::types::chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
     let hit = match dec {
         CellDecoder::Int => row.try_get::<Option<i64>, _>(idx).map(int_to_json).ok(),
@@ -2877,26 +3078,36 @@ fn mysql_cell(row: &MySqlRow, idx: usize, dec: CellDecoder) -> Value {
             .map(temporal_to_json)
             .ok(),
         CellDecoder::Text => row
-            .try_get::<Option<String>, _>(idx)
-            .map(string_to_json)
+            .try_get::<Option<&str>, _>(idx)
+            .map(|v| {
+                v.map(|s| types::cap_str_limited(s, limit, cells_truncated))
+                    .unwrap_or(Value::Null)
+            })
             .ok(),
         // MySQL reports SHOW / information_schema / `->>` text as VARBINARY
         // with a text collation; sqlx's String decode refuses only the real
         // `binary` collation (63), so it is the exact "is this text" test.
         CellDecoder::Bytes => row
-            .try_get::<Option<String>, _>(idx)
-            .map(string_to_json)
+            .try_get::<Option<&str>, _>(idx)
+            .map(|v| {
+                v.map(|s| types::cap_str_limited(s, limit, cells_truncated))
+                    .unwrap_or(Value::Null)
+            })
             .or_else(|_| {
-                row.try_get::<Option<Vec<u8>>, _>(idx).map(|v| {
-                    v.map(|b| Value::String(B64.encode(b)))
+                row.try_get::<Option<&[u8]>, _>(idx).map(|v| {
+                    v.map(|b| types::cap_bytes_b64_limited(b, limit, cells_truncated))
                         .unwrap_or(Value::Null)
                 })
             })
             .ok(),
-        CellDecoder::Geometry => Some(geometry_to_json(row.try_get_raw(idx))),
+        CellDecoder::Geometry => Some(geometry_to_json(
+            row.try_get_raw(idx),
+            limit,
+            cells_truncated,
+        )),
         CellDecoder::Fallback => None,
     };
-    hit.unwrap_or_else(|| mysql_value_to_json(row, idx))
+    hit.unwrap_or_else(|| mysql_value_to_json(row, idx, limit, cells_truncated))
 }
 
 /// Decode a single cell of a MySQL row to a `serde_json::Value`, trying a
@@ -2906,7 +3117,12 @@ fn mysql_cell(row: &MySqlRow, idx: usize, dec: CellDecoder) -> Value {
 /// type accepts EVERY string/blob column, so a VARCHAR holding `null`, `123`,
 /// `true` or a 30-digit id came back as JSON null/number/bool (SH-02) — only a
 /// native `JSON` column ([`CellDecoder::Json`]) is parsed.
-fn mysql_value_to_json(row: &MySqlRow, idx: usize) -> Value {
+fn mysql_value_to_json(
+    row: &MySqlRow,
+    idx: usize,
+    limit: usize,
+    cells_truncated: &mut bool,
+) -> Value {
     // Integers (covers TINYINT..BIGINT, signed). Try i64 first.
     if let Ok(v) = row.try_get::<Option<i64>, _>(idx) {
         return int_to_json(v);
@@ -2983,13 +3199,15 @@ fn mysql_value_to_json(row: &MySqlRow, idx: usize) -> Value {
             .unwrap_or(Value::Null);
     }
     // Text (covers VARCHAR/TEXT/ENUM and the CAST-to-CHAR helper queries).
-    if let Ok(v) = row.try_get::<Option<String>, _>(idx) {
-        return string_to_json(v);
+    if let Ok(v) = row.try_get::<Option<&str>, _>(idx) {
+        return v
+            .map(|s| types::cap_str_limited(s, limit, cells_truncated))
+            .unwrap_or(Value::Null);
     }
     // Raw bytes -> base64 string.
-    if let Ok(v) = row.try_get::<Option<Vec<u8>>, _>(idx) {
+    if let Ok(v) = row.try_get::<Option<&[u8]>, _>(idx) {
         return match v {
-            Some(bytes) => Value::String(B64.encode(bytes)),
+            Some(bytes) => types::cap_bytes_b64_limited(bytes, limit, cells_truncated),
             None => Value::Null,
         };
     }
@@ -3028,6 +3246,8 @@ fn raw_cell_fallback(
 /// marked `binary` (types::is_binary_type_name). SQL NULL stays Null.
 fn geometry_to_json(
     raw: std::result::Result<sqlx::mysql::MySqlValueRef<'_>, sqlx::Error>,
+    limit: usize,
+    cells_truncated: &mut bool,
 ) -> Value {
     use sqlx::{Value as _, ValueRef as _};
     let Ok(raw) = raw else { return Value::Null };
@@ -3035,7 +3255,7 @@ fn geometry_to_json(
         return Value::Null;
     }
     match sqlx::ValueRef::to_owned(&raw).try_decode_unchecked::<Vec<u8>>() {
-        Ok(bytes) => Value::String(B64.encode(bytes)),
+        Ok(bytes) => types::cap_bytes_b64_limited(&bytes, limit, cells_truncated),
         Err(_) => raw_cell_fallback(Ok(raw)),
     }
 }
@@ -3047,6 +3267,7 @@ fn int_to_json(v: Option<i64>) -> Value {
 }
 
 /// Pure shaping of an optional string into a JSON value (Null if absent).
+#[cfg(test)]
 fn string_to_json(v: Option<String>) -> Value {
     v.map(Value::String).unwrap_or(Value::Null)
 }

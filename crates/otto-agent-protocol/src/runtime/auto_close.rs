@@ -29,9 +29,9 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use otto_core::agent_runtime::{
-    embedded_auto_close_hours, thread_idle_release_minutes, ProviderSessionStatus,
-    RuntimeSessionStatus, CHILD_THREAD_IDLE_RELEASE_MINUTES, EMBEDDED_THREAD_AUTO_CLOSE_KEY,
-    EMBEDDED_THREAD_SOURCES, THREAD_IDLE_RELEASE_KEY,
+    embedded_auto_close_hours, thread_idle_release_minutes, ProviderSessionStatus, RuntimeEvent,
+    RuntimeEventBody, RuntimeSessionStatus, CHILD_THREAD_IDLE_RELEASE_MINUTES,
+    EMBEDDED_THREAD_AUTO_CLOSE_KEY, EMBEDDED_THREAD_SOURCES, THREAD_IDLE_RELEASE_KEY,
 };
 use otto_core::{Id, Result};
 
@@ -197,13 +197,69 @@ impl AgentRuntime {
     /// and the session lock, so a prompt arriving now either lands first (and
     /// the thread stays) or finds it closed.
     async fn close_if_idle(&self, id: &Id, cutoff: DateTime<Utc>) -> Result<bool> {
+        let live = if let Some(entry) = self.inner.live.get(id) {
+            Arc::clone(entry.value())
+        } else {
+            let mut timers = self.inner.resume_timers.lock().await;
+            let load_lock = self.inner.loading.handle(id);
+            let _loading = load_lock.lock().await;
+            if let Some(entry) = self.inner.live.get(id) {
+                Arc::clone(entry.value())
+            } else {
+                let rec = self.inner.repo.get(id).await?;
+                if rec.closed
+                    || rec.session.status == RuntimeSessionStatus::Closed
+                    || rec.session.last_active_at >= cutoff
+                    || !rec.session.background_tasks.is_empty()
+                {
+                    return Ok(false);
+                }
+                let open = self
+                    .inner
+                    .repo
+                    .open_entities_for_recovery(std::slice::from_ref(id))
+                    .await?;
+                if open.is_empty() {
+                    // Cold close without hydrating, but with the same
+                    // sequenced `session.closed` a hot `close_locked` emits
+                    // (the Threads inbox drops the row on it). Its sequence
+                    // is the one the next load would hand out; reserving it
+                    // first keeps a later load from reusing it.
+                    let seq = rec.seq_reserved.max(rec.session.last_sequence) + 1;
+                    self.inner.repo.reserve_seq(id, seq).await?;
+                    self.inner.repo.set_closed(id).await?;
+                    if let Some(timer) = timers.remove(id) {
+                        timer.abort();
+                    }
+                    retire(&self.inner, &rec.session);
+                    let mut session = rec.session;
+                    super::usage_hook::resume_at::clear_resume_meta(&mut session);
+                    session.status = RuntimeSessionStatus::Closed;
+                    session.last_sequence = seq;
+                    let ev = Arc::new(RuntimeEvent {
+                        session_id: session.id.clone(),
+                        sequence: seq,
+                        ts: Utc::now(),
+                        body: RuntimeEventBody::SessionClosed,
+                    });
+                    self.inner.host.publish(&session, ev);
+                    return Ok(true);
+                }
+                drop(_loading);
+                drop(timers);
+                self.live(id).await?
+            }
+        };
         let closed = {
-            let live = self.live(id).await?;
             let _prompt = live.prompt_lock.lock().await;
+            let mut timers = self.inner.resume_timers.lock().await;
             let mut st = live.lock();
             if !idle_enough(&st, cutoff) {
                 false
             } else {
+                if let Some(timer) = timers.remove(id) {
+                    timer.abort();
+                }
                 close_locked(&self.inner, &live, &mut st);
                 true
             }

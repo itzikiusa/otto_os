@@ -914,7 +914,7 @@ impl Drop for SeedSeat {
 /// A handle on one local repository; every method spawns `git -C <path> …`.
 #[derive(Clone)]
 pub struct LocalGit {
-    repo_path: PathBuf,
+    pub(crate) repo_path: PathBuf,
     /// The git binary to spawn. Overridable so tests can point at a shim
     /// without touching the process `PATH`.
     git_bin: PathBuf,
@@ -2619,13 +2619,15 @@ impl LocalGit {
             DiffTarget::Worktree => run(stat("diff", &[])).await?,
             DiffTarget::Staged => run(stat("diff", &["--cached"])).await?,
             DiffTarget::Working => {
-                let (head_ok, head_out, head_err, code) =
-                    self.exec(&stat("diff", &["HEAD"]), None).await?;
+                let head_cmd = stat("diff", &["HEAD"]);
+                let (diff_res, unt_res) =
+                    tokio::join!(self.exec(&head_cmd, None), self.untracked(paths));
+                let (head_ok, head_out, head_err, code) = diff_res?;
                 note_renames(&head_err, &ri);
                 if !head_ok {
                     unborn_or_err(&head_err, &head_out, code)?;
                 }
-                untracked = self.untracked(paths).await?;
+                untracked = unt_res?;
                 if head_ok {
                     head_out
                 } else {
@@ -2646,13 +2648,15 @@ impl LocalGit {
                 run(stat("diff", &["--end-of-options", &range])).await?
             }
         };
-        let mut resp = crate::parse::parse_raw_numstat(&out);
+        let mut resp =
+            off_runtime(out.len(), move || crate::parse::parse_raw_numstat(&out)).await?;
         if ri.load(std::sync::atomic::Ordering::Relaxed) {
             resp.renames_incomplete = Some(true);
         }
         if !untracked.is_empty() {
             let root = self.repo_path.clone();
-            let extra = off_runtime(usize::MAX, move || {
+            let est = untracked.len().saturating_mul(4096);
+            let extra = off_runtime(est, move || {
                 crate::untracked::untracked_summary(&root, &untracked)
             })
             .await?;

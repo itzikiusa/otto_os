@@ -891,9 +891,31 @@ pub fn capped_view(
     caps: Option<&DiffCaps>,
     summary: bool,
 ) -> DiffResp {
+    let files = src.files.iter().filter(|f| keep(f));
+    build_capped_view(src, files, caps, summary)
+}
+
+/// Same as [`capped_view`], selecting by pre-indexed positions into
+/// `src.files` so single-file projections never clone hunks before judging caps.
+pub(crate) fn capped_view_indices(
+    src: &DiffResp,
+    indices: &[usize],
+    caps: Option<&DiffCaps>,
+    summary: bool,
+) -> DiffResp {
+    let files = indices.iter().filter_map(|&i| src.files.get(i));
+    build_capped_view(src, files, caps, summary)
+}
+
+fn build_capped_view<'a>(
+    src: &DiffResp,
+    files: impl Iterator<Item = &'a FileDiff>,
+    caps: Option<&DiffCaps>,
+    summary: bool,
+) -> DiffResp {
     let mut budget = Budget::new(caps);
     let mut out = DiffResp::default();
-    for f in src.files.iter().filter(|f| keep(f)) {
+    for f in files {
         let mut file = FileDiff {
             fingerprint: f.fingerprint.clone(),
             path: f.path.clone(),

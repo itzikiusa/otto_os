@@ -18,6 +18,8 @@ import { registerGridCacheHooks } from '../../lib/stores/db-result-budget.ts';
 
 /** Cap per row / cell so one blob can't dominate memory; text past it is not scanned. */
 export const SCAN_MAX = 65536;
+/** Hard byte ceiling for cached search + column scan strings per result (48 MiB). */
+export const MAX_SCAN_CACHE_BYTES = 48 * 1024 * 1024;
 /** Inactive tab derived grid caches are dropped after 30 s and rebuild lazily on focus/search. */
 export const GRID_CACHE_IDLE_MS = 30_000;
 
@@ -32,8 +34,9 @@ interface Entry {
   scan: string[] | null;
   scanDone: number;
   scanBytes: number;
+  scanCapped: boolean;
   /** Display text per column (null = SQL NULL); rows [0, done) built. */
-  cols: Map<number, { text: (string | null)[]; done: number; bytes: number }>;
+  cols: Map<number, { text: (string | null)[]; done: number; bytes: number; capped: boolean }>;
   filter: { key: string; view: ViewRow[] } | null;
   sort: { base: ViewRow[]; key: string; view: ViewRow[] } | null;
 }
@@ -44,10 +47,16 @@ const evictTimers = new Map<unknown[][], ReturnType<typeof setTimeout>>();
 function entry(rows: unknown[][]): Entry {
   let e = cache.get(rows);
   if (!e) {
-    e = { scan: null, scanDone: 0, scanBytes: 0, cols: new Map(), filter: null, sort: null };
+    e = { scan: null, scanDone: 0, scanBytes: 0, scanCapped: false, cols: new Map(), filter: null, sort: null };
     cache.set(rows, e);
   }
   return e;
+}
+
+function totalEntryBytes(e: Entry): number {
+  let bytes = e.scanBytes;
+  for (const c of e.cols.values()) bytes += c.bytes;
+  return bytes;
 }
 
 /** Estimated JS heap held by cached search/column/filter/sort views for `rows`. */
@@ -70,6 +79,7 @@ export function evictGridCache(rows: unknown[][]): void {
   e.scan = null;
   e.scanDone = 0;
   e.scanBytes = 0;
+  e.scanCapped = false;
   e.cols.clear();
   e.filter = null;
   e.sort = null;
@@ -118,57 +128,103 @@ function clipScan(s: string): string {
   return s.length > SCAN_MAX ? s.slice(0, SCAN_MAX) : s;
 }
 
-/** Build search text up to row `to` (exclusive); returns rows built so far. */
-function buildScan(rows: unknown[][], e: Entry, to: number, cell: CellText): number {
-  if (!e.scan) {
-    e.scan = new Array<string>(rows.length);
-    e.scanBytes = rows.length * 8;
-  }
+/** Build search text up to row `to` (exclusive), honoring `maxBytes`; returns rows built so far. */
+function buildScan(rows: unknown[][], e: Entry, to: number, cell: CellText, maxBytes = MAX_SCAN_CACHE_BYTES): number {
+  if (!e.scan) e.scan = [];
+  if (e.scanCapped) return e.scanDone;
   const scan = e.scan;
   let i = e.scanDone;
+  let total = totalEntryBytes(e);
   for (; i < to; i++) {
     const s = rowScanText(rows[i], cell);
-    scan[i] = s;
-    e.scanBytes += 16 + s.length * 2;
+    const added = 24 + s.length * 2;
+    if (total + added > maxBytes && i > 0) {
+      e.scanCapped = true;
+      break;
+    }
+    scan.push(s);
+    e.scanBytes += added;
+    total += added;
   }
   e.scanDone = i;
   return i;
 }
 
-function colSlot(rows: unknown[][], e: Entry, ci: number): { text: (string | null)[]; done: number; bytes: number } {
+function colSlot(rows: unknown[][], e: Entry, ci: number): { text: (string | null)[]; done: number; bytes: number; capped: boolean } {
   let c = e.cols.get(ci);
   if (!c) {
-    c = { text: new Array<string | null>(rows.length), done: 0, bytes: rows.length * 8 };
+    c = { text: [], done: 0, bytes: 0, capped: false };
     e.cols.set(ci, c);
   }
   return c;
 }
 
-function buildCol(rows: unknown[][], c: { text: (string | null)[]; done: number; bytes: number }, ci: number, to: number, cell: CellText): void {
+function buildCol(
+  rows: unknown[][],
+  e: Entry,
+  c: { text: (string | null)[]; done: number; bytes: number; capped: boolean },
+  ci: number,
+  to: number,
+  cell: CellText,
+  maxBytes = MAX_SCAN_CACHE_BYTES,
+): void {
+  if (c.capped) return;
   const text = c.text;
   let i = c.done;
+  let total = totalEntryBytes(e);
   for (; i < to; i++) {
     const v = rows[i][ci];
     const s = v === null || v === undefined ? null : clipScan(cell(v));
-    text[i] = s;
-    if (s !== null) c.bytes += 16 + s.length * 2;
+    const added = 8 + (s !== null ? 16 + s.length * 2 : 0);
+    if (total + added > maxBytes && i > 0) {
+      c.capped = true;
+      break;
+    }
+    text.push(s);
+    c.bytes += added;
+    total += added;
   }
   c.done = i;
 }
 
-/** The complete search text for `rows` (finishes what idle slices left). */
-export function scanFor(rows: unknown[][], cell: CellText): string[] {
+/** Read or populate search text for row `idx` within byte budget (streams when capped). */
+export function scanRowAt(rows: unknown[][], idx: number, cell: CellText, maxBytes = MAX_SCAN_CACHE_BYTES): string {
+  const e = entry(rows);
+  if (e.scan && idx < e.scanDone) return e.scan[idx];
+  if (!e.scanCapped && idx === e.scanDone && totalEntryBytes(e) < maxBytes) {
+    buildScan(rows, e, idx + 1, cell, maxBytes);
+    if (e.scan && idx < e.scanDone) return e.scan[idx];
+  }
+  return rowScanText(rows[idx], cell);
+}
+
+/** Read or populate column display text for row `idx` within byte budget (streams when capped). */
+export function colCellAt(rows: unknown[][], ci: number, idx: number, cell: CellText, maxBytes = MAX_SCAN_CACHE_BYTES): string | null {
+  const e = entry(rows);
+  const c = colSlot(rows, e, ci);
+  if (idx < c.done) return c.text[idx];
+  if (!c.capped && idx === c.done && totalEntryBytes(e) < maxBytes) {
+    buildCol(rows, e, c, ci, idx + 1, cell, maxBytes);
+    if (idx < c.done) return c.text[idx];
+  }
+  const v = rows[idx][ci];
+  return v === null || v === undefined ? null : clipScan(cell(v));
+}
+
+/** The complete search text for `rows` (up to `maxBytes`; tail accessed via `scanRowAt`). */
+export function scanFor(rows: unknown[][], cell: CellText, maxBytes = MAX_SCAN_CACHE_BYTES): string[] {
   cancelGridCacheEvict(rows);
   const e = entry(rows);
-  if (e.scanDone < rows.length || !e.scan) buildScan(rows, e, rows.length, cell);
+  if ((e.scanDone < rows.length && !e.scanCapped) || !e.scan) buildScan(rows, e, rows.length, cell, maxBytes);
   return e.scan as string[];
 }
 
-/** The complete display text of column `ci` for `rows`. */
-export function colScanFor(rows: unknown[][], ci: number, cell: CellText): (string | null)[] {
+/** The complete display text of column `ci` for `rows` (up to `maxBytes`). */
+export function colScanFor(rows: unknown[][], ci: number, cell: CellText, maxBytes = MAX_SCAN_CACHE_BYTES): (string | null)[] {
   cancelGridCacheEvict(rows);
-  const c = colSlot(rows, entry(rows), ci);
-  if (c.done < rows.length) buildCol(rows, c, ci, rows.length, cell);
+  const e = entry(rows);
+  const c = colSlot(rows, e, ci);
+  if (c.done < rows.length && !c.capped) buildCol(rows, e, c, ci, rows.length, cell, maxBytes);
   return c.text;
 }
 
@@ -182,6 +238,8 @@ export function scanProgress(rows: unknown[][], ci?: number): number {
 export interface PrebuildOptions {
   /** Main-thread budget per slice (ms). */
   sliceMs?: number;
+  /** Maximum cached bytes for this result's scan + column caches. */
+  maxBytes?: number;
   /** Schedules the next slice; returns a canceller. Default: idle callback,
    *  else a 16 ms timer (WebKit has no requestIdleCallback). */
   schedule?: (fn: () => void) => () => void;
@@ -213,6 +271,7 @@ export function prebuild(
 ): () => void {
   cancelGridCacheEvict(rows);
   const sliceMs = opts.sliceMs ?? 8;
+  const maxBytes = opts.maxBytes ?? MAX_SCAN_CACHE_BYTES;
   const schedule = opts.schedule ?? defaultSchedule;
   const now = opts.now ?? (() => performance.now());
   const CHUNK = 256;
@@ -224,18 +283,61 @@ export function prebuild(
     const e = entry(rows);
     const t0 = now();
     if (target === 'search') {
-      while (e.scanDone < rows.length && now() - t0 < sliceMs) {
-        buildScan(rows, e, Math.min(rows.length, e.scanDone + CHUNK), cell);
+      while (e.scanDone < rows.length && !e.scanCapped && now() - t0 < sliceMs) {
+        buildScan(rows, e, Math.min(rows.length, e.scanDone + CHUNK), cell, maxBytes);
       }
-      if (e.scanDone >= rows.length) return;
+      if (e.scanDone >= rows.length || e.scanCapped) return;
     } else {
       const c = colSlot(rows, e, target);
-      while (c.done < rows.length && now() - t0 < sliceMs) {
-        buildCol(rows, c, target, Math.min(rows.length, c.done + CHUNK), cell);
+      while (c.done < rows.length && !c.capped && now() - t0 < sliceMs) {
+        buildCol(rows, e, c, target, Math.min(rows.length, c.done + CHUNK), cell, maxBytes);
       }
-      if (c.done >= rows.length) return;
+      if (c.done >= rows.length || c.capped) return;
     }
     cancel = schedule(step);
+  };
+  cancel = schedule(step);
+  return () => {
+    stopped = true;
+    cancel?.();
+    cancel = null;
+  };
+}
+
+/** Interruptibly filter `rows` across timed slices so large results never stall the UI thread. */
+export function filterRowsChunked(
+  rows: unknown[][],
+  matchRow: (row: unknown[], idx: number) => boolean,
+  onDone: (view: ViewRow[]) => void,
+  opts: PrebuildOptions & { onProgress?: (done: number, total: number) => void } = {},
+): () => void {
+  cancelGridCacheEvict(rows);
+  const sliceMs = opts.sliceMs ?? 8;
+  const schedule = opts.schedule ?? ((fn: () => void) => { const t = setTimeout(fn, 0); return () => clearTimeout(t); });
+  const now = opts.now ?? (() => performance.now());
+  const out: ViewRow[] = [];
+  let idx = 0;
+  let stopped = false;
+  let cancel: (() => void) | null = null;
+
+  const step = (): void => {
+    cancel = null;
+    if (stopped) return;
+    const t0 = now();
+    const n = rows.length;
+    while (idx < n) {
+      const end = Math.min(n, idx + 256);
+      for (; idx < end; idx++) {
+        const row = rows[idx];
+        if (matchRow(row, idx)) out.push({ row, idx });
+      }
+      if (idx < n && now() - t0 >= sliceMs) {
+        opts.onProgress?.(idx, n);
+        cancel = schedule(step);
+        return;
+      }
+    }
+    onDone(out);
   };
   cancel = schedule(step);
   return () => {
@@ -252,6 +354,7 @@ export function dropScan(rows: unknown[][]): void {
   e.scan = null;
   e.scanDone = 0;
   e.scanBytes = 0;
+  e.scanCapped = false;
 }
 
 /** Free every column's text of `rows` except `keep` (filters cleared). */

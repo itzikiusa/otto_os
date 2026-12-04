@@ -1,6 +1,6 @@
 // Pure side-effect preflight classifier for Workflow graphs. Identifies
-// outward/mutating steps (product_publish, git_pr, post_review_comments,
-// http_request, prod db_query, channel_notify — including loop inner steps) for canvas badges and the
+// outward/mutating steps (live product_publish, git_pr, post_review_comments,
+// http_request / api_run, prod db_query, channel_notify — including loop inner steps) for canvas badges and the
 // RunInputPanel "What this run will touch" summary.
 import type { Connection, WorkflowGraph, WorkflowNode } from '../../lib/api/types';
 
@@ -43,6 +43,8 @@ function classifyStep(
 ): NodeSideEffect | null {
   switch (kind) {
     case 'product_publish':
+      // dry_run defaults on (ProductPublish.svelte): a preview publishes nothing.
+      if (params?.dry_run !== false) return null;
       return {
         nodeId,
         nodeName,
@@ -72,7 +74,7 @@ function classifyStep(
     case 'channel_notify': {
       const ch = strParam(params, 'channel');
       const target = strParam(params, 'chat_id') || strParam(params, 'target');
-      const where = ch ? `${ch}${target ? ` (${target})` : ''}` : 'Slack / Telegram';
+      const where = ch ? `${ch}${target ? ` (${target})` : ''}` : 'every enabled channel (Slack and Telegram)';
       return {
         nodeId,
         nodeName,
@@ -82,7 +84,8 @@ function classifyStep(
         danger: false,
       };
     }
-    case 'http_request': {
+    case 'http_request':
+    case 'api_run': {
       const method = (strParam(params, 'method') || 'GET').toUpperCase();
       const host = urlHost(strParam(params, 'url'));
       const danger = MUTATING_HTTP.has(method);

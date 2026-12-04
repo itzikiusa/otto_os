@@ -2,6 +2,7 @@
 
 use std::net::IpAddr;
 use std::str::FromStr;
+use std::time::Duration;
 
 use futures_util::stream::{self, StreamExt};
 use hyper::Method;
@@ -14,15 +15,17 @@ use crate::types::{
     StackActionResp,
 };
 
-use super::logs::decode_docker_log_stream;
+use super::logs::TailLogCollector;
 use super::parse::{
-    build_compose_stacks, parse_container_detail, parse_container_stats, parse_container_summary,
+    build_compose_stacks, decode_containers_array, parse_container_detail, parse_container_stats,
     short_id, str_field,
 };
+use super::resources::invalidate_usage_cache;
 use super::transport::{
     check_status, encode_query_component, DEFAULT_TIMEOUT, MAX_JSON_BODY, MAX_LOGS_BODY,
+    MAX_LOGS_SCAN_BYTES,
 };
-use super::{DockerClient, API_PREFIX};
+use super::{invalidate_info_cache, DockerClient, API_PREFIX};
 
 const MAX_PORTS: usize = 64;
 const MAX_VOLUMES: usize = 64;
@@ -41,11 +44,18 @@ impl DockerClient {
             "{API_PREFIX}/containers/json?all={}",
             if all { "true" } else { "false" }
         );
-        let raw: Vec<Value> = self.get_json(&path, true, DEFAULT_TIMEOUT).await?;
-        let mut containers = Vec::with_capacity(raw.len());
-        for item in &raw {
-            containers.push(parse_container_summary(item));
-        }
+        let resp = self
+            .request(
+                Method::GET,
+                &path,
+                None,
+                true,
+                DEFAULT_TIMEOUT,
+                MAX_JSON_BODY,
+            )
+            .await?;
+        check_status(&resp)?;
+        let (mut containers, truncated) = decode_containers_array(&resp.body, resp.truncated)?;
         // Running first, then newest created first.
         containers.sort_by(|a, b| {
             let a_run = a.state == "running";
@@ -57,7 +67,11 @@ impl DockerClient {
         });
 
         let stacks = build_compose_stacks(&containers);
-        Ok(ContainersListResp { containers, stacks })
+        Ok(ContainersListResp {
+            containers,
+            stacks,
+            truncated,
+        })
     }
 
     /// Inspect one container (`GET /containers/{id}`).
@@ -66,13 +80,25 @@ impl DockerClient {
         id: &str,
         reveal_secrets: bool,
     ) -> Result<ContainerDetail> {
+        self.inspect_container_with_secret_key(id, reveal_secrets, None)
+            .await
+    }
+
+    /// Inspect one container, revealing either all secret env values (`reveal_all`)
+    /// or only a single requested secret key (`reveal_key`).
+    pub async fn inspect_container_with_secret_key(
+        &self,
+        id: &str,
+        reveal_all: bool,
+        reveal_key: Option<&str>,
+    ) -> Result<ContainerDetail> {
         validate_id("container id", id)?;
         let path = format!(
             "{API_PREFIX}/containers/{}/json",
             encode_query_component(id)
         );
         let v: Value = self.get_json(&path, true, DEFAULT_TIMEOUT).await?;
-        Ok(parse_container_detail(&v, reveal_secrets))
+        Ok(parse_container_detail(&v, reveal_all, reveal_key))
     }
 
     /// Create and start a container (`POST /containers/run`).
@@ -170,6 +196,8 @@ impl DockerClient {
             return Err(start_err);
         }
 
+        invalidate_usage_cache(&self.socket_path);
+        invalidate_info_cache(&self.socket_path);
         Ok(RunContainerResp {
             short_id: short_id(&id),
             id,
@@ -193,19 +221,51 @@ impl DockerClient {
             path.push('?');
             path.push_str(q);
         }
-        let resp = self
-            .request(
-                Method::POST,
-                &path,
-                None,
-                false,
-                DEFAULT_TIMEOUT,
-                MAX_JSON_BODY,
-            )
-            .await?;
+        let req_timeout = action_request_timeout(action, query);
+        let resp = match self
+            .request(Method::POST, &path, None, false, req_timeout, MAX_JSON_BODY)
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err)
+                if is_timeout_error(&err) && matches!(action, "stop" | "start" | "restart") =>
+            {
+                invalidate_info_cache(&self.socket_path);
+                if let Ok(detail) = self.inspect_container(id, false).await {
+                    if action == "stop" && !detail.running {
+                        return Ok(ContainerActionResp {
+                            ok: true,
+                            id: id.to_string(),
+                            action: action.to_string(),
+                            message: Some(
+                                "container stopped (confirmed after request timeout)".into(),
+                            ),
+                        });
+                    }
+                    if action == "start" && detail.running {
+                        return Ok(ContainerActionResp {
+                            ok: true,
+                            id: id.to_string(),
+                            action: action.to_string(),
+                            message: Some(
+                                "container running (confirmed after request timeout)".into(),
+                            ),
+                        });
+                    }
+                    return Err(Error::Upstream(format!(
+                        "Docker `{action}` timed out after {}s; container is currently {}",
+                        req_timeout.as_secs(),
+                        detail.state
+                    )));
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
         // Docker returns 304 Not Modified when starting an already-running or
         // stopping an already-stopped container; treat that as idempotent OK.
         if resp.status == 304 {
+            invalidate_info_cache(&self.socket_path);
             return Ok(ContainerActionResp {
                 ok: true,
                 id: id.to_string(),
@@ -214,6 +274,7 @@ impl DockerClient {
             });
         }
         check_status(&resp)?;
+        invalidate_info_cache(&self.socket_path);
         Ok(ContainerActionResp {
             ok: true,
             id: id.to_string(),
@@ -247,6 +308,8 @@ impl DockerClient {
             )
             .await?;
         check_status(&resp)?;
+        invalidate_usage_cache(&self.socket_path);
+        invalidate_info_cache(&self.socket_path);
         Ok(ContainerActionResp {
             ok: true,
             id: id.to_string(),
@@ -366,28 +429,27 @@ impl DockerClient {
             }
             path.push_str(&format!("&since={ts}"));
         }
-        let resp = self
-            .request(
+        let mut collector = TailLogCollector::new(timestamps, capped_tail as usize, MAX_LOGS_BODY);
+        let eof_reached = self
+            .stream_bytes(
                 Method::GET,
                 &path,
-                None,
                 true,
                 DEFAULT_TIMEOUT,
-                MAX_LOGS_BODY,
+                MAX_LOGS_SCAN_BYTES,
+                |chunk| {
+                    collector.push_chunk(chunk);
+                    Ok(())
+                },
             )
             .await?;
-        check_status(&resp)?;
-        let mut lines = decode_docker_log_stream(&resp.body, timestamps);
-        let mut truncated = resp.truncated;
-        if since.is_some() && lines.len() > capped_tail as usize {
-            let excess = lines.len() - capped_tail as usize;
-            lines.drain(..excess);
-            truncated = true;
-        }
+        let collected = collector.finish(eof_reached);
         Ok(ContainerLogsResp {
             container_id: id.to_string(),
-            lines,
-            truncated,
+            lines: collected.lines,
+            truncated: collected.truncated,
+            next_since: collected.next_since,
+            boundary_unknown: collected.boundary_unknown,
         })
     }
 
@@ -401,6 +463,27 @@ impl DockerClient {
         let v: Value = self.get_json(&path, true, DEFAULT_TIMEOUT).await?;
         Ok(parse_container_stats(id, &v))
     }
+}
+
+/// Derive a safe request deadline from the accepted Docker stop/restart grace period (`t=...`).
+pub(super) fn action_request_timeout(action: &str, query: Option<&str>) -> Duration {
+    let grace_secs = query
+        .and_then(|q| {
+            q.split('&')
+                .find_map(|pair| pair.strip_prefix("t=").and_then(|v| v.parse::<u64>().ok()))
+        })
+        .map(|s| s.min(300));
+    match (action, grace_secs) {
+        ("stop", Some(g)) => Duration::from_secs(g.saturating_add(15)).max(DEFAULT_TIMEOUT),
+        ("restart", Some(g)) => Duration::from_secs(g.saturating_add(30)).max(DEFAULT_TIMEOUT),
+        ("stop", None) => Duration::from_secs(25),
+        ("restart", None) => Duration::from_secs(40),
+        _ => DEFAULT_TIMEOUT,
+    }
+}
+
+fn is_timeout_error(err: &Error) -> bool {
+    matches!(err, Error::Upstream(msg) if msg.contains("timed out"))
 }
 
 fn build_create_payload(req: &RunContainerReq) -> Result<Value> {

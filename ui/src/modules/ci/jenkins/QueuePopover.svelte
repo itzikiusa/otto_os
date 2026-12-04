@@ -9,58 +9,105 @@
   import { ui } from '../../../lib/stores/ui.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
-  import type { JenkinsStatus } from '../../../lib/api/types';
+  import type { JenkinsStatusExt } from '../../../lib/api/types';
+  import { computePopoverPlacement } from './jenkinsModel';
   import { plural } from '../../../lib/plural';
 
   interface Props {
-    status: JenkinsStatus | null;
+    status: JenkinsStatusExt | null;
+    loading?: boolean;
     error?: string;
     onretry?: () => void;
+    onmorequeue?: () => void;
+    onmoreagents?: () => void;
+    loadingMore?: boolean;
     anchor: HTMLElement;
     onclose: () => void;
   }
-  let { status, error = '', onretry, anchor, onclose }: Props = $props();
+  let {
+    status,
+    loading = false,
+    error = '',
+    onretry,
+    onmorequeue,
+    onmoreagents,
+    loadingMore = false,
+    anchor,
+    onclose,
+  }: Props = $props();
 
   const W = 340;
   let el = $state<HTMLDivElement | null>(null);
   let x = $state(8);
   let y = $state(8);
   let maxH = $state(320);
+
+  function updatePlacement(): void {
+    const r = anchor.getBoundingClientRect();
+    const placed = computePopoverPlacement(
+      { left: r.left, top: r.top, bottom: r.bottom },
+      { width: window.innerWidth, height: window.innerHeight },
+      el?.offsetHeight ?? 0,
+      W,
+    );
+    x = placed.x;
+    y = placed.y;
+    maxH = placed.maxH;
+  }
+
   $effect(() => {
     void status;
     void error;
-    const r = anchor.getBoundingClientRect();
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    const w = Math.min(W, vw - 16);
-    x = Math.max(8, Math.min(r.left, vw - w - 8));
-    maxH = Math.max(160, Math.min(480, vh - 16));
-    requestAnimationFrame(() => {
-      const h = el?.offsetHeight ?? 0;
-      // Above the strip when it fits, else below it, else clamped at the top.
-      const above = r.top - h - 6;
-      y = above >= 8 ? above : Math.max(8, Math.min(r.bottom + 6, vh - h - 8));
-    });
+    void loading;
+    const node = el;
+    let raf = 0;
+    const schedule = () => {
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        updatePlacement();
+      });
+    };
+    updatePlacement();
+    schedule();
+    window.addEventListener('resize', schedule);
+    window.addEventListener('scroll', schedule, true);
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(schedule) : null;
+    ro?.observe(anchor);
+    if (node) ro?.observe(node);
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      window.removeEventListener('resize', schedule);
+      window.removeEventListener('scroll', schedule, true);
+      ro?.disconnect();
+    };
   });
   $effect(() => {
     untrack(() => ui.pushModal());
     return () => untrack(() => ui.popModal());
   });
-  const online = $derived(status ? status.agents.agents.filter((a) => !a.offline).length : 0);
+  const detailsReady = $derived(!!status && !status.summary_only);
+  const queueTotal = $derived(status ? (status.queue_count ?? status.queue.length) : 0);
+  const agentsTotal = $derived(status ? (status.agents_total ?? status.agents.agents.length) : 0);
+  const online = $derived(status ? (status.agents_online ?? status.agents.agents.filter((a) => !a.offline).length) : 0);
 </script>
 
 <button type="button" class="pop-backdrop" aria-label="Close" onclick={onclose}></button>
 <div class="pop" role="dialog" aria-modal="true" aria-label="Queue and agents" use:dialogFocus={onclose} bind:this={el} style="left: {x}px; top: {y}px; max-height: {maxH}px;" data-testid="jk-queue-popover">
   <header class="pop-head">
-    <h2>{status ? `Queue ${status.queue.length}` : 'Queue and agents'}</h2>
+    <h2>{status ? `Queue ${queueTotal}` : 'Queue and agents'}</h2>
     <button type="button" class="icon-btn" aria-label="Close" title="Close" onclick={onclose}><Icon name="x" size={14} /></button>
   </header>
   {#if error}
     <div class="pop-err">
-      <LoadState variant="compact" what="queue and agents" {error} empty={!status} {onretry} />
+      <LoadState variant="compact" what="queue and agents" {error} empty={!detailsReady} {onretry} />
     </div>
   {/if}
-  {#if status}
+  {#if loading && !detailsReady}
+    <div class="pop-err">
+      <LoadState variant="compact" what="queue and agents" loading empty rows={3} />
+    </div>
+  {:else if detailsReady && status}
     {#if status.queue.length === 0}
       <p class="none">Nothing is waiting.</p>
     {:else}
@@ -72,8 +119,13 @@
           </li>
         {/each}
       </ul>
+      {#if status.queue_has_more && onmorequeue}
+        <button type="button" class="btn link small more-btn" disabled={loadingMore} onclick={onmorequeue}>
+          {loadingMore ? 'Loading more queue items…' : `Load more queue items (${status.queue.length} of ${queueTotal})`}
+        </button>
+      {/if}
     {/if}
-    <h2 class="sub">Agents {online}/{status.agents.agents.length} online · {status.agents.busy_executors}/{status.agents.total_executors} executors busy</h2>
+    <h2 class="sub">Agents {online}/{agentsTotal} online · {status.agents.busy_executors}/{status.agents.total_executors} executors busy</h2>
     <ul>
       {#each status.agents.agents as a (a.name)}
         <li>
@@ -84,6 +136,11 @@
         </li>
       {/each}
     </ul>
+    {#if status.agents_has_more && onmoreagents}
+      <button type="button" class="btn link small more-btn" disabled={loadingMore} onclick={onmoreagents}>
+        {loadingMore ? 'Loading more agents…' : `Load more agents (${status.agents.agents.length} of ${agentsTotal})`}
+      </button>
+    {/if}
   {/if}
 </div>
 
@@ -152,5 +209,9 @@
   }
   .why.bad {
     color: var(--danger);
+  }
+  .more-btn {
+    margin-top: 4px;
+    padding-inline: 0;
   }
 </style>

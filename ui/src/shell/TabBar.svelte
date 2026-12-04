@@ -17,7 +17,8 @@
   import { router } from '../lib/router.svelte';
   import { sidePane } from '../lib/stores/sidePane.svelte';
   import { embedChrome } from '../lib/stores/embedChrome.svelte';
-  import { isEmbedded } from '../lib/desktop';
+  import { isEmbedded, isPopout } from '../lib/desktop';
+  import { rightPanel } from '../lib/stores/rightPanel.svelte';
   import PaneControls from '../lib/components/PaneControls.svelte';
   import { ctxMenu } from '../lib/contextmenu.svelte';
   import { layout, presetItems } from '../lib/stores/splitLayout.svelte';
@@ -419,6 +420,9 @@
   // PageHeader is elsewhere — the shell bar steps aside, the Side panel button
   // ends the row and the agent-driving strip sits under it.
   const tabletRow = $derived(!viewport.isDesktop && !isTauri && !isEmbedded);
+  const showSideToggle = $derived(
+    (!isEmbedded && (viewport.isDesktop || isPopout || !isTauri)) || (isEmbedded && rightPanel.session),
+  );
   $effect(() => (barEl && tabletRow ? uiControl.claimBar(barEl) : undefined));
   const hostsBar = $derived(!!barEl && uiControl.barOwner === barEl);
   /** Tiled → the free layout: the tiles in their current order as an equal grid. */
@@ -605,7 +609,7 @@
     <Icon name="plus" size={13} />
   </button>
   {#if hostsPane}<PaneControls />{:else if hostsPrimaryPane}<PaneControls pane="primary" />{/if}
-  {#if tabletRow}<HeaderChrome part="trail" />{/if}
+  {#if showSideToggle}<HeaderChrome part="trail" />{/if}
 </div>
 {#if hostsBar}<AgentDrivingBar />{/if}
 

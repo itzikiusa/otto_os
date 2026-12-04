@@ -467,3 +467,30 @@ export function groupItems(
   for (const g of groups) (g.items.some(isConnected) ? active : rest).push(g);
   return [...active, ...rest];
 }
+
+/** Resolve the active search match by connection ID so reordering never silently shifts selection. */
+export function resolveActiveSearchItem<T extends { id: string }>(
+  items: readonly T[],
+  activeId: string | null,
+): T | null {
+  if (items.length === 0) return null;
+  if (activeId) {
+    const hit = items.find((item) => item.id === activeId);
+    if (hit) return hit;
+  }
+  return items[0];
+}
+
+/** Step keyboard selection to the next/previous item ID in `items`. */
+export function stepSearchSelection<T extends { id: string }>(
+  items: readonly T[],
+  activeId: string | null,
+  delta: 1 | -1,
+): string | null {
+  if (items.length === 0) return null;
+  const active = resolveActiveSearchItem(items, activeId);
+  const curIdx = active ? items.findIndex((item) => item.id === active.id) : 0;
+  const baseIdx = curIdx >= 0 ? curIdx : 0;
+  const nextIdx = (baseIdx + delta + items.length) % items.length;
+  return items[nextIdx]?.id ?? null;
+}

@@ -33,9 +33,16 @@
     if (!rail && untrack(() => modules.some((m) => m.id === id))) navUsage.revealMore();
   });
 
+  const railStatus = $derived(
+    moreBadge?.tone === 'needs'
+      ? `, ${moreBadge.count} needing attention`
+      : moreBadge?.tone === 'working'
+        ? `, ${moreBadge.count} running`
+        : '',
+  );
   const label = $derived(
     rail
-      ? `More modules (${modules.length})`
+      ? `More modules (${modules.length}${railStatus})`
       : open
         ? 'Show fewer modules'
         : `Show ${modules.length} more modules`,

@@ -37,6 +37,27 @@ test.beforeEach(async ({ page }, info) => {
   base = c.base;
   wsId = await seedWorkspace(ctx, base);
 
+  // Keep the Reader spec deterministic on hosts that have Chrome installed:
+  // otherwise a web client opens the first URL in Live mode instead of Reader.
+  await page.route('**/api/v1/browser/live/status', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        platform_supported: false,
+        ready: false,
+        selected_build: null,
+        download_supported: false,
+        install_allowed: false,
+        builds: [],
+        settings: { build: 'chrome', headed: false, downloads: 'quarantine', allow_local: true },
+        install: null,
+        processes: 0,
+        sessions: 0,
+      }),
+    }),
+  );
+
   // Mock the reader-mode page fetch: the frontend's GET .../browser/page?url=…
   // is answered here, in the browser context, before it ever reaches the
   // daemon — see the file header for why.
@@ -158,7 +179,8 @@ test('save to vault writes a note without re-fetching the page', async ({ page }
   const vaultSaveReq = page.waitForRequest(
     (req) => req.url().includes('/vault-save') && req.method() === 'POST',
   );
-  await page.getByTitle('Save to vault').click();
+  await page.getByRole('button', { name: 'More browser tools' }).click();
+  await page.getByRole('menuitem', { name: 'Save to vault' }).click();
   const choice = page.getByRole('menuitem', { name: vaultName });
   const chooser = await Promise.race([
     vaultSaveReq.then(() => false),

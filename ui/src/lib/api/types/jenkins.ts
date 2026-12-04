@@ -325,3 +325,81 @@ export interface JenkinsDiagnoseContext {
   /** Secrets the redaction replaced. */
   redacted: number;
 }
+
+// Console read shapes behind the additive query params (`paged`, `summary`,
+// `mode=header|live|stages|tests|extras`, `include_causes`, `probe_only`, …)
+// on the `/jenkins/controllers/{id}/*` routes (modules/ci/jenkins/jenkinsExtApi.ts).
+
+export interface JenkinsJobExt extends JenkinsJob {
+  children?: JenkinsJobExt[];
+  children_has_more?: boolean;
+  children_next_offset?: number;
+}
+
+export interface JenkinsJobPage {
+  jobs: JenkinsJobExt[];
+  has_more: boolean;
+  next_offset?: number;
+}
+
+export interface JenkinsStatusExt extends JenkinsStatus {
+  summary_only?: boolean;
+  queue_count?: number;
+  agents_online?: number;
+  agents_total?: number;
+  queue_has_more?: boolean;
+  agents_has_more?: boolean;
+}
+
+export interface JenkinsBuildCauseInfo {
+  short_description: string;
+  class?: string;
+  original_number?: number;
+}
+
+export interface JenkinsBuildCauses {
+  number: number;
+  building: boolean;
+  causes: JenkinsBuildCauseInfo[];
+}
+
+export interface JenkinsJobViewExt extends JenkinsJobView {
+  can_build_error?: string;
+  build_causes?: JenkinsBuildCauses[];
+}
+
+export interface JenkinsTestSummaryExt extends JenkinsTestSummary {
+  failures_loaded?: boolean;
+  next_suite_offset?: number;
+  truncated?: boolean;
+}
+
+export interface JenkinsBuildDetailExt extends JenkinsBuildDetail {
+  extras_loaded?: boolean;
+}
+
+export interface JenkinsBuildViewExt extends Omit<JenkinsBuildView, 'detail' | 'tests'> {
+  detail: JenkinsBuildDetailExt;
+  tests?: JenkinsTestSummaryExt | null;
+}
+
+export interface JenkinsLogExt extends JenkinsLog {
+  omitted_bytes?: number;
+}
+
+export interface JenkinsStageLogExt extends JenkinsStageLog {
+  next_offset?: number;
+  truncated?: boolean;
+  incremental?: boolean;
+  omitted_bytes?: number;
+}
+
+export interface JenkinsBuildExtrasResp {
+  changes: JenkinsBuildDetail['changes'];
+  artifacts: JenkinsBuildDetail['artifacts'];
+}
+
+/** POST /jenkins/controllers/{id}/rebuild → 200; `queue_id` when Jenkins named the queue item. */
+export interface JenkinsRebuildResp {
+  queue_id?: number;
+}

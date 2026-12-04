@@ -69,9 +69,13 @@ python3 <skill-dir>/scripts/collect_insights.py --period week --offset 1
 python3 -c "from datetime import datetime; print(round(datetime.now().astimezone().utcoffset().total_seconds()/3600))"
 ```
 
-Parse the first command's JSON. If it has an `"error"` key, tell the user (e.g. "no
-sessions in that period for any provider") and stop. The second command gives
-`LOCAL_UTC_OFFSET` (whole hours east of UTC, e.g. 2 or -5) — the default for the Time-of-Day chart.
+Parse the first command's JSON. If the command fails or returns an `error` key, report the
+collection failure and leave the pending completion manifest in place for retry. Only an explicit
+`"no_activity": true` from a successful command means all collectors completed and found zero
+sessions. In that case, if the run prompt asked for a completion manifest, write
+`{"run_id": "<run_id>", "complete": true, "no_activity": true}` atomically via temp file + rename
+before stopping. The second command gives `LOCAL_UTC_OFFSET` (whole hours east of UTC, e.g. 2 or -5),
+the default for the Time-of-Day chart.
 
 The JSON shape:
 - `period` — kind/start/end/label.
@@ -219,9 +223,10 @@ Then write **three** artifacts to the history dir (paths are in the `history` bl
    CAP ≤ 10 sentences — no more.** It MUST include this period's **Action Plan items** (the
    set you carry forward). This tiny file — not the HTML — is what the next run reads.
 
-Finally, **update `index.json`'s `action_ledger`** (at `history.index_path`): append new
-action items (id, opened-period, target metric, target value, status `open`), and flip any
-prior item to `improved`/`closed` when its target metric moved, recording the latest value.
+Finally, **update `index.json`'s `action_ledger`** (at `history.index_path`): re-read `index.json` just before writing, append new
+action items (id, opened-period, target metric, target value, status `open`), flip any
+prior item to `improved`/`closed` when its target metric moved, recording the latest value,
+and write the updated JSON via a unique temp file + atomic `os.replace` so concurrent period runs never overwrite each other's `series` row.
 The numeric `series` row was already appended by the collector.
 
 ### Step 6 — Report to the user

@@ -12,17 +12,18 @@
   import LoadState from '../../../lib/components/LoadState.svelte';
   import PageBody from '../../../lib/components/PageBody.svelte';
   import PageHeader from '../../../lib/components/PageHeader.svelte';
-  import { api, ApiError } from '../../../lib/api/client';
+  import { api, ApiError, baseUrl } from '../../../lib/api/client';
   import { events } from '../../../lib/events.svelte';
   import { copyWithToast } from '../../../lib/clipboard';
   import type { MenuItem } from '../../../lib/contextmenu.svelte';
   import { downloadBlob } from '../../../lib/downloadBlob';
+  import { toastError } from '../../../lib/toastError';
   import { loadErrorText } from '../../../lib/loadError';
   import { loadIdeRuntimeSessionPort, type RuntimeSessionPort } from '../../../lib/runtimeThreadPort';
   import { now as clockNow, nowMinute } from '../../../lib/stores/now.svelte';
   import { elapsed } from '../../../lib/statusWords';
   import { viewport } from '../../../lib/stores/viewport.svelte';
-  import type { NodeRunState, Workflow, WorkflowGraph, WorkflowRun, WorkflowVersion } from '../../../lib/api/types';
+  import type { NodeRunState, RuntimeSession, Workflow, WorkflowGraph, WorkflowRun, WorkflowVersion } from '../../../lib/api/types';
   import { runDeepLink } from '../runRoute';
   import { RunSync } from '../runSync.svelte';
   import { graphCriteria } from '../goal/goalCheck';
@@ -51,7 +52,7 @@
     /** "Run again…": the start form, pre-filled from this run's input. */
     onrunagain?: (run: WorkflowRun) => void;
   }
-  let { workspaceId, workflowId, runId, nodeId = null, childId = null, onselect, onback, onopenworkflow, onrunagain }: Props = $props();
+  let { workspaceId, runId, nodeId = null, childId = null, onselect, onback, onopenworkflow, onrunagain }: Props = $props();
 
   const sync = new RunSync();
   sync.track();
@@ -59,6 +60,9 @@
   let graph = $state<WorkflowGraph>({ nodes: [], edges: [] });
   let workflowName = $state('');
   let fellBackToCurrentDef = $state(false);
+  let defUnavailable = $state(false);
+  let defError = $state<string | null>(null);
+  let defRetrying = $state(false);
   let loading = $state(true);
   let error = $state<string | null>(null);
   let missing = $state(false);
@@ -84,11 +88,65 @@
     };
   });
 
+  // The run's pinned version (one read), else today's definition.
+  async function fetchDefinition(
+    wfId: string,
+    version: number | null | undefined,
+    signal?: AbortSignal,
+  ): Promise<{ g: Pick<Workflow, 'graph' | 'name'> | null; fellBack: boolean; err: string | null }> {
+    let g: Pick<Workflow, 'graph' | 'name'> | null = null;
+    let fellBack = false;
+    let err: string | null = null;
+    if (version) {
+      try {
+        g = await api.get<WorkflowVersion>(`/workflows/${encodeURIComponent(wfId)}/versions/${version}`, signal);
+      } catch (e) {
+        fellBack = true;
+        err = loadErrorText(e);
+        try {
+          g = await api.get<Workflow>(`/workflows/${encodeURIComponent(wfId)}`, signal);
+        } catch (e2) {
+          err = loadErrorText(e2);
+          g = null;
+        }
+      }
+    } else {
+      try {
+        g = await api.get<Workflow>(`/workflows/${encodeURIComponent(wfId)}`, signal);
+      } catch (e) {
+        err = loadErrorText(e);
+        g = null;
+      }
+    }
+    return { g, fellBack, err };
+  }
+
+  async function retryDefinition(): Promise<void> {
+    if (!run || defRetrying) return;
+    const targetRunId = run.id;
+    defRetrying = true;
+    try {
+      const res = await fetchDefinition(run.workflow_id, run.workflow_version);
+      if (runId !== targetRunId) return;
+      if (res.g) {
+        graph = res.g.graph;
+        workflowName = res.g.name;
+        fellBackToCurrentDef = res.fellBack;
+        defUnavailable = false;
+        defError = null;
+      } else {
+        defUnavailable = true;
+        defError = res.err ?? 'Step names, wiring, and criteria couldn’t be loaded.';
+      }
+    } finally {
+      defRetrying = false;
+    }
+  }
+
   const currentRunId = $derived(runId);
   let loadSeq = 0;
   $effect(() => {
     const id = currentRunId;
-    const wfId = workflowId;
     void reload;
     if (id) markRunOpened(id);
     const seq = ++loadSeq;
@@ -96,34 +154,21 @@
     loading = true;
     error = null;
     missing = false;
+    defUnavailable = false;
+    defError = null;
     (async () => {
       try {
-        // Kick off workflow fetch in parallel with get_run when workflowId is known.
-        const wfPromise = wfId
-          ? api.get<Workflow>(`/workflows/${encodeURIComponent(wfId)}`, ac.signal).catch(() => null)
-          : Promise.resolve(null);
-        const [run, prefetchedWf] = await Promise.all([
-          api.get<WorkflowRun>(`/workflow-runs/${encodeURIComponent(id)}`, ac.signal),
-          wfPromise,
-        ]);
+        // The definition read waits for the run: only the run names its pinned
+        // version (prefetching today's graph wasted a read on every older run).
+        const run = await api.get<WorkflowRun>(`/workflow-runs/${encodeURIComponent(id)}`, ac.signal);
         if (seq !== loadSeq || ac.signal.aborted || id !== currentRunId) return;
-        const matchedWf = prefetchedWf && prefetchedWf.id === run.workflow_id ? prefetchedWf : null;
-        let g: Pick<Workflow, 'graph' | 'name'> | null = matchedWf;
-        let fellBack = false;
-        if (run.workflow_version && matchedWf?.version !== run.workflow_version) {
-          g = await api
-            .get<WorkflowVersion>(`/workflows/${encodeURIComponent(run.workflow_id)}/versions/${run.workflow_version}`, ac.signal)
-            .catch(() => {
-              fellBack = true;
-              return matchedWf ?? api.get<Workflow>(`/workflows/${encodeURIComponent(run.workflow_id)}`, ac.signal).catch(() => null);
-            });
-        } else if (!g) {
-          g = await api.get<Workflow>(`/workflows/${encodeURIComponent(run.workflow_id)}`, ac.signal).catch(() => null);
-        }
+        const { g, fellBack, err } = await fetchDefinition(run.workflow_id, run.workflow_version, ac.signal);
         if (seq !== loadSeq || ac.signal.aborted || id !== currentRunId) return;
         graph = g?.graph ?? { nodes: [], edges: [] };
         workflowName = g?.name ?? '';
         fellBackToCurrentDef = fellBack && !!g;
+        defUnavailable = !g;
+        defError = !g ? (err ?? 'Step names, wiring, and criteria couldn’t be loaded.') : null;
         sync.run = run;
       } catch (e) {
         if (seq !== loadSeq || ac.signal.aborted) return;
@@ -171,6 +216,10 @@
         )].join(',')
       : '',
   );
+  // Families already loaded on this page: a new sub-thread loads its own
+  // family, not /peers again for every thread seen so far (a reconnect
+  // refreshes watched families in the store).
+  const loadedFamilies = new Set<string>();
   $effect(() => {
     const port = rtPort;
     const key = stepThreadKey;
@@ -184,6 +233,7 @@
       const ready = port.runtimeThreads.get(tid) ? Promise.resolve() : port.runtimeThreads.loadOne(tid).then(() => undefined);
       void ready
         .then(() => port.runtimeThreads.loadLinked(tid, attempt === 0 ? 2000 : 0))
+        .then(() => void loadedFamilies.add(tid))
         .catch((e: unknown) => {
           const status = (e as { status?: unknown } | null)?.status;
           if (stopped || status === 403 || status === 404 || attempt >= 3) return;
@@ -191,7 +241,7 @@
         });
     };
     untrack(() => {
-      for (const tid of ids) loadFamily(tid, 0);
+      for (const tid of ids) if (!loadedFamilies.has(tid)) loadFamily(tid, 0);
     });
     return () => {
       stopped = true;
@@ -204,7 +254,24 @@
   // merged with every live/known agent-opened sub-thread in each step's group.
   // Keep previous node/array references when children are structurally unchanged
   // so streaming `last_active_at` updates don't churn the step pane.
-  const rtSessions = $derived(rtPort ? Object.values(rtPort.runtimeThreads.byId) : []);
+  // Only the step families' rows (the store's per-parent index), and the same
+  // array while none of them changed: another thread streaming anywhere in
+  // the app no longer re-runs `nodes` below.
+  let prevRt: RuntimeSession[] = [];
+  const rtSessions = $derived.by(() => {
+    const rt = rtPort?.runtimeThreads as (RuntimeSessionPort['runtimeThreads'] & { readonly childrenByParentId: Record<string, RuntimeSession[]> }) | undefined;
+    const rows = new Set<RuntimeSession>();
+    if (rt && stepThreadKey) {
+      for (const id of stepThreadKey.split(',')) {
+        const s = rt.get(id);
+        if (s) rows.add(s);
+        for (const c of rt.childrenByParentId[id] ?? []) rows.add(c);
+      }
+    }
+    const next = [...rows];
+    if (next.length === prevRt.length && next.every((s, i) => s === prevRt[i])) return prevRt;
+    return (prevRt = next);
+  });
   let prevMerged = new Map<string, MergedNodeCacheEntry>();
   let prevNodeList: NodeRunState[] = [];
   const nodes = $derived.by(() => {
@@ -276,7 +343,7 @@
   type Primary = { action: 'retry' | 'run-again' | 'resume'; label: string; icon: 'refresh' | 'play'; go: () => void } | null;
   const primary = $derived.by((): Primary => {
     if (!run) return null;
-    if (runState === 'failed' && failedNode) return { action: 'retry', label: 'Retry from this step…', icon: 'refresh', go: () => void retryStep(run.id, failedNode) };
+    if (runState === 'failed' && failedNode) return { action: 'retry', label: 'Retry from this step…', icon: 'refresh', go: () => void retryStep(run.id, failedNode, true, { stepName: nodeName(failedNode), canRetryOnly: true }) };
     if (runState === 'paused') return { action: 'resume', label: 'Resume', icon: 'play', go: () => void resumeRun(run.id) };
     if ((runState === 'succeeded' || runState === 'canceled') && onrunagain) return { action: 'run-again', label: 'Run again…', icon: 'play', go: () => onrunagain(run) };
     return null;
@@ -308,14 +375,20 @@
     downloadBlob(new Blob([lines.join('\n') + '\n'], { type: 'text/markdown;charset=utf-8' }), `run-${r.id}-report.md`);
   }
 
-  function exportTraceJson(r: WorkflowRun): void {
-    downloadBlob(new Blob([JSON.stringify(r, null, 2)], { type: 'application/json;charset=utf-8' }), `run-${r.id}-trace.json`);
+  // A fresh full read, not the live view (its nodes are summaries after merges).
+  async function exportTraceJson(r: WorkflowRun): Promise<void> {
+    try {
+      const full = await api.get<WorkflowRun>(`/workflow-runs/${encodeURIComponent(r.id)}`);
+      downloadBlob(new Blob([JSON.stringify(full, null, 2)], { type: 'application/json;charset=utf-8' }), `run-${r.id}-trace.json`);
+    } catch (e) {
+      toastError('Couldn’t export the trace', e);
+    }
   }
 
   function copyRunCurl(r: WorkflowRun): void {
     const payload = JSON.stringify({ input: r.input ?? {} }).replace(/'/g, `'\\''`);
-    const origin = window.location.origin.startsWith('http') ? window.location.origin : 'http://127.0.0.1:7700';
-    const cmd = `curl -sS -X POST '${origin}/workflows/${encodeURIComponent(r.workflow_id)}/run' -H 'Content-Type: application/json' -d '${payload}'`;
+    // A token placeholder, never the live one: the command may be pasted anywhere.
+    const cmd = `curl -sS -X POST '${baseUrl()}/api/v1/workflows/${encodeURIComponent(r.workflow_id)}/run' -H 'Authorization: Bearer <token>' -H 'Content-Type: application/json' -d '${payload}'`;
     void copyWithToast(cmd, 'curl command');
   }
 
@@ -347,7 +420,7 @@
     if (runState === 'failed' && failedNode) items.push({ label: 'Retry this step only', icon: 'refresh', action: () => void retryStep(r.id, failedNode, false) });
     if (runState === 'canceled' && steps.some((s) => s.start !== null)) {
       const last = [...steps].reverse().find((s) => s.start !== null)!;
-      items.push({ label: 'Retry from this step…', icon: 'refresh', action: () => void retryStep(r.id, last.id) });
+      items.push({ label: 'Retry from this step…', icon: 'refresh', action: () => void retryStep(r.id, last.id, true, { stepName: last.name, canRetryOnly: last.node.status === 'error' }) });
     }
     if (runState === 'succeeded' && graph.nodes.some((n) => n.kind === 'review_run')) items.push({ label: 'Re-review', icon: 'refresh', action: () => void rereview(r.id) });
     if (runState === 'running' || runState === 'waiting') {
@@ -357,7 +430,7 @@
     items.push(
       { separator: true },
       { label: 'Export report (Markdown)', icon: 'download', action: () => exportMarkdownReport(r) },
-      { label: 'Export trace (JSON)', icon: 'file', action: () => exportTraceJson(r) },
+      { label: 'Export trace (JSON)', icon: 'file', action: () => void exportTraceJson(r) },
       { label: 'Copy curl', icon: 'terminal', action: () => copyRunCurl(r) },
     );
     if (['needs_you', 'paused', 'blocked', 'exhausted'].includes(runState)) items.push({ separator: true }, { label: 'Stop run…', icon: 'stop', danger: true, action: () => void stopRun(r.id) });
@@ -405,7 +478,10 @@
         {#snippet list()}
           <ListPane testid="wf-run-column">
             <div class="col">
-              <RunOverview {run} {runState} word={word.word} {entries} {sync} {now} {nodeName} {criteria} onopenstep={openStepTab} staleSince={stale ? heardAt : null} {fellBackToCurrentDef} />
+              {#if sync.checkpointsError}
+                <LoadState what="the loop history" variant="compact" error={sync.checkpointsError} empty onretry={() => sync.retryCheckpoints()} />
+              {/if}
+              <RunOverview {run} {runState} word={word.word} {entries} {sync} {now} {nodeName} {criteria} onopenstep={openStepTab} staleSince={stale ? heardAt : null} {fellBackToCurrentDef} {defUnavailable} {defError} {defRetrying} onretrydef={() => void retryDefinition()} />
               <StepList
                 {entries}
                 {runState}

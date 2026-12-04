@@ -71,10 +71,13 @@ pub async fn abort(c: &JenkinsClient, job: &str, number: u64) -> JResult<()> {
 /// included (Jenkins copies them; Otto never sees them). The new build's
 /// cause reads "Rebuilt #<number>". `NotFound` without Job/Build, or for a
 /// job that is not a Pipeline.
-pub async fn rebuild(c: &JenkinsClient, job: &str, number: u64) -> JResult<()> {
-    c.post_form(&format!("{}{number}/replay/rebuild", job_path(job)), &[])
+pub async fn rebuild(c: &JenkinsClient, job: &str, number: u64) -> JResult<Triggered> {
+    let reply = c
+        .post_form(&format!("{}{number}/replay/rebuild", job_path(job)), &[])
         .await?;
-    Ok(())
+    Ok(Triggered {
+        queue_id: queue_id(reply.header("location")),
+    })
 }
 
 /// What the Replay page offers for a build.

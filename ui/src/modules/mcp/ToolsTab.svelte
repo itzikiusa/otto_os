@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import Badge from '../../lib/components/Badge.svelte';
   // Per-server discovered tools with their governance controls (enable,
   // require-approval, risk-label override) plus a governed tool tester: run a
@@ -25,6 +26,8 @@
   import { homeMember } from './serverScope';
   import { auth } from '../../lib/stores/auth.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
+  import { router } from '../../lib/router.svelte';
+  import { mcpUiState } from './mcpUiState.svelte';
 
   interface Props {
     wsId: string;
@@ -173,6 +176,42 @@
   let result = $state<McpInvokeResp | null>(null);
   let argError = $state<string | null>(null);
   let testerOpen = $state(false);
+
+  // Restore / persist tester draft & pending invocation across Activity round-trips.
+  $effect(() => {
+    const w = wsId;
+    const sid = selectedServerId;
+    if (!w || !sid) return;
+    const saved = untrack(() => mcpUiState.getTesterDraft(w, sid));
+    untrack(() => {
+      if (saved) {
+        testToolName = saved.toolName;
+        argsText = saved.argsText;
+        dryRun = saved.dryRun;
+        testerOpen = saved.testerOpen;
+        result = saved.result;
+      } else {
+        testToolName = '';
+        argsText = '{}';
+        dryRun = true;
+        result = null;
+      }
+      argError = null;
+    });
+  });
+
+  $effect(() => {
+    const w = wsId;
+    const sid = selectedServerId;
+    if (!w || !sid) return;
+    mcpUiState.setTesterDraft(w, sid, {
+      toolName: testToolName,
+      argsText,
+      dryRun,
+      testerOpen,
+      result,
+    });
+  });
 
   // Default the tester to the first tool whenever the tool set changes.
   $effect(() => {
@@ -396,10 +435,13 @@
               {#if result.reason}<span class="reason">{result.reason}</span>{/if}
             </div>
             {#if result.decision === 'pending_approval'}
-              <p class="pending">
-                <Icon name="clock" size={12} /> Pending approval — review it under <strong>Activity → Approvals</strong>.
-                {#if result.approval_id}<br />Approval id: <code class="code">{result.approval_id}</code>{/if}
-              </p>
+              <div class="pending">
+                <p>
+                  <Icon name="clock" size={12} /> Pending approval — review it under <strong>Activity → Approvals</strong>, then return here and click <strong>Run</strong> to execute with these saved arguments.
+                  {#if result.approval_id}<br />Approval id: <code class="code">{result.approval_id}</code>{/if}
+                </p>
+                <button class="btn small" type="button" onclick={() => router.go('mcp/activity')}>Review in Activity →</button>
+              </div>
             {:else if result.preview !== undefined && result.preview !== null}
               <pre class="json">{pretty(result.preview)}</pre>
             {:else if result.content !== undefined && result.content !== null}

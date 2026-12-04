@@ -1,63 +1,96 @@
 // "Optimize for web" — shrink a GLB for site embeds with gltf-transform (MIT)
-// + meshoptimizer (MIT), entirely in the webview. Both are imported lazily, so
-// they form their own chunk that only loads when someone clicks the action.
-// Nothing is fetched: meshoptimizer ships its WASM inline.
-//
-// Pipeline: dedup (shared accessors/materials/textures) → prune (unused
-// nodes, materials, accessors) → weld (merge identical vertices) → meshopt
-// (reorder + quantize + EXT_meshopt_compression). If the meshopt encoder can't
-// start, we fall back to plain quantization (KHR_mesh_quantization) so the
-// file still shrinks. Draco is deliberately not offered: its encoder WASM is
-// not bundled and the proposal keeps the app offline (a later option).
-//
-// Every scene3d viewer decodes the result: the loaders register three's
-// bundled MeshoptDecoder, and KHR_mesh_quantization is native to GLTFLoader.
-import { budgetStatus, WEB_BUDGET_BYTES } from './presets';
+// + meshoptimizer (MIT) in a dedicated Web Worker with zero-copy ArrayBuffer
+// transfer, progress callbacks, and cancellation.
+import { WEB_BUDGET_BYTES } from './presets';
+import { runOptimizeGlb, type OptimizeResult } from './optimizeCore';
 
-export interface OptimizeResult {
-  bytes: Uint8Array<ArrayBuffer>;
-  before: number;
-  after: number;
-  /** Human-readable steps actually applied. */
-  steps: string[];
-  compression: 'meshopt' | 'quantize';
-  budget: ReturnType<typeof budgetStatus>;
+export type { OptimizeResult };
+
+export interface OptimizeOptions {
+  signal?: AbortSignal;
+  onProgress?: (stage: string) => void;
 }
 
-export async function optimizeGlb(input: ArrayBuffer | Uint8Array, budget = WEB_BUDGET_BYTES): Promise<OptimizeResult> {
-  const [core, ext, fn, mo] = await Promise.all([
-    import('@gltf-transform/core'),
-    import('@gltf-transform/extensions'),
-    import('@gltf-transform/functions'),
-    import('meshoptimizer'),
-  ]);
-  const src = input instanceof Uint8Array ? input : new Uint8Array(input);
-  const io = new core.WebIO().registerExtensions(ext.ALL_EXTENSIONS);
-  let encoderReady = false;
-  try {
-    await Promise.all([mo.MeshoptEncoder.ready, mo.MeshoptDecoder.ready]);
-    io.registerDependencies({ 'meshopt.encoder': mo.MeshoptEncoder, 'meshopt.decoder': mo.MeshoptDecoder });
-    encoderReady = true;
-  } catch {
-    /* WASM unavailable — quantize only */
+interface WorkerMsg {
+  id: number;
+  type: 'progress' | 'done' | 'error';
+  stage?: string;
+  error?: string;
+  result?: Omit<OptimizeResult, 'bytes'> & { buffer: ArrayBuffer; byteOffset: number; byteLength: number };
+}
+
+let nextReqId = 1;
+
+export async function optimizeGlb(
+  input: ArrayBuffer | Uint8Array,
+  budget = WEB_BUDGET_BYTES,
+  opts: OptimizeOptions = {},
+): Promise<OptimizeResult> {
+  if (opts.signal?.aborted) {
+    throw new DOMException('Optimization canceled', 'AbortError');
   }
-  const doc = await io.readBinary(src);
-  const steps = ['Deduplicated', 'Pruned unused data', 'Welded vertices'];
-  await doc.transform(fn.dedup(), fn.prune(), fn.weld());
-  let compression: OptimizeResult['compression'] = 'quantize';
-  if (encoderReady) {
-    try {
-      await doc.transform(fn.meshopt({ encoder: mo.MeshoptEncoder, level: 'medium' }));
-      compression = 'meshopt';
-      steps.push('Meshopt compression (quantized)');
-    } catch {
-      /* fall through to quantize */
-    }
+  if (typeof Worker === 'undefined') {
+    return runOptimizeGlb(input, budget, opts.onProgress);
   }
-  if (compression === 'quantize') {
-    await doc.transform(fn.quantize());
-    steps.push('Quantized vertex data');
-  }
-  const out = await io.writeBinary(doc);
-  return { bytes: out, before: src.byteLength, after: out.byteLength, steps, compression, budget: budgetStatus(out.byteLength, budget) };
+
+  const buffer =
+    input instanceof ArrayBuffer
+      ? input
+      : input.byteOffset === 0 && input.byteLength === input.buffer.byteLength
+        ? (input.buffer as ArrayBuffer)
+        : (input.slice().buffer as ArrayBuffer);
+
+  const id = nextReqId++;
+  const worker = new Worker(new URL('./optimize.worker.ts', import.meta.url), { type: 'module' });
+
+  return new Promise<OptimizeResult>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      opts.signal?.removeEventListener('abort', onAbort);
+      worker.terminate();
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new DOMException('Optimization canceled', 'AbortError'));
+    };
+    opts.signal?.addEventListener('abort', onAbort, { once: true });
+
+    worker.onmessage = (event: MessageEvent<WorkerMsg>) => {
+      const msg = event.data;
+      if (!msg || msg.id !== id) return;
+      if (msg.type === 'progress') {
+        if (msg.stage) opts.onProgress?.(msg.stage);
+        return;
+      }
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (msg.type === 'error') {
+        reject(new Error(msg.error || 'Optimization failed'));
+        return;
+      }
+      const r = msg.result!;
+      const bytes = new Uint8Array(r.buffer, r.byteOffset, r.byteLength);
+      resolve({
+        bytes,
+        before: r.before,
+        after: r.after,
+        steps: r.steps,
+        compression: r.compression,
+        budget: r.budget,
+      });
+    };
+
+    worker.onerror = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error(err.message || 'Optimization worker failed'));
+    };
+
+    opts.onProgress?.('Starting optimizer worker…');
+    worker.postMessage({ id, buffer, budget }, [buffer]);
+  });
 }

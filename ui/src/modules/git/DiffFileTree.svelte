@@ -39,26 +39,54 @@
     collapsed = { ...collapsed, [path]: !collapsed[path] };
   }
 
-  /** Per dir: files shown beneath it and how many of those are viewed. */
-  const dirStats = $derived.by(() => {
+  /** Static per-(tree, matchSet) index: file count per dir + bottom-up ancestor
+   *  dir paths for each matching file, so viewed toggles don't re-walk the tree. */
+  const dirMeta = $derived.by(() => {
     const m = matchSet;
-    const out = new Map<string, { total: number; viewed: number }>();
-    const walk = (d: NavDir): { total: number; viewed: number } => {
-      const s = { total: 0, viewed: 0 };
+    const totals = new Map<string, number>();
+    const ancestorsByFile = new Map<string, string[]>();
+    const matchingFiles: string[] = [];
+    const walk = (d: NavDir, stack: string[]): number => {
+      const nextStack = d.path === '' ? stack : [...stack, d.path];
+      let total = 0;
       for (const f of d.files) {
         if (m !== null && !m.has(f.path)) continue;
-        s.total++;
-        if (viewed.has(f.path)) s.viewed++;
+        total++;
+        matchingFiles.push(f.path);
+        ancestorsByFile.set(f.path, nextStack);
       }
       for (const sub of d.dirs) {
-        const c = walk(sub);
-        s.total += c.total;
-        s.viewed += c.viewed;
+        total += walk(sub, nextStack);
       }
-      out.set(d.path, s);
-      return s;
+      totals.set(d.path, total);
+      return total;
     };
-    walk(tree);
+    walk(tree, []);
+    return { totals, ancestorsByFile, matchingFiles };
+  });
+
+  /** Per dir: files shown beneath it and how many of those are viewed. */
+  const dirStats = $derived.by(() => {
+    const { totals, ancestorsByFile, matchingFiles } = dirMeta;
+    const viewedByDir = new Map<string, number>();
+    if (viewed.size <= matchingFiles.length) {
+      for (const path of viewed) {
+        const anc = ancestorsByFile.get(path);
+        if (!anc) continue;
+        for (const dirPath of anc) viewedByDir.set(dirPath, (viewedByDir.get(dirPath) ?? 0) + 1);
+      }
+    } else {
+      for (const path of matchingFiles) {
+        if (!viewed.has(path)) continue;
+        const anc = ancestorsByFile.get(path);
+        if (!anc) continue;
+        for (const dirPath of anc) viewedByDir.set(dirPath, (viewedByDir.get(dirPath) ?? 0) + 1);
+      }
+    }
+    const out = new Map<string, { total: number; viewed: number }>();
+    for (const [dirPath, total] of totals) {
+      out.set(dirPath, { total, viewed: viewedByDir.get(dirPath) ?? 0 });
+    }
     return out;
   });
 
@@ -66,27 +94,81 @@
   // files skipped). Dir and file rows share one fixed pitch (CSS) so the
   // window math is exact.
   type Row =
-    | { kind: 'dir'; d: NavDir; depth: number; key: string }
-    | { kind: 'file'; f: FileDiff; depth: number; key: string };
+    | { kind: 'dir'; d: NavDir; depth: number; key: string; parentKey: string | null }
+    | { kind: 'file'; f: FileDiff; depth: number; key: string; parentKey: string | null };
   const rows = $derived.by(() => {
     const out: Row[] = [];
     const m = matchSet;
     const stats = dirStats;
     const shut = collapsed;
-    const walk = (d: NavDir, depth: number): void => {
+    const walk = (d: NavDir, depth: number, parentKey: string | null): void => {
       for (const sub of d.dirs) {
         if (m !== null && !stats.get(sub.path)?.total) continue;
-        out.push({ kind: 'dir', d: sub, depth, key: `d:${sub.path}` });
-        if (!shut[sub.path]) walk(sub, depth + 1);
+        const key = `d:${sub.path}`;
+        out.push({ kind: 'dir', d: sub, depth, key, parentKey });
+        if (!shut[sub.path]) walk(sub, depth + 1, key);
       }
       for (const f of d.files) {
         if (m !== null && !m.has(f.path)) continue;
-        out.push({ kind: 'file', f, depth, key: `f:${f.path}` });
+        out.push({ kind: 'file', f, depth, key: `f:${f.path}`, parentKey });
       }
     };
-    walk(tree, 0);
+    walk(tree, 0, null);
     return out;
   });
+  let rowsHost: HTMLDivElement | null = $state(null);
+  let activeKey = $state<string | null>(null);
+  const focusableKey = $derived(
+    (activeKey && rows.some((r) => r.key === activeKey) ? activeKey : null) ??
+      (current && rows.some((r) => r.key === `f:${current}`) ? `f:${current}` : null) ??
+      rows[0]?.key ??
+      null,
+  );
+  function focusRowAt(idx: number): void {
+    const row = rows[idx];
+    if (!row) return;
+    activeKey = row.key;
+    win.reveal(idx);
+    queueMicrotask(() => {
+      const btn = rowsHost?.querySelector<HTMLElement>(`[data-nav-key="${CSS.escape(row.key)}"]`);
+      btn?.focus();
+      btn?.scrollIntoView({ block: 'nearest' });
+    });
+  }
+  function onTreeKeydown(e: KeyboardEvent): void {
+    const target = e.target as HTMLElement | null;
+    const navEl = target?.closest<HTMLElement>('[data-nav-key]');
+    if (!navEl || e.metaKey || e.ctrlKey || e.altKey) return;
+    const key = navEl.dataset.navKey;
+    const idx = rows.findIndex((r) => r.key === key);
+    if (idx < 0) return;
+    const row = rows[idx];
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (idx + 1 < rows.length) focusRowAt(idx + 1);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (idx > 0) focusRowAt(idx - 1);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      if (rows.length > 0) focusRowAt(0);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      if (rows.length > 0) focusRowAt(rows.length - 1);
+    } else if (e.key === 'ArrowRight' && row.kind === 'dir') {
+      e.preventDefault();
+      if (collapsed[row.d.path]) toggleDir(row.d.path);
+      else if (idx + 1 < rows.length) focusRowAt(idx + 1);
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      if (row.kind === 'dir' && !collapsed[row.d.path]) {
+        toggleDir(row.d.path);
+      } else if (row.parentKey) {
+        const pIdx = rows.findIndex((r) => r.key === row.parentKey);
+        if (pIdx >= 0) focusRowAt(pIdx);
+      }
+    }
+  }
   const win = new ListWindow('.nav-file, .nav-dir-row', { min: 200, overscan: 15 });
   const range = $derived(win.range(rows.length));
   $effect(() => win.findRows(() => null, () => rows, (r) => (r.kind === 'dir' ? r.d.label : (r.f.path.split('/').pop() ?? ''))));
@@ -141,7 +223,8 @@
         aria-label="Mark {file.path} as viewed"
       />
     </span>
-    <button class="nav-file-open" aria-label="Go to {file.path}{picked?.has(file.path) ? ' (selected)' : ''}" aria-current={current === file.path ? 'true' : undefined}
+    <button class="nav-file-open" data-nav-key={`f:${file.path}`} tabindex={focusableKey === `f:${file.path}` ? 0 : -1} aria-label="Go to {file.path}{picked?.has(file.path) ? ' (selected)' : ''}" aria-current={current === file.path ? 'true' : undefined}
+      onfocus={() => (activeKey = `f:${file.path}`)}
       onclick={(e) => ((e.metaKey || e.ctrlKey) && onpick ? onpick(file.path) : onjump(file.path))}
       oncontextmenu={onfilemenu ? (e) => onfilemenu(e, file.path) : undefined}>
       {#if st}<span class="nav-st st-{st.kind}" title={st.label} aria-hidden="true">{st.glyph}</span>{/if}
@@ -154,6 +237,15 @@
         <span class="del">−{stats.del}</span>
       </span>
     </button>
+    {#if onfilemenu}
+      <button
+        type="button"
+        class="nav-file-more"
+        aria-label="Actions for {file.path}"
+        title="Actions for {file.path}"
+        onclick={(e) => { e.stopPropagation(); onfilemenu(e, file.path); }}
+      ><Icon name="more" size={12} /></button>
+    {/if}
   </div>
 {/snippet}
 
@@ -162,8 +254,11 @@
   <button
     class="nav-dir-row"
     class:nav-dir-done={!!s && s.total > 0 && s.viewed === s.total}
+    data-nav-key={`d:${sub.path}`}
+    tabindex={focusableKey === `d:${sub.path}` ? 0 : -1}
     style="padding-inline-start: {8 + depth * 12}px"
     aria-expanded={!collapsed[sub.path]}
+    onfocus={() => (activeKey = `d:${sub.path}`)}
     onclick={() => toggleDir(sub.path)}
     title="{sub.path}{s ? ` · ${s.viewed}/${s.total} viewed` : ''}"
   >
@@ -178,7 +273,7 @@
   </button>
 {/snippet}
 
-<div class="nav-rows" {@attach win.attach} {@attach trackHover}>
+<div class="nav-rows" bind:this={rowsHost} role="tree" aria-label="Changed files" tabindex="-1" onkeydown={onTreeKeydown} {@attach win.attach} {@attach trackHover}>
   {#if range.top > 0}<div style="height:{range.top}px" aria-hidden="true"></div>{/if}
   {#each rows.slice(range.start, range.end) as r (r.key)}
     {#if r.kind === 'dir'}
@@ -256,8 +351,30 @@
   .nav-file:hover {
     background: var(--hover);
   }
-  .nav-file.nav-file-viewed {
-    opacity: 0.45;
+  .nav-file.nav-file-viewed .nav-file-path {
+    color: var(--text-dim);
+  }
+  .nav-file.nav-file-viewed .nav-base {
+    font-weight: 400;
+  }
+  .nav-file-more {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--radius-s);
+    background: transparent;
+    color: var(--text-dim);
+    cursor: pointer;
+  }
+  .nav-file-more:hover,
+  .nav-file-more:focus-visible {
+    background: var(--hover);
+    color: var(--text);
   }
   .nav-file.nav-file-picked { background: var(--accent-faint); }
   .nav-file.nav-file-current {

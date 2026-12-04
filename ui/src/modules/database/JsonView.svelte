@@ -42,6 +42,7 @@
     /** Total rows in the view (the "Showing first N of M rows" note). */
     totalRows: number;
     onshowmore: () => void;
+    oncopyall?: () => void;
     /** Shared nested-document expansion state (ResultsGrid's `$state`); a
      *  local one is used when absent so the view works standalone. */
     expansion?: ExpansionState;
@@ -63,6 +64,7 @@
     viewCap,
     totalRows,
     onshowmore,
+    oncopyall,
     expansion,
     oncompare,
     findRows,
@@ -230,8 +232,15 @@
         class="vv-tool"
         disabled={objRows.length === 0}
         onclick={() => copyWithToast(prettyJson(objRows.map((r) => r.obj)), ['Copied', `${objRows.length} records copied as JSON`])}
-        title="Copy all drawn records as a JSON array"
-      >Copy all JSON</button>
+        title="Copy the {objRows.length} drawn records as a JSON array"
+      >{objRows.length < totalRows ? `Copy shown JSON (${objRows.length})` : 'Copy all JSON'}</button>
+      {#if oncopyall && objRows.length < totalRows}
+        <button
+          class="vv-tool"
+          onclick={oncopyall}
+          title="Copy all {totalRows.toLocaleString()} filtered records as a JSON array"
+        >Copy all filtered ({totalRows.toLocaleString()})</button>
+      {/if}
     </div>
   {/if}
   {#if comparePick !== null}

@@ -130,3 +130,109 @@ test('ClipboardPanel syncFilter bumps queryGen only inside untrack so it never l
   assert.equal(typeof cleanup, 'function');
   cleanup();
 });
+
+test('clipBlobs deduplicates in-flight reads, enforces full-image byte budget, and prevents late URL leaks', async () => {
+  const { createClipBlobStore } = await import('../src/modules/clipboard/clipBlobs.ts');
+  const map = new Map<string, string>();
+  let nextId = 1;
+  const revoked: string[] = [];
+  const store = createClipBlobStore(map, {
+    createUrl: (buf) => `blob://u${nextId++}:${buf.byteLength}`,
+    revokeUrl: (u) => revoked.push(u),
+    maxFullBytes: 100,
+    maxFullCount: 4,
+  });
+
+  // Deduplicates concurrent loads for the same key.
+  let resolveFetch!: (buf: ArrayBuffer) => void;
+  let fetchCalls = 0;
+  const fetcher = () => {
+    fetchCalls++;
+    return new Promise<ArrayBuffer>((r) => {
+      resolveFetch = r;
+    });
+  };
+  const p1 = store.load('f:1', fetcher, { isFull: true, priority: true });
+  const p2 = store.load('f:1', fetcher, { isFull: true, priority: true });
+  assert.equal(fetchCalls, 1);
+  resolveFetch(new ArrayBuffer(60));
+  await Promise.all([p1, p2]);
+  assert.equal(map.get('f:1'), 'blob://u1:60');
+
+  // Adding another 60-byte image evicts f:1 when f:2 is pinned active.
+  store.setActiveFullKey('f:2');
+  await store.load('f:2', async () => new ArrayBuffer(60), { isFull: true, priority: true });
+  assert.equal(map.has('f:1'), false);
+  assert.equal(map.get('f:2'), 'blob://u2:60');
+  assert.deepEqual(revoked, ['blob://u1:60']);
+
+  // Late full-image load after releaseFullPreviews must NOT populate map or leak a URL.
+  let resolveLate!: (buf: ArrayBuffer) => void;
+  const late = store.load('f:3', () => new Promise<ArrayBuffer>((r) => { resolveLate = r; }), { isFull: true, priority: true });
+  store.releaseFullPreviews();
+  assert.equal(map.has('f:2'), false);
+  resolveLate(new ArrayBuffer(10));
+  await late;
+  assert.equal(map.has('f:3'), false);
+  assert.equal(nextId, 3); // createUrl was never called for stale f:3
+});
+
+test('groupByDay supports expanding beyond RENDER_CAP', () => {
+  const many = Array.from({ length: RENDER_CAP + 25 }, () => entry({}));
+  assert.equal(groupByDay(many, NOW, RENDER_CAP * 2).flatMap((g) => g.items).length, RENDER_CAP + 25);
+});
+
+test('ClipboardPanel P0: failed refresh clears stale entries and runEntryAction/openActions gate mutations', async () => {
+  let called = false;
+  const shownMenus: Array<{ items: Array<{ label?: string; disabled?: boolean; action?: () => void }> }> = [];
+  const state: Record<string, unknown> = {
+    seq: 0,
+    query: 'abc',
+    kind: '',
+    queryGen: 2,
+    settledGen: 1,
+    settledOkGen: 1,
+    resultsSettled: false,
+    entries: [entry({ id: 'old-1', text: 'stale' })],
+    selectedId: 'old-1',
+    current: entry({ id: 'old-1', text: 'stale' }),
+    status: { enabled: true, paused: false, access: 'allowed', accessibility: true, count: 1, target: null },
+    loadError: '',
+    previewText: 'stale',
+    previewError: '',
+    previewLoading: false,
+    actionsBtn: {},
+    clip: {
+      status: async () => ({ enabled: true, paused: false, access: 'allowed', accessibility: true, count: 1, target: null }),
+      list: async () => { throw new Error('disk busy'); },
+    },
+    loadErrorText: (e: unknown) => (e instanceof Error ? e.message : String(e)),
+    pruneStaleBlobs: () => {},
+    pasteLabel: () => 'Paste',
+    ctxMenu: { showAt: (_el: unknown, items: Array<{ label?: string; disabled?: boolean; action?: () => void }>) => shownMenus.push({ items }) },
+    run: async (what: () => Promise<unknown>) => { await what(); },
+  };
+  const ctx = componentFunctions(
+    new URL('../src/modules/clipboard/ClipboardPanel.svelte', import.meta.url),
+    ['refresh', 'openActions', 'runEntryAction'],
+    state,
+  );
+  // openActions disables Paste, Copy, Pin, and Delete while resultsSettled is false.
+  ctx.openActions();
+  assert.equal(shownMenus.length, 1);
+  const entryItems = shownMenus[0].items.filter((i) => i.label && ['Paste', 'Copy to Clipboard', 'Pin', 'Delete Entry'].includes(i.label));
+  assert.equal(entryItems.length, 4);
+  assert.ok(entryItems.every((i) => i.disabled === true));
+
+  // runEntryAction ignores stale mutation when resultsSettled is false.
+  await ctx.runEntryAction('old-1', 2, async () => { called = true; });
+  assert.equal(called, false);
+
+  // Failed refresh clears entries/selectedId and does NOT advance settledOkGen.
+  await ctx.refresh({ gen: 2, resetSelection: true });
+  assert.equal(ctx.entries.length, 0);
+  assert.equal(ctx.selectedId, null);
+  assert.equal(ctx.loadError, 'disk busy');
+  assert.equal(ctx.settledGen, 2);
+  assert.equal(ctx.settledOkGen, 1);
+});

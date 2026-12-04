@@ -11,7 +11,6 @@
   import { auth } from '../../lib/stores/auth.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
-  import CostForecastChip from './CostForecastChip.svelte';
   import CostRow from './CostRow.svelte';
   import { unmeasuredTerminalNote, usageProviderLabel } from './providerCoverage';
   import { breakdownTitle, featureLabel } from './tokenParts';
@@ -25,17 +24,32 @@
   const ModelBreakdown = lazyComponent(() => import('./ModelBreakdown.svelte'));
   const SessionsTable = lazyComponent(() => import('./SessionsTable.svelte'));
   const AttributionDrilldown = lazyComponent(() => import('./AttributionDrilldown.svelte'));
+  const CostForecastChip = lazyComponent(() => import('./CostForecastChip.svelte'));
 
-  const VIEWS: { id: WhereView; label: string }[] = [
+  const admin = $derived(auth.isRoot);
+  const ALL_VIEWS: { id: WhereView; label: string; adminOnly?: boolean }[] = [
     { id: 'provider', label: 'Provider' },
     { id: 'model', label: 'Model' },
     { id: 'feature', label: 'Feature' },
     { id: 'session', label: 'Session' },
-    { id: 'work', label: 'Work item' },
+    { id: 'work', label: 'Work item', adminOnly: true },
   ];
+  const views = $derived(admin ? ALL_VIEWS : ALL_VIEWS.filter((v) => !v.adminOnly));
+  const activeWhere = $derived<WhereView>(!admin && usageUi.where === 'work' ? 'provider' : usageUi.where);
+  $effect(() => {
+    if (!admin && usageUi.where === 'work') {
+      usageUi.where = 'provider';
+    }
+  });
 
   const providerRows = $derived(costRows(summary.providers, (p) => p.provider, (p) => usageProviderLabel(p.provider)));
   const featureRows = $derived(costRows(summary.by_kind, (f) => f.feature, (f) => featureLabel(f.feature)));
+  const modelProviders = $derived([...new Set((summary.models ?? []).map((m) => m.provider))].sort());
+  const activeModelProvider = $derived(
+    usageUi.modelProvider === 'all' || modelProviders.includes(usageUi.modelProvider)
+      ? usageUi.modelProvider
+      : 'all',
+  );
   const installed = $derived.by(() => {
     const set = new Set<string>(summary.providers.map((p) => p.provider));
     for (const t of auth.meta?.providers ?? []) set.add(t);
@@ -49,15 +63,45 @@
    *  the file name it wrote. */
   export function exportShown(): string | null {
     const d = summary.days; // the period on screen, not one still loading
-    switch (usageUi.where) {
+    const where = typeof admin === 'boolean' && !admin && usageUi.where === 'work' ? 'provider' : usageUi.where;
+    switch (where) {
       case 'provider':
         if (!summary.providers.length) return null;
         usage.exportProvidersCsv();
         return `otto-usage-providers-${d}d.csv`;
-      case 'model':
-        if (!summary.models?.length) return null;
-        usage.exportModelsCsv();
-        return `otto-usage-models-${d}d.csv`;
+      case 'model': {
+        const allModels = summary.models ?? [];
+        if (!allModels.length) return null;
+        const selectedProvider =
+          typeof usageUi.modelProvider === 'string' &&
+          usageUi.modelProvider !== 'all' &&
+          allModels.some((m) => m.provider === usageUi.modelProvider)
+            ? usageUi.modelProvider
+            : 'all';
+        if (selectedProvider === 'all') {
+          usage.exportModelsCsv();
+          return `otto-usage-models-${d}d.csv`;
+        }
+        const filtered = allModels.filter((m) => m.provider === selectedProvider);
+        if (!filtered.length) return null;
+        const slug = selectedProvider.replace(/[^a-z0-9_-]+/gi, '-').replace(/^-+|-+$/g, '') || 'provider';
+        const file = `otto-usage-models-${slug}-${d}d.csv`;
+        exportCsv(
+          filtered.map((m) => ({
+            provider: m.provider,
+            model: m.model,
+            events: m.events,
+            input_tokens: m.input_tokens,
+            output_tokens: m.output_tokens,
+            cache_read_tokens: m.cache_read_tokens,
+            cache_write_tokens: m.cache_write_tokens,
+            total_tokens: m.total_tokens,
+            cost_usd: m.cost_usd,
+          })),
+          file,
+        );
+        return file;
+      }
       case 'feature':
         if (!summary.by_kind.length) return null;
         usage.exportFeaturesCsv();
@@ -80,33 +124,33 @@
   <div class="where-head">
     <h3 id="usage-where-title">Where it went</h3>
     <div class="segmented switch" role="group" aria-label="Where it went by">
-      {#each VIEWS as v (v.id)}
-        <button aria-pressed={usageUi.where === v.id} data-testid="usage-where-{v.id}" onclick={() => (usageUi.where = v.id)}>{v.label}</button>
+      {#each views as v (v.id)}
+        <button aria-pressed={activeWhere === v.id} data-testid="usage-where-{v.id}" onclick={() => (usageUi.where = v.id)}>{v.label}</button>
       {/each}
     </div>
   </div>
 
-  {#if usageUi.where === 'provider'}
+  {#if activeWhere === 'provider'}
     {#each providerRows as r (r.key)}
       <CostRow label={r.label} cost={r.item.cost_usd} share={r.share} title={breakdownTitle(r.item)} sub="{formatCount(r.item.total_tokens)} tokens · {formatCount(r.item.events)} {pluralNoun(r.item.events, 'event', 'events')}" />
     {:else}
       <p class="dim small">No usage in this window. Providers appear here as agents run.</p>
     {/each}
     {#if unmeasuredTerminalNote(installed)}<p class="dim small note" data-testid="usage-unmeasured-note">{unmeasuredTerminalNote(installed)}</p>{/if}
-  {:else if usageUi.where === 'model'}
-    <LazyMount lazy={ModelBreakdown} what="the models" variant="compact" props={{ models: summary.models ?? [], dailyModels: summary.daily_models ?? [], days: summary.days }} />
-  {:else if usageUi.where === 'feature'}
+  {:else if activeWhere === 'model'}
+    <LazyMount lazy={ModelBreakdown} what="the models" variant="compact" props={{ models: summary.models ?? [], dailyModels: summary.daily_models ?? [], days: summary.days, provider: activeModelProvider, onprovider: (p: string) => (usageUi.modelProvider = p) }} />
+  {:else if activeWhere === 'feature'}
     {#each featureRows as r (r.key)}
       <CostRow label={r.label} cost={r.item.cost_usd} share={r.share} title={breakdownTitle(r.item)} sub="{formatCount(r.item.sessions)} {pluralNoun(r.item.sessions, 'session', 'sessions')} · {formatCount(r.item.total_tokens)} tokens" />
     {:else}
       <p class="dim small">No usage in this window. Cost splits by feature (reviews, product, channels, agents…) appear here as work runs.</p>
     {/each}
-    {#if summary.providers.length > 0}
-      <div class="note"><CostForecastChip feature="agent" provider={summary.providers[0].provider} lead="Next agent run on {usageProviderLabel(summary.providers[0].provider)} ≈" /></div>
+    {#if admin && summary.providers.length > 0}
+      <div class="note"><LazyMount lazy={CostForecastChip} what="cost forecast" quiet props={{ feature: 'agent', provider: summary.providers[0].provider, lead: `Next agent run on ${usageProviderLabel(summary.providers[0].provider)} ≈` }} /></div>
     {/if}
-  {:else if usageUi.where === 'session'}
+  {:else if activeWhere === 'session'}
     <LazyMount lazy={SessionsTable} what="the sessions" variant="compact" props={{ sessions: summary.sessions }} />
-  {:else}
+  {:else if admin}
     <LazyMount lazy={AttributionDrilldown} what="the work items" variant="compact" props={{ days: summary.days, onrows: (rows: AttributionRow[], dim: AttributionDim) => { attrRows = rows; attrDim = dim; } }} />
   {/if}
 </section>

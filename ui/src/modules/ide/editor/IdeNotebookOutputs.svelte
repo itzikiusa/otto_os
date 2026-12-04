@@ -12,20 +12,44 @@
     /** The kernel's pending `input_request` for this cell. */
     input: { prompt: string; password: boolean } | null;
     inputValue: string;
+    isRunning?: boolean;
     onsubmitinput: () => void;
   }
 
-  let { outputs, cellIndex, cellId, input, inputValue = $bindable(), onsubmitinput }: Props = $props();
+  let { outputs, cellIndex, cellId, input, inputValue = $bindable(), isRunning = false, onsubmitinput }: Props = $props();
 
   let inputEl = $state<HTMLInputElement | null>(null);
+  let visible = $state(typeof IntersectionObserver === 'undefined');
   $effect(() => {
     if (input && inputEl) inputEl.focus();
   });
+
+  function observeVisible(node: HTMLElement): { destroy: () => void } {
+    if (typeof IntersectionObserver === 'undefined') {
+      visible = true;
+      return { destroy: () => {} };
+    }
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) visible = true;
+      },
+      { rootMargin: '240px 0px' },
+    );
+    io.observe(node);
+    return { destroy: () => io.disconnect() };
+  }
+
+  function isHeavyOutput(out: NormalizedNotebookOutput): boolean {
+    return out.kind === 'image' || out.kind === 'svg' || out.kind === 'html' || (out.text?.length ?? 0) > 4096;
+  }
 </script>
 
-<div class="nb-outputs" data-testid={`ide-nb-outputs-${cellIndex}`}>
+<div class="nb-outputs" use:observeVisible data-testid={`ide-nb-outputs-${cellIndex}`}>
   {#each outputs as out, oi (oi)}
-    {#if out.kind === 'stream' || out.kind === 'error'}
+    {@const renderFull = visible || isRunning || Boolean(input) || !isHeavyOutput(out)}
+    {#if !renderFull}
+      <div class="nb-out-placeholder">Rich output deferred offscreen (scroll near cell to render).</div>
+    {:else if out.kind === 'stream' || out.kind === 'error'}
       <pre class="nb-out-pre" class:is-stderr={out.kind === 'stream' && out.streamName === 'stderr'} class:is-error={out.kind === 'error'}>{#each out.segments ?? [{ text: out.text }] as seg, si (si)}<span class="ansi {seg.color ? `ansi-${seg.color}` : ''}" class:ansi-bold={seg.bold}>{seg.text}</span>{/each}</pre>
     {:else if out.kind === 'image' || out.kind === 'svg'}
       <div class="nb-out-img-wrap">
@@ -62,6 +86,10 @@
 
 <style>
   .nb-out-note { margin: 0; font-size: var(--fs-xs); color: var(--text-dim); }
+  .nb-out-placeholder {
+    padding: 8px 10px; border: 1px dashed var(--border); border-radius: var(--radius-s);
+    font-size: var(--fs-xs); color: var(--text-dim); background: var(--surface);
+  }
   .nb-input { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .nb-input-label { font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text); white-space: pre-wrap; }
   .nb-input-field { flex: 1; min-inline-size: 160px; font-family: var(--font-mono); font-size: var(--fs-xs); }

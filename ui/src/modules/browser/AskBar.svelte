@@ -100,7 +100,8 @@
   }
 
   function onkeydown(e: KeyboardEvent): void {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    // Enter while an IME composes confirms the candidate, never sends (keyCode 229: WebKit).
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       void send();
     }
@@ -123,7 +124,6 @@
     disabled={!sessionId || !url}
     onkeydown={onkeydown}
     oninput={autosize}
-    spellcheck="false"
     aria-label="Ask the agent about this page"
   ></textarea>
   {#if url}

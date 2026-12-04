@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -28,9 +28,13 @@ const HEARTBEAT_EVERY: Duration = Duration::from_secs(5);
 const HEARTBEAT_MISSES: u32 = 3;
 const INTERRUPT_WAIT: Duration = Duration::from_secs(5);
 const STDERR_RING_BYTES: usize = 64 * 1024;
-/// One output (`MAX_OUTPUT_LINE_BYTES`) and one cell's outputs over these are replaced.
+/// One output (`MAX_OUTPUT_BYTES`), item count (`MAX_CELL_OUTPUT_ITEMS`), and total cell
+/// bytes (`MAX_CELL_BYTES`) trigger a single truncation notice without emitting further items.
 const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CELL_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CELL_OUTPUT_ITEMS: usize = 512;
+const STREAM_COALESCE_BYTES: usize = 64 * 1024;
+const STREAM_COALESCE_INTERVAL: Duration = Duration::from_millis(40);
 
 fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -73,6 +77,15 @@ pub struct KernelStatus {
     pub exit_code: Option<i32>,
 }
 
+struct ActiveOutputs {
+    run_id: String,
+    items: Vec<Value>,
+    seq: u64,
+}
+
+type ActiveOutputsCell = Arc<StdMutex<Option<ActiveOutputs>>>;
+static OUTPUT_EVENT_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// State shared by the channel reader tasks and the kernel handle.
 struct Core {
     kernel_id: String,
@@ -82,6 +95,7 @@ struct Core {
     debugger: AtomicBool,
     stderr: StdMutex<String>,
     stopping: AtomicBool,
+    active_outputs: ActiveOutputsCell,
 }
 
 impl Core {
@@ -132,6 +146,17 @@ impl Core {
             "kernel_id": self.kernel_id,
             "debugger": self.debugger.load(Ordering::Acquire),
         })
+    }
+
+    fn output_snapshot_event(&self) -> Option<Value> {
+        let guard = lock(&self.active_outputs);
+        let snapshot = guard.as_ref()?;
+        Some(json!({
+            "kind": "output_snapshot",
+            "run_id": snapshot.run_id,
+            "outputs": snapshot.items,
+            "output_seq": snapshot.seq,
+        }))
     }
 
     fn push_stderr(&self, line: &str) {
@@ -204,13 +229,31 @@ pub(crate) fn expand_spec_env(value: &str, env: &BTreeMap<String, String>) -> St
 }
 
 /// Cell outputs in nbformat shape, kept in step with the SSE stream.
+struct PendingStream {
+    index: usize,
+    name: String,
+    buf: String,
+    first_at: Instant,
+}
+
+struct ActiveOutputsGuard<'a>(&'a StdMutex<Option<ActiveOutputs>>);
+
+impl Drop for ActiveOutputsGuard<'_> {
+    fn drop(&mut self) {
+        *lock(self.0) = None;
+    }
+}
+
 struct Outputs {
     run_id: String,
     events: broadcast::Sender<Value>,
+    active_outputs: ActiveOutputsCell,
     items: Vec<Value>,
     display_ids: Vec<Option<String>>,
     clear_pending: bool,
     bytes: usize,
+    truncated: bool,
+    pending_stream: Option<PendingStream>,
 }
 
 fn too_large(bytes: usize) -> Value {
@@ -221,20 +264,61 @@ fn too_large(bytes: usize) -> Value {
     })
 }
 
+fn count_limit_notice() -> Value {
+    json!({
+        "output_type": "stream",
+        "name": "stderr",
+        "text": format!("Output limit reached ({MAX_CELL_OUTPUT_ITEMS} outputs max); remaining outputs omitted\n"),
+    })
+}
+
 impl Outputs {
     fn emit_set(&self, index: usize) {
-        let _ = self.events.send(json!({
+        self.publish_output(json!({
             "kind": "output", "run_id": self.run_id, "index": index, "output": self.items[index],
         }));
     }
 
+    fn publish_output(&self, mut event: Value) {
+        let mut guard = lock(&self.active_outputs);
+        let seq = OUTPUT_EVENT_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        event["output_seq"] = json!(seq);
+        *guard = Some(ActiveOutputs {
+            run_id: self.run_id.clone(),
+            items: self.items.clone(),
+            seq,
+        });
+        let _ = self.events.send(event);
+    }
+
+    fn flush_stream(&mut self) {
+        let Some(pending) = self.pending_stream.take() else {
+            return;
+        };
+        if !pending.buf.is_empty() {
+            self.publish_output(json!({
+                "kind": "output_append",
+                "run_id": self.run_id,
+                "index": pending.index,
+                "name": pending.name,
+                "text": pending.buf,
+            }));
+        }
+    }
+
+    fn next_flush_at(&self) -> Option<Instant> {
+        self.pending_stream
+            .as_ref()
+            .map(|p| p.first_at + STREAM_COALESCE_INTERVAL)
+    }
+
     fn clear_now(&mut self) {
+        self.pending_stream = None;
         self.items.clear();
         self.display_ids.clear();
         self.bytes = 0;
-        let _ = self
-            .events
-            .send(json!({ "kind": "clear_output", "run_id": self.run_id }));
+        self.truncated = false;
+        self.publish_output(json!({ "kind": "clear_output", "run_id": self.run_id }));
     }
 
     fn flush_pending_clear(&mut self) {
@@ -243,50 +327,101 @@ impl Outputs {
         }
     }
 
-    /// Size-capped copy of `out`: one output over 8 MiB, or a cell past 32 MiB.
-    fn capped(&mut self, out: Value) -> Value {
-        let size = serde_json::to_string(&out).map(|s| s.len()).unwrap_or(0);
-        if size > MAX_OUTPUT_BYTES || self.bytes + size > MAX_CELL_BYTES {
-            return too_large(size);
+    fn enter_truncated(&mut self, oversize_bytes: Option<usize>) {
+        if self.truncated {
+            return;
         }
-        self.bytes += size;
-        out
+        self.flush_stream();
+        self.truncated = true;
+        let notice = match oversize_bytes {
+            Some(sz) => too_large(sz),
+            None => count_limit_notice(),
+        };
+        self.items.push(notice);
+        self.display_ids.push(None);
+        self.emit_set(self.items.len() - 1);
     }
 
     fn push(&mut self, out: Value, display_id: Option<String>) {
+        if self.truncated {
+            return;
+        }
         self.flush_pending_clear();
-        let out = self.capped(out);
+        self.flush_stream();
+        let size = serde_json::to_string(&out).map(|s| s.len()).unwrap_or(0);
+        if size > MAX_OUTPUT_BYTES || self.bytes.saturating_add(size) > MAX_CELL_BYTES {
+            self.enter_truncated(Some(size));
+            return;
+        }
+        if self.items.len() >= MAX_CELL_OUTPUT_ITEMS {
+            self.enter_truncated(None);
+            return;
+        }
+        self.bytes = self.bytes.saturating_add(size);
         self.items.push(out);
         self.display_ids.push(display_id);
         self.emit_set(self.items.len() - 1);
     }
 
     fn stream(&mut self, content: &Value) {
+        if self.truncated {
+            return;
+        }
         self.flush_pending_clear();
         let name = content
             .get("name")
             .and_then(Value::as_str)
             .unwrap_or("stdout");
         let text = content.get("text").and_then(Value::as_str).unwrap_or("");
+        if text.is_empty() {
+            return;
+        }
         // Consecutive chunks of one stream merge into one output, as Jupyter does.
-        // Mutate the existing JSON string in-place so repeated stream chunks stay
-        // amortized O(1) instead of O(N^2) format!-reallocation.
-        if let Some(last) = self.items.last_mut() {
-            if last.get("output_type").and_then(Value::as_str) == Some("stream")
+        // Push immediately into `self.items[idx]["text"]` in O(delta) and coalesce
+        // only the delta slice (`<= 64 KiB` / `40 ms`) into `output_append` SSE frames.
+        let last_matches = self.items.last().is_some_and(|last| {
+            last.get("output_type").and_then(Value::as_str) == Some("stream")
                 && last.get("name").and_then(Value::as_str) == Some(name)
+        });
+        if last_matches {
+            let idx = self.items.len() - 1;
+            let cur_len = self.items[idx]
+                .get("text")
+                .and_then(Value::as_str)
+                .map_or(0, str::len);
+            let new_item_len = cur_len.saturating_add(text.len());
+            if new_item_len > MAX_OUTPUT_BYTES
+                || self.bytes.saturating_add(text.len()) > MAX_CELL_BYTES
             {
-                if let Some(Value::String(existing)) = last.get_mut("text") {
-                    if existing.len().saturating_add(text.len()) <= MAX_OUTPUT_BYTES
-                        && self.bytes.saturating_add(text.len()) <= MAX_CELL_BYTES
-                    {
-                        existing.push_str(text);
-                        self.bytes += text.len();
-                        self.emit_set(self.items.len() - 1);
-                        return;
+                self.enter_truncated(Some(new_item_len));
+                return;
+            }
+            if let Some(Value::String(existing)) = self.items[idx].get_mut("text") {
+                existing.push_str(text);
+                self.bytes = self.bytes.saturating_add(text.len());
+                let should_flush = match self.pending_stream.as_mut() {
+                    Some(p) if p.index == idx && p.name == name => {
+                        p.buf.push_str(text);
+                        p.buf.len() >= STREAM_COALESCE_BYTES
                     }
+                    _ => {
+                        self.flush_stream();
+                        self.pending_stream = Some(PendingStream {
+                            index: idx,
+                            name: name.to_string(),
+                            buf: text.to_string(),
+                            first_at: Instant::now(),
+                        });
+                        text.len() >= STREAM_COALESCE_BYTES
+                    }
+                };
+                if should_flush {
+                    self.flush_stream();
                 }
+                return;
             }
         }
+        self.flush_stream();
         self.push(
             json!({ "output_type": "stream", "name": name, "text": text }),
             None,
@@ -294,6 +429,9 @@ impl Outputs {
     }
 
     fn display(&mut self, content: &Value, execution_count: Option<u64>) {
+        if self.truncated {
+            return;
+        }
         let mut out = json!({
             "output_type": if execution_count.is_some() { "execute_result" } else { "display_data" },
             "data": content.get("data").cloned().unwrap_or_else(|| json!({})),
@@ -310,12 +448,16 @@ impl Outputs {
     }
 
     fn update_display(&mut self, content: &Value) {
+        if self.truncated {
+            return;
+        }
         let Some(id) = content
             .pointer("/transient/display_id")
             .and_then(Value::as_str)
         else {
             return;
         };
+        self.flush_stream();
         for i in 0..self.items.len() {
             if self.display_ids[i].as_deref() == Some(id) {
                 let mut out = json!({
@@ -326,7 +468,17 @@ impl Outputs {
                 if let Some(n) = self.items[i].get("execution_count") {
                     out["execution_count"] = n.clone();
                 }
-                self.items[i] = self.capped(out);
+                let old_size = serde_json::to_string(&self.items[i])
+                    .map(|s| s.len())
+                    .unwrap_or(0);
+                let new_size = serde_json::to_string(&out).map(|s| s.len()).unwrap_or(0);
+                let next_total = self.bytes.saturating_sub(old_size).saturating_add(new_size);
+                if new_size > MAX_OUTPUT_BYTES || next_total > MAX_CELL_BYTES {
+                    self.enter_truncated(Some(new_size));
+                    return;
+                }
+                self.bytes = next_total;
+                self.items[i] = out;
                 self.emit_set(i);
             }
         }
@@ -532,6 +684,7 @@ impl JupyterKernel {
             debugger: AtomicBool::new(false),
             stderr: StdMutex::new(String::new()),
             stopping: AtomicBool::new(false),
+            active_outputs: Arc::new(StdMutex::new(None)),
         });
         let _ = core.events.send(core.status_event());
         let mut tasks = Vec::new();
@@ -790,6 +943,10 @@ impl JupyterKernel {
         self.core.status_event()
     }
 
+    pub fn output_snapshot_event(&self) -> Option<Value> {
+        self.core.output_snapshot_event()
+    }
+
     pub fn debugger(&self) -> bool {
         self.core.debugger.load(Ordering::Acquire)
     }
@@ -829,13 +986,22 @@ impl JupyterKernel {
             self.core.unregister(&id);
             return Err(Error::Upstream(format!("send execute_request: {e}")));
         }
+        *lock(&self.core.active_outputs) = Some(ActiveOutputs {
+            run_id: run_id.to_string(),
+            items: Vec::new(),
+            seq: OUTPUT_EVENT_SEQ.load(Ordering::Relaxed),
+        });
+        let _active_guard = ActiveOutputsGuard(&self.core.active_outputs);
         let mut out = Outputs {
             run_id: run_id.to_string(),
             events: self.core.events.clone(),
+            active_outputs: Arc::clone(&self.core.active_outputs),
             items: Vec::new(),
             display_ids: Vec::new(),
             clear_pending: false,
             bytes: 0,
+            truncated: false,
+            pending_stream: None,
         };
         let deadline = timeout.map(|t| Instant::now() + t);
         let (mut reply, mut idle) = (None::<Value>, false);
@@ -843,8 +1009,13 @@ impl JupyterKernel {
             if reply.is_some() && idle {
                 break Ok(());
             }
+            let flush_at = out.next_flush_at();
             let m = tokio::select! {
                 m = rx.recv() => m,
+                _ = async { tokio::time::sleep_until(flush_at.unwrap_or_else(Instant::now)).await }, if flush_at.is_some() => {
+                    out.flush_stream();
+                    continue;
+                }
                 _ = status_rx.wait_for(|s| s.state == "dead") => {
                     let code = self.status().exit_code;
                     let text = dead_message(code);
@@ -893,6 +1064,7 @@ impl JupyterKernel {
                 _ => {}
             }
         };
+        out.flush_stream();
         self.core.unregister(&id);
         self.cancel_input();
         let status = match result {
@@ -1094,10 +1266,13 @@ mod tests {
             Outputs {
                 run_id: "r".into(),
                 events: tx,
+                active_outputs: Arc::new(StdMutex::new(None)),
                 items: Vec::new(),
                 display_ids: Vec::new(),
                 clear_pending: false,
                 bytes: 0,
+                truncated: false,
+                pending_stream: None,
             },
             rx,
         )

@@ -5,6 +5,7 @@ import {
   buildK8sLogsPacket,
   defaultPort,
   fillTemplate,
+  parseHeaderLines,
   pathProblem,
   podHttpToApiDraft,
   prettyBody,
@@ -115,4 +116,18 @@ test('buildK8sLogsPacket tail-caps lines & chars and scrubs inline secrets', () 
   assert.equal(charCapped.truncated, true);
   assert.equal(charCapped.logs.length, 20);
   assert.ok(charCapped.logs.endsWith('TAIL_END'));
+});
+
+test('parseHeaderLines flags malformed header lines instead of omitting them', () => {
+  const ok = parseHeaderLines('Accept: application/json\n\nX-Trace-Id: abc:123\n');
+  assert.equal(ok.error, null);
+  assert.deepEqual(ok.headers, { Accept: 'application/json', 'X-Trace-Id': 'abc:123' });
+
+  const missingColon = parseHeaderLines('Accept: application/json\nAuthorization Bearer tok');
+  assert.equal(missingColon.invalidLine, 2);
+  assert.match(missingColon.error ?? '', /line 2.*missing/i);
+
+  const badName = parseHeaderLines('Bad Header: 1');
+  assert.equal(badName.invalidLine, 1);
+  assert.match(badName.error ?? '', /invalid header name/i);
 });

@@ -22,8 +22,11 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
+
+use dashmap::DashMap;
 
 use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -58,11 +61,48 @@ struct RootShared {
     pending: Mutex<Pending>,
 }
 
+/// Maximum distinct paths buffered per root before promoting debounced
+/// cache invalidation to a root-level invalidation.
+const MAX_PENDING_INVALIDATE_PATHS: usize = 256;
+
+static WATCHED_ROOT_GENS: OnceLock<DashMap<PathBuf, u64>> = OnceLock::new();
+static NEXT_WATCH_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn watched_root_gens() -> &'static DashMap<PathBuf, u64> {
+    WATCHED_ROOT_GENS.get_or_init(DashMap::new)
+}
+
+fn bump_root_generation(root: &Path) {
+    let next = NEXT_WATCH_GEN.fetch_add(1, Ordering::Relaxed);
+    watched_root_gens().insert(root.to_path_buf(), next);
+}
+
+/// Combined watcher generation across `roots`, or `None` if any root does not
+/// currently have an active OS watcher.
+pub(crate) fn watched_roots_generation(roots: &[PathBuf]) -> Option<u64> {
+    if roots.is_empty() {
+        return None;
+    }
+    let gens = watched_root_gens();
+    let mut acc: u64 = 0x9E37_79B9_7F4A_7C15;
+    for r in roots {
+        let g = gens.get(r).map(|v| *v)?;
+        acc = acc.rotate_left(13) ^ g.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    Some(acc)
+}
+
 #[derive(Default)]
 struct Pending {
     dirs: HashSet<PathBuf>,
     /// A dropped-events rescan: every watched folder may be stale.
     all: bool,
+    /// Deduplicated paths queued for debounced file-index invalidation.
+    index_paths: HashSet<PathBuf>,
+    /// Deduplicated paths queued for debounced dir-listing invalidation (entry create/remove/rename only).
+    listing_paths: HashSet<PathBuf>,
+    /// True when rescan/overflow requires full root cache invalidation.
+    invalidate_all: bool,
     scheduled: bool,
     last_flush: Option<Instant>,
 }
@@ -261,12 +301,14 @@ impl FsWatchRegistry {
         let mut dropped = Vec::with_capacity(removed_keys.len());
         for key in removed_keys {
             if let Some(w) = g.roots.remove(&key) {
+                watched_root_gens().remove(&key);
                 dropped.push(w);
             }
         }
         for root in wanted {
             if let Entry::Vacant(slot) = g.roots.entry(root) {
                 if let Some(w) = arm(slot.key(), Arc::downgrade(&self.inner)) {
+                    bump_root_generation(slot.key());
                     slot.insert(w);
                 }
             }
@@ -341,23 +383,8 @@ fn arm(root: &Path, inner: Weak<Mutex<Inner>>) -> Option<RootWatch> {
         {
             return;
         }
-        // Reconcile changed paths incrementally in the search & trigram index (`I03`)
-        // instead of dropping the entire root index on every single file edit; only
-        // full rescans or pathless events invalidate the whole root.
-        if rescan || ev.paths.is_empty() {
-            crate::target::invalidate_file_index_cache(&cb.root);
-        } else {
-            for p in &ev.paths {
-                if !is_noisy_watch_path(p, &cb.root) {
-                    crate::target::invalidate_file_index_cache(p);
-                }
-            }
-        }
-        // Content-only writes never alter directory listings, so do not emit tree events.
-        if !rescan && !is_listing {
-            return;
-        }
-        let hits: Vec<PathBuf> = {
+        bump_root_generation(&cb.root);
+        let hits: Vec<PathBuf> = if rescan || is_listing {
             let interest = cb.interest.read().unwrap_or_else(|e| e.into_inner());
             ev.paths
                 .iter()
@@ -366,14 +393,35 @@ fn arm(root: &Path, inner: Weak<Mutex<Inner>>) -> Option<RootWatch> {
                 .filter(|d| interest.contains(*d))
                 .map(Path::to_path_buf)
                 .collect()
+        } else {
+            Vec::new()
         };
-        if !rescan && hits.is_empty() {
-            return;
-        }
         let mut p = lock(&cb.pending);
+        if rescan || ev.paths.is_empty() {
+            p.invalidate_all = true;
+            p.index_paths.clear();
+            p.listing_paths.clear();
+        } else if !p.invalidate_all {
+            for path in &ev.paths {
+                if is_noisy_watch_path(path, &cb.root) {
+                    continue;
+                }
+                if p.index_paths.len() >= MAX_PENDING_INVALIDATE_PATHS {
+                    p.invalidate_all = true;
+                    p.index_paths.clear();
+                    p.listing_paths.clear();
+                    break;
+                }
+                p.index_paths.insert(path.clone());
+                if is_listing {
+                    p.listing_paths.insert(path.clone());
+                }
+            }
+        }
         p.all |= rescan;
         p.dirs.extend(hits);
-        if !p.scheduled {
+        let has_work = p.invalidate_all || !p.index_paths.is_empty() || p.all || !p.dirs.is_empty();
+        if has_work && !p.scheduled {
             p.scheduled = true;
             rt.spawn(flush_later(inner.clone(), cb.clone()));
         }
@@ -386,7 +434,8 @@ fn arm(root: &Path, inner: Weak<Mutex<Inner>>) -> Option<RootWatch> {
     })
 }
 
-/// Wait out the debounce (and the per-root gap), then send what piled up.
+/// Wait out the debounce (and the per-root gap), invalidate deduplicated caches,
+/// then send what piled up for watched tree listings.
 async fn flush_later(inner: Weak<Mutex<Inner>>, shared: Arc<RootShared>) {
     let wait = {
         let p = lock(&shared.pending);
@@ -398,12 +447,37 @@ async fn flush_later(inner: Weak<Mutex<Inner>>, shared: Arc<RootShared>) {
     tokio::time::sleep(wait).await;
     // Taken and unscheduled together: a change landing after this schedules
     // the next flush instead of being swallowed.
-    let (dirs, all) = {
+    let (dirs, all, invalidate_all, listing_paths, index_paths) = {
         let mut p = lock(&shared.pending);
         p.scheduled = false;
         p.last_flush = Some(Instant::now());
-        (std::mem::take(&mut p.dirs), std::mem::take(&mut p.all))
+        (
+            std::mem::take(&mut p.dirs),
+            std::mem::take(&mut p.all),
+            std::mem::take(&mut p.invalidate_all),
+            std::mem::take(&mut p.listing_paths),
+            std::mem::take(&mut p.index_paths),
+        )
     };
+    if invalidate_all || !index_paths.is_empty() || !listing_paths.is_empty() {
+        let root_clone = shared.root.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if invalidate_all {
+                crate::target::invalidate_dir_listing_cache_for(&root_clone);
+                crate::target::invalidate_file_index_cache(&root_clone);
+            } else {
+                for lp in &listing_paths {
+                    crate::target::invalidate_dir_listing_cache_for(lp);
+                }
+                let batch: Vec<PathBuf> = index_paths.into_iter().collect();
+                crate::target::invalidate_file_index_cache_batch(&batch);
+            }
+        })
+        .await;
+    }
+    if !all && dirs.is_empty() {
+        return;
+    }
     let Some(inner) = inner.upgrade() else { return };
     let g = lock(&inner);
     let Some(tx) = g.events.clone() else { return };

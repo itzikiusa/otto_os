@@ -282,6 +282,7 @@ pub fn policy_for(method: &Method, matched_path: &str) -> PolicyDecision {
         }
         "connections" | "connection-sections" | "network-profiles" => connections_policy(p, get),
         "db" if p == "/db/mongosh" => Require(Database, View),
+        "db" if p == "/db/history" => Require(Database, if get { View } else { Edit }),
         "db" if p.starts_with("/db/multi-run")
             || p.starts_with("/db/saved-queries")
             || p.starts_with("/db/dashboards")
@@ -1768,6 +1769,16 @@ mod tests {
         // caught by the `policy_coverage` gate, not by anything at runtime.
         assert_eq!(
             pol(Method::GET, "/api/v1/db/mongosh"),
+            Require(Database, View)
+        );
+    }
+
+    #[test]
+    fn all_connections_history_is_database_view() {
+        // `GET /db/history` (All connections history) had no arm → fail-closed
+        // `Deny` for every caller, root included.
+        assert_eq!(
+            pol(Method::GET, "/api/v1/db/history"),
             Require(Database, View)
         );
     }

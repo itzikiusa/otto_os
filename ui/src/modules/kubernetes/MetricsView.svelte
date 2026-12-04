@@ -13,6 +13,7 @@
   import { pollWhileVisible } from '../../lib/poll';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText, providerErrorText } from '../../lib/loadError';
+  import { isAbortError } from '../../lib/api/client';
   import { k8sApi } from '../../lib/api/k8s';
   import type { K8sMonitorSeries, K8sPodMetrics } from '../../lib/api/types';
   import { formatBytes, formatMillicores } from './k8s-util';
@@ -31,35 +32,44 @@
   let historyError = $state('');
   let historyLoading = $state(true);
   let historySeq = 0;
+  let historyAbort: AbortController | null = null;
   async function loadHistory(): Promise<void> {
+    historyAbort?.abort();
+    const ac = new AbortController();
+    historyAbort = ac;
     const seq = ++historySeq;
+    const [cid, n, p] = [clusterId, ns, pod];
     historyLoading = true;
     try {
       const [ws, rps] = await Promise.all([
-        k8sApi.monitorSeries(clusterId, { metric: 'mem_working_set_bytes', pod, ns: ns || undefined, window: '1h' }),
-        k8sApi.monitorSeries(clusterId, { metric: 'http_requests_total', pod, ns: ns || undefined, window: '1h' }),
+        k8sApi.monitorSeries(cid, { metric: 'mem_working_set_bytes', pod: p, ns: n || undefined, window: '1h' }, ac.signal),
+        k8sApi.monitorSeries(cid, { metric: 'http_requests_total', pod: p, ns: n || undefined, window: '1h' }, ac.signal),
       ]);
-      if (seq !== historySeq) return;
+      if (seq !== historySeq || ac.signal.aborted) return;
       let mem: K8sMonitorSeries | null = ws.points.length ? ws : null;
       if (!mem) {
-        const sys = await k8sApi.monitorSeries(clusterId, { metric: 'mem_sys_bytes', pod, ns: ns || undefined, window: '1h' });
-        if (seq !== historySeq) return;
+        const sys = await k8sApi.monitorSeries(cid, { metric: 'mem_sys_bytes', pod: p, ns: n || undefined, window: '1h' }, ac.signal);
+        if (seq !== historySeq || ac.signal.aborted) return;
         if (sys.points.length) mem = sys;
       }
       history = { mem, rps: rps.points.length ? rps : null };
       historyError = '';
     } catch (e) {
-      if (seq !== historySeq) return;
+      if (seq !== historySeq || ac.signal.aborted || isAbortError(e)) return;
       historyError = providerErrorText(e);
     } finally {
+      if (historyAbort === ac) historyAbort = null;
       if (seq === historySeq) historyLoading = false;
     }
   }
   $effect(() => {
     void clusterId;
+    void ns;
     void pod;
     untrack(() => void loadHistory());
     return () => {
+      historyAbort?.abort();
+      historyAbort = null;
       historySeq++;
     };
   });
@@ -82,12 +92,19 @@
     const [c, n, p] = [clusterId, ns, pod];
     try {
       const r = await k8sApi.metrics(c, n, signal, p);
-      if (seq !== metricsSeq) return;
-      available = r.available;
+      if (seq !== metricsSeq || signal?.aborted) return;
+      // Distinguish transient upstream failures ("unavailable") from a cluster
+      // without metrics-server ("unsupported"): keep the last valid sample and
+      // surface a retryable error instead of claiming metrics-server is missing.
+      if (r.status === 'unavailable' || (!r.available && r.error)) {
+        error = r.error || 'Metrics server is temporarily unavailable.';
+        return;
+      }
+      available = r.status ? r.status !== 'unsupported' : r.available;
       metrics = r.pods.find((m) => m.name === p && m.namespace === n) ?? null;
       error = '';
     } catch (e) {
-      if (seq !== metricsSeq || signal?.aborted) return;
+      if (seq !== metricsSeq || signal?.aborted || isAbortError(e)) return;
       error = loadErrorText(e);
     } finally {
       if (seq === metricsSeq) loading = false;

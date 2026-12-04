@@ -11,6 +11,9 @@ use std::collections::HashSet;
 /// At 32 bytes per Value slot, this caps the matrix itself near 64 MiB; the
 /// input file byte cap separately bounds the strings/objects carried by it.
 const MAX_EXPANDED_CELLS: usize = 2_000_000;
+const MAX_IMPORT_ROWS: usize = 500_000;
+const MAX_IMPORT_COLUMNS: usize = 4_096;
+const MAX_IMPORT_FIELD_BYTES: usize = 16 * 1024 * 1024;
 
 use otto_core::{Error, Result};
 
@@ -76,15 +79,25 @@ pub fn parse_rows(format: ImportFormat, bytes: &[u8]) -> Result<ParsedTable> {
     match format {
         ImportFormat::Csv => parse_delimited(bytes, ','),
         ImportFormat::Tsv => parse_delimited(bytes, '\t'),
-        ImportFormat::Ndjson => parse_objects(
-            std::str::from_utf8(bytes)
-                .map_err(|_| Error::Invalid("import file is not valid UTF-8".into()))?
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .map(serde_json::from_str::<Value>)
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|e| Error::Invalid(format!("invalid NDJSON: {e}")))?,
-        ),
+        ImportFormat::Ndjson => {
+            let text = std::str::from_utf8(bytes)
+                .map_err(|_| Error::Invalid("import file is not valid UTF-8".into()))?;
+            let mut objects = Vec::new();
+            for line in text.lines() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if objects.len() >= MAX_IMPORT_ROWS {
+                    return Err(Error::Invalid(format!(
+                        "import exceeds {MAX_IMPORT_ROWS} rows; split the file into smaller batches"
+                    )));
+                }
+                let val: Value = serde_json::from_str(line)
+                    .map_err(|e| Error::Invalid(format!("invalid NDJSON: {e}")))?;
+                objects.push(val);
+            }
+            parse_objects(objects)
+        }
         ImportFormat::Json => {
             let v: Value = serde_json::from_slice(bytes)
                 .map_err(|e| Error::Invalid(format!("invalid JSON: {e}")))?;
@@ -107,6 +120,11 @@ fn parse_objects(objects: Vec<Value>) -> Result<ParsedTable> {
     let mut columns: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
     let row_count = objects.len();
+    if row_count > MAX_IMPORT_ROWS {
+        return Err(Error::Invalid(format!(
+            "import exceeds {MAX_IMPORT_ROWS} rows; split the file into smaller batches"
+        )));
+    }
     let mut maps: Vec<Map<String, Value>> = Vec::with_capacity(objects.len());
     for obj in objects {
         let Value::Object(map) = obj else {
@@ -117,6 +135,11 @@ fn parse_objects(objects: Vec<Value>) -> Result<ParsedTable> {
         for k in map.keys() {
             if seen.insert(k.clone()) {
                 columns.push(k.clone());
+                if columns.len() > MAX_IMPORT_COLUMNS {
+                    return Err(Error::Invalid(format!(
+                        "import exceeds {MAX_IMPORT_COLUMNS} columns; split the file or project fewer fields"
+                    )));
+                }
                 if row_count > MAX_EXPANDED_CELLS / columns.len() {
                     return Err(Error::Invalid(format!(
                         "JSON import exceeds {MAX_EXPANDED_CELLS} expanded cells (rows × union of fields); split the file into smaller batches or use fewer fields"
@@ -142,20 +165,76 @@ fn parse_objects(objects: Vec<Value>) -> Result<ParsedTable> {
 }
 
 /// Minimal RFC-4180-style delimited parser (handles quoted fields with embedded
-/// delimiters, quotes, and newlines). First record = header.
+/// delimiters, quotes, and newlines). First record = header. Streams rows
+/// directly into `Vec<Vec<Value>>` with explicit column, row, cell, and field
+/// bounds so bounded uploads never build two full matrices in memory.
 fn parse_delimited(bytes: &[u8], delim: char) -> Result<ParsedTable> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| Error::Invalid("import file is not valid UTF-8".into()))?;
-    let mut records: Vec<Vec<String>> = Vec::new();
     let mut field = String::new();
     let mut record: Vec<String> = Vec::new();
+    let mut columns: Option<Vec<String>> = None;
+    let mut rows: Vec<Vec<Value>> = Vec::new();
     let mut in_quotes = false;
     let mut chars = text.chars().peekable();
+
+    let flush_record = |record: &mut Vec<String>,
+                        columns: &mut Option<Vec<String>>,
+                        rows: &mut Vec<Vec<Value>>|
+     -> Result<()> {
+        if record.is_empty() || (record.len() == 1 && record[0].is_empty()) {
+            record.clear();
+            return Ok(());
+        }
+        match columns {
+            None => {
+                if record.len() > MAX_IMPORT_COLUMNS {
+                    return Err(Error::Invalid(format!(
+                        "import exceeds {MAX_IMPORT_COLUMNS} columns; split the file or project fewer fields"
+                    )));
+                }
+                *columns = Some(std::mem::take(record));
+            }
+            Some(cols) => {
+                if record.len() != cols.len() {
+                    return Err(Error::Invalid(format!(
+                        "row {} has {} field(s) but the header has {} column(s)",
+                        rows.len() + 2,
+                        record.len(),
+                        cols.len()
+                    )));
+                }
+                if rows.len() >= MAX_IMPORT_ROWS {
+                    return Err(Error::Invalid(format!(
+                        "import exceeds {MAX_IMPORT_ROWS} rows; split the file into smaller batches"
+                    )));
+                }
+                if rows.len() + 1 > MAX_EXPANDED_CELLS / cols.len().max(1) {
+                    return Err(Error::Invalid(format!(
+                        "import exceeds {MAX_EXPANDED_CELLS} cells (rows × columns); split the file into smaller batches"
+                    )));
+                }
+                rows.push(record.drain(..).map(Value::String).collect());
+            }
+        }
+        Ok(())
+    };
+
+    let push_char = |field: &mut String, ch: char| -> Result<()> {
+        if field.len() + ch.len_utf8() > MAX_IMPORT_FIELD_BYTES {
+            return Err(Error::Invalid(format!(
+                "import field exceeds {MAX_IMPORT_FIELD_BYTES} bytes"
+            )));
+        }
+        field.push(ch);
+        Ok(())
+    };
+
     while let Some(c) = chars.next() {
         match c {
             '"' if in_quotes => {
                 if chars.peek() == Some(&'"') {
-                    field.push('"');
+                    push_char(&mut field, '"')?;
                     chars.next();
                 } else {
                     in_quotes = false;
@@ -163,42 +242,61 @@ fn parse_delimited(bytes: &[u8], delim: char) -> Result<ParsedTable> {
             }
             '"' => in_quotes = true,
             _ if c == delim && !in_quotes => {
+                if columns.is_none() && record.len() >= MAX_IMPORT_COLUMNS {
+                    return Err(Error::Invalid(format!(
+                        "import exceeds {MAX_IMPORT_COLUMNS} columns; split the file or project fewer fields"
+                    )));
+                }
                 record.push(std::mem::take(&mut field));
             }
             '\n' if !in_quotes => {
                 record.push(std::mem::take(&mut field));
-                records.push(std::mem::take(&mut record));
+                flush_record(&mut record, &mut columns, &mut rows)?;
             }
             '\r' if !in_quotes => {} // swallow CR (CRLF)
-            _ => field.push(c),
+            _ => push_char(&mut field, c)?,
         }
     }
     if !field.is_empty() || !record.is_empty() {
         record.push(field);
-        records.push(record);
+        flush_record(&mut record, &mut columns, &mut rows)?;
     }
-    let mut iter = records
-        .into_iter()
-        .filter(|r| !(r.len() == 1 && r[0].is_empty()));
-    let columns = iter
-        .next()
-        .ok_or_else(|| Error::Invalid("delimited file has no header row".into()))?;
-    // Reject mismatched arity instead of silently dropping extra cells / padding
-    // short rows with NULL — a malformed file would otherwise import skewed data
-    // with no error. Row numbers are 1-based counting the header as row 1.
-    let mut rows: Vec<Vec<Value>> = Vec::new();
-    for (i, r) in iter.enumerate() {
-        if r.len() != columns.len() {
-            return Err(Error::Invalid(format!(
-                "row {} has {} field(s) but the header has {} column(s)",
-                i + 2,
-                r.len(),
-                columns.len()
-            )));
-        }
-        rows.push(r.into_iter().map(Value::String).collect());
-    }
+    let columns =
+        columns.ok_or_else(|| Error::Invalid("delimited file has no header row".into()))?;
     Ok(ParsedTable { columns, rows })
+}
+
+/// Coerce parsed delimited string cells to inferred JSON scalars in place so
+/// MongoDB imports do not allocate a second full table copy.
+pub fn coerce_rows_in_place(rows: &mut [Vec<Value>]) {
+    for row in rows {
+        for cell in row.iter_mut() {
+            let next = match cell {
+                Value::String(s) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        Some(Value::Null)
+                    } else if trimmed.eq_ignore_ascii_case("true") {
+                        Some(Value::Bool(true))
+                    } else if trimmed.eq_ignore_ascii_case("false") {
+                        Some(Value::Bool(false))
+                    } else if let Ok(n) = trimmed.parse::<i64>() {
+                        Some(Value::from(n))
+                    } else if let Ok(f) = trimmed.parse::<f64>() {
+                        f.is_finite()
+                            .then(|| serde_json::Number::from_f64(f).map(Value::Number))
+                            .flatten()
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(v) = next {
+                *cell = v;
+            }
+        }
+    }
 }
 
 /// Render a JSON value as a SQL literal for `flavor`. Strings are single-quoted

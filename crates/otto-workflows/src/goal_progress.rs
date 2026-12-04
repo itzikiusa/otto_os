@@ -3,7 +3,7 @@
 //! checkpoints (or settled loop history), and formatting the headline and chat
 //! status lines from one shared source of truth. Pure.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use otto_core::workflows::{
     Criterion, CriterionPoint, CriterionProgress, GoalCriterion, GoalProgress, HoldKind,
@@ -43,6 +43,123 @@ struct CheckSlot<'a> {
     criteria: Vec<Criterion>,
 }
 
+struct CriteriaSummary {
+    criteria: Vec<GoalCriterion>,
+    any_check_output: bool,
+    all_total: u32,
+    all_met: u32,
+    slot_verdicts: Vec<Option<&'static str>>,
+}
+
+fn summarize_criteria<'a>(
+    run: &'a WorkflowRun,
+    slots: &[CheckSlot<'a>],
+    cp_by_slot: &HashMap<(&'a str, usize), BTreeMap<u32, &'a Value>>,
+) -> CriteriaSummary {
+    let mut criteria_out: Vec<GoalCriterion> = Vec::new();
+    let mut any_check_output = false;
+    let mut all_total: u32 = 0;
+    let mut all_met: u32 = 0;
+    let mut slot_verdicts: Vec<Option<&'static str>> = Vec::with_capacity(slots.len());
+
+    for slot in slots {
+        let rounds = collect_slot_rounds(run, slot, cp_by_slot);
+        if !rounds.is_empty() {
+            any_check_output = true;
+        }
+        let awaiting_id = slot
+            .loop_id
+            .or(Some(slot.step_id.as_str()))
+            .and_then(|nid| {
+                run.nodes
+                    .iter()
+                    .find(|s| s.node_id == nid)
+                    .and_then(|s| s.attention.as_ref())
+                    .and_then(|a| a.criterion_id.as_deref())
+            });
+        let latest = rounds.last().map(|(_, v)| *v);
+        slot_verdicts.push(
+            latest
+                .and_then(|v| v.get("verdict").and_then(Value::as_str))
+                .and_then(|v| match v {
+                    "achieved" => Some("achieved"),
+                    "continue" => Some("continue"),
+                    "blocked" => Some("blocked"),
+                    _ => None,
+                }),
+        );
+        // Index each round's criteria array once by `id` so matching N criteria
+        // across R rounds is O(N + R) instead of O(N^2 * R).
+        let round_maps: Vec<(u32, HashMap<&str, &Value>)> = rounds
+            .iter()
+            .map(|(iter, val)| (*iter, index_criterion_rows(val)))
+            .collect();
+        let defs = slot_criteria_defs(slot, latest);
+        for (id, text) in defs {
+            let awaiting = awaiting_id == Some(id.as_str());
+            let mut last_row: Option<&Value> = None;
+            let keep_row = criteria_out.len() < MAX_GOAL_CRITERIA;
+            let mut history = Vec::new();
+            if keep_row {
+                for (iter, row_map) in &round_maps {
+                    if let Some(&row) = row_map.get(id.as_str()) {
+                        let met = row.get("met").and_then(Value::as_bool).unwrap_or(false);
+                        let progress = parse_progress(row.get("progress"));
+                        history.push(CriterionPoint {
+                            iteration: *iter,
+                            met,
+                            value: progress.as_ref().and_then(|p| p.value),
+                        });
+                        last_row = Some(row);
+                    }
+                }
+                if history.len() > MAX_HISTORY {
+                    let drop = history.len() - MAX_HISTORY;
+                    history.drain(..drop);
+                }
+            } else {
+                // Past the overview row cap: still count met/total from the
+                // latest check so clipping never reports an unmet goal as met.
+                last_row = round_maps
+                    .last()
+                    .and_then(|(_, m)| m.get(id.as_str()).copied());
+            }
+            let met = if awaiting {
+                None
+            } else {
+                last_row.and_then(|r| r.get("met").and_then(Value::as_bool))
+            };
+            all_total += 1;
+            if !awaiting && met == Some(true) {
+                all_met += 1;
+            }
+            if keep_row {
+                let progress = last_row
+                    .and_then(|r| parse_progress(r.get("progress")))
+                    .map(compact_progress);
+                criteria_out.push(GoalCriterion {
+                    step_id: slot.step_id.clone(),
+                    step_name: slot.step_name.clone(),
+                    id,
+                    text: clip(&text, 120),
+                    met,
+                    awaiting,
+                    progress,
+                    history,
+                });
+            }
+        }
+    }
+
+    CriteriaSummary {
+        criteria: criteria_out,
+        any_check_output,
+        all_total,
+        all_met,
+        slot_verdicts,
+    }
+}
+
 /// Compute `RunOverview.goal` across every loop with a `check` step (plus any
 /// top-level `check` step when the graph has a goal loop). Keyed by
 /// `(step_id, id)` so two check steps with identical criterion ids stay
@@ -80,92 +197,32 @@ pub fn compute(
     }
 
     let slots = collect_check_slots(graph, &goal_loops);
-    let mut criteria_out: Vec<GoalCriterion> = Vec::new();
-    let mut any_check_output = false;
-    let mut all_total: u32 = 0;
-    let mut all_met: u32 = 0;
-    let mut slot_verdicts: Vec<Option<&'static str>> = Vec::with_capacity(slots.len());
-
-    for slot in &slots {
-        let rounds = collect_slot_rounds(run, slot);
-        if !rounds.is_empty() {
-            any_check_output = true;
+    // Index check checkpoints and per-loop stats once per compute call (borrowing
+    // `&Value`, zero Value clones) instead of scanning all checkpoints per slot.
+    let mut cp_by_slot: HashMap<(&str, usize), BTreeMap<u32, &Value>> = HashMap::new();
+    let mut loop_cp_stats: HashMap<&str, (u32, u64)> = HashMap::new();
+    for cp in &run.checkpoints {
+        let entry = loop_cp_stats.entry(cp.loop_id.as_str()).or_insert((0, 0));
+        entry.0 = entry.0.max(cp.iteration as u32);
+        if cp.node_id != cp.loop_id {
+            entry.1 = entry.1.saturating_add(cp.active_ms);
         }
-        let awaiting_id = slot
-            .loop_id
-            .or(Some(slot.step_id.as_str()))
-            .and_then(|nid| {
-                run.nodes
-                    .iter()
-                    .find(|s| s.node_id == nid)
-                    .and_then(|s| s.attention.as_ref())
-                    .and_then(|a| a.criterion_id.as_deref())
-            });
-        let latest = rounds.last().map(|(_, v)| v);
-        slot_verdicts.push(
-            latest
-                .and_then(|v| v.get("verdict").and_then(Value::as_str))
-                .and_then(|v| match v {
-                    "achieved" => Some("achieved"),
-                    "continue" => Some("continue"),
-                    "blocked" => Some("blocked"),
-                    _ => None,
-                }),
-        );
-        let defs = slot_criteria_defs(slot, latest);
-        for (id, text) in defs {
-            let awaiting = awaiting_id == Some(id.as_str());
-            let mut last_row: Option<&Value> = None;
-            let keep_row = criteria_out.len() < MAX_GOAL_CRITERIA;
-            let mut history = Vec::new();
-            if keep_row {
-                for (iter, check_val) in &rounds {
-                    if let Some(row) = find_criterion_row(check_val, &id) {
-                        let met = row.get("met").and_then(Value::as_bool).unwrap_or(false);
-                        let progress = parse_progress(row.get("progress"));
-                        history.push(CriterionPoint {
-                            iteration: *iter,
-                            met,
-                            value: progress.as_ref().and_then(|p| p.value),
-                        });
-                        last_row = Some(row);
-                    }
-                }
-                if history.len() > MAX_HISTORY {
-                    let drop = history.len() - MAX_HISTORY;
-                    history.drain(..drop);
-                }
-            } else {
-                // Past the overview row cap: still count met/total from the
-                // latest check so clipping never reports an unmet goal as met.
-                last_row = latest.and_then(|v| find_criterion_row(v, &id));
-            }
-            let met = if awaiting {
-                None
-            } else {
-                last_row.and_then(|r| r.get("met").and_then(Value::as_bool))
-            };
-            all_total += 1;
-            if !awaiting && met == Some(true) {
-                all_met += 1;
-            }
-            if keep_row {
-                let progress = last_row
-                    .and_then(|r| parse_progress(r.get("progress")))
-                    .map(compact_progress);
-                criteria_out.push(GoalCriterion {
-                    step_id: slot.step_id.clone(),
-                    step_name: slot.step_name.clone(),
-                    id,
-                    text: clip(&text, 120),
-                    met,
-                    awaiting,
-                    progress,
-                    history,
-                });
+        if cp.kind == "check" && cp.status == NodeStatus::Success {
+            if let Some(out) = cp.output.as_ref().filter(|v| is_check_output(v)) {
+                cp_by_slot
+                    .entry((cp.loop_id.as_str(), cp.step_index))
+                    .or_default()
+                    .insert(cp.iteration as u32, out);
             }
         }
     }
+    let CriteriaSummary {
+        criteria: mut criteria_out,
+        mut any_check_output,
+        all_total,
+        all_met,
+        slot_verdicts,
+    } = summarize_criteria(run, &slots, &cp_by_slot);
 
     let mut awaiting: Vec<String> = Vec::new();
     for (_, st) in &loop_states {
@@ -204,13 +261,8 @@ pub fn compute(
             .map(|i| i as u32)
             .filter(|&i| i > 0);
         let from_logs = loop_iteration(st).map(|(i, _)| i);
-        let from_cps = run
-            .checkpoints
-            .iter()
-            .filter(|cp| cp.loop_id == lp.id)
-            .map(|cp| cp.iteration as u32)
-            .max()
-            .filter(|&i| i > 0);
+        let (cp_max_iter, banked) = loop_cp_stats.get(lp.id.as_str()).copied().unwrap_or((0, 0));
+        let from_cps = (cp_max_iter > 0).then_some(cp_max_iter);
         let it = hold_iter
             .or(from_out)
             .or(from_logs)
@@ -227,12 +279,6 @@ pub fn compute(
         if it > 0 || max_it > 0 {
             best_iter = Some((it, max_it));
         }
-        let banked: u64 = run
-            .checkpoints
-            .iter()
-            .filter(|cp| cp.loop_id == lp.id && cp.node_id != lp.id)
-            .map(|cp| cp.active_ms)
-            .sum();
         active_ms = if banked > 0 {
             banked
         } else {
@@ -271,26 +317,15 @@ pub fn compute(
                 }
             } else {
                 let from_logs = loop_iteration(st);
-                let from_cps = run
-                    .checkpoints
-                    .iter()
-                    .filter(|cp| cp.loop_id == lp.id)
-                    .map(|cp| cp.iteration as u32)
-                    .max()
-                    .filter(|&i| i > 0)
-                    .map(|i| (i, budget.max_iterations));
+                let (cp_max_iter, banked) =
+                    loop_cp_stats.get(lp.id.as_str()).copied().unwrap_or((0, 0));
+                let from_cps = (cp_max_iter > 0).then_some((cp_max_iter, budget.max_iterations));
                 if let Some(pair) = from_logs.or(from_cps) {
                     best_iter = pick_higher_iter(best_iter, pair);
                     if st.status == NodeStatus::Running {
                         running_iter = pick_higher_iter(running_iter, pair);
                     }
                 }
-                let banked: u64 = run
-                    .checkpoints
-                    .iter()
-                    .filter(|cp| cp.loop_id == lp.id && cp.node_id != lp.id)
-                    .map(|cp| cp.active_ms)
-                    .sum();
                 active_ms = active_ms.saturating_add(banked);
                 if let Some(ms) = budget.max_active_s.map(|s| s * 1000) {
                     max_active_ms = Some(max_active_ms.map_or(ms, |cur| cur.max(ms)));
@@ -500,22 +535,16 @@ fn collect_check_slots<'a>(
     slots
 }
 
-fn collect_slot_rounds(run: &WorkflowRun, slot: &CheckSlot<'_>) -> Vec<(u32, Value)> {
+fn collect_slot_rounds<'a>(
+    run: &'a WorkflowRun,
+    slot: &CheckSlot<'_>,
+    cp_by_slot: &HashMap<(&'a str, usize), BTreeMap<u32, &'a Value>>,
+) -> Vec<(u32, &'a Value)> {
     if let (Some(loop_id), Some(step_index)) = (slot.loop_id, slot.step_index) {
-        let mut by_iter: BTreeMap<u32, Value> = BTreeMap::new();
-        for cp in &run.checkpoints {
-            if cp.kind == "check"
-                && cp.status == NodeStatus::Success
-                && cp.loop_id == loop_id
-                && cp.step_index == step_index
-            {
-                if let Some(out) = cp.output.as_ref().filter(|v| is_check_output(v)) {
-                    by_iter.insert(cp.iteration as u32, out.clone());
-                }
+        if let Some(by_iter) = cp_by_slot.get(&(loop_id, step_index)) {
+            if !by_iter.is_empty() {
+                return bounded_round_refs(by_iter);
             }
-        }
-        if !by_iter.is_empty() {
-            return bounded_rounds(by_iter);
         }
         // Fallback: settled loop's `output.history`.
         if let Some(history) = run
@@ -526,6 +555,7 @@ fn collect_slot_rounds(run: &WorkflowRun, slot: &CheckSlot<'_>) -> Vec<(u32, Val
             .and_then(|o| o.get("history"))
             .and_then(Value::as_array)
         {
+            let mut by_iter: BTreeMap<u32, &'a Value> = BTreeMap::new();
             for (idx, entry) in history.iter().enumerate() {
                 let iter = entry
                     .get("iteration")
@@ -543,11 +573,11 @@ fn collect_slot_rounds(run: &WorkflowRun, slot: &CheckSlot<'_>) -> Vec<(u32, Val
                             .flatten()
                     });
                 if let Some(out) = hit {
-                    by_iter.insert(iter, out.clone());
+                    by_iter.insert(iter, out);
                 }
             }
             if !by_iter.is_empty() {
-                return bounded_rounds(by_iter);
+                return bounded_round_refs(&by_iter);
             }
         }
         return Vec::new();
@@ -558,17 +588,26 @@ fn collect_slot_rounds(run: &WorkflowRun, slot: &CheckSlot<'_>) -> Vec<(u32, Val
         .find(|n| n.node_id == slot.step_id && n.status == NodeStatus::Success)
         .and_then(|n| n.output.as_ref())
         .filter(|v| is_check_output(v))
-        .map(|out| vec![(1, out.clone())])
+        .map(|out| vec![(1, out)])
         .unwrap_or_default()
 }
 
-fn bounded_rounds(by_iter: BTreeMap<u32, Value>) -> Vec<(u32, Value)> {
-    let mut rounds: Vec<(u32, Value)> = by_iter.into_iter().collect();
-    if rounds.len() > MAX_HISTORY {
-        let drop = rounds.len() - MAX_HISTORY;
-        rounds.drain(..drop);
+fn bounded_round_refs<'a>(by_iter: &BTreeMap<u32, &'a Value>) -> Vec<(u32, &'a Value)> {
+    let skip = by_iter.len().saturating_sub(MAX_HISTORY);
+    by_iter.iter().skip(skip).map(|(&k, &v)| (k, v)).collect()
+}
+
+fn index_criterion_rows(check_val: &Value) -> HashMap<&str, &Value> {
+    let Some(arr) = check_val.get("criteria").and_then(Value::as_array) else {
+        return HashMap::new();
+    };
+    let mut map = HashMap::with_capacity(arr.len());
+    for row in arr {
+        if let Some(id) = row.get("id").and_then(Value::as_str) {
+            map.entry(id).or_insert(row);
+        }
     }
-    rounds
+    map
 }
 
 fn slot_criteria_defs(slot: &CheckSlot<'_>, latest: Option<&Value>) -> Vec<(String, String)> {
@@ -600,14 +639,6 @@ fn slot_criteria_defs(slot: &CheckSlot<'_>, latest: Option<&Value>) -> Vec<(Stri
 
 fn is_check_output(v: &Value) -> bool {
     v.get("criteria").is_some_and(Value::is_array) && v.get("verdict").is_some()
-}
-
-fn find_criterion_row<'a>(check_val: &'a Value, id: &str) -> Option<&'a Value> {
-    check_val
-        .get("criteria")
-        .and_then(Value::as_array)?
-        .iter()
-        .find(|r| r.get("id").and_then(Value::as_str) == Some(id))
 }
 
 fn parse_progress(v: Option<&Value>) -> Option<CriterionProgress> {

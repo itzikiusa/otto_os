@@ -17,7 +17,7 @@
   import EmptyState from './EmptyState.svelte';
   import JsonTree from './JsonTree.svelte';
   import LoadState from './LoadState.svelte';
-  import { filePreviewKind, type FilePreviewKind } from './filePreviewKind';
+  import { filePreviewKind, PREVIEW_LARGE_JSON_CHARS, type FilePreviewKind } from './filePreviewKind';
   import { loadErrorText } from '../loadError';
   import { parseJsonWithPos, svgDataUrl } from '../render/previewText';
   import HtmlFrame from './preview/HtmlFrame.svelte';
@@ -60,7 +60,15 @@
   const k = $derived(kind === undefined ? filePreviewKind(path) : kind);
   const name = $derived(path.slice(path.lastIndexOf('/') + 1) || path);
   const binary = $derived(k === 'image' || k === 'pdf');
-  const json = $derived(k === 'json' ? parseJsonWithPos(text) : null);
+  // Large JSON documents require an explicit render click so live typing pauses
+  // don't repeatedly parse a huge object graph on the main thread.
+  let manualJson = $state<{ path: string; text: string } | null>(null);
+  const jsonPaused = $derived(
+    k === 'json' &&
+      text.length > PREVIEW_LARGE_JSON_CHARS &&
+      !(manualJson && manualJson.path === path && manualJson.text === text),
+  );
+  const json = $derived(k === 'json' && !jsonPaused ? parseJsonWithPos(text) : null);
 
   // Bytes for image / PDF, fetched once per path (latest-wins).
   let media = $state<{ url: string | null; error: string | null; loading: boolean }>({ url: null, error: null, loading: false });
@@ -133,6 +141,11 @@
     <HtmlFrame {path} content={text} {name} />
   {:else if k === 'svg'}
     <ImageView src={svgDataUrl(text)} {name} />
+  {:else if k === 'json' && jsonPaused}
+    <div class="fp-large-gate" data-testid="file-preview-json-gate">
+      <p>Large JSON ({Math.round(text.length / 1024)} KB) — automatic tree parsing is paused to keep editing smooth.</p>
+      <button type="button" class="btn small" onclick={() => (manualJson = { path, text })}>Render JSON tree</button>
+    </div>
   {:else if k === 'json' && json}
     {#if json.ok}
       <div class="fp-json" data-testid="file-preview-json"><JsonTree value={json.value} /></div>
@@ -163,6 +176,18 @@
     font-family: var(--font-mono);
     font-size: var(--fs-s);
     overflow-x: auto;
+  }
+  .fp-large-gate {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 16px;
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+  }
+  .fp-large-gate p {
+    margin: 0;
   }
   .fp-pdf {
     flex: 1;

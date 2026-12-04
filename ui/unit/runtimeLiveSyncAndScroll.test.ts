@@ -323,6 +323,15 @@ test('follow.ts prevents false scroll-up unpinning on content shrink and compens
   assert.equal(follow.foldScrollCompensation(false, 640, 920, 680, 600), 0);
 });
 
+test('"Show newer" pages from the mounted window of a reader-held tail (no jump window)', () => {
+  const follow = loadSource(new URL('../src/modules/threads/runtime/follow.ts', import.meta.url), {});
+  const win = { start: 10, end: 210 };
+  assert.deepEqual({ ...follow.newerPagingBase(null, 10, 210, 450) }, win, 'held tail window still has newer rows');
+  assert.equal(follow.newerPagingBase(null, 250, 450, 450), null, 'nothing hidden: no base');
+  const jump = { start: 0, end: 200 };
+  assert.equal(follow.newerPagingBase(jump, 10, 210, 450), jump, 'explicit jump window wins');
+});
+
 test('liveStatus.ts and timelineRows surface autonomous Background updates, live activity, and background tasks', () => {
   const live = loadSource(
     new URL('../src/modules/threads/runtime/liveStatus.ts', import.meta.url),
@@ -785,6 +794,47 @@ test('RuntimeViews skips keydown replays, suppresses 4s liveness GET during acti
 
   close();
   assert.equal(h.timers.size, 0);
+});
+
+test('RuntimeViews streaming overlay keeps only the latest revision per item and folds it contiguously on flush', async () => {
+  let nowMs = 100_000;
+  const FakeDate = Object.assign(function (...args: unknown[]) {
+    return new Date(...(args as [number]));
+  }, { now: () => nowMs, parse: Date.parse, UTC: Date.UTC });
+  const h = makeRuntimeHarness({ Date: FakeDate, requestAnimationFrame: (cb: () => void) => setTimeout(cb, 16) });
+  h.views.setSessionActiveProbe(() => true);
+  const close = h.views.open('s-ov');
+  h.gets[0].gate.resolve({ kind: 'events', events: [], last_sequence: 0 });
+  await flush();
+  const ev = (seq: number, text: string, streaming = true): RuntimeEvent => ({
+    sequence: seq, session_id: 's-ov', ts: '2026-11-15T10:00:00Z', type: 'turn_item.updated',
+    turn_item: {
+      id: 'm-ov', turn_id: 't-ov', ordinal: 1, status: streaming ? 'running' : 'completed', title: null,
+      started_at: '2026-11-15T10:00:00Z', completed_at: streaming ? null : '2026-11-15T10:00:01Z',
+      updated_at: '2026-11-15T10:00:00Z', type: 'assistant_message', message_id: 'm-ov', text, streaming,
+    },
+  });
+  const internal = h.views as unknown as {
+    views: Map<string, { overlayEvents: Map<string, RuntimeEvent>; overlaySeq: number }>;
+    liveItems: { get(id: string): Record<string, { text?: string }> | undefined };
+  };
+  h.emitLive(ev(1, 'a')); // leading event applies at once (creates the item)
+  nowMs += 40;
+  h.emitLive(ev(2, 'a b')); // past the batch window: first overlay frame
+  for (let seq = 3; seq <= 50; seq++) { nowMs += 1; h.emitLive(ev(seq, 'a b' + ' x'.repeat(seq))); }
+  for (const t of [...h.timers.values()]) if (t.ms <= 32) t.fn();
+  const view = internal.views.get('s-ov')!;
+  assert.ok(view.overlayEvents.size <= 1, 'one buffered revision per item, not one per delta');
+  assert.equal(h.views.projections['s-ov']?.lastSequence, 1, 'overlay does not copy the projection per frame');
+  assert.equal(internal.liveItems.get('s-ov')?.['m-ov']?.text?.startsWith('a b x'), true);
+  nowMs += 5;
+  h.emitLive(ev(51, 'final', false));
+  assert.equal(view.overlayEvents.size, 0);
+  assert.equal(internal.liveItems.get('s-ov'), undefined, 'overlay dropped once folded');
+  assert.equal(h.views.projections['s-ov']?.lastSequence, 51, 'watermark covers superseded sequences, no gap replay');
+  assert.equal((h.views.projections['s-ov']?.items[0] as Extract<TurnItem, { type: 'assistant_message' }>).text, 'final');
+  assert.equal(h.gets.length, 1, 'no gap-triggered replay');
+  close();
 });
 
 test('RuntimeViews mobile viewport requests tail_turns=12&max_lines=10000&compact=true and lazily hydrates + preserves expanded item details', async () => {

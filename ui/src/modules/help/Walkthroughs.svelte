@@ -28,8 +28,11 @@
   import { routeAllowed as sidebarRouteAllowed } from '../../lib/sidebar';
   import { GUIDE_GROUPS, searchSections, splitChord, timeLabel, type GuideSection } from './guide';
   import { DEFAULT_GUIDE_ID, FILM, GUIDE_INDEX as GUIDES, guideIndexById as guideById } from './sectionsIndex';
-  import TourFilm from './TourFilm.svelte';
+  import type TourFilm from './TourFilm.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+
+  const TourFilmLazy = lazyComponent(() => import('./TourFilm.svelte'));
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import SideSection from '../../lib/components/side/SideSection.svelte';
@@ -64,6 +67,14 @@
   let filmRequested = $state(false);
   const showFilm = $derived(isDefault || filmRequested);
   let film: ReturnType<typeof TourFilm> | undefined = $state();
+  let pendingPlayAt = $state<number | null>(null);
+  $effect(() => {
+    if (film?.playAt && pendingPlayAt !== null) {
+      const start = pendingPlayAt;
+      pendingPlayAt = null;
+      film.playAt(start);
+    }
+  });
   let mainEl: HTMLElement | undefined = $state();
 
   let lastId = '';
@@ -75,7 +86,9 @@
     mainEl?.scrollTo({ top: 0 });
   });
 
-  function open(id: string, replace = false): void {
+  let preferredChapterId = $state<string | null>(null);
+  function open(id: string, replace = false, chapterId?: string): void {
+    preferredChapterId = chapterId ?? null;
     const path = `walkthroughs/${id}`;
     phoneOpen = true;
     if (replace) router.replace(path);
@@ -107,13 +120,19 @@
   });
 
   // ---- film ↔ guide ----
-  const chapterFor = $derived(FILM?.chapters.find((c) => c.section === selectedId));
+  const chaptersFor = $derived.by(() => {
+    const list = FILM?.chapters.filter((c) => c.section === selectedId) ?? [];
+    if (!preferredChapterId || list.length <= 1) return list;
+    const match = list.find((c) => c.id === preferredChapterId);
+    return match ? [match, ...list.filter((c) => c.id !== preferredChapterId)] : list;
+  });
 
   async function watchPart(start: number): Promise<void> {
     filmRequested = true;
     await tick();
     mainEl?.scrollTo({ top: 0, behavior: scrollBehavior() });
-    film?.playAt(start);
+    if (film?.playAt) film.playAt(start);
+    else pendingPlayAt = start;
   }
 
   async function watchTour(): Promise<void> {
@@ -299,8 +318,15 @@
               <span class="sr-only" role="status" data-testid="guide-search-count">{countText}</span>
             {/snippet}
 
-            {#if viewport.navDrawer && FILM && !searching && !phoneOpen}
-              <div class="rail-film"><TourFilm bind:this={film} film={FILM} {guideIds} onopenguide={(id) => open(id)} /></div>
+            {#if viewport.navDrawer && FILM}
+              <div class="rail-film" hidden={searching || phoneOpen}>
+                {#if TourFilmLazy.component}
+                  {@const Film = TourFilmLazy.component}
+                  <Film bind:this={film} film={FILM} {guideIds} paused={searching || phoneOpen} onopenguide={(id, chId) => open(id, false, chId)} />
+                {:else}
+                  <LoadState what="the tour film" variant="compact" empty loading={!TourFilmLazy.error} error={TourFilmLazy.error} onretry={() => TourFilmLazy.retry()} />
+                {/if}
+              </div>
             {/if}
 
             {#if searching}
@@ -314,11 +340,20 @@
                 />
               {/if}
               {#if hits.length === 0}
-                <div class="rail-empty">
-                  <p>No guides match “{query.trim()}”.</p>
-                  <button class="btn small" onclick={() => { query = ''; searchEl?.focus(); }}>Clear search</button>
-                </div>
+                {#if texts === null && !textsError}
+                  <div class="rail-empty">
+                    <p>Searching guide contents…</p>
+                  </div>
+                {:else}
+                  <div class="rail-empty">
+                    <p>No guides match “{query.trim()}”.</p>
+                    <button class="btn small" onclick={() => { query = ''; searchEl?.focus(); }}>Clear search</button>
+                  </div>
+                {/if}
               {:else}
+                {#if texts === null && !textsError}
+                  <p class="rail-pending">Showing title matches while full text loads…</p>
+                {/if}
                 <SideSection title="{hits.length} {hits.length === 1 ? 'guide' : 'guides'}" foldable={false}>
                   {#each hits as h (h.section.id)}
                     {@render row(h.section, h.match)}
@@ -340,7 +375,12 @@
         <main class="main" class:phone={viewport.navDrawer} bind:this={mainEl} data-testid="guide-main">
           <div class="column">
             {#if showFilm && !(viewport.navDrawer && !phoneOpen)}
-              <TourFilm bind:this={film} film={FILM} {guideIds} onopenguide={(id) => open(id)} />
+              {#if TourFilmLazy.component}
+                {@const Film = TourFilmLazy.component}
+                <Film bind:this={film} film={FILM} {guideIds} onopenguide={(id, chId) => open(id, false, chId)} />
+              {:else}
+                <LoadState what="the tour film" variant="compact" empty loading={!TourFilmLazy.error} error={TourFilmLazy.error} onretry={() => TourFilmLazy.retry()} />
+              {/if}
             {/if}
 
             {#if selected}
@@ -349,10 +389,14 @@
                   <div class="eyebrow">{selected.group}</div>
                   <h2>{selected.title}</h2>
                   {#if selected.summary}<p class="summary">{selected.summary}</p>{/if}
-                  {#if chapterFor}
-                    <button class="btn small" onclick={() => chapterFor && watchPart(chapterFor.start)} data-testid="guide-watch-part">
-                      <Icon name="play" size={12} /> Watch this part · {timeLabel(chapterFor.start)}
-                    </button>
+                  {#if chaptersFor.length > 0}
+                    <div class="chapter-links">
+                      {#each chaptersFor as ch (ch.id)}
+                        <button class="btn small" onclick={() => watchPart(ch.start)} data-testid="guide-watch-part">
+                          <Icon name="play" size={12} /> {chaptersFor.length > 1 ? `Watch: ${ch.title}` : 'Watch this part'} · {timeLabel(ch.start)}
+                        </button>
+                      {/each}
+                    </div>
                   {/if}
                 </header>
                 {#if texts}
@@ -432,6 +476,20 @@
   }
   .rail-empty p {
     margin: 0 0 8px;
+  }
+  .rail-pending {
+    margin: 6px 8px;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
+  .chapter-links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .guide-body :global(.table-wrap:focus-visible) {
+    outline: 2px solid var(--accent-text);
+    outline-offset: 2px;
   }
 
   /* ---- main ---- */

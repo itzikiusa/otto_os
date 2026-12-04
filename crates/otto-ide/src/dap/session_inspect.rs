@@ -10,8 +10,13 @@ use serde_json::{json, Value};
 
 use super::adapters::{display_target_path, normalize_target_path};
 use super::session::{ActiveConnection, DapWireClient, SessionEntry};
-use super::session_inline::{fetch_scopes_with_variables, load_and_compute_inline_values};
-use crate::types::{IdeBreakpoint, IdeDebugState, IdeStackFrame, IdeTargetSpec, IdeThreadInfo};
+use super::session_inline::{
+    fetch_scopes_with_variables, load_and_compute_inline_values, try_cached_ssh_inline_values,
+};
+use crate::types::{
+    IdeBreakpoint, IdeDebugState, IdeInlineValue, IdeScope, IdeStackFrame, IdeTargetSpec,
+    IdeThreadInfo,
+};
 
 #[derive(Default)]
 struct SyncedWireBreakpoints {
@@ -555,29 +560,34 @@ pub(super) async fn handle_stopped_event(
     }
     let selected_frame = top_source_frame(&frames);
 
-    let (active_fid, paused_file, paused_line, scopes, inline_values) = if let Some(frame) =
-        selected_frame
-    {
-        let scopes = fetch_scopes_with_variables(&conn.wire, frame.id)
+    let (active_fid, paused_file, paused_line, scopes, inline_values, pending_inline) =
+        if let Some(frame) = selected_frame {
+            let scopes = fetch_scopes_with_variables(
+                &conn.wire,
+                frame.id,
+                conn.wire.supports_variable_paging(),
+            )
             .await
             .unwrap_or_default();
-        let inline =
-            load_and_compute_inline_values(entry, frame.path.as_deref(), frame.line, &scopes).await;
-        (
-            Some(frame.id),
-            frame.path.clone(),
-            Some(frame.line),
-            scopes,
-            inline,
-        )
-    } else {
-        (None, None, None, Vec::new(), Vec::new())
-    };
+            let (inline, pending) =
+                resolve_inline_for_publish(entry, frame.path.as_deref(), frame.line, &scopes).await;
+            (
+                Some(frame.id),
+                frame.path.clone(),
+                Some(frame.line),
+                scopes,
+                inline,
+                pending,
+            )
+        } else {
+            (None, None, None, Vec::new(), Vec::new(), None)
+        };
 
     if entry.is_terminal() || conn.wire.is_retired() {
         return;
     }
-    entry.mutate_and_broadcast(|snap| {
+    let async_scopes = pending_inline.as_ref().map(|_| scopes.clone());
+    let published = entry.mutate_and_broadcast(|snap| {
         if matches!(snap.state, IdeDebugState::Terminated | IdeDebugState::Error) {
             return;
         }
@@ -595,6 +605,19 @@ pub(super) async fn handle_stopped_event(
         snap.scopes = scopes;
         snap.inline_values = inline_values;
     });
+    if let (Some((path, line)), Some(async_scopes)) = (pending_inline, async_scopes) {
+        if published.state == IdeDebugState::Paused && published.active_frame_id == active_fid {
+            spawn_async_inline_values(
+                entry,
+                Arc::clone(&conn.wire),
+                published.stop_seq,
+                active_fid,
+                path,
+                line,
+                async_scopes,
+            );
+        }
+    }
 }
 
 pub(super) async fn select_frame_and_refresh(
@@ -643,9 +666,11 @@ pub(super) async fn select_frame_and_refresh(
         })?,
     };
 
-    let scopes = fetch_scopes_with_variables(&conn.wire, frame.id).await?;
-    let inline_values =
-        load_and_compute_inline_values(entry, frame.path.as_deref(), frame.line, &scopes).await;
+    let scopes =
+        fetch_scopes_with_variables(&conn.wire, frame.id, conn.wire.supports_variable_paging())
+            .await?;
+    let (inline_values, pending_inline) =
+        resolve_inline_for_publish(entry, frame.path.as_deref(), frame.line, &scopes).await;
     // Execution stays where it stopped: only another thread has another stop
     // location (its own top frame). Selecting a caller frame moves the
     // selection, never `paused_file`/`paused_line`.
@@ -655,9 +680,11 @@ pub(super) async fn select_frame_and_refresh(
         None
     };
 
-    entry.mutate_and_broadcast(|s| {
+    let async_scopes = pending_inline.as_ref().map(|_| scopes.clone());
+    let selected_fid = frame.id;
+    let published = entry.mutate_and_broadcast(|s| {
         s.active_thread_id = Some(effective_tid);
-        s.active_frame_id = Some(frame.id);
+        s.active_frame_id = Some(selected_fid);
         s.stack_frames = frames;
         if let Some(top) = stop_frame {
             s.paused_file = top.path;
@@ -668,7 +695,75 @@ pub(super) async fn select_frame_and_refresh(
         s.scopes = scopes;
         s.inline_values = inline_values;
     });
+    if let (Some((path, line)), Some(async_scopes)) = (pending_inline, async_scopes) {
+        if published.state == IdeDebugState::Paused
+            && published.active_frame_id == Some(selected_fid)
+        {
+            spawn_async_inline_values(
+                entry,
+                Arc::clone(&conn.wire),
+                published.stop_seq,
+                Some(selected_fid),
+                path,
+                line,
+                async_scopes,
+            );
+        }
+    }
     Ok(())
+}
+
+async fn resolve_inline_for_publish(
+    entry: &SessionEntry,
+    path: Option<&str>,
+    line: u32,
+    scopes: &[IdeScope],
+) -> (Vec<IdeInlineValue>, Option<(String, u32)>) {
+    let Some(path) = path.filter(|p| !p.is_empty()) else {
+        return (Vec::new(), None);
+    };
+    if !entry.is_ssh_target() {
+        let inline = load_and_compute_inline_values(entry, Some(path), line, scopes).await;
+        return (inline, None);
+    }
+    if let Some(cached) = try_cached_ssh_inline_values(entry, path, line, scopes) {
+        return (cached, None);
+    }
+    (Vec::new(), Some((path.to_string(), line)))
+}
+
+fn spawn_async_inline_values(
+    entry: &SessionEntry,
+    wire: Arc<DapWireClient>,
+    expected_stop_seq: u32,
+    expected_frame_id: Option<i64>,
+    path: String,
+    line: u32,
+    scopes: Vec<IdeScope>,
+) {
+    let Some(entry_arc) = entry.upgrade() else {
+        return;
+    };
+    tokio::spawn(async move {
+        if entry_arc.is_terminal() || wire.is_retired() {
+            return;
+        }
+        let inline = load_and_compute_inline_values(&entry_arc, Some(&path), line, &scopes).await;
+        if inline.is_empty() || entry_arc.is_terminal() || wire.is_retired() {
+            return;
+        }
+        entry_arc.mutate_and_broadcast_if(|snap| {
+            if matches!(snap.state, IdeDebugState::Terminated | IdeDebugState::Error)
+                || snap.state != IdeDebugState::Paused
+                || snap.stop_seq != expected_stop_seq
+                || snap.active_frame_id != expected_frame_id
+            {
+                return false;
+            }
+            snap.inline_values = inline;
+            true
+        });
+    });
 }
 
 /// The first frame that has a source file (else the first frame): where a
@@ -865,5 +960,102 @@ mod breakpoint_relocation_tests {
             snap.breakpoints[0].message, None,
             "BUG3-10: stale Unbound message must be cleared once verified"
         );
+    }
+
+    #[tokio::test]
+    async fn ssh_stop_publishes_immediately_when_cold_and_uses_cache_when_warm() {
+        use crate::dap::session::DapWireClient;
+        use crate::dap::wire::{DapMessage, DapReader, DapWriter};
+        use crate::dap::BridgeGuard;
+        use crate::types::IdeTargetKind;
+
+        let mut target = IdeTargetSpec::local("/remote");
+        target.kind = IdeTargetKind::Ssh;
+        let req = IdeStartDebugReq {
+            target,
+            language: "python".into(),
+            ..Default::default()
+        };
+        let entry = SessionEntry::new(
+            1,
+            (
+                "s_ssh".into(),
+                "SSH".into(),
+                "python".into(),
+                "debugpy".into(),
+            ),
+            Vec::new(),
+            req,
+            DapStartContext::default(),
+        );
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (cr, cw) = tokio::io::split(client_io);
+        let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let conn = ActiveConnection {
+            wire: DapWireClient::spawn(Box::new(cr), Box::new(cw), ev_tx),
+            guard: BridgeGuard::new(),
+            supports_terminate: false,
+            supports_set_variable: false,
+            exception_filters: Vec::new(),
+            attached: false,
+        };
+
+        let srv = tokio::spawn(async move {
+            let (sr, sw) = tokio::io::split(server_io);
+            let mut r = DapReader::new(sr);
+            let mut w = DapWriter::new(sw);
+            while let Ok(Some(DapMessage::Request(req))) = r.next_message().await {
+                let body = match req.command.as_str() {
+                    "threads" => json!({ "threads": [{ "id": 1, "name": "main" }] }),
+                    "stackTrace" => json!({
+                        "stackFrames": [{
+                            "id": 10,
+                            "name": "work",
+                            "source": { "path": "/remote/app.py" },
+                            "line": 2,
+                            "column": 1
+                        }]
+                    }),
+                    "scopes" => json!({
+                        "scopes": [{ "name": "Locals", "variablesReference": 100, "expensive": false }]
+                    }),
+                    "variables" => json!({
+                        "variables": [{ "name": "x", "value": "42", "variablesReference": 0 }]
+                    }),
+                    _ => json!({}),
+                };
+                if w.send_response(req.seq, &req.command, Ok(Some(body)))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        handle_stopped_event(&entry, &conn, "breakpoint".into(), Some(1)).await;
+        let cold_snap = entry.read_snapshot();
+        assert_eq!(cold_snap.state, IdeDebugState::Paused);
+        assert_eq!(cold_snap.stop_seq, 1);
+        assert_eq!(cold_snap.paused_line, Some(2));
+        assert!(cold_snap.inline_values.is_empty());
+
+        entry.insert_cached_source(
+            "/remote/app.py".into(),
+            1,
+            None,
+            Arc::new("def work():\n    x = 42\n    return x\n".into()),
+        );
+        handle_stopped_event(&entry, &conn, "step".into(), Some(1)).await;
+        let warm_snap = entry.read_snapshot();
+        assert_eq!(warm_snap.stop_seq, 2);
+        assert!(warm_snap
+            .inline_values
+            .iter()
+            .any(|iv| iv.line == 2 && iv.name == "x" && iv.value == "42"));
+
+        conn.shutdown_immediately();
+        srv.abort();
     }
 }

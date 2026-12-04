@@ -8,7 +8,9 @@
 use super::super::*;
 use super::NodeCall;
 use otto_workflows::chat_status::step_caption;
-use otto_workflows::checkpoint::{caught_thread, continue_previous, observed, AttemptClock};
+use otto_workflows::checkpoint::{
+    caught_thread, continue_previous, observed, AttemptClock, CheckpointStart, ACTIVE_LIMIT,
+};
 use otto_workflows::criteria::{loop_stop, CheckOutput, LoopBudget, Stop, StopPoint};
 
 pub(in crate::workflow_engine) async fn execute(
@@ -32,9 +34,10 @@ pub(in crate::workflow_engine) async fn execute(
     let p = &node.params;
     let repo = WorkflowsRepo::new(ctx.pool.clone());
     // Only Resume raises a loop's limits (any paused loop's too).
-    let run = repo.get_run(run_id).await.ok();
-    let limits = run
-        .and_then(|r| r.limits)
+    let limits = repo
+        .get_run(run_id)
+        .await?
+        .limits
         .and_then(|l| l.loops.get(&node.id).cloned());
     let budget = LoopBudget::new(p, limits.as_ref());
     let max_iter = u64::from(budget.max_iterations);
@@ -43,16 +46,7 @@ pub(in crate::workflow_engine) async fn execute(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let steps = p
-        .get("steps")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if steps.is_empty() {
-        return Err(otto_core::Error::Invalid(
-            "loop: requires at least one step".into(),
-        ));
-    }
+    let steps = otto_workflows::validation::loop_steps(p)?;
     let continue_on_error = p
         .get("continue_on_error")
         .and_then(Value::as_bool)
@@ -60,21 +54,7 @@ pub(in crate::workflow_engine) async fn execute(
     // Run-level keys (repo_id, base, goals, …) flow to every step as a
     // base; the threaded prev-step output overlays them.
     let loop_base = input.as_object().cloned().unwrap_or_default();
-    // Two inner steps with the same (slugged) name would collide on
-    // step-file names within an iteration — disambiguate those (and
-    // only those) with the inner index.
-    let inner_slugs: Vec<String> = steps
-        .iter()
-        .enumerate()
-        .map(|(k, s)| {
-            crate::workflow_context::slug(
-                s.get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&format!("step{k}")),
-            )
-        })
-        .collect();
-    let slug_dup = |k: usize| inner_slugs.iter().filter(|s| **s == inner_slugs[k]).count() > 1;
+    let duplicate_slugs = otto_workflows::validation::duplicate_loop_slugs(steps);
     let mut logs = vec![];
     let mut history = vec![];
     let mut satisfied = false;
@@ -104,22 +84,12 @@ pub(in crate::workflow_engine) async fn execute(
         let mut step_outputs = serde_json::Map::new();
         last_iteration_error = None;
         for (k, step) in steps.iter().enumerate() {
-            let skind = step
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            if skind == "loop" {
-                return Err(otto_core::Error::Invalid(
-                    "loop: nested loops are not allowed".into(),
-                ));
+            let skind = step["kind"].as_str().unwrap_or_default().to_owned();
+            let sname = otto_workflows::validation::loop_step_name(step, k);
+            if budget.max_active_s.is_some() {
+                let active_ms = repo.loop_active_ms(run_id, &node.id).await?;
+                stop = loop_stop(&budget, StopPoint::BeforeStep { active_ms });
             }
-            let sname = step
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("step{k}"));
-            stop = before_step(&repo, run_id, &node.id, &budget).await;
             if stop.is_some() {
                 break;
             }
@@ -153,14 +123,23 @@ pub(in crate::workflow_engine) async fn execute(
             };
             let same_thread = step.get("same_thread").and_then(Value::as_bool) == Some(true);
             // A resumed attempt began before the restart (CR1-005).
-            let sub_attempt_started =
-                inner_thread(&repo, run_id, &node.id, &mut sub, (i, k), same_thread).await;
+            let prior = repo.checkpoint(run_id, &sub.id).await?;
+            let sub_attempt_started = inner_thread(
+                &repo,
+                run_id,
+                &node.id,
+                &mut sub,
+                (i, k),
+                same_thread,
+                prior.as_ref(),
+            )
+            .await?;
             // Inner steps share the loop's step number and add
             // `-iter{X}` (the user's convention): step3-review-iter2.md.
             let sub_scope = StepScope {
                 step_no: scope.step_no,
                 iter: Some(i),
-                inner_idx: if slug_dup(k) { Some(k) } else { None },
+                inner_idx: duplicate_slugs.contains(&k).then_some(k),
             };
             let sub_file_base = crate::workflow_context::step_base_name(
                 sub_scope.step_no,
@@ -168,7 +147,9 @@ pub(in crate::workflow_engine) async fn execute(
                 sub_scope.iter,
                 sub_scope.inner_idx,
             );
-            let checkpoint = loop_checkpoint(&sub, &node.id, i, k, step_input.clone());
+            let checkpoint = CheckpointStart::Loaded(
+                prior.unwrap_or_else(|| loop_checkpoint(&sub, &node.id, i, k, step_input.clone())),
+            );
             let checkpoint_repo = WorkflowsRepo::new(ctx.pool.clone());
             let clock = AttemptClock::default();
             let policy = resolve_retry(&sub);
@@ -181,11 +162,21 @@ pub(in crate::workflow_engine) async fn execute(
                     sub.kind == "loop" || otto_workflows::resume::is_restart_resumable(&sub),
                     || {
                         let (sub, step_input, sub_scope) = (&sub, step_input.clone(), &sub_scope);
+                        let (clock, budget, checkpoint_repo, loop_id) =
+                            (&clock, &budget, &checkpoint_repo, &node.id);
                         Box::pin(observed(
-                            &clock,
+                            clock,
                             session_tx,
                             step_note,
                             move |tx| async move {
+                                let allowance = match budget.max_active_s {
+                                    Some(cap) => {
+                                        Some(Duration::from_millis((cap * 1000).saturating_sub(
+                                            checkpoint_repo.loop_active_ms(run_id, loop_id).await?,
+                                        )))
+                                    }
+                                    None => None,
+                                };
                                 execute_inner_attempt(
                                     ctx,
                                     ws,
@@ -198,6 +189,7 @@ pub(in crate::workflow_engine) async fn execute(
                                     log_tx,
                                     activity_tx,
                                     progress,
+                                    clock.active_deadline(allowance),
                                 )
                                 .await
                             },
@@ -281,6 +273,11 @@ pub(in crate::workflow_engine) async fn execute(
                     if stop.is_some() {
                         break;
                     }
+                }
+                Err(otto_core::Error::Invalid(message)) if message == ACTIVE_LIMIT => {
+                    let active_ms = budget.max_active_s.unwrap_or_default() * 1000;
+                    stop = loop_stop(&budget, StopPoint::BeforeStep { active_ms });
+                    break;
                 }
                 Err(e) => {
                     if checkpoint_repo.is_canceled(run_id).await {
@@ -373,7 +370,7 @@ pub(in crate::workflow_engine) async fn execute(
     let mut out = serde_json::Map::new();
     out.insert("iterations".into(), json!(iterations));
     if budget.hold_when_unmet || budget.max_active_s.is_some() {
-        let active_ms = otto_workflows::hold::loop_active_ms(&repo, run_id, &node.id).await;
+        let active_ms = repo.loop_active_ms(run_id, &node.id).await?;
         out.insert("active_ms".into(), json!(active_ms));
         out.insert("max_iterations".into(), json!(max_iter));
         out.insert("max_active_s".into(), json!(budget.max_active_s));
@@ -414,18 +411,6 @@ fn keep_repo_ref(refs_by_repo: &mut serde_json::Map<String, Value>, out: &Value)
     }
 }
 
-/// The time budget before an inner step starts (only for a budgeted loop).
-async fn before_step(
-    repo: &WorkflowsRepo,
-    run_id: &Id,
-    loop_id: &str,
-    b: &LoopBudget,
-) -> Option<Stop> {
-    b.max_active_s?;
-    let active_ms = otto_workflows::hold::loop_active_ms(repo, run_id, loop_id).await;
-    loop_stop(b, StopPoint::BeforeStep { active_ms })
-}
-
 /// The attempt's start: now, or — a restart caught it on a thread, which it
 /// resumes (DR-111) — when its checkpoint last moved, at the latest.
 /// `same_thread` → continue the previous iteration's thread of the step.
@@ -436,20 +421,20 @@ async fn inner_thread(
     sub: &mut WorkflowNode,
     (i, k): (u64, usize),
     same_thread: bool,
-) -> std::time::SystemTime {
-    let cp = repo.checkpoint(run_id, &sub.id).await.ok().flatten();
+    cp: Option<&otto_core::workflows::WorkflowCheckpoint>,
+) -> Result<std::time::SystemTime> {
     let mut started = std::time::SystemTime::now();
-    if let Some((t, cp)) = cp.as_ref().and_then(|cp| Some((caught_thread(cp)?, cp))) {
+    if let Some((t, cp)) = cp.and_then(|cp| Some((caught_thread(cp)?, cp))) {
         super::super::step_thread::mark_resume(run_id, &sub.id, &t);
         started = cp.updated_at.into();
     }
     if same_thread && i > 1 {
         let prev = repo
             .checkpoint(run_id, &format!("{loop_id}#{}.{k}", i - 1))
-            .await;
-        continue_previous(&mut sub.params, prev.ok().flatten().as_ref());
+            .await?;
+        continue_previous(&mut sub.params, prev.as_ref());
     }
-    started
+    Ok(started)
 }
 
 fn step_note(a: &AgentAssociation) -> Option<&otto_workflows::step_util::StepNote> {

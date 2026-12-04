@@ -28,7 +28,7 @@ mod security_edge;
 #[path = "http/spring_boot.rs"]
 mod spring_boot;
 #[path = "http/sse_framing.rs"]
-mod sse_framing;
+pub(crate) mod sse_framing;
 #[path = "http/test_runs.rs"]
 mod test_runs;
 #[path = "http/toolchains_env.rs"]
@@ -77,7 +77,7 @@ use self::runtime_debug::{
     unity_instances, upsert_run_config,
 };
 use self::spring_boot::{spring_actuator, spring_devtools_restart};
-use self::test_runs::{get_run_coverage, get_run_history};
+use self::test_runs::{get_run_coverage, get_run_history, get_run_history_detail};
 use self::toolchains_env::{
     add_project_folder, delete_local_sdk, get_environments, get_shell_env, get_toolchain_job,
     install_toolchain, list_toolchains, put_environments, register_local_sdk, reload_shell_env,
@@ -272,6 +272,10 @@ pub fn api_router(ctx: Arc<dyn IdeCtx>) -> Router {
                 .route("/ide/runs/{run_id}/stop", post(stop_run))
                 .route("/ide/runs/{run_id}/coverage", get(get_run_coverage))
                 .route("/ide/runs/{run_id}/history", get(get_run_history))
+                .route(
+                    "/ide/runs/{run_id}/history/{session_id}",
+                    get(get_run_history_detail),
+                )
                 // C2. Jupyter / Python Notebooks
                 .route("/ide/notebooks/kernels", post(notebook_kernels))
                 .route("/ide/notebooks/execute", post(notebook_execute))
@@ -373,6 +377,7 @@ fn extra_listing(
     listing.ok().map(|l| crate::types::IdeFsTreeListing {
         path,
         entries: l.entries,
+        truncated: l.entries_truncated,
     })
 }
 
@@ -402,7 +407,14 @@ async fn fs_tree(
             )))?;
         }
         let mut resp = targets
-            .list_tree_with_more(&resolved, q.path.as_deref(), more, q.show_hidden)
+            .list_tree_with_more_paged(
+                &resolved,
+                q.path.as_deref(),
+                more,
+                q.show_hidden,
+                q.offset,
+                q.limit,
+            )
             .await?;
         let entries = resp
             .entries

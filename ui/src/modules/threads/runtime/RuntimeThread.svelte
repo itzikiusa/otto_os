@@ -82,7 +82,7 @@
   import RuntimeUiControl from './RuntimeUiControl.svelte';
   import { runtimeViews } from './runtimeView.svelte';
   import { formatLiveElapsed } from './liveStatus';
-  import { renderWindow, timelineRowKey } from './follow';
+  import { newerPagingBase, renderWindowRange, timelineRowKey } from './follow';
   import { sendRefusal } from './queueRows';
   import { isRunning, latestTurn, pendingApprovals, timelineRows, turnOutcome } from './timeline';
   import { composerStopKey, isStopChord } from './stopKeys';
@@ -160,13 +160,14 @@
     return () => cancelAnimationFrame(f);
   });
   let holdFrom = $state<string | null>(null);
-  const visibleRows = $derived(
+  const windowRange = $derived(
     jumpWindow
-      ? rows.slice(Math.max(0, Math.min(jumpWindow.start, rows.length)), Math.max(0, Math.min(jumpWindow.end, rows.length)))
-      : renderWindow(rows, rowCap, holdFrom, timelineRowKey),
+      ? { start: Math.max(0, Math.min(jumpWindow.start, rows.length)), end: Math.max(0, Math.min(jumpWindow.end, rows.length)) }
+      : renderWindowRange(rows, rowCap, holdFrom, timelineRowKey, Math.max(rowCap, MAX_MOUNTED_WINDOW)),
   );
-  const windowStart = $derived(jumpWindow ? Math.max(0, Math.min(jumpWindow.start, rows.length)) : Math.max(0, rows.length - visibleRows.length));
-  const windowEnd = $derived(jumpWindow ? Math.max(windowStart, Math.min(jumpWindow.end, rows.length)) : rows.length);
+  const windowStart = $derived(windowRange.start);
+  const windowEnd = $derived(Math.max(windowRange.start, windowRange.end));
+  const visibleRows = $derived(windowStart > 0 || windowEnd < rows.length ? rows.slice(windowStart, windowEnd) : rows);
   const hiddenNewerRows = $derived(Math.max(0, rows.length - windowEnd));
   function applyWindow(r: { window: RowWindow | null; nextCap: number }): void {
     if (r.window) holdFrom = null;
@@ -181,7 +182,8 @@
   };
   let pagingNewer = false;
   function showNewerWindow(): void {
-    const next = shiftWindowNewer(jumpWindow, rows.length, rowCap), el = scroller;
+    // A reader-held tail window (no jump window) still has newer rows past `windowEnd`: page from the mounted window.
+    const next = shiftWindowNewer(newerPagingBase(jumpWindow, windowStart, windowEnd, rows.length), rows.length, rowCap), el = scroller;
     let anchorId: string | null = null, anchorOffset = 0;
     if (el) {
       const nextStart = next.window ? next.window.start : Math.max(0, rows.length - next.nextCap);
@@ -199,6 +201,7 @@
       if (!anchorId && fb?.dataset.rtMsg) { anchorId = fb.dataset.rtMsg; anchorOffset = fb.getBoundingClientRect().top - top; }
     }
     pagingNewer = true;
+    holdFrom = null; // the explicit window (or the live tail) replaces the reader hold
     applyWindow(next);
     void tick().then(() => {
       if (el?.isConnected && anchorId) {
@@ -210,6 +213,7 @@
   }
   const returnToLiveTail = (): void => {
     jumpWindow = null; holdFrom = null; rowCap = Math.min(rows.length, Math.max(rowCap, MAX_MOUNTED_WINDOW));
+    runtimeViews.trimHistoryToLiveTail(sessionId);
     void tick().then(() => followRef?.jumpToLatest());
   };
   function expandForMinimap(explicitTargetId?: string): void {
@@ -226,9 +230,9 @@
   };
   $effect(() => {
     const el = scroller;
-    if (!el || !jumpWindow || hiddenNewerRows <= 0) return;
+    if (!el || hiddenNewerRows <= 0) return;
     const onScroll = () => {
-      if (!pagingNewer && el.scrollHeight - el.scrollTop - el.clientHeight <= 180 && jumpWindow && hiddenNewerRows > 0) showNewerWindow();
+      if (!pagingNewer && el.scrollHeight - el.scrollTop - el.clientHeight <= 180 && hiddenNewerRows > 0) showNewerWindow();
     };
     el.addEventListener('scroll', onScroll, { passive: true });
     return () => el.removeEventListener('scroll', onScroll);
@@ -240,7 +244,7 @@
   const closed = $derived(session?.status === 'closed');
   const dormant = $derived(session?.status === 'dormant');
   const needsRevive = $derived(closed || dormant);
-  const childThreads = $derived(mapChildThreadSummaries(linkedChildren(Object.values(runtimeThreads.byId), sessionId)));
+  const childThreads = $derived(mapChildThreadSummaries(linkedChildren(runtimeThreads.allChildrenOf(sessionId), sessionId)));
   // What the composer opens on demand (slash list, a question) loads while idle.
   $effect(() => { const t = setTimeout(() => { StageSlashView.prefetch(); QuestionCardView.prefetch(); }, 1200); return () => clearTimeout(t); });
   // Shared with the details card (sharedAgentTasks): computed once per change.
@@ -492,6 +496,7 @@
     mcpAsks.respond(requestId, decision, () => runtimeThreads.respond(ownerId, requestId, decision)).catch((e: unknown) => void toastError('Couldn’t answer the approval', e));
 
   let askEl = $state<{ onKey: (e: KeyboardEvent) => boolean } | null>(null);
+  let mentionAria = $state<{ listId: string | null; activeId: string | null }>({ listId: null, activeId: null });
   let emojiEl = $state<{ onKey: (e: KeyboardEvent) => boolean } | null>(null);
   let dockEl = $state<{ onKey: (e: KeyboardEvent, composerEmpty: boolean) => boolean } | null>(null);
   const escState = { lastEscAt: -Infinity };
@@ -582,7 +587,7 @@
               onshowearlier={showEarlierWindow} onjumptostart={jumpToStartWindow} bind:rowCap
             />
             <RuntimeTimelineRows
-              {sessionId} projection={p} rows={visibleRows} {agentName} {agentChatId} cwd={effectiveCwd}
+              {sessionId} projection={p} rows={visibleRows} liveItems={runtimeViews.liveItems.get(sessionId)} {agentName} {agentChatId} cwd={effectiveCwd}
               workspaceId={session?.workspace_id} onrespond={respond} hideItemId={failedError?.id ?? null}
               onedituser={closed || readOnly ? undefined : (m) => void restoreFailedTurnToDraft({ sessionId, draft, text: m.text, attachments: m.attachments, transformText: transformRestoredQueuedText, focusComposer })}
               {onopenpath} onopendiff={hostCommands?.openDiff ? (path) => hostCommands.openDiff!(sessionId, path) : undefined}
@@ -702,6 +707,7 @@
         text={draft.text}
         onreplace={(t) => { draft.text = t; focusComposer(); }}
         onaddcontext={(ctx) => { draft.context = addComposerContext(draft.context, ctx); }}
+        onaria={(s) => (mentionAria = s)}
       />
       <textarea
         bind:this={composerEl}
@@ -717,8 +723,8 @@
         placeholder={composerPlaceholderText(closed, approvals, running, agentChat, planOn, threadPrefs.midTurn === 'steer' && !!caps.steer)}
         aria-label="Message"
         aria-autocomplete="list"
-        aria-controls={suggestions.length > 0 ? `${popId}-list` : undefined}
-        aria-activedescendant={suggestions.length > 0 ? `${popId}-opt-${cmdIdx}` : undefined}
+        aria-controls={mentionAria.listId ?? (suggestions.length > 0 ? `${popId}-list` : undefined)}
+        aria-activedescendant={mentionAria.activeId ?? (suggestions.length > 0 && suggestions[cmdIdx] ? `${popId}-opt-${cmdIdx}` : undefined)}
         data-testid={testIds?.composer ?? 'runtime-composer'}
         onkeydown={onKeydown}
         onpaste={(e) => pasteDraftAttachments(e, canImages, ownerId, draft, takes)}

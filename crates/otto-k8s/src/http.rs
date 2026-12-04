@@ -93,6 +93,10 @@ pub struct ResourcesQuery {
     pub ns: Option<String>,
     pub label: Option<String>,
     pub q: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default, rename = "continue")]
+    pub continue_token: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -100,6 +104,10 @@ pub struct ResourceQuery {
     pub kind: String,
     pub ns: Option<String>,
     pub name: String,
+    #[serde(default)]
+    pub sections: Option<String>,
+    #[serde(default)]
+    pub uid: Option<String>,
 }
 
 /// `GET …/metrics?ns=&pod=` — `pod` (with `ns`) narrows to one pod.
@@ -440,7 +448,7 @@ async fn list_resources(
         && crate::access::allowed(&ctx.pool(), &user, &id, "metrics", q.ns.as_deref()).await?;
     // 10 s cache + single-flight: concurrent viewers / agents share one
     // kubectl list (perf K2). Access was checked above, per caller.
-    let ck = list_cache::key(
+    let ck = list_cache::key_paged(
         id.as_str(),
         kind.as_str(),
         if kind.namespaced() {
@@ -451,6 +459,8 @@ async fn list_resources(
         q.label.as_deref(),
         q.q.as_deref(),
         with_metrics,
+        q.limit,
+        q.continue_token.as_deref(),
     );
     let listed = match list_cache::get(&ck) {
         Some(l) => l,
@@ -463,7 +473,7 @@ async fn list_resources(
                     // The cluster's GET-only list gateway while a console
                     // polls (perf R3); `None` ⇒ kubectl.
                     let gw = crate::list_gateway::get(c.id.as_str(), &k).await;
-                    let (items, has_metrics) = resources::list(
+                    let page = resources::list_page(
                         &k,
                         gw.as_deref(),
                         kind,
@@ -471,11 +481,19 @@ async fn list_resources(
                         q.label.as_deref(),
                         q.q.as_deref(),
                         with_metrics,
+                        q.limit,
+                        q.continue_token.as_deref(),
                     )
                     .await?;
                     let kind_s = kind.as_str();
                     let l = tokio::task::spawn_blocking(move || {
-                        list_cache::build(kind_s, &items, has_metrics)
+                        list_cache::build_paged(
+                            kind_s,
+                            &page.items,
+                            page.has_metrics,
+                            page.continue_token.as_deref(),
+                            page.truncated,
+                        )
                     })
                     .await
                     .map(Arc::new)
@@ -534,11 +552,21 @@ async fn resource_detail(
     if kind.namespaced() && q.ns.as_deref().map(str::trim).unwrap_or("").is_empty() {
         return Err(Error::Invalid("ns is required for namespaced kinds".into()).into());
     }
+    let sections = resources::DetailSections::parse(q.sections.as_deref())?;
     let c = Clusters::new(&ctx).get(&id).await?;
     let k = clusters::kubectl_for(&ctx, &c).await?;
     let gw = crate::list_gateway::get(c.id.as_str(), &k).await;
     Ok(Json(
-        resources::detail(&k, gw.as_deref(), kind, q.ns.as_deref(), q.name.trim()).await?,
+        resources::detail_sections(
+            &k,
+            gw.as_deref(),
+            kind,
+            q.ns.as_deref(),
+            q.name.trim(),
+            sections,
+            q.uid.as_deref(),
+        )
+        .await?,
     ))
 }
 
@@ -630,8 +658,10 @@ async fn metrics(
     crate::access::check(&ctx.pool(), &user, &id, "metrics", q.ns.as_deref()).await?;
     let c = Clusters::new(&ctx).get(&id).await?;
     let k = clusters::kubectl_for(&ctx, &c).await?;
-    let (pods, available) = resources::metrics(&k, q.ns.as_deref(), q.pod.as_deref()).await?;
-    Ok(Json(json!({ "pods": pods, "available": available })))
+    let res = resources::metrics_detailed(&k, q.ns.as_deref(), q.pod.as_deref()).await?;
+    Ok(Json(serde_json::to_value(res).map_err(|e| {
+        Error::Internal(format!("k8s metrics json: {e}"))
+    })?))
 }
 
 // ---------------------------------------------------------------------------

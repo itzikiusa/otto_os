@@ -14,7 +14,7 @@
   import Markdown from '../../agents/conversation/Markdown.svelte'; // ui-guards: allow — shared chat markdown
   import { threadCall } from './agentRows';
   import { parseUserMessageItemWithBadges, type ParsedContextBadge } from './mentionMatcher';
-  import type { RuntimeProjection } from './projection';
+  import { getItemsSubagentRev, type RuntimeProjection } from './projection';
   import RuntimeApprovalRow from './RuntimeApprovalRow.svelte';
   import RuntimeChildGroup from './RuntimeChildGroup.svelte';
   import { memoTurnSubagents } from './childThreads';
@@ -73,6 +73,8 @@
     sessionId: string;
     projection: RuntimeProjection;
     rows?: TimelineRow[];
+    /** Keyed streaming message overlay (`itemId -> TurnItem`) from `runtimeViews.liveItems.get(sessionId)`. */
+    liveItems?: Record<string, TurnItem>;
     agentName: string;
     agentChatId?: string | null;
     cwd?: string | null;
@@ -94,6 +96,7 @@
     sessionId,
     projection,
     rows: providedRows,
+    liveItems,
     agentName,
     agentChatId = null,
     cwd = null,
@@ -227,23 +230,16 @@
   });
   const pendingIds = $derived(approvals.size === 0 ? EMPTY_PENDING_IDS : new Set(approvals.keys()));
   const requests = $derived(rawRequests.length === 0 ? EMPTY_REQUESTS : new Map(rawRequests.map((r) => [r.id, r] as const)));
-  let lastSubChildrenItems: readonly TurnItem[] | null = null;
-  let lastChildRefs: TurnItem[] = [];
+  const openedEarlier = new SvelteSet<string>();
+  const earlierCaps = new SvelteMap<string, number>();
+  let lastSubRev = -1;
   let lastSubChildrenMap: Map<string, TurnItem[]> = new Map();
   const children = $derived.by(() => {
     const items = projection.items;
-    if (lastSubChildrenItems !== items) {
-      lastSubChildrenItems = items;
-      let same = true, matched = 0;
-      for (let i = 0; i < items.length; i++) {
-        if (!items[i].parent_item_id) continue;
-        if (matched >= lastChildRefs.length || lastChildRefs[matched] !== items[i]) { same = false; break; }
-        matched++;
-      }
-      if (!same || matched !== lastChildRefs.length) {
-        lastChildRefs = items.filter((it) => !!it.parent_item_id);
-        lastSubChildrenMap = lastChildRefs.length > 0 ? subagentChildren(items) : new Map();
-      }
+    const rev = getItemsSubagentRev(items);
+    if (rev !== lastSubRev) {
+      lastSubRev = rev;
+      lastSubChildrenMap = items.some((it) => !!it.parent_item_id) ? subagentChildren(items) : new Map();
     }
     return lastSubChildrenMap;
   });
@@ -404,25 +400,27 @@
       </div>
     </div>
   {:else if row.kind === 'message' && row.item.type === 'assistant_message'}
-    {@const mdText = formatAssistantText ? formatAssistantText(row.item) : row.item.text}
-    {@const startIso = row.item.started_at ?? row.item.updated_at}
-    {@const endIso = row.item.completed_at ?? row.item.updated_at}
-    {@const activeIso = row.item.streaming ? startIso : endIso}
+    {@const liveItem = liveItems?.[row.item.id]}
+    {@const msgItem = liveItem?.type === 'assistant_message' ? liveItem : row.item}
+    {@const mdText = formatAssistantText ? formatAssistantText(msgItem) : msgItem.text}
+    {@const startIso = msgItem.started_at ?? msgItem.updated_at}
+    {@const endIso = msgItem.completed_at ?? msgItem.updated_at}
+    {@const activeIso = msgItem.streaming ? startIso : endIso}
     {@const assistantClock = formatMessageClock(activeIso)}
-    {@const elapsedMs = !row.item.streaming && row.item.started_at && row.item.completed_at ? Date.parse(row.item.completed_at) - Date.parse(row.item.started_at) : 0}
-    <div class="rt-assistant" class:streaming={row.item.streaming} dir="auto" data-rt-msg={row.item.id} use:tapMeta>
-      {#if mdText || !assistantFooter}<Markdown md={mdText} streaming={row.item.streaming} />{/if}
-      {#if assistantFooter}{@render assistantFooter(row.item)}{/if}
+    {@const elapsedMs = !msgItem.streaming && msgItem.started_at && msgItem.completed_at ? Date.parse(msgItem.completed_at) - Date.parse(msgItem.started_at) : 0}
+    <div class="rt-assistant" class:streaming={msgItem.streaming} dir="auto" data-rt-msg={msgItem.id} use:tapMeta>
+      {#if mdText || !assistantFooter}<Markdown md={mdText} streaming={msgItem.streaming} />{/if}
+      {#if assistantFooter}{@render assistantFooter(msgItem)}{/if}
       <div class="rt-msg-foot">
         {#if assistantClock && activeIso}
           <time
             class="rt-msg-time"
             datetime={activeIso}
-            title={formatMessageTooltip(startIso, row.item.completed_at ?? (row.item.streaming ? null : row.item.updated_at), row.item.streaming)}
+            title={formatMessageTooltip(startIso, msgItem.completed_at ?? (msgItem.streaming ? null : msgItem.updated_at), msgItem.streaming)}
             data-testid="runtime-assistant-time"
-          >{row.item.streaming ? `Started ${assistantClock}` : elapsedMs >= 1000 ? `${assistantClock} · ${formatDuration(elapsedMs)}` : assistantClock}</time>
+          >{msgItem.streaming ? `Started ${assistantClock}` : elapsedMs >= 1000 ? `${assistantClock} · ${formatDuration(elapsedMs)}` : assistantClock}</time>
         {/if}
-        {#if !row.item.streaming && mdText}
+        {#if !msgItem.streaming && mdText}
           {@const copyText = mdText}
           <button type="button" class="rt-msg-act" aria-label="Copy reply" title="Copy reply" data-testid="runtime-copy-reply" onclick={() => void copyWithToast(copyText, 'reply')}>
             <Icon name="copy" size={12} /><span>Copy</span>
@@ -437,12 +435,19 @@
     <div class="rt-work">
       <RuntimeWorkFold id={row.id} entries={flat} {fold} keepOpen={row.parts.some(keptOpen)} tokens={tokensByRow.get(row.id) ?? ''}>
         {#if earlier > 0}
-          <!-- A running turn: the steps before the live one fold to one line. -->
-          <details class="rt-earlier" data-testid="runtime-earlier-steps">
+          {@const earlierOpen = openedEarlier.has(row.id)}
+          {@const earlierCap = earlierCaps.get(row.id) ?? 40}
+          {@const earlierHidden = Math.max(0, earlier - earlierCap)}
+          <details class="rt-earlier" open={earlierOpen} ontoggle={(e) => { const on = (e.currentTarget as HTMLDetailsElement).open; if (on) openedEarlier.add(row.id); else openedEarlier.delete(row.id); }} data-testid="runtime-earlier-steps">
             <summary>{earlier} earlier steps <Icon name="chevronRight" size={12} /></summary>
-            {#each row.parts as part, pi (part.kind === 'group' ? part.id : part.entry.item.id)}{#if pi < earlier}{@render workPart(part)}{/if}{/each}
+            {#if earlierOpen}
+              {#if earlierHidden > 0}
+                <button type="button" class="rt-more" onclick={() => earlierCaps.set(row.id, earlierCap + 50)}>Show {Math.min(50, earlierHidden)} earlier ({earlierHidden} hidden)</button>
+              {/if}
+              {#each row.parts.slice(earlierHidden, earlier) as part (part.kind === 'group' ? part.id : part.entry.item.id)}{@render workPart(part)}{/each}
+            {/if}
           </details>
-          {#each row.parts as part, pi (part.kind === 'group' ? part.id : part.entry.item.id)}{#if pi >= earlier}{@render workPart(part)}{/if}{/each}
+          {#each row.parts.slice(earlier) as part (part.kind === 'group' ? part.id : part.entry.item.id)}{@render workPart(part)}{/each}
         {:else}
           {#each row.parts as part (part.kind === 'group' ? part.id : part.entry.item.id)}{@render workPart(part)}{/each}
         {/if}

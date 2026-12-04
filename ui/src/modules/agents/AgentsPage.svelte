@@ -24,7 +24,8 @@
   import { sessionVerbsApply } from '../../lib/stores/sessionScope';
   import { registry } from '../../lib/commands.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
-  import { nextNeedsYouSession } from './agentsInbox';
+  import { nextNeedsYouSession, visibleInboxThreads } from './agentsInbox';
+  import { agentsInboxState } from './agentsInboxState.svelte';
   import { isForeground } from '../../lib/stores/sessionBuckets';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { pageKeyOf } from '../../shell/pages.svelte';
@@ -84,9 +85,10 @@
     }),
   );
   // The per-session task roll-up (row tooltips, pane header); live from events after.
+  // Skip when the workspace has no sessions yet (saves a cold-boot HTTP fetch).
   $effect(() => {
     const w = ws.currentId;
-    if (w) activity.ensureSummary(w);
+    if (w && ws.sessions.length > 0) activity.ensureSummary(w);
   });
 
   // First-run coach: a guided path from a fresh account to a launched agent.
@@ -94,15 +96,7 @@
   // workspace, under "No workspace" or in another loaded workspace (the inbox
   // lists those too) — and only until the user dismisses it or launches a
   // session (remembered per-machine).
-  let coachDismissed = $state(
-    (() => {
-      try {
-        return localStorage.getItem('otto_firstrun_dismissed') === '1';
-      } catch {
-        return false;
-      }
-    })(),
-  );
+  let coachDismissed = $state(lsGet('otto_firstrun_dismissed') === '1');
   const coachMaybe = $derived(
     !coachDismissed && ws.agentSessions.length === 0 && ws.scratchSessions.length === 0 && ws.otherWsSessions.length === 0,
   );
@@ -156,10 +150,11 @@
   // ⌥⌘N: jump to the next session or structured Chat that needs attention across
   // the inbox scope (using the shared inbox attention resolver) and route to its pane.
   async function openNextNeedsYou(): Promise<boolean> {
-    if (!rt || !nav) await ensureThreadFeeds();
+    const hideThreads = agentsInboxState.hideThreads;
+    if (!hideThreads && (!rt || !nav)) await ensureThreadFeeds();
     const inScope = (s: { workspace_id: string }): boolean =>
       ws.multiWorkspaceScope || s.workspace_id === ws.currentId || s.workspace_id === SCRATCH_WORKSPACE_ID;
-    const threadPool = rt ? rt.rows().filter((s) => isForeground(s) && inScope(s)) : [];
+    const threadPool = visibleInboxThreads(rt ? rt.rows().filter((s) => isForeground(s) && inScope(s)) : [], hideThreads);
     const threadIds = new Set(threadPool.map((s) => s.id));
     const pool = [
       ...ws.plainAgentSessions,

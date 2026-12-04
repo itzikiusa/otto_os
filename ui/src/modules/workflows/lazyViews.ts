@@ -8,3 +8,4 @@ export const EditorLazy = lazyComponent(() => import('./editor/EditorPage.svelte
 export const OptimizeLazy = lazyComponent(() => import('./optimize/OptimizePage.svelte'));
 export const StartRunLazy = lazyComponent(() => import('./runs/StartRunModal.svelte'));
 export const NewWorkflowLazy = lazyComponent(() => import('./list/NewWorkflowModal.svelte'));
+export const WorkflowListLazy = lazyComponent(() => import('./list/WorkflowList.svelte'));

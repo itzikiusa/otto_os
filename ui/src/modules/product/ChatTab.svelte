@@ -80,10 +80,15 @@
     else loadError = loadErrorText(t.reason);
     if (e.status === 'fulfilled') earlier = [...e.value].sort((a, b) => b.created_at.localeCompare(a.created_at));
     else earlierError = loadErrorText(e.reason);
-    // Open on an item: the newest active conversation, else the newest one.
-    if (!open && threads.length > 0) {
-      const first = threads.find((x) => x.status === 'active') ?? threads[0];
-      open = { kind: 'thread', id: first.id };
+    // Open on an item: newest active refinement thread, else newest earlier chat.
+    if (!open) {
+      if (threads.length > 0) {
+        const first = threads.find((x) => x.status === 'active') ?? threads[0];
+        open = { kind: 'thread', id: first.id };
+      } else if (earlier.length > 0) {
+        showEarlier = true;
+        open = { kind: 'earlier', id: earlier[0].id };
+      }
     }
   }
 

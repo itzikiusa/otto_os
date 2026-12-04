@@ -143,6 +143,25 @@
     }
   }
 
+  function onMenuScroll(): void {
+    if (openSubIndex < 0 || !menuEl) return;
+    const row = menuEl.querySelector<HTMLButtonElement>(`.ctx-item[data-ctx-idx="${openSubIndex}"]`);
+    if (!row) {
+      const hadSubFocus = !!subEl && subEl.contains(document.activeElement);
+      closeSubmenu(hadSubFocus);
+      return;
+    }
+    const mr = menuEl.getBoundingClientRect();
+    const rr = row.getBoundingClientRect();
+    if (rr.bottom > mr.top + 4 && rr.top < mr.bottom - 4) {
+      subAnchorRect = rr;
+      placeSub();
+    } else {
+      const hadSubFocus = !!subEl && subEl.contains(document.activeElement);
+      closeSubmenu(hadSubFocus);
+    }
+  }
+
   function place(): void {
     const vw = window.visualViewport?.width ?? window.innerWidth;
     const vh = window.visualViewport?.height ?? window.innerHeight;
@@ -202,7 +221,7 @@
       ready = true;
       await tick();
       if (ctxMenu.filter) searchEl?.focus({ preventScroll: true });
-      else focusAt(0);
+      else focusAt(0, menuEl, true);
     });
     return () => {
       cancelAnimationFrame(raf);
@@ -214,16 +233,21 @@
   });
 
   // ── Roving focus ───────────────────────────────────────────────────────────
+  // Keep disabled items focusable so keyboard/SR users can reach them and read
+  // why an action is unavailable (`aria-describedby` / `title`); activation stays blocked.
   function itemEls(root: HTMLElement | null = menuEl): HTMLButtonElement[] {
-    return root ? Array.from(root.querySelectorAll<HTMLButtonElement>(':scope > .ctx-item:not([aria-disabled="true"])')) : [];
+    return root ? Array.from(root.querySelectorAll<HTMLButtonElement>(':scope > .ctx-item')) : [];
   }
-  function focusAt(i: number, root: HTMLElement | null = menuEl): void {
+  function focusAt(i: number, root: HTMLElement | null = menuEl, preferEnabled = false): void {
     const els = itemEls(root);
     if (!els.length) {
       root?.focus({ preventScroll: true });
       return;
     }
-    const el = els[(i + els.length) % els.length];
+    const el =
+      preferEnabled && i === 0
+        ? (els.find((b) => b.getAttribute('aria-disabled') !== 'true') ?? els[0])
+        : els[(i + els.length) % els.length];
     el.focus({ preventScroll: true });
     // A long (expanded) list scrolls inside the menu: keep the focused row in view.
     el.scrollIntoView({ block: 'nearest' });
@@ -281,6 +305,7 @@
   function onWindowKey(e: KeyboardEvent): void {
     if (!ctxMenu.open || e.isComposing || e.keyCode === 229) return;
     const inSearch = !!searchEl && document.activeElement === searchEl;
+    const inClear = !!clearBtnEl && document.activeElement === clearBtnEl;
     const inSub = !!subEl && subEl.contains(document.activeElement);
     const activeRoot = inSub ? subEl : menuEl;
     const openKey = isRtl() ? 'ArrowLeft' : 'ArrowRight';
@@ -297,16 +322,22 @@
         return;
       case 'Tab':
         swallow();
-        ctxMenu.close();
+        if (inSearch && !e.shiftKey && clearBtnEl) {
+          clearBtnEl.focus({ preventScroll: true });
+        } else if (inClear && e.shiftKey && searchEl) {
+          searchEl.focus({ preventScroll: true });
+        } else {
+          ctxMenu.close();
+        }
         return;
       case 'ArrowDown':
         swallow();
-        if (inSearch) focusAt(0);
+        if (inSearch || inClear) focusAt(0);
         else move(1, activeRoot);
         return;
       case 'ArrowUp':
         swallow();
-        if (!inSearch) move(-1, activeRoot);
+        if (!inSearch && !inClear) move(-1, activeRoot);
         return;
       case openKey: {
         if (inSearch || inSub) return;
@@ -459,6 +490,7 @@
   });
 
   let searchEl: HTMLInputElement | null = $state(null);
+  let clearBtnEl: HTMLButtonElement | null = $state(null);
 
   /** Enter in the search box activates the first matched list item. */
   function onSearchKey(e: KeyboardEvent): void {
@@ -489,7 +521,7 @@
     role="menu"
     aria-label="Context menu"
     tabindex="-1"
-    onscroll={() => { if (openSubIndex >= 0) closeSubmenu(false); }}
+    onscroll={onMenuScroll}
   >
     {#if ctxMenu.filter}
       <div class="ctx-search">
@@ -506,7 +538,7 @@
           oninput={() => { if (openSubIndex >= 0) closeSubmenu(false); }}
         />
         {#if ctxMenu.query}
-          <button type="button" class="ctx-search-clear" aria-label="Clear filter" title="Clear filter"
+          <button bind:this={clearBtnEl} type="button" class="ctx-search-clear" aria-label="Clear filter" title="Clear filter"
             onclick={() => { ctxMenu.query = ''; searchEl?.focus({ preventScroll: true }); }}>
             <Icon name="x" size={12} />
           </button>
@@ -518,6 +550,7 @@
         <div class="ctx-sep" role="separator"></div>
       {:else}
         {@const itemHasSub = hasChildren(item)}
+        {@const descId = item.disabled && item.title ? `ctx-desc-${i}` : undefined}
         <button
           class="ctx-item"
           class:danger={item.danger}
@@ -525,7 +558,9 @@
           class:has-open-sub={openSubIndex === i}
           class:ctx-more={i === view.moreAt}
           data-ctx-idx={i}
+          title={item.title}
           aria-disabled={item.disabled ? 'true' : undefined}
+          aria-describedby={descId}
           aria-haspopup={itemHasSub ? 'menu' : undefined}
           aria-expanded={itemHasSub ? openSubIndex === i : undefined}
           role={item.checked === undefined ? 'menuitem' : 'menuitemcheckbox'}
@@ -556,6 +591,7 @@
             <span class="ctx-icon-gap"></span>
           {/if}
           <span class="ctx-label">{item.label}</span>
+          {#if descId}<span id={descId} class="sr-only">{item.title}</span>{/if}
           {#if item.icon && item.checked}<span class="ctx-icon ctx-check" data-check-end><Icon name="check" size={13} /></span>{/if}
           {#if itemHasSub}
             <span class="ctx-chevron"><Icon name="chevronRight" size={12} /></span>
@@ -590,11 +626,14 @@
         {#if subItem.separator || !subItem.label}
           <div class="ctx-sep" role="separator"></div>
         {:else}
+          {@const subDescId = subItem.disabled && subItem.title ? `ctx-sub-desc-${si}` : undefined}
           <button
             class="ctx-item"
             class:danger={subItem.danger}
             class:disabled={subItem.disabled}
+            title={subItem.title}
             aria-disabled={subItem.disabled ? 'true' : undefined}
+            aria-describedby={subDescId}
             role={subItem.checked === undefined ? 'menuitem' : 'menuitemcheckbox'}
             aria-checked={subItem.checked === undefined ? undefined : subItem.checked}
             tabindex="-1"
@@ -614,6 +653,7 @@
               <span class="ctx-icon-gap"></span>
             {/if}
             <span class="ctx-label">{subItem.label}</span>
+            {#if subDescId}<span id={subDescId} class="sr-only">{subItem.title}</span>{/if}
             {#if subItem.icon && subItem.checked}<span class="ctx-icon ctx-check" data-check-end><Icon name="check" size={13} /></span>{/if}
             {#if subItem.hint}<span class="ctx-hint" class:ctx-keys={/^[⌘⇧⌥⌃]/.test(subItem.hint)}>{subItem.hint}</span>{/if}
           </button>

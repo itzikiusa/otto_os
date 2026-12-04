@@ -138,6 +138,8 @@ test('Excalidraw restore applies persisted background and grid before the next s
   };
   const editor = componentFunctions(editorPath('Excalidraw'), ['loadScene', 'snapshotDoc', 'persistedAppState'], {
     liveApi: api, excaliApi: api, suppressSave: false, suppressTimer: null, lastApplied: '',
+    parseError: null, failedFileIds: [], lastRawFiles: null,
+    loadErrorText: (e: unknown) => (e instanceof Error ? e.message : String(e)),
     normalizeScene: (raw: { elements: unknown[] } | null) => raw?.elements ?? [],
     knownFiles: new Map(), inlineOf: new WeakMap(), filesForSave: () => ({ files: {}, inline: [] }),
     setTimeout() { return 1; }, clearTimeout() {},
@@ -150,6 +152,10 @@ test('Excalidraw restore applies persisted background and grid before the next s
   assert.equal(appState.scrollX, 99, 'transient viewport state is not restored');
   assert.equal(saved.elements[0].id, 'restored');
   editor.loadScene('malformed JSON');
+  assert.ok(editor.parseError, 'malformed JSON surfaces a parse error instead of wiping the drawing');
+  assert.equal(JSON.parse(editor.snapshotDoc().source).elements[0].id, 'restored', 'last valid preview is retained');
+  editor.loadScene('');
+  assert.equal(editor.parseError, null);
   const defaults = JSON.parse(editor.snapshotDoc().source).appState;
   assert.equal(defaults.viewBackgroundColor, '#ffffff');
   assert.equal(defaults.gridSize, 20);

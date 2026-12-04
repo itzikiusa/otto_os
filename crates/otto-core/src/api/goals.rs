@@ -143,6 +143,9 @@ pub struct SteerReq {
 /// `POST /workflow-runs/{id}/nodes/{node_id}/criteria/{criterion_id}/verify`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifyCriterionReq {
+    /// The request_id from the pending verify attention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_id: Option<String>,
     pub met: bool,
     /// Non-empty, ≤ 2,000 chars.
     pub evidence: String,

@@ -33,6 +33,9 @@ class RunReviewsStore {
       if (w.count <= 0) {
         w.stop();
         this.watchers.delete(key);
+        // Drop bodies no other watcher still shows (a long session browses many reviews).
+        const held = new Set([...this.watchers.keys()].flatMap((k) => k.split(',')));
+        for (const id of key.split(',')) if (!held.has(id)) delete this.reviews[id];
       }
     };
   }

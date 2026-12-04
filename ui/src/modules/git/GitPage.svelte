@@ -19,9 +19,9 @@
   import { prWorkspace } from './prWorkspaceStore.svelte';
   import { gitBridge } from '../../lib/diff/gitBridge.svelte';
   import { registry } from '../../lib/commands.svelte';
-  import GitLanding from './GitLanding.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
+  const GitLandingLazy = lazyComponent(() => import('./GitLanding.svelte'));
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { pageNav } from '../../lib/components/side/pageNav.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
@@ -326,10 +326,10 @@
         {/if}
       {/snippet}
       {#snippet actions()}
-        {#if activeRepo && !focusView && !notFound}
+        {#if !viewport.isPhone && activeRepo && !focusView && !notFound}
           {@const repoId = activeRepo.id}
-          <!-- The repo's verbs live in the header (not a second toolbar row under
-               it); they collapse into ⋯ by data-overflow when the bar is tight. -->
+          <!-- The repo's verbs live in the header on tablet/desktop; phone History
+               renders a dedicated finger-sized verb row below the tabs instead. -->
           {#if activeStatus && GitToolbarLazy.component}
             {@const GitToolbar = GitToolbarLazy.component}
             <GitToolbar
@@ -361,7 +361,7 @@
     {#if viewport.isPhone && activeRepo && !focusView && !notFound && activeStatus && repoView && GitToolbarLazy.component && repoView.viewState().tab === 'graph' && !repoView.viewState().resolving}
       {@const repoId = activeRepo.id}
       {@const GitToolbar = GitToolbarLazy.component}
-      <GitToolbar {repoId} status={activeStatus} onstatus={(s) => git.setStatus(repoId, s)} onrefresh={() => gitBridge.refreshGraph(repoId)} onbrowsestashes={() => (stashesRepo = repoId)} />
+      <GitToolbar bind:this={toolbar} {repoId} status={activeStatus} onstatus={(s) => git.setStatus(repoId, s)} onrefresh={() => gitBridge.refreshGraph(repoId)} onbrowsestashes={() => (stashesRepo = repoId)} onmanageremotes={() => repoView?.openRemotes()} />
     {/if}
 
     {#if stashesRepo}{@const sid = stashesRepo}
@@ -427,7 +427,7 @@
               onaction={() => (addOpen = true)}
             />
           {/snippet}
-          <GitLanding onopen={(id, sub) => { git.openRepoTab(id, sub); if (router.parts[0] === 'git' && router.parts.length > 1) router.go('git'); }} />
+          <LazyMount lazy={GitLandingLazy} what="repositories" variant="page" props={{ onopen: (id: string, sub?: string) => { git.openRepoTab(id, sub); if (router.parts[0] === 'git' && router.parts.length > 1) router.go('git'); } }} />
         </LoadState>
       </PageBody>
     {/if}

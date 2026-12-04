@@ -40,6 +40,7 @@ test('the grid delete flow cannot open or execute a Redis list mutation', async 
     './edit-sql': {}, './edit-mongo': {}, '../../lib/jsonTree/expansion-plan': {},
     // "Add row" (InsertFlow) is covered by dbInsertForm.test.ts.
     './insert-flow.svelte': { InsertFlow: class { target = null; form = null; } }, './review-batch': {},
+    './review-reconcile': {}, './delete-guard': { resolveDeleteTargets: async (s: ReadonlySet<number>, n: number) => [...s].filter((i) => i >= 0 && i < n) },
     '../../lib/toastError': {}, '../../lib/plural': plural,
   });
   const flow = new EditFlow();

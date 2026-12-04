@@ -19,6 +19,7 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import { formatBytes } from '../../../lib/metric-format';
   import { auth } from '../../../lib/stores/auth.svelte';
+  import { phoneDevice } from '../../../lib/stores/phoneDevice.svelte';
   import { browserLive } from '../../../lib/stores/browserLive.svelte';
   import type { BrowserChromeBuild } from '../../../lib/api/types';
 
@@ -34,14 +35,17 @@
   const st = $derived(browserLive.status);
   const engine = $derived(browserLive.engineState);
   const build: BrowserChromeBuild = $derived(lighter ? 'chrome-headless-shell' : 'chrome');
-  const canInstall = $derived(auth.can('browser', 'admin'));
+  // The daemon says whether THIS credential may download (a paired phone
+  // can't, even when its owner is an admin); older daemons: the role check.
+  const canInstall = $derived(st?.install_allowed ?? (auth.can('browser', 'admin') && !phoneDevice.isPairedPhone));
+  $effect(() => void phoneDevice.ensure());
   const pinned = (b: BrowserChromeBuild) => browserLive.build(b)?.sha256_pinned !== false;
   const lighterAvailable = $derived(pinned('chrome-headless-shell'));
 
-  async function enable(): Promise<void> {
+  async function enable(b: BrowserChromeBuild = build): Promise<void> {
     startError = '';
     try {
-      await browserLive.install(build);
+      await browserLive.install(b);
     } catch (e) {
       startError = loadErrorText(e);
     }
@@ -112,8 +116,9 @@
       body={job?.error || 'The download stopped before it finished.'}
       actionLabel={canInstall && !browserLive.starting ? 'Retry' : undefined}
       actionIcon="refresh"
-      onaction={() => void browserLive.install(job?.build ?? 'chrome')}
+      onaction={() => void enable(job?.build ?? 'chrome')}
     >
+      {#if startError}<p class="field-error">Couldn’t start the download: {startError}</p>{/if}
       {#if onreader}
         <button class="btn ghost" onclick={onreader}>Use Reader view instead</button>
       {/if}
@@ -122,8 +127,8 @@
     <EmptyState
       variant="page"
       icon="globe"
-      title="Live browsing isn’t available on this Mac"
-      body="The live browser engine runs on Apple silicon Macs only for now. Reader view still works for every page."
+      title="No browser engine on the Otto host"
+      body="Otto found no Chrome, Chromium, Edge or Brave on the computer running it, and has no download for that system. Install one of them there (or set OTTO_CHROME_BIN), then reload this page. Reader view works for every page meanwhile."
       actionLabel={onreader ? 'Switch to Reader' : undefined}
       onaction={onreader}
     />
@@ -132,7 +137,9 @@
       variant="page"
       icon="globe"
       title="Live browsing isn’t enabled yet"
-      body="Live tabs need a one-time Chromium download on the Mac running Otto. Ask an Otto admin to enable it in Settings → Browser. Reader view works meanwhile."
+      body={phoneDevice.isPairedPhone
+        ? 'Live tabs need a one-time Chromium download on the Mac running Otto. Enable it from Otto on that Mac (Settings → Browser). Reader view works meanwhile.'
+        : 'Live tabs need a one-time Chromium download on the Mac running Otto. Ask an Otto admin to enable it in Settings → Browser. Reader view works meanwhile.'}
       actionLabel={onreader ? 'Switch to Reader' : undefined}
       onaction={onreader}
     />
@@ -229,7 +236,7 @@
   .bar span {
     display: block;
     height: 100%;
-    background: var(--accent);
+    background: var(--accent-solid);
     /* Data-driven width: no transition (foundations §8). */
   }
   .meta {

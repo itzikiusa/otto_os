@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { componentFunctions } from './componentFunctions.ts';
+import { claimNonceFor, clearClaimNonce } from '../src/modules/phone/claimNonce.ts';
 import {
   continueUrl,
   loadPairState,
@@ -121,6 +122,9 @@ test('PairPage poll preserves pollSecret across transient errors past deadline a
   const ctx = componentFunctions(new URL('../src/modules/phone/PairPage.svelte', import.meta.url), ['poll'], {
     stopped: false,
     pollInFlight: false,
+    pollAgain: false,
+    pollAbort: null,
+    AbortController,
     pollFailures: 0,
     reconnecting: false,
     phase: 'waiting',
@@ -158,4 +162,103 @@ test('PairPage poll preserves pollSecret across transient errors past deadline a
   assert.equal(savedToken, 'otto_dev_abc');
   assert.equal(ctx.pairState, null);
   assert.deepEqual(persisted, [null]);
+});
+
+function pollHarness(phoneApi: unknown, over: Record<string, unknown> = {}) {
+  const persisted: unknown[] = [];
+  let savedToken: string | null = null;
+  let scheduled = 0;
+  const ctx = componentFunctions(new URL('../src/modules/phone/PairPage.svelte', import.meta.url), ['poll'], {
+    stopped: false,
+    pollInFlight: false,
+    pollAgain: false,
+    pollAbort: null,
+    AbortController,
+    pollFailures: 0,
+    reconnecting: false,
+    phase: 'waiting',
+    pairState: { code: null, next: null, pairingId: 'pair-1', pollSecret: 'secret-1' },
+    ApiError: class extends Error {},
+    phoneApi,
+    validNext,
+    setToken: (t: string) => { savedToken = t; },
+    history: { replaceState() {} },
+    location: { reload() {} },
+    clearPollTimer: () => {},
+    schedulePoll: () => { scheduled++; },
+    persist: (next: unknown) => { persisted.push(next); ctx.pairState = next; },
+    ...over,
+  });
+  return { ctx, persisted, token: () => savedToken, scheduled: () => scheduled };
+}
+
+test('PairPage: a forced poll during an in-flight poll does not drop the first (approved) result', async () => {
+  let calls = 0;
+  let release!: (v: unknown) => void;
+  const phoneApi = {
+    poll: () => {
+      calls++;
+      if (calls === 1) return new Promise((r) => { release = r; });
+      return Promise.resolve({ status: 'pending' });
+    },
+  };
+  const h = pollHarness(phoneApi);
+  const first = h.ctx.poll({ force: true });
+  const second = h.ctx.poll({ force: true }); // e.g. deadline effect / "Reconnect now"
+  assert.equal(calls, 1, 'single in-flight poll');
+  release({ status: 'approved', token: 'otto_dev_ok', next: null });
+  await Promise.all([first, second]);
+  assert.equal(h.token(), 'otto_dev_ok');
+  assert.equal(h.ctx.phase, 'approved');
+  assert.equal(calls, 1, 'no re-run after a terminal result');
+});
+
+test('PairPage: a forced poll during an in-flight poll re-runs once after it settles', async () => {
+  let calls = 0;
+  let release!: (v: unknown) => void;
+  const phoneApi = {
+    poll: () => {
+      calls++;
+      if (calls === 1) return new Promise((r) => { release = r; });
+      return Promise.resolve({ status: 'pending' });
+    },
+  };
+  const h = pollHarness(phoneApi);
+  const first = h.ctx.poll({ force: true });
+  void h.ctx.poll({ force: true });
+  release({ status: 'pending' });
+  await first;
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(calls, 2);
+});
+
+test('PairPage: poll timeout aborts the underlying request', async () => {
+  let seen: AbortSignal | undefined;
+  const phoneApi = {
+    poll: (_a: string, _b: string, signal?: AbortSignal) => {
+      seen = signal;
+      return new Promise((_, reject) => signal?.addEventListener('abort', () => reject(new Error('aborted'))));
+    },
+  };
+  const h = pollHarness(phoneApi, { POLL_TIMEOUT_MS: 5 });
+  await h.ctx.poll({ force: true });
+  assert.ok(seen, 'poll receives an AbortSignal');
+  assert.equal(seen!.aborted, true);
+  assert.equal(h.ctx.reconnecting, true);
+  assert.equal(h.ctx.pollInFlight, false);
+  assert.equal(h.ctx.pairState.pollSecret, 'secret-1');
+});
+
+test('claim nonce persists per code across reloads and clears', () => {
+  const st = fakeStorage();
+  let n = 0;
+  const make = () => `nonce-${String(++n).padStart(16, '0')}`;
+  const a = claimNonceFor(CODE, st, make);
+  assert.equal(claimNonceFor(CODE, st, make), a, 'same nonce after reload');
+  const other = claimNonceFor('b'.repeat(43), st, make);
+  assert.notEqual(other, a, 'a different code gets a fresh nonce');
+  assert.equal(claimNonceFor('b'.repeat(43), st, make), other);
+  clearClaimNonce(st);
+  assert.notEqual(claimNonceFor('b'.repeat(43), st, make), other);
+  assert.equal(claimNonceFor(CODE, null, make).length >= 16, true, 'no storage still yields a nonce');
 });

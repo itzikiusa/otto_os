@@ -282,14 +282,15 @@ async fn read_proposal(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Value>> {
     let agent = load(&ctx, &user, &id, Viewer).await?;
-    Ok(Json(json!({
-        "proposal": own::proposal(&ctx, &agent).await?,
-        "can_undo": own::can_undo(&ctx, &agent).await,
-    })))
+    let (proposal, can_undo) = otto_state::PersonalAgentsRepo::new(ctx.pool.clone())
+        .instruction_review(&agent.id)
+        .await?;
+    Ok(Json(json!({"proposal": proposal, "can_undo": can_undo})))
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
 struct ApplyReq {
+    proposal_id: String,
     /// The proposal as edited by the user first ("Edit first").
     #[serde(default)]
     text: Option<String>,
@@ -304,7 +305,7 @@ async fn apply_proposal(
 ) -> ApiResult<Json<Value>> {
     let agent = load(&ctx, &auth.effective_user, &id, Editor).await?;
     super::require_agent_owner(&ctx, &auth, &agent, &["instructions"]).await?;
-    let to = own::apply_proposal(&ctx, &agent, req.text.as_deref()).await?;
+    let to = own::apply_proposal(&ctx, &agent, &req.proposal_id, req.text.as_deref()).await?;
     Ok(Json(json!({"ok": true, "soul_md": to})))
 }
 
@@ -312,9 +313,10 @@ async fn apply_proposal(
 async fn dismiss_proposal(
     Path(id): Path<String>,
     State(ctx): State<ServerCtx>,
-    CurrentUser(user): CurrentUser,
+    CurrentAuthContext(auth): CurrentAuthContext,
 ) -> ApiResult<Json<Value>> {
-    let agent = load(&ctx, &user, &id, Editor).await?;
+    let agent = load(&ctx, &auth.effective_user, &id, Editor).await?;
+    super::require_agent_owner(&ctx, &auth, &agent, &["instructions"]).await?;
     own::dismiss_proposal(&ctx, &agent).await?;
     Ok(Json(json!({"ok": true})))
 }

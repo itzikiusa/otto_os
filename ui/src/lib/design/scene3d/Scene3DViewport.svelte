@@ -17,6 +17,7 @@
     applyTransform,
     buildLight,
     buildMesh,
+    disposeClonedInstance,
     disposeTree,
     geometryKey,
     loadThree,
@@ -30,6 +31,7 @@
     type ColorResolver,
     type Three,
   } from './build';
+  import { GltfTemplateCache } from './gltfCache';
   import { duplicate, findNode, gizmoModeForKey, remove, setCamera, setStateOverride, setTransform, summarize } from './ops';
   import { resolveMaterial, type ResolvedMaterial } from './presets';
   import { editTargetState, findState, initialState, lerpPoses, stateTiming, statePoses, transitionProgress, type Pose } from './states';
@@ -51,6 +53,7 @@
     play?: boolean;
     onchange: (doc: Scene3dDoc) => void;
     resolveAttachment: (ref: string) => Promise<string>;
+    releaseAttachment?: (ref: string) => void;
     colors?: ColorResolver;
     stateId?: string | null;
     turntable?: boolean;
@@ -86,6 +89,7 @@
     play = false,
     onchange,
     resolveAttachment,
+    releaseAttachment,
     colors = plainColors,
     stateId = null,
     turntable = false,
@@ -155,7 +159,9 @@
   const nodeType = new Map<string, string>(); // id → geometry key ('box' | 'box:r0.04' | 'gltf:<ref>' | 'group' | 'directional' …)
   const lightTargets = new Map<string, THREE_NS.Object3D>();
   const lightMarkers = new Map<string, THREE_NS.Mesh>();
-  const gltfCache = new Map<string, Promise<THREE_NS.Group>>(); // ref → template scene
+  const gltfTemplates = new GltfTemplateCache({
+    onReleaseRef: (ref) => releaseAttachment?.(ref),
+  });
   const baseMaterial = new Map<string, ResolvedMaterial>(); // object id → resolved doc material (pose overrides restore to it)
   let pointerDown: { x: number; y: number } | null = null;
 
@@ -447,8 +453,9 @@
     // Parenting: groups are organisational (identity transform), so local == world.
     const parentOf = new Map<string, string>();
     for (const g of d.groups) for (const c of g.children) parentOf.set(c, g.id);
+    const lightIds = new Set(d.lights.map((l) => l.id));
     for (const [id, node] of nodes) {
-      if (nodeType.get(id) && findNode(d, id)?.kind === 'light') continue;
+      if (lightIds.has(id)) continue;
       const pid = parentOf.get(id);
       const want = (pid && nodes.get(pid)) || content;
       if (node.parent !== want) want.add(node); // Object3D.add re-parents
@@ -532,10 +539,16 @@
 
   function dropNode(id: string): void {
     const node = nodes.get(id);
+    const kind = nodeType.get(id);
     if (node) {
       if (gizmo && gizmo.object === node) gizmo.detach();
       node.removeFromParent();
-      disposeTree(node);
+      if (kind?.startsWith('gltf:')) {
+        disposeClonedInstance(node);
+        gltfTemplates.release(id);
+      } else {
+        disposeTree(node);
+      }
     }
     nodes.delete(id);
     nodeType.delete(id);
@@ -569,32 +582,25 @@
     placeholder.name = 'placeholder';
     holder.add(placeholder);
     const ref = (o.src ?? o.attachment_id)!;
-    let p = gltfCache.get(ref);
-    if (!p) {
-      p = resolveAttachment(ref).then((url) => loadModelAsset(T, loader!, url));
-      gltfCache.set(ref, p);
-    }
-    p.then(
+    gltfTemplates.acquire(o.id, ref, () => resolveAttachment(ref).then((url) => loadModelAsset(T, loader!, url))).then(
       (template) => {
-        if (destroyed || !holder.parent) return;
+        if (destroyed || !holder.parent || !gltfTemplates.hasInstance(o.id, ref)) return;
         holder.remove(placeholder);
         disposeTree(placeholder);
         const cloned = cloneModel(template);
         if (template.userData?.ottoAnimations) cloned.userData.ottoAnimations = template.userData.ottoAnimations;
         holder.add(cloned);
         if (frameModel) standOnFloor(THREE!, cloned);
-        delete gltfErrors[ref];
-        gltfErrors = { ...gltfErrors };
+        if (gltfErrors[ref]) { delete gltfErrors[ref]; gltfErrors = { ...gltfErrors }; }
         if (content) inspector?.reapplyShading(content);
         if (content && activeAnchor) inspector?.highlightAnchor(content, activeAnchor);
-        fitView();
-        emitTopology();
-        syncSelection();
-        invalidate();
+        fitView(); emitTopology(); syncSelection(); invalidate();
       },
       (err: unknown) => {
-        if (destroyed) return;
-        gltfCache.delete(ref);
+        // Only release the lease this load took: a replacement asset acquired
+        // for the same object since (or a removal) owns the id now.
+        if (destroyed || !gltfTemplates.hasInstance(o.id, ref)) return;
+        gltfTemplates.release(o.id);
         (placeholder.material as THREE_NS.MeshBasicMaterial).color.set('#ef4444');
         gltfErrors = { ...gltfErrors, [ref]: err instanceof Error ? err.message : String(err) };
         invalidate();
@@ -751,26 +757,8 @@
   }
 
   function pick(clientX: number, clientY: number): string | null {
-    if (!THREE || !renderer || !camera || !content || !helpers) return null;
-    const rect = renderer.domElement.getBoundingClientRect();
-    const ndc = new THREE.Vector2(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
-    const ray = new THREE.Raycaster();
-    ray.setFromCamera(ndc, camera);
-    const candidates: THREE_NS.Object3D[] = [content];
-    if (!play) candidates.push(...lightMarkers.values());
-    const hits = ray.intersectObjects(candidates, true);
-    for (const h of hits) {
-      // Walk up to the doc node that owns this mesh (gltf children are unnamed to us).
-      let cur: THREE_NS.Object3D | null = h.object;
-      while (cur) {
-        const id = cur.userData?.[USERDATA_ID] as string | undefined;
-        const kind = cur.userData?.[USERDATA_KIND] as string | undefined;
-        if (id && (kind === 'object' || kind === 'light-marker')) return id;
-        if (kind === 'group') break; // never select a group by clicking its children — pick the child
-        cur = cur.parent;
-      }
-    }
-    return null;
+    if (!inspector || !renderer || !camera || !content) return null;
+    return inspector.pickObject(renderer, camera, content, play ? [] : lightMarkers.values(), clientX, clientY);
   }
 
   function onPointerDown(e: PointerEvent): void {
@@ -779,9 +767,12 @@
   }
   function onPointerMove(e: PointerEvent): void {
     if (!pickMode || dragging || play || !inspector || !renderer || !camera || !orbit || !content) return;
-    const hit = inspector.pickSurface(renderer, camera, orbit.target, content, e.clientX, e.clientY, pickKind);
-    onpolygonhover?.(hit);
-    invalidate();
+    inspector.scheduleHover(e.clientX, e.clientY, (x, y) => {
+      if (destroyed || !pickMode || dragging || play || !inspector || !renderer || !camera || !orbit || !content) return;
+      const hit = inspector.pickSurface(renderer, camera, orbit.target, content, x, y, pickKind);
+      onpolygonhover?.(hit);
+      invalidate();
+    });
   }
   function onPointerLeave(): void {
     if (!pickMode || !inspector) return;
@@ -1031,13 +1022,13 @@
     selectionBox?.dispose();
     inspector?.dispose();
     env?.dispose(), setting?.dispose();
+    for (const [id, kind] of [...nodeType.entries()]) if (kind.startsWith('gltf:')) dropNode(id);
     if (content) disposeTree(content);
     if (lightsRoot) disposeTree(lightsRoot);
     if (helpers) disposeTree(helpers);
     grid?.dispose();
     axes?.dispose();
-    for (const p of gltfCache.values()) p.then((t) => disposeTree(t)).catch(() => {});
-    gltfCache.clear();
+    gltfTemplates.clear();
     if (renderer) releaseRenderer(renderer);
     renderer = null;
     scene = null;

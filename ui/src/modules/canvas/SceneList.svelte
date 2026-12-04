@@ -20,8 +20,8 @@
   interface Props {
     /** The pane's one primary: "New scene" (the format menu, anchored to it). */
     onnew: (anchor: Element | null) => void;
-    /** A row was chosen (a phone pushes the board). */
-    onpick: () => void;
+    /** A row was chosen (a phone pushes the board; desktop tracks pending open). */
+    onpick: (scene: CanvasSceneSummary) => void;
   }
   let { onnew, onpick }: Props = $props();
 
@@ -30,7 +30,7 @@
   let filterEl = $state<HTMLInputElement | null>(null);
   let collapsed = $state<Record<string, boolean>>({});
   function pick(s: CanvasSceneSummary): void {
-    onpick();
+    onpick(s);
     // The open scene stays as it is (a phone's Back keeps it): no reload.
     if (canvas.currentId !== s.id) void canvas.open(s.id).catch(() => {});
   }

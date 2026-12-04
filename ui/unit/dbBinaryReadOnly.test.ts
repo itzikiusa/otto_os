@@ -12,6 +12,8 @@ function flow() {
   const { EditFlow } = loadSource(new URL('../src/modules/database/EditFlow.svelte.ts', import.meta.url), {
     '../../lib/toast.svelte': { toasts: { info() {}, success() {}, error() {} } },
     './review-batch': {},
+    './review-reconcile': {},
+    './delete-guard': {},
     '../../lib/stores/database.svelte': { database: {} },
     './results-format': { cellStr: (v: unknown) => String(v), SET_NULL: '\u0000otto:set-null', SET_EMPTY: '\u0000otto:set-empty' },
     './edit-types': { adapterFor: () => ({}) },

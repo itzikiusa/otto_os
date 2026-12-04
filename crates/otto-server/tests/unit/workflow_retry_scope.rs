@@ -1,7 +1,7 @@
-use super::retry_includes_downstream;
+use super::retry_has_blocked_descendants;
 
 #[test]
-fn retrying_a_failed_middle_step_also_runs_what_it_blocked() {
+fn retry_plan_requires_an_explicit_downstream_choice() {
     let graph = serde_json::from_value(serde_json::json!({
         "nodes": [
             {"id": "implement", "kind": "agent"},
@@ -35,11 +35,10 @@ fn retrying_a_failed_middle_step_also_runs_what_it_blocked() {
         ("review", "skipped"),
         ("pr", "skipped"),
     ]);
-    assert!(retry_includes_downstream(
+    assert!(retry_has_blocked_descendants(
         &graph,
         &failed_first,
-        "implement",
-        false
+        "implement"
     ));
     // The last step (nothing downstream) stays a single-step retry.
     let failed_last = nodes([
@@ -47,30 +46,20 @@ fn retrying_a_failed_middle_step_also_runs_what_it_blocked() {
         ("review", "success"),
         ("pr", "error"),
     ]);
-    assert!(!retry_includes_downstream(
-        &graph,
-        &failed_last,
-        "pr",
-        false
-    ));
-    assert!(retry_includes_downstream(&graph, &failed_last, "pr", true));
-    // The upgraded single-step retry re-runs the blocked steps but does
-    // NOT replay (drop) the target's checkpoints; "re-run from here" does.
-    let (nodes_in, scope, replay) = super::retry_plan(&graph, &failed_first, "implement", false);
+    assert!(!retry_has_blocked_descendants(&graph, &failed_last, "pr"));
+    let (nodes_in, scope, replay) = super::retry_plan(&graph, "implement", false);
+    assert_eq!(nodes_in, ["implement"]);
+    assert!(scope.only_node);
+    assert!(!replay, "a loop keeps its successful iterations");
+    let (nodes_in, scope, replay) = super::retry_plan(&graph, "implement", true);
     assert_eq!(nodes_in.len(), 3);
     assert!(!scope.only_node);
-    assert!(!replay, "a loop keeps its successful iterations");
-    assert!(super::retry_plan(&graph, &failed_first, "implement", true).2);
+    assert!(replay);
     // Steps skipped as OUTSIDE the run's scope (a run-only-this-node run)
     // keep the retry single-step.
     let mut scoped = failed_first.clone();
     for n in scoped.iter_mut().skip(1) {
         n.logs = vec!["outside run scope".into()];
     }
-    assert!(!retry_includes_downstream(
-        &graph,
-        &scoped,
-        "implement",
-        false
-    ));
+    assert!(!retry_has_blocked_descendants(&graph, &scoped, "implement"));
 }

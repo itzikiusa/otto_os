@@ -58,6 +58,23 @@ fn current_op_stage(all_users: bool, max_rows: usize) -> Vec<Document> {
     vec![
         doc! { "$currentOp": { "allUsers": all_users, "idleConnections": false } },
         doc! { "$limit": i64::try_from(max_rows.clamp(1, 5000)).unwrap_or(500) },
+        // Project only the compact columns rendered by the Processes table so
+        // oversized lock maps / originatingCommand payloads never cross the wire.
+        doc! {
+            "$project": {
+                "opid": 1,
+                "effectiveUsers": 1,
+                "client": 1,
+                "client_s": 1,
+                "ns": 1,
+                "op": 1,
+                "microsecs_running": 1,
+                "secs_running": 1,
+                "waitingForLock": 1,
+                "desc": 1,
+                "command": 1,
+            }
+        },
     ]
 }
 
@@ -131,7 +148,7 @@ pub(super) fn process_row(d: &Document) -> Vec<Value> {
     let client = d.get_str("client").or_else(|_| d.get_str("client_s"));
     let command = d
         .get_document("command")
-        .map(|c| bounded(&bson_to_json(&Bson::Document(c.clone())).to_string()))
+        .map(|c| format_bson_doc_bounded(c, COMMAND_CHARS))
         .map_or(Value::Null, Value::String);
     vec![
         d.get("opid").map_or(Value::Null, bson_to_json),
@@ -151,12 +168,92 @@ pub(super) fn process_row(d: &Document) -> Vec<Value> {
     ]
 }
 
-/// `s` cut to [`COMMAND_CHARS`] characters (on a char boundary).
-fn bounded(s: &str) -> String {
-    match s.char_indices().nth(COMMAND_CHARS) {
-        Some((at, _)) => format!("{}…", &s[..at]),
-        None => s.to_string(),
+/// Format a BSON document directly into a bounded JSON-like preview string,
+/// stopping traversal as soon as `limit` characters are emitted (zero document
+/// clone or full-command `serde_json::Value` allocation).
+fn format_bson_doc_bounded(doc: &Document, limit: usize) -> String {
+    struct Bounded<'a> {
+        out: &'a mut String,
+        chars: usize,
+        limit: usize,
+        truncated: bool,
     }
+    impl Bounded<'_> {
+        fn push_str(&mut self, s: &str) -> bool {
+            if self.truncated {
+                return false;
+            }
+            for ch in s.chars() {
+                if self.chars >= self.limit {
+                    self.truncated = true;
+                    return false;
+                }
+                self.out.push(ch);
+                self.chars += 1;
+            }
+            true
+        }
+        fn write_json_str(&mut self, s: &str) -> bool {
+            if let Ok(encoded) = serde_json::to_string(s) {
+                self.push_str(&encoded)
+            } else {
+                self.push_str("\"\"")
+            }
+        }
+        fn write_doc(&mut self, d: &Document) -> bool {
+            if !self.push_str("{") {
+                return false;
+            }
+            for (i, (k, v)) in d.iter().enumerate() {
+                if i > 0 && !self.push_str(",") {
+                    return false;
+                }
+                if !self.write_json_str(k) || !self.push_str(":") || !self.write_bson(v) {
+                    return false;
+                }
+            }
+            self.push_str("}")
+        }
+        fn write_bson(&mut self, b: &Bson) -> bool {
+            match b {
+                Bson::Document(d) => self.write_doc(d),
+                Bson::Array(arr) => {
+                    if !self.push_str("[") {
+                        return false;
+                    }
+                    for (i, item) in arr.iter().enumerate() {
+                        if i > 0 && !self.push_str(",") {
+                            return false;
+                        }
+                        if !self.write_bson(item) {
+                            return false;
+                        }
+                    }
+                    self.push_str("]")
+                }
+                Bson::String(s) => self.write_json_str(s),
+                other => {
+                    let rendered = bson_to_json(other).to_string();
+                    self.push_str(&rendered)
+                }
+            }
+        }
+    }
+    let mut out = String::with_capacity(256);
+    let truncated = {
+        let mut cursor = Bounded {
+            out: &mut out,
+            chars: 0,
+            limit,
+            truncated: false,
+        };
+        cursor.write_doc(doc);
+        cursor.truncated
+    };
+    if truncated {
+        out.push('…');
+    }
+    out
 }
 
 /// The opid of a kill statement: `None` when `stmt` is not shaped as one
@@ -261,6 +358,15 @@ mod tests {
         assert_eq!(row[3], json!("shop.orders"));
         assert_eq!(row[4], json!("query"));
         assert_eq!(row[5], json!(3.5));
+
+        let stage = current_op_stage(true, 100);
+        assert_eq!(stage.len(), 3);
+        assert!(stage[2].contains_key("$project"));
+
+        let huge_doc = doc! { "find": "orders", "big": "x".repeat(COMMAND_CHARS + 500) };
+        let preview = format_bson_doc_bounded(&huge_doc, COMMAND_CHARS);
+        assert!(preview.ends_with('…'));
+        assert!(preview.chars().count() <= COMMAND_CHARS + 1);
         assert_eq!(row[6], json!(false));
         assert_eq!(row[7], json!("conn17"));
         let cmd = row[8].as_str().expect("command text");
@@ -284,10 +390,13 @@ mod tests {
     #[test]
     fn a_long_command_is_cut_on_a_char_boundary() {
         let long = "é".repeat(COMMAND_CHARS + 10);
-        let cut = bounded(&long);
+        let cut = format_bson_doc_bounded(&doc! { "q": long }, COMMAND_CHARS);
         assert_eq!(cut.chars().count(), COMMAND_CHARS + 1);
         assert!(cut.ends_with('…'));
-        assert_eq!(bounded("short"), "short");
+        assert_eq!(
+            format_bson_doc_bounded(&doc! { "q": "short" }, COMMAND_CHARS),
+            r#"{"q":"short"}"#
+        );
     }
 
     #[test]

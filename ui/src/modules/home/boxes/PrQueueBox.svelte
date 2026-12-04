@@ -61,77 +61,11 @@
       if (mine !== seq || signal?.aborted) return false;
 
       const candidates = prCandidateRepos(fetchedRepos, accounts);
-      const prSettled = await mapLimit(
-        candidates,
-        2,
-        async (repo): Promise<PromiseSettledResult<{ items: PrQueueRawItem[]; capped: boolean }>> => {
-          if (mine !== seq || signal?.aborted) return { status: 'fulfilled', value: { items: [], capped: false } };
-          try {
-            const page = await api.bg.get<PrListResp>(
-              `/repos/${encodeURIComponent(repo.id)}/prs?state=open&page=1&per_page=${PR_PAGE_SIZE}`,
-              signal,
-            );
-            // UX #133: mark when a repository hits the 10-PR page cap.
-            const capped = page.items.length >= PR_PAGE_SIZE || Boolean((page as { has_more?: boolean }).has_more);
-            return { status: 'fulfilled', value: { items: page.items.map((pr) => ({ repo, pr })), capped } };
-          } catch (reason) {
-            return { status: 'rejected', reason };
-          }
-        },
-      );
-      if (mine !== seq || signal?.aborted) return false;
-
-      const nextPrs: PrQueueRawItem[] = [];
-      let failedRepos = 0;
-      let nextCapped = 0;
-      let firstErr: unknown = null;
-      for (const s of prSettled) {
-        if (s.status === 'fulfilled') {
-          nextPrs.push(...s.value.items);
-          if (s.value.capped) nextCapped += 1;
-        } else {
-          failedRepos += 1;
-          if (!firstErr) firstErr = s.reason;
-        }
-      }
-
-      // M22: publish PR rows immediately once repo PR pages settle, then
-      // hydrate remote PR reviews and local repo reviews in parallel.
-      nextPrs.sort((a, b) => (b.pr.updated_at ?? '').localeCompare(a.pr.updated_at ?? ''));
       repos = fetchedRepos;
-      prs = nextPrs;
-      cappedRepos = nextCapped;
-      loaded = true;
-      loading = false;
-
-      const toProbe = nextPrs.slice(0, MAX_REVIEW_PROBES);
       let failedReviewProbes = 0;
       let firstReviewErr: unknown = null;
 
-      const remoteTask = mapLimit(toProbe, 2, async (item): Promise<Review | null> => {
-        if (mine !== seq || signal?.aborted) return null;
-        try {
-          return await api.bg.get<Review>(
-            `/repos/${encodeURIComponent(item.repo.id)}/prs/${item.pr.number}/review`,
-            signal,
-          );
-        } catch (e) {
-          if (e instanceof ApiError && e.status === 404) return null;
-          if (!signal?.aborted) {
-            failedReviewProbes += 1;
-            if (!firstReviewErr) firstReviewErr = e;
-          }
-          return null;
-        }
-      }).then((reviewResults) => {
-        if (mine !== seq || signal?.aborted) return;
-        const hydrated = nextPrs.slice();
-        for (let i = 0; i < toProbe.length; i++) {
-          hydrated[i] = { ...hydrated[i], review: reviewResults[i] ?? null };
-        }
-        prs = hydrated;
-      });
-
+      // Start independent local-review reads immediately in parallel with forge PR pages.
       const localTask = mapLimit(
         fetchedRepos.slice(0, MAX_REVIEW_PROBES),
         2,
@@ -157,7 +91,87 @@
         if (mine !== seq || signal?.aborted) return [];
         const nextLocal = localSettled.filter((x): x is LocalReviewRawItem => x !== null);
         localReviews = nextLocal;
+        if (nextLocal.length > 0) {
+          loaded = true;
+          loading = false;
+        }
         return nextLocal;
+      });
+
+      const partialPrs: PrQueueRawItem[] = [];
+      let failedRepos = 0;
+      let nextCapped = 0;
+      let firstErr: unknown = null;
+
+      const prSettled = await mapLimit(
+        candidates,
+        2,
+        async (repo): Promise<PromiseSettledResult<{ items: PrQueueRawItem[]; capped: boolean }>> => {
+          if (mine !== seq || signal?.aborted) return { status: 'fulfilled', value: { items: [], capped: false } };
+          try {
+            const page = await api.bg.get<PrListResp>(
+              `/repos/${encodeURIComponent(repo.id)}/prs?state=open&page=1&per_page=${PR_PAGE_SIZE}`,
+              signal,
+            );
+            // UX #133: mark when a repository hits the 10-PR page cap.
+            const capped = page.items.length >= PR_PAGE_SIZE || Boolean((page as { has_more?: boolean }).has_more);
+            const items = page.items.map((pr) => ({ repo, pr }));
+            if (mine === seq && !signal?.aborted && items.length > 0) {
+              partialPrs.push(...items);
+              partialPrs.sort((a, b) => (b.pr.updated_at ?? '').localeCompare(a.pr.updated_at ?? ''));
+              prs = partialPrs.slice();
+              loaded = true;
+              loading = false;
+            }
+            return { status: 'fulfilled', value: { items, capped } };
+          } catch (reason) {
+            return { status: 'rejected', reason };
+          }
+        },
+      );
+      if (mine !== seq || signal?.aborted) return false;
+
+      const nextPrs: PrQueueRawItem[] = [];
+      for (const s of prSettled) {
+        if (s.status === 'fulfilled') {
+          nextPrs.push(...s.value.items);
+          if (s.value.capped) nextCapped += 1;
+        } else {
+          failedRepos += 1;
+          if (!firstErr) firstErr = s.reason;
+        }
+      }
+
+      // Publish settled PR rows, then hydrate remote PR reviews.
+      nextPrs.sort((a, b) => (b.pr.updated_at ?? '').localeCompare(a.pr.updated_at ?? ''));
+      prs = nextPrs;
+      cappedRepos = nextCapped;
+      loaded = true;
+      loading = false;
+
+      const toProbe = nextPrs.slice(0, MAX_REVIEW_PROBES);
+      const remoteTask = mapLimit(toProbe, 2, async (item): Promise<Review | null> => {
+        if (mine !== seq || signal?.aborted) return null;
+        try {
+          return await api.bg.get<Review>(
+            `/repos/${encodeURIComponent(item.repo.id)}/prs/${item.pr.number}/review`,
+            signal,
+          );
+        } catch (e) {
+          if (e instanceof ApiError && e.status === 404) return null;
+          if (!signal?.aborted) {
+            failedReviewProbes += 1;
+            if (!firstReviewErr) firstReviewErr = e;
+          }
+          return null;
+        }
+      }).then((reviewResults) => {
+        if (mine !== seq || signal?.aborted) return;
+        const hydrated = nextPrs.slice();
+        for (let i = 0; i < toProbe.length; i++) {
+          hydrated[i] = { ...hydrated[i], review: reviewResults[i] ?? null };
+        }
+        prs = hydrated;
       });
 
       const [, nextLocal] = await Promise.all([remoteTask, localTask]);
@@ -232,6 +246,9 @@
   const hasData = $derived(loaded || summary.rows.length > 0);
   const unknown = $derived(!loaded && (loading || !!error));
   const statText = (n: number): string => (unknown ? '—' : String(n));
+  const reviewProbesSampled = $derived(
+    repos.length > MAX_REVIEW_PROBES || prs.length > MAX_REVIEW_PROBES,
+  );
 </script>
 
 <div class="prq">
@@ -240,9 +257,9 @@
       <span class="n" class:warn={!unknown && summary.stats.openPrs > 0}>{unknown ? '—' : `${summary.stats.openPrs}${cappedRepos > 0 ? '+' : ''}`}</span>
       <span class="l">{cappedRepos > 0 ? `open PRs (${PR_PAGE_SIZE}+ cap)` : 'open PRs'}</span>
     </div>
-    <div class="stat">
+    <div class="stat" title={reviewProbesSampled ? `AI review status sampled across the latest ${MAX_REVIEW_PROBES} PRs and ${MAX_REVIEW_PROBES} repos` : undefined}>
       <span class="n" class:info={!unknown && summary.stats.reviewing > 0}>{statText(summary.stats.reviewing)}</span>
-      <span class="l">reviewing</span>
+      <span class="l">{reviewProbesSampled ? `reviewing (top ${MAX_REVIEW_PROBES})` : 'reviewing'}</span>
     </div>
     <div class="stat">
       <span class="n">{statText(summary.stats.repos)}</span>
@@ -262,7 +279,11 @@
       <EmptyState
         icon="branch"
         title="No open PRs or reviews"
-        body={repos.length === 0 ? 'Add a repository in Git to track pull requests and AI reviews here.' : 'Nothing waiting for review across your workspace repositories.'}
+        body={repos.length === 0
+          ? 'Add a repository in Git to track pull requests and AI reviews here.'
+          : reviewProbesSampled
+            ? `No open PRs or reviews in the first ${MAX_REVIEW_PROBES} checked repositories. Open Git for the full workspace.`
+            : 'Nothing waiting for review across your workspace repositories.'}
       >
         <button class="btn small" onclick={() => router.go('git')}>Open Git</button>
       </EmptyState>

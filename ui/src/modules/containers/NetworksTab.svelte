@@ -14,7 +14,7 @@
   import { copyWithToast } from '../../lib/clipboard';
   import { plural } from '../../lib/plural';
   import type { NetworkSummary } from '../../lib/api/types/containers';
-  import { filterNetworks } from './containers-util';
+  import { RESOURCE_PAGE_SIZE, filterNetworks, paginateItems } from './containers-util';
 
   interface Props {
     networks: readonly NetworkSummary[];
@@ -39,6 +39,7 @@
   let query = $state('');
   let sortKey = $state<NetworkSortKey>('name');
   let sortDir = $state<'asc' | 'desc'>('asc');
+  let page = $state(1);
   let busyId = $state<string | null>(null);
   let pruning = $state(false);
   let inspected = $state<NetworkSummary | null>(null);
@@ -46,6 +47,12 @@
   $effect(() => {
     void contextKey;
     inspected = null;
+    page = 1;
+  });
+
+  $effect(() => {
+    void query;
+    page = 1;
   });
 
   function toggleSort(key: NetworkSortKey): void {
@@ -74,6 +81,7 @@
       return a.name.localeCompare(b.name) * dir;
     });
   });
+  const paged = $derived(paginateItems(visible, page, RESOURCE_PAGE_SIZE));
 
   async function removeNetwork(net: NetworkSummary): Promise<void> {
     const startContext = contextKey;
@@ -223,7 +231,7 @@
             </tr>
           </thead>
           <tbody>
-            {#each visible as net (net.id)}
+            {#each paged.items as net (net.id)}
               <tr>
                 <td class="ct-mono ct-strong" dir="ltr" title={net.name}>{net.name}</td>
                 <td>{net.driver}</td>
@@ -272,6 +280,17 @@
       </div>
       <div class="ct-res-foot">
         <span>{plural(visible.length, 'network')}{visible.length !== networks.length ? ` of ${networks.length}` : ''}</span>
+        {#if paged.pageCount > 1}
+          <span class="ct-pager">
+            <span>{paged.start}–{paged.end} of {paged.total}</span>
+            <button type="button" class="btn small ghost" disabled={paged.page <= 1} onclick={() => (page = paged.page - 1)}>
+              Previous
+            </button>
+            <button type="button" class="btn small ghost" disabled={paged.page >= paged.pageCount} onclick={() => (page = paged.page + 1)}>
+              Next
+            </button>
+          </span>
+        {/if}
       </div>
     {/if}
   </LoadState>
@@ -441,11 +460,18 @@
   }
   .ct-res-foot {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
     font-size: var(--fs-xs);
     color: var(--text-dim);
     font-variant-numeric: tabular-nums;
+  }
+  .ct-pager {
+    margin-inline-start: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
   }
   .ct-inspect-dl {
     margin: 0;

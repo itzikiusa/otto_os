@@ -261,12 +261,12 @@
   @media (pointer: coarse), (max-width: 640px) {
     .dev-select,
     .dev-num {
-      height: 32px;
+      height: var(--hit-min);
       font-size: var(--fs-s);
     }
     .dev-btn {
-      width: 32px;
-      height: 32px;
+      width: var(--hit-min);
+      height: var(--hit-min);
     }
   }
 </style>

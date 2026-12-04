@@ -42,11 +42,13 @@
     loading = true;
     loadError = '';
     try {
-      if (database.connections.length === 0) await database.loadConnections();
-      await database.loadDashboards();
+      await Promise.all([
+        database.connections.length === 0 ? database.loadConnections() : Promise.resolve(),
+        database.loadDashboards(),
+      ]);
       // The store keeps its failures in state (loadDashboards never throws) —
       // surface a failed connection load here so it can't read as "none yet".
-      // A failed dashboards load is read live from the store (`error` below).
+      // A failed dashboards/widgets load is read live from the store (`error` below).
       if (database.connectionsError) loadError = loadErrorText(database.connectionsError);
     } catch (e) {
       loadError = loadErrorText(e);
@@ -101,9 +103,14 @@
         {/each}
       </select>
     </div>
+  {:else if widgets.length === 0 && (loading || error)}
+    <LoadState what="dashboard widgets" variant="compact" {loading} {error} empty={true} onretry={() => void ensureLoaded(true)} />
   {:else if widgets.length === 0}
     <EmptyState icon="db" title="“{dashboard.name}” has no widgets" body="Add widgets from a query result in the Database Explorer." />
   {:else}
+    {#if error}
+      <LoadState what="dashboard widgets (showing retained data)" variant="compact" {error} empty={false} onretry={() => void ensureLoaded(true)} />
+    {/if}
     <div class="grid">
       {#each widgets as w (w.id)}
         <WidgetCard widget={w} refreshSecs={dashboard.refresh_secs ?? null} {active} />

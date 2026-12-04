@@ -20,6 +20,7 @@ use crate::convert::{dberr, fmt, json};
 #[derive(Clone)]
 pub struct ScheduledTasksRepo {
     pool: DbPool,
+    changed: std::sync::Arc<tokio::sync::Notify>,
 }
 
 /// Fields for creating a task. `schedule`/`destination` default to `{}`.
@@ -215,20 +216,36 @@ fn schedule_timing_changed(
 impl ScheduledTasksRepo {
     pub fn new(pool: impl Into<DbPool>) -> Self {
         let pool: DbPool = pool.into();
-        Self { pool }
+        Self {
+            pool,
+            changed: Default::default(),
+        }
+    }
+
+    /// Listen for a committed task edit that may change the next wakeup.
+    pub async fn changed(&self) {
+        self.changed.notified().await;
     }
 
     // -- Tasks ---------------------------------------------------------------
 
     pub async fn create(&self, t: NewScheduledTask) -> Result<ScheduledTask> {
+        self.create_with_cursor(t, None).await
+    }
+
+    pub async fn create_with_cursor(
+        &self,
+        t: NewScheduledTask,
+        next_run_at: Option<String>,
+    ) -> Result<ScheduledTask> {
         let id = new_id();
         let now = fmt(Utc::now());
         sqlx::query(
             "INSERT INTO scheduled_tasks (id, workspace_id, name, kind, prompt, skill, provider, \
              model, cwd, schedule_json, destination_json, enabled, timezone, workflow_id, sandbox, \
              max_retries, notify_on_change, created_by, created_at, updated_at, \
-             armed_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             armed_at, next_run_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&t.workspace_id)
@@ -252,9 +269,11 @@ impl ScheduledTasksRepo {
         .bind(&now)
         // Armed at creation: the first fire is the next one after now.
         .bind(&now)
+        .bind(&next_run_at)
         .execute(&self.pool)
         .await
         .map_err(dberr("create scheduled task"))?;
+        self.changed.notify_one();
         Ok(ScheduledTask {
             id,
             workspace_id: t.workspace_id,
@@ -277,11 +296,88 @@ impl ScheduledTasksRepo {
             admission_generation: 0,
             last_run_at: None,
             last_status: None,
-            next_run_at: None,
+            next_run_at,
             armed_at: Some(now.clone()),
             created_by: t.created_by,
             created_at: now.clone(),
             updated_at: now,
+        })
+    }
+
+    /// Persist the converted workflow, trigger, and optional handover as one write.
+    pub async fn convert_to_workflow(
+        &self,
+        task: &ScheduledTask,
+        graph: &otto_core::workflows::WorkflowGraph,
+        spec: Value,
+        actor: &otto_core::Id,
+        disable_task: bool,
+    ) -> Result<otto_core::workflows::ConvertTaskResp> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(dberr("begin task conversion"))?;
+        let captured = sqlx::query("SELECT * FROM scheduled_tasks WHERE id = ?")
+            .bind(&task.id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(dberr("check task for conversion"))?;
+        let current = row_to_task(&captured)?;
+        if current.updated_at != task.updated_at
+            || current.admission_generation != task.admission_generation
+        {
+            return Err(otto_core::Error::Conflict(
+                "the task changed — reload and retry conversion".into(),
+            ));
+        }
+        if disable_task {
+            let paused = sqlx::query(
+                "UPDATE scheduled_tasks SET enabled = 0, next_run_at = NULL, updated_at = ?,
+                       admission_generation = admission_generation + 1
+                 WHERE id = ? AND NOT EXISTS (
+                    SELECT 1 FROM scheduled_task_runs WHERE task_id = ? AND status = 'running'
+                 )",
+            )
+            .bind(fmt(Utc::now()))
+            .bind(&task.id)
+            .bind(&task.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(dberr("pause converted task"))?
+            .rows_affected();
+            if paused == 0 {
+                return Err(otto_core::Error::Conflict(
+                    "wait for the task's active run before converting".into(),
+                ));
+            }
+        }
+        let wf = crate::WorkflowsRepo::create_in(
+            &mut tx,
+            &task.workspace_id,
+            &format!("{} (from scheduled task)", task.name),
+            &format!("Converted from scheduled task {}", task.id),
+            "",
+            graph,
+            actor,
+        )
+        .await?;
+        let trigger = crate::TriggersRepo::create_in(
+            &mut *tx,
+            crate::NewWorkflowTrigger {
+                workflow_id: wf.id.clone(),
+                kind: "schedule".into(),
+                spec,
+                enabled: current.enabled,
+            },
+            Some(actor),
+        )
+        .await?;
+        tx.commit().await.map_err(dberr("commit task conversion"))?;
+        self.changed.notify_one();
+        Ok(otto_core::workflows::ConvertTaskResp {
+            workflow_id: wf.id,
+            trigger_id: Some(trigger.id),
         })
     }
 
@@ -319,18 +415,11 @@ impl ScheduledTasksRepo {
     /// already-completed one-shot tasks (M20).
     pub async fn list_enabled_due(&self, cutoff_rfc3339: &str) -> Result<Vec<ScheduledTask>> {
         let rows = sqlx::query(
-            "SELECT * FROM scheduled_tasks \
-             WHERE enabled = 1 \
-               AND ( \
-                 next_run_at <= ? \
-                 OR ( \
-                   next_run_at IS NULL \
-                   AND NOT ( \
-                     last_run_at IS NOT NULL \
-                     AND json_extract(schedule_json, '$.cadence') = 'once' \
-                   ) \
-                 ) \
-               )",
+            "SELECT * FROM scheduled_tasks WHERE enabled = 1 AND next_run_at <= ?
+             UNION ALL
+             SELECT * FROM scheduled_tasks WHERE enabled = 1 AND next_run_at IS NULL
+               AND NOT (last_run_at IS NOT NULL AND json_extract(schedule_json, '$.cadence') = 'once')
+             ORDER BY next_run_at, id",
         )
         .bind(cutoff_rfc3339)
         .fetch_all(&self.pool)
@@ -486,6 +575,7 @@ impl ScheduledTasksRepo {
         tx.commit()
             .await
             .map_err(dberr("commit scheduled task edit"))?;
+        self.changed.notify_one();
         Ok(result)
     }
 
@@ -576,6 +666,16 @@ impl ScheduledTasksRepo {
     /// overlaps a running task, and insertion failure rolls back the claim.
     /// Content-only edits preserve eligibility: execution uses the definition
     /// captured by the caller, including its prompt and delivery destination.
+    pub async fn running_run_id(&self, task_id: &str) -> Result<Option<String>> {
+        sqlx::query_scalar(
+            "SELECT id FROM scheduled_task_runs WHERE task_id = ? AND status = 'running' LIMIT 1",
+        )
+        .bind(task_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(dberr("find running scheduled task"))
+    }
+
     pub async fn admit_run(
         &self,
         captured: &ScheduledTask,
@@ -917,7 +1017,10 @@ impl ScheduledTasksRepo {
 
     pub async fn list_runs(&self, task_id: &str, limit: i64) -> Result<Vec<ScheduledTaskRun>> {
         let rows = sqlx::query(
-            "SELECT * FROM scheduled_task_runs WHERE task_id = ? ORDER BY started_at DESC LIMIT ?",
+            "SELECT id, task_id, workspace_id, status, trigger, started_at, finished_at, summary,
+                    report_path, report_rel, delivered, delivery_error, error, session_id,
+                    report_hash, attempts, skipped_delivery, workflow_run_id, created_at
+             FROM scheduled_task_runs WHERE task_id = ? ORDER BY started_at DESC, id DESC LIMIT ?",
         )
         .bind(task_id)
         .bind(limit.max(1))

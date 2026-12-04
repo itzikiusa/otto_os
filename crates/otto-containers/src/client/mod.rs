@@ -12,11 +12,15 @@ mod resources;
 mod secrets;
 mod transport;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use hyper::Method;
-use otto_core::Result;
+use otto_core::{Error, Result};
 use serde_json::Value;
+use tokio::sync::Mutex as TokioMutex;
 
 use crate::contexts::classify_engine;
 use crate::types::{ContainersStatusResp, EngineKind};
@@ -27,7 +31,41 @@ pub(crate) use parse::classify_kiri_vm_state;
 pub use parse::parse_container_stats;
 pub use secrets::{is_secret_env, parse_env_entries};
 pub use transport::encode_query_component;
-pub(crate) use transport::evict_socket_pool;
+
+/// Evict pooled sockets AND short-TTL `/info` + container usage caches for `socket_path`.
+pub(crate) fn evict_socket_pool(socket_path: &Path) {
+    transport::evict_socket_pool(socket_path);
+    invalidate_info_cache(socket_path);
+    resources::invalidate_usage_cache(socket_path);
+}
+
+const INFO_CACHE_TTL: Duration = Duration::from_secs(2);
+
+#[derive(Clone)]
+struct CachedInfoProbe {
+    fetched_at: Instant,
+    info: Option<Arc<Value>>,
+    reachable: bool,
+    error: Option<String>,
+}
+
+static INFO_CACHE: LazyLock<StdMutex<HashMap<PathBuf, CachedInfoProbe>>> =
+    LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+static INFO_FLIGHT: LazyLock<StdMutex<HashMap<PathBuf, Arc<TokioMutex<()>>>>> =
+    LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+pub(crate) fn invalidate_info_cache(socket_path: &Path) {
+    let mut map = INFO_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    map.remove(socket_path);
+}
+
+fn info_flight_lock(socket_path: &Path) -> Arc<TokioMutex<()>> {
+    let mut map = INFO_FLIGHT.lock().unwrap_or_else(|p| p.into_inner());
+    map.entry(socket_path.to_path_buf())
+        .or_insert_with(|| Arc::new(TokioMutex::new(())))
+        .clone()
+}
 
 /// Single-request probe result for `GET /v1.47/info` (replaces `/_ping` + `/info`).
 pub(crate) enum InfoProbe {
@@ -87,9 +125,29 @@ impl DockerClient {
         .ok()
     }
 
-    /// Single-RTT probe combining reachability and `GET /info` JSON parsing.
-    pub(crate) async fn probe_info(&self) -> InfoProbe {
-        match self
+    /// Single-RTT probe combining reachability and `GET /info` JSON parsing,
+    /// coalesced and cached for 2 s per socket path so concurrent `/status` and
+    /// `/runtime` checks on Kiri share one upstream `/info` call.
+    async fn fetch_info_cached(&self) -> CachedInfoProbe {
+        {
+            let map = INFO_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(cached) = map.get(&self.socket_path) {
+                if cached.fetched_at.elapsed() < INFO_CACHE_TTL {
+                    return cached.clone();
+                }
+            }
+        }
+        let flight = info_flight_lock(&self.socket_path);
+        let _guard = flight.lock().await;
+        {
+            let map = INFO_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(cached) = map.get(&self.socket_path) {
+                if cached.fetched_at.elapsed() < INFO_CACHE_TTL {
+                    return cached.clone();
+                }
+            }
+        }
+        let entry = match self
             .request(
                 Method::GET,
                 &format!("{API_PREFIX}/info"),
@@ -100,11 +158,55 @@ impl DockerClient {
             )
             .await
         {
-            Err(_) => InfoProbe::Unreachable,
+            Err(err) => CachedInfoProbe {
+                fetched_at: Instant::now(),
+                info: None,
+                reachable: false,
+                error: Some(err.to_string()),
+            },
             Ok(resp) if (200..300).contains(&resp.status) => {
-                InfoProbe::Reachable(serde_json::from_slice(&resp.body).ok())
+                match serde_json::from_slice::<Value>(&resp.body) {
+                    Ok(v) => CachedInfoProbe {
+                        fetched_at: Instant::now(),
+                        info: Some(Arc::new(v)),
+                        reachable: true,
+                        error: None,
+                    },
+                    Err(e) => CachedInfoProbe {
+                        fetched_at: Instant::now(),
+                        info: None,
+                        reachable: true,
+                        error: Some(format!("parse Docker /info JSON: {e}")),
+                    },
+                }
             }
-            Ok(_) => InfoProbe::Reachable(None),
+            Ok(resp) => CachedInfoProbe {
+                fetched_at: Instant::now(),
+                info: None,
+                reachable: true,
+                error: Some(
+                    transport::check_status(&resp)
+                        .err()
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| format!("Docker daemon returned HTTP {}", resp.status)),
+                ),
+            },
+        };
+        if entry.reachable {
+            let mut map = INFO_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+            map.retain(|_, v| v.fetched_at.elapsed() < INFO_CACHE_TTL * 4);
+            map.insert(self.socket_path.clone(), entry.clone());
+        }
+        entry
+    }
+
+    /// Single-RTT probe combining reachability and `GET /info` JSON parsing.
+    pub(crate) async fn probe_info(&self) -> InfoProbe {
+        let cached = self.fetch_info_cached().await;
+        if !cached.reachable {
+            InfoProbe::Unreachable
+        } else {
+            InfoProbe::Reachable(cached.info.map(|v| (*v).clone()))
         }
     }
 
@@ -121,6 +223,7 @@ impl DockerClient {
             )
             .await?;
         transport::check_status(&resp)?;
+        invalidate_info_cache(&self.socket_path);
         Ok(resp.status)
     }
 
@@ -135,23 +238,26 @@ impl DockerClient {
         let cli_available = cli_path.is_some();
         let cli_path_str = cli_path.map(|p| p.to_string_lossy().into_owned());
 
-        let info_path = format!("{API_PREFIX}/info");
         let ver_path = format!("{API_PREFIX}/version");
-        let (info_res, ver_res): (Result<Value>, Result<Value>) = tokio::join!(
-            self.get_json(&info_path, true, transport::PROBE_TIMEOUT),
+        let (info_probe, ver_res): (CachedInfoProbe, Result<Value>) = tokio::join!(
+            self.fetch_info_cached(),
             self.get_json(&ver_path, true, transport::PROBE_TIMEOUT),
         );
 
-        let info = match info_res {
-            Ok(v) => v,
-            Err(err) => {
+        let info = match info_probe.info {
+            Some(v) => v,
+            None => {
+                let err_msg = info_probe.error.unwrap_or_else(|| {
+                    Error::Upstream(format!("Docker daemon unreachable at {socket_str}"))
+                        .to_string()
+                });
                 return parse::offline_status(
                     context_name,
                     socket_str,
                     fallback_engine,
                     cli_available,
                     cli_path_str,
-                    err.to_string(),
+                    err_msg,
                 );
             }
         };

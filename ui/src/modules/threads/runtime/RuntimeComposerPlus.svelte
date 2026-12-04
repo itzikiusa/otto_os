@@ -32,7 +32,7 @@
     const items: MenuItem[] = [
       ...(canImages ? [{ label: canFiles ? 'Attach an image or PDF…' : 'Attach an image…', icon: 'image', hint: 'or paste / drop', action: () => fileEl?.click() }] : []),
       { label: 'Mention a file or agent', icon: 'link', hint: '@', action: onmention },
-      ...(canPlan ? [{ separator: true }, { label: 'Plan mode', icon: 'compass', hint: '⇧⇥', checked: planOn, title: 'Plan first: the agent researches and proposes, and changes nothing', action: () => onplan(!planOn) }] : []),
+      ...(canPlan ? [{ separator: true }, { label: 'Plan mode', icon: 'compass', hint: '⌃⇧P', checked: planOn, title: 'Plan first: the agent researches and proposes, and changes nothing', action: () => onplan(!planOn) }] : []),
       ...(access ? [{ separator: true }, ...accessMenu(access, agent, cwd, onaccess).map((i) => ({ ...i, label: `Access: ${i.label}` }))] : []),
     ];
     ctxMenu.showAt(e.currentTarget as HTMLElement, items);

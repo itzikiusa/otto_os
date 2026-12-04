@@ -25,12 +25,15 @@
   let trash = $state.raw<VaultTrashEntry[]>([]);
   let revisions = $state.raw<VaultRevision[]>([]);
   let selected = $state.raw<VaultRevisionDetail | null>(null);
+  let requestedRevisionId = $state<string | null>(null);
+  let detailLoading = $state(false);
   let phoneOpen = $state(false);
   let currentHash = $state<string | null>(null);
   let currentContent = $state<string | null>(null);
   let compareWithCurrent = $state(false);
   let diffMode = $state<'line' | 'split'>('line');
   let trashQuery = $state('');
+  let trashVisibleLimit = $state(100);
   let busy = $state(false);
   let more = $state(false);
   let loading = $state(false);
@@ -38,6 +41,7 @@
   let destination = $state<Record<string, string>>({});
   let seq = 0;
   let detailSeq = 0;
+  let autoSelectedSeq = -1;
 
   // Hoist Date.parse(vault.historySince) outside the filter loop.
   const sinceMs = $derived(vault.historySince ? Date.parse(vault.historySince) : NaN);
@@ -46,10 +50,13 @@
     return revisions.filter((r) => Date.parse(r.created_at) >= sinceMs);
   });
 
-  // Filtered + date-grouped trash entries.
-  const trashGroups = $derived.by(() => {
+  // Filtered + date-grouped trash entries (capped to trashVisibleLimit to avoid mounting huge lists at once).
+  const trashMatches = $derived.by(() => {
     const q = trashQuery.trim().toLowerCase();
-    const list = q ? trash.filter((e) => e.original_path.toLowerCase().includes(q)) : trash;
+    return q ? trash.filter((e) => e.original_path.toLowerCase().includes(q)) : trash;
+  });
+  const trashGroups = $derived.by(() => {
+    const list = trashMatches.slice(0, trashVisibleLimit);
     const nowDay = new Date();
     const startToday = new Date(nowDay.getFullYear(), nowDay.getMonth(), nowDay.getDate()).getTime();
     const startYesterday = startToday - 86_400_000;
@@ -72,7 +79,7 @@
 
   async function load(id: number, path: string) {
     const request = ++seq, workspace = vault.wsId;
-    loading = true; error = ''; selected = null; currentContent = null; compareWithCurrent = false; detailSeq++;
+    loading = true; error = ''; selected = null; requestedRevisionId = null; detailLoading = false; autoSelectedSeq = -1; currentContent = null; compareWithCurrent = false; detailSeq++; trashVisibleLimit = 100;
     trash = []; revisions = []; more = false;
     try {
       if (mode === 'trash') {
@@ -89,17 +96,20 @@
     finally { if (request === seq) loading = false; }
   }
 
-  // Auto-select newest edit once revisions load.
+  // Auto-select newest edit once per history load unless the user already requested one.
   $effect(() => {
-    if (mode !== 'history' || loading || selected) return;
+    if (mode !== 'history' || loading || requestedRevisionId !== null || autoSelectedSeq === seq) return;
     const first = visibleRevisions[0];
-    if (first) untrack(() => void selectRevision(first, false));
+    if (first) {
+      autoSelectedSeq = seq;
+      untrack(() => void selectRevision(first, false));
+    }
   });
 
   $effect(() => {
     const id = vault.current?.id, path = vault.historyPath;
     void vault.wsId; void mode;
-    if (!id) { seq++; detailSeq++; trash = []; revisions = []; selected = null; loading = false; return; }
+    if (!id) { seq++; detailSeq++; trash = []; revisions = []; selected = null; requestedRevisionId = null; detailLoading = false; autoSelectedSeq = -1; loading = false; return; }
     const timer = setTimeout(() => void load(id, path), 250);
     return () => clearTimeout(timer);
   });
@@ -118,8 +128,10 @@
   async function selectRevision(entry: VaultRevision, openPhone = true) {
     if (!vault.current) return;
     if (openPhone) phoneOpen = true;
-    if (selected?.id === entry.id) return;
+    if (requestedRevisionId === entry.id && (selected?.id === entry.id || detailLoading)) return;
     const request = ++detailSeq, id = vault.current.id, workspace = vault.wsId;
+    requestedRevisionId = entry.id;
+    detailLoading = true;
     error = ''; selected = null; currentHash = null; currentContent = null;
     try {
       const detail = await vaultRevision(workspace, id, entry.id);
@@ -143,6 +155,7 @@
       if (request !== detailSeq || vault.current?.id !== id || vault.wsId !== workspace) return;
       selected = detail; currentHash = hash; currentContent = liveRaw;
     } catch (e) { if (request === detailSeq) error = loadErrorText(e); }
+    finally { if (request === detailSeq) detailLoading = false; }
   }
 
   async function restoreTrash(entry: VaultTrashEntry) {
@@ -217,6 +230,11 @@
         </article>
       {/each}
     {/each}
+    {#if trashMatches.length > trashVisibleLimit}
+      <div class="actions">
+        <button type="button" class="btn small" onclick={() => (trashVisibleLimit += 100)}>Show more ({trashMatches.length - trashVisibleLimit} remaining)</button>
+      </div>
+    {/if}
   {:else}
     <p>Review saved before/after versions of editor and agent writes. Restoring creates another recoverable edit.</p>
     {#if vault.historySince}<p>Changes since {fmtTime(vault.historySince)} <button type="button" class="btn small ghost" onclick={() => { vault.historySince = ''; vault.persistView(); }}>Show all dates</button></p>{/if}
@@ -225,7 +243,7 @@
         module="vault"
         pane="revisions"
         name="Edits"
-        open={phoneOpen && !!selected}
+        open={phoneOpen && (!!selected || detailLoading)}
         onback={() => (phoneOpen = false)}
         empty={!loading && !error && !vault.historyPath.trim() && visibleRevisions.length === 0}
       >
@@ -240,7 +258,7 @@
                 title={entry.path}
                 meta="{rel(entry.created_at)} · {entry.reason}{entry.committed ? '' : ' · write not confirmed'}"
                 tip={fmtTime(entry.created_at)}
-                selected={selected?.id === entry.id}
+                selected={requestedRevisionId === entry.id}
                 onclick={() => void selectRevision(entry)}
               />
             {:else}
@@ -254,6 +272,8 @@
         <div class="revision-detail">
           {#if visibleRevisions.length === 0 && !loading && !error && !vault.historyPath.trim()}
             <p>No recorded edits. History begins with writes made after this feature was installed.</p>
+          {:else if detailLoading && !selected}
+            <Skeleton rows={4} height={28} label="revision diff" />
           {:else if selected}
             <div class="rev-head">
               <h3><button type="button" class="title-link" title="Open note" onclick={openSelectedNote}>{selected.path}</button></h3>

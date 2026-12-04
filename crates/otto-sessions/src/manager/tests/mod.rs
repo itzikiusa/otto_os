@@ -2312,7 +2312,7 @@ async fn rollout_actively_written_detects_writer() {
         "user",
     );
     // Static file → not actively written.
-    assert!(!rollout_actively_written(tmp.path(), "PSID1", Duration::from_millis(150)).await);
+    assert!(!rollout_actively_written(tmp.path(), "PSID1", None, Duration::from_millis(150)).await);
     // A concurrent writer appending during the settle window → detected.
     // It appends until told to stop (not a fixed 6×40 ms burst): on a
     // slow CI runner the burst could finish before the walk + first stat
@@ -2335,12 +2335,13 @@ async fn rollout_actively_written_detects_writer() {
     while writes.load(Ordering::Relaxed) == 0 {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let detected = rollout_actively_written(tmp.path(), "PSID1", Duration::from_secs(1)).await;
+    let detected =
+        rollout_actively_written(tmp.path(), "PSID1", None, Duration::from_secs(1)).await;
     stop.store(true, Ordering::Relaxed);
     writer.join().unwrap();
     assert!(detected);
     // Unknown psid → never blocks a resume.
-    assert!(!rollout_actively_written(tmp.path(), "NOPE", Duration::from_millis(50)).await);
+    assert!(!rollout_actively_written(tmp.path(), "NOPE", None, Duration::from_millis(50)).await);
 }
 
 /// SG-04: a nested agent that never writes a transcript is probed at the

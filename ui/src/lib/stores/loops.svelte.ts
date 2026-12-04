@@ -9,12 +9,11 @@ import { latestOnly } from '../latest';
 
 class LoopsStore {
   list: GoalLoop[] = $state([]);
-  /** Raw: replaced wholesale per fetch (and only when it changed). The detail
-   *  is the SUMMARY shape — older iterations' `plan`/`context_*` are blank and
+  /** Raw: replaced wholesale per fetch. The detail is the SUMMARY shape — older iterations' `plan`/`context_*` are blank and
    *  read on expand via {@link loadIteration} (backlog B6 / SE-08). */
   detail: GoalLoopDetail | null = $state.raw(null);
-  /** Full iterations fetched on expand, keyed `${loopId}:${idx}:${status}` —
-   *  a finished iteration never changes, a live one refetches per status. */
+  /** Full iterations fetched on expand, keyed `${loopId}:${idx}` (a finished
+   *  loop's iterations never change). */
   fullIterations: Record<string, GoalLoopIteration> = $state.raw({});
   loadingList = $state(false);
   /** Last list-load failure (human text) — shown inline with Retry, never as "no loops". */
@@ -24,12 +23,8 @@ class LoopsStore {
    *  detail for the SAME loop stays in place (transient failure); a failure
    *  opening a DIFFERENT loop clears it so the page never shows the wrong loop. */
   detailError = $state<string | null>(null);
-  /** Single-flight detail loads: a burst of events queues ONE rerun. */
-  private detailInflight: Promise<void> | null = null;
-  private detailRerun: string | null = null;
   private detailId: string | null = null;
   private detailGeneration = 0;
-  private lastDetailJson = '';
   /** Every detail fetch takes a ticket: a slower answer never lands last. */
   private detailSeq = latestOnly();
 
@@ -56,9 +51,8 @@ class LoopsStore {
     }
   }
 
-  /** Load the open detail. Coalesced: while a load is in flight, further
-   *  calls queue a single rerun (the latest id wins) instead of stacking. */
-  loadDetail(id: string): Promise<void> {
+  /** Load the open detail. Opening another loop drops the previous one at once. */
+  async loadDetail(id: string): Promise<void> {
     if (this.detailId !== id) {
       this.detailId = id;
       this.detailGeneration++;
@@ -67,20 +61,7 @@ class LoopsStore {
       this.fullIterations = {};
       this.detailError = null;
     }
-    if (this.detailInflight) {
-      this.detailRerun = id;
-      // Settle after the queued rerun, so `await loadDetail()` after an action
-      // never resolves on a response that predates it.
-      return this.detailInflight.then(() => this.detailInflight ?? undefined);
-    }
-    const p = this.fetchDetail(id).then(() => undefined).finally(() => {
-      this.detailInflight = null;
-      const next = this.detailRerun;
-      this.detailRerun = null;
-      if (next) void this.loadDetail(next);
-    });
-    this.detailInflight = p;
-    return p;
+    await this.fetchDetail(id);
   }
 
   /** Resolves false on failure; never rejects. */
@@ -92,13 +73,7 @@ class LoopsStore {
       const d = await api.get<GoalLoopDetail>(path, signal);
       // A newer fetch (or closeDetail) superseded this one: its answer wins.
       if (!t.current) return true;
-      const json = JSON.stringify(d);
-      // Unchanged (a quiet poll tick / duplicate event): keep the same object
-      // so nothing downstream re-derives or re-renders.
-      if (json !== this.lastDetailJson || this.detail?.loop.id !== id) {
-        this.lastDetailJson = json;
-        this.detail = d;
-      }
+      this.detail = d;
       this.detailError = null;
       return true;
     } catch (e) {
@@ -114,12 +89,12 @@ class LoopsStore {
 
   /** Cached full iteration (plan/context bodies), if fetched. */
   fullIteration(loopId: string, it: GoalLoopIteration): GoalLoopIteration | null {
-    return this.fullIterations[`${loopId}:${it.idx}:${it.status}`] ?? null;
+    return this.fullIterations[`${loopId}:${it.idx}`] ?? null;
   }
 
   /** Fetch one iteration's full bodies (on expand). */
   async loadIteration(loopId: string, it: GoalLoopIteration, signal?: AbortSignal): Promise<GoalLoopIteration> {
-    const key = `${loopId}:${it.idx}:${it.status}`;
+    const key = `${loopId}:${it.idx}`;
     const hit = this.fullIterations[key];
     if (hit) return hit;
     const generation = this.detailGeneration;
@@ -130,12 +105,10 @@ class LoopsStore {
 
   closeDetail(): void {
     this.detailId = null;
-    this.detailRerun = null;
     this.detailGeneration++;
     this.detailSeq.cancel();
     this.loadingDetail = false;
     this.detail = null;
-    this.lastDetailJson = '';
     this.fullIterations = {};
     this.detailError = null;
   }

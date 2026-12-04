@@ -49,13 +49,13 @@
     value={paramStr(node, 'message')}
     oninput={(e) => set('message', e.currentTarget.value)}
   ></textarea>
-  <label for="np-ch">Channel (optional)</label>
+  <label for="np-ch">Channel</label>
   <select
     id="np-ch"
     value={paramStr(node, 'channel') || ''}
     onchange={(e) => set('channel', e.currentTarget.value || undefined)}
   >
-    <option value="">Any enabled</option>
+    <option value="">Every enabled channel (Slack and Telegram)</option>
     <option value="slack">Slack</option>
     <option value="telegram">Telegram</option>
   </select>

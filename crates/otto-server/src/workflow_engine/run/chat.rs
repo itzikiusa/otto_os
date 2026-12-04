@@ -124,3 +124,40 @@ pub(in crate::workflow_engine) async fn queued_card(
         persist(ctx, run_id, &t).await;
     }
 }
+
+/// Preserve delivery order without tying execution capacity to channel I/O.
+pub(in crate::workflow_engine) async fn drain(pump: &mut Option<tokio::task::JoinHandle<()>>) {
+    if let Some(mut handle) = pump.take() {
+        if tokio::time::timeout(Duration::from_secs(10), &mut handle)
+            .await
+            .is_err()
+        {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+}
+
+pub(in crate::workflow_engine) async fn notice_delivery_failure(
+    ctx: &ServerCtx,
+    workflow: &Workflow,
+    run_id: &Id,
+    failures: &[&str],
+) {
+    crate::run_notices::post(
+        ctx,
+        crate::run_notices::RunNotice {
+            key: crate::run_notices::streak_key("workflow_delivery", run_id),
+            severity: otto_core::domain::NoticeSeverity::Warn,
+            title: format!("Workflow result delivery failed for “{}”", workflow.name),
+            body: format!(
+                "Failed to deliver to {}. Open the run to see its result.",
+                failures.join(", ")
+            ),
+            route: format!("workflows/{}/runs/{run_id}", workflow.id),
+            workspace_id: Some(workflow.workspace_id.clone()),
+            user_id: Some(workflow.created_by.clone()),
+        },
+    )
+    .await;
+}

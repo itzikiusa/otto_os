@@ -199,7 +199,7 @@ fn rig_ctx_dir(ctx: &ServerCtx, run_id: &Id) -> std::path::PathBuf {
 /// CR1-036: a loop's step files reach the run's chat thread captioned with
 /// their iteration, like a top-level step's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_loops_step_files_are_captioned_with_their_iteration() {
+async fn live_loop_reports_keep_iteration_files_available_locally() {
     let rig = Rig::new().await;
     let ctx = rig.life(None).await;
     let edge =
@@ -259,9 +259,23 @@ async fn a_loops_step_files_are_captioned_with_their_iteration() {
             _ => None,
         })
         .collect();
+    assert!(
+        captions.iter().any(|caption| caption.contains("Loop")),
+        "{captions:?}"
+    );
     for k in [1, 2] {
-        let want = format!("› ✅ Work · iteration {k}");
-        assert!(captions.contains(&want), "{want}: {captions:?}");
+        let work = ctx
+            .data_dir
+            .join("workflow-context")
+            .join(&run.id)
+            .join(format!("step2-work-iter{k}.md"));
+        assert!(work.is_file(), "{}", work.display());
+        assert!(
+            !captions
+                .iter()
+                .any(|caption| caption.contains(&format!("iteration {k}"))),
+            "{captions:?}"
+        );
     }
     ctx.agent_runtime.shutdown().await;
 }

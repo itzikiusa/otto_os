@@ -20,6 +20,7 @@ use super::session::{
     SessionEntry, MAX_TERMINATED_DEBUG_SESSIONS,
 };
 use super::session_children::on_start_debugging;
+use super::session_entry::OutputIngress;
 use super::session_inspect::{apply_breakpoint_event, handle_stopped_event, sync_all_breakpoints};
 use super::session_steps::on_step_end;
 use super::shell_bridge::spawn_shell_dap_bridge;
@@ -399,9 +400,22 @@ pub(super) async fn handshake_and_run(
     (initialize_args, launch_command, launch_args): (Value, &str, Value),
 ) -> Result<()> {
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-    let wire = DapWireClient::spawn(read_io, write_io, ev_tx);
+    let output_ingress = OutputIngress::new();
+    let wire = DapWireClient::spawn_with_output(
+        read_io,
+        write_io,
+        ev_tx,
+        Some(Arc::clone(&output_ingress)),
+    );
 
-    spawn_event_driver(Arc::clone(sessions), entry.clone(), wire.clone(), ev_rx);
+    spawn_output_drain(entry.clone(), wire.clone(), Arc::clone(&output_ingress));
+    spawn_event_driver(
+        Arc::clone(sessions),
+        entry.clone(),
+        wire.clone(),
+        ev_rx,
+        output_ingress,
+    );
 
     // Without it an adapter may leave `memoryReference` off variables (the Memory view).
     let mut initialize_args = initialize_args;
@@ -419,6 +433,8 @@ pub(super) async fn handshake_and_run(
         .unwrap_or(false);
     let cap = |k: &str| caps.and_then(|c| c.get(k)).and_then(Value::as_bool) == Some(true);
     let supports_set_variable = cap("supportsSetVariable");
+    let supports_variable_paging = cap("supportsVariablePaging");
+    wire.set_supports_variable_paging(supports_variable_paging);
     let supports_hot_swap = cap("supportsOttoHotSwap");
     let (supports_read_memory, supports_disassemble) = (
         cap("supportsReadMemoryRequest"),
@@ -529,11 +545,32 @@ pub(super) async fn handshake_and_run(
     Ok(())
 }
 
+fn spawn_output_drain(
+    entry: Arc<SessionEntry>,
+    wire: Arc<DapWireClient>,
+    output_ingress: Arc<OutputIngress>,
+) {
+    tokio::spawn(async move {
+        loop {
+            let notified = output_ingress.notified();
+            let closed = output_ingress.is_closed();
+            if !wire.is_retired() {
+                output_ingress.drain_into(&entry);
+            }
+            if closed || wire.is_retired() {
+                break;
+            }
+            notified.await;
+        }
+    });
+}
+
 fn spawn_event_driver(
     sessions: Arc<DashMap<String, Arc<SessionEntry>>>,
     entry: Arc<SessionEntry>,
     wire: Arc<DapWireClient>,
     mut ev_rx: mpsc::UnboundedReceiver<DapEvent>,
+    output_ingress: Arc<OutputIngress>,
 ) {
     tokio::spawn(async move {
         while let Some(ev) = ev_rx.recv().await {
@@ -550,21 +587,6 @@ fn spawn_event_driver(
                         apply_breakpoint_event(&entry, &wire.bp_ids, body);
                     }
                 }
-                "output" => {
-                    if let Some(body) = &ev.body {
-                        let cat = body
-                            .get("category")
-                            .and_then(Value::as_str)
-                            .unwrap_or("stdout");
-                        if let Some(txt) = body
-                            .get("output")
-                            .and_then(Value::as_str)
-                            .filter(|_| cat != "telemetry")
-                        {
-                            entry.append_output(cat, txt.to_string());
-                        }
-                    }
-                }
                 "continued" => {
                     if !entry.suppress_transient_pause.load(Ordering::SeqCst) {
                         mark_resumed(&entry);
@@ -578,6 +600,7 @@ fn spawn_event_driver(
                         entry.halted_notify.notify_waiters();
                         continue;
                     }
+                    output_ingress.drain_into(&entry);
                     let stopped_tid = ev
                         .body
                         .as_ref()
@@ -590,6 +613,7 @@ fn spawn_event_driver(
                     }
                 }
                 "exited" => {
+                    output_ingress.drain_into(&entry);
                     let exit_code = ev
                         .body
                         .as_ref()
@@ -624,6 +648,7 @@ fn spawn_event_driver(
                     });
                 }
                 "terminated" | "__eof__" => {
+                    output_ingress.drain_into(&entry);
                     if on_step_end(&sessions, &entry, &wire) {
                         break;
                     }

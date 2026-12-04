@@ -168,6 +168,12 @@
   const table = $derived(
     (kind === 'csv' || kind === 'tsv') && content != null ? parseDelimited(content, kind === 'csv' ? ',' : '\t') : null,
   );
+  let wrapCells = $state(false);
+  let selectedCell = $state<{ label: string; value: string } | null>(null);
+  $effect(() => {
+    void req;
+    selectedCell = null;
+  });
   const svgUrl = $derived.by(() => {
     if (kind !== 'svg' || content == null || mode !== 'preview') return null;
     return URL.createObjectURL(new Blob([content], { type: 'image/svg+xml' }));
@@ -183,10 +189,30 @@
 <div class="pb" data-preview-mode={mode} data-preview-kind={kind}>
   {#if mode === 'diff'}
     {@const InlineDiff = inlineDiff.component}
-    {#if req.kind === 'diff'}
-      {#if InlineDiff}<InlineDiff diff={req.diff} full {wrap} focus={req.focus ?? null} {cwd} />{/if}
-    {:else if req.kind === 'file' && req.diff}
-      {#if InlineDiff}<InlineDiff diff={req.diff} full {wrap} {cwd} />{/if}
+    {#if req.kind === 'diff' || (req.kind === 'file' && req.diff)}
+      {#if InlineDiff && req.diff}
+        <InlineDiff diff={req.diff} full {wrap} focus={req.kind === 'diff' ? (req.focus ?? null) : null} {cwd} />
+      {:else if inlineDiff.error}
+        <div class="pb-err">
+          <EmptyState
+            icon="warning"
+            tone="error"
+            title="Couldn’t load the diff viewer"
+            body={inlineDiff.error}
+            actionLabel="Retry"
+            actionIcon="refresh"
+            actionKind="secondary"
+            onaction={() => inlineDiff.retry()}
+          />
+        </div>
+      {:else}
+        <Skeleton rows={0} label="the diff viewer" />
+        <div class="pb-loading" aria-hidden="true">
+          <div class="sk"></div>
+          <div class="sk short"></div>
+          <div class="sk mid"></div>
+        </div>
+      {/if}
     {:else}
       <EmptyState icon="split" title="No change recorded" body="This conversation has no edit to this file." />
     {/if}
@@ -228,14 +254,39 @@
   {:else if mode === 'preview' && json != null}
     <CodeView text={json} lang="json" {wrap} />
   {:else if mode === 'preview' && table}
-    <div class="pb-table-wrap">
-      <table class="pb-table">
+    <div class="pb-table-bar">
+      <button type="button" class="btn small ghost" aria-pressed={wrap || wrapCells} onclick={() => (wrapCells = !wrapCells)}>
+        {wrap || wrapCells ? 'Unwrap cells' : 'Wrap cells'}
+      </button>
+      {#if selectedCell}
+        <span class="pb-cell-val mono" title={selectedCell.value}><strong>{selectedCell.label}:</strong> {selectedCell.value}</span>
+        <button type="button" class="btn small ghost" onclick={() => (selectedCell = null)} aria-label="Clear selected cell">Close</button>
+      {/if}
+    </div>
+    <div class="pb-table-wrap" role="region" aria-label="Delimited table preview">
+      <table class="pb-table" class:wrap={wrap || wrapCells}>
         {#if table.rows.length}
-          <thead><tr><th class="pb-rn">#</th>{#each table.rows[0] as h, i (i)}<th>{h}</th>{/each}</tr></thead>
+          <thead>
+            <tr>
+              <th class="pb-rn">#</th>
+              {#each table.rows[0] as h, i (i)}
+                <th title={h}>
+                  <button type="button" class="pb-cell-btn" onclick={() => (selectedCell = { label: `Column ${i + 1}`, value: h })}>{h}</button>
+                </th>
+              {/each}
+            </tr>
+          </thead>
         {/if}
         <tbody>
           {#each table.rows.slice(1) as r, ri (ri)}
-            <tr><td class="pb-rn">{ri + 1}</td>{#each r as c, ci (ci)}<td>{c}</td>{/each}</tr>
+            <tr>
+              <td class="pb-rn">{ri + 1}</td>
+              {#each r as c, ci (ci)}
+                <td title={c}>
+                  <button type="button" class="pb-cell-btn" onclick={() => (selectedCell = { label: table.rows[0]?.[ci] || `Row ${ri + 1}, Col ${ci + 1}`, value: c })}>{c}</button>
+                </td>
+              {/each}
+            </tr>
           {/each}
         </tbody>
       </table>
@@ -334,9 +385,29 @@
     border-bottom: 0;
     border-top: 1px solid var(--border);
   }
+  .pb-table-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--border);
+    min-width: 0;
+  }
+  .pb-cell-val {
+    flex: 1;
+    min-width: 0;
+    font-size: var(--fs-xs);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    color: var(--text);
+  }
   .pb-table-wrap {
     overflow: auto;
     padding: 12px;
+  }
+  .pb-table-wrap:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: -2px;
   }
   .pb-table {
     border-collapse: separate;
@@ -355,6 +426,29 @@
     max-width: 360px;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .pb-table.wrap th,
+  .pb-table.wrap td {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-width: 480px;
+  }
+  .pb-cell-btn {
+    all: unset;
+    display: block;
+    width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    cursor: pointer;
+  }
+  .pb-table.wrap .pb-cell-btn {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .pb-cell-btn:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: 1px;
+    border-radius: var(--radius-s);
   }
   .pb-table th {
     position: sticky;

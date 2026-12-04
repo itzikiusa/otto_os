@@ -7,6 +7,8 @@
   import { announceShown } from '../../../lib/announce.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import Modal from '../../../lib/components/Modal.svelte';
+  import LoadState from '../../../lib/components/LoadState.svelte';
+  import { confirmer } from '../../../lib/confirm.svelte';
   import { api } from '../../../lib/api/client';
   import { continueLoopAsGoal, startGoal } from '../../../lib/api/goals';
   import type { BranchInfo, Repo } from '../../../lib/api/types';
@@ -27,7 +29,12 @@
 
   const ids = $props.id();
   // The form's own copy: the starting fields are read once.
-  let f = $state<GoalFields>(structuredClone(untrack(() => $state.snapshot(initial)) ?? emptyFields()) as GoalFields);
+  const opened = structuredClone(untrack(() => $state.snapshot(initial)) ?? emptyFields()) as GoalFields;
+  const startText = opened.goal;
+  const startCriteria = JSON.stringify(opened.criteria);
+  let f = $state<GoalFields>(opened);
+  // Esc / backdrop / swipe asks before discarding a goal or criteria typed since it opened.
+  const dirty = $derived(f.goal !== startText || JSON.stringify(f.criteria) !== startCriteria);
   let template = $state<GoalTemplateId | null>(null);
   let busy = $state(false);
   let error = $state<string | null>(null);
@@ -36,9 +43,15 @@
 
   let repos = $state<Repo[]>([]);
   let reposError = $state<string | null>(null);
+  let reposTry = $state(0);
   let branches = $state<BranchInfo[]>([]);
+  let branchesError = $state<string | null>(null);
+  let branchesLoading = $state(false);
+  let branchesTry = $state(0);
   $effect(() => {
+    void reposTry;
     const w = workspaceId;
+    reposError = null;
     const ac = new AbortController();
     api.get<Repo[]>(`/workspaces/${encodeURIComponent(w)}/repos`, ac.signal).then(
       (rows) => {
@@ -51,16 +64,20 @@
     );
     return () => ac.abort();
   });
+  // A failed branch read says so (with Retry) instead of looking like a repo with no branches.
   $effect(() => {
+    void branchesTry;
     const id = f.work === 'repo' && !f.continueLoop ? f.repoId : '';
     branches = [];
+    branchesError = null;
     if (!id) return;
     const ac = new AbortController();
+    branchesLoading = true;
     api.get<BranchInfo[]>(`/repos/${encodeURIComponent(id)}/branches`, ac.signal).then(
-      (b) => { if (!ac.signal.aborted && f.repoId === id) branches = b; },
-      () => {},
-    );
-    return () => ac.abort();
+      (b) => { if (!ac.signal.aborted) branches = b; },
+      (e) => { if (!ac.signal.aborted) branchesError = loadErrorText(e); },
+    ).finally(() => { if (!ac.signal.aborted) branchesLoading = false; });
+    return () => { ac.abort(); branchesLoading = false; };
   });
 
   const problem = $derived(firstProblem(f));
@@ -71,9 +88,15 @@
   function patch(i: number, p: Partial<Criterion>): void {
     f.criteria = f.criteria.map((c, k) => (k === i ? { ...c, ...p } : c));
   }
-  function pickTemplate(id: GoalTemplateId): void {
+  /** The criteria as the last template left them: replacing those needs no confirm. */
+  let templateCriteria = '';
+  async function pickTemplate(id: GoalTemplateId): Promise<void> {
+    const edited = f.criteria.some((c) => c.text.trim()) && JSON.stringify(f.criteria) !== templateCriteria;
+    const title = goalTemplates.find((t) => t.id === id)?.title ?? 'this template';
+    if (edited && !(await confirmer.ask(`Replace your criteria and budget with “${title}”? Your goal text stays.`, { title: 'Use this template?', confirmLabel: 'Replace' }))) return;
     template = id;
     f = applyTemplate(f, id);
+    templateCriteria = JSON.stringify(f.criteria);
   }
 
   async function start(): Promise<void> {
@@ -95,7 +118,7 @@
   }
 </script>
 
-<Modal title={f.continueLoop ? 'Continue as a goal' : 'New goal'} width={640} bottom dismissable={!busy} {onclose}>
+<Modal title={f.continueLoop ? 'Continue as a goal' : 'New goal'} width={640} bottom dismissable={!busy} {dirty} {onclose}>
   <form class="gf" id="{ids}-form" data-testid="wf-goal-form" onsubmit={(e) => { e.preventDefault(); void start(); }}>
     <label class="lbl" for="{ids}-goal">Goal</label>
     <textarea id="{ids}-goal" class="input gf-in" rows="3" dir="auto" data-testid="wf-goal-field-goal" placeholder={example}
@@ -104,7 +127,7 @@
       <div class="chips" role="group" aria-label="Start from a kind of goal">
         <span class="hint">Start from…</span>
         {#each goalTemplates as t (t.id)}
-          <button type="button" class="tpl" class:on={template === t.id} aria-pressed={template === t.id} title={t.description} onclick={() => pickTemplate(t.id)}>{t.title}</button>
+          <button type="button" class="tpl" class:on={template === t.id} aria-pressed={template === t.id} title={t.description} onclick={() => void pickTemplate(t.id)}>{t.title}</button>
         {/each}
       </div>
     {/if}
@@ -149,15 +172,17 @@
         <label class="radio"><input type="radio" name="{ids}-work" checked={f.work === 'repo'} onchange={() => (f.work = 'repo')} />A repository</label>
         {#if f.work === 'repo'}
           <div class="pick">
-            <select class="input gf-in" aria-label="Repository" value={f.repoId} onchange={(e) => (f.repoId = e.currentTarget.value)}>
+            <select class="input gf-in" aria-label="Repository" value={f.repoId} onchange={(e) => { f.repoId = e.currentTarget.value; f.base = ''; }}>
               <option value="">{reposError ? 'Couldn’t load the repositories' : repos.length ? 'Pick a repository' : 'No repositories in this workspace'}</option>
               {#each repos as r (r.id)}<option value={r.id} title={r.path}>{r.name}</option>{/each}
             </select>
-            <select class="input gf-in" aria-label="From" value={f.base} disabled={!f.repoId} onchange={(e) => (f.base = e.currentTarget.value)}>
-              <option value="">From the current commit</option>
+            <select class="input gf-in" aria-label="From" value={f.base} disabled={!f.repoId || branchesLoading} onchange={(e) => (f.base = e.currentTarget.value)}>
+              <option value="">{branchesLoading ? 'Loading branches…' : 'From the current commit'}</option>
               {#each branches as b (b.name)}<option value={b.name}>From {b.name}</option>{/each}
             </select>
           </div>
+          {#if reposError}<LoadState what="the repositories" variant="compact" error={reposError} empty onretry={() => reposTry++} />{/if}
+          {#if branchesError}<LoadState what="the branches" variant="compact" error={branchesError} empty onretry={() => branchesTry++} />{/if}
         {/if}
         <label class="radio"><input type="radio" name="{ids}-work" checked={f.work === 'research'} onchange={() => (f.work = 'research')} />Research — no repository</label>
       </div>

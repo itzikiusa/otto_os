@@ -56,7 +56,7 @@
   {#if !mediaState.relayConfigured}<p>A media relay is not configured. Voice and screen sharing may not connect across networks. Session and chat remain available.</p>{/if}
   {#if mediaError}<p class="alert-text">{mediaError}</p>{/if}
 </div>
-<RoomScreens {room} {streams} {send} onSubscriptions={subscriptions => media?.setSubscriptions(subscriptions)} />
+<RoomScreens {room} {streams} {connected} {send} onSubscriptions={subscriptions => media?.setSubscriptions(subscriptions)} />
 <style>
   .media-controls { padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--surface); }
   .controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }

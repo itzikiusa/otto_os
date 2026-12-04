@@ -17,6 +17,10 @@ use crate::client::{job_path, JResult, JenkinsClient};
 /// Children read per level.
 pub const MAX_JOBS: usize = 500;
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// What a job-tree node is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -65,10 +69,26 @@ pub struct JobNode {
     /// Children when the depth reached them; `None` when not loaded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub children: Option<Vec<JobNode>>,
+    /// `true` when Jenkins has more direct children beyond the loaded slice.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub children_has_more: bool,
+    /// Offset to request next for this folder's remaining children.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub children_next_offset: Option<usize>,
     /// The newest build (none for a folder or a job that never ran): what the
     /// console opens on (the most recent failed or running build).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_build: Option<BuildSummary>,
+}
+
+/// One page of jobs under a folder (or controller root), with continuation metadata.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobPage {
+    pub jobs: Vec<JobNode>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -90,14 +110,22 @@ struct RawList {
     jobs: Vec<RawJob>,
 }
 
-/// The `tree=` value for `depth` nested levels (1 = direct children only).
-fn tree_param(depth: u8) -> String {
+/// The `tree=` value for `depth` nested levels (1 = direct children only),
+/// requesting one extra sentinel item per level so callers know when more
+/// children exist beyond the slice.
+fn tree_param_paged(depth: u8, offset: usize, limit: usize) -> String {
     let fields = "_class,name,color,lastBuild[number,result,building,timestamp,duration]";
-    let mut t = format!("jobs[{fields}]{{0,{MAX_JOBS}}}");
-    for _ in 1..depth.max(1) {
-        t = format!("jobs[{fields},{}]{{0,{MAX_JOBS}}}", t);
+    let depth = depth.max(1);
+    let inner_end = MAX_JOBS + 1;
+    let outer_end = offset.saturating_add(limit).saturating_add(1);
+    if depth == 1 {
+        return format!("jobs[{fields}]{{{offset},{outer_end}}}");
     }
-    t
+    let mut t = format!("jobs[{fields}]{{0,{inner_end}}}");
+    for _ in 2..depth {
+        t = format!("jobs[{fields},{t}]{{0,{inner_end}}}");
+    }
+    format!("jobs[{fields},{t}]{{{offset},{outer_end}}}")
 }
 
 fn convert(parent: &str, raw: RawJob) -> JobNode {
@@ -108,9 +136,17 @@ fn convert(parent: &str, raw: RawJob) -> JobNode {
     };
     let kind = JobKind::from_class(&raw.class);
     // `None` past the last loaded level: unknown, not empty.
-    let children = raw
-        .jobs
-        .map(|list| list.into_iter().map(|j| convert(&full_name, j)).collect());
+    let (children, children_has_more, children_next_offset) = match raw.jobs {
+        Some(mut list) => {
+            let has_more = list.len() > MAX_JOBS;
+            if has_more {
+                list.truncate(MAX_JOBS);
+            }
+            let kids = list.into_iter().map(|j| convert(&full_name, j)).collect();
+            (Some(kids), has_more, has_more.then_some(MAX_JOBS))
+        }
+        None => (None, false, None),
+    };
     JobNode {
         name: raw.name,
         full_name,
@@ -118,20 +154,47 @@ fn convert(parent: &str, raw: RawJob) -> JobNode {
         class: raw.class,
         color: raw.color,
         children,
+        children_has_more,
+        children_next_offset,
         last_build: raw.last_build.map(Into::into),
     }
+}
+
+/// One page of jobs under `folder` (`None` = the controller root), `depth`
+/// levels deep (1–4) starting at `offset` (at most `limit` direct children).
+pub async fn job_tree_page(
+    c: &JenkinsClient,
+    folder: Option<&str>,
+    depth: u8,
+    offset: usize,
+    limit: usize,
+) -> JResult<JobPage> {
+    let depth = depth.clamp(1, 4);
+    let limit = limit.clamp(1, MAX_JOBS);
+    let base = folder.map(job_path).unwrap_or_default();
+    let mut list: RawList = c
+        .get_json(&format!(
+            "{base}api/json?tree={}",
+            tree_param_paged(depth, offset, limit)
+        ))
+        .await?;
+    let has_more = list.jobs.len() > limit;
+    if has_more {
+        list.jobs.truncate(limit);
+    }
+    let parent = folder.unwrap_or("").trim_matches('/');
+    let jobs = list.jobs.into_iter().map(|j| convert(parent, j)).collect();
+    Ok(JobPage {
+        jobs,
+        has_more,
+        next_offset: has_more.then_some(offset.saturating_add(limit)),
+    })
 }
 
 /// The jobs under `folder` (`None` = the controller root), `depth` levels
 /// deep (1–4) in ONE request. Multibranch children are its branches / PRs.
 pub async fn job_tree(c: &JenkinsClient, folder: Option<&str>, depth: u8) -> JResult<Vec<JobNode>> {
-    let depth = depth.clamp(1, 4);
-    let base = folder.map(job_path).unwrap_or_default();
-    let list: RawList = c
-        .get_json(&format!("{base}api/json?tree={}", tree_param(depth)))
-        .await?;
-    let parent = folder.unwrap_or("").trim_matches('/');
-    Ok(list.jobs.into_iter().map(|j| convert(parent, j)).collect())
+    Ok(job_tree_page(c, folder, depth, 0, MAX_JOBS).await?.jobs)
 }
 
 /// Whether the controller's user may start `job` (Job/Build): Jenkins draws
@@ -231,10 +294,14 @@ mod tests {
     #[test]
     fn tree_param_nests_per_level() {
         let f = "_class,name,color,lastBuild[number,result,building,timestamp,duration]";
-        assert_eq!(tree_param(1), format!("jobs[{f}]{{0,500}}"));
+        assert_eq!(tree_param_paged(1, 0, 500), format!("jobs[{f}]{{0,501}}"));
         assert_eq!(
-            tree_param(2),
-            format!("jobs[{f},jobs[{f}]{{0,500}}]{{0,500}}")
+            tree_param_paged(2, 0, 500),
+            format!("jobs[{f},jobs[{f}]{{0,501}}]{{0,501}}")
+        );
+        assert_eq!(
+            tree_param_paged(1, 500, 500),
+            format!("jobs[{f}]{{500,1001}}")
         );
     }
 

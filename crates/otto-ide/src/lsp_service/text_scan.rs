@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use tokio::io::AsyncBufReadExt;
 use tokio::process::Command;
 
 use crate::types::{IdeReferenceLocation, IdeRenameFileEdit, IdeRenameLinePreview};
@@ -295,6 +296,52 @@ pub(super) async fn rg_local_candidate_files(
     .await
 }
 
+const MAX_RG_CANDIDATES: usize = 250;
+const MAX_RG_LINE_BYTES: usize = 16 * 1024;
+const MAX_RG_STDOUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RG_LINES: usize = 8192;
+
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_line_bytes: usize,
+) -> Option<(usize, bool)> {
+    buf.clear();
+    let mut total = 0usize;
+    let mut truncated = false;
+    loop {
+        let avail = reader.fill_buf().await.ok()?;
+        if avail.is_empty() {
+            return Some((total, truncated));
+        }
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            let take_end = nl + 1;
+            if !truncated {
+                let room = max_line_bytes.saturating_sub(buf.len());
+                let copy_len = take_end.min(room);
+                buf.extend_from_slice(&avail[..copy_len]);
+                if copy_len < take_end {
+                    truncated = true;
+                }
+            }
+            total += take_end;
+            reader.consume(take_end);
+            return Some((total, truncated));
+        }
+        let chunk_len = avail.len();
+        if !truncated {
+            let room = max_line_bytes.saturating_sub(buf.len());
+            let copy_len = chunk_len.min(room);
+            buf.extend_from_slice(&avail[..copy_len]);
+            if copy_len < chunk_len {
+                truncated = true;
+            }
+        }
+        total += chunk_len;
+        reader.consume(chunk_len);
+    }
+}
+
 pub(super) async fn rg_local_candidate_files_multi(
     roots: &[PathBuf],
     primary_root: &Path,
@@ -333,57 +380,90 @@ pub(super) async fn rg_local_candidate_files_multi(
         .stderr(Stdio::null())
         .kill_on_drop(true);
 
-    let out = tokio::time::timeout(Duration::from_secs(5), cmd.output())
-        .await
-        .ok()?
-        .ok()?;
-    match out.status.code() {
-        Some(1) => return Some(vec![origin_path.to_string()]),
-        Some(0) => {}
-        _ => return None,
-    }
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
 
-    let mut ordered = vec![origin_path.to_string()];
-    let origin_abs = if Path::new(origin_path).is_absolute() {
-        PathBuf::from(origin_path)
-    } else {
-        primary_root.join(origin_path)
-    };
-    let mut seen_canon = BTreeSet::new();
-    if let Ok(c) = origin_abs.canonicalize() {
-        seen_canon.insert(c);
-    }
-    let keep_abs = origin_path.starts_with('/');
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut reader = tokio::io::BufReader::new(stdout);
+        let mut ordered = vec![origin_path.to_string()];
+        let origin_abs = if Path::new(origin_path).is_absolute() {
+            PathBuf::from(origin_path)
+        } else {
+            primary_root.join(origin_path)
+        };
+        let mut seen_canon = BTreeSet::new();
+        if let Ok(c) = origin_abs.canonicalize() {
+            seen_canon.insert(c);
+        }
+        let keep_abs = origin_path.starts_with('/');
 
-    for raw in String::from_utf8_lossy(&out.stdout).lines() {
-        if ordered.len() >= 250 {
-            break;
-        }
-        let Ok(canon) = Path::new(raw.trim()).canonicalize() else {
-            continue;
-        };
-        let Some(owning_root) = roots.iter().find(|r| canon.starts_with(r)) else {
-            continue;
-        };
-        if has_generated_build_ancestor(&canon, owning_root) {
-            continue;
-        }
-        if !is_root_user && crate::target::enforce_non_root_path(&canon).is_err() {
-            continue;
-        }
-        if seen_canon.insert(canon.clone()) {
-            let formatted = if !keep_abs && canon.starts_with(primary_root) {
-                canon
-                    .strip_prefix(primary_root)
-                    .map(|r| r.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_else(|_| canon.to_string_lossy().into_owned())
-            } else {
-                canon.to_string_lossy().into_owned()
+        let mut line_buf = Vec::with_capacity(512);
+        let mut total_bytes = 0usize;
+        let mut lines_seen = 0usize;
+        let mut stopped_early = false;
+
+        loop {
+            if ordered.len() >= MAX_RG_CANDIDATES
+                || lines_seen >= MAX_RG_LINES
+                || total_bytes >= MAX_RG_STDOUT_BYTES
+            {
+                stopped_early = true;
+                break;
+            }
+            let (n, truncated) =
+                read_bounded_line(&mut reader, &mut line_buf, MAX_RG_LINE_BYTES).await?;
+            if n == 0 {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(n);
+            lines_seen += 1;
+            if truncated {
+                continue;
+            }
+            let raw_lossy = String::from_utf8_lossy(&line_buf);
+            let raw = raw_lossy.trim();
+            if raw.is_empty() {
+                continue;
+            }
+            let Ok(canon) = Path::new(raw).canonicalize() else {
+                continue;
             };
-            ordered.push(formatted);
+            let Some(owning_root) = roots.iter().find(|r| canon.starts_with(r)) else {
+                continue;
+            };
+            if has_generated_build_ancestor(&canon, owning_root) {
+                continue;
+            }
+            if !is_root_user && crate::target::enforce_non_root_path(&canon).is_err() {
+                continue;
+            }
+            if seen_canon.insert(canon.clone()) {
+                let formatted = if !keep_abs && canon.starts_with(primary_root) {
+                    canon
+                        .strip_prefix(primary_root)
+                        .map(|r| r.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_else(|_| canon.to_string_lossy().into_owned())
+                } else {
+                    canon.to_string_lossy().into_owned()
+                };
+                ordered.push(formatted);
+            }
         }
-    }
-    Some(ordered)
+
+        drop(reader);
+        if stopped_early {
+            let _ = child.kill().await;
+            return Some(ordered);
+        }
+        let status = child.wait().await.ok()?;
+        match status.code() {
+            Some(0) | Some(1) => Some(ordered),
+            _ => None,
+        }
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 fn has_generated_build_ancestor(canon_file: &Path, owning_root: &Path) -> bool {

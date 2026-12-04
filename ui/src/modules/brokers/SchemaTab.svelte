@@ -1,8 +1,10 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { api } from '../../lib/api/client';
   import { copyWithToast } from '../../lib/clipboard';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import Skeleton from '../../lib/components/Skeleton.svelte';
   import Tabs from '../../lib/components/Tabs.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
@@ -10,6 +12,7 @@
   import { loadErrorText } from '../../lib/loadError';
   import { TableWindow } from '../../lib/tableWindow.svelte';
   import type { BrokerCluster, SchemaSubject } from '../../lib/api/types';
+  import type { SchemaSubjectsPage, SchemaVersionDetail } from './types';
   import SchemaVersionsPanel from './SchemaVersionsPanel.svelte';
 
   interface Props {
@@ -17,49 +20,102 @@
   }
   let { cluster }: Props = $props();
 
-  // Raw: a registry can hold thousands of subjects, each carrying its schema.
+  const PAGE_SIZE = 50;
+  const BODY_CACHE_MAX = 32;
+
+  // Paged subject summaries (bodies are fetched on demand when a subject is selected).
   let subjects = $state.raw<SchemaSubject[]>([]);
+  let totalSubjects = $state(0);
+  let page = $state(1);
   let subjectQuery = $state('');
   let loading = $state(true);
   let error = $state<string | null>(null);
   let selected = $state.raw<SchemaSubject | null>(null);
+  let selectedBody = $state.raw<SchemaVersionDetail | null>(null);
+  let bodyLoading = $state(false);
+  let bodyError = $state<string | null>(null);
   // Toggle to show version history / compat panel for the selected subject.
   let showVersions = $state(false);
   // Phone: the subject list is the page until one is tapped (pushed, "‹ Subjects").
   let phoneOpen = $state(false);
+
+  const bodyCache = new Map<string, SchemaVersionDetail>();
+  let listCtl: AbortController | null = null;
+  let bodyCtl: AbortController | null = null;
+  let listReq = 0;
+  let bodyReq = 0;
+
+  function cacheBody(subject: string, detail: SchemaVersionDetail): void {
+    bodyCache.delete(subject);
+    if (bodyCache.size >= BODY_CACHE_MAX) {
+      const oldest = bodyCache.keys().next().value;
+      if (oldest !== undefined) bodyCache.delete(oldest);
+    }
+    bodyCache.set(subject, detail);
+  }
+
+  function loadBody(subject: string, force = false): void {
+    bodyCtl?.abort();
+    const req = ++bodyReq;
+    const clusterId = cluster.id;
+    if (!force) {
+      const hit = bodyCache.get(subject);
+      if (hit) {
+        selectedBody = hit;
+        bodyLoading = false;
+        bodyError = null;
+        return;
+      }
+    }
+    const ctl = new AbortController();
+    bodyCtl = ctl;
+    selectedBody = null;
+    bodyLoading = true;
+    bodyError = null;
+    api
+      .get<SchemaVersionDetail>(
+        `/brokers/clusters/${clusterId}/schema-registry/subjects/${encodeURIComponent(subject)}/versions/latest`,
+        ctl.signal,
+      )
+      .then((detail) => {
+        if (ctl.signal.aborted || req !== bodyReq || cluster.id !== clusterId) return;
+        cacheBody(subject, detail);
+        selectedBody = detail;
+      })
+      .catch((e) => {
+        if (!ctl.signal.aborted && req === bodyReq && cluster.id === clusterId) {
+          bodyError = loadErrorText(e);
+        }
+      })
+      .finally(() => {
+        if (req === bodyReq && cluster.id === clusterId) bodyLoading = false;
+      });
+  }
+
   function pick(s: SchemaSubject): void {
     selected = s;
     showVersions = false;
     phoneOpen = true;
+    loadBody(s.subject);
   }
 
-  const filteredSubjects = $derived.by(() => {
-    const q = subjectQuery.trim().toLowerCase();
-    if (!q) return subjects;
-    return subjects.filter(
-      (s) => s.subject.toLowerCase().includes(q) || s.schema_type.toLowerCase().includes(q),
-    );
-  });
+  const pageCount = $derived(Math.max(1, Math.ceil(totalSubjects / PAGE_SIZE)));
+  const pageStart = $derived((Math.min(page, pageCount) - 1) * PAGE_SIZE);
 
-  // Window the subject list (SC-03): thousands of subjects mount only the
-  // visible slice between two spacers.
+  // Window the visible page of subjects.
   const tw = new TableWindow();
-  const win = $derived(tw.range(filteredSubjects.length));
+  const win = $derived(tw.range(subjects.length));
   let listEl = $state<HTMLDivElement>();
   $effect(() => {
     void win;
     tw.measure(listEl, '.srow');
   });
-  $effect(() => {
-    void subjectQuery;
-    tw.reset(listEl);
-  });
-  // ⌘F over every subject, not just the mounted slice.
+  // ⌘F over the loaded subject page.
   $effect(() =>
-    tw.findRows(() => listEl, () => filteredSubjects, (s) => `${s.subject}\nv${s.version} · ${s.schema_type} · #${s.id}`, '.srow'),
+    tw.findRows(() => listEl, () => subjects, (s) => `${s.subject}\nv${s.version} · ${s.schema_type} · #${s.id}`, '.srow'),
   );
 
-  function prettySchema(s: SchemaSubject): string {
+  function prettySchema(s: { schema: string }): string {
     try {
       return JSON.stringify(JSON.parse(s.schema), null, 2);
     } catch {
@@ -67,7 +123,7 @@
     }
   }
 
-  function downloadSchema(s: SchemaSubject): void {
+  function downloadSchema(s: SchemaVersionDetail): void {
     const kind = s.schema_type.toUpperCase();
     const ext = kind === 'AVRO' ? 'avsc' : kind === 'PROTOBUF' ? 'proto' : 'json';
     const content = prettySchema(s);
@@ -80,29 +136,84 @@
     URL.revokeObjectURL(url);
   }
 
-  function load(): void {
+  function load(targetPage = page, clearCache = false): void {
+    listCtl?.abort();
+    const ctl = new AbortController();
+    listCtl = ctl;
+    const req = ++listReq;
+    const clusterId = cluster.id;
+    const current = () => !ctl.signal.aborted && req === listReq && cluster.id === clusterId;
+    if (clearCache) bodyCache.clear();
     loading = true;
     error = null;
-    selected = null;
-    showVersions = false;
+    const offset = Math.max(0, (targetPage - 1) * PAGE_SIZE);
+    const q = subjectQuery.trim();
+    const qs = new URLSearchParams({
+      summary: 'true',
+      offset: String(offset),
+      limit: String(PAGE_SIZE),
+    });
+    if (q) qs.set('q', q);
     api
-      .get<SchemaSubject[]>(`/brokers/clusters/${cluster.id}/schema-registry/subjects`)
-      .then((s) => {
-        subjects = s;
+      .get<SchemaSubjectsPage>(`/brokers/clusters/${clusterId}/schema-registry/subjects?${qs.toString()}`, ctl.signal)
+      .then((res) => {
+        if (!current()) return;
+        subjects = res.items;
+        totalSubjects = res.total;
         tw.reset(listEl);
-        if (s.length > 0) selected = s[0];
+        const keep = selected && res.items.find((x) => x.subject === selected!.subject);
+        if (keep) {
+          selected = keep;
+          if (!selectedBody || selectedBody.subject !== keep.subject || clearCache) {
+            loadBody(keep.subject, clearCache);
+          }
+        } else if (res.items.length > 0) {
+          selected = res.items[0];
+          showVersions = false;
+          loadBody(res.items[0].subject, clearCache);
+        } else {
+          selected = null;
+          selectedBody = null;
+          bodyCtl?.abort();
+        }
       })
       .catch((e) => {
-        error = loadErrorText(e);
+        if (current()) error = loadErrorText(e);
       })
-      .finally(() => (loading = false));
+      .finally(() => {
+        if (current()) loading = false;
+      });
   }
 
   $effect(() => {
     void cluster.id;
+    bodyCache.clear();
     subjectQuery = '';
-    load();
+    page = 1;
+    selected = null;
+    selectedBody = null;
+    bodyError = null;
+    showVersions = false;
+    untrack(() => load(1, true));
+    return () => {
+      listCtl?.abort();
+      bodyCtl?.abort();
+      listReq++;
+      bodyReq++;
+    };
   });
+
+  function onQueryInput(): void {
+    page = 1;
+    load(1);
+  }
+
+  function goPage(nextPage: number): void {
+    const clamped = Math.max(1, Math.min(pageCount, nextPage));
+    if (clamped === page) return;
+    page = clamped;
+    load(clamped);
+  }
 </script>
 
 <div class="schema-host schema">
@@ -119,16 +230,17 @@
       {/if}
     </div>
   {:else}
-    <ListDetail module="brokers" pane="subjects" name="Subjects" open={phoneOpen && !!selected} onback={() => (phoneOpen = false)} empty={!loading && subjects.length === 0}>
+    <ListDetail module="brokers" pane="subjects" name="Subjects" open={phoneOpen && !!selected} onback={() => (phoneOpen = false)} empty={!loading && totalSubjects === 0 && !subjectQuery.trim()}>
       {#snippet list()}
-        <ListPane count={filteredSubjects.length} {loading} menu={() => [{ label: 'Refresh', icon: 'refresh', action: load }]} testid="brokers-subjects-list">
-          {#if subjects.length > 0}
+        <ListPane count={totalSubjects} {loading} menu={() => [{ label: 'Refresh', icon: 'refresh', action: () => load(page, true) }]} testid="brokers-subjects-list">
+          {#if totalSubjects > 0 || subjectQuery.trim()}
             <div class="filter-bar">
               <input
                 dir="ltr"
                 class="filter-input"
                 type="search"
                 bind:value={subjectQuery}
+                oninput={onQueryInput}
                 placeholder="Filter subjects…"
                 aria-label="Filter schema subjects"
               />
@@ -136,16 +248,16 @@
           {/if}
           <div
             class="list"
-            class:windowed={tw.active(filteredSubjects.length)}
+            class:windowed={tw.active(subjects.length)}
             bind:this={listEl}
             bind:clientHeight={tw.viewH}
             onscroll={tw.onscroll}
           >
-            {#if filteredSubjects.length === 0 && subjectQuery.trim()}
+            {#if subjects.length === 0 && subjectQuery.trim() && !loading}
               <p class="muted small pad-sm">No matching subjects.</p>
             {:else}
               {#if win.top}<div class="tw-spacer" aria-hidden="true" style="height:{win.top}px"></div>{/if}
-              {#each filteredSubjects.slice(win.start, win.end) as s (s.subject)}
+              {#each subjects.slice(win.start, win.end) as s (s.subject)}
                 {@const sel = selected?.subject === s.subject}
                 <div class="side-row two-line" class:selected={sel}>
                   <button type="button" class="side-row-main srow" data-side-row aria-current={sel ? 'true' : undefined} onclick={() => pick(s)}>
@@ -159,18 +271,45 @@
               {#if win.bottom}<div class="tw-spacer" aria-hidden="true" style="height:{win.bottom}px"></div>{/if}
             {/if}
           </div>
+          {#if pageCount > 1}
+            <div class="pager">
+              <span class="muted small">{pageStart + 1}–{Math.min(pageStart + PAGE_SIZE, totalSubjects)} of {totalSubjects}</span>
+              <button
+                type="button"
+                class="icon-btn"
+                disabled={page <= 1 || loading}
+                onclick={() => goPage(page - 1)}
+                aria-label="Previous subjects page"
+                title="Previous page"
+              >
+                <Icon name="chevronLeft" size={12} />
+              </button>
+              <span class="muted small">{page}/{pageCount}</span>
+              <button
+                type="button"
+                class="icon-btn"
+                disabled={page >= pageCount || loading}
+                onclick={() => goPage(page + 1)}
+                aria-label="Next subjects page"
+                title="Next page"
+              >
+                <Icon name="chevronRight" size={12} />
+              </button>
+            </div>
+          {/if}
         </ListPane>
       {/snippet}
       <div class="view">
         {#if selected}
-          {@const activeSchema = selected}
+          {@const activeSubject = selected}
           <div class="view-head">
-            <span class="sn-big">{activeSchema.subject}</span>
+            <span class="sn-big">{activeSubject.subject}</span>
             <div class="view-actions">
               <button
                 type="button"
                 class="icon-btn"
-                onclick={() => void copyWithToast(prettySchema(activeSchema), 'schema')}
+                disabled={!selectedBody || bodyLoading}
+                onclick={() => selectedBody && void copyWithToast(prettySchema(selectedBody), 'schema')}
                 aria-label="Copy schema"
                 title="Copy schema"
               >
@@ -179,7 +318,8 @@
               <button
                 type="button"
                 class="icon-btn"
-                onclick={() => downloadSchema(activeSchema)}
+                disabled={!selectedBody || bodyLoading}
+                onclick={() => selectedBody && downloadSchema(selectedBody)}
                 aria-label="Download schema"
                 title="Download schema"
               >
@@ -197,11 +337,15 @@
             </div>
           </div>
           {#if showVersions}
-            <SchemaVersionsPanel cluster={cluster} subject={activeSchema.subject} />
-          {:else}
-            <pre class="payload" dir="ltr">{prettySchema(activeSchema)}</pre>
+            <SchemaVersionsPanel cluster={cluster} subject={activeSubject.subject} />
+          {:else if bodyLoading && !selectedBody}
+            <div class="pad-sm"><Skeleton rows={6} label="schema body" /></div>
+          {:else if bodyError && !selectedBody}
+            <LoadState what="schema body" error={bodyError} empty onretry={() => loadBody(activeSubject.subject, true)} />
+          {:else if selectedBody}
+            <pre class="payload" dir="ltr">{prettySchema(selectedBody)}</pre>
           {/if}
-        {:else if !loading && subjects.length === 0}
+        {:else if !loading && totalSubjects === 0}
           <EmptyState icon="file" title="No subjects in this registry" body="Subjects appear here once producers register a schema." />
         {/if}
       </div>
@@ -233,6 +377,14 @@
   .list {
     block-size: 100%;
     overflow-y: auto;
+  }
+  .pager {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    padding: 6px 8px;
+    border-top: 1px solid var(--border);
   }
   .sn {
     font-family: var(--font-mono);

@@ -9,19 +9,9 @@
   import { onDestroy, untrack } from 'svelte';
   import { api } from '../../../lib/api/client';
   import type {
-    IdeMlAcceleratorInfo,
-    IdeNotebookExecuteReq,
-    IdeNotebookExecuteResp,
-    IdeNotebookInputReq,
-    IdeNotebookKernelInfo,
-    IdeNotebookKernelsReq,
-    IdeNotebookOkResp,
-    IdeNotebookSessionReq,
-    IdeNotebookKernelStatus,
-    IdeNotebookKernelsResp,
-    IdeNotebookStreamEvent,
-    IdeNotebookVariable,
-    IdeNotebookVariablesResp,
+    IdeMlAcceleratorInfo, IdeNotebookExecuteReq, IdeNotebookExecuteResp, IdeNotebookInputReq,
+    IdeNotebookKernelInfo, IdeNotebookKernelsReq, IdeNotebookOkResp, IdeNotebookSessionReq,
+    IdeNotebookKernelStatus, IdeNotebookKernelsResp, IdeNotebookStreamEvent, IdeNotebookVariable, IdeNotebookVariablesResp,
   } from '../../../lib/api/types';
   import Badge from '../../../lib/components/Badge.svelte';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
@@ -36,25 +26,14 @@
   import { ide } from '../ideStore.svelte';
   import { streamIdeSse } from '../store/ideTypes';
   import {
-    addNotebookCell,
-    applyNotebookStreamOutput,
-    canRestartKernel,
-    changeNotebookCellType,
-    clearNotebookOutputs,
-    deleteNotebookCell,
-    moveNotebookCell,
-    normalizeNotebookOutputs,
-    parseIpynb,
-    pickNotebookKernel,
-    serializeIpynb,
-    updateNotebookCellSource,
-    withKernelspecMetadata,
-    type NotebookCellType,
-    type NotebookDoc,
-    type NotebookOutput,
+    addNotebookCell, applyNotebookStreamOutput, canRestartKernel, changeNotebookCellType,
+    clearNotebookOutputs, deleteNotebookCell, moveNotebookCell, normalizeNotebookOutputs,
+    parseIpynb, pickNotebookKernel, serializeIpynb, updateNotebookCellSource, withKernelspecMetadata,
+    type NotebookCellType, type NotebookDoc, type NotebookOutput, type NotebookStreamEventInput,
   } from './ideNotebookModel';
   import IdeNotebookOutputs from './IdeNotebookOutputs.svelte';
   import { executeNotebookCellGuarded } from './ideNotebookRunner';
+  import { computeNotebookWindow, observeCellHeight, observeViewportHeight } from './ideNotebookWindow';
 
   interface Props {
     path: string;
@@ -85,6 +64,21 @@
   let variables = $state<IdeNotebookVariable[]>([]);
   let varsOpen = $state(false);
   let activeSessionId = $state<string | null>(null);
+  let focusedCellId = $state<string | null>(null);
+  let nbScrollTop = $state(0);
+  let nbViewportH = $state(600);
+  let heightRev = $state(0);
+  const cellHeights = new Map<string, number>();
+  let nbScrollRaf = 0;
+  function onNbScroll(e: Event): void {
+    const el = e.currentTarget as HTMLDivElement;
+    if (nbScrollRaf) return;
+    nbScrollRaf = requestAnimationFrame(() => { nbScrollRaf = 0; nbScrollTop = el.scrollTop; });
+  }
+  const nbWindow = $derived.by(() => {
+    void heightRev;
+    return computeNotebookWindow(doc.cells.map((c) => c.id), cellHeights, nbScrollTop, nbViewportH, [focusedCellId, runningCellId]);
+  });
   const trustedKernels = new Set<string>();
   let disposed = false;
   let viewToken = 0;
@@ -194,16 +188,16 @@
     const q = new URLSearchParams({ root: ide.target.root, notebook_path: targetPath });
     void streamIdeSse(`/ide/notebooks/stream?${q}`, {}, ctl.signal, (raw) => {
       if (ctl.signal.aborted || path !== targetPath) return;
-      let ev: IdeNotebookStreamEvent;
+      let ev: IdeNotebookStreamEvent | (NotebookStreamEventInput & { run_id?: string });
       try {
-        ev = JSON.parse(raw) as IdeNotebookStreamEvent;
+        ev = JSON.parse(raw) as IdeNotebookStreamEvent | (NotebookStreamEventInput & { run_id?: string });
       } catch {
         return;
       }
       if (ev.kind === 'status') {
         kernelStatus = ev.state === 'none' ? null : (ev as IdeNotebookKernelStatus);
-      } else if (ev.kind === 'output' || ev.kind === 'clear_output') {
-        if (ev.run_id === liveRunId) liveOutputs = applyNotebookStreamOutput(liveOutputs, ev);
+      } else if (ev.kind === 'output' || ev.kind === 'output_delta' || ev.kind === 'output_append' || ev.kind === 'output_snapshot' || ev.kind === 'clear_output') {
+        if (ev.run_id === liveRunId) liveOutputs = applyNotebookStreamOutput(liveOutputs, ev as NotebookStreamEventInput);
       } else if (ev.kind === 'input_request') {
         if (ev.run_id === liveRunId) {
           inputReq = { prompt: ev.prompt, password: ev.password };
@@ -613,12 +607,22 @@
   {/if}
 
   <div class="nb-body">
-    <div class="nb-cells">
-      {#each doc.cells as cell, idx (cell.id)}
+    <div class="nb-cells" onscroll={onNbScroll} use:observeViewportHeight={(h) => (nbViewportH = h)}>
+      {#if nbWindow.topPadPx > 0}
+        <div aria-hidden="true" style:block-size={`${nbWindow.topPadPx}px`} style:flex-shrink="0"></div>
+      {/if}
+      {#each nbWindow.mountedIndices as idx (doc.cells[idx].id)}
+        {@const cell = doc.cells[idx]}
         {@const isRunning = runningCellId === cell.id}
         {@const showLive = isRunning && liveRunId !== null}
         {@const normOutputs = cachedNormalizeOutputs(showLive ? liveOutputs : cell.outputs)}
-        <section class="nb-cell" class:is-code={cell.cell_type === 'code'} data-testid={`ide-nb-cell-${idx}`}>
+        <section
+          class="nb-cell"
+          class:is-code={cell.cell_type === 'code'}
+          data-testid={`ide-nb-cell-${idx}`}
+          onfocusin={() => (focusedCellId = cell.id)}
+          use:observeCellHeight={{ id: cell.id, heights: cellHeights, onChange: () => { heightRev += 1; } }}
+        >
           <div class="nb-cell-head">
             <div class="nb-cell-meta">
               {#if cell.cell_type === 'code'}
@@ -697,11 +701,15 @@
               cellId={cell.id}
               input={isRunning ? inputReq : null}
               bind:inputValue
+              {isRunning}
               onsubmitinput={() => void sendInput()}
             />
           {/if}
         </section>
       {/each}
+      {#if nbWindow.bottomPadPx > 0}
+        <div aria-hidden="true" style:block-size={`${nbWindow.bottomPadPx}px`} style:flex-shrink="0"></div>
+      {/if}
 
       <div class="nb-add-row">
         <button type="button" class="btn small ghost" disabled={readOnly} onclick={() => commitDoc(addNotebookCell(doc, doc.cells.length - 1, 'code'))}>

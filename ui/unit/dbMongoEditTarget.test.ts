@@ -69,6 +69,7 @@ test('lossy results clear stale edit targets; row pagination and ordinary marker
     './edit-sql': pureModule('edit-sql'), './edit-mongo': mongo, '../../lib/jsonTree/expansion-plan': {},
     // "Add row" (InsertFlow) is covered by dbInsertForm.test.ts.
     './insert-flow.svelte': { InsertFlow: class { target = null; form = null; } }, './review-batch': {},
+    './review-reconcile': {}, './delete-guard': {},
     '../../lib/toastError': {}, '../../lib/plural': {},
   });
   const flow = new EditFlow();

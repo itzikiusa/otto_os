@@ -20,12 +20,14 @@
   import { router } from '../lib/router.svelte';
   import { nowMinute } from '../lib/stores/now.svelte';
   import { ui } from '../lib/stores/ui.svelte';
+  import { sidePanelChrome } from '../lib/stores/sidePanelChrome.svelte';
   import { viewport } from '../lib/stores/viewport.svelte';
   import { keepAwake, timeLeft } from '../lib/keepAwake.svelte';
   import { daemonStatus } from '../modules/settings/daemonStatus.svelte';
   import { listenerIndicator } from '../modules/settings/daemonIndicators';
   import MachineChip from './MachineChip.svelte';
   import { triage } from './triage.svelte';
+  import './sidePanelBadges.svelte'; // registers the Side panel's live badges (sidePanelChrome.badges)
 
   const live = $derived(events.state === 'connected');
 
@@ -183,14 +185,16 @@
     {/if}
     <span class="sb-item dim sb-clock" title={fullDate}>{clock}</span>
   </div>
-  {#if !viewport.isPhone}
+  <!-- Only where no page header hosts the Side panel toggle (HeaderChrome). -->
+  {#if !viewport.isPhone && sidePanelChrome.headerToggles === 0}
     <button
       type="button"
       class="sb-item sb-btn sb-panel"
       class:on={ui.rightOpenNow}
-      aria-pressed={ui.rightOpenNow}
+      aria-expanded={ui.rightOpenNow}
+      aria-controls="side-panel-content"
       aria-keyshortcuts="Meta+J"
-      aria-label={ui.rightOpenNow ? 'Hide Side panel' : 'Show Side panel'}
+      aria-label="Side panel"
       title={ui.rightOpenNow ? 'Hide Side panel (⌘J)' : 'Show Side panel (⌘J)'}
       data-testid="statusbar-side-panel"
       onclick={() => ui.toggleRight()}

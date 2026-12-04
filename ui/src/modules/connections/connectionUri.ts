@@ -198,3 +198,31 @@ export function parseConnectionUri(raw: string): ParsedUri | { error: string } |
   if (url.hostname) out.name = dbPart ? `${url.hostname}/${dbPart}` : url.hostname;
   return out;
 }
+
+/** Build a shareable connection URI with credentials omitted (never includes password). */
+export function connectionUriWithoutPassword(c: { kind: string; params?: Record<string, unknown> | null }): string | null {
+  const p = (c.params ?? {}) as Record<string, unknown>;
+  if (c.kind === 'custom') return null;
+  if (c.kind === 'mongodb') {
+    const raw = String(p.conn_string ?? '').trim();
+    if (!raw) return null;
+    const split = splitUriPassword(raw);
+    return split ? split.template.replace(':{secret}@', '@') : raw;
+  }
+  const hostRaw = String(p.host ?? '').trim();
+  if (!hostRaw) return null;
+  const host = hostRaw.includes(':') && !hostRaw.startsWith('[') ? `[${hostRaw}]` : hostRaw;
+  const port = p.port !== undefined && p.port !== null && String(p.port) !== '' ? `:${p.port}` : '';
+  const user = String(p.user ?? '').trim();
+  const db = String(p.db ?? p.database ?? '').trim();
+  const tls = (p.tls as Record<string, unknown> | undefined) ?? undefined;
+  const tlsOn = tls?.mode === 'required' || tls?.mode === 'preferred' || p.secure === true;
+  const scheme =
+    c.kind === 'redis' ? (tlsOn ? 'rediss' : 'redis')
+    : c.kind === 'clickhouse' ? (tlsOn ? 'clickhouse+https' : 'clickhouse')
+    : c.kind === 'postgres' ? 'postgresql'
+    : c.kind;
+  const authPart = user ? `${encodeURIComponent(user)}@` : '';
+  const dbPart = db ? `/${encodeURIComponent(db)}` : '';
+  return `${scheme}://${authPart}${host}${port}${dbPart}`;
+}

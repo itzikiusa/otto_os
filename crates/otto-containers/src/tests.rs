@@ -60,6 +60,8 @@ struct MockDockerState {
     create_404_once: bool,
     fail_stop_for_id: Option<String>,
     fail_containers_list: bool,
+    fail_images_prune: bool,
+    volumes_without_usage: bool,
     large_pull_mode: Option<bool>, // Some(true) = >8 MiB ok, Some(false) = >8 MiB trailing error
     container_running: bool,
     tty_logs: bool,
@@ -147,6 +149,8 @@ async fn handle_mock_docker(
         create_404,
         fail_stop_id,
         fail_containers_list,
+        fail_images_prune,
+        volumes_without_usage,
         large_pull_mode,
         running,
         tty_logs,
@@ -176,6 +180,8 @@ async fn handle_mock_docker(
             c404,
             guard.fail_stop_for_id.clone(),
             guard.fail_containers_list,
+            guard.fail_images_prune,
+            guard.volumes_without_usage,
             guard.large_pull_mode,
             guard.container_running,
             guard.tty_logs,
@@ -262,7 +268,7 @@ async fn handle_mock_docker(
                             "com.docker.compose.project.working_dir": "/Users/dev/myapp"
                         },
                         "NetworkSettings": { "Networks": { "myapp_default": {} } },
-                        "Mounts": [{}]
+                        "Mounts": [{ "Type": "volume", "Name": "pg_data" }]
                     },
                     {
                         "Id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -531,12 +537,42 @@ async fn handle_mock_docker(
         ("DELETE", u) if u.starts_with("/v1.47/images/") => {
             (StatusCode::OK, Bytes::from(json!([{"Deleted": "sha256:img-dangling"}]).to_string()))
         }
+        ("POST", u) if u.starts_with("/v1.47/images/prune") && fail_images_prune => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Bytes::from(json!({ "message": "injected image prune failure" }).to_string()),
+        ),
         ("POST", u) if u.starts_with("/v1.47/images/prune") => (
             StatusCode::OK,
             Bytes::from(
                 json!({
                     "ImagesDeleted": [{"Deleted": "sha256:img-dangling"}],
                     "SpaceReclaimed": 10_000_000u64
+                })
+                .to_string(),
+            ),
+        ),
+        ("GET", "/v1.47/volumes") if volumes_without_usage => (
+            StatusCode::OK,
+            Bytes::from(
+                json!({
+                    "Volumes": [
+                        {
+                            "Name": "pg_data",
+                            "Driver": "local",
+                            "Mountpoint": "/var/lib/docker/volumes/pg_data/_data",
+                            "CreatedAt": "2026-11-18T00:00:00Z",
+                            "Scope": "local",
+                            "Labels": {}
+                        },
+                        {
+                            "Name": "orphan_vol",
+                            "Driver": "local",
+                            "Mountpoint": "/var/lib/docker/volumes/orphan_vol/_data",
+                            "CreatedAt": "2026-11-18T00:00:00Z",
+                            "Scope": "local",
+                            "Labels": {}
+                        }
+                    ]
                 })
                 .to_string(),
             ),
@@ -1862,7 +1898,7 @@ async fn pull_image_streams_beyond_8mib_and_catches_trailing_error() {
 }
 
 #[tokio::test]
-async fn list_images_propagates_list_containers_failure() {
+async fn list_images_reports_usage_unknown_when_containers_list_fails() {
     let tmp = TempDir::new().unwrap();
     let mock = MockDockerServer::start(tmp.path()).await;
     mock.state.lock().unwrap().fail_containers_list = true;
@@ -1873,8 +1909,18 @@ async fn list_images_propagates_list_containers_failure() {
     );
     let app = api_router(Arc::new(ctx));
 
-    let (status, _) = send_json(app, Method::GET, "/containers/images", None).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let (status, body) = send_json(app, Method::GET, "/containers/images", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let imgs: ImagesListResp = serde_json::from_value(body).unwrap();
+    assert!(imgs.usage_unknown);
+    assert_eq!(imgs.images.len(), 2);
+    let dangling = imgs
+        .images
+        .iter()
+        .find(|i| i.id == "sha256:img-dangling")
+        .unwrap();
+    assert!(!dangling.in_use);
+    assert!(dangling.usage_unknown);
 }
 
 #[test]
@@ -2429,4 +2475,190 @@ while True:
     // Cleanly stop managed process so no stray child lingers.
     let (s_stop, _) = send_json(app, Method::POST, "/containers/runtime/stop", None).await;
     assert_eq!(s_stop, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn reveal_secret_key_unmasks_only_requested_key() {
+    let tmp = TempDir::new().unwrap();
+    let mock = MockDockerServer::start(tmp.path()).await;
+    let ctx = TestCtxWrapper::new(
+        tmp.path().join("data"),
+        Some(tmp.path().join("home")),
+        Some(mock.socket_path.clone()),
+    );
+    let app = api_router(Arc::new(ctx));
+
+    let human = RequestCredential {
+        agent: false,
+        root_withheld: false,
+    };
+    let (status, body) = with_request_credential(
+        human,
+        send_json(
+            app,
+            Method::POST,
+            "/containers/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/secrets/reveal",
+            Some(json!({ "key": "DB_PASSWORD" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let detail: ContainerDetail = serde_json::from_value(body).unwrap();
+    let db_pw = detail.env.iter().find(|e| e.key == "DB_PASSWORD").unwrap();
+    assert!(db_pw.secret && !db_pw.masked);
+    assert_eq!(db_pw.value, "super-secret-pw");
+
+    let stripe = detail
+        .env
+        .iter()
+        .find(|e| e.key == "STRIPE_API_KEY")
+        .unwrap();
+    assert!(stripe.secret && stripe.masked);
+    assert_eq!(stripe.value, "••••••••");
+}
+
+#[tokio::test]
+async fn volumes_resolve_unreported_refs_and_mark_unknown_when_unavailable() {
+    let tmp = TempDir::new().unwrap();
+    let mock = MockDockerServer::start(tmp.path()).await;
+    mock.state.lock().unwrap().volumes_without_usage = true;
+    let ctx = TestCtxWrapper::new(
+        tmp.path().join("data"),
+        Some(tmp.path().join("home")),
+        Some(mock.socket_path.clone()),
+    );
+    let app = api_router(Arc::new(ctx));
+
+    // When containers list succeeds, pg_data is resolved as in_use and orphan_vol as unused.
+    let (s, b) = send_json(app.clone(), Method::GET, "/containers/volumes", None).await;
+    assert_eq!(s, StatusCode::OK);
+    let vols: VolumesListResp = serde_json::from_value(b).unwrap();
+    let pg = vols.volumes.iter().find(|v| v.name == "pg_data").unwrap();
+    assert!(pg.in_use && !pg.usage_unknown && pg.ref_count == Some(1));
+    let orphan = vols
+        .volumes
+        .iter()
+        .find(|v| v.name == "orphan_vol")
+        .unwrap();
+    assert!(!orphan.in_use && !orphan.usage_unknown && orphan.ref_count == Some(0));
+
+    // When containers list fails and cache is evicted, unreported volumes report usage_unknown.
+    crate::client::evict_socket_pool(&mock.socket_path);
+    mock.state.lock().unwrap().fail_containers_list = true;
+    let (s2, b2) = send_json(app, Method::GET, "/containers/volumes", None).await;
+    assert_eq!(s2, StatusCode::OK);
+    let vols2: VolumesListResp = serde_json::from_value(b2).unwrap();
+    assert!(vols2.volumes.iter().all(|v| v.usage_unknown && !v.in_use));
+}
+
+#[tokio::test]
+async fn system_prune_preserves_partial_deletions_and_reports_phase_errors() {
+    let tmp = TempDir::new().unwrap();
+    let mock = MockDockerServer::start(tmp.path()).await;
+    mock.state.lock().unwrap().fail_images_prune = true;
+    let ctx = TestCtxWrapper::new(
+        tmp.path().join("data"),
+        Some(tmp.path().join("home")),
+        Some(mock.socket_path.clone()),
+    );
+    let app = api_router(Arc::new(ctx));
+
+    let (status, body) = send_json(
+        app,
+        Method::POST,
+        "/containers/system/prune",
+        Some(json!({ "include_volumes": false, "all_unused_images": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let sp: SystemPruneResp = serde_json::from_value(body).unwrap();
+    assert_eq!(sp.containers_deleted, vec!["stopped_1"]);
+    assert_eq!(sp.networks_deleted, vec!["stale_net"]);
+    assert_eq!(sp.errors.len(), 1);
+    assert_eq!(sp.errors[0].phase, "images");
+}
+
+#[tokio::test]
+async fn pull_image_stream_emits_ndjson_progress_and_done_events() {
+    let tmp = TempDir::new().unwrap();
+    let mock = MockDockerServer::start(tmp.path()).await;
+    let ctx = TestCtxWrapper::new(
+        tmp.path().join("data"),
+        Some(tmp.path().join("home")),
+        Some(mock.socket_path.clone()),
+    );
+    let app = api_router(Arc::new(ctx));
+
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/containers/images/pull/stream")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&json!({ "reference": "alpine:3.20" })).unwrap(),
+        ))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let lines: Vec<crate::types::PullProgressEvent> = String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(lines.iter().any(|e| e.phase == "progress"));
+    let done = lines.last().unwrap();
+    assert_eq!(done.phase, "done");
+    assert_eq!(done.digest.as_deref(), Some("sha256:deadbeef"));
+}
+
+/// A pull whose registry goes silent after one progress line must release the
+/// Docker connection as soon as the consumer drops the stream — not when the
+/// next progress line (or the 180 s watchdog) arrives.
+#[tokio::test]
+async fn cancelled_pull_stream_closes_upstream_request_without_waiting_for_next_line() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp = TempDir::new().unwrap();
+    let sock = tmp.path().join("stalled-pull.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf).await;
+        let line = b"{\"status\":\"Pulling fs layer\",\"id\":\"abc\"}\n";
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+            line.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(line).await.unwrap();
+        stream.write_all(b"\r\n").await.unwrap();
+        // Then stay silent; EOF on read == the client dropped the connection.
+        let n = stream.read(&mut buf).await.unwrap_or(0);
+        if n == 0 {
+            let _ = closed_tx.send(());
+        }
+    });
+
+    let client = crate::client::DockerClient::new(sock.clone());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let req = crate::types::PullImageReq {
+        reference: "alpine:3.20".into(),
+        platform: None,
+    };
+    let pull = tokio::spawn(async move { client.pull_image_stream(&req, tx).await });
+    let first = rx.recv().await.expect("first progress event");
+    assert_eq!(first.phase, "progress");
+    drop(rx);
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), closed_rx)
+        .await
+        .expect("upstream connection must close promptly after cancel")
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), pull)
+        .await
+        .expect("pull task must finish promptly after cancel")
+        .unwrap();
+    srv.abort();
 }

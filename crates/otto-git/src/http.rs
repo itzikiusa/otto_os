@@ -292,10 +292,20 @@ async fn invalidate_status_after_write(
         *req.method(),
         axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
     );
-    let id = write.then(|| repo_id_of(req.uri().path())).flatten();
+    let path = req.uri().path();
+    let worktree_only = path.ends_with("/stage")
+        || path.ends_with("/unstage")
+        || path.ends_with("/discard")
+        || path.ends_with("/stage-hunk")
+        || path.ends_with("/conflict/resolve");
+    let id = write.then(|| repo_id_of(path)).flatten();
     let resp = next.run(req).await;
     if let Some(id) = id {
-        crate::status_cache::bump(&id);
+        if worktree_only {
+            crate::status_cache::bump_worktree(&id);
+        } else {
+            crate::status_cache::bump(&id);
+        }
     }
     resp
 }
@@ -465,7 +475,7 @@ async fn provider_ctx_with_account(
     s: &dyn GitCtx,
     user: &AuthUser,
     repo: &Repo,
-) -> Result<(Arc<dyn GitProvider>, RemoteRef, Id)> {
+) -> Result<(Arc<dyn GitProvider>, RemoteRef, GitAccount)> {
     // Origin can change through Otto or an external CLI. The registration
     // snapshot is never authority for a hosted action's destination.
     let refreshed = refresh_remote(s, repo.clone()).await?;
@@ -502,7 +512,7 @@ async fn provider_for_bound_account(
     s: &dyn GitCtx,
     repo: &Repo,
     account: &GitAccount,
-) -> Result<(Arc<dyn GitProvider>, RemoteRef, Id)> {
+) -> Result<(Arc<dyn GitProvider>, RemoteRef, GitAccount)> {
     let kind = repo
         .provider
         .ok_or_else(|| Error::Invalid("repo has no git provider".into()))?;
@@ -527,11 +537,7 @@ async fn provider_for_bound_account(
     // it to api.github.com.
     crate::providers::check_remote_reachable(kind, remote, account.api_base_url.as_deref())?;
     let token = account_token(s, account).await?;
-    Ok((
-        make_provider(account, token),
-        remote_ref,
-        account.id.clone(),
-    ))
+    Ok((make_provider(account, token), remote_ref, account.clone()))
 }
 
 /// Bind an unbound repo to the caller's account for `kind` and persist it.
@@ -1090,15 +1096,14 @@ async fn repo_collaborators(
     let all = match cached {
         Some(list) => list,
         None => {
-            let (provider, remote, account_id) =
-                provider_ctx_with_account(&s, &user, &repo).await?;
+            let (provider, remote, account) = provider_ctx_with_account(&s, &user, &repo).await?;
             // Fetch unfiltered so one provider call serves every keystroke.
             let list = provider.list_collaborators(&remote, "").await?;
             collaborators_cache()
                 .lock()
                 .expect("collaborators cache poisoned")
                 .insert(
-                    collaborators_key(&id, &account_id),
+                    collaborators_key(&id, &account.id),
                     (std::time::Instant::now(), list.clone()),
                 );
             list
@@ -1159,12 +1164,40 @@ async fn remote_repos(
 /// Drop repos whose path no longer exists on disk (failed/aborted clones,
 /// deleted checkouts) so they don't linger in pickers. Rows are kept — a repo
 /// on an unmounted volume reappears when the path does.
+fn repo_path_probe_cache() -> &'static StdMutex<HashMap<String, (std::time::Instant, bool)>> {
+    static C: OnceLock<StdMutex<HashMap<String, (std::time::Instant, bool)>>> = OnceLock::new();
+    C.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+async fn path_exists_cached(path: &str) -> bool {
+    const TTL: std::time::Duration = std::time::Duration::from_secs(5);
+    if let Some((at, ok)) = repo_path_probe_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(path)
+        .copied()
+    {
+        if at.elapsed() < TTL {
+            return ok;
+        }
+    }
+    let ok = tokio::fs::metadata(path).await.is_ok();
+    let mut m = repo_path_probe_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if m.len() >= 512 {
+        m.retain(|_, (at, _)| at.elapsed() < TTL);
+    }
+    m.insert(path.to_string(), (std::time::Instant::now(), ok));
+    ok
+}
+
 async fn retain_on_disk(repos: &mut Vec<Repo>) {
     use futures_util::StreamExt;
     let keep: Vec<Repo> = futures_util::stream::iter(
         repos
             .drain(..)
-            .map(|r| async move { tokio::fs::metadata(&r.path).await.ok().map(|_| r) }),
+            .map(|r| async move { path_exists_cached(&r.path).await.then_some(r) }),
     )
     .buffered(16)
     .filter_map(|opt| async move { opt })
@@ -1178,24 +1211,20 @@ async fn list_all_repos(
     Extension(user): Extension<AuthUser>,
 ) -> ApiResult<Json<Vec<Repo>>> {
     let mut all = s.store().list_all_repos().await?;
+    if !user.0.is_root {
+        // Membership in a workspace implies ≥ Viewer; filter BEFORE statting paths on disk.
+        let visible: std::collections::HashSet<Id> = s
+            .workspaces()
+            .list_for_user(&user.0.id)
+            .await?
+            .into_iter()
+            .map(|(ws, _role)| ws.id)
+            .collect();
+        all.retain(|r| visible.contains(&r.workspace_id));
+    }
     retain_on_disk(&mut all).await;
     all.iter_mut().for_each(fill_forge);
-    if user.0.is_root {
-        return Ok(Json(all));
-    }
-    // Membership in a workspace implies ≥ Viewer; filter to the caller's set.
-    let visible: std::collections::HashSet<Id> = s
-        .workspaces()
-        .list_for_user(&user.0.id)
-        .await?
-        .into_iter()
-        .map(|(ws, _role)| ws.id)
-        .collect();
-    Ok(Json(
-        all.into_iter()
-            .filter(|r| visible.contains(&r.workspace_id))
-            .collect(),
-    ))
+    Ok(Json(all))
 }
 
 async fn list_repos(
@@ -3634,8 +3663,12 @@ async fn pr_diff(
     let rev_owned = rev.to_string();
     let ttl_for = crate::diff_cache::pr_diff_ttl_for;
     let key = format!(
-        "{}\0{}/{}\0{number}\0{account}\0{rev}{}",
+        "{}\0{}\0{}\0{}\0{}\0{}/{}\0{number}\0{rev}{}",
         repo.id,
+        account.provider.as_str(),
+        account.api_base_url.as_deref().unwrap_or(""),
+        account.id,
+        account.token_ref,
         remote.owner,
         remote.repo,
         if ws_applied { "\0ws" } else { "" }
@@ -3673,7 +3706,7 @@ async fn pr_diff(
                         (q.path.clone(), q.old_path.clone(), rev_owned.clone());
                     crate::diff_cache::pr_narrow_flights()
                         .run(&nk, || {
-                            let nk = nk.clone();
+                            let (nk, ttl_key) = (nk.clone(), key.clone());
                             async move {
                                 let got = match path.as_deref().filter(|p| !p.is_empty()) {
                                     Some(p) => {
@@ -3686,7 +3719,8 @@ async fn pr_diff(
                                 // path reads the TTL. Bitbucket, the one forge with
                                 // narrow APIs, answers the TTL without a request.
                                 let Some(mut d) = got else { return Ok(None) };
-                                let ttl = ttl_for(&*provider, &remote, number, &rev).await;
+                                let ttl =
+                                    ttl_for(&*provider, &remote, number, &rev, &ttl_key).await;
                                 Ok(Some({
                                     for f in &mut d.files {
                                         crate::parse::fill_counts(f);
@@ -3717,7 +3751,7 @@ async fn pr_diff(
                     async move {
                         let (d, ttl) = tokio::join!(
                             provider.get_pr_diff(&remote, number),
-                            ttl_for(&*provider, &remote, number, &rev_owned)
+                            ttl_for(&*provider, &remote, number, &rev_owned, &key)
                         );
                         let mut d = d?;
                         for f in &mut d.files {
@@ -3755,26 +3789,37 @@ async fn pr_diff(
             return Ok(json_body(cached_bytes, cache));
         }
     }
-    let size = if opts.path.is_some() || opts.summary {
-        0
+    let path_indices = opts
+        .path
+        .as_deref()
+        .map(|p| crate::pr_ws::pr_diff_path_indices(&diff, p, opts.old_path.as_deref()));
+    let size = if let Some(ref idxs) = path_indices {
+        idxs.iter()
+            .filter_map(|&i| diff.files.get(i))
+            .map(|f| {
+                f.path.len()
+                    + 128
+                    + f.hunks
+                        .iter()
+                        .flat_map(|h| h.lines.iter())
+                        .map(|l| l.content.len() + 48)
+                        .sum::<usize>()
+            })
+            .sum()
+    } else if opts.summary {
+        diff.files.len() * 192
     } else {
         approx_size(&diff)
     };
     let diff_for_work = Arc::clone(&diff);
     let body = crate::local::off_runtime(size, move || {
-        let mut view = if let Some(p) = opts.path.as_deref() {
-            let idxs =
-                crate::pr_ws::pr_diff_path_indices(&diff_for_work, p, opts.old_path.as_deref());
-            let subset = DiffResp {
-                files: idxs
-                    .into_iter()
-                    .map(|i| diff_for_work.files[i].clone())
-                    .collect(),
-                truncated: diff_for_work.truncated,
-                renames_incomplete: diff_for_work.renames_incomplete,
-                ..Default::default()
-            };
-            crate::parse::capped_view(&subset, |_| true, opts.caps.as_ref(), opts.summary)
+        let mut view = if let Some(idxs) = path_indices {
+            crate::parse::capped_view_indices(
+                &diff_for_work,
+                &idxs,
+                opts.caps.as_ref(),
+                opts.summary,
+            )
         } else {
             crate::parse::capped_view(&diff_for_work, |_| true, opts.caps.as_ref(), opts.summary)
         };

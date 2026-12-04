@@ -14,6 +14,8 @@ pub const ROOM_TTL: Duration = Duration::from_secs(8 * 3600);
 pub const INVITE_TTL: Duration = Duration::from_secs(600);
 pub const PENDING_TTL: Duration = Duration::from_secs(120);
 pub const GRACE: Duration = Duration::from_secs(30);
+/// Keep full snapshots comfortably below the client's 1 MiB frame ceiling even
+/// when messages contain heavy JSON escaping (quotes, backslashes, control chars).
 pub type SharedRoom = Arc<Mutex<Room>>;
 #[derive(Default)]
 struct RoomIndex {
@@ -521,10 +523,51 @@ impl Room {
         self.record_event(&event);
         let _ = self.signal.send(Notice::Event { to, event });
     }
-    pub fn snapshot(&self, id: &str) -> Result<RoomSnapshot> {
+    fn visible_members(&self, id: &str) -> Vec<RoomMember> {
+        let mut members: Vec<_> = self
+            .members
+            .values()
+            .filter(|m| {
+                m.valid() && (id == self.host || m.view.admission == RoomAdmission::Admitted)
+            })
+            .map(|m| m.view.clone())
+            .collect();
+        members.sort_by(|a, b| a.id.cmp(&b.id));
+        members
+    }
+
+    /// Lightweight summary projection for the lobby listing (`/rooms`) that avoids
+    /// cloning and serializing chat history, annotations, and presentations.
+    pub fn summary_snapshot(&self, id: &str) -> Result<RoomSnapshot> {
         let member = self.member(id)?;
         let admitted = member.view.admission == RoomAdmission::Admitted;
         Ok(RoomSnapshot {
+            recap: None,
+            room_id: self.id.clone(),
+            member_id: id.into(),
+            admission: member.view.admission,
+            session_id: admitted.then(|| self.session.clone()),
+            session_title: admitted.then(|| self.title.clone()),
+            provider: admitted.then(|| self.provider.clone()),
+            host_member_id: admitted.then(|| self.host.clone()),
+            driver_member_id: admitted.then(|| self.driver.clone()),
+            grant_epoch: admitted.then_some(self.grant_epoch),
+            expires_at: admitted.then(|| self.expires.to_rfc3339()),
+            members: admitted.then(|| self.visible_members(id)),
+            messages: None,
+            presentations: None,
+            annotation_grants: None,
+            annotations: None,
+            annotations_enabled: None,
+            audio_epoch: None,
+            audio_enforced_epoch: None,
+        })
+    }
+
+    pub fn snapshot(&self, id: &str) -> Result<RoomSnapshot> {
+        let member = self.member(id)?;
+        let admitted = member.view.admission == RoomAdmission::Admitted;
+        let snap = RoomSnapshot {
             recap: if admitted {
                 self.recap.as_ref().map(|r| r.view.clone())
             } else {
@@ -540,19 +583,7 @@ impl Room {
             driver_member_id: admitted.then(|| self.driver.clone()),
             grant_epoch: admitted.then_some(self.grant_epoch),
             expires_at: admitted.then(|| self.expires.to_rfc3339()),
-            members: admitted.then(|| {
-                let mut members: Vec<_> = self
-                    .members
-                    .values()
-                    .filter(|m| {
-                        m.valid()
-                            && (id == self.host || m.view.admission == RoomAdmission::Admitted)
-                    })
-                    .map(|m| m.view.clone())
-                    .collect();
-                members.sort_by(|a, b| a.id.cmp(&b.id));
-                members
-            }),
+            members: admitted.then(|| self.visible_members(id)),
             messages: admitted.then(|| self.messages.iter().cloned().collect()),
             presentations: admitted.then(|| self.presentations.clone()),
             annotation_grants: admitted.then(|| self.grants.clone()),
@@ -577,7 +608,8 @@ impl Room {
             annotations_enabled: admitted.then_some(self.annotations_enabled),
             audio_epoch: admitted.then_some(self.audio_epoch),
             audio_enforced_epoch: admitted.then_some(self.audio_enforced_epoch),
-        })
+        };
+        Ok(snap)
     }
     pub fn stop_source(&mut self, id: &str) {
         if let Some(presentation) = self.presentations.iter().find(|p| p.id == id).cloned() {

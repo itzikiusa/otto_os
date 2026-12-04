@@ -14,7 +14,7 @@ use crate::{cancel_signal::CancelSignal, state::ServerCtx};
 use otto_state::WorkflowsRepo;
 pub use otto_workflows::triggers::schedule::{is_due, is_due_armed, is_due_since};
 #[cfg(test)]
-use serde_json::{json, Value};
+use serde_json::json;
 
 const SCAN: Duration = Duration::from_secs(60);
 const MIN_WAIT: Duration = Duration::from_secs(5);
@@ -80,18 +80,6 @@ async fn next_sleep(ctx: &ServerCtx) -> Duration {
 
 async fn tick(ctx: &ServerCtx, cancel: &CancelSignal) -> otto_core::Result<()> {
     otto_workflows::triggers::schedule::tick(ctx, &|| cancel.is_cancelled()).await
-}
-
-#[cfg(test)]
-async fn admit_schedule_run(
-    ctx: &ServerCtx,
-    trigger: &otto_state::WorkflowTrigger,
-    workspace_id: &otto_core::Id,
-    input: &Value,
-    now: DateTime<Utc>,
-) -> otto_core::Result<Option<otto_core::workflows::WorkflowRun>> {
-    otto_workflows::triggers::schedule::admit_schedule_run(ctx, trigger, workspace_id, input, now)
-        .await
 }
 
 pub fn spawn_workflow_event_trigger_listener(ctx: ServerCtx) -> Arc<AtomicBool> {

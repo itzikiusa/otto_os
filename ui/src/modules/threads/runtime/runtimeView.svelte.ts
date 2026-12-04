@@ -9,7 +9,9 @@
 // daemon's ring no longer covers it). Live events that land while a replay
 // is in flight are held and folded after it.
 
+import { SvelteMap } from 'svelte/reactivity';
 import { api } from '../../../lib/api/client';
+const isAborted = (e: unknown): boolean => Boolean(e && typeof e === 'object' && (e as { name?: unknown }).name === 'AbortError');
 import { perfCount } from '../../../lib/perfCount';
 import { inLane } from '../../../lib/api/lane';
 import { appLive, onLive } from '../../../lib/live';
@@ -24,12 +26,18 @@ import type {
 } from '../../../lib/api/types';
 import {
   applyEvents,
+  applyOverlayEvents,
   applyReplay,
   emptyProjection,
+  estimateProjectionBytes,
+  isCoalesceableStreamEvent,
+  isStreamingMessageOverlay,
   mergeHistoryPage,
   replaceHydratedItem,
+  trimProjectionToTail,
   type RuntimeProjection,
 } from './projection';
+import { evictSharedAgentTasks } from './agentTasks';
 import { runtimeThreads } from './runtimeThreads.svelte';
 import { runtimeDrafts } from '../../../lib/stores/runtimeDrafts.svelte';
 
@@ -46,33 +54,10 @@ export const MAX_PARKED_PROJECTION_BYTES = 24 * 1024 * 1024;
 const HEAVY_PARKED_CAP = 5;
 const HEAVY_PARKED_THRESHOLD_BYTES = 256 * 1024;
 
-function estimateProjectionBytes(p: RuntimeProjection): number {
-  let bytes = 512 + (p.turns?.length ?? 0) * 128 + (p.requests?.length ?? 0) * 192 + (p.plans?.length ?? 0) * 256;
-  const items = p.items ?? [];
-  for (let i = 0; i < items.length; i++) {
-    const it = items[i] as unknown as Record<string, unknown>;
-    if (!it) continue;
-    bytes += 160;
-    if (typeof it.text === 'string') bytes += it.text.length * 2;
-    if (typeof it.output === 'string') bytes += it.output.length * 2;
-    if (typeof it.diff_str === 'string') bytes += it.diff_str.length * 2;
-    if (typeof it.input === 'string') bytes += it.input.length * 2;
-    if (typeof it.error === 'string') bytes += it.error.length * 2;
-    if (typeof it.prompt === 'string') bytes += it.prompt.length * 2;
-  }
-  if (p.output) {
-    for (const out of Object.values(p.output)) {
-      if (typeof out === 'string') bytes += out.length * 2;
-    }
-  }
-  return bytes;
-}
-
 function defaultTailTurns(): number {
-  if (typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth > 0 && window.innerWidth < 768) {
-    return MOBILE_TAIL_TURNS;
-  }
-  return TAIL_TURNS;
+  return typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth > 0 && window.innerWidth < 768
+    ? MOBILE_TAIL_TURNS
+    : TAIL_TURNS;
 }
 
 const RETRY_STEPS_MS = [1_500, 3_000, 6_000, 15_000] as const;
@@ -82,22 +67,9 @@ const IDLE_LIVENESS_MS = 15_000;
 const CONNECTED_IDLE_LIVENESS_MS = 90_000;
 const LIVE_WS_FRESH_MS = 2_500;
 const STREAM_BATCH_MS = 32;
-/** Catch-up when the daemon announced a sequence its events endpoint does not
- *  deliver (a dropped event, a restart mid-turn): back off 250 ms doubling to
- *  4 s while no progress is made, then give up on events and reload one
- *  snapshot, whose sequence is taken as the truth. */
 const CHASE_BASE_MS = 250;
 const CHASE_MAX_MS = 4_000;
 export const CHASE_MAX_ATTEMPTS = 5;
-
-function isCoalesceableStreamEvent(ev: RuntimeEvent): boolean {
-  if (ev.type === 'command_output.delta') return true;
-  if (ev.type === 'turn_item.updated') {
-    const it = ev.turn_item;
-    return Boolean(('streaming' in it && it.streaming) || it.status === 'running');
-  }
-  return false;
-}
 
 interface View {
   refs: number;
@@ -125,6 +97,12 @@ interface View {
   /** The next replay asks for a snapshot (`after_sequence=0`). */
   forceSnapshot: boolean;
   openSpan: Measurement | null;
+  /** Per-view cancellation scope: aborted when the last consumer releases. */
+  abortCtrl: AbortController;
+  /** Latest buffered in-place streaming overlay event per item id (older full-text
+   *  revisions of the same item are superseded), not yet folded into `p.items`. */
+  overlayEvents: Map<string, RuntimeEvent>;
+  overlaySeq: number;
 }
 
 class ProjectionBox {
@@ -185,6 +163,9 @@ export class RuntimeViews {
    *  reads THAT thread, and no deep proxy wraps every item a reader touches
    *  (projections are replaced, never mutated in place — projection.ts). */
   projections: Record<string, RuntimeProjection> = projectionRecord();
+  /** Keyed live streaming overlay (`sessionId -> itemId -> TurnItem`) so prose
+   *  deltas update the single streaming row without copying `p.items`. */
+  liveItems = new SvelteMap<string, Record<string, TurnItem>>();
   /** A failed first load of an open thread, by session id. */
   loadError = $state<Record<string, string>>({});
   /** Threads that answered 404 (deleted) or 403 (not readable by this person), by session id. */
@@ -255,7 +236,19 @@ export class RuntimeViews {
     }
     this.scrollTops.delete(id);
     this.scrollAtBottom.delete(id);
-    if (!this.views.has(id)) delete this.projections[id];
+    if (!this.views.has(id)) {
+      delete this.projections[id];
+      evictSharedAgentTasks(id);
+    }
+  }
+
+  /** Trim loaded older pages when returning to the live tail so long-lived views stay bounded. */
+  trimHistoryToLiveTail(id: string): void {
+    const p = this.projections[id];
+    const keep = defaultTailTurns() * 2;
+    if (!p || p.turns.length <= keep) return;
+    const trimmed = trimProjectionToTail(p, keep);
+    if (trimmed !== p) this.projections[id] = trimmed;
   }
 
   /** Optional hook from runtimeThreads so active/background-waiting sessions
@@ -308,6 +301,9 @@ export class RuntimeViews {
         chaseTimer: null,
         forceSnapshot: false,
         openSpan: opts?.measure ? startMeasurement('ui.thread.open', 'threads') : null,
+        abortCtrl: new AbortController(),
+        overlayEvents: new Map(),
+        overlaySeq: cached ? cached.projection.lastSequence : (this.projections[id]?.lastSequence ?? 0),
       });
       void this.replay(id, false);
     }
@@ -315,6 +311,8 @@ export class RuntimeViews {
       releaseDraft();
       const v = this.views.get(id);
       if (!v || --v.refs > 0) return;
+      this.flushLiveOverlay(id, v);
+      v.abortCtrl.abort();
       if (v.openSpan) {
         v.openSpan.finish('canceled');
         v.openSpan = null;
@@ -333,11 +331,10 @@ export class RuntimeViews {
         }
         const bytes = estimateProjectionBytes(proj);
         if (bytes > MAX_PARKED_PROJECTION_BYTES) {
-          // A single projection larger than the entire parked ceiling is never
-          // parked off-screen: drop it immediately so 50+ MiB threads don't pin RAM.
           this.scrollTops.delete(id);
           this.scrollAtBottom.delete(id);
           delete this.projections[id];
+          evictSharedAgentTasks(id);
         } else {
           this.parked.set(id, {
             projection: proj,
@@ -358,6 +355,7 @@ export class RuntimeViews {
             this.parked.delete(oldest);
             if (!this.views.has(oldest)) {
               delete this.projections[oldest];
+              evictSharedAgentTasks(oldest);
               this.scrollTops.delete(oldest);
               this.scrollAtBottom.delete(oldest);
             }
@@ -370,6 +368,7 @@ export class RuntimeViews {
         this.scrollTops.delete(id);
         this.scrollAtBottom.delete(id);
         delete this.projections[id];
+        evictSharedAgentTasks(id);
       }
       if (this.loadError[id]) {
         const { [id]: _err, ...errs } = this.loadError;
@@ -417,56 +416,59 @@ export class RuntimeViews {
   }
 
   private startListeners(): void {
-    const offEvent = onLive(['agent_runtime_event'], (ev) => this.onEvent(ev.event as RuntimeEvent));
-    const offResync = appLive.onResync(() => this.replayAll(true));
-    // Catch events emitted before initial `/ws/events` `onopen` (when `reconnected === false`).
-    const offConn = appLive.onConnection((up) => {
-      if (up) this.replayAll(true);
-    });
-    const onVisible = () => {
-      if (typeof document === 'undefined' || !document.hidden) this.replayAll(true);
+    let wakeTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleSoftWake = () => {
+      if (wakeTimer !== null) return;
+      wakeTimer = setTimeout(() => {
+        wakeTimer = null;
+        this.replayWake(false);
+      }, 120);
     };
+    const triggerReconnect = () => {
+      if (wakeTimer !== null) { clearTimeout(wakeTimer); wakeTimer = null; }
+      this.replayWake(true);
+    };
+    const offEvent = onLive(['agent_runtime_event'], (ev) => this.onEvent(ev.event as RuntimeEvent));
+    const offResync = appLive.onResync(triggerReconnect);
+    const offConn = appLive.onConnection((up) => { if (up) triggerReconnect(); });
+    const onVisible = () => { if (typeof document === 'undefined' || !document.hidden) scheduleSoftWake(); };
     let lastInputWakeAt = 0;
-    const onWake = () => this.replayAll(true);
+    const onFocus = () => scheduleSoftWake();
+    const onOnline = () => triggerReconnect();
     const onInputWake = () => {
       if (appLive.connected?.()) return;
       const now = Date.now();
       if (now - lastInputWakeAt < ACTIVE_LIVENESS_MS) return;
       lastInputWakeAt = now;
       for (const [id, view] of this.views.entries()) {
-        if (!view.held && !view.failures && now - view.lastLiveAt >= ACTIVE_LIVENESS_MS) {
-          void this.replay(id, true);
-        }
+        if (!view.held && !view.failures && now - view.lastLiveAt >= ACTIVE_LIVENESS_MS) void this.replay(id, true);
       }
     };
     if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible);
     if (typeof window !== 'undefined') {
-      window.addEventListener('focus', onWake);
-      window.addEventListener('online', onWake);
+      window.addEventListener('focus', onFocus);
+      window.addEventListener('online', onOnline);
       window.addEventListener('pointerdown', onInputWake, { passive: true });
     }
-    const liveness = pollWhileVisible(() => this.livenessTick(), {
-      ms: ACTIVE_LIVENESS_MS,
-      immediate: false,
-      jitter: 0,
-      lane: 'bg',
-    });
+    const liveness = pollWhileVisible(() => this.livenessTick(), { ms: ACTIVE_LIVENESS_MS, immediate: false, jitter: 0, lane: 'bg' });
     this.stopLive = () => {
-      offEvent();
-      offResync();
-      offConn();
-      liveness.stop();
+      if (wakeTimer !== null) { clearTimeout(wakeTimer); wakeTimer = null; }
+      offEvent(); offResync(); offConn(); liveness.stop();
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
       if (typeof window !== 'undefined') {
-        window.removeEventListener('focus', onWake);
-        window.removeEventListener('online', onWake);
+        window.removeEventListener('focus', onFocus);
+        window.removeEventListener('online', onOnline);
         window.removeEventListener('pointerdown', onInputWake);
       }
     };
   }
 
-  private replayAll(bg: boolean): void {
-    for (const id of this.views.keys()) void this.replay(id, bg);
+  private replayWake(force: boolean): void {
+    const now = Date.now(), connected = Boolean(appLive.connected?.());
+    for (const [id, view] of this.views.entries()) {
+      if (!force && connected && view.failures === 0 && !view.dirty && now - view.lastLiveAt < LIVE_WS_FRESH_MS) continue;
+      void this.replay(id, true);
+    }
   }
 
   private isViewActive(id: string): boolean {
@@ -499,22 +501,54 @@ export class RuntimeViews {
     }
   }
 
-  private flushPendingLive(id: string, view: View): void {
-    if (view.liveFlushTimer) {
-      clearTimeout(view.liveFlushTimer);
-      view.liveFlushTimer = null;
+  private flushLiveOverlay(id: string, view: View): void {
+    if (view.overlayEvents.size === 0) return;
+    const evs = [...view.overlayEvents.values()];
+    view.overlayEvents.clear();
+    const prev = this.projections[id];
+    if (prev) {
+      const projection = applyOverlayEvents(prev, evs, view.overlaySeq);
+      if (projection !== prev) this.projections[id] = projection;
     }
-    if (view.pendingLive.length === 0) return;
-    const batch = view.pendingLive.splice(0, view.pendingLive.length);
-    if (view.held) {
-      view.held.push(...batch);
+    this.liveItems.delete(id);
+  }
+
+  private applyOverlayOrBatch(id: string, view: View, batch: RuntimeEvent[]): void {
+    const prev = this.projections[id];
+    let seqFloor = Math.max(prev?.lastSequence ?? 0, view.overlaySeq);
+    if (prev && batch.every((ev) => {
+      if (isStreamingMessageOverlay(prev, ev, seqFloor)) { seqFloor = ev.sequence; return true; }
+      return false;
+    })) {
+      // Only the streaming items live in this per-thread record (it is dropped on
+      // flush), so the copy is tiny; the outer map re-notifies just this thread.
+      const nextMap = { ...this.liveItems.get(id) };
+      for (const ev of batch) {
+        if (ev.type === 'turn_item.updated') {
+          nextMap[ev.turn_item.id] = ev.turn_item;
+          view.overlayEvents.set(ev.turn_item.id, ev);
+          view.overlaySeq = ev.sequence;
+        }
+      }
+      this.liveItems.set(id, nextMap);
+      view.lastLiveFlushAt = Date.now();
       return;
     }
-    const prev = this.projections[id];
-    const { projection, gap } = applyEvents(prev ?? emptyProjection(), batch);
+    this.flushLiveOverlay(id, view);
+    const cur = this.projections[id];
+    const { projection, gap } = applyEvents(cur ?? emptyProjection(), batch);
+    view.overlaySeq = projection.lastSequence;
     view.lastLiveFlushAt = Date.now();
-    if (!prev || projection !== prev) this.projections[id] = projection;
+    if (!cur || projection !== cur) this.projections[id] = projection;
     if (gap) void this.replay(id, true);
+  }
+
+  private flushPendingLive(id: string, view: View): void {
+    if (view.liveFlushTimer) { clearTimeout(view.liveFlushTimer); view.liveFlushTimer = null; }
+    if (view.pendingLive.length === 0) { this.flushLiveOverlay(id, view); return; }
+    const batch = view.pendingLive.splice(0, view.pendingLive.length);
+    if (view.held) { this.flushLiveOverlay(id, view); view.held.push(...batch); return; }
+    this.applyOverlayOrBatch(id, view, batch);
   }
 
   private onEvent(ev: RuntimeEvent): void {
@@ -524,17 +558,10 @@ export class RuntimeViews {
     view.lastLiveAt = now;
     view.lastWsEventAt = now;
     if (ev.sequence > view.knownSequence) view.knownSequence = ev.sequence;
-    if (view.held) {
-      view.held.push(ev);
-      return;
-    }
+    if (view.held) { view.held.push(ev); return; }
     if (typeof requestAnimationFrame === 'function' && isCoalesceableStreamEvent(ev)) {
       if (view.pendingLive.length === 0 && now - view.lastLiveFlushAt >= STREAM_BATCH_MS) {
-        const prev = this.projections[ev.session_id];
-        const { projection, gap } = applyEvents(prev ?? emptyProjection(), [ev]);
-        view.lastLiveFlushAt = now;
-        if (!prev || projection !== prev) this.projections[ev.session_id] = projection;
-        if (gap) void this.replay(ev.session_id, true);
+        this.applyOverlayOrBatch(ev.session_id, view, [ev]);
         return;
       }
       view.pendingLive.push(ev);
@@ -548,11 +575,7 @@ export class RuntimeViews {
       return;
     }
     this.flushPendingLive(ev.session_id, view);
-    const prev = this.projections[ev.session_id];
-    const { projection, gap } = applyEvents(prev ?? emptyProjection(), [ev]);
-    view.lastLiveFlushAt = now;
-    if (!prev || projection !== prev) this.projections[ev.session_id] = projection;
-    if (gap) void this.replay(ev.session_id, true);
+    this.applyOverlayOrBatch(ev.session_id, view, [ev]);
   }
 
   private scheduleRetry(id: string, view: View): void {
@@ -601,12 +624,14 @@ export class RuntimeViews {
     view.forceSnapshot = false;
     const after = snapshotReload ? 0 : applied;
     const path = `/runtime-sessions/${id}/events?after_sequence=${after}&tail_turns=${defaultTailTurns()}&max_lines=${TAIL_MAX_LINES}&compact=true`;
+    const signal = view.abortCtrl.signal;
     try {
-      const replay = await (bg ? inLane('bg', () => api.get<RuntimeReplay>(path)) : api.get<RuntimeReplay>(path));
+      const replay = await (bg ? inLane('bg', () => api.get<RuntimeReplay>(path, signal)) : api.get<RuntimeReplay>(path, signal));
       if (this.views.get(id) !== view) return;
       const prev = this.projections[id];
       const base = applyReplay(prev ?? emptyProjection(), replay);
       const { projection, gap } = applyEvents(base, view.held);
+      view.overlaySeq = projection.lastSequence;
       if (!prev || projection !== prev) this.projections[id] = projection;
       if (view.openSpan) {
         const span = view.openSpan;
@@ -643,7 +668,7 @@ export class RuntimeViews {
       if (again || (behind && view.chase === 0 && projection.lastSequence > applied)) void this.replay(id, true);
       else if (behind) this.scheduleChase(id, view);
     } catch (e) {
-      if (this.views.get(id) !== view) return;
+      if (this.views.get(id) !== view || isAborted(e)) return;
       const held = view.held ?? [];
       view.held = null;
       view.dirty = false;
@@ -683,14 +708,14 @@ export class RuntimeViews {
     this.loadingOlder = { ...this.loadingOlder, [id]: true };
     const path = `/runtime-sessions/${id}/events?before_turn_ordinal=${cur.oldestTurnOrdinal}&limit_turns=${limitTurns}&max_lines=${TAIL_MAX_LINES}&compact=true`;
     try {
-      const replay = await api.get<RuntimeReplay>(path);
+      const replay = await api.get<RuntimeReplay>(path, view?.abortCtrl.signal);
       if (!this.views.has(id) || replay.kind !== 'snapshot') return false;
       const latest = this.projections[id];
       if (!latest) return false;
       this.projections[id] = mergeHistoryPage(latest, replay.snapshot);
       return true;
     } catch (e) {
-      if (this.views.has(id)) {
+      if (this.views.has(id) && !isAborted(e)) {
         this.olderError = { ...this.olderError, [id]: loadErrorText(e) };
       }
       return false;
@@ -714,8 +739,9 @@ export class RuntimeViews {
       this.itemError = restErr;
     }
     this.loadingItem = { ...this.loadingItem, [key]: true };
+    const signal = this.views.get(id)?.abortCtrl.signal;
     const req = api
-      .get<RuntimeTurnItemDetailResponse>(`/runtime-sessions/${id}/items/${encodeURIComponent(itemId)}`)
+      .get<RuntimeTurnItemDetailResponse>(`/runtime-sessions/${id}/items/${encodeURIComponent(itemId)}`, signal)
       .then((res) => {
         const item =
           res && typeof res === 'object' && 'item' in res
@@ -728,7 +754,7 @@ export class RuntimeViews {
         return item;
       })
       .catch((e) => {
-        if (this.views.has(id)) {
+        if (this.views.has(id) && !isAborted(e)) {
           this.itemError = { ...this.itemError, [key]: loadErrorText(e) };
         }
         return null;

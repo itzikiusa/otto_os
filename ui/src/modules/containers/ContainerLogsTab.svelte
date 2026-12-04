@@ -15,6 +15,10 @@
   import { plural } from '../../lib/plural';
   import type { ContainerLogLine } from '../../lib/api/types/containers';
   import {
+    MAX_RETAINED_LOG_BYTES,
+    MAX_RETAINED_LOG_LINES,
+    clampLogLineText,
+    enforceLogRetentionBudget,
     extractIncrementalLogLines,
     formatLogsForCopy,
     lastLogSinceSeconds,
@@ -23,8 +27,6 @@
 
   interface IndexedLogLine extends ContainerLogLine {
     id: number;
-    lowerText: string;
-    lowerTs: string;
     gap?: boolean;
   }
 
@@ -36,7 +38,6 @@
   let { containerId, containerName, running = false }: Props = $props();
 
   const TAILS = [100, 200, 500, 1000, 5000] as const;
-  const MAX_RETAINED_LINES = 5000;
 
   let tail = $state<number>(200);
   let timestamps = $state(true);
@@ -47,6 +48,9 @@
   let debouncedFind = $state('');
   let lines = $state.raw<IndexedLogLine[]>([]);
   let truncated = $state(false);
+  let byteTrimmed = $state(false);
+  let lastKnownSince = $state<number | null>(null);
+  let boundaryUnknown = $state(false);
   let gapCount = $state(0);
   let loading = $state(false);
   let error = $state<string | null>(null);
@@ -80,17 +84,21 @@
       if (l.gap) return !q;
       if (streamFilter !== 'all' && l.stream !== streamFilter) return false;
       if (!q) return true;
-      return l.lowerText.includes(q) || l.lowerTs.includes(q);
+      return l.text.toLowerCase().includes(q) || (l.timestamp?.toLowerCase().includes(q) ?? false);
     });
   });
 
   function indexLines(raw: readonly ContainerLogLine[]): IndexedLogLine[] {
-    return raw.map((line) => ({
-      ...line,
-      id: nextLineId++,
-      lowerText: line.text.toLowerCase(),
-      lowerTs: line.timestamp ? line.timestamp.toLowerCase() : '',
-    }));
+    return raw.map((line) => {
+      const clamped = clampLogLineText(line.text);
+      if (clamped.clamped) byteTrimmed = true;
+      return {
+        stream: line.stream,
+        timestamp: line.timestamp,
+        text: clamped.text,
+        id: nextLineId++,
+      };
+    });
   }
 
   function makeGapLine(): IndexedLogLine {
@@ -99,8 +107,6 @@
       id: nextLineId++,
       stream: 'tty',
       text,
-      lowerText: text.toLowerCase(),
-      lowerTs: '',
       gap: true,
     };
   }
@@ -125,7 +131,9 @@
     if (!isBg && ac) activeAbort = ac;
     const signal = opts.signal ?? ac?.signal;
     const seq = ++loadSeq;
-    const sinceSec = isBg ? lastLogSinceSeconds(lines) : null;
+    // Advance Follow only against a confirmed response boundary; if the prior
+    // response hit a hard read ceiling without EOF, re-read the tail window.
+    const sinceSec = isBg && !boundaryUnknown ? (lastKnownSince ?? lastLogSinceSeconds(lines)) : null;
     if (!isBg) {
       loading = lines.length === 0;
       error = null;
@@ -140,8 +148,15 @@
         signal,
       );
       if (seq !== loadSeq || signal?.aborted || containerId !== targetId) return true;
+      const unknownBoundary = Boolean(resp.boundary_unknown);
+      boundaryUnknown = unknownBoundary;
+      if (!unknownBoundary) {
+        const nextCursor = resp.next_since ?? lastLogSinceSeconds(resp.lines);
+        if (nextCursor !== null) lastKnownSince = nextCursor;
+      }
       const shouldPin = pinnedToBottom;
       let appended = false;
+      const lineCap = Math.max(tail, MAX_RETAINED_LOG_LINES);
       if (sinceSec !== null) {
         const delta = extractIncrementalLogLines(lines, resp.lines, sinceSec, tail, resp.truncated);
         if (delta.gap || delta.added.length > 0) {
@@ -155,13 +170,17 @@
           if (delta.added.length > 0) {
             next.push(...indexLines(delta.added));
           }
-          const cap = Math.max(tail, MAX_RETAINED_LINES);
-          lines = next.length > cap ? next.slice(next.length - cap) : next;
+          const bounded = enforceLogRetentionBudget(next, lineCap, MAX_RETAINED_LOG_BYTES);
+          lines = bounded.lines;
+          if (bounded.trimmedByBytes) byteTrimmed = true;
           appended = true;
         }
         truncated = truncated || resp.truncated;
       } else {
-        lines = indexLines(resp.lines);
+        byteTrimmed = false;
+        const bounded = enforceLogRetentionBudget(indexLines(resp.lines), lineCap, MAX_RETAINED_LOG_BYTES);
+        lines = bounded.lines;
+        if (bounded.trimmedByBytes) byteTrimmed = true;
         truncated = resp.truncated;
         gapCount = 0;
         appended = resp.lines.length > 0;
@@ -199,6 +218,9 @@
       loadSeq += 1;
       lines = [];
       truncated = false;
+      byteTrimmed = false;
+      lastKnownSince = null;
+      boundaryUnknown = false;
       gapCount = 0;
       error = null;
       staleError = null;
@@ -466,8 +488,10 @@
       <span class="ct-logs-trunc" data-testid="ct-logs-gap-badge">
         {gapCount === 1 ? 'Lines skipped during burst' : `${gapCount} bursts skipped lines`}
       </span>
+    {:else if byteTrimmed}
+      <span class="ct-logs-trunc">Retained logs trimmed to memory budget</span>
     {:else if truncated}
-      <span class="ct-logs-trunc">Output capped to response limit</span>
+      <span class="ct-logs-trunc">Showing newest output within response limit</span>
     {/if}
     {#if !pinnedToBottom && visibleLines.length > 0}
       <button type="button" class="btn small ghost ct-logs-jump" onclick={jumpToBottom}>

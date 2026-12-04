@@ -83,7 +83,7 @@ impl fmt::Debug for IdeCollabEditReq {
             .field("peer_id", &self.peer_id)
             .field("peer_secret", &"[REDACTED]")
             .field("path", &self.path)
-            .field("content_len", &self.content.len())
+            .field("content_len", &self.content.as_ref().map(String::len))
             .field("base_version", &self.base_version)
             .field("save", &self.save)
             .finish()

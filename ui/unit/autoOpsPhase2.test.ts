@@ -63,7 +63,7 @@ test('E-15: agentCapabilityChips surfaces Read-only/Autonomous, Slack-as-me, Bro
   const chips = agentCapabilityChips({ browser: true, enabled: true }, autonomy, roSchedules);
   assert.deepEqual(
     chips.map((c) => c.label),
-    ['Read-only', 'Slack-as-me', 'Browser', '2 rules'],
+    ['Routines read-only', 'Slack-as-me', 'Browser', '2 rules'],
   );
   assert.equal(chips.find((c) => c.id === 'slack-as-me')?.tone, 'warning');
 
@@ -74,6 +74,9 @@ test('E-15: agentCapabilityChips surfaces Read-only/Autonomous, Slack-as-me, Bro
   );
   assert.equal(autoChips[0].label, 'Autonomous · 4/day');
   assert.equal(autoChips[0].tone, 'accent');
+  // A paused agent's budget isn't active.
+  const paused = agentCapabilityChips({ browser: false, enabled: false }, { ...autonomy, proactive: { enabled: true, runs_per_day: 4, max_minutes: 15 } }, []);
+  assert.equal(paused[0].label, 'Autonomous · paused');
 });
 
 test('E-17: normalizePolicyTrace preserves server trace steps and falls back cleanly when omitted', () => {

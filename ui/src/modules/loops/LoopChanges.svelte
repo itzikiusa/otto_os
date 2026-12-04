@@ -1,29 +1,3 @@
-<script lang="ts" module>
-  interface GoalLoopDiffResp {
-    loop_id: string;
-    available: boolean;
-    branch: string | null;
-    stat: string;
-    patch: string;
-    truncated: boolean;
-    untracked: string[];
-  }
-
-  // Per-loop diff cache so toggling "Changes so far" or revisiting a loop
-  // avoids re-running `git diff` unless Refresh is clicked (Codex UX #140).
-  const diffCache = new Map<string, GoalLoopDiffResp>();
-  const DIFF_CACHE_MAX = 24;
-  function cacheDiff(id: string, resp: GoalLoopDiffResp): void {
-    diffCache.delete(id);
-    diffCache.set(id, resp);
-    while (diffCache.size > DIFF_CACHE_MAX) {
-      const oldest = diffCache.keys().next().value;
-      if (oldest === undefined) break;
-      diffCache.delete(oldest);
-    }
-  }
-</script>
-
 <script lang="ts">
   // An older goal loop's kept work: "Changes so far", the diff of its retained
   // worktree (GET /goal-loops/{id}/diff), read-only.
@@ -33,46 +7,42 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
 
+  interface GoalLoopDiffResp {
+    loop_id: string;
+    available: boolean;
+    branch: string | null;
+    stat: string;
+    patch: string;
+    truncated: boolean;
+    untracked: string[];
+  }
+  /** The server lists at most this many untracked files. */
+  const UNTRACKED_CAP = 500;
+
+  // The page is keyed per loop, so this component is too.
   let { loopId }: { loopId: string } = $props();
 
   // ---- Worktree diff ("Changes so far") ----
+  // Fetched on the first open and kept while the page is open (Refresh re-reads);
+  // gone when the page unmounts.
   let diffOpen = $state(false);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
-  let diffData = $state<GoalLoopDiffResp | null>(null);
+  let diffData = $state.raw<GoalLoopDiffResp | null>(null);
   let diffSeq = 0;
 
-  $effect(() => {
-    const id = loopId;
-    diffData = diffCache.get(id) ?? null;
-    diffError = null;
-    diffLoading = false;
-    diffSeq++;
-  });
-
   async function loadDiff(force = false): Promise<void> {
-    const id = loopId;
-    if (!force) {
-      const cached = diffCache.get(id);
-      if (cached) {
-        diffData = cached;
-        diffError = null;
-        return;
-      }
-    }
+    if (diffData && !force) return;
     const seq = ++diffSeq;
     diffLoading = true;
     diffError = null;
     try {
-      const resp = await api.get<GoalLoopDiffResp>(`/goal-loops/${encodeURIComponent(id)}/diff`);
-      if (seq !== diffSeq || loopId !== id) return;
-      cacheDiff(id, resp);
-      diffData = resp;
+      const resp = await api.get<GoalLoopDiffResp>(`/goal-loops/${encodeURIComponent(loopId)}/diff`);
+      if (seq === diffSeq) diffData = resp;
     } catch (e) {
-      if (seq !== diffSeq || loopId !== id) return;
-      diffError = loadErrorText(e);
+      if (seq === diffSeq) diffError = loadErrorText(e);
     } finally {
-      if (seq === diffSeq && loopId === id) diffLoading = false;
+      if (seq === diffSeq) diffLoading = false;
     }
   }
 
@@ -138,7 +108,8 @@
                 <pre class="diff-stat" dir="ltr">{diffData.stat.trim()}</pre>
               {/if}
               {#if diffData.untracked.length > 0}
-                <p class="dim small-note">Untracked files: <span class="mono">{diffData.untracked.join(', ')}</span></p>
+                <p class="dim small-note">{diffData.untracked.length >= UNTRACKED_CAP ? `The first ${UNTRACKED_CAP} untracked files` : `Untracked files (${diffData.untracked.length})`}</p>
+                <ul class="untracked mono" dir="ltr">{#each diffData.untracked as f (f)}<li>{f}</li>{/each}</ul>
               {/if}
               {#if diffData.truncated}
                 <p class="warn-note"><Icon name="warning" size={12} /> Diff output was truncated to keep the view responsive.</p>
@@ -193,6 +164,14 @@
   .grow { flex: 1; }
   .mono { font-family: var(--font-mono); }
   .empty-diff, .small-note { margin: 2px 0; }
+  .untracked {
+    margin: 0;
+    padding-inline-start: 18px;
+    max-block-size: 160px;
+    overflow-y: auto;
+    font-size: var(--fs-xs);
+    overflow-wrap: anywhere;
+  }
   .warn-note {
     display: flex;
     align-items: center;

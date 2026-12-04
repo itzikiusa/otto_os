@@ -3,11 +3,14 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
+use bytes::Bytes;
+use futures_util::stream;
 use otto_core::api::Problem;
 use otto_core::auth::AuthUser;
 use otto_core::domain::{Session, WorkspaceRole};
@@ -21,8 +24,8 @@ use crate::types::{
     ContainerActionResp, ContainerDetail, ContainerExecReq, ContainerLogsResp, ContainerStatsResp,
     ContainersContextsResp, ContainersListResp, ContainersStatusResp, ImageInspectResp,
     ImagesListResp, InstallRuntimeReq, NetworksListResp, PruneResp, PullImageReq, PullImageResp,
-    RunContainerReq, RunContainerResp, RuntimeStatusResp, SelectContextReq, StackActionResp,
-    SystemPruneReq, SystemPruneResp, VolumesListResp,
+    RevealSecretReq, RunContainerReq, RunContainerResp, RuntimeStatusResp, SelectContextReq,
+    StackActionResp, SystemPruneReq, SystemPruneResp, VolumesListResp,
 };
 use crate::ContainersCtx;
 
@@ -154,6 +157,7 @@ pub fn api_router(ctx: Arc<dyn ContainersCtx>) -> Router {
         .route("/containers/stacks/{project}/restart", post(restart_stack))
         .route("/containers/images", get(list_images))
         .route("/containers/images/pull", post(pull_image))
+        .route("/containers/images/pull/stream", post(pull_image_stream))
         .route("/containers/images/prune", post(prune_images))
         .route(
             "/containers/images/{id}",
@@ -283,9 +287,26 @@ async fn inspect_container(
     .await
 }
 
+/// A supplied-but-blank reveal key is a client bug, not "reveal everything":
+/// only an absent key means reveal-all (backwards-compatible body-less call).
+fn parse_reveal_key(key: Option<String>) -> Result<Option<String>> {
+    match key {
+        None => Ok(None),
+        Some(k) => {
+            let k = k.trim();
+            if k.is_empty() {
+                Err(Error::Invalid("secret key cannot be blank".into()))
+            } else {
+                Ok(Some(k.to_string()))
+            }
+        }
+    }
+}
+
 async fn reveal_container_secrets(
     State(ctx): State<Arc<dyn ContainersCtx>>,
     AxumPath(id): AxumPath<String>,
+    body: Option<Json<RevealSecretReq>>,
 ) -> ApiResult<Json<ContainerDetail>> {
     if otto_core::auth::request_is_agent() {
         return Err(Error::Forbidden(
@@ -294,10 +315,16 @@ async fn reveal_container_secrets(
         )
         .into());
     }
-    with_client(
-        &ctx,
-        |c| async move { c.inspect_container(&id, true).await },
-    )
+    let key = parse_reveal_key(body.and_then(|Json(req)| req.key))?;
+    with_client(&ctx, |c| async move {
+        match key {
+            Some(ref k) => {
+                c.inspect_container_with_secret_key(&id, false, Some(k))
+                    .await
+            }
+            None => c.inspect_container(&id, true).await,
+        }
+    })
     .await
 }
 
@@ -596,6 +623,30 @@ async fn pull_image(
     with_client(&ctx, |c| async move { c.pull_image(&req).await }).await
 }
 
+async fn pull_image_stream(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
+    Json(req): Json<PullImageReq>,
+) -> ApiResult<Response> {
+    crate::client::validate_image_ref(req.reference.trim())?;
+    let client = ctx.containers().active_client().await;
+    let (tx, rx) = tokio::sync::mpsc::channel(128);
+    tokio::spawn(async move {
+        client.pull_image_stream(&req, tx).await;
+    });
+    let ndjson_stream = stream::unfold(rx, |mut rx| async move {
+        let ev = rx.recv().await?;
+        let mut line = serde_json::to_vec(&ev).unwrap_or_default();
+        line.push(b'\n');
+        Some((Ok::<Bytes, std::convert::Infallible>(Bytes::from(line)), rx))
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/x-ndjson")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from_stream(ndjson_stream))
+        .map_err(|e| ApiErr(Error::Internal(format!("build pull stream response: {e}"))))
+}
+
 async fn remove_image(
     State(ctx): State<Arc<dyn ContainersCtx>>,
     AxumPath(id): AxumPath<String>,
@@ -655,4 +706,31 @@ async fn system_prune(
 ) -> ApiResult<Json<SystemPruneResp>> {
     let req = body.map(|Json(r)| r).unwrap_or_default();
     with_client(&ctx, |c| async move { c.system_prune(&req).await }).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_reveal_key;
+
+    #[test]
+    fn reveal_key_absent_means_reveal_all() {
+        assert!(matches!(parse_reveal_key(None), Ok(None)));
+    }
+
+    #[test]
+    fn reveal_key_blank_is_rejected() {
+        assert!(parse_reveal_key(Some(String::new())).is_err());
+        assert!(parse_reveal_key(Some("   ".into())).is_err());
+    }
+
+    #[test]
+    fn reveal_key_is_trimmed() {
+        assert_eq!(
+            parse_reveal_key(Some(" DB_PASS ".into()))
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some("DB_PASS")
+        );
+    }
 }

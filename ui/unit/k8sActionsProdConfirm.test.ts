@@ -45,3 +45,35 @@ test('a partially applied multi-step action names every step in the warning', as
   assert.match(detail, /: done; .*: failed; .*: skipped$/);
   assert.equal(actions.partialDetail({ ok: false, message: 'm' }), 'm');
 });
+
+test('repeated activation while an action is in flight does not trigger a CronJob twice', async () => {
+  let release!: () => void;
+  const writes: any[] = [];
+  const actions = loadSource(new URL('../src/modules/kubernetes/actions.ts', import.meta.url), {
+    '../../lib/api/k8s': {
+      k8sApi: {
+        action: (...args: any[]) =>
+          new Promise((resolve) => {
+            writes.push(args);
+            release = () => resolve({ ok: true, message: 'triggered' });
+          }),
+      },
+    },
+    '../../lib/confirmProd': { isProdEnv: () => false, confirmProd: async () => true },
+    '../../lib/toast.svelte': { toasts: { success() {}, warn() {} } },
+    '../../lib/stores/k8s.svelte': { k8s: { clusters: [{ id: 'c', name: 'Dev', environment: 'dev' }] } },
+    './k8s-util': { clusterLabel: (c: any) => c.name, kindDef: () => ({ singular: 'CronJob' }) },
+    '../../lib/k8s/actions': {},
+    '../../lib/toastError': { toastError: assert.fail },
+  });
+  const row = { name: 'nightly', namespace: 'batch' };
+  const def = { id: 'cronjob_trigger', label: 'Trigger now' };
+  const first = actions.runAction('c', 'cronjobs', row, def);
+  assert.equal(actions.isActionPending('c', 'cronjobs', 'batch', 'nightly', 'cronjob_trigger'), true);
+  const second = await actions.runAction('c', 'cronjobs', row, def);
+  assert.equal(second, null, 'second concurrent trigger is blocked');
+  assert.equal(writes.length, 1, 'daemon receives exactly one POST');
+  release();
+  await first;
+  assert.equal(actions.isActionPending('c', 'cronjobs', 'batch', 'nightly', 'cronjob_trigger'), false);
+});

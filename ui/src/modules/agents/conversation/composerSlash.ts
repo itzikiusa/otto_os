@@ -50,7 +50,7 @@ export async function steerComposerTurn(opts: {
   }
 }
 
-export async function patchComposerModel(sessionId: string, provider: string, nextModel: string | null): Promise<void> {
+export async function patchComposerModel(sessionId: string, provider: string, nextModel: string | null): Promise<boolean> {
   try {
     const label = formatModelLabel(provider, nextModel, auth.meta);
     await ws.updateSessionConfig(
@@ -58,12 +58,14 @@ export async function patchComposerModel(sessionId: string, provider: string, ne
       { model: nextModel },
       { toastTitle: nextModel ? `Model set to ${label}` : 'Using default model' },
     );
+    return true;
   } catch (e) {
     toastError('Couldn’t switch model', e);
+    return false;
   }
 }
 
-export async function patchComposerEffort(sessionId: string, nextEffort: EffortLevel | null): Promise<void> {
+export async function patchComposerEffort(sessionId: string, nextEffort: EffortLevel | null): Promise<boolean> {
   try {
     const label = formatEffortLabel(nextEffort);
     await ws.updateSessionConfig(
@@ -71,12 +73,14 @@ export async function patchComposerEffort(sessionId: string, nextEffort: EffortL
       { effort: nextEffort },
       { toastTitle: nextEffort ? `Effort set to ${label}` : 'Using default effort' },
     );
+    return true;
   } catch (e) {
     toastError('Couldn’t update effort', e);
+    return false;
   }
 }
 
-export async function patchComposerMode(sessionId: string, nextMode: InteractionMode): Promise<void> {
+export async function patchComposerMode(sessionId: string, nextMode: InteractionMode): Promise<boolean> {
   try {
     const label = formatInteractionModeLabel(nextMode);
     await ws.updateSessionConfig(
@@ -84,8 +88,10 @@ export async function patchComposerMode(sessionId: string, nextMode: Interaction
       { interaction_mode: nextMode },
       { toastTitle: `${label} active` },
     );
+    return true;
   } catch (e) {
     toastError('Couldn’t switch execution mode', e);
+    return false;
   }
 }
 
@@ -118,11 +124,11 @@ export interface ComposerSlashHost {
   openModelPicker(): void;
   openEffortPicker(): void;
   openModePicker(): void;
-  applyModelChange(model: string | null): Promise<void>;
-  applyEffortChange(effort: EffortLevel | null): Promise<void>;
-  applyModeChange(mode: InteractionMode): Promise<void>;
+  applyModelChange(model: string | null): Promise<boolean>;
+  applyEffortChange(effort: EffortLevel | null): Promise<boolean>;
+  applyModeChange(mode: InteractionMode): Promise<boolean>;
   toggleStatusCard(): void;
-  sendPrompt(prompt: string): Promise<void>;
+  sendPrompt(prompt: string): Promise<boolean>;
   restoreFocus(): void;
   ondiff?: () => void;
   onfiles?: () => void;
@@ -135,64 +141,62 @@ export interface ComposerSlashHost {
 export async function runComposerSlashIntent(
   intent: ParsedSlashIntent,
   host: ComposerSlashHost,
-): Promise<void> {
+): Promise<boolean> {
   switch (intent.kind) {
     case 'open-model-picker':
       queueMicrotask(() => host.openModelPicker());
-      return;
+      return true;
     case 'set-model':
-      await host.applyModelChange(intent.model);
-      return;
+      return host.applyModelChange(intent.model);
     case 'open-effort-picker':
       queueMicrotask(() => host.openEffortPicker());
-      return;
+      return true;
     case 'set-effort':
-      await host.applyEffortChange(intent.effort);
-      return;
+      return host.applyEffortChange(intent.effort);
     case 'open-mode-picker':
       queueMicrotask(() => host.openModePicker());
-      return;
-    case 'set-mode':
-      await host.applyModeChange(intent.mode);
-      if (intent.prompt) {
-        await host.sendPrompt(intent.prompt);
-      }
-      return;
+      return true;
+    case 'set-mode': {
+      const ok = await host.applyModeChange(intent.mode);
+      if (!ok) return false;
+      if (intent.prompt) return host.sendPrompt(intent.prompt);
+      return true;
+    }
     case 'toggle-status':
       host.toggleStatusCard();
       host.restoreFocus();
-      return;
+      return true;
     case 'open-diff':
       if (host.ondiff) host.ondiff();
       else toasts.info('No recorded file edits in this conversation yet');
       host.restoreFocus();
-      return;
+      return true;
     case 'open-files':
       if (host.onfiles) host.onfiles();
       else toasts.info('Open Threads inspector to browse workspace files');
       host.restoreFocus();
-      return;
+      return true;
     case 'toggle-terminal':
       if (host.ontoggleterminal) host.ontoggleterminal();
       host.restoreFocus();
-      return;
+      return true;
     case 'fresh-context':
       // PTY conversations retain their existing new-thread behavior.
       if (host.onnewthread) host.onnewthread(false);
-      return;
+      return true;
     case 'new-thread':
       if (host.onnewthread) host.onnewthread(intent.beside);
-      return;
+      return true;
     case 'side-chat':
       // Without a side-chat host (Agents) the text goes to the CLI unchanged,
       // exactly as it did before `/btw` was an interactive command.
       if (host.onsidechat) {
         host.onsidechat(intent.question);
         host.restoreFocus();
-      } else await host.sendPrompt(`/btw ${intent.question}`.trim());
-      return;
+        return true;
+      }
+      return host.sendPrompt(`/btw ${intent.question}`.trim());
     case 'send-prompt':
-      await host.sendPrompt(intent.prompt);
-      return;
+      return host.sendPrompt(intent.prompt);
   }
 }

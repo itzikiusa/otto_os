@@ -339,12 +339,12 @@ export class IdeBufferPerfController {
     for (let i = 0; i < host.tabs.length; i++) removeIdeUndoDraft(host.tabs[i].path);
     saveWorkspaceOpenTabs(host);
   }
-  markClean(tab: IdeOpenTab, content: string, sha256?: string): void {
+  markClean(tab: IdeOpenTab, content: string, sha256?: string, preserveDraft = false): void {
     this.clearSync(tab.path); this.clearAutoSaveTimer(tab.path); this.clearDraftTimer(tab.path);
     this.liveBuffers.delete(tab.path); this.conflictedPaths.delete(tab.path);
-    tab.content = content; tab.savedContent = content; tab.dirty = false;
+    tab.content = content; tab.savedContent = content; tab.dirty = false; tab.crashRecovery = null;
     this.lastSnapshotted.set(tab.path, contentFingerprint(content));
-    removeIdeUndoDraft(tab.path);
+    if (!preserveDraft) removeIdeUndoDraft(tab.path);
     if (sha256 !== undefined) tab.sha256 = sha256;
   }
   private cancelJob(map: Map<string, PendingJob>, path: string): number {
@@ -564,7 +564,10 @@ export async function performOpenFile(
         const persistedSaved = persisted && typeof persisted.savedContent === 'string' ? normalizeEditorLf(persisted.savedContent) : null;
         const persistedDraft = persisted && typeof persisted.draftContent === 'string' ? normalizeEditorLf(persisted.draftContent) : null;
         if (persistedSaved !== null && persistedDraft !== null && persistedSaved === normContent && persistedDraft !== normContent && !isReadOnly) {
-          tab.savedContent = normContent; tab.content = persistedDraft; tab.dirty = true; tab.sha256 = res.sha256;
+          tab.savedContent = normContent; tab.content = persistedDraft; tab.dirty = true; tab.sha256 = res.sha256; tab.crashRecovery = null;
+        } else if (persistedSaved !== null && persistedDraft !== null && persistedSaved !== normContent && persistedDraft !== normContent && !isReadOnly) {
+          perf.markClean(tab, normContent, res.sha256, true);
+          tab.crashRecovery = { draftContent: persistedDraft, savedContent: persistedSaved, diskContent: normContent, diskSha: res.sha256 };
         } else perf.markClean(tab, normContent, res.sha256);
         tab.language = ideTabLanguage(res.language, fullPath, normContent); tab.truncated = Boolean(res.truncated);
         tab.binary = Boolean(res.binary); tab.readOnly = isReadOnly; tab.loading = false;
@@ -594,7 +597,7 @@ export async function performOpenFile(
     }
     existing.preview = false;
     existing.lastAccessedAt = nextTabAccessStamp();
-    if (opts.inSplit) host.openInSplit(fullPath, host.splitDirection ?? 'right'); else if (!opts.background) host.activePath = fullPath;
+    if (opts.inSplit && host.activePath && host.tabs.some((t) => t.path === host.activePath)) host.openInSplit(fullPath, host.splitDirection ?? 'right'); else if (!opts.background) host.activePath = fullPath;
     if ((existing.error || opts.reload || unread) && !isGuest) {
       existing.error = null; existing.loading = true;
       await readTab();
@@ -613,7 +616,7 @@ export async function performOpenFile(
     ...(opts.defer && !isGuest ? { deferred: true } : {}),
   };
   host.tabs = [...host.tabs, placeholder];
-  if (opts.inSplit) host.openInSplit(fullPath, host.splitDirection ?? 'right'); else if (!opts.background) host.activePath = fullPath;
+  if (opts.inSplit && host.activePath && host.tabs.some((t) => t.path === host.activePath)) host.openInSplit(fullPath, host.splitDirection ?? 'right'); else if (!opts.background) host.activePath = fullPath;
   // A restored strip was capped when saved; a cap lowered since applies on the next open.
   if (!opts.defer) await enforceTabCap(host, perf, readIdePreferences().maxOpenTabs, [fullPath]);
   if (!opts.background && !isNavigatingHistory) host.pushNavLocation(fullPath, opts.line ?? 1, opts.col ?? 1);
@@ -692,28 +695,27 @@ async function saveFileNow(
         else toasts.error(`Conflict on disk for ${tab.name}`, 'Save manually to overwrite or reload from disk.');
         return false;
       }
-      const choice = await confirmer.choose(`“${tab.name}” changed on disk since you opened it.`, {
-        title: 'File conflict on disk',
-        options: [
-          { label: 'Compare with disk', value: 'compare', kind: 'normal' },
-          { label: 'Reload from disk', value: 'reload', kind: 'normal' },
-          { label: 'Overwrite disk', value: 'overwrite', kind: 'danger' },
-        ],
-      });
-      // Inside this path's queued save, so not via host.saveFile (it would wait on itself).
-      if (choice.value === 'overwrite') return saveFileNow(host, perf, targetPath, true, {});
-      if (choice.value === 'reload') { await host.openFile(targetPath, { reload: true }); }
-      if (choice.value === 'compare' && typeof window !== 'undefined') {
-        try {
-          const disk = await api.get<IdeFileReadResp>(`/ide/fs/file?${host.targetQuery({ path: targetPath })}`);
-          window.dispatchEvent(new CustomEvent('otto:ide-open-compare', {
-            detail: { mode: 'clipboard', path: targetPath, clipboardText: normalizeEditorLf(disk.content), leftLabel: 'On disk' },
-          }));
-        } catch {
-          /* ignore compare read failure */
+      let conflictMsg = `“${tab.name}” changed on disk since you opened it.`;
+      while (true) {
+        const choice = await confirmer.choose(conflictMsg, {
+          title: 'File conflict on disk',
+          options: [
+            { label: 'Compare with disk', value: 'compare', kind: 'normal' },
+            { label: 'Reload from disk', value: 'reload', kind: 'normal' },
+            { label: 'Overwrite disk', value: 'overwrite', kind: 'danger' },
+          ],
+        });
+        if (choice.value === 'overwrite') return saveFileNow(host, perf, targetPath, true, {});
+        if (choice.value === 'reload') { await host.openFile(targetPath, { reload: true }); return false; }
+        if (choice.value === 'compare' && typeof window !== 'undefined') {
+          try {
+            const disk = await api.get<IdeFileReadResp>(`/ide/fs/file?${host.targetQuery({ path: targetPath })}`);
+            window.dispatchEvent(new CustomEvent('otto:ide-open-compare', { detail: { mode: 'clipboard', path: targetPath, clipboardText: normalizeEditorLf(disk.content), leftLabel: 'On disk' } }));
+            return false;
+          } catch (compareErr) { conflictMsg = `Couldn’t read “${tab.name}” (${loadErrorText(compareErr)}). Retry Compare, Reload, or Overwrite.`; continue; }
         }
+        return false;
       }
-      return false;
     }
     if (!opts.silent) toastError(`Couldn’t save ${tab.name}`, e);
     return false;

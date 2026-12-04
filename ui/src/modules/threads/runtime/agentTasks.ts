@@ -546,20 +546,55 @@ export function agentTasks(
  *  per `key` is reused while the items, background list and output buffers are
  *  the same objects and the linked children say the same. A few threads are
  *  kept (the ones on screen). */
-const shared = new Map<
-  string,
-  {
-    items: readonly TurnItem[];
-    rev: number;
-    taskRev: number;
-    background: readonly BackgroundTask[];
-    output: unknown;
-    kids: string;
-    json: string;
-    value: AgentTasks;
-  }
->();
+interface SharedTasksEntry {
+  itemsRef: WeakRef<readonly TurnItem[]>;
+  rev: number;
+  taskRev: number;
+  backgroundRef: WeakRef<readonly BackgroundTask[]> | null;
+  backgroundEmpty: boolean;
+  outputRef: WeakRef<object> | null;
+  kids: string;
+  value: AgentTasks;
+}
+const shared = new Map<string, SharedTasksEntry>();
 const SHARED_MAX = 16;
+
+function sameTaskList(a: readonly AgentTask[], b: readonly AgentTask[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i], y = b[i];
+    if (
+      x.id !== y.id ||
+      x.kind !== y.kind ||
+      x.label !== y.label ||
+      x.status !== y.status ||
+      x.background !== y.background ||
+      x.sublabel !== y.sublabel ||
+      x.stepSummary !== y.stepSummary ||
+      x.startedAt !== y.startedAt ||
+      x.endedAt !== y.endedAt ||
+      x.error !== y.error ||
+      x.stopId !== y.stopId ||
+      x.stopping !== y.stopping ||
+      x.stopError !== y.stopError ||
+      x.childSessionId !== y.childSessionId ||
+      x.itemId !== y.itemId ||
+      x.taskId !== y.taskId ||
+      x.toolUses !== y.toolUses ||
+      x.detailOmitted !== y.detailOmitted
+    ) return false;
+  }
+  return true;
+}
+
+function sameAgentTasks(a: AgentTasks, b: AgentTasks): boolean {
+  return sameTaskList(a.running, b.running) && sameTaskList(a.finished, b.finished);
+}
+
+/** Drop cached task memo when a thread projection is evicted or released. */
+export function evictSharedAgentTasks(key: string): void {
+  shared.delete(key);
+}
 
 /** `b` is `a` with only a top-level answer / thinking item's text grown (a
  *  streamed chunk): nothing `agentTasks` reads changed — not the items it
@@ -581,33 +616,46 @@ export function sharedAgentTasks(key: string, items: readonly TurnItem[], backgr
   const rev = getItemsRev(items);
   const taskRev = getItemsTaskRev(items);
   const hit = shared.get(key);
-  // (No background tasks is often a fresh `[]` per call.)
-  const sameBackground = hit && (hit.background === background || (!hit.background.length && !background.length));
-  if (hit && sameBackground && hit.output === output && hit.kids === kids) {
-    if (hit.items === items || hit.taskRev === taskRev) {
-      hit.items = items;
+  const hitBg = hit?.backgroundRef?.deref();
+  const sameBackground = hit && ((hit.backgroundEmpty && !background.length) || (hitBg !== undefined && hitBg === background));
+  const hitOut = hit?.outputRef ? hit.outputRef.deref() : null;
+  const sameOutput = hit && (output === null ? hit.outputRef === null : hitOut === output);
+  if (hit && sameBackground && sameOutput && hit.kids === kids) {
+    const hitItems = hit.itemsRef.deref();
+    if (hitItems === items || hit.taskRev === taskRev) {
+      hit.itemsRef = new WeakRef(items);
       hit.rev = rev;
-      hit.background = background;
+      hit.backgroundRef = background.length ? new WeakRef(background) : null;
+      hit.backgroundEmpty = background.length === 0;
       return hit.value;
     }
     const delta = getItemsDelta(items);
     const startIdx = delta && delta.prevRev === hit.rev && !delta.structural ? delta.firstMutatedIdx : 0;
-    if ((delta && delta.prevRev === hit.rev && delta.proseOnly) || onlyTextGrew(hit.items, items, startIdx)) {
-      hit.items = items;
+    if ((delta && delta.prevRev === hit.rev && delta.proseOnly) || (hitItems && onlyTextGrew(hitItems, items, startIdx))) {
+      hit.itemsRef = new WeakRef(items);
       hit.rev = rev;
       hit.taskRev = taskRev;
-      hit.background = background;
+      hit.backgroundRef = background.length ? new WeakRef(background) : null;
+      hit.backgroundEmpty = background.length === 0;
       return hit.value;
     }
   }
   // A streamed chunk of the answer is a new items array but rarely a new
   // task: an equal result keeps the old object, so what reads it stays put.
   const fresh = agentTasks(items, background, opts);
-  const json = JSON.stringify(fresh);
-  const value = hit?.json === json ? hit.value : fresh;
+  const value = hit && sameAgentTasks(hit.value, fresh) ? hit.value : fresh;
   if (value === fresh) perfCount('agentTasksChanged');
   shared.delete(key);
-  shared.set(key, { items, rev, taskRev, background, output, kids, json, value });
+  shared.set(key, {
+    itemsRef: new WeakRef(items),
+    rev,
+    taskRev,
+    backgroundRef: background.length ? new WeakRef(background) : null,
+    backgroundEmpty: background.length === 0,
+    outputRef: output && typeof output === 'object' ? new WeakRef(output) : null,
+    kids,
+    value,
+  });
   if (shared.size > SHARED_MAX) shared.delete(shared.keys().next().value!);
   return value;
 }

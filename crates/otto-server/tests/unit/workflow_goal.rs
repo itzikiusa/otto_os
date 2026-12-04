@@ -415,6 +415,7 @@ async fn a_parked_check_wakes_on_the_persons_record() {
     .await;
     let driver = fx.drive();
     let req = |met| otto_core::api::VerifyCriterionReq {
+        wait_id: None,
         met,
         evidence: "Saw it in the browser".into(),
     };
@@ -442,6 +443,7 @@ async fn a_parked_check_wakes_on_the_persons_record() {
         "{wrong:?}"
     );
     let blank = otto_core::api::VerifyCriterionReq {
+        wait_id: None,
         met: true,
         evidence: " ".into(),
     };
@@ -1344,6 +1346,7 @@ async fn a_pause_racing_the_end_still_holds() {
         &fx.run_id,
         &mut states,
         &json!({}),
+        &mut None,
     )
     .await;
     let run = fx.repo.get_run(&fx.run_id).await.unwrap();

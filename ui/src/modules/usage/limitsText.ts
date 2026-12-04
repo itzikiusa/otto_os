@@ -60,11 +60,25 @@ export function windowReset(w: WindowLimit, now: number): boolean {
   return at !== null && at <= now;
 }
 
-/** Show "Limit reached": on a fresh reading, or on an old one while a used-up
- *  window has not reset yet (usage only grows until then, so it still holds). */
+/** Show "Limit reached": while an exhausted window has not passed its reset
+ *  (even on an older reading), or as a fallback on a fresh reading for
+ *  providers that do not report exhausted windows / reset times. Once every
+ *  exhausted window has reset, stop claiming new turns are blocked even if the
+ *  snapshot itself is still fresh. */
 export function limitReachedShown(a: Pick<AccountLimits, 'limit_reached' | 'windows'>, stale: boolean, now: number): boolean {
   if (!a.limit_reached) return false;
-  return !stale || a.windows.some((w) => w.left_percent === 0 && ms(w.resets_at) !== null && !windowReset(w, now));
+  const exhausted = a.windows.filter((w) => w.left_percent === 0 || w.used_percent === 100);
+  if (exhausted.some((w) => !windowReset(w, now) && (!stale || ms(w.resets_at) !== null))) {
+    return true;
+  }
+  if (exhausted.length > 0 && exhausted.every((w) => windowReset(w, now))) {
+    return false;
+  }
+  if (stale) return false;
+  if (a.windows.length > 0 && a.windows.every((w) => windowReset(w, now))) {
+    return false;
+  }
+  return true;
 }
 
 /** The percent line for one window. */
@@ -132,25 +146,177 @@ export function windowShort(w: Pick<WindowLimit, 'name' | 'window_minutes'>): st
   return `${m}m`;
 }
 
-/** The Threads sidebar's compact meter for one provider: its tightest
- *  window (most used) on a fresh reading — "5h 62%" — the tone (warning at
- *  ≥ 80 % used, danger at ≥ 95 %), and one tooltip line per window with its
- *  reset. Null when the provider has no fresh numbers (the plain Usage icon). */
+/** The status meter for one provider: its tightest window (most used) on a
+ *  fresh reading — "5h 62%" — the tone (warning at ≥ 80 % used, danger at
+ *  ≥ 95 %), and one tooltip line per window with its reset. When only some
+ *  model groups are at their limit (`partial`), the meter shows the tightest
+ *  window that can still run, never at less than a warning, and `atLimit`
+ *  names the groups that wait. Null when the provider has no fresh numbers. */
 export function providerMeter(
   accounts: readonly AccountLimits[],
   provider: string,
   staleAfterSecs: number,
   now: number,
-): { short: string; used: number; tone: 'danger' | 'warning' | 'ok'; lines: string[] } | null {
+): { short: string; used: number; tone: 'danger' | 'warning' | 'ok'; lines: string[]; partial: boolean; atLimit: string[] } | null {
   const mine = accounts.filter((a) => a.provider === provider && a.status === 'ok' && !isStale(a, staleAfterSecs, now));
   const a = mine.find((x) => x.source === 'default') ?? mine[0];
   if (!a) return null;
-  const live = a.windows.filter((w) => w.active !== false && !windowReset(w, now) && w.used_percent !== null);
+  const summary = limitSummary(a, false, now);
+  const partial = summary.kind === 'partial';
+  const pool = partial ? summary.available.flatMap((g) => g.windows) : a.windows;
+  const live = pool.filter((w) => w.active !== false && !windowReset(w, now) && w.used_percent !== null);
   if (live.length === 0) return null;
   const top = live.reduce((x, y) => ((y.used_percent ?? 0) > (x.used_percent ?? 0) ? y : x));
   const used = Math.round(top.used_percent ?? 0);
-  const lines = [`${providerName(a.provider)} · ${a.label}`, ...a.windows.map((w) => `${w.name}: ${windowText(w, false, a.taken_at, now)}`)];
-  return { short: windowShort(top), used, tone: used >= 95 ? 'danger' : used >= 80 ? 'warning' : 'ok', lines };
+  const tone = used >= 95 ? 'danger' : used >= 80 || partial ? 'warning' : 'ok';
+  const lines = [`${providerName(a.provider)} · ${a.label}`, ...(summary.text ? [summary.text] : []), ...a.windows.map((w) => `${w.name}: ${windowText(w, false, a.taken_at, now)}`)];
+  return { short: windowShort(top), used, tone, lines, partial, atLimit: summary.blocked.map((g) => g.name) };
+}
+
+// ── Model groups: partial vs full limit ─────────────────────────────────────
+// A login's windows come in model groups: Antigravity's "Gemini Models · 5-hour"
+// / "Claude and GPT models · Weekly", Codex's "Codex Spark · 5-hour", Claude's
+// "Weekly · Opus". A window with no " · " belongs to the login's main group,
+// whose limits apply to every model. One exhausted group must not read as
+// "everything is blocked" while another group still has quota.
+
+const WINDOW_WORDS = new Set(['5-hour', 'Weekly', 'Monthly', 'Daily', 'Hourly']);
+
+/** The model group a window belongs to; '' for the login's main group. */
+export function windowGroup(w: Pick<WindowLimit, 'name'>): string {
+  const i = w.name.indexOf(' · ');
+  if (i < 0) return '';
+  const head = w.name.slice(0, i);
+  return WINDOW_WORDS.has(head) ? w.name.slice(i + 3) : head;
+}
+
+/** "Gemini Models"; the main group reads "All models". */
+export function groupName(group: string): string {
+  return group || 'All models';
+}
+
+export interface LimitGroup {
+  name: string;
+  /** An enforced window of this group is at 0 % and has not reset. */
+  exhausted: boolean;
+  /** "resets in 2 h 34 min" for the soonest exhausted window ('' when unknown). */
+  reset: string;
+  /** "5h at limit (resets in 2 h 34 min) · 50% weekly" — which window hit 0% plus any remaining window. */
+  blockedDetail: string;
+  /** "98% 5h, 18% weekly" — what is left in the group's live windows. */
+  left: string;
+  windows: WindowLimit[];
+}
+
+const isExhausted = (w: WindowLimit, now: number): boolean =>
+  w.active !== false && !windowReset(w, now) && (w.left_percent === 0 || w.used_percent === 100);
+
+const shortLen = (w: WindowLimit): string => (w.window_minutes === 7 * 1440 ? 'weekly' : windowShort(w));
+
+/** The login's windows by model group, in first-seen order. */
+export function limitGroups(a: Pick<AccountLimits, 'windows'>, now: number): LimitGroup[] {
+  const by = new Map<string, WindowLimit[]>();
+  for (const w of a.windows) {
+    const g = windowGroup(w);
+    by.set(g, [...(by.get(g) ?? []), w]);
+  }
+  return [...by].map(([g, windows]) => {
+    const hit = windows.filter((w) => isExhausted(w, now));
+    const soonest = hit
+      .map((w) => ms(w.resets_at))
+      .filter((t): t is number => t !== null)
+      .sort((x, y) => x - y)[0];
+    const live = windows.filter((w) => w.active !== false && !windowReset(w, now) && w.left_percent !== null);
+    const reset = soonest === undefined ? '' : resetText({ resets_at: new Date(soonest).toISOString() }, now);
+    const hitNames = hit.map((w) => shortLen(w)).join(', ');
+    const remaining = live.filter((w) => !isExhausted(w, now)).map((w) => `${Math.round(w.left_percent ?? 0)}% ${shortLen(w)}`).join(', ');
+    const head = hitNames ? `${hitNames} at limit${reset ? ` (${reset})` : ''}` : reset || 'waiting for the reset';
+    return {
+      name: groupName(g),
+      exhausted: hit.length > 0,
+      reset,
+      blockedDetail: remaining ? `${head} · ${remaining}` : head,
+      left: live.map((w) => `${Math.round(w.left_percent ?? 0)}% ${shortLen(w)}`).join(', '),
+      windows,
+    };
+  });
+}
+
+export interface LimitSummary {
+  /** none: nothing blocked; full: new turns wait; partial: some model groups wait. */
+  kind: 'none' | 'full' | 'partial';
+  blocked: LimitGroup[];
+  available: LimitGroup[];
+  /** The banner line for the card ('' for none). */
+  text: string;
+}
+
+/** Whether the login is fully blocked, partly (some model groups), or not:
+ *  full only when the main group or every group is exhausted. */
+export function limitSummary(a: Pick<AccountLimits, 'limit_reached' | 'windows'>, stale: boolean, now: number): LimitSummary {
+  if (!limitReachedShown(a, stale, now)) return { kind: 'none', blocked: [], available: [], text: '' };
+  const groups = limitGroups(a, now);
+  const blocked = groups.filter((g) => g.exhausted);
+  const available = groups.filter((g) => !g.exhausted);
+  const mainHit = blocked.some((g) => g.name === groupName(''));
+  if (blocked.length === 0 || available.length === 0 || mainHit) {
+    const reset = blocked.map((g) => g.reset).find(Boolean);
+    return {
+      kind: 'full',
+      blocked: blocked.length ? blocked : groups,
+      available: [],
+      text: `Limit reached — new turns wait for the reset${reset ? ` (${reset})` : ''}.`,
+    };
+  }
+  const who = blocked.map((g) => (g.reset ? `${g.name} (${g.reset})` : g.name)).join(', ');
+  const still = available.map((g) => (g.left ? `${g.name} (${g.left})` : g.name)).join(', ');
+  return { kind: 'partial', blocked, available, text: `Limit reached for ${who} — ${still} still available.` };
+}
+
+export interface BreakdownEntry {
+  /** "Antigravity · Gemini Models" (the login label when a provider has several). */
+  who: string;
+  /** "resets in 2 h 34 min" (at limit) / "98% 5h, 18% weekly" (available). */
+  detail: string;
+}
+
+/** Every login's model groups, split into at-limit, available, and stale
+ *  (older readings — always paired with their age) for the status meter's
+ *  breakdown. A fully blocked fresh login lists only its exhausted groups
+ *  (its other groups cannot run either). */
+export function limitsBreakdown(
+  accounts: readonly AccountLimits[],
+  staleAfterSecs: number,
+  now: number,
+): { atLimit: BreakdownEntry[]; available: BreakdownEntry[]; stale: BreakdownEntry[] } {
+  const atLimit: BreakdownEntry[] = [];
+  const available: BreakdownEntry[] = [];
+  const stale: BreakdownEntry[] = [];
+  const withWins = accounts.filter((a) => a.status !== 'unknown' && a.windows.length > 0);
+  const byProvider = new Map<string, number>();
+  for (const a of withWins) byProvider.set(a.provider, (byProvider.get(a.provider) ?? 0) + 1);
+  for (const a of withWins) {
+    const base = (byProvider.get(a.provider) ?? 0) > 1 ? `${providerName(a.provider)} ${a.label}` : providerName(a.provider);
+    const old = isStale(a, staleAfterSecs, now);
+    const groups = limitGroups(a, now);
+    const one = groups.length === 1;
+    if (old) {
+      const age = ageText(a.taken_at, now) || 'old reading';
+      for (const g of groups) {
+        if (g.left) stale.push({ who: one ? base : `${base} · ${g.name}`, detail: `${g.left} · ${age}` });
+      }
+      continue;
+    }
+    const s = limitSummary(a, false, now);
+    for (const g of s.kind === 'none' ? [] : s.blocked) {
+      atLimit.push({ who: one && s.kind === 'full' ? base : `${base} · ${g.name}`, detail: g.blockedDetail });
+    }
+    if (s.kind === 'full') continue;
+    for (const g of s.kind === 'partial' ? s.available : groups) {
+      if (g.left) available.push({ who: one ? base : `${base} · ${g.name}`, detail: g.left });
+    }
+  }
+  return { atLimit, available, stale };
 }
 
 /** The daemon reuses a Claude check for 5 minutes (limits/cli.rs CHECK_TTL). */

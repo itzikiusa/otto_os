@@ -72,6 +72,8 @@ for (const kind of ['Rds', 'Eks']) {
     const c = componentFunctions(new URL(`../src/modules/aws/${kind}View.svelte`, import.meta.url), ['openDetail'], {
       account: { id: 'a' }, detail: null, detailRequest: 0, drawerTab: 'overview',
       rowRegion: (row: any) => row.region,
+      hydrateRow() {},
+      awsLoadText: String,
       awsApi: {
         rdsInstance: (_a: string, _n: string, region: string) => region === 'eu-west-1' ? old.promise : Promise.resolve({ endpoint: 'new' }),
         eksCluster: (_a: string, _n: string, region: string) => region === 'eu-west-1' ? old.promise : Promise.resolve({ endpoint: 'new' }),
@@ -91,7 +93,9 @@ test('SQS deletion stays bound to the approved queue and preserves a newly selec
     account: { id: 'account-A' }, selected: { name: 'A', url: 'queue-A' }, rq: 'eu-west-1',
     queueWhere: (n: string) => n, confirmProd: () => approval.promise,
     awsApi: { sqsDeleteMessage: async (...args: any[]) => writes.push(args) },
-    aws: { loadSqsAttrs: async () => {} }, toasts: { success() {} }, toastError: assert.fail,
+    aws: { loadSqsAttrs: async () => {} },
+    attrMgr: { loadOne: async () => null },
+    toasts: { success() {} }, toastError: assert.fail,
     messages: [{ message_id: 'message-A' }],
   });
   const deleting = c.deleteMessage({ message_id: 'message-A', receipt_handle: 'receipt-A' });

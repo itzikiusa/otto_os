@@ -124,11 +124,28 @@ pub fn key(
     q: Option<&str>,
     metrics: bool,
 ) -> String {
+    key_paged(cluster, kind, ns, label, q, metrics, None, None)
+}
+
+/// The cache key of one (optionally paged) list request.
+#[allow(clippy::too_many_arguments)]
+pub fn key_paged(
+    cluster: &str,
+    kind: &str,
+    ns: Option<&str>,
+    label: Option<&str>,
+    q: Option<&str>,
+    metrics: bool,
+    limit: Option<usize>,
+    continue_token: Option<&str>,
+) -> String {
     format!(
-        "res:{cluster}\u{1f}{kind}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{metrics}",
+        "res:{cluster}\u{1f}{kind}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{metrics}\u{1f}{}\u{1f}{}",
         ns.map_or("", str::trim),
         label.map_or("", str::trim),
-        q.map_or("", str::trim)
+        q.map_or("", str::trim),
+        limit.map(|l| l.to_string()).unwrap_or_default(),
+        continue_token.map_or("", str::trim),
     )
 }
 
@@ -162,15 +179,35 @@ pub fn forget_cluster(cluster: &str) {
         state.entries.retain(|k, _| !k.starts_with(&prefix));
         state.total_bytes = state.entries.values().map(|e| e.bytes).sum();
     }
+    crate::resources::clear_pod_metrics_cache();
 }
 
 /// Serialise a list answer and stamp its content version (blocking-pool
 /// work for a big list: call it inside `spawn_blocking`).
 pub fn build(kind: &str, items: &[K8sRow], has_metrics: bool) -> Listed {
+    build_paged(kind, items, has_metrics, None, false)
+}
+
+/// Serialise a (possibly paged / truncated) list answer and stamp its content version.
+pub fn build_paged(
+    kind: &str,
+    items: &[K8sRow],
+    has_metrics: bool,
+    continue_token: Option<&str>,
+    truncated: bool,
+) -> Listed {
     let items_json = serde_json::to_string(items).unwrap_or_else(|_| "[]".into());
-    let version = version_of(kind, items, has_metrics);
+    let version = version_of_paged(kind, items, has_metrics, continue_token, truncated);
+    let mut extra = String::new();
+    if let Some(tok) = continue_token.filter(|t| !t.is_empty()) {
+        extra.push_str(r#","continue_token":"#);
+        extra.push_str(&serde_json::to_string(tok).unwrap_or_else(|_| "\"\"".into()));
+    }
+    if truncated {
+        extra.push_str(r#","truncated":true"#);
+    }
     let body = format!(
-        r#"{{"kind":{},"version":"{version}","has_metrics":{has_metrics},"items":{items_json}}}"#,
+        r#"{{"kind":{},"version":"{version}","has_metrics":{has_metrics}{extra},"items":{items_json}}}"#,
         serde_json::Value::from(kind)
     );
     Listed {
@@ -186,9 +223,21 @@ pub fn build(kind: &str, items: &[K8sRow], has_metrics: bool) -> Listed {
 /// every rebuild a new version and the 304 path dead. A row without a
 /// `resourceVersion` (never from kubectl) falls back to its visible state.
 pub fn version_of(kind: &str, items: &[K8sRow], has_metrics: bool) -> String {
+    version_of_paged(kind, items, has_metrics, None, false)
+}
+
+fn version_of_paged(
+    kind: &str,
+    items: &[K8sRow],
+    has_metrics: bool,
+    continue_token: Option<&str>,
+    truncated: bool,
+) -> String {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     kind.hash(&mut h);
     has_metrics.hash(&mut h);
+    continue_token.hash(&mut h);
+    truncated.hash(&mut h);
     items.len().hash(&mut h);
     for r in items {
         if r.uid.is_empty() {

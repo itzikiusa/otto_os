@@ -3,7 +3,8 @@
 //! expose version history + compatibility checking for the operator workflow.
 
 use crate::types::{
-    CompatCheckReq, CompatCheckResp, SchemaSubject, SchemaVersion, SchemaVersionDetail,
+    CompatCheckReq, CompatCheckResp, SchemaSubject, SchemaSubjectsPage, SchemaVersion,
+    SchemaVersionDetail,
 };
 use dashmap::DashMap;
 use otto_core::keyed_lock::KeyedLocks;
@@ -13,6 +14,15 @@ use std::time::Duration;
 
 /// Hard ceiling on cached schema documents / parsed Avro schemas per cluster.
 const MAX_CACHED_SCHEMAS: usize = 1024;
+/// Hard ceiling on cached subject summary metadata entries per cluster.
+const MAX_CACHED_SUBJECT_SUMMARIES: usize = 4096;
+
+#[derive(Clone)]
+struct SubjectSummaryMeta {
+    version: i32,
+    id: i32,
+    schema_type: String,
+}
 
 pub struct SchemaRegistry {
     base: String,
@@ -38,8 +48,16 @@ pub struct SchemaRegistry {
     /// cost a registry round trip (often through the SSH tunnel) on every 3 s
     /// live-tail tick. Admission is serialized and capped across distinct ids.
     negative: std::sync::Mutex<std::collections::HashMap<i32, (std::time::Instant, String)>>,
-    /// Last subject listing + when it was fetched (`SUBJECTS_TTL`).
+    /// Cached sorted list of subject names (`SUBJECTS_TTL`).
+    subject_names_cache: std::sync::Mutex<Option<(std::time::Instant, Vec<String>)>>,
+    /// Single-flight gate for cold `/subjects` discovery.
+    subject_names_flight: tokio::sync::Mutex<()>,
+    /// Lightweight per-subject summary metadata without full schema bodies (`SUBJECTS_TTL`).
+    subject_meta_cache: DashMap<String, (std::time::Instant, SubjectSummaryMeta)>,
+    /// Last full subject listing + when it was fetched (`SUBJECTS_TTL`).
     subjects_cache: std::sync::Mutex<Option<(std::time::Instant, Vec<SchemaSubject>)>>,
+    /// Single-flight gate for cold full `subjects()` loads.
+    subjects_flight: tokio::sync::Mutex<()>,
 }
 
 /// How long a subject listing is reused (the Schema tab reloads on every visit).
@@ -106,7 +124,11 @@ impl SchemaRegistry {
             non_avro: DashMap::new(),
             id_flights: KeyedLocks::new(),
             negative: std::sync::Mutex::new(std::collections::HashMap::new()),
+            subject_names_cache: std::sync::Mutex::new(None),
+            subject_names_flight: tokio::sync::Mutex::new(()),
+            subject_meta_cache: DashMap::new(),
             subjects_cache: std::sync::Mutex::new(None),
+            subjects_flight: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -177,69 +199,108 @@ impl SchemaRegistry {
     /// failed lookup is remembered (`NEGATIVE_TTL` for 4xx,
     /// `TRANSIENT_NEGATIVE_TTL` otherwise) and answered from memory meanwhile.
     pub async fn schema_by_id(&self, id: i32) -> Result<String> {
+        self.schema_by_id_within(id, None).await
+    }
+
+    /// Like [`Self::schema_by_id`], bounded to `max_wait` when supplied so
+    /// caller scan deadlines are never exceeded by a stalled registry.
+    pub async fn schema_by_id_within(&self, id: i32, max_wait: Option<Duration>) -> Result<String> {
         if let Some(s) = self.cache.get(&id) {
             return Ok(s.clone());
         }
         if let Some(e) = self.negative_hit(id) {
             return Err(e);
         }
-        // Single-flight per schema id so concurrent misses share one HTTP call.
-        let gate = self.id_flights.handle(&id);
-        let _guard = gate.lock().await;
-        if let Some(s) = self.cache.get(&id) {
-            return Ok(s.clone());
+        if max_wait.is_some_and(|d| d.is_zero()) {
+            return Err(Error::Upstream(format!(
+                "schema registry lookup skipped: scan deadline elapsed for id {id}"
+            )));
         }
-        if let Some(e) = self.negative_hit(id) {
-            return Err(e);
-        }
-        let url = format!("{}/schemas/ids/{id}", self.base);
-        // An SSRF refusal is policy, not a registry failure: never cached.
-        self.guard(&url).await?;
-        let resp = match self.get(url).send().await {
-            Ok(r) => r,
-            Err(e) => {
-                let e = up(e);
-                self.remember_failure(id, TRANSIENT_NEGATIVE_TTL, &e);
+        let started = std::time::Instant::now();
+        let fut = async move {
+            // Single-flight per schema id so concurrent misses share one HTTP call.
+            let gate = self.id_flights.handle(&id);
+            let _guard = gate.lock().await;
+            if let Some(s) = self.cache.get(&id) {
+                return Ok(s.clone());
+            }
+            if let Some(e) = self.negative_hit(id) {
                 return Err(e);
             }
-        };
-        let status = resp.status();
-        if !status.is_success() {
-            let e = Error::Upstream(format!("schema registry returned {status} for id {id}"));
-            let ttl = if status.is_client_error() {
-                NEGATIVE_TTL
-            } else {
-                TRANSIENT_NEGATIVE_TTL
+            let url = format!("{}/schemas/ids/{id}", self.base);
+            // An SSRF refusal is policy, not a registry failure: never cached.
+            self.guard(&url).await?;
+            let mut rb = self.get(url);
+            if let Some(limit) = max_wait {
+                let rem = limit.saturating_sub(started.elapsed());
+                if rem.is_zero() {
+                    return Err(Error::Upstream(format!(
+                        "schema registry lookup exceeded scan deadline for id {id}"
+                    )));
+                }
+                rb = rb.timeout(rem);
+            }
+            let resp = match rb.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    let is_timeout = e.is_timeout();
+                    let e = up(e);
+                    // Only negatively cache full-budget errors, not short scan-deadline clips.
+                    if !is_timeout || max_wait.is_none() {
+                        self.remember_failure(id, TRANSIENT_NEGATIVE_TTL, &e);
+                    }
+                    return Err(e);
+                }
             };
-            self.remember_failure(id, ttl, &e);
-            return Err(e);
-        }
-        #[derive(serde::Deserialize)]
-        struct SchemaResp {
-            schema: String,
-            /// Absent for Avro (the registry's default type).
-            #[serde(rename = "schemaType")]
-            schema_type: Option<String>,
-        }
-        let body: SchemaResp = match resp.json().await {
-            Ok(b) => b,
-            Err(e) => {
-                let e = up(e);
-                self.remember_failure(id, TRANSIENT_NEGATIVE_TTL, &e);
+            let status = resp.status();
+            if !status.is_success() {
+                let e = Error::Upstream(format!("schema registry returned {status} for id {id}"));
+                let ttl = if status.is_client_error() {
+                    NEGATIVE_TTL
+                } else {
+                    TRANSIENT_NEGATIVE_TTL
+                };
+                self.remember_failure(id, ttl, &e);
                 return Err(e);
             }
-        };
-        if let Some(t) = body.schema_type.filter(|t| !t.eq_ignore_ascii_case("AVRO")) {
-            if self.non_avro.len() >= MAX_CACHED_SCHEMAS && !self.non_avro.contains_key(&id) {
-                self.non_avro.clear();
+            #[derive(serde::Deserialize)]
+            struct SchemaResp {
+                schema: String,
+                /// Absent for Avro (the registry's default type).
+                #[serde(rename = "schemaType")]
+                schema_type: Option<String>,
             }
-            self.non_avro.insert(id, t);
+            let body: SchemaResp = match resp.json().await {
+                Ok(b) => b,
+                Err(e) => {
+                    let is_timeout = e.is_timeout();
+                    let e = up(e);
+                    if !is_timeout || max_wait.is_none() {
+                        self.remember_failure(id, TRANSIENT_NEGATIVE_TTL, &e);
+                    }
+                    return Err(e);
+                }
+            };
+            if let Some(t) = body.schema_type.filter(|t| !t.eq_ignore_ascii_case("AVRO")) {
+                if self.non_avro.len() >= MAX_CACHED_SCHEMAS && !self.non_avro.contains_key(&id) {
+                    self.non_avro.clear();
+                }
+                self.non_avro.insert(id, t);
+            }
+            if self.cache.len() >= MAX_CACHED_SCHEMAS && !self.cache.contains_key(&id) {
+                self.cache.clear();
+            }
+            self.cache.insert(id, body.schema.clone());
+            Ok(body.schema)
+        };
+        match max_wait {
+            Some(limit) => tokio::time::timeout(limit, fut).await.unwrap_or_else(|_| {
+                Err(Error::Upstream(format!(
+                    "schema registry lookup exceeded scan deadline for id {id}"
+                )))
+            }),
+            None => fut.await,
         }
-        if self.cache.len() >= MAX_CACHED_SCHEMAS && !self.cache.contains_key(&id) {
-            self.cache.clear();
-        }
-        self.cache.insert(id, body.schema.clone());
-        Ok(body.schema)
     }
 
     /// Resolve a batch of schema ids, deduplicated and bounded at
@@ -249,15 +310,69 @@ impl SchemaRegistry {
         &self,
         ids: impl IntoIterator<Item = i32>,
     ) -> std::collections::HashMap<i32, std::sync::Arc<apache_avro::Schema>> {
+        self.parsed_schemas_by_ids_until(ids, None).await
+    }
+
+    /// Resolve a batch of schema ids concurrently in bounded batches, stopping
+    /// before `deadline` so slow/unreachable registries never overrun a peek.
+    pub async fn parsed_schemas_by_ids_until(
+        &self,
+        ids: impl IntoIterator<Item = i32>,
+        deadline: Option<std::time::Instant>,
+    ) -> std::collections::HashMap<i32, std::sync::Arc<apache_avro::Schema>> {
         use futures_util::stream::{self, StreamExt};
         let mut seen = HashSet::new();
-        let unique: Vec<i32> = ids.into_iter().filter(|id| seen.insert(*id)).collect();
-        stream::iter(unique)
-            .map(|sid| async move { self.parsed_schema_by_id(sid).await.ok().map(|s| (sid, s)) })
-            .buffer_unordered(IDS_CONCURRENCY)
-            .filter_map(|r| async move { r })
-            .collect()
-            .await
+        let mut out = std::collections::HashMap::new();
+        let mut misses = Vec::new();
+        for sid in ids {
+            if !seen.insert(sid) {
+                continue;
+            }
+            if let Some(s) = self.parsed.get(&sid) {
+                out.insert(sid, s.clone());
+            } else if self.non_avro.contains_key(&sid) || self.negative_hit(sid).is_some() {
+                continue;
+            } else {
+                misses.push(sid);
+            }
+        }
+        if misses.is_empty() {
+            return out;
+        }
+        if deadline.is_some_and(|dl| dl <= std::time::Instant::now()) {
+            return out;
+        }
+        let mut st = stream::iter(misses)
+            .map(|sid| async move {
+                let rem =
+                    deadline.map(|dl| dl.saturating_duration_since(std::time::Instant::now()));
+                self.parsed_schema_by_id_within(sid, rem)
+                    .await
+                    .ok()
+                    .map(|s| (sid, s))
+            })
+            .buffer_unordered(IDS_CONCURRENCY);
+
+        loop {
+            let next_item = match deadline {
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    match tokio::time::timeout(rem, st.next()).await {
+                        Ok(item) => item,
+                        Err(_) => break,
+                    }
+                }
+                None => st.next().await,
+            };
+            let Some(res) = next_item else { break };
+            if let Some((sid, s)) = res {
+                out.insert(sid, s);
+            }
+        }
+        out
     }
 
     /// The parsed Avro schema for a registry id (fetched + parsed once).
@@ -265,13 +380,22 @@ impl SchemaRegistry {
         &self,
         id: i32,
     ) -> Result<std::sync::Arc<apache_avro::Schema>> {
+        self.parsed_schema_by_id_within(id, None).await
+    }
+
+    /// Like [`Self::parsed_schema_by_id`], bounded to `max_wait` if supplied.
+    pub async fn parsed_schema_by_id_within(
+        &self,
+        id: i32,
+        max_wait: Option<Duration>,
+    ) -> Result<std::sync::Arc<apache_avro::Schema>> {
         if let Some(s) = self.parsed.get(&id) {
             return Ok(s.clone());
         }
         if let Some(e) = self.negative_hit(id) {
             return Err(e);
         }
-        let doc = self.schema_by_id(id).await?;
+        let doc = self.schema_by_id_within(id, max_wait).await?;
         // A JSON Schema / Protobuf id is a known type we don't decode, not a
         // broken schema: no negative entry (the document is cached anyway).
         if let Some(t) = self.non_avro_type(id) {
@@ -298,10 +422,225 @@ impl SchemaRegistry {
         self.non_avro.get(&id).map(|t| t.clone())
     }
 
+    /// Cached sorted list of subject names (`GET /subjects` once per `SUBJECTS_TTL`),
+    /// coalesced across concurrent cold callers.
+    pub async fn subject_names(&self) -> Result<Vec<String>> {
+        if let Some((at, list)) = self
+            .subject_names_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            if at.elapsed() < SUBJECTS_TTL {
+                return Ok(list.clone());
+            }
+        }
+        let _flight = self.subject_names_flight.lock().await;
+        if let Some((at, list)) = self
+            .subject_names_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            if at.elapsed() < SUBJECTS_TTL {
+                return Ok(list.clone());
+            }
+        }
+        let url = format!("{}/subjects", self.base);
+        self.guard(&url).await?;
+        let resp = self.get(url).send().await.map_err(up)?;
+        if !resp.status().is_success() {
+            return Err(Error::Upstream(format!(
+                "schema registry returned {}",
+                resp.status()
+            )));
+        }
+        let mut names: Vec<String> = resp.json().await.map_err(up)?;
+        names.sort();
+        *self
+            .subject_names_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some((std::time::Instant::now(), names.clone()));
+        Ok(names)
+    }
+
+    async fn fetch_latest_subjects(
+        &self,
+        names: Vec<String>,
+        summary_only: bool,
+    ) -> Vec<SchemaSubject> {
+        use futures_util::stream::{self, StreamExt};
+        #[derive(serde::Deserialize)]
+        struct Version {
+            subject: String,
+            version: i32,
+            id: i32,
+            schema: String,
+            #[serde(rename = "schemaType")]
+            schema_type: Option<String>,
+        }
+
+        stream::iter(names)
+            .map(|subject| async move {
+                let url = format!(
+                    "{}/subjects/{}/versions/latest",
+                    self.base,
+                    urlenc(&subject)
+                );
+                let resp = self.get(url).send().await.ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let v = resp.json::<Version>().await.ok()?;
+                let schema_type = v.schema_type.unwrap_or_else(|| "AVRO".into());
+                if self.subject_meta_cache.len() >= MAX_CACHED_SUBJECT_SUMMARIES
+                    && !self.subject_meta_cache.contains_key(&v.subject)
+                {
+                    self.subject_meta_cache.clear();
+                }
+                self.subject_meta_cache.insert(
+                    v.subject.clone(),
+                    (
+                        std::time::Instant::now(),
+                        SubjectSummaryMeta {
+                            version: v.version,
+                            id: v.id,
+                            schema_type: schema_type.clone(),
+                        },
+                    ),
+                );
+                Some(SchemaSubject {
+                    subject: v.subject,
+                    version: v.version,
+                    id: v.id,
+                    schema_type,
+                    schema: if summary_only {
+                        String::new()
+                    } else {
+                        v.schema
+                    },
+                })
+            })
+            .buffer_unordered(SUBJECTS_CONCURRENCY)
+            .filter_map(|s| async move { s })
+            .collect()
+            .await
+    }
+
+    /// Page subject summaries (or full subjects when `summary_only` is false).
+    /// Fetches `/subjects/{s}/versions/latest` ONLY for subjects in the requested
+    /// page that are not already cached, and omits `schema` bodies in summary
+    /// mode (the UI fetches a single subject's body on selection).
+    pub async fn subjects_page(
+        &self,
+        offset: usize,
+        limit: usize,
+        query: Option<&str>,
+        summary_only: bool,
+    ) -> Result<SchemaSubjectsPage> {
+        let names = self.subject_names().await?;
+        let q = query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let matched: Vec<String> = if let Some(needle) = q {
+            let mut matched = std::collections::HashSet::new();
+            let mut misses = Vec::new();
+            for name in &names {
+                if name.to_lowercase().contains(&needle) {
+                    matched.insert(name.clone());
+                } else if let Some(meta) = self
+                    .subject_meta_cache
+                    .get(name)
+                    .filter(|meta| meta.0.elapsed() < SUBJECTS_TTL)
+                {
+                    if meta.1.schema_type.to_lowercase().contains(&needle) {
+                        matched.insert(name.clone());
+                    }
+                } else {
+                    misses.push(name.clone());
+                }
+            }
+            // Use the returned summaries for this request even when the bounded
+            // shared cache evicts entries during a large scan.
+            for subject in self.fetch_latest_subjects(misses, true).await {
+                if subject.schema_type.to_lowercase().contains(&needle) {
+                    matched.insert(subject.subject);
+                }
+            }
+            names
+                .into_iter()
+                .filter(|name| matched.contains(name))
+                .collect()
+        } else {
+            names
+        };
+        let total = matched.len();
+        let limit = limit.clamp(1, 200);
+        let start = offset.min(total);
+        let end = start.saturating_add(limit).min(total);
+        let page_names = &matched[start..end];
+
+        let mut resolved: std::collections::HashMap<String, SchemaSubject> =
+            std::collections::HashMap::with_capacity(page_names.len());
+        let mut misses: Vec<String> = Vec::new();
+        for name in page_names {
+            if summary_only {
+                if let Some(entry) = self.subject_meta_cache.get(name) {
+                    if entry.0.elapsed() < SUBJECTS_TTL {
+                        resolved.insert(
+                            name.clone(),
+                            SchemaSubject {
+                                subject: name.clone(),
+                                version: entry.1.version,
+                                id: entry.1.id,
+                                schema_type: entry.1.schema_type.clone(),
+                                schema: String::new(),
+                            },
+                        );
+                        continue;
+                    }
+                }
+            }
+            misses.push(name.clone());
+        }
+
+        if !misses.is_empty() {
+            let fetched = self.fetch_latest_subjects(misses, summary_only).await;
+            for item in fetched {
+                resolved.insert(item.subject.clone(), item);
+            }
+        }
+
+        let mut items = Vec::with_capacity(page_names.len());
+        for name in page_names {
+            if let Some(item) = resolved.remove(name) {
+                items.push(item);
+            }
+        }
+        Ok(SchemaSubjectsPage {
+            items,
+            total,
+            offset: start,
+            limit,
+        })
+    }
+
     /// List subjects with their latest registered version. Reused for
-    /// `SUBJECTS_TTL`; the per-subject lookups run `SUBJECTS_CONCURRENCY` at a
-    /// time (was strictly sequential: 1000 subjects × RTT = minutes).
+    /// `SUBJECTS_TTL`; concurrent cold loads coalesce on `subjects_flight`
+    /// and the per-subject lookups run `SUBJECTS_CONCURRENCY` at a time.
     pub async fn subjects(&self) -> Result<Vec<SchemaSubject>> {
+        if let Some((at, list)) = self
+            .subjects_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            if at.elapsed() < SUBJECTS_TTL {
+                return Ok(list.clone());
+            }
+        }
+        let _flight = self.subjects_flight.lock().await;
         if let Some((at, list)) = self
             .subjects_cache
             .lock()
@@ -322,16 +661,7 @@ impl SchemaRegistry {
 
     async fn fetch_subjects(&self) -> Result<Vec<SchemaSubject>> {
         use futures_util::stream::{self, StreamExt};
-        let url = format!("{}/subjects", self.base);
-        self.guard(&url).await?;
-        let resp = self.get(url).send().await.map_err(up)?;
-        if !resp.status().is_success() {
-            return Err(Error::Upstream(format!(
-                "schema registry returned {}",
-                resp.status()
-            )));
-        }
-        let names: Vec<String> = resp.json().await.map_err(up)?;
+        let names = self.subject_names().await?;
 
         #[derive(serde::Deserialize)]
         struct Version {
@@ -345,7 +675,11 @@ impl SchemaRegistry {
 
         let mut out: Vec<SchemaSubject> = stream::iter(names)
             .map(|subject| async move {
-                let url = format!("{}/subjects/{subject}/versions/latest", self.base);
+                let url = format!(
+                    "{}/subjects/{}/versions/latest",
+                    self.base,
+                    urlenc(&subject)
+                );
                 let resp = self.get(url).send().await.ok()?;
                 if !resp.status().is_success() {
                     return None;
@@ -568,7 +902,11 @@ mod tests {
             non_avro: DashMap::new(),
             id_flights: KeyedLocks::new(),
             negative: std::sync::Mutex::new(std::collections::HashMap::new()),
+            subject_names_cache: std::sync::Mutex::new(None),
+            subject_names_flight: tokio::sync::Mutex::new(()),
+            subject_meta_cache: DashMap::new(),
             subjects_cache: std::sync::Mutex::new(None),
+            subjects_flight: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -708,5 +1046,110 @@ mod tests {
         ));
         let private = registry("http://10.0.0.15:8081");
         assert!(private.guard(&private.base).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn paged_subject_summaries_coalesce_cold_loads_and_omit_bodies() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let list_hits = Arc::new(AtomicUsize::new(0));
+        let detail_hits = Arc::new(AtomicUsize::new(0));
+        let lh = list_hits.clone();
+        let dh = detail_hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let (lh, dh) = (lh.clone(), dh.clone());
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (status, body) = if req.starts_with("GET /subjects ") {
+                        lh.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        (
+                            "200 OK",
+                            r#"["alpha-value","beta-value","gamma-value","delta-value"]"#
+                                .to_string(),
+                        )
+                    } else if req.starts_with("GET /subjects/") {
+                        dh.fetch_add(1, Ordering::SeqCst);
+                        let subj = req
+                            .split_whitespace()
+                            .nth(1)
+                            .and_then(|p| p.strip_prefix("/subjects/"))
+                            .and_then(|p| p.strip_suffix("/versions/latest"))
+                            .unwrap_or("unknown");
+                        (
+                            "200 OK",
+                            format!(
+                                r#"{{"subject":"{subj}","version":1,"id":10,"schema":"{{\"type\":\"record\",\"name\":\"Big\"}}"}}"#
+                            ),
+                        )
+                    } else {
+                        ("404 Not Found", "{}".to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let reg = Arc::new(registry(&format!("http://{addr}")));
+        // Concurrent cold loads share ONE GET /subjects call and fetch ONLY the page slice.
+        let (p1, p2) = tokio::join!(
+            reg.subjects_page(0, 2, None, true),
+            reg.subjects_page(0, 2, None, true),
+        );
+        let p1 = p1.unwrap();
+        let p2 = p2.unwrap();
+        assert_eq!(list_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(p1.total, 4);
+        assert_eq!(p1.items.len(), 2);
+        assert_eq!(p2.items.len(), 2);
+        assert_eq!(p1.items[0].subject, "alpha-value");
+        assert!(p1.items[0].schema.is_empty(), "summary omits schema body");
+        assert!(detail_hits.load(Ordering::SeqCst) <= 4);
+    }
+
+    #[tokio::test]
+    async fn schema_batch_lookup_honors_scan_deadline() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 20\r\nconnection: close\r\n\r\n{\"schema\":\"\\\"int\\\"\"}")
+                        .await;
+                });
+            }
+        });
+        let reg = registry(&format!("http://{addr}"));
+        let started = std::time::Instant::now();
+        let dl = started + Duration::from_millis(120);
+        let got = reg.parsed_schemas_by_ids_until([1, 2, 3], Some(dl)).await;
+        assert!(got.is_empty());
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "took {:?}",
+            started.elapsed()
+        );
+        // Caller-deadline timeouts must not poison the negative cache for later full-budget callers.
+        assert!(reg.negative_hit(1).is_none());
     }
 }

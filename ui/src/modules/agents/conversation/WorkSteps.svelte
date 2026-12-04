@@ -47,6 +47,11 @@
   // Initial-open only: a live response starts expanded, the reader owns it after.
   let open = $state(untrack(() => live));
   const expanded = $derived(open || forceOpen);
+  const STEP_WINDOW = 24;
+  const STEP_PAGE = 50;
+  let shownLimit = $state(STEP_WINDOW);
+  const hiddenEarlier = $derived(forceOpen ? 0 : Math.max(0, steps.length - shownLimit));
+  const displayedSteps = $derived(hiddenEarlier > 0 ? steps.slice(hiddenEarlier) : steps);
   const dur = $derived(fmtDuration(durationMs));
   const tip = $derived(
     [`${calls} ${calls === 1 ? 'step' : 'steps'}`, dur && `took ${dur}`, thinking && `thought ${thinking}×`].filter(Boolean).join(' · '),
@@ -76,7 +81,17 @@
     </button>
     {#if expanded}
       <div class="steps-list">
-        {#each steps as s, i (s.kind === 'tool_call' ? s.id : s.kind === 'subagent' ? s.agent_id : `${s.kind}-${i}`)}
+        {#if hiddenEarlier > 0}
+          <div class="steps-earlier">
+            <button type="button" class="btn small ghost" onclick={() => (shownLimit += STEP_PAGE)}>
+              Show {Math.min(STEP_PAGE, hiddenEarlier)} earlier {Math.min(STEP_PAGE, hiddenEarlier) === 1 ? 'step' : 'steps'} ({hiddenEarlier} hidden)
+            </button>
+            {#if hiddenEarlier > STEP_PAGE}
+              <button type="button" class="btn small ghost" onclick={() => (shownLimit = steps.length)}>Show all</button>
+            {/if}
+          </div>
+        {/if}
+        {#each displayedSteps as s, i (s.kind === 'tool_call' ? s.id : s.kind === 'subagent' ? s.agent_id : `${s.kind}-${hiddenEarlier + i}`)}
           {#if s.kind === 'thinking'}
             {#if s.text?.trim()}
               <ThinkingMarker count={s.count} text={s.text} {agentName} />
@@ -188,6 +203,12 @@
     padding-inline-start: 6px;
     border-inline-start: 1px solid var(--border);
     min-width: 0;
+  }
+  .steps-earlier {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 4px 4px;
   }
   
   /* ≤360px: the step count / duration yield to the summary. */

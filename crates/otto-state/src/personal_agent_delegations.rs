@@ -110,19 +110,38 @@ impl DelegationsRepo {
     /// restart's `interrupted` never overwrites a late report and vice
     /// versa). `true` = this call settled it.
     pub async fn finish(&self, id: &str, status: &str, summary: &str) -> Result<bool> {
+        self.finish_with_outcome(id, status, summary, None).await
+    }
+
+    pub async fn finish_with_outcome(
+        &self,
+        id: &str,
+        status: &str,
+        summary: &str,
+        outcome: Option<&str>,
+    ) -> Result<bool> {
         let summary: String = summary.trim().chars().take(TASK_CHARS).collect();
         let done = sqlx::query(
-            "UPDATE personal_agent_delegations SET status = ?, summary = ?, finished_at = ? \
+            "UPDATE personal_agent_delegations SET status = ?, summary = ?, finished_at = ?, outcome_text = ? \
              WHERE id = ? AND status = 'running'",
         )
         .bind(status)
         .bind(&summary)
         .bind(fmt(Utc::now()))
+        .bind(outcome)
         .bind(id)
         .execute(&self.pool)
         .await
         .map_err(dberr("finish delegation"))?;
         Ok(done.rows_affected() > 0)
+    }
+
+    pub async fn stored_outcome(&self, id: &str) -> Result<Option<String>> {
+        sqlx::query_scalar("SELECT outcome_text FROM personal_agent_delegations WHERE id = ?")
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(dberr("read delegation outcome"))
     }
 
     pub async fn mark_delivered(&self, id: &str) -> Result<()> {
@@ -133,6 +152,28 @@ impl DelegationsRepo {
             .await
             .map_err(dberr("mark delegation delivered"))?;
         Ok(())
+    }
+
+    pub async fn running_count(&self, lead_id: &str) -> Result<usize> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM personal_agent_delegations WHERE lead_agent_id = ? AND status = 'running'",
+        )
+        .bind(lead_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("count running delegations"))?;
+        Ok(count as usize)
+    }
+
+    pub async fn running_for_lead(&self, lead_id: &str) -> Result<Vec<PersonalAgentDelegation>> {
+        let rows = sqlx::query(
+            "SELECT * FROM personal_agent_delegations WHERE lead_agent_id = ? AND status = 'running' ORDER BY created_at DESC",
+        )
+        .bind(lead_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("list running delegations"))?;
+        rows.iter().map(row_to).collect()
     }
 
     /// Every delegation `agent_id` led or worked, newest first.

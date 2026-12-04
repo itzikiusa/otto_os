@@ -8,6 +8,7 @@
 
   export interface OptimizeState {
     phase: 'running' | 'done' | 'error';
+    stage?: string;
     result?: OptimizeResult;
     error?: string;
   }
@@ -27,7 +28,7 @@
 <Modal title="Optimize for web" width={500} {onclose}>
   <div class="opt" data-testid="s3d-optimize">
     {#if opt.phase === 'running'}
-      <p class="dim">Exporting the scene and compressing it with gltf-transform + meshopt…</p>
+      <p class="dim">{opt.stage || 'Exporting the scene and compressing it with gltf-transform + meshopt…'}</p>
     {:else if opt.phase === 'error'}
       <p class="err" use:announceShown={{ text: `Couldn’t optimize: ${opt.error ?? ''}`.trim(), assertive: true }}>
         Couldn’t optimize: {opt.error}
@@ -52,7 +53,7 @@
     {/if}
   </div>
   {#snippet footer()}
-    <button type="button" class="btn" onclick={onclose}>Close</button>
+    <button type="button" class="btn" onclick={onclose}>{opt.phase === 'running' ? 'Cancel' : 'Close'}</button>
     {#if opt.phase === 'done' && opt.result}
       <button type="button" class="btn" onclick={() => opt.result && ondownload(opt.result.bytes, glbFileName(`${title}-web`))}>Download</button>
       <button type="button" class="btn primary" disabled={readonly || saving} onclick={onsave}>

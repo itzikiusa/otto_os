@@ -62,13 +62,28 @@ export interface ChatOrigin {
   thread?: string;
 }
 
+export const EXTERNAL_ROUTING_KEYS = [
+  'result_channel',
+  'result_chat',
+  'result_thread',
+  'result_webhook',
+  'chat_updates',
+] as const;
+
+/** Strip external result-routing keys from an input/extra map when "Only this page" is selected. */
+export function stripExternalRouting(obj: Input): Input {
+  const next = { ...obj };
+  for (const k of EXTERNAL_ROUTING_KEYS) delete next[k];
+  return next;
+}
+
 /** Keys a run's own start wrote (who, where, the raw message) or its result
  *  routing: dropped when its inputs are reused, so Run again posts to this
  *  page unless the person picks the thread. */
 const START_ONLY = new Set([
   'trigger', 'origin_workspace_id', 'origin_user_name', 'origin_channel_name', 'origin_permalink',
   'channel', 'chat', 'thread', 'user', 'name', 'raw',
-  'result_channel', 'result_chat', 'result_thread', 'result_webhook', 'attachments', 'chat_updates',
+  ...EXTERNAL_ROUTING_KEYS, 'attachments',
 ]);
 
 export function chatOrigin(input: unknown): ChatOrigin | null {
@@ -81,27 +96,46 @@ export function chatOrigin(input: unknown): ChatOrigin | null {
   return { channel, chat, ...(thread ? { thread } : {}) };
 }
 
+export interface TypedFieldEntry {
+  raw: unknown;
+  text: string;
+}
+
 export interface FormState {
   values: Record<string, string>;
   /** Keys without a field (JSON only). */
   extra: Input;
+  /** Preserved non-string JSON values for configured fields (numbers, booleans, objects/arrays). */
+  typed?: Record<string, TypedFieldEntry>;
 }
 
 function split(fields: readonly StartField[], input: Input, drop: (k: string) => boolean): FormState {
   const values: Record<string, string> = {};
   const extra: Input = {};
-  const keys = new Set(fields.map((f) => f.key));
+  const typed: Record<string, TypedFieldEntry> = {};
+  const byKey = new Map(fields.map((f) => [f.key, f]));
   for (const [k, v] of Object.entries(input)) {
     if (drop(k) || v === null || v === undefined) continue;
-    if (!keys.has(k)) extra[k] = v;
-    else values[k] = Array.isArray(v) ? v.map(String).join('\n') : typeof v === 'object' ? JSON.stringify(v) : String(v);
+    const field = byKey.get(k);
+    if (!field) {
+      extra[k] = v;
+    } else if (field.lines) {
+      values[k] = Array.isArray(v) ? v.map(String).join('\n') : String(v);
+    } else if (typeof v === 'string') {
+      values[k] = v;
+    } else {
+      const text = typeof v === 'object' ? JSON.stringify(v) : String(v);
+      values[k] = text;
+      // A JSON copy, not structuredClone: `v` can be a Svelte state proxy.
+      typed[k] = { raw: typeof v === 'object' ? JSON.parse(text) : v, text };
+    }
   }
   // The message doubles as the prompt: the prompt is not a key of its own.
-  if (keys.has('msg') && typeof extra.prompt === 'string') {
+  if (byKey.has('msg') && typeof extra.prompt === 'string') {
     if (!values.msg) values.msg = extra.prompt;
     if (values.msg === extra.prompt) delete extra.prompt;
   }
-  return { values, extra };
+  return Object.keys(typed).length ? { values, extra, typed } : { values, extra };
 }
 
 /** "Run again with these inputs": an earlier run's input on this form. */
@@ -124,17 +158,46 @@ export function fromJson(fields: readonly StartField[], text: string): FormState
   return split(fields, parsed as Input, () => false);
 }
 
+function resolveTypedValue(raw: string, entry: TypedFieldEntry): unknown {
+  // Parse the text, not structuredClone(raw): the form is deep $state, so
+  // `raw` is a proxy the browser refuses to clone.
+  if (raw === entry.text.trim()) return typeof entry.raw === 'object' ? JSON.parse(entry.text) : entry.raw;
+  if (typeof entry.raw === 'boolean') {
+    if (raw === 'true') return true;
+    if (raw === 'false') return false;
+  } else if (typeof entry.raw === 'number') {
+    if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(raw)) {
+      const n = Number(raw);
+      if (Number.isFinite(n)) return n;
+    }
+  } else if (typeof entry.raw === 'object' && entry.raw !== null) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (Array.isArray(entry.raw) === Array.isArray(parsed) && typeof parsed === 'object' && parsed !== null) {
+        return parsed;
+      }
+    } catch { /* fall back to text if no longer JSON */ }
+  }
+  return raw;
+}
+
 /** The run input: extra keys, then the filled fields (empty ones left out),
- *  then where the result goes. */
+ *  then where the result goes. External routing keys are always stripped when
+ *  `sendTo` is null ("Only this page"). */
 export function buildInput(fields: readonly StartField[], state: FormState, sendTo: ChatOrigin | null = null): Input {
-  const out: Input = { ...state.extra };
+  const out = stripExternalRouting(state.extra);
   for (const f of fields) {
     const raw = (state.values[f.key] ?? '').trim();
     if (!raw) {
       delete out[f.key];
       continue;
     }
-    out[f.key] = f.lines ? raw.split('\n').map((l) => l.trim()).filter(Boolean) : raw;
+    if (f.lines) {
+      out[f.key] = raw.split('\n').map((l) => l.trim()).filter(Boolean);
+    } else {
+      const entry = state.typed?.[f.key];
+      out[f.key] = entry ? resolveTypedValue(raw, entry) : raw;
+    }
   }
   if (typeof out.msg === 'string') out.prompt = out.msg;
   if (sendTo) {

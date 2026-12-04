@@ -99,9 +99,9 @@ impl FallbackEngine {
     /// Streams the response body and aborts as soon as the running byte
     /// count passes [`PAGE_BYTE_CAP`], so peak memory is actually bounded —
     /// a hostile/huge response never gets fully buffered before we notice.
-    async fn raw_html(&self, url: &str) -> Result<String, EngineError> {
+    async fn raw_html(&self, url: &str) -> Result<(String, String), EngineError> {
         if let Some(body) = &self.static_body {
-            return Ok(body.clone());
+            return Ok((url.to_string(), body.clone()));
         }
         self.raw_html_within(url, Duration::from_secs(PAGE_TIMEOUT_SECS))
             .await
@@ -111,7 +111,11 @@ impl FallbackEngine {
     /// covers the response head and every body chunk, so a server trickling a
     /// byte just under a per-read timeout can't hold the fetch (and a daemon
     /// task) open far past [`PAGE_TIMEOUT_SECS`].
-    async fn raw_html_within(&self, url: &str, budget: Duration) -> Result<String, EngineError> {
+    async fn raw_html_within(
+        &self,
+        url: &str,
+        budget: Duration,
+    ) -> Result<(String, String), EngineError> {
         let secs = budget.as_secs().max(1);
         let deadline = tokio::time::Instant::now() + budget;
         let send = self.client.get(url).send();
@@ -119,6 +123,10 @@ impl FallbackEngine {
             .await
             .map_err(|_| EngineError::Timeout(secs))?
             .map_err(|e| EngineError::Nav(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(EngineError::Nav(format!("HTTP {}", resp.status())));
+        }
+        let final_url = resp.url().to_string();
         if let Some(ct) = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -145,7 +153,7 @@ impl FallbackEngine {
             }
             buf.extend_from_slice(&chunk);
         }
-        Ok(String::from_utf8_lossy(&buf).into_owned())
+        Ok((final_url, String::from_utf8_lossy(&buf).into_owned()))
     }
 }
 
@@ -192,15 +200,15 @@ impl Default for FallbackEngine {
 impl BrowserEngine for FallbackEngine {
     /// Caller must netguard-check `url` first — see crate docs.
     async fn fetch_page(&self, url: &str) -> Result<Page, EngineError> {
-        let html = self.raw_html(url).await?;
+        let (url, html) = self.raw_html(url).await?;
         if html.len() > PAGE_BYTE_CAP {
             return Err(EngineError::TooLarge(PAGE_BYTE_CAP));
         }
-        build_page(url, html, true, self.name()).await
+        build_page(&url, html, true, self.name()).await
     }
 
     async fn query(&self, url: &str, selector: &str) -> Result<Vec<MatchedNode>, EngineError> {
-        let html = self.raw_html(url).await?;
+        let (_, html) = self.raw_html(url).await?;
         select_capped_blocking(html, selector).await
     }
 
@@ -220,7 +228,9 @@ pub(crate) async fn build_page(
     engine: &'static str,
 ) -> Result<Page, EngineError> {
     let url = url.to_string();
+    let permit = reader_slot(&READER_PARSES).await?;
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let document = Html::parse_document(&html);
         let title = extract_title_from_doc(&document);
         // Links stay clickable in the reader (resolved against the page).
@@ -293,6 +303,27 @@ pub struct BrowserService {
 /// rendered before.
 #[derive(Clone, Default)]
 pub struct SharedPageCache(Arc<PageCache>);
+
+impl SharedPageCache {
+    pub fn get(&self, scope: &str, url: &str) -> Option<Arc<Page>> {
+        self.0.get(&cache_key(scope, url), None)
+    }
+}
+
+// Bound CPU and browser contexts across independent Reader cache keys.
+// Admission covers the render attempt including fallback and extraction.
+static READER_RENDERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+static READER_PARSES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+async fn reader_slot(
+    limiter: &'static tokio::sync::Semaphore,
+) -> Result<tokio::sync::SemaphorePermit<'static>, EngineError> {
+    tokio::time::timeout(Duration::from_secs(5), limiter.acquire())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or(EngineError::Timeout(5))
+}
 
 impl BrowserService {
     pub fn with_engines(engine: Arc<dyn BrowserEngine>, fallback: FallbackEngine) -> Self {
@@ -404,6 +435,7 @@ impl BrowserService {
     ///
     /// Caller must netguard-check `url` first — see crate docs.
     pub async fn page(&self, url: &str) -> Result<Page, EngineError> {
+        let _permit = reader_slot(&READER_RENDERS).await?;
         let host = host_of(url);
         if self.is_denylisted(&host) || !self.engine.is_usable() {
             return self.fallback.fetch_page(url).await;
@@ -461,9 +493,13 @@ impl BrowserService {
         parse_selector(selector)?;
         let page = self.page_shared(scope, url, fresh).await?;
         let selector = selector.to_string();
-        tokio::task::spawn_blocking(move || select_capped(&page.html, &selector))
-            .await
-            .map_err(|e| EngineError::Nav(format!("selector query failed: {e}")))?
+        let permit = reader_slot(&READER_PARSES).await?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            select_capped(&page.html, &selector)
+        })
+        .await
+        .map_err(|e| EngineError::Nav(format!("selector query failed: {e}")))?
     }
 
     /// Fill and submit a login form at `url` with `username`/`password` and
@@ -739,16 +775,9 @@ const PAGE_CACHE_MAX_ENTRIES: usize = 32;
 /// Most bytes (html + markdown) held at once.
 const PAGE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
-/// `scope` + the URL without its fragment (a `#section` never changes what
-/// the server renders).
+/// Retain fragments because a rendered page can use them as route keys.
 fn cache_key(scope: &str, url: &str) -> String {
-    let normalized = match reqwest::Url::parse(url) {
-        Ok(mut u) => {
-            u.set_fragment(None);
-            u.to_string()
-        }
-        Err(_) => url.to_string(),
-    };
+    let normalized = reqwest::Url::parse(url).map_or_else(|_| url.to_string(), |u| u.to_string());
     format!("{scope}\n{normalized}")
 }
 
@@ -1566,7 +1595,7 @@ mod tests {
     }
 
     /// Perf guard (F1/F11): navigate + page + query + summarize on one URL
-    /// render it exactly once; a `#fragment` is the same page.
+    /// render it exactly once.
     #[tokio::test]
     async fn page_shared_renders_a_url_once_and_query_reuses_it() {
         let (n, svc) = counting_svc(Duration::ZERO);
@@ -1575,7 +1604,7 @@ mod tests {
             .await
             .unwrap();
         let b = svc
-            .page_shared("ws1", "https://e.com/a#top", false)
+            .page_shared("ws1", "https://e.com/a", false)
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&a, &b));
@@ -1600,6 +1629,17 @@ mod tests {
             .await
             .is_err());
         assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn rendered_hash_routes_have_independent_cache_entries() {
+        let (n, svc) = counting_svc(Duration::ZERO);
+        for route in ["#first", "#second", "#first"] {
+            svc.page_shared("ws", &format!("https://example.com/{route}"), false)
+                .await
+                .unwrap();
+        }
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

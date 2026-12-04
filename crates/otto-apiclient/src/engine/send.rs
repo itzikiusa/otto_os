@@ -280,6 +280,14 @@ pub enum BodyCapture {
     /// drains small remainders without storing them so keep-alive connections can be reused,
     /// and drops oversized streams early instead of buffering 25 MiB that will be discarded.
     PreviewOnly,
+    /// Retain the display prefix and read to EOF for a duration assertion.
+    PreviewComplete,
+    /// Discard the response body (status/header/timing-only automation steps):
+    /// never allocates a body buffer, drains up to a small bounded remainder for
+    /// keep-alive reuse, and drops larger responses immediately.
+    DrainOnly,
+    /// Read to EOF without retaining the body for a duration assertion.
+    DrainComplete,
 }
 
 /// Build the outbound request and send it, returning an `ApiResponse` plus
@@ -423,15 +431,56 @@ pub async fn build_and_send_captured(
     const MAX_TEXT_DISPLAY: usize = 512 * 1024; // 512 KB rendered as text
     const PREVIEW_BUF_MAX: usize = MAX_TEXT_DISPLAY + 4;
     const PREVIEW_DRAIN_MAX: u64 = 1024 * 1024; // drain up to 1 MiB for keep-alive reuse
+    const DRAIN_ONLY_MAX: u64 = 64 * 1024; // bounded drain for body-free steps
     let dl_start = Instant::now();
     let mut response = resp;
     let declared_len = response.content_length();
+    let drain_only = matches!(capture, BodyCapture::DrainOnly | BodyCapture::DrainComplete);
+    let preview_only = matches!(
+        capture,
+        BodyCapture::PreviewOnly | BodyCapture::PreviewComplete
+    );
+    let drain_complete = matches!(
+        capture,
+        BodyCapture::DrainComplete | BodyCapture::PreviewComplete
+    );
     let (mut bytes, size_bytes, skipped_too_large, preview_truncated, downloaded_bytes) =
-        if let Some(cl) = declared_len.filter(|&cl| cl > MAX_INLINE as u64) {
+        if drain_only {
+            let mut total_read: u64 = 0;
+            let mut stopped_early = false;
+            if !drain_complete && declared_len.is_some_and(|cl| cl > DRAIN_ONLY_MAX) {
+                stopped_early = true;
+                drop(response);
+            } else {
+                while let Some(chunk) = response
+                    .chunk()
+                    .await
+                    .map_err(|e| describe_reqwest_error(&e, timeout))?
+                {
+                    total_read = total_read.saturating_add(chunk.len() as u64);
+                    if !drain_complete && total_read > DRAIN_ONLY_MAX {
+                        stopped_early = true;
+                        drop(response);
+                        break;
+                    }
+                }
+            }
+            let reported_size = declared_len.unwrap_or(total_read).min(i64::MAX as u64) as i64;
+            let more_bytes =
+                stopped_early || total_read > 0 || declared_len.is_some_and(|cl| cl > 0);
+            (
+                Vec::new(),
+                reported_size,
+                false,
+                more_bytes,
+                total_read.min(usize::MAX as u64) as usize,
+            )
+        } else if let Some(cl) = declared_len.filter(|&cl| !preview_only && cl > MAX_INLINE as u64)
+        {
             // Skip downloading bodies whose Content-Length already exceeds MAX_INLINE.
             drop(response);
             (Vec::new(), cl.min(i64::MAX as u64) as i64, true, false, 0)
-        } else if capture == BodyCapture::PreviewOnly {
+        } else if preview_only {
             let cap = declared_len
                 .map(|cl| (cl as usize).min(PREVIEW_BUF_MAX))
                 .unwrap_or(0);
@@ -449,7 +498,8 @@ pub async fn build_and_send_captured(
                     let take = (PREVIEW_BUF_MAX - buf.len()).min(chunk.len());
                     buf.extend_from_slice(&chunk[..take]);
                 }
-                if buf.len() >= PREVIEW_BUF_MAX
+                if !drain_complete
+                    && buf.len() >= PREVIEW_BUF_MAX
                     && (!drain_for_reuse || total_read > PREVIEW_DRAIN_MAX)
                 {
                     stopped_early = true;
@@ -457,7 +507,6 @@ pub async fn build_and_send_captured(
                     break;
                 }
             }
-            let unknown_oversized = declared_len.is_none() && stopped_early;
             let reported_size = declared_len.unwrap_or(total_read).min(i64::MAX as u64) as i64;
             let more_bytes = stopped_early
                 || total_read > buf.len() as u64
@@ -465,7 +514,7 @@ pub async fn build_and_send_captured(
             (
                 buf,
                 reported_size,
-                unknown_oversized,
+                false,
                 more_bytes,
                 total_read.min(usize::MAX as u64) as usize,
             )
@@ -518,7 +567,10 @@ pub async fn build_and_send_captured(
         },
     ));
 
-    let (body, truncated, too_large) = if skipped_too_large || bytes.len() > MAX_INLINE {
+    let (body, truncated, too_large) = if drain_only {
+        bytes = Vec::new();
+        (String::new(), preview_truncated, false)
+    } else if skipped_too_large || bytes.len() > MAX_INLINE {
         bytes = Vec::new();
         (String::new(), false, true)
     } else {
@@ -536,7 +588,7 @@ pub async fn build_and_send_captured(
             } else {
                 (text.into_owned(), false, false)
             };
-        if capture == BodyCapture::PreviewOnly {
+        if preview_only {
             bytes = Vec::new();
         }
         out
@@ -893,7 +945,7 @@ mod preview_tests {
     }
 
     #[tokio::test]
-    async fn preview_only_marks_chunked_response_exceeding_cap_as_too_large() {
+    async fn preview_only_retains_prefix_of_chunked_response_exceeding_cap() {
         // Serve a chunked (unknown-length) body > 1 MiB PREVIEW_DRAIN_MAX.
         const TOTAL: usize = 2 * 1024 * 1024;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -949,10 +1001,8 @@ mod preview_tests {
         server.abort();
         assert_eq!(resp.status, 200);
         assert!(raw.is_empty());
-        assert!(
-            resp.too_large,
-            "unknown-length preview hitting cap must report too_large=true"
-        );
-        assert!(resp.body.is_empty());
+        assert!(!resp.too_large);
+        assert!(resp.truncated);
+        assert_eq!(resp.body, "z".repeat(512 * 1024));
     }
 }

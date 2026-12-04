@@ -81,6 +81,9 @@ pub enum ClientMsg {
     Ack {
         seq: u64,
     },
+    Visibility {
+        visible: bool,
+    },
     Mouse {
         action: MouseAction,
         x: f64,
@@ -176,9 +179,20 @@ impl ClientMsg {
     }
 
     /// Frames that change the page (need Edit + the driver role). `ack` is the
-    /// only watch-only frame.
+    /// and viewer visibility are watch-only frames.
     pub fn is_drive(&self) -> bool {
-        !matches!(self, ClientMsg::Ack { .. })
+        !matches!(self, ClientMsg::Ack { .. } | ClientMsg::Visibility { .. })
+    }
+
+    /// Under load these continuous updates can be replaced by newer ones.
+    pub fn is_motion(&self) -> bool {
+        matches!(
+            self,
+            Self::Mouse {
+                action: MouseAction::Move | MouseAction::Wheel,
+                ..
+            }
+        )
     }
 }
 
@@ -190,6 +204,9 @@ pub enum ServerMsg {
     },
     Cursor {
         cursor: String,
+    },
+    Clipboard {
+        text: String,
     },
     Dialog {
         dialog_type: String,

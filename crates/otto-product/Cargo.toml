@@ -24,6 +24,8 @@ chrono = { workspace = true }
 async-trait = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true }
+bytes = { workspace = true }
+futures-util = { workspace = true }
 uuid = { workspace = true }
 base64 = { workspace = true }
 

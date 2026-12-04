@@ -5,7 +5,6 @@
   import { sectionLabel } from './sections';
   import PageBody from '../../lib/components/PageBody.svelte';
   import SettingToggle from './SettingToggle.svelte';
-  import AppearanceLightMode from './AppearanceLightMode.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   // Theme (native / pro-dark / warm), scheme (auto / light / dark), accent.
@@ -15,11 +14,11 @@
   import { radioKey } from '../../lib/radioKey';
   import { toasts } from '../../lib/toast.svelte';
   import { AMBIENT_MODES, ambientImage, type AmbientMode } from '../../lib/ambient';
-  import { processWallpaper } from '../../lib/wallpaper';
   import { barStore } from '../../lib/stores/bar.svelte';
   import type { BarPref } from '../../lib/floatingBar';
 
   // Below the fold: their own chunks, so the default Settings page paints light.
+  const LightModeSection = lazyComponent(() => import('./AppearanceLightMode.svelte'));
   const DbSection = lazyComponent(() => import('./AppearanceDatabase.svelte'));
   const SidebarSection = lazyComponent(() => import('./AppearanceSidebar.svelte'));
 
@@ -67,6 +66,7 @@
     if (!file) return;
     photoBusy = true;
     try {
+      const { processWallpaper } = await import('../../lib/wallpaper');
       const photo = await processWallpaper(file);
       if (ui.setAmbientPhoto(photo)) toasts.success('Wallpaper set', 'Stored on this device only.');
       else toasts.error('Couldn’t store the photo', 'This browser refused the storage — try a smaller image.');
@@ -79,6 +79,24 @@
 
   let accentRaf: number | null = null;
   let pendingAccent: string | null = null;
+  let belowFoldEl = $state<HTMLDivElement | null>(null);
+  let showBelowFold = $state(typeof IntersectionObserver === 'undefined');
+  $effect(() => {
+    const node = belowFoldEl;
+    if (!node || showBelowFold || typeof IntersectionObserver === 'undefined') return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          showBelowFold = true;
+          io.disconnect();
+        }
+      },
+      { rootMargin: '180px' },
+    );
+    io.observe(node);
+    return () => io.disconnect();
+  });
+
   function onAccentInput(val: string): void {
     pendingAccent = val;
     if (accentRaf !== null) return;
@@ -87,7 +105,8 @@
       if (pendingAccent !== null) {
         const next = pendingAccent;
         pendingAccent = null;
-        ui.setAccent(next);
+        ui.accent = next;
+        ui.applyTheme();
       }
     });
   }
@@ -155,7 +174,7 @@
     {/each}
   </div>
   <p class="hint-line">Right-to-left mirrors the layout for RTL languages (Hebrew, Arabic).</p>
-  <AppearanceLightMode />
+  <LazyMount lazy={LightModeSection} what="light mode settings" quiet />
 
   <div class="section-title">Accent color</div>
   <div class="row">
@@ -336,8 +355,12 @@
     </label>
   </div>
 
-  <LazyMount lazy={DbSection} what="the Database Explorer settings" variant="compact" />
-  <LazyMount lazy={SidebarSection} what="the sidebar settings" variant="compact" />
+  <div bind:this={belowFoldEl}>
+    {#if showBelowFold}
+      <LazyMount lazy={DbSection} what="the Database Explorer settings" variant="compact" />
+      <LazyMount lazy={SidebarSection} what="the sidebar settings" variant="compact" />
+    {/if}
+  </div>
   </PageBody>
 </div>
 

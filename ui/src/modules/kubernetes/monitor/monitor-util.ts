@@ -2,7 +2,8 @@
 // badge colouring, restart-class colours, number formatting, and the tiny
 // HTML allowlist used when rendering a watchdog report.
 
-import type { K8sMonitorHealth, K8sMonitorStatus, K8sRestartClass } from '../../../lib/api/types';
+import type { K8sFleetRow, K8sFleetSeries, K8sMonitorHealth, K8sMonitorStatus, K8sRestartClass } from '../../../lib/api/types';
+import type { K8sFleetSummary } from '../../../lib/k8s/extApi';
 
 export const WINDOWS = ['1h', '6h', '24h', '7d'] as const;
 export type Window = (typeof WINDOWS)[number];
@@ -192,4 +193,62 @@ export function reuseByKey<T>(prev: readonly T[], next: readonly T[], key: (item
     return n;
   });
   return same ? (prev as T[]) : out;
+}
+
+export interface FleetKpis {
+  restarts: number;
+  oom: number;
+  crash: number;
+  churn: number;
+  mem: number;
+  rps: number;
+  errPct: number;
+  pods: number;
+  workloads: number;
+}
+
+/** Compute Overview KPIs from the server's selection-wide summary when present,
+ *  falling back to loaded rows only for older daemons without `summary`. */
+export function computeFleetKpis(summary: K8sFleetSummary | null, rows: readonly K8sFleetRow[]): FleetKpis {
+  if (summary) {
+    return {
+      restarts: summary.restarts,
+      oom: summary.oom,
+      crash: summary.crash,
+      churn: summary.churn,
+      mem: summary.mem_last,
+      rps: summary.rps,
+      errPct: summary.err_pct,
+      pods: summary.pods,
+      workloads: summary.workloads,
+    };
+  }
+  let restarts = 0, oom = 0, crash = 0, churn = 0, mem = 0, rps = 0, err = 0, pods = 0;
+  for (const r of rows) {
+    restarts += r.restarts.oom + r.restarts.crash + r.restarts.probe + r.restarts.unknown;
+    oom += r.restarts.oom;
+    crash += r.restarts.crash;
+    churn += r.churn;
+    mem += r.mem_last;
+    rps += r.rps;
+    err += (r.rps * r.err_pct) / 100;
+    pods += r.pods;
+  }
+  return { restarts, oom, crash, churn, mem, rps, errPct: rps > 0 ? (100 * err) / rps : 0, pods, workloads: rows.length };
+}
+
+/** Direct structural equality for K8sFleetSeries (avoids JSON.stringify allocations on every live tick). */
+export function sameFleetSeries(a: K8sFleetSeries, b: K8sFleetSeries): boolean {
+  if (a === b) return true;
+  if (a.window !== b.window || a.metric !== b.metric || a.by !== b.by || a.step_secs !== b.step_secs) return false;
+  if (a.series.length !== b.series.length) return false;
+  for (let i = 0; i < a.series.length; i++) {
+    const sa = a.series[i];
+    const sb = b.series[i];
+    if (sa.key !== sb.key || sa.label !== sb.label || sa.points.length !== sb.points.length) return false;
+    for (let j = 0; j < sa.points.length; j++) {
+      if (sa.points[j].t !== sb.points[j].t || sa.points[j].v !== sb.points[j].v) return false;
+    }
+  }
+  return true;
 }

@@ -2,90 +2,68 @@
   // Triggers configuration panel: list, add, toggle and delete workflow
   // triggers (schedule / webhook / event).  Shown in the workflow inspector
   // sidebar when the "Triggers" tab is active.
-  import { onDestroy } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { toastError } from '../../lib/toastError';
-  import Icon, { type IconName } from '../../lib/components/Icon.svelte';
+  import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import Switch from '../../lib/components/Switch.svelte';
   import { loadErrorText } from '../../lib/loadError';
-  import { api, baseUrl } from '../../lib/api/client';
+  import { api, ApiError, baseUrl } from '../../lib/api/client';
   import { liveQuery, type LiveEvent } from '../../lib/live';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
+  import { announceShown } from '../../lib/announce.svelte';
   import { confirmOutward, destWho } from '../../lib/confirmOutward';
-  import type { WorkflowTrigger, TriggerKind } from '../../lib/api/types';
-  import { buildTriggerSpec, chatBindingHow, defaultTriggerForm, formFromTrigger, EVENT_KINDS } from './triggerForm';
+  import type { WorkflowTrigger } from '../../lib/api/types';
+  import {
+    buildTriggerSpec,
+    chatBindingHow,
+    clearTriggerDraft,
+    defaultTriggerForm,
+    EVENT_FIELDS,
+    EVENT_KINDS,
+    formFromTrigger,
+    getTriggerDraft,
+    setTriggerDraft,
+    triggerFormSignature,
+    validateTriggerForm,
+    type TriggerFieldErrors,
+  } from './triggerForm';
+  import {
+    CRON_PRESETS,
+    describeTriggerSpec,
+    isLoopbackBase,
+    mapTriggerServerError,
+    TRIGGER_KIND_LABEL,
+    triggerKindIcon,
+    webhookUrlFor,
+  } from './triggerHelpers';
   import { copyTextOrThrow } from '../../lib/clipboard';
-  import { cadenceLabel, cronHuman } from '../../lib/cadence';
+  import { cronHuman } from '../../lib/cadence';
+  import TriggerChatSnippet from './TriggerChatSnippet.svelte';
   import TriggerStatus from './TriggerStatus.svelte';
   import ScheduledByTasks from './ScheduledByTasks.svelte';
-
-  const CRON_PRESETS = [
-    { label: 'Every 15m', expr: '*/15 * * * *' },
-    { label: 'Hourly', expr: '0 * * * *' },
-    { label: 'Daily 9am', expr: '0 9 * * *' },
-    { label: 'Weekdays 9am', expr: '0 9 * * 1-5' },
-  ] as const;
 
   interface Props {
     workflowId: string;
     workflowName?: string;
     triggers: WorkflowTrigger[];
     ontriggers?: (ts: WorkflowTrigger[]) => void;
+    ondraftdirty?: (dirty: boolean) => void;
   }
 
-  let { workflowId, workflowName = '', triggers = $bindable([]), ontriggers }: Props = $props();
+  let { workflowId, workflowName = '', triggers = $bindable([]), ontriggers, ondraftdirty }: Props = $props();
 
-  // A copy-paste chat (Slack/Telegram) message that triggers THIS workflow by
-  // name. Name is pre-filled; the rest are placeholders the user fills in. Copy
-  // it, paste it into a channel where the bot lives, and pin it for reuse. The
-  // bot mention is per-workspace (set in the Slack/Telegram client), so it's a
-  // placeholder here — the parser keys off `Action: Workflow`, not the mention.
-  const chatSnippet = $derived(
-    `@<your-bot>\n` +
-      `Action: Workflow\n` +
-      `Name: ${workflowName || '<workflow name>'}\n` +
-      `Msg: what you want done — instructions for the agents\n` +
-      `Jira ticket:\n` +
-      `Working Directory: /abs/path/to/repo\n` +
-      `Branch: <base branch>, create wt from it\n` +
-      `Relevant Info: ~/other/repo\n` +
-      `Goals:\n` +
-      `  - goal 1\n` +
-      `  - under 20 minutes`,
-  );
+  const uid = $props.id();
+  const errId = (field: keyof TriggerFieldErrors) => (fieldErrors[field] ? `${uid}-${field}` : undefined);
   let alive = true;
-  let copiedTimer: ReturnType<typeof setTimeout> | null = null;
   onDestroy(() => {
     alive = false;
-    if (copiedTimer) {
-      clearTimeout(copiedTimer);
-      copiedTimer = null;
-    }
   });
-  let copied = $state(false);
-  async function copyChat(): Promise<void> {
-    try {
-      await copyTextOrThrow(chatSnippet);
-      copied = true;
-      if (copiedTimer) clearTimeout(copiedTimer);
-      copiedTimer = setTimeout(() => {
-        copied = false;
-        copiedTimer = null;
-      }, 1500);
-    } catch {
-      toasts.error('Couldn’t copy to the clipboard', 'Select the text and copy it manually.');
-    }
-  }
 
-  /** A webhook trigger's full URL — the token in the path IS the credential
-   *  (no bearer needed), so it could not be used from the UI before: the row
-   *  showed only the token's first 8 characters. */
   function webhookUrl(t: WorkflowTrigger): string | null {
-    const tok = t.spec?.token;
-    if (typeof tok !== 'string' || !tok) return null;
-    return `${baseUrl()}/api/v1/workflows/${encodeURIComponent(workflowId)}/webhook/${encodeURIComponent(tok)}`;
+    return webhookUrlFor(baseUrl(), workflowId, t);
   }
 
   async function copyWebhook(t: WorkflowTrigger): Promise<void> {
@@ -111,24 +89,63 @@
     }
   }
 
-  let adding = $state(false);
-  let form = $state(defaultTriggerForm());
-  let editingId = $state<string | null>(null);
-  let originalSpec: Record<string, unknown> = {};
+  const initialDraft = untrack(() => getTriggerDraft(workflowId));
+  let adding = $state(initialDraft?.adding ?? false);
+  let form = $state(initialDraft?.form ?? defaultTriggerForm());
+  let editingId = $state<string | null>(initialDraft?.editingId ?? null);
+  let originalSpec: Record<string, unknown> = initialDraft?.originalSpec ?? {};
+  let baselineSig = $state(initialDraft?.baselineSig ?? '');
   let preview = $state<string[] | null>(null);
   let previewTimezone = $state('UTC');
   let previewing = $state(false);
-  function edit(t?: WorkflowTrigger): void {
+  let previewTransportError = $state<string | null>(null);
+  let serverFieldErrors = $state<TriggerFieldErrors>({});
+  let saveError = $state<string | null>(null);
+  let saveTransportError = $state<string | null>(null);
+
+  const localErrors = $derived(adding ? validateTriggerForm(form) : {});
+  const fieldErrors = $derived<TriggerFieldErrors>({ ...localErrors, ...serverFieldErrors });
+  const draftDirty = $derived(adding && triggerFormSignature(form) !== baselineSig);
+
+  $effect(() => {
+    setTriggerDraft(workflowId, adding ? { adding, editingId, originalSpec, form: $state.snapshot(form), baselineSig } : null);
+    ondraftdirty?.(draftDirty);
+  });
+
+  function clearServerErrors(): void {
+    serverFieldErrors = {};
+    saveError = null;
+    saveTransportError = null;
+    previewTransportError = null;
+  }
+
+  function mapServerValidationError(msg: string): TriggerFieldErrors {
+    return mapTriggerServerError(msg);
+  }
+
+  async function edit(t?: WorkflowTrigger): Promise<void> {
+    if (draftDirty && !(await confirmer.ask('Discard the unsaved changes to this trigger?', { title: 'Discard changes', danger: true, confirmLabel: 'Discard' }))) return;
     editingId = t?.id ?? null;
     originalSpec = t ? { ...(t.spec as Record<string, unknown>) } : {};
-    form = t ? formFromTrigger(t) : defaultTriggerForm();
+    const nextForm = t ? formFromTrigger(t) : defaultTriggerForm();
+    form = nextForm;
+    baselineSig = triggerFormSignature(nextForm);
     preview = null;
+    clearServerErrors();
     adding = true;
+  }
+  function cancelForm(): void {
+    adding = false;
+    clearServerErrors();
+    clearTriggerDraft(workflowId);
+    ondraftdirty?.(false);
   }
   let previewAc: AbortController | null = null;
   let previewSeq = 0;
 
   async function previewTrigger(): Promise<void> {
+    clearServerErrors();
+    if (Object.keys(localErrors).length > 0) return;
     previewAc?.abort();
     const ac = new AbortController();
     previewAc = ac;
@@ -144,8 +161,17 @@
       if (!alive || ac.signal.aborted || seq !== previewSeq) return;
       previewTimezone = timezone;
       preview = result.next_fire_times;
+      previewTransportError = null;
     } catch (e) {
-      if (alive && !ac.signal.aborted && seq === previewSeq) toastError('Couldn’t preview the trigger', e);
+      if (!alive || ac.signal.aborted || seq !== previewSeq) return;
+      const msg = loadErrorText(e);
+      if (e instanceof ApiError && (e.status === 400 || e.status === 422)) {
+        const mapped = mapServerValidationError(msg);
+        serverFieldErrors = mapped;
+        if (!Object.keys(mapped).length) saveError = msg;
+      } else {
+        previewTransportError = msg;
+      }
     } finally {
       if (alive && seq === previewSeq) previewing = false;
     }
@@ -161,6 +187,7 @@
       atTime: form.atTime,
       weekday: form.weekday,
       cron: form.cron,
+      runAt: form.runAt,
       timezone: form.timezone,
     });
     void sig;
@@ -168,12 +195,16 @@
     previewAc = null;
     preview = null;
     previewing = false;
+    serverFieldErrors = {};
+    previewTransportError = null;
     if (!adding || form.kind !== 'schedule') return;
-    if (form.cadence === 'cron' && form.cron.trim().split(/\s+/).length !== 5) return;
+    if (Object.keys(localErrors).length > 0) return;
     const timezone = form.timezone;
     let spec: Record<string, unknown>;
     try {
-      spec = buildSpec();
+      // Untracked: the spec also reads the prompt/result fields, which must not
+      // re-fire (and blank) the preview on every keystroke; `sig` lists what does.
+      spec = untrack(buildSpec);
     } catch {
       return;
     }
@@ -189,8 +220,17 @@
           if (ac.signal.aborted || !alive || seq !== previewSeq) return;
           previewTimezone = timezone;
           preview = result.next_fire_times.slice(0, 3);
+          previewTransportError = null;
         })
-        .catch(() => {})
+        .catch((e) => {
+          if (ac.signal.aborted || !alive || seq !== previewSeq) return;
+          const msg = loadErrorText(e);
+          if (e instanceof ApiError && (e.status === 400 || e.status === 422)) {
+            serverFieldErrors = mapServerValidationError(msg);
+          } else {
+            previewTransportError = msg;
+          }
+        })
         .finally(() => {
           if (alive && seq === previewSeq) previewing = false;
         });
@@ -224,22 +264,24 @@
     }
   }
 
-  const KIND_LABEL: Record<string, string> = { schedule: 'Schedule', webhook: 'Webhook', event: 'Event', chat: 'Chat binding' };
+  const KIND_LABEL = TRIGGER_KIND_LABEL;
 
   $effect(() => {
     if (workflowId) void load();
   });
 
-  // A trigger firing starts a run: refresh "Last fired" on run events instead
+  // A trigger firing starts a run: refresh "Last fired" on run starts instead
   // of only when the panel is reopened (events carry no workflow id, so any
-  // run of the workspace counts; rate-capped).
+  // run of the workspace counts; rate-capped). A start is a queued run or a
+  // run's first steps — not every later node update of every run.
   $effect(() => {
     const id = workflowId;
     const wid = ws.currentId;
     if (!id) return;
     const poller = liveQuery({
       on: ['workflow_run_updated'],
-      match: (ev: LiveEvent) => ev.workspace_id === wid,
+      match: (ev: LiveEvent) =>
+        ev.workspace_id === wid && (ev.status === 'pending' || (ev.status === 'running' && ev.nodes_done === 0 && Number(ev.nodes_total) > 0)),
       fallbackMs: 60_000,
       minIntervalMs: 5_000,
       immediate: false,
@@ -294,11 +336,15 @@
 
   async function addTrigger(): Promise<void> {
     if (saving) return;
+    clearServerErrors();
+    if (Object.keys(localErrors).length > 0) return;
     let spec: Record<string, unknown>;
     try {
       spec = buildSpec();
     } catch (e) {
-      toastError(editingId ? 'Couldn’t update the trigger' : 'Couldn’t add the trigger', e);
+      const msg = loadErrorText(e);
+      serverFieldErrors = mapServerValidationError(msg);
+      if (!Object.keys(serverFieldErrors).length) saveError = msg;
       return;
     }
     const nextOut = outwardDeliveryInfo(spec);
@@ -313,6 +359,19 @@
       });
       if (!ok || !alive) return;
     }
+    // A binding lets a chat start runs here and posts into it: say so once.
+    const bindKey = (s: Record<string, unknown>) => JSON.stringify([s.channel, s.chat, s.thread, s.mention_only]);
+    if (form.kind === 'chat' && (!editingId || bindKey(spec) !== bindKey(originalSpec))) {
+      const net = form.chatChannel === 'slack' ? 'Slack channel' : 'Telegram chat';
+      const ok = await confirmOutward({
+        verb: editingId ? 'Save binding' : 'Add binding',
+        title: 'Let a chat start this workflow?',
+        where: `${net} ${String(spec.chat)}${spec.thread ? ` (thread ${String(spec.thread)})` : ''}`,
+        what: `${chatBindingHow(spec)} Each run of “${workflowName || 'this workflow'}” runs agents on this Mac and posts its progress and each step’s file in the thread.`,
+        who: `Everyone in that ${net.split(' ')[1]} can start runs and sees what is posted.`,
+      });
+      if (!ok || !alive) return;
+    }
     saving = true;
     try {
       const t = editingId
@@ -322,9 +381,19 @@
       triggers = editingId ? triggers.map((old) => old.id === t.id ? t : old) : [...triggers, t];
       ontriggers?.(triggers);
       adding = false;
+      clearTriggerDraft(workflowId);
+      ondraftdirty?.(false);
       toasts.success(editingId ? 'Trigger updated' : 'Trigger added');
     } catch (e) {
-      toastError(editingId ? 'Couldn’t update the trigger' : 'Couldn’t add the trigger', e);
+      if (!alive) return;
+      const msg = loadErrorText(e);
+      if (e instanceof ApiError && (e.status === 400 || e.status === 422)) {
+        const mapped = mapServerValidationError(msg);
+        serverFieldErrors = mapped;
+        if (!Object.keys(mapped).length) saveError = msg;
+      } else {
+        saveTransportError = msg;
+      }
     } finally {
       saving = false;
     }
@@ -363,37 +432,8 @@
     }
   }
 
-  function describeSpec(t: WorkflowTrigger): string {
-    const s = t.spec as Record<string, unknown>;
-    if (t.kind === 'schedule') {
-      const c = s.cadence as string | undefined;
-      // The shared label (ux-design-2-04): "Every day", not "every 1440 min".
-      if (c && ['interval', 'daily', 'weekly', 'cron', 'once'].includes(c)) {
-        return cadenceLabel(s, typeof s.timezone === 'string' ? s.timezone : 'UTC', { cronWords: true });
-      }
-      return 'Custom schedule';
-    }
-    if (t.kind === 'webhook') {
-      const tok = s.token as string | undefined;
-      return tok ? `token: ${tok.slice(0, 8)}…` : 'token pending';
-    }
-    if (t.kind === 'event') return `on ${s.event_kind ?? 'event'}`;
-    if (t.kind === 'chat') {
-      const ch = (s.channel as string | undefined) ?? '?';
-      const chat = (s.chat as string | undefined) ?? '?';
-      const thread = s.thread ? ` · thread ${s.thread}` : '';
-      const mention = s.mention_only ? ' · @mention only' : '';
-      return `${ch}: ${chat}${thread}${mention}`;
-    }
-    return '';
-  }
-
-  function kindIcon(kind: TriggerKind): IconName {
-    if (kind === 'schedule') return 'clock';
-    if (kind === 'webhook') return 'zap';
-    if (kind === 'chat') return 'comment';
-    return 'bell';
-  }
+  const describeSpec = describeTriggerSpec;
+  const kindIcon = triggerKindIcon;
 </script>
 
 <div class="tp">
@@ -406,6 +446,8 @@
 
   {#if adding}
     <div class="add-form">
+      <!-- Read-only while saving: an edit typed then would be lost when the save closes the form. -->
+      <fieldset class="add-fs" disabled={saving}>
       <label class="fl">
         <span>Kind</span>
         <select
@@ -428,26 +470,33 @@
             <option value="daily">Daily</option>
             <option value="weekly">Weekly</option>
             <option value="cron">Cron</option>
+            <option value="once">Once</option>
           </select>
         </label>
         {#if form.cadence === 'interval'}
           <label class="fl">
             <span>Every (minutes, min 5)</span>
-            <input type="number" min="5" max="10080" bind:value={form.everyMin} />
+            <input type="number" min="5" max="10080" aria-invalid={fieldErrors.everyMin ? 'true' : undefined} aria-describedby={errId('everyMin')} bind:value={form.everyMin} />
           </label>
+          {#if fieldErrors.everyMin}<p class="field-err" id={errId('everyMin')}>{fieldErrors.everyMin}</p>{/if}
+        {:else if form.cadence === 'once'}
+          <label class="fl"><span>On (in the timezone below)</span><input type="datetime-local" aria-invalid={fieldErrors.runAt ? 'true' : undefined} aria-describedby={errId('runAt')} bind:value={form.runAt} /></label>
+          {#if fieldErrors.runAt}<p class="field-err" id={errId('runAt')}>{fieldErrors.runAt}</p>{/if}
         {:else if form.cadence === 'cron'}
-          <label class="fl"><span>Cron (5 fields)</span><input dir="ltr" bind:value={form.cron} placeholder="0 9 * * 1-5" /></label>
+          <label class="fl"><span>Cron (5 fields)</span><input dir="ltr" aria-invalid={fieldErrors.cron ? 'true' : undefined} aria-describedby={errId('cron')} bind:value={form.cron} placeholder="0 9 * * 1-5" /></label>
+          {#if fieldErrors.cron}<p class="field-err" id={errId('cron')}>{fieldErrors.cron}</p>{/if}
           <div class="preset-row" role="group" aria-label="Cron presets">
             {#each CRON_PRESETS as p (p.expr)}
               <button type="button" class="preset-chip" class:on={form.cron.trim() === p.expr} aria-pressed={form.cron.trim() === p.expr} onclick={() => (form.cron = p.expr)}>{p.label}</button>
             {/each}
           </div>
-          {#if cronHuman(form.cron)}<p class="hint">{cronHuman(form.cron)}</p>{/if}
+          {#if !fieldErrors.cron && cronHuman(form.cron)}<p class="hint">{cronHuman(form.cron)}</p>{/if}
         {:else}
           <label class="fl">
             <span>At (HH:MM, in the timezone below)</span>
-            <input dir="ltr" type="text" placeholder="09:00" bind:value={form.atTime} />
+            <input dir="ltr" type="text" placeholder="09:00" aria-invalid={fieldErrors.atTime ? 'true' : undefined} aria-describedby={errId('atTime')} bind:value={form.atTime} />
           </label>
+          {#if fieldErrors.atTime}<p class="field-err" id={errId('atTime')}>{fieldErrors.atTime}</p>{/if}
           {#if form.cadence === 'weekly'}
             <label class="fl">
               <span>Weekday</span>
@@ -459,15 +508,17 @@
             </label>
           {/if}
         {/if}
-        <label class="fl"><span>Timezone (IANA)</span><input dir="auto" bind:value={form.timezone} placeholder="Asia/Jerusalem" /></label>
+        <label class="fl"><span>Timezone (IANA)</span><input dir="auto" aria-invalid={fieldErrors.timezone ? 'true' : undefined} aria-describedby={errId('timezone')} bind:value={form.timezone} placeholder="Asia/Jerusalem" /></label>
+        {#if fieldErrors.timezone}<p class="field-err" id={errId('timezone')}>{fieldErrors.timezone}</p>{/if}
         <label class="fl"><span>Run prompt</span><textarea dir="auto" bind:value={form.prompt} rows="3"></textarea></label>
       {:else if form.kind === 'event'}
         <label class="fl">
           <span>Event kind</span>
           <select bind:value={form.eventKind}>{#each EVENT_KINDS as [value, label] (value)}<option {value}>{label}</option>{/each}</select>
         </label>
-        <label class="fl"><span>Match fields (JSON)</span><textarea dir="ltr" rows="3" bind:value={form.filter}></textarea></label>
-        <p class="hint">All specified fields must match the event.</p>
+        <label class="fl"><span>Match fields (JSON)</span><textarea dir="ltr" rows="3" aria-invalid={fieldErrors.filter ? 'true' : undefined} aria-describedby={errId('filter')} bind:value={form.filter}></textarea></label>
+        {#if fieldErrors.filter}<p class="field-err" id={errId('filter')}>{fieldErrors.filter}</p>{/if}
+        <p class="hint">All specified fields must match the event. Fields: {(EVENT_FIELDS[form.eventKind] ?? []).join(', ')}.</p>
       {:else if form.kind === 'chat'}
         <label class="fl">
           <span>Channel</span>
@@ -503,8 +554,8 @@
       {:else}
         <p class="hint">
           A unique token will be auto-generated. Call
-          <code>POST /workflows/{workflowId}/webhook/&#123;token&#125;</code>
-          from any external system to start a run.
+          <code>POST {baseUrl()}/api/v1/workflows/{workflowId}/webhook/&#123;token&#125;</code>
+          to start a run.{isLoopbackBase(baseUrl()) ? ' This address works only on this Mac: GitHub, Jira and other external systems can’t reach it unless Otto’s network listener or Phone access is on.' : ''}
         </p>
       {/if}
 
@@ -514,13 +565,20 @@
         <label class="fl"><span>Thread (optional)</span><input dir="auto" bind:value={form.resultThread} /></label>
       {/if}
       <label class="fl"><span>Result webhook (optional)</span><input dir="ltr" type="url" bind:value={form.resultWebhook} placeholder="https://example.com/result" /></label>
-      <button class="btn small" disabled={previewing} onclick={previewTrigger}>{previewing ? 'Checking…' : 'Preview / validate'}</button>
-      {#if preview}
+      </fieldset>
+      <button class="btn small" disabled={previewing || Object.keys(localErrors).length > 0} onclick={previewTrigger}>{previewing ? 'Checking…' : 'Preview / validate'}</button>
+      {#if previewTransportError}
+        <LoadState what="trigger preview" variant="compact" error={previewTransportError} empty onretry={() => void previewTrigger()} />
+      {:else if preview}
         <div class="hint">{#if preview.length}Next fires ({previewTimezone.trim() || 'UTC'}):<ul>{#each preview as at, i (`${i}:${at}`)}<li>{formatPreviewTime(at, previewTimezone)}</li>{/each}</ul>{:else}Trigger configuration is valid.{/if}</div>
       {/if}
+      {#if saveError}<p class="field-err" use:announceShown={{ text: saveError, assertive: true }}>{saveError}</p>{/if}
+      {#if saveTransportError}
+        <LoadState what="saving the trigger" variant="compact" error={saveTransportError} empty onretry={() => void addTrigger()} />
+      {/if}
       <div class="add-btns">
-        <button class="btn ghost small" onclick={() => (adding = false)}>Cancel</button>
-        <button class="btn primary small" disabled={saving} onclick={addTrigger}>
+        <button class="btn ghost small" onclick={cancelForm}>Cancel</button>
+        <button class="btn primary small" disabled={saving || Object.keys(localErrors).length > 0} onclick={addTrigger}>
           {saving ? 'Saving…' : editingId ? 'Save trigger' : 'Add trigger'}
         </button>
       </div>
@@ -566,66 +624,10 @@
   {/each}
   </LoadState>
   <ScheduledByTasks {workflowId} />
-
-  <!-- Trigger from chat: a copy-paste message that starts this workflow by name.
-       Copy → paste into Slack/Telegram → pin it for one-click reuse. -->
-  <div class="chat-trig">
-    <div class="st-head">
-      <span class="tp-title">Trigger from chat</span>
-      <button class="btn ghost small" onclick={copyChat}>
-        <Icon name={copied ? 'check' : 'copy'} size={12} /> {copied ? 'Copied' : 'Copy'}
-      </button>
-    </div>
-    <p class="st-hint">
-      Post this in a Slack/Telegram channel where the Otto bot is configured for
-      this workspace, then <strong>pin it</strong> to reuse it. The bot matches the
-      workflow by <strong>Name</strong> and starts a run (case, spacing and dash style
-      don’t matter; an unknown name gets a “Did you mean” reply).
-    </p>
-    <pre class="st-snip">{chatSnippet}</pre>
-    <p class="st-hint">
-      Reply <code>help</code> in the thread for all commands;
-      <code>status</code> / <code>skip</code> / <code>abort</code> control a running run.
-    </p>
-  </div>
+  <TriggerChatSnippet {workflowName} />
 </div>
 
 <style>
-  .chat-trig {
-    margin-top: 8px;
-    padding-top: 10px;
-    border-top: 1px solid var(--border);
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-  .st-head {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-  .st-head .tp-title {
-    flex: 1;
-  }
-  .st-hint {
-    margin: 0;
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    line-height: 1.5;
-  }
-  .st-snip {
-    margin: 0;
-    padding: 8px 10px;
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    font-family: var(--font-mono);
-    font-size: var(--fs-xs);
-    line-height: 1.5;
-    white-space: pre-wrap;
-    color: var(--text);
-    overflow-x: auto;
-  }
   /* Inside the editor's Detail pane, right under its tab strip: no line of its own. */
   .tp {
     display: flex;
@@ -654,6 +656,7 @@
     flex-direction: column;
     gap: 8px;
   }
+  .add-fs { display: contents; }
   .fl {
     display: flex;
     flex-direction: column;
@@ -698,6 +701,11 @@
   .hint {
     font-size: var(--fs-xs);
     color: var(--text-dim);
+    margin: 0;
+  }
+  .field-err {
+    font-size: var(--fs-xs);
+    color: var(--danger);
     margin: 0;
   }
   .preset-row { display: flex; flex-wrap: wrap; gap: 4px; }

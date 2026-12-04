@@ -11,7 +11,7 @@ use otto_core::auth::AuthUser;
 use otto_core::{Error, Result};
 use serde::Deserialize;
 
-use super::sse_framing::build_collab_sse_response;
+use super::sse_framing::build_collab_frame_sse_response;
 use super::ApiResult;
 use crate::target::ResolvedTarget;
 use crate::types::{
@@ -241,10 +241,10 @@ pub(super) async fn collab_guest_events(
     let token = extract_collab_token(&headers)?;
     ensure_host_active(&ctx, &room_id).await?;
     let peer_id = q.peer_id.filter(|p| !p.trim().is_empty());
-    let (room, rx) = ctx
-        .ide()
-        .collab
-        .subscribe_peer(&room_id, &token, peer_id.as_deref())?;
+    let (room, rx) =
+        ctx.ide()
+            .collab
+            .subscribe_peer_frames(&room_id, &token, peer_id.as_deref())?;
     // When the stream ends (tab closed, network gone) the peer starts its
     // grace period; a peer with no stream left is freed after it.
     let on_close = peer_id.map(|peer_id| {
@@ -252,7 +252,7 @@ pub(super) async fn collab_guest_events(
         Box::new(move || engine.collab.peer_stream_closed(&room_id, &peer_id))
             as Box<dyn FnOnce() + Send>
     });
-    Ok(build_collab_sse_response(room, rx, on_close))
+    Ok(build_collab_frame_sse_response(room, rx, on_close))
 }
 
 pub(super) async fn collab_guest_cursor(
@@ -348,12 +348,20 @@ pub(super) async fn collab_guest_edit(
     // Commit buffer version under the room lock BEFORE writing to disk so a racing
     // `base_version` conflict never overwrites target files. Peers hear "saved"
     // only after the write succeeds.
-    let version = ctx.ide().collab.apply_edit(&room_id, &req, false)?;
+    let need_save_content = resolved_for_save.is_some() && !req.edits.is_empty();
+    let (version, assembled_content) =
+        ctx.ide()
+            .collab
+            .apply_edit_for_save(&room_id, &req, false, need_save_content)?;
 
     if let Some(resolved) = resolved_for_save {
+        let to_write = assembled_content
+            .as_deref()
+            .or(req.content.as_deref())
+            .ok_or_else(|| Error::Invalid("content or edits is required".into()));
         ctx.ide()
             .targets
-            .write_file(&resolved, &req.path, &req.content, None, false)
+            .write_file(&resolved, &req.path, to_write?, None, false)
             .await?;
         ctx.ide()
             .collab

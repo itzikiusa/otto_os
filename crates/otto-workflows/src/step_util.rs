@@ -736,48 +736,25 @@ pub fn parse_checks(v: Option<&Value>) -> Vec<(String, String)> {
     out
 }
 
-/// Locate the interrupted step's handoff file: `step{N}-{slug(name)}.md` in
-/// `<data_dir>/workflow-context/<run_id>/`, where N (the execution-order step
-/// number) is unknown after a restart — so match on the slug, require the
-/// mtime to postdate the step's recorded start (a leftover from an earlier
-/// attempt is cleared before each submit, but stay defensive), and require
-/// non-trivial content. Returns the file's content.
-#[allow(clippy::disallowed_methods)] // sync helper: the engine runs it via offload::blocking
+/// Read the exact handoff belonging to the attempt.
+#[allow(clippy::disallowed_methods)] // the engine calls this on the blocking pool
 pub fn find_step_handoff(
     dir: &std::path::Path,
-    slug: &str,
-    started_at: Option<chrono::DateTime<chrono::Utc>>,
-) -> Option<String> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        // step{N}-{slug}.md exactly (no loop-iteration/inner suffixes — those
-        // belong to inner steps the loop node itself re-drives).
-        let Some(rest) = name.strip_prefix("step") else {
-            continue;
-        };
-        let Some(tail) = rest
-            .split_once('-')
-            .and_then(|(n, tail)| n.chars().all(|c| c.is_ascii_digit()).then_some(tail))
-        else {
-            continue;
-        };
-        if tail != format!("{slug}.md") {
-            continue;
-        }
-        let meta = entry.metadata().ok()?;
-        if let (Some(start), Ok(modified)) = (started_at, meta.modified()) {
-            let modified: chrono::DateTime<chrono::Utc> = modified.into();
-            if modified < start {
-                continue;
-            }
-        }
-        let content = std::fs::read_to_string(entry.path()).ok()?;
-        if content.trim().len() > 40 {
-            return Some(content);
-        }
+    base: &str,
+    started_at: chrono::DateTime<chrono::Utc>,
+) -> Option<(String, chrono::DateTime<chrono::Utc>)> {
+    if !crate::context::is_bare_name(base) {
+        return None;
     }
-    None
+    let file = otto_core::paths::confine_join(dir, &format!("{base}.md"))?;
+    let file = otto_core::paths::resolves_under(dir, &file)?;
+    let meta = std::fs::metadata(&file).ok()?;
+    let modified = meta.modified().ok()?.into();
+    if !meta.is_file() || modified < started_at {
+        return None;
+    }
+    let content = std::fs::read_to_string(file).ok()?;
+    (content.trim().len() > 40).then_some((content, modified))
 }
 
 pub fn loop_checkpoint(

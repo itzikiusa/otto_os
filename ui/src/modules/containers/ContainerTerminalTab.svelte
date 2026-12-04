@@ -5,7 +5,8 @@
   import { untrack } from 'svelte';
   import LazyTerminal from '../../lib/components/LazyTerminal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
-  import { api } from '../../lib/api/client';
+  import LoadState from '../../lib/components/LoadState.svelte';
+  import { ApiError, api } from '../../lib/api/client';
   import { containersApi } from '../../lib/api/containers';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { NO_WORKSPACE } from '../../lib/labels';
@@ -24,7 +25,9 @@
   let sessionId = $state<string | null>(null);
   let status = $state<SessionStatus | null>(null);
   let opening = $state(false);
+  let closing = $state(false);
   let error = $state('');
+  let closeError = $state('');
   let customCommand = $state('');
   let openSeq = 0;
 
@@ -56,15 +59,41 @@
     }
   }
 
-  async function closeShell(): Promise<void> {
+  async function closeShell(silent = false): Promise<boolean> {
     const id = sessionId;
-    sessionId = null;
-    status = null;
-    if (!id) return;
+    if (!id) return true;
+    if (silent) {
+      sessionId = null;
+      status = null;
+      closing = false;
+      closeError = '';
+      void api.del(`/sessions/${id}`).catch(() => {});
+      return true;
+    }
+    if (closing) return false;
+    closing = true;
+    closeError = '';
     try {
       await api.del(`/sessions/${id}`);
-    } catch {
-      /* best-effort teardown */
+      if (sessionId === id) {
+        sessionId = null;
+        status = null;
+      }
+      return true;
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) {
+        if (sessionId === id) {
+          sessionId = null;
+          status = null;
+        }
+        return true;
+      }
+      if (sessionId === id) {
+        closeError = loadErrorText(e);
+      }
+      return false;
+    } finally {
+      closing = false;
     }
   }
 
@@ -72,12 +101,14 @@
     void containerId;
     untrack(() => {
       opening = false;
+      closing = false;
       error = '';
+      closeError = '';
       customCommand = '';
     });
     return () => {
       openSeq += 1;
-      untrack(() => void closeShell());
+      untrack(() => void closeShell(true));
     };
   });
 </script>
@@ -100,10 +131,20 @@
         <span class="ct-exec-status">{status}</span>
       {/if}
       <span class="ct-exec-spacer"></span>
-      <button type="button" class="btn small" onclick={() => void closeShell()}>
-        Close shell
+      <button type="button" class="btn small" disabled={closing} onclick={() => void closeShell()}>
+        {closing ? 'Closing shell…' : 'Close shell'}
       </button>
     </div>
+    {#if closeError}
+      <div class="ct-exec-close-err">
+        <LoadState
+          variant="compact"
+          what="container shell teardown"
+          error={closeError}
+          onretry={() => void closeShell()}
+        />
+      </div>
+    {/if}
     <div class="ct-exec-term">
       {#key sessionId}
         <LazyTerminal
@@ -112,7 +153,9 @@
           autoFocus
           restartable
           onrestart={() => {
-            void closeShell().then(openShell);
+            void closeShell().then((closed) => {
+              if (closed) void openShell();
+            });
           }}
           onstatus={(s) => (status = s)}
         />
@@ -214,5 +257,11 @@
     margin: 0;
     font-size: var(--fs-s);
     color: var(--danger);
+  }
+  .ct-exec-close-err {
+    padding: 6px 12px;
+    border-block-end: 1px solid var(--border);
+    background: var(--surface);
+    flex-shrink: 0;
   }
 </style>

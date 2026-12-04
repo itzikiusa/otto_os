@@ -26,7 +26,7 @@
   let actionError = $state('');
   const msg = (e: unknown): string => loadErrorText(e);
 
-  async function load() {
+  async function load(): Promise<boolean> {
     loading = true;
     loadError = '';
     try {
@@ -34,8 +34,10 @@
       // The status bar chip and the nav dot read the shared copy: a Secure
       // here clears them without another read.
       daemonStatus.setSecrets(status);
+      return true;
     } catch (e) {
       loadError = loadErrorText(e);
+      return false;
     } finally {
       loading = false;
     }
@@ -74,15 +76,20 @@
     } catch (e) {
       // A failure AFTER the switch (final live check) leaves the daemon on the
       // encrypted store with the plaintext already removed — "not changed"
-      // would be false there. Re-read the status to tell the two apart.
-      await load();
+      // would be false there. Re-read the status to tell the two apart, and
+      // never make a definitive claim if the status re-read itself failed.
+      const confirmed = await load();
       const after = status as SecretsStatus | null;
-      actionError =
-        after && after.mode !== 'plaintext'
-          ? `Secrets were encrypted and the plaintext file was removed, but a final check failed.` +
-            (after.backup_present ? ' The encrypted backup secrets.migrate-backup.enc was kept.' : '') +
-            ` ${msg(e)}`
-          : `Secrets were not changed. ${msg(e)}`;
+      if (!confirmed) {
+        actionError = `Secret migration outcome could not be confirmed (${loadError}). Retry reading status before trying again. ${msg(e)}`;
+      } else {
+        actionError =
+          after && after.mode !== 'plaintext'
+            ? `Secrets were encrypted and the plaintext file was removed, but a final check failed.` +
+              (after.backup_present ? ' The encrypted backup secrets.migrate-backup.enc was kept.' : '') +
+              ` ${msg(e)}`
+            : `Secrets were not changed. ${msg(e)}`;
+      }
     } finally {
       securing = false;
     }
@@ -122,6 +129,9 @@
   {#if !status}
     <LoadState what="the secret store status" {loading} error={loadError} empty={true} onretry={load} />
   {:else}
+    {#if loadError}
+      <LoadState what="secret store status (showing prior snapshot)" variant="compact" {loading} error={loadError} empty={false} onretry={load} />
+    {/if}
     {#if status.mode === 'plaintext'}
       <!-- A standing notice, not an error: spoken politely when it appears. -->
       <div class="banner" use:announceShown={status.plaintext_entries > 0 ? 'Secrets are stored unencrypted.' : 'The plaintext secret store is active.'}>

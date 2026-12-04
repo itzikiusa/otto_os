@@ -519,8 +519,18 @@ impl McpService {
     /// spawn + `initialize` each (1–3 s for an `npx` server). A config or
     /// secret change hashes differently and replaces the entry.
     async fn client_for(&self, server: &McpServerDetail) -> Result<Arc<McpClient>> {
-        if let Ok(mut m) = self.last_use.lock() {
-            m.insert(server.id.clone(), Instant::now());
+        self.client_for_with_demand(server, true).await
+    }
+
+    async fn client_for_with_demand(
+        &self,
+        server: &McpServerDetail,
+        record_demand: bool,
+    ) -> Result<Arc<McpClient>> {
+        if record_demand {
+            if let Ok(mut m) = self.last_use.lock() {
+                m.insert(server.id.clone(), Instant::now());
+            }
         }
         let (secret_env, mut secret_headers) = self.resolve_secrets(server).await?;
         let has_auth = |h: &BTreeMap<String, String>| {
@@ -662,7 +672,8 @@ impl McpService {
         }
         // Startup probes use the same server admission slots as discovery and
         // tool calls. The probe replaces one parked session while testing startup.
-        let client = self.client_for(&server).await?;
+        // Probes never update `last_use` (user demand is tracked separately).
+        let client = self.client_for_with_demand(&server, false).await?;
         let start = Instant::now();
         let res = client.health().await;
         let latency = start.elapsed().as_millis() as i64;
@@ -698,6 +709,9 @@ impl McpService {
     /// probes. Governed calls also record health as they succeed or fail.
     pub async fn health_sweep(&self) {
         const SWEEP_CONCURRENCY: usize = 8;
+        // Run approval expiry independently of transport probes so a slow
+        // server health check never delays expiring stale approvals.
+        let _ = self.approvals().expire_stale().await;
         self.reap_idle_clients();
         let servers = match self.registry().list_all_managed().await {
             Ok(s) => s,
@@ -747,7 +761,6 @@ impl McpService {
             });
         }
         while set.join_next().await.is_some() {}
-        let _ = self.approvals().expire_stale().await;
     }
 
     /// The pooled client for `server_id` when one is parked and not idle-expired

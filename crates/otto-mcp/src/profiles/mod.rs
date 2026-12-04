@@ -132,6 +132,7 @@ pub const GROUPS: &[ToolGroup] = &[
             "list_sessions",
             "get_session",
             "open_session",
+            "close_session",
             "send_message",
             "broadcast_message",
             "wait_session",

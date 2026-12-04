@@ -29,7 +29,7 @@
   import ListPane from '../../../lib/components/side/ListPane.svelte';
   import SideSection from '../../../lib/components/side/SideSection.svelte';
   import { clockTime } from '../runs/runWords';
-  import { afterMarks, canApply, estimateLines, groupChanges, initialSelection, listingRemovedText, savingText } from './optimizeView';
+  import { afterMarks, canApply, estimateLines, groupChanges, initialSelection, isPreviewSynced, listingRemovedText, savingText, selectionKey } from './optimizeView';
 
   let { workflowId }: { workflowId: string } = $props();
   const path = $derived(`/workflows/${encodeURIComponent(workflowId)}/optimize`);
@@ -46,6 +46,9 @@
   let rejected = $state(false);
   let applying = $state(false);
   let recalculating = $state(false);
+  let previewedKey = $state<string | null>(null);
+  let previewError = $state<string | null>(null);
+  let previewRetry = $state(0);
   let view = $state<'before' | 'after'>('after');
   let selectedNodeId = $state<string | null>(null);
   let focusRequest = $state<{ id: string; seq: number } | null>(null);
@@ -77,7 +80,10 @@
       wf = w;
       first = d;
       draft = d;
-      selected = initialSelection(d.changes);
+      const initSel = initialSelection(d.changes);
+      selected = initSel;
+      previewedKey = selectionKey(initSel);
+      previewError = null;
     } catch (e) {
       if (seq === loadSeq && !ac.signal.aborted) error = loadErrorText(e);
     }
@@ -87,32 +93,40 @@
     untrack(() => void load());
   });
 
-  const key = (ids: readonly string[]) => [...ids].sort().join(',');
   // Re-ask for the ticked selection's draft (debounced 300 ms, abortable).
   $effect(() => {
     const ids = [...selected];
+    const selKey = selectionKey(ids);
     const base = first;
     const targetPath = path;
+    void previewRetry;
     if (!base) return;
-    if (key(ids) === key(initialSelection(base.changes))) {
+    if (selKey === selectionKey(initialSelection(base.changes))) {
       draft = base;
+      previewedKey = selKey;
+      previewError = null;
       recalculating = false;
       return;
     }
     const ac = new AbortController();
     recalculating = true;
+    previewError = null;
     const t = setTimeout(() => {
       api.post<OptimizeDraft>(targetPath, { change_ids: ids }, ac.signal).then(
         (d) => {
-          if (!ac.signal.aborted && key(selected) === key(ids)) {
+          if (!ac.signal.aborted && selectionKey(selected) === selKey) {
             draft = d;
+            previewedKey = selKey;
+            previewError = null;
             recalculating = false;
           }
         },
         (e) => {
           if (ac.signal.aborted) return;
-          if (key(selected) === key(ids)) recalculating = false;
-          toastError('Couldn’t check this selection', e);
+          if (selectionKey(selected) === selKey) {
+            recalculating = false;
+            previewError = loadErrorText(e);
+          }
         },
       );
     }, 300);
@@ -137,11 +151,22 @@
   const groups = $derived(first ? groupChanges(first.changes) : []);
   const renamed = $derived(new Map((draft?.checks.renumbered ?? []).map((r) => [r.node_id, r])));
   const phoneNodes = $derived(draft ? draft.draft_graph.nodes.filter((x) => !x.kind.endsWith('_trigger')) : []);
+  const previewSynced = $derived(!!draft && isPreviewSynced(selected, previewedKey, recalculating, previewError));
+  const applyDisabled = $derived(!previewSynced || !!stale || applying);
+  const applyTitle = $derived(
+    !canApply(selected) ? 'Tick at least one change'
+      : stale ? 'Check again first'
+      : recalculating ? 'Waiting for preview…'
+      : previewError ? 'Retry preview before applying'
+      : !previewSynced ? 'Preview out of date'
+      : undefined,
+  );
 
   async function apply(): Promise<void> {
-    if (!wf || !draft || !canApply(selected)) return;
+    if (!wf || !draft || !previewSynced) return;
     const base = draft.base_version;
-    const n = selected.length;
+    const snapSelected = [...selected];
+    const n = snapSelected.length;
     const ok = await confirmer.ask(
       `${n} ${n === 1 ? 'change' : 'changes'}. Version ${base} stays in Versions and can be restored. Runs already started keep version ${base}; the next run — including from Slack — uses version ${next}.`,
       { title: `Save as version ${next} of ${wf.name}?`, confirmLabel: `Save version ${next}` },
@@ -149,7 +174,7 @@
     if (!ok) return;
     applying = true;
     try {
-      const saved = await api.post<Workflow>(`${path}/apply`, { base_version: base, change_ids: selected });
+      const saved = await api.post<Workflow>(`${path}/apply`, { base_version: base, change_ids: snapSelected });
       toasts.success(`Saved version ${saved?.version ?? next}`);
       router.go(`workflows/${workflowId}`);
     } catch (e) {
@@ -170,8 +195,8 @@
   more={phone ? () => [{ label: 'Discard', icon: 'x', action: back }] : undefined}>
   {#snippet actions()}
     {#if !phone}<button type="button" class="btn" onclick={back}>Discard</button>{/if}
-    <button type="button" class="btn primary" data-testid="wf-opt-apply" disabled={!draft || !canApply(selected) || !!stale || applying}
-      title={!canApply(selected) ? 'Tick at least one change' : stale ? 'Check again first' : undefined} onclick={() => void apply()}>
+    <button type="button" class="btn primary" data-testid="wf-opt-apply" disabled={applyDisabled}
+      title={applyTitle} onclick={() => void apply()}>
       {applying ? 'Saving…' : `Apply as version ${next}…`}
     </button>
   {/snippet}
@@ -185,12 +210,15 @@
         {#if first && draft}
         <ListPane
           count={first.changes.length}
-          primary={viewport.navDrawer && canApply(selected) && !stale && !applying ? { icon: 'check', label: `Apply as version ${next}…`, onclick: () => void apply() } : undefined}
+          primary={viewport.navDrawer && !applyDisabled ? { icon: 'check', label: `Apply as version ${next}…`, onclick: () => void apply() } : undefined}
           menu={viewport.navDrawer ? () => [{ label: 'Preview the faster version', icon: 'eye', action: () => (preview = true) }] : undefined}
         >
           <div class="opt-top">
             {#if stale || rejected}
               <p class="banner" use:announceShown={{ text: stale ?? 'A change no longer passes its checks.' }}>{stale ?? 'A change no longer passes its checks.'} <button type="button" class="btn small" onclick={() => void load()}>Check again</button></p>
+            {/if}
+            {#if previewError}
+              <LoadState what="this selection’s preview" variant="compact" error={previewError} empty onretry={() => previewRetry++} />
             {/if}
             <section class="opt-card" data-testid="wf-opt-estimate">
               {#if recalculating}
@@ -226,9 +254,10 @@
                       <span class="why" dir="auto">{c.why}</span>
                       <span class="chips">
                         {#each c.nodes as id (id)}
-                          <button type="button" class="chip chip-btn" class:active={selectedNodeId === id} onclick={(e) => { e.preventDefault(); e.stopPropagation(); focusNodeChip(id); }}>
+                          {#if phone}<span class="chip">{names.get(id) ?? id}</span>
+                          {:else}<button type="button" class="chip chip-btn" class:active={selectedNodeId === id} onclick={(e) => { e.preventDefault(); e.stopPropagation(); focusNodeChip(id); }}>
                             {names.get(id) ?? id}
-                          </button>
+                          </button>{/if}
                         {/each}
                       </span>
                     </span>
@@ -260,10 +289,8 @@
         {:else}
           <Tabs label="Before or after" tabs={[{ id: 'before', label: 'Before' }, { id: 'after', label: 'After' }]} value={view} onchange={(v) => (view = v)} idBase="wf-opt" />
           <div class="canvas" role="tabpanel" id="wf-opt-panel-{view}" aria-labelledby="wf-opt-tab-{view}" data-testid="wf-opt-canvas" data-view={view}>
-            {#key view}
-              <EditorCanvas graph={view === 'after' ? draft.draft_graph : wf.graph} readOnly marks={view === 'after' ? marks : {}} selectedId={selectedNodeId} selectedEdgeId={null} {focusRequest}
-                defaultProvider={defaultAgentProvider()} onselect={(id) => (selectedNodeId = id)} onedgeselect={() => {}} onconnect={() => {}} ondeletenode={() => {}} ondeleteedge={() => {}} />
-            {/key}
+            <EditorCanvas graph={view === 'after' ? draft.draft_graph : wf.graph} readOnly marks={view === 'after' ? marks : {}} selectedId={selectedNodeId} selectedEdgeId={null} {focusRequest}
+              defaultProvider={defaultAgentProvider()} onselect={(id) => (selectedNodeId = id)} onedgeselect={() => {}} onconnect={() => {}} ondeletenode={() => {}} ondeleteedge={() => {}} />
           </div>
         {/if}
         <h3>What each step reads and writes</h3>

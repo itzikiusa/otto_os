@@ -53,6 +53,7 @@
     "otto_cancel_audio_job",
     "otto_cancel_production",
     "otto_cancel_workflow_run",
+    "otto_close_session",
     "otto_comment_confluence_page",
     "otto_comment_issue",
     "otto_comment_pr",
@@ -247,6 +248,7 @@
     "otto_ask_human_approval",
     "otto_broadcast_message",
     "otto_cancel_workflow_run",
+    "otto_close_session",
     "otto_comment_confluence_page",
     "otto_comment_issue",
     "otto_comment_pr",
@@ -406,6 +408,7 @@
     "otto_cancel_audio_job",
     "otto_cancel_production",
     "otto_cancel_workflow_run",
+    "otto_close_session",
     "otto_comment_confluence_page",
     "otto_comment_issue",
     "otto_comment_pr",
@@ -730,6 +733,7 @@
     "otto_ask_human_approval",
     "otto_broadcast_message",
     "otto_cancel_workflow_run",
+    "otto_close_session",
     "otto_comment_confluence_page",
     "otto_comment_issue",
     "otto_comment_pr",
@@ -2018,6 +2022,25 @@
         "model": {
           "type": "string",
           "description": "optional; provider default when omitted"
+        }
+      }
+    },
+    "otto_close_session": {
+      "type": "object",
+      "required": [
+        "session_id"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "archive",
+            "delete"
+          ],
+          "default": "archive"
         }
       }
     },

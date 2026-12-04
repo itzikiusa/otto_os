@@ -89,7 +89,7 @@ export interface IdeNavLocation {
 
 export interface IdeFsEntry {
   name: string; path: string; kind: 'dir' | 'file' | 'symlink';
-  size?: number; mtime?: number; git_status?: 'M' | 'A' | 'D' | '?' | string | null; language?: string | null;
+  size?: number; /** RFC 3339 locally; `ls` text ("Jun 20 12:00") on Remote SSH. */ mtime?: string | null; git_status?: 'M' | 'A' | 'D' | '?' | string | null; language?: string | null;
   /** Git ignores it (local listings; absent = not ignored). */
   ignored?: boolean;
 }
@@ -108,6 +108,13 @@ export interface IdeFileReadResp {
   symbols?: IdeSymbolNode[];
 }
 
+export interface IdeCrashRecoveryNotice {
+  draftContent: string;
+  savedContent: string;
+  diskContent: string;
+  diskSha: string;
+}
+
 export interface IdeOpenTab {
   path: string; name: string; content: string; savedContent: string; dirty?: boolean;
   eol?: '\r\n' | '\n';
@@ -124,6 +131,8 @@ export interface IdeOpenTab {
   lastAccessedAt?: number;
   /** Restored into the tab strip but not read yet: activating (or opening) it reads it. */
   deferred?: boolean;
+  /** Persisted unsaved draft that diverged from a newer disk version on open. */
+  crashRecovery?: IdeCrashRecoveryNotice | null;
 }
 
 /** Dominant line ending (mirrors Rust `text_pos::detect_eol`): one stray CRLF must not turn an LF file CRLF on save. */
@@ -361,6 +370,8 @@ export interface IdeTestResult {
 export interface IdeRunState {
   id: string; title: string; runner: string; status: 'running' | 'passed' | 'failed' | 'stopped';
   exit_code?: number | null; started_at?: string; duration_ms?: number | null; output_seq?: number; output: string[]; tests: IdeTestResult[];
+  /** Delta stream frames (see lib/api/types/ide.ts `IdeRunState`). */
+  output_from_seq?: number; output_delta?: boolean; tests_seq?: number; tests_delta?: boolean; tests_omitted?: boolean;
   coverage_pct?: number | null; coverage_summary?: string | null; coverage_report?: boolean;
 }
 
@@ -392,6 +403,8 @@ export interface IdeDebugSessionSnapshot {
   stopped_file?: string | null; stopped_line?: number | null;
   threads: IdeThread[]; stack_frames: IdeStackFrame[]; scopes: IdeScope[];
   inline_values: IdeInlineValue[]; breakpoints: IdeBreakpoint[]; output: IdeDebugOutputEntry[]; error?: string | null;
+  /** Delta stream frames: `output` holds only entries after the previous frame (`output_delta`) or is omitted. */
+  output_seq?: number; output_delta?: boolean; output_omitted?: boolean;
   error_kind?: 'adapter_missing' | 'toolchain_missing' | 'build_failed' | null; error_ecosystem?: string | null;
   target_root?: string | null; supports_set_variable?: boolean;
   /** The adapter can apply code changes to the running program (`hot_swap`, Java). */
@@ -676,6 +689,7 @@ export function pickInitialEntryFile(entries: IdeFsEntry[]): IdeFsEntry | null {
 export async function autoOpenInitialEntry(store: {
   collabIsGuest: boolean; tabs: IdeOpenTab[]; hasClosedAllTabs: boolean;
   treeRootEntries: IdeFsEntry[]; childrenByDir: Record<string, IdeFsEntry[]>;
+  loadTree?(dirPath?: string): Promise<void>;
   toggleDir(dirPath: string): Promise<void>; openFile(rawPath: string, opts?: { preview?: boolean }): Promise<void>;
 }): Promise<void> {
   if (store.collabIsGuest || store.tabs.length > 0 || store.hasClosedAllTabs || store.treeRootEntries.length === 0) return;
@@ -684,7 +698,9 @@ export async function autoOpenInitialEntry(store: {
   if (rootFile) { await store.openFile(rootFile.path, { preview: false }); return; }
   const firstDir = store.treeRootEntries.find((e) => e.kind === 'dir' && !e.name.startsWith('.'));
   if (!firstDir) return;
-  await store.toggleDir(firstDir.path);
+  // Read the first subfolder without auto-expanding it in the project tree.
+  if (store.loadTree) await store.loadTree(firstDir.path);
+  else await store.toggleDir(firstDir.path);
   if (store.tabs.length > 0 || store.hasClosedAllTabs) return;
   const childFile = pickInitialEntryFile(store.childrenByDir[firstDir.path] ?? []);
   if (childFile) await store.openFile(childFile.path, { preview: false });

@@ -18,18 +18,19 @@
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { isIdeManifestPath } from '../../lib/components/cm-ide-manifest';
-  import { startMouseDrag } from '../../lib/dragCursor';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { RESIZE_TITLE, RESIZE_TITLE_VERTICAL, splitter } from '../../lib/paneResizer';
   import { lsGet, lsSet } from '../../lib/storage';
   import { toasts } from '../../lib/toast.svelte';
-  import { ide, type IdeCodeAction, type IdeEditorHandle, type IdeOpenTab, type IdeSymbolNode } from './ideStore.svelte';
+  import { ide, type IdeCodeAction, type IdeOpenTab, type IdeSymbolNode } from './ideStore.svelte';
+  import { ideLayout } from './shell/ideLayout.svelte';
   import { ideEditPreview } from './shell/ideEditPreview.svelte';
   import { ideAgent } from './store/ideAgentController.svelte';
   import { ideCoverage } from './store/ideCoverage.svelte';
   import { isPythonFile, openPythonConsole } from './console/ideConsoleOpen';
   import { ideEditorDebugProps } from './editor/ideEditorDebugBridge';
   import { computeSplitRatioFromKey, fastIdeDocKind } from './editor/ideEditorHelpers';
+  import { isSplitVertical, startSplitPaneDrag, toIdeEditorHandle, type ExtendedEditorRef } from './editor/ideEditorAreaHelpers';
   import { resolvePaneJump } from './store/ideTabOrder';
   import { needsGitBaseRead, settledGitBaseDigest } from './editor/ideGitBaseDigest';
   import { subscribeIdeBufferEvictions, subscribeIdeFileSaved } from './store/ideBufferPerf';
@@ -74,22 +75,6 @@
   const SPLIT_RATIO_KEY = 'otto.ide.splitRatio.v1';
   const readSavedSplitRatio = (): number => { const v = Number(lsGet(SPLIT_RATIO_KEY) ?? ''); return Number.isFinite(v) && v >= 0.2 && v <= 0.8 ? v : 0.5; };
   const persistSplitRatio = (next: number): void => { splitRatio = next; lsSet(SPLIT_RATIO_KEY, next.toFixed(3)); };
-
-  type ExtendedEditorRef = IdeEditorHandle & {
-    insertText?: (text: string) => void;
-    evictPaths?: (paths: Iterable<string> | 'all') => void;
-    notifyDidSave?: () => void;
-    reconnectLspClients?: (rootPath?: string) => void;
-    disposeLspClients?: (rootPath?: string) => void;
-    replaceBufferContent?: (nextContent: string, range?: { from: number; to: number }) => boolean;
-    applyQuickFixEdits?: (edits: CmIdeMod.IdeConcreteTextEdit[]) => boolean;
-    applyClientDiagFix?: (fix: CmIdeMod.ClientDiagQuickFix) => boolean;
-    getAvailableQuickFixes?: (line?: number, symbol?: string) => {
-      clientFixes: CmIdeMod.ClientDiagQuickFix[];
-      deterministicFixes: CmIdeMod.IdeQuickFixAction[];
-      docText: string;
-    };
-  };
 
   let primaryEditorRef = $state<ExtendedEditorRef | undefined>(undefined);
   let splitEditorRef = $state<ExtendedEditorRef | undefined>(undefined);
@@ -283,8 +268,8 @@
     return langAnalyzerMod ? langAnalyzerMod.extractInstantSymbols(t.path, t.language, t.content) : [];
   }
   const effectiveSymbols = $derived(symbolsForTab(ide.activeTab));
-  const focusedEditorRef = $derived(ide.focusedPane === 'split' && stagedSplitTab ? splitEditorRef : primaryEditorRef);
-  const focusedSymbols = $derived(ide.focusedPane === 'split' && stagedSplitTab ? symbolsForTab(stagedSplitTab) : effectiveSymbols);
+  const focusedEditorRef = $derived(ide.focusedPane === 'split' && stagedSplitTab && stagedSplitTab.path === ide.splitTab?.path ? splitEditorRef : primaryEditorRef);
+  const focusedSymbols = $derived(ide.focusedPane === 'split' && stagedSplitTab && stagedSplitTab.path === ide.splitTab?.path ? symbolsForTab(stagedSplitTab) : effectiveSymbols);
   const EMPTY_PEER_CURSORS: typeof ide.peerCursors = [], EMPTY_SECURITY_FINDINGS: typeof projectSecurity.problems = [];
   const filterByPath = <T extends { path: string }>(items: readonly T[], p: string | undefined, empty: T[]): T[] => {
     if (!p || items.length === 0) return empty;
@@ -317,7 +302,7 @@
     const tab = ide.activeTab, gh = gutterHunksMod, base = tab ? diffBaseFor(tab) : null;
     if (!tab || !gh || base == null || base === tab.content) { activeGitHunks = []; lastHunkPath = tab?.path ?? ''; return; }
     const cur = tab.content, rel = ide.relativePath(tab.path);
-    const isInitialOrSwitch = tab.path !== lastHunkPath || untrack(() => activeGitHunks.length === 0);
+    const isInitialOrSwitch = tab.path !== lastHunkPath;
     lastHunkPath = tab.path;
     if (isInitialOrSwitch) {
       activeGitHunks = gh.extractGutterHunks(base, cur, rel);
@@ -352,26 +337,8 @@
     return () => el.removeEventListener('mousedown', onDown, true);
   });
 
-  function toEditorHandle(ref: ExtendedEditorRef): IdeEditorHandle {
-    const h: IdeEditorHandle & { applyQuickFixEdits?: (edits: CmIdeMod.IdeConcreteTextEdit[]) => boolean } = {
-      applyPrefixSuffix: (prefix, suffix) => ref.applyPrefixSuffix(prefix, suffix),
-      splitSelectionToLines: () => ref.splitSelectionToLines(),
-      goToLine: (line, col) => ref.goToLine(line, col),
-      focus: () => ref.focus(),
-      getSelectionRange: () => ref.getSelectionRange?.() ?? null,
-      replaceBufferContent: (nextContent, range) => ref.replaceBufferContent?.(nextContent, range) ?? false,
-      applyAgentEdit: (nextContent, range) => ref.applyAgentEdit?.(nextContent, range) ?? false,
-      applyQuickFixEdits: (edits) => ref.applyQuickFixEdits?.(edits) ?? false,
-      lspRenameEdits: (line, column, newName) => ref.lspRenameEdits?.(line, column, newName) ?? Promise.resolve(null),
-      lspReferences: (line, column) => ref.lspReferences?.(line, column) ?? Promise.resolve(null),
-      lspQuickFixes: (line) => ref.lspQuickFixes?.(line) ?? Promise.resolve(null),
-      lspSwitchSourceHeader: () => ref.lspSwitchSourceHeader?.() ?? Promise.resolve(null),
-    };
-    return h;
-  }
-
-  $effect(() => { ide.registerEditorHandle('primary', primaryEditorRef ? toEditorHandle(primaryEditorRef) : null); return () => ide.registerEditorHandle('primary', null); });
-  $effect(() => { ide.registerEditorHandle('split', splitEditorRef ? toEditorHandle(splitEditorRef) : null); return () => ide.registerEditorHandle('split', null); });
+  $effect(() => { ide.registerEditorHandle('primary', primaryEditorRef ? toIdeEditorHandle(primaryEditorRef) : null); return () => ide.registerEditorHandle('primary', null); });
+  $effect(() => { ide.registerEditorHandle('split', splitEditorRef ? toIdeEditorHandle(splitEditorRef) : null); return () => ide.registerEditorHandle('split', null); });
 
   function focusAgentComposer(): void {
     let tries = 0;
@@ -439,29 +406,31 @@
     }).catch(() => {});
   }
 
+  let narrowSplit = $state(false);
+  $effect(() => {
+    const el = panesEl;
+    if (!el || typeof ResizeObserver === 'undefined') { narrowSplit = false; return; }
+    const update = () => { narrowSplit = isSplitVertical(el, ide.splitDirection, ideLayout.stack); };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
+  const effectiveSplitDown = $derived(ide.splitDirection === 'down' || ideLayout.stack || narrowSplit);
+
   function startSplitResize(e: MouseEvent): void {
     if (!panesEl) return;
     cancelSplitDrag?.();
-    const down = ide.splitDirection === 'down', rect = panesEl.getBoundingClientRect();
-    const rtl = getComputedStyle(panesEl).direction === 'rtl';
-    cancelSplitDrag = startMouseDrag(e, {
-      cursor: down ? 'row-resize' : 'col-resize',
-      onMove: (me) => {
-        const raw = down
-          ? (me.clientY - rect.top) / Math.max(1, rect.height)
-          : (rtl ? rect.right - me.clientX : me.clientX - rect.left) / Math.max(1, rect.width);
-        splitRatio = Math.max(0.2, Math.min(0.8, raw));
-      },
-      onEnd: () => {
-        cancelSplitDrag = null;
-        lsSet(SPLIT_RATIO_KEY, splitRatio.toFixed(3));
-      },
+    const down = isSplitVertical(panesEl, ide.splitDirection, ideLayout.stack);
+    cancelSplitDrag = startSplitPaneDrag(e, panesEl, down, (r) => (splitRatio = r), () => {
+      cancelSplitDrag = null;
+      lsSet(SPLIT_RATIO_KEY, splitRatio.toFixed(3));
     });
   }
 
   function onSplitResizerKeydown(e: KeyboardEvent): void {
     if (e.metaKey || e.ctrlKey || e.altKey) return;
-    const down = ide.splitDirection === 'down';
+    const down = isSplitVertical(panesEl, ide.splitDirection, ideLayout.stack);
     const rtl = !down && Boolean(panesEl && getComputedStyle(panesEl).direction === 'rtl');
     const next = computeSplitRatioFromKey(splitRatio, e.key, { down, rtl, shiftKey: e.shiftKey });
     if (next === null) return;
@@ -509,10 +478,10 @@
     <LazyMount lazy={IdeLspTrustNoticeLazy} what="language server trust notice" quiet props={{ tab: activeTab }} />
     {#if idePreviewMode.kindOf(activeTab.path) === 'markdown' && idePreviewMode.layoutFor(activeTab.path) !== 'only' && !activeTab.readOnly}<LazyMount lazy={IdeMarkdownBarLazy} what="the Markdown toolbar" variant="compact" />{/if}
 
-    <div class="ide-panes" class:split-down={ide.splitDirection === 'down'} bind:this={panesEl}>
+    <div class="ide-panes" class:split-down={effectiveSplitDown} bind:this={panesEl}>
       <div class="ide-pane {idePreviewMode.paneClass(stagedPrimaryTab?.path === activeTab.path ? stagedPrimaryTab : null)}" style:flex={ide.splitTab ? `0 0 calc(${(splitRatio * 100).toFixed(1)}% - 3px)` : '1 1 0%'} onfocusin={() => ide.setFocusedPane('primary')}>
-        {#if activeTab.error || !stagedPrimaryTab}
-          <LoadState what={activeTab.name} variant="panel" loading={activeTab.loading} error={activeTab.error} empty={!stagedPrimaryTab} onretry={() => void ide.openFile(activeTab.path)} />
+        {#if activeTab.loading || activeTab.error || !stagedPrimaryTab || stagedPrimaryTab.path !== activeTab.path}
+          <LoadState what={activeTab.name} variant="panel" loading={activeTab.loading} error={activeTab.error} empty={!stagedPrimaryTab || stagedPrimaryTab.path !== activeTab.path} onretry={() => void ide.openFile(activeTab.path)} />
         {:else if activeIsManifest && effectiveManifestMode === 'analyzer' && stagedPrimaryTab.path === activeTab.path}
           <LazyMount
             lazy={IdeDependencyAnalyzerLazy}
@@ -625,11 +594,11 @@
           class="ide-split-resizer"
           role="separator"
           aria-label="Resize split editor panes"
-          aria-orientation={ide.splitDirection === 'down' ? 'horizontal' : 'vertical'}
+          aria-orientation={effectiveSplitDown ? 'horizontal' : 'vertical'}
           aria-valuemin={20}
           aria-valuemax={80}
           aria-valuenow={Math.round(splitRatio * 100)}
-          title={ide.splitDirection === 'down' ? RESIZE_TITLE_VERTICAL : RESIZE_TITLE}
+          title={effectiveSplitDown ? RESIZE_TITLE_VERTICAL : RESIZE_TITLE}
           use:splitter={{
             onmousedown: startSplitResize,
             ondblclick: () => persistSplitRatio(0.5),
@@ -645,8 +614,8 @@
           </div>
           {#if splitTab.path !== activeTab.path}<LazyMount lazy={IdeDiskChangedBannerLazy} what="disk change notice" quiet props={{ tab: splitTab, watch: false }} />{/if}
           <div class="split-body">
-            {#if splitTab.error || !stagedSplitTab}
-              <LoadState what={splitTab.name} variant="panel" loading={splitTab.loading} error={splitTab.error} empty={!stagedSplitTab} onretry={() => void ide.openFile(splitTab.path, { inSplit: true })} />
+            {#if splitTab.loading || splitTab.error || !stagedSplitTab || stagedSplitTab.path !== splitTab.path}
+              <LoadState what={splitTab.name} variant="panel" loading={splitTab.loading} error={splitTab.error} empty={!stagedSplitTab || stagedSplitTab.path !== splitTab.path} onretry={() => void ide.openFile(splitTab.path, { inSplit: true })} />
             {:else}
               {@const sTab = stagedSplitTab}
               <CodeEditor
@@ -794,5 +763,5 @@
   .ide-man-tab { block-size: 22px; padding-inline: var(--sp-3); background: transparent; border: none; border-radius: var(--radius-s); color: var(--text-dim); font-size: var(--fs-xs); cursor: pointer; }
   .ide-man-tab.active { background: var(--surface-2); color: var(--text); font-weight: 500; box-shadow: inset 0 -2px 0 var(--accent-solid); }
   .ide-empty-editor { flex: 1; display: flex; align-items: center; justify-content: center; min-block-size: 0; }
-  @media (max-width: 640px) { .ide-panes { flex-direction: column; } }
+  @media (max-width: 640px) { .ide-panes { flex-direction: column; } .ide-split-resizer { inline-size: 100%; block-size: 4px; cursor: row-resize; } }
 </style>

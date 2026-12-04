@@ -25,9 +25,11 @@ pub(super) use super::fs_mutate::{mutate_local_fs_in_roots, mutate_remote_fs};
 use super::sdk_paths::strip_file_uri;
 use super::{join_remote, map_io_err};
 
-/// Bounded TTL and entry cap for revisioned directory listings (`I11`).
+/// Bounded TTL, entry cap, and aggregate byte weight for revisioned directory listings (`I11`).
 const DIR_LISTING_CACHE_TTL: Duration = Duration::from_secs(15);
 const DIR_LISTING_CACHE_CAP: usize = 512;
+const DIR_LISTING_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const DIR_LISTING_CACHE_MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
 
 type DirListingCacheKey = (PathBuf, bool, bool);
 type DirMetaStamp = (Option<SystemTime>, u64);
@@ -35,34 +37,56 @@ type DirMetaStamp = (Option<SystemTime>, u64);
 struct CachedDirListing {
     stamp: DirMetaStamp,
     cached_at: Instant,
-    entries: Arc<Vec<IdeFsEntry>>,
+    last_used_seq: u64,
+    byte_weight: usize,
+    entries: Arc<[IdeFsEntry]>,
 }
 
-fn dir_listing_cache() -> &'static Mutex<HashMap<DirListingCacheKey, CachedDirListing>> {
-    static CACHE: OnceLock<Mutex<HashMap<DirListingCacheKey, CachedDirListing>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+struct DirListingCacheState {
+    map: HashMap<DirListingCacheKey, CachedDirListing>,
+    total_bytes: usize,
+    tick: u64,
+}
+
+fn dir_listing_cache() -> &'static Mutex<DirListingCacheState> {
+    static CACHE: OnceLock<Mutex<DirListingCacheState>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(DirListingCacheState::default()))
+}
+
+pub(super) fn entry_byte_weight(e: &IdeFsEntry) -> usize {
+    std::mem::size_of::<IdeFsEntry>()
+        + e.name.len()
+        + e.path.len()
+        + e.mtime.as_ref().map_or(0, String::len)
+        + e.git_status.as_ref().map_or(0, String::len)
+        + e.language.as_ref().map_or(0, String::len)
+}
+
+fn listing_byte_weight(entries: &[IdeFsEntry]) -> usize {
+    entries.iter().map(entry_byte_weight).sum()
 }
 
 /// Drop cached directory listings covering `path` or its parent directory.
-pub(super) fn invalidate_dir_listing_cache(path: &Path) {
+pub(crate) fn invalidate_dir_listing_cache(path: &Path) {
     let parent = path.parent();
     let mut cache = dir_listing_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if cache.is_empty() {
+    if cache.map.is_empty() {
         return;
     }
-    cache.retain(|(dir, _, _), _| {
-        if dir == path || dir.starts_with(path) {
-            return false;
+    let mut removed_bytes = 0usize;
+    cache.map.retain(|(dir, _, _), v| {
+        let drop_it = dir == path || dir.starts_with(path) || parent.is_some_and(|p| dir == p);
+        if drop_it {
+            removed_bytes = removed_bytes.saturating_add(v.byte_weight);
+            false
+        } else {
+            true
         }
-        if let Some(p) = parent {
-            if dir == p {
-                return false;
-            }
-        }
-        true
     });
+    cache.total_bytes = cache.total_bytes.saturating_sub(removed_bytes);
 }
 
 pub fn enforce_non_root_path(canonical: &Path) -> Result<()> {
@@ -229,47 +253,83 @@ pub(super) fn list_local_dir_canonical_sync(
     dir_path: &Path,
     show_hidden: bool,
     restricted: bool,
-) -> Result<Vec<IdeFsEntry>> {
+) -> Result<Arc<[IdeFsEntry]>> {
     let dir_stamp: Option<DirMetaStamp> = std::fs::metadata(dir_path)
         .ok()
         .filter(|m| m.is_dir())
         .map(|m| (m.modified().ok(), m.len()));
     let cache_key = (dir_path.to_path_buf(), show_hidden, restricted);
     if let Some(stamp) = dir_stamp {
-        let guard = dir_listing_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(hit) = guard.get(&cache_key) {
-            if hit.stamp == stamp && hit.cached_at.elapsed() < DIR_LISTING_CACHE_TTL {
-                return Ok((*hit.entries).clone());
-            }
-        }
-    }
-    let entries = list_local_dir_sync_inner(dir_path, show_hidden, restricted, true)?;
-    if let Some(stamp) = dir_stamp {
         let mut guard = dir_listing_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= DIR_LISTING_CACHE_CAP && !guard.contains_key(&cache_key) {
-            guard.retain(|_, v| v.cached_at.elapsed() < DIR_LISTING_CACHE_TTL);
-            if guard.len() >= DIR_LISTING_CACHE_CAP {
-                if let Some(oldest) = guard
-                    .iter()
-                    .min_by_key(|(_, v)| v.cached_at)
-                    .map(|(k, _)| k.clone())
-                {
-                    guard.remove(&oldest);
-                }
+        let hit_valid = guard
+            .map
+            .get(&cache_key)
+            .is_some_and(|h| h.stamp == stamp && h.cached_at.elapsed() < DIR_LISTING_CACHE_TTL);
+        if hit_valid {
+            guard.tick = guard.tick.saturating_add(1);
+            let tick = guard.tick;
+            if let Some(hit) = guard.map.get_mut(&cache_key) {
+                hit.last_used_seq = tick;
+                return Ok(Arc::clone(&hit.entries));
             }
         }
-        guard.insert(
-            cache_key,
-            CachedDirListing {
-                stamp,
-                cached_at: Instant::now(),
-                entries: Arc::new(entries.clone()),
-            },
-        );
+    }
+    let raw_entries = list_local_dir_sync_inner(dir_path, show_hidden, restricted, true)?;
+    let byte_weight = listing_byte_weight(&raw_entries);
+    let entries: Arc<[IdeFsEntry]> = Arc::from(raw_entries);
+    if let Some(stamp) = dir_stamp {
+        if byte_weight <= DIR_LISTING_CACHE_MAX_ENTRY_BYTES {
+            let mut guard = dir_listing_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = guard.map.remove(&cache_key) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(prev.byte_weight);
+            }
+            if guard.map.len() >= DIR_LISTING_CACHE_CAP
+                || guard.total_bytes.saturating_add(byte_weight) > DIR_LISTING_CACHE_MAX_BYTES
+            {
+                let mut expired_bytes = 0usize;
+                guard.map.retain(|_, v| {
+                    if v.cached_at.elapsed() < DIR_LISTING_CACHE_TTL {
+                        true
+                    } else {
+                        expired_bytes = expired_bytes.saturating_add(v.byte_weight);
+                        false
+                    }
+                });
+                guard.total_bytes = guard.total_bytes.saturating_sub(expired_bytes);
+                while guard.map.len() >= DIR_LISTING_CACHE_CAP
+                    || guard.total_bytes.saturating_add(byte_weight) > DIR_LISTING_CACHE_MAX_BYTES
+                {
+                    let Some(oldest) = guard
+                        .map
+                        .iter()
+                        .min_by_key(|(_, v)| v.last_used_seq)
+                        .map(|(k, _)| k.clone())
+                    else {
+                        break;
+                    };
+                    if let Some(evicted) = guard.map.remove(&oldest) {
+                        guard.total_bytes = guard.total_bytes.saturating_sub(evicted.byte_weight);
+                    }
+                }
+            }
+            guard.tick = guard.tick.saturating_add(1);
+            let tick = guard.tick;
+            guard.total_bytes = guard.total_bytes.saturating_add(byte_weight);
+            guard.map.insert(
+                cache_key,
+                CachedDirListing {
+                    stamp,
+                    cached_at: Instant::now(),
+                    last_used_seq: tick,
+                    byte_weight,
+                    entries: Arc::clone(&entries),
+                },
+            );
+        }
     }
     Ok(entries)
 }
@@ -591,22 +651,103 @@ pub(super) fn is_remote_sftp_not_found(err: &Error) -> bool {
     }
 }
 
-pub(super) async fn verify_local_expected_sha(dest: &Path, expected: &str) -> Result<()> {
+/// Verify `expected` SHA-256 (when `Some`) and optionally capture up to `capture_max_bytes`
+/// of the existing regular file's bytes + hash in a single read pass so Local History
+/// pre-edit capture never re-reads or re-hashes `dest`.
+pub(super) async fn read_and_verify_local_expected_sha(
+    dest: &Path,
+    expected: Option<&str>,
+    capture_max_bytes: Option<usize>,
+) -> Result<Option<(Vec<u8>, String)>> {
     const MAX_HASH_CHECK_BYTES: u64 = 256 * 1024 * 1024;
-    let mut file = match tokio::fs::File::open(dest).await {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+    let sym_meta = match tokio::fs::symlink_metadata(dest).await {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(map_io_err("stat existing file for conflict check", dest, e)),
+    };
+    let Some(sym_meta) = sym_meta else {
+        if let Some(exp) = expected {
             let empty_sha = sha256_hex(&[]);
-            if !expected.eq_ignore_ascii_case(&empty_sha) {
+            if !exp.eq_ignore_ascii_case(&empty_sha) {
                 return Err(Error::Conflict(format!(
                     "file '{}' was deleted on disk before save",
                     dest.display()
                 )));
             }
-            return Ok(());
+        }
+        return Ok(None);
+    };
+    let want_capture = capture_max_bytes.is_some_and(|cap| {
+        !sym_meta.file_type().is_symlink() && sym_meta.is_file() && sym_meta.len() <= cap as u64
+    });
+    if expected.is_none() && !want_capture {
+        return Ok(None);
+    }
+
+    let mut file = match tokio::fs::File::open(dest).await {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(exp) = expected {
+                let empty_sha = sha256_hex(&[]);
+                if !exp.eq_ignore_ascii_case(&empty_sha) {
+                    return Err(Error::Conflict(format!(
+                        "file '{}' was deleted on disk before save",
+                        dest.display()
+                    )));
+                }
+            }
+            return Ok(None);
         }
         Err(e) => return Err(map_io_err("read existing file for conflict check", dest, e)),
     };
+
+    if want_capture {
+        let cap = capture_max_bytes.unwrap_or(0);
+        let mut captured = Vec::with_capacity((sym_meta.len() as usize).min(cap));
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        let mut exceeded_capture = false;
+        loop {
+            let n = file
+                .read(&mut buf)
+                .await
+                .map_err(|e| map_io_err("read existing file for conflict check", dest, e))?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > MAX_HASH_CHECK_BYTES {
+                return Err(Error::Invalid(format!(
+                    "file '{}' exceeds maximum conflict-check size ({MAX_HASH_CHECK_BYTES} bytes)",
+                    dest.display()
+                )));
+            }
+            hasher.update(&buf[..n]);
+            if !exceeded_capture {
+                if captured.len().saturating_add(n) <= cap {
+                    captured.extend_from_slice(&buf[..n]);
+                } else {
+                    exceeded_capture = true;
+                    captured = Vec::new();
+                    if expected.is_none() {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        let actual = hex::encode(hasher.finalize());
+        if let Some(exp) = expected {
+            if !actual.eq_ignore_ascii_case(exp) {
+                return Err(Error::Conflict(format!(
+                    "file '{}' changed on disk (expected sha256 {exp}, actual {actual})",
+                    dest.display()
+                )));
+            }
+        }
+        return Ok((!exceeded_capture).then_some((captured, actual)));
+    }
+
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut total = 0u64;
@@ -628,13 +769,15 @@ pub(super) async fn verify_local_expected_sha(dest: &Path, expected: &str) -> Re
         hasher.update(&buf[..n]);
     }
     let actual = hex::encode(hasher.finalize());
-    if !actual.eq_ignore_ascii_case(expected) {
-        return Err(Error::Conflict(format!(
-            "file '{}' changed on disk (expected sha256 {expected}, actual {actual})",
-            dest.display()
-        )));
+    if let Some(exp) = expected {
+        if !actual.eq_ignore_ascii_case(exp) {
+            return Err(Error::Conflict(format!(
+                "file '{}' changed on disk (expected sha256 {exp}, actual {actual})",
+                dest.display()
+            )));
+        }
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(super) async fn verify_remote_expected_sha(

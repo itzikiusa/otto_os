@@ -142,8 +142,12 @@ export function makeTextTexture(THREE: Three, text: string, color: string): THRE
 export function buildMesh(THREE: Three, o: Scene3dObject, color: ColorResolver = plainColors): THREE_NS.Mesh {
   const geom = makeGeometry(THREE, o.type, o.radius ?? 0);
   const mat = makeMaterial(THREE, o.material, { doubleSided: o.type === 'plane' || o.type === 'text', color });
+  let textKey: string | undefined;
   if (o.type === 'text') {
-    const tex = makeTextTexture(THREE, o.text ?? o.name, color(o.material?.color, '#e2e8f0'));
+    const labelText = o.text ?? o.name;
+    const textColor = color(o.material?.color, '#e2e8f0');
+    textKey = `${labelText}\0${textColor}`;
+    const tex = makeTextTexture(THREE, labelText, textColor);
     if (tex) {
       mat.map = tex;
       mat.color.set('#ffffff');
@@ -152,6 +156,7 @@ export function buildMesh(THREE: Three, o: Scene3dObject, color: ColorResolver =
     }
   }
   const mesh = new THREE.Mesh(geom, mat);
+  if (textKey !== undefined) mesh.userData.ottoTextKey = textKey;
   mesh.name = o.name;
   mesh.castShadow = o.type !== 'plane';
   mesh.receiveShadow = true;
@@ -169,9 +174,14 @@ export function updateMeshMaterial(THREE: Three, mesh: THREE_NS.Mesh, o: Scene3d
   const r = resolveMaterial(o.material, color);
   applyResolved(mat, r);
   if (o.type === 'text') {
-    // Colour lives in the texture for text quads — redraw it.
-    mat.map?.dispose();
-    mat.map = makeTextTexture(THREE, o.text ?? o.name, r.color);
+    // Colour lives in the texture for text quads — redraw only when text or resolved colour changes.
+    const labelText = o.text ?? o.name;
+    const textKey = `${labelText}\0${r.color}`;
+    if (mesh.userData.ottoTextKey !== textKey || !mat.map) {
+      mat.map?.dispose();
+      mat.map = makeTextTexture(THREE, labelText, r.color);
+      mesh.userData.ottoTextKey = textKey;
+    }
     mat.color.set('#ffffff');
     mat.transparent = true;
   }
@@ -189,6 +199,11 @@ export interface BuiltLight {
 function applyShadow(light: THREE_NS.DirectionalLight | THREE_NS.PointLight | THREE_NS.SpotLight, spec: Scene3dLight): void {
   light.castShadow = spec.shadow ?? false;
   light.shadow.intensity = spec.shadow_intensity ?? 1;
+  if (!light.castShadow && light.shadow?.map) {
+    light.shadow.dispose();
+    light.shadow.map = null;
+    light.shadow.mapPass = null;
+  }
 }
 
 export function buildLight(THREE: Three, l: Scene3dLight): BuiltLight {
@@ -264,20 +279,63 @@ export function updateLight(THREE: Three, built: THREE_NS.Light, target: THREE_N
   void THREE;
 }
 
-/** Dispose geometry + materials (+ textures) under `root`, recursively. */
+/** Dispose geometry + materials (+ all textures), skeletons, and light shadows under `root`, deduplicated. */
 export function disposeTree(root: THREE_NS.Object3D): void {
+  const geometries = new Set<THREE_NS.BufferGeometry>();
+  const materials = new Set<THREE_NS.Material>();
+  const textures = new Set<THREE_NS.Texture>();
+  const skeletons = new Set<THREE_NS.Skeleton>();
+
   root.traverse((obj) => {
+    if (obj.userData?.ottoWireOverlay) return;
+    const light = obj as THREE_NS.Light;
+    if (light.isLight) {
+      const disposableLight = obj as unknown as {
+        shadow?: { dispose?: () => void };
+        dispose?: () => void;
+      };
+      disposableLight.shadow?.dispose?.();
+      disposableLight.dispose?.();
+    }
     const mesh = obj as THREE_NS.Mesh;
-    if (mesh.geometry) mesh.geometry.dispose();
+    if (mesh.geometry) geometries.add(mesh.geometry);
+    const skinned = obj as THREE_NS.SkinnedMesh;
+    if (skinned.isSkinnedMesh && skinned.skeleton) {
+      skeletons.add(skinned.skeleton);
+    }
     const mats = Array.isArray(mesh.material) ? mesh.material : mesh.material ? [mesh.material] : [];
     for (const m of mats) {
-      const sm = m as THREE_NS.MeshStandardMaterial;
-      sm.map?.dispose();
-      sm.emissiveMap?.dispose();
-      sm.normalMap?.dispose();
-      sm.roughnessMap?.dispose();
-      sm.metalnessMap?.dispose();
-      m.dispose();
+      if (!m || m.userData?.ottoSharedShading) continue;
+      materials.add(m);
+      for (const value of Object.values(m as unknown as Record<string, unknown>)) {
+        if (value && typeof value === 'object' && (value as THREE_NS.Texture).isTexture) {
+          textures.add(value as THREE_NS.Texture);
+        }
+      }
     }
   });
+
+  for (const s of skeletons) s.dispose();
+  for (const t of textures) t.dispose();
+  for (const m of materials) m.dispose();
+  for (const g of geometries) g.dispose();
+}
+
+/** Dispose only per-instance resources (cloned skeletons, placeholder meshes) on a cloned GLTF holder,
+ *  leaving shared template geometries, materials, and textures intact. */
+export function disposeClonedInstance(root: THREE_NS.Object3D): void {
+  const skeletons = new Set<THREE_NS.Skeleton>();
+  const placeholders: THREE_NS.Object3D[] = [];
+  root.traverse((obj) => {
+    if (obj.name === 'placeholder') {
+      placeholders.push(obj);
+      return;
+    }
+    const skinned = obj as THREE_NS.SkinnedMesh;
+    if (skinned.isSkinnedMesh && skinned.skeleton) {
+      skeletons.add(skinned.skeleton);
+    }
+  });
+  for (const p of placeholders) disposeTree(p);
+  for (const s of skeletons) s.dispose();
 }

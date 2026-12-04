@@ -5,6 +5,7 @@
 
 use crate::DbPool;
 use chrono::Utc;
+use otto_core::workflows::Workflow;
 use otto_core::{new_id, Error, Id, Result};
 use serde_json::Value;
 use sqlx::Row;
@@ -23,8 +24,8 @@ pub struct WorkflowTrigger {
     /// Kind-specific configuration (JSON object).
     pub spec: Value,
     pub enabled: bool,
-    /// Internal eligibility epoch captured by scheduler scans, not a wire field.
-    #[serde(skip)]
+    /// Revision of the settings that determine what this trigger runs.
+    #[serde(default, rename = "revision")]
     pub admission_generation: i64,
     pub created_at: chrono::DateTime<Utc>,
     /// When the schedule was last (re)armed — created, re-enabled after a
@@ -131,6 +132,18 @@ impl TriggersRepo {
         rows.iter().map(row_to_trigger).collect()
     }
 
+    /// Include workspace identity so a local event can filter before loading definitions.
+    pub async fn event_subscriptions(&self) -> Result<Vec<(WorkflowTrigger, Id)>> {
+        let rows = sqlx::query(
+            "SELECT t.*, w.workspace_id FROM workflow_triggers t JOIN workflows w ON w.id=t.workflow_id
+             WHERE t.kind='event' AND t.enabled=1",
+        )
+        .fetch_all(&self.pool).await.map_err(dberr("list event triggers"))?;
+        rows.iter()
+            .map(|row| Ok((row_to_trigger(row)?, row.get("workspace_id"))))
+            .collect()
+    }
+
     /// List all enabled triggers of a specific kind across ALL workflows.
     /// Used by the scheduler to find `schedule` triggers that are due.
     pub async fn list_enabled_by_kind(&self, kind: &str) -> Result<Vec<WorkflowTrigger>> {
@@ -191,15 +204,23 @@ impl TriggersRepo {
         new: NewWorkflowTrigger,
         actor: Option<&Id>,
     ) -> Result<WorkflowTrigger> {
+        Self::create_in(&self.pool, new, actor).await
+    }
+
+    pub(crate) async fn create_in<'e>(
+        executor: impl sqlx::SqliteExecutor<'e>,
+        new: NewWorkflowTrigger,
+        actor: Option<&Id>,
+    ) -> Result<WorkflowTrigger> {
         let id = new_id();
         let spec_json = serde_json::to_string(&new.spec)
             .map_err(|e| Error::Internal(format!("spec serialize: {e}")))?;
         let now = Utc::now().to_rfc3339();
-        sqlx::query(
+        let row = sqlx::query(
             "INSERT INTO workflow_triggers
                  (id, workflow_id, kind, spec_json, enabled, created_at, armed_at,
                   updated_by, updated_by_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? IS NULL THEN NULL ELSE ? END)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? IS NULL THEN NULL ELSE ? END) RETURNING *",
         )
         .bind(&id)
         .bind(&new.workflow_id)
@@ -211,11 +232,11 @@ impl TriggersRepo {
         .bind(actor)
         .bind(actor)
         .bind(fmt(Utc::now()))
-        .execute(&self.pool)
+        .fetch_one(executor)
         .await
         .map_err(dberr("create trigger"))?;
 
-        self.get(&id).await
+        row_to_trigger(&row)
     }
 
     /// Update the spec and/or enabled flag of a trigger.
@@ -238,6 +259,18 @@ impl TriggersRepo {
         enabled: Option<bool>,
         actor: Option<&Id>,
     ) -> Result<WorkflowTrigger> {
+        self.update_if_revision(id, spec, enabled, actor, None)
+            .await
+    }
+
+    pub async fn update_if_revision(
+        &self,
+        id: &Id,
+        spec: Option<Value>,
+        enabled: Option<bool>,
+        actor: Option<&Id>,
+        expected_revision: Option<i64>,
+    ) -> Result<WorkflowTrigger> {
         let author = actor.filter(|_| spec.is_some());
         let mut tx = self
             .pool
@@ -250,6 +283,11 @@ impl TriggersRepo {
             .await
             .map_err(dberr("get trigger for edit"))?;
         let current = row_to_trigger(&row)?;
+        if expected_revision.is_some_and(|rev| rev != current.admission_generation) {
+            return Err(Error::Conflict(
+                "The trigger changed. Reload its settings before saving.".into(),
+            ));
+        }
         let mut new_spec = spec.unwrap_or_else(|| current.spec.clone());
         let new_enabled = enabled.unwrap_or(current.enabled);
         let changed = SCHEDULE_KEYS
@@ -271,7 +309,8 @@ impl TriggersRepo {
                 }
             }
         }
-        let eligibility_changed = changed || current.enabled != new_enabled;
+        let eligibility_changed =
+            current.spec != new_spec || current.enabled != new_enabled || author.is_some();
         let row=sqlx::query("UPDATE workflow_triggers SET spec_json=?,enabled=?,armed_at=COALESCE(?,armed_at),admission_generation=admission_generation+?,updated_by=COALESCE(?,updated_by),updated_by_at=CASE WHEN ? IS NULL THEN updated_by_at ELSE ? END WHERE id=? RETURNING *")
             .bind(new_spec.to_string()).bind(new_enabled as i64).bind(armed_at).bind(i64::from(eligibility_changed))
             .bind(author).bind(author).bind(fmt(Utc::now())).bind(id)
@@ -281,13 +320,69 @@ impl TriggersRepo {
         Ok(updated)
     }
 
+    /// Admit from an enabled event/webhook snapshot while it is still current.
+    /// `None` means the workflow is busy. A changed trigger requires a fresh match.
+    pub async fn claim_immediate_run(
+        &self,
+        captured: &WorkflowTrigger,
+        workflow: &Workflow,
+        input: &Value,
+    ) -> Result<Option<otto_core::workflows::WorkflowRun>> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(dberr("begin trigger admission"))?;
+        let current: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM workflow_triggers
+             WHERE id=? AND workflow_id=? AND kind=? AND enabled=1 AND admission_generation=?)",
+        )
+        .bind(&captured.id)
+        .bind(&workflow.id)
+        .bind(&captured.kind)
+        .bind(captured.admission_generation)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(dberr("validate trigger admission"))?;
+        if !current {
+            return Err(Error::Conflict(
+                "The trigger changed before the run started".into(),
+            ));
+        }
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM workflow_runs
+             WHERE workflow_id=? AND status IN ('pending','running'))",
+        )
+        .bind(&workflow.id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(dberr("check trigger overlap"))?;
+        if active {
+            return Ok(None);
+        }
+        let run = crate::workflows::WorkflowsRepo::insert_run_scoped(
+            &mut tx,
+            &workflow.id,
+            &workflow.workspace_id,
+            input,
+            None,
+            Some(workflow.version),
+            None,
+        )
+        .await?;
+        tx.commit()
+            .await
+            .map_err(dberr("commit trigger admission"))?;
+        Ok(Some(run))
+    }
+
     /// Admit one captured schedule tick. Cursor claim and queued run (including
     /// its immutable workflow version) commit together. Re-check active runs
     /// inside the write transaction, since the scheduler's early check may age.
     pub async fn claim_scheduled_run(
         &self,
         captured: &WorkflowTrigger,
-        workspace_id: &Id,
+        workflow: &Workflow,
         input: &Value,
         now: &str,
     ) -> Result<Option<otto_core::workflows::WorkflowRun>> {
@@ -303,13 +398,13 @@ impl TriggersRepo {
             "UPDATE workflow_triggers SET spec_json=json_set(spec_json,'$.last_run',?)
              WHERE id=? AND workflow_id=? AND kind='schedule' AND enabled=1
              AND admission_generation=? AND json_extract(spec_json,'$.last_run') IS ?
-             AND EXISTS(SELECT 1 FROM workflows WHERE id=? AND workspace_id=?)
+             AND EXISTS(SELECT 1 FROM workflows WHERE id=? AND workspace_id=? AND version=?)
              AND NOT EXISTS(SELECT 1 FROM workflow_runs WHERE workflow_id=? AND status IN ('pending','running'))",
         )
-        .bind(now).bind(&captured.id).bind(&captured.workflow_id)
+        .bind(now).bind(&captured.id).bind(&workflow.id)
         .bind(captured.admission_generation)
         .bind(captured.spec.get("last_run").and_then(Value::as_str))
-        .bind(&captured.workflow_id).bind(workspace_id).bind(&captured.workflow_id)
+        .bind(&workflow.id).bind(&workflow.workspace_id).bind(workflow.version).bind(&workflow.id)
         .execute(&mut *tx).await.map_err(dberr("claim scheduled workflow occurrence"))?
         .rows_affected();
         if claimed == 0 {
@@ -322,8 +417,8 @@ impl TriggersRepo {
         // the cursor too; the occurrence remains available to a later tick.
         let run = crate::workflows::WorkflowsRepo::insert_run(
             &mut tx,
-            &captured.workflow_id,
-            workspace_id,
+            &workflow.id,
+            &workflow.workspace_id,
             input,
             None,
         )
@@ -339,8 +434,8 @@ impl TriggersRepo {
     /// rejection reason). Touches nothing the scheduler or an edit owns.
     pub async fn record_outcome(&self, id: &Id, outcome: &str, detail: Option<&str>) -> Result<()> {
         sqlx::query(
-            "UPDATE workflow_triggers SET last_fired_at = ?, last_outcome = ?, last_detail = ?
-             WHERE id = ?",
+            "UPDATE workflow_triggers SET last_fired_at = ?1, last_outcome = ?2, last_detail = ?3
+             WHERE id = ?4 AND (?2 <> 'rejected' OR last_outcome IS NOT ?2 OR last_detail IS NOT ?3)",
         )
         .bind(Utc::now().to_rfc3339())
         .bind(outcome)

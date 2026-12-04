@@ -168,9 +168,12 @@
   </div>
 
   {#if !collapsed}
-    {#if !feed}
-      <LoadState what="the files" loading />
+    {#if !feed || (feed.loading && files.length === 0) || (feed.error && files.length === 0)}
+      <LoadState what="the files" loading={!feed || (!!feed.loading && !feed.error)} error={feed?.error ?? null} empty onretry={feed?.onretry} />
     {:else}
+      {#if feed.error}
+        <LoadState variant="compact" what="the files" error={feed.error} empty={false} onretry={feed.onretry} />
+      {/if}
       {#if files.length > 8 || commentedCount > 0}
         <div class="pfp-filter">
           {#if files.length > 8}

@@ -5,9 +5,13 @@ import { deferred } from './sourceHarness.ts';
 
 const component = new URL('../src/modules/skills-eval/RunDetail.svelte', import.meta.url);
 function fixture(api: Record<string, unknown>, extra: Record<string, unknown> = {}) {
-  return componentFunctions(component, ['rate', 'poll'], {
+  return componentFunctions(component, ['rate', 'poll', 'applySnapshot'], {
     run: { id: 'run', human: 'old' }, evalId: 'run', disposed: false,
     seq: { gen: 1 }, rating: new Set(), scoreRevision: 0, pollCount: 0, lastPolled: '',
+    pollInFlight: null, pollQueued: false, nextSnapshotSeq: 0, lastAppliedSeq: 0, lastSig: '',
+    pollStaleError: null, lastPollOkAt: null,
+    runSignature: (r: unknown) => JSON.stringify(r),
+    loadErrorText: String,
     skillsEvalApi: api, onupdate() {}, toastError() {}, load: async () => {},
     isActive: () => false, schedulePoll() {}, ...extra,
   });

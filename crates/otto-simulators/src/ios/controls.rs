@@ -10,7 +10,7 @@ use crate::exec::{CmdSpec, CommandRunner, HostProbe, LogStreamHandle};
 use crate::types::{
     image_dimensions, is_safe_token, resolve_point, validate_open_url, ActionOkResp, Appearance,
     ClipboardResp, InputAction, OpenSimUrlResp, Orientation, ScreenMetrics, ScreenshotData,
-    ScreenshotFormat, StatusBarReq, MAX_INPUT_TEXT_CHARS,
+    ScreenshotFormat, StatusBarReq, MAX_CAPTURE_BYTES, MAX_CAPTURE_PIXELS, MAX_INPUT_TEXT_CHARS,
 };
 
 use super::require_xcrun;
@@ -108,13 +108,23 @@ pub async fn screenshot(
             out.combined_err()
         )));
     }
+    let meta_len = tokio::fs::metadata(&tmp_path).await.map(|m| m.len()).ok();
+    if let Some(len) = meta_len {
+        if len > MAX_CAPTURE_BYTES as u64 {
+            cleanup.remove_now().await;
+            return Err(otto_core::Error::PayloadTooLarge(
+                "simctl screenshot exceeded capture byte limit".into(),
+            ));
+        }
+    }
     let read_res = tokio::fs::read(&tmp_path).await;
     cleanup.remove_now().await;
     let bytes = match read_res {
         Ok(b) if !b.is_empty() => b,
         _ => {
-            if out.stdout.starts_with(b"\x89PNG")
-                || (out.stdout.len() >= 2 && out.stdout[0] == 0xFF && out.stdout[1] == 0xD8)
+            if (out.stdout.starts_with(b"\x89PNG")
+                || (out.stdout.len() >= 2 && out.stdout[0] == 0xFF && out.stdout[1] == 0xD8))
+                && out.stdout.len() <= MAX_CAPTURE_BYTES
             {
                 out.stdout
             } else {
@@ -125,6 +135,11 @@ pub async fn screenshot(
         }
     };
     let (width, height) = image_dimensions(&bytes).unwrap_or((0, 0));
+    if u64::from(width) * u64::from(height) > MAX_CAPTURE_PIXELS {
+        return Err(otto_core::Error::PayloadTooLarge(
+            "simctl screenshot exceeded pixel limit".into(),
+        ));
+    }
     Ok(ScreenshotData {
         mime: format.mime().to_string(),
         width,
@@ -583,6 +598,44 @@ pub async fn recent_logs(
         )));
     }
     Ok(out.stdout_str())
+}
+
+/// Stream the last 2 minutes of iOS Simulator log lines directly into a bounded
+/// ring of the newest `max_lines` matches without buffering the full stdout.
+pub async fn recent_logs_ring(
+    runner: &dyn CommandRunner,
+    tools: &ResolvedIosTools,
+    udid: &str,
+    debug: bool,
+    filter: Option<&str>,
+    min_level: Option<crate::ws::LogLevel>,
+    max_lines: usize,
+) -> otto_core::Result<(Vec<crate::ws::RecentLogEntry>, bool)> {
+    let xcrun = require_xcrun(tools)?;
+    let mut args = vec![
+        "simctl", "spawn", udid, "log", "show", "--style", "compact", "--last", "2m", "--info",
+    ];
+    if debug {
+        args.push("--debug");
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+    let mut ring = crate::ws::LogRing::new(filter, min_level, max_lines);
+    let spec = CmdSpec::new(xcrun, args).with_timeout(Duration::from_secs(10));
+    let consumer = async {
+        while let Some(line) = rx.recv().await {
+            ring.push_line(&line);
+        }
+        ring
+    };
+    let (cmd_res, ring) = tokio::join!(runner.stream_stdout_lines(spec, usize::MAX, tx), consumer);
+    let out = cmd_res?;
+    if !out.success() {
+        return Err(otto_core::Error::Upstream(format!(
+            "simctl log show failed: {}",
+            out.combined_err()
+        )));
+    }
+    Ok(ring.finish())
 }
 
 #[cfg(test)]

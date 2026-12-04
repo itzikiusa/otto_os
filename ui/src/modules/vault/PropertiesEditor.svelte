@@ -2,10 +2,38 @@
   import { vault } from './vault.svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import { PROPERTY_FIELDS, patchProperties, readProperties } from './properties';
+  import { clearPropertyDraft, getPropertyDraft, setPropertyDraft } from './vaultNavigation';
   let editing = $state(false);
   let base = $state('');
+  let initialValues = $state<Record<string, string>>({});
   let values = $state<Record<string, string>>({});
   let error = $state('');
+
+  $effect(() => {
+    const id = vault.current?.id;
+    const path = vault.notePath;
+    if (!id || !path) {
+      editing = false;
+      return;
+    }
+    const parked = getPropertyDraft(id, path);
+    if (parked) {
+      base = parked.base;
+      initialValues = { ...parked.initialValues };
+      values = { ...parked.values };
+      editing = true;
+      error = '';
+    } else {
+      editing = false;
+      error = '';
+    }
+  });
+
+  function syncDraft(): void {
+    if (!editing || !vault.current || !vault.notePath) return;
+    setPropertyDraft(vault.current.id, vault.notePath, { base, initialValues, values });
+  }
+
   const preview = $derived.by(() => {
     if (!editing) return '';
     try { return patchProperties(base, values); } catch { return ''; }
@@ -14,11 +42,14 @@
     error = '';
     try {
       base = vault.draft;
-      values = readProperties(base);
+      initialValues = readProperties(base);
+      values = { ...initialValues };
       editing = true;
+      syncDraft();
     } catch (e) { error = String(e); }
   }
   function cancel() {
+    if (vault.current && vault.notePath) clearPropertyDraft(vault.current.id, vault.notePath);
     editing = false;
     error = '';
   }
@@ -26,8 +57,10 @@
     if (vault.draft !== base) { error = 'This note changed. Cancel and reopen properties to use the latest version.'; return; }
     if (!preview) return;
     vault.onDraftChange(preview);
-    if (await vault.saveNow()) editing = false;
-    else error = 'Properties remain in your draft. Resolve the save error or conflict before leaving.';
+    if (await vault.saveNow()) {
+      if (vault.current && vault.notePath) clearPropertyDraft(vault.current.id, vault.notePath);
+      editing = false;
+    } else error = 'Properties remain in your draft. Resolve the save error or conflict before leaving.';
   }
   function onKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') {
@@ -41,7 +74,7 @@
 {#if editing}
   <form onsubmit={(e) => { e.preventDefault(); void apply(); }}>
     {#each PROPERTY_FIELDS as key (key)}
-      <label>{key}<input dir="auto" class="input" aria-label={`Property ${key}`} bind:value={values[key]} placeholder={key === 'tags' || key === 'aliases' ? 'Comma-separated values' : ''} onkeydown={onKeydown} /></label>
+      <label>{key}<input dir="auto" class="input" aria-label={`Property ${key}`} bind:value={values[key]} oninput={syncDraft} placeholder={key === 'tags' || key === 'aliases' ? 'Comma-separated values' : ''} onkeydown={onKeydown} /></label>
     {/each}
     <details><summary>Preview source</summary><pre>{preview}</pre></details>
     <div class="actions">

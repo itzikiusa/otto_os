@@ -83,3 +83,44 @@ test('ResponseDiffHistory tracks per-tab previous & pinned snapshots with bounde
   assert.equal(h.get('t1').latest, null);
   assert.equal(h.get('t3').latest?.body, 'v2');
 });
+
+test('formatForDiff and summarizeResponseDelta preserve distinct 64-bit JSON IDs above MAX_SAFE_INTEGER', () => {
+  const s1 = snapshotFromResponse(
+    {
+      status: 200,
+      status_text: 'OK',
+      duration_ms: 10,
+      size_bytes: 40,
+      content_type: 'application/json',
+      body: '{"z":1,"id":9007199254740992,"price":1.10}',
+    },
+    'Before',
+  );
+  const s2 = snapshotFromResponse(
+    {
+      status: 200,
+      status_text: 'OK',
+      duration_ms: 10,
+      size_bytes: 40,
+      content_type: 'application/json',
+      body: '{"id":9007199254740993,"price":1.10,"z":1}',
+    },
+    'After',
+  );
+  const delta = summarizeResponseDelta(s1, s2, true);
+  assert.equal(delta.identical, false);
+  const fmt = formatForDiff(s2.body, 'application/json', true);
+  assert.equal(fmt.isJson, true);
+  assert.ok(fmt.text.includes('9007199254740993'));
+  assert.ok(fmt.text.includes('1.10'));
+});
+
+
+test('formatForDiff treats semantically equal JSON strings and duplicate keys as equal', () => {
+  const snap = (body: string) => ({ status: 200, status_text: 'OK', duration_ms: 1, size_bytes: body.length, content_type: 'application/json', body, label: 'x', capturedAt: 0 });
+  // Escaped vs literal characters in values and keys.
+  assert.equal(summarizeResponseDelta(snap('{"n":"\\u0041\\/b","\\u006b":1}'), snap('{"k":1,"n":"A/b"}')).identical, true);
+  // A duplicate key keeps its last value, as JSON.parse does.
+  assert.equal(summarizeResponseDelta(snap('{"a":1,"a":2}'), snap('{"a":2}')).identical, true);
+  assert.equal(summarizeResponseDelta(snap('{"a":1,"a":2}'), snap('{"a":1}')).identical, false);
+});

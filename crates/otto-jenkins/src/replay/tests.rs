@@ -213,7 +213,8 @@ fn the_replayed_build_is_found_by_its_cause_and_number() {
         replayed_in(&builds, &empty_q, "team/app", 20, 21),
         ReplayStarted {
             queue_id: None,
-            number: Some(21)
+            number: Some(21),
+            next_build_number: None,
         }
     );
     // An older build with the same cause (number < next) is not it.
@@ -229,7 +230,8 @@ fn the_replayed_build_is_found_by_its_cause_and_number() {
         replayed_in(&json!({"builds": []}), &queue, "team/app", 20, 22),
         ReplayStarted {
             queue_id: Some(9),
-            number: None
+            number: None,
+            next_build_number: None,
         }
     );
 }

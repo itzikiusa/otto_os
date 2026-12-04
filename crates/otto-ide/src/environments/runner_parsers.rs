@@ -12,6 +12,8 @@ const MAX_PARSED_TESTS: usize = 2_000;
 #[derive(Default)]
 pub(super) struct IncrementalTestTracker {
     pub(super) results: Vec<IdeTestCaseResult>,
+    pub(super) results_seq: u64,
+    dirty_from: Option<usize>,
     pub(super) coverage_pct: Option<f64>,
     pub(super) coverage_summary: Option<String>,
     go_index: HashMap<String, usize>,
@@ -22,9 +24,24 @@ pub(super) struct IncrementalTestTracker {
 }
 
 impl IncrementalTestTracker {
+    fn mark_dirty(&mut self, idx: usize) {
+        self.results_seq = self.results_seq.saturating_add(1);
+        self.dirty_from = Some(self.dirty_from.map_or(idx, |prev| prev.min(idx)));
+    }
+
+    pub(super) fn mark_all_dirty(&mut self) {
+        self.mark_dirty(0);
+    }
+
+    pub(super) fn take_dirty_from(&mut self) -> Option<usize> {
+        self.dirty_from.take()
+    }
+
     fn push_capped(&mut self, item: IdeTestCaseResult) {
         if self.results.len() < MAX_PARSED_TESTS {
+            let idx = self.results.len();
             self.results.push(item);
+            self.mark_dirty(idx);
         }
     }
 
@@ -53,6 +70,8 @@ impl IncrementalTestTracker {
                         if last.message.is_none() {
                             last.message = Some(msg);
                         }
+                        let idx = self.results.len() - 1;
+                        self.mark_dirty(idx);
                     }
                 }
             }
@@ -66,6 +85,8 @@ impl IncrementalTestTracker {
                         if last.message.is_none() {
                             last.message = Some(msg);
                         }
+                        let idx = self.results.len() - 1;
+                        self.mark_dirty(idx);
                     }
                 }
             }
@@ -80,6 +101,8 @@ impl IncrementalTestTracker {
                     {
                         last.file.get_or_insert(file);
                         last.line.get_or_insert(ln);
+                        let idx = self.results.len() - 1;
+                        self.mark_dirty(idx);
                     }
                 } else {
                     let trimmed = line.trim();
@@ -95,6 +118,8 @@ impl IncrementalTestTracker {
                             .or_else(|| trimmed.strip_prefix("System.").map(|_| trimmed))
                         {
                             last.message = Some(msg.to_string());
+                            let idx = self.results.len() - 1;
+                            self.mark_dirty(idx);
                         }
                     }
                 }
@@ -137,12 +162,14 @@ impl IncrementalTestTracker {
             if let Some(&idx) = self.go_index.get(name) {
                 self.results[idx] = simple_test_case(name, IdeTestCaseStatus::Running, None);
                 self.last_go_idx = Some(idx);
+                self.mark_dirty(idx);
             } else if self.results.len() < MAX_PARSED_TESTS {
                 let idx = self.results.len();
                 self.results
                     .push(simple_test_case(name, IdeTestCaseStatus::Running, None));
                 self.go_index.insert(name.to_string(), idx);
                 self.last_go_idx = Some(idx);
+                self.mark_dirty(idx);
             }
         } else if t.starts_with("--- ") {
             if let Some((status, rest)) = t
@@ -166,11 +193,13 @@ impl IncrementalTestTracker {
                     self.results[idx].status = status;
                     self.results[idx].duration_ms = dur_ms;
                     self.last_go_idx = Some(idx);
+                    self.mark_dirty(idx);
                 } else if self.results.len() < MAX_PARSED_TESTS {
                     let idx = self.results.len();
                     self.results.push(simple_test_case(name, status, dur_ms));
                     self.go_index.insert(name.to_string(), idx);
                     self.last_go_idx = Some(idx);
+                    self.mark_dirty(idx);
                 }
             }
         } else if t.contains(".go:") {
@@ -180,6 +209,7 @@ impl IncrementalTestTracker {
                     entry.file.get_or_insert(file);
                     entry.line.get_or_insert(ln);
                     entry.message = Some(msg);
+                    self.mark_dirty(idx);
                 }
             }
         }

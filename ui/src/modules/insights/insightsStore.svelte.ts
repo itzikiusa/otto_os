@@ -123,6 +123,8 @@ class InsightsStore {
   schedule = $state<InsightsConfig | null>(null);
   /** Deep-linked older routeKey lookup currently in flight (outside loaded archive). */
   routeLoadingKey: string | null = $state(null);
+  routeError: Record<string, string> = $state({});
+  private summaryRevision = new Map<string, string>();
 
   filter: InsightsFilter = $state('all');
   selectedKey: string | null = $state(null);
@@ -154,6 +156,30 @@ class InsightsStore {
     if (this.filter === next) return;
     this.filter = next;
     this.listShown = INSIGHTS_LIST_PAGE;
+  }
+
+  private reportRevisionKey(r: InsightReport): string {
+    return `${r.created_at ?? ''}|${r.html_path ?? ''}|${r.summary ?? ''}`;
+  }
+
+  private invalidateChangedSummaries(reports: InsightReport[]): void {
+    let nextErrors: Record<string, string> | null = null;
+    for (const r of reports) {
+      const k = periodKey(r);
+      const rev = this.reportRevisionKey(r);
+      const prevRev = this.summaryRevision.get(k);
+      if (prevRev !== undefined && prevRev !== rev) {
+        this.fullMdMap.delete(k);
+        delete this.fullMd[k];
+        this.summaryReads.delete(k);
+        this.summaryRevision.delete(k);
+        if (k in this.summaryError) {
+          nextErrors ??= { ...this.summaryError };
+          delete nextErrors[k];
+        }
+      }
+    }
+    if (nextErrors) this.summaryError = nextErrors;
   }
 
   async load(routeKey: string | null = null, forceSpinner = false): Promise<void> {
@@ -189,6 +215,7 @@ class InsightsStore {
       } else {
         this.reports = mergeReportsSorted([], this.reports);
       }
+      this.invalidateChangedSummaries(this.reports);
       this.loadedOnce = true;
       void this.loadIndex();
     } catch (e) {
@@ -222,6 +249,7 @@ class InsightsStore {
       this.archiveOffset += page.length;
       this.hasMoreReports = page.length === INSIGHTS_LIST_PAGE;
       this.reports = mergeReportsSorted(this.reports, page);
+      this.invalidateChangedSummaries(page);
       this.listShown += INSIGHTS_LIST_PAGE;
     } catch (e) {
       this.olderError = loadErrorText(e);
@@ -236,6 +264,11 @@ class InsightsStore {
     if (this.routeChecked.has(routeKey) || this.routeLoadingKey === routeKey) return;
     const seq = ++this.routeLookupSeq;
     this.routeLoadingKey = routeKey;
+    if (routeKey in this.routeError) {
+      const rest = { ...this.routeError };
+      delete rest[routeKey];
+      this.routeError = rest;
+    }
     try {
       const linked = await insightsApi.reportStatus(routeKey, true);
       if (seq !== this.routeLookupSeq) return;
@@ -243,8 +276,9 @@ class InsightsStore {
       if (linked.report) {
         this.reports = mergeReportsSorted(this.reports, [linked.report]);
       }
-    } catch {
-      /* transient error: allow retry on next visit */
+    } catch (e) {
+      if (seq !== this.routeLookupSeq) return;
+      this.routeError = { ...this.routeError, [routeKey]: loadErrorText(e) };
     } finally {
       if (seq === this.routeLookupSeq && this.routeLoadingKey === routeKey) {
         this.routeLoadingKey = null;
@@ -252,12 +286,19 @@ class InsightsStore {
     }
   }
 
+  retryRouteReport(routeKey: string): Promise<void> {
+    this.routeChecked.delete(routeKey);
+    return this.ensureRouteReport(routeKey);
+  }
+
   /** Read the full summary markdown of these reports (once each). A failed
    *  read keeps the listed excerpt and records why, for an inline Retry. */
   loadSummaries(reports: InsightReport[]): void {
+    this.invalidateChangedSummaries(reports);
     for (const x of reports) {
       const k = periodKey(x);
       if (this.fullMdMap.has(k) || this.summaryReads.has(k)) continue;
+      const rev = this.reportRevisionKey(x);
       const path = x.html_path ? siblingPath(x.html_path, 'summary') : null;
       const read = path ? insightsApi.readText(path) : insightsApi.reportStatus(k, true).then(({ report }) => report?.summary ?? '');
       this.summaryReads.set(k, read);
@@ -271,14 +312,14 @@ class InsightsStore {
             this.summaryError = rest;
           }
           const val = text.trim() ? text : x.summary;
+          this.summaryRevision.set(k, rev);
           this.fullMdMap.set(k, val);
           this.fullMd[k] = val;
         },
         (e: unknown) => {
           if (!mine()) return;
           this.summaryError = { ...this.summaryError, [k]: loadErrorText(e) };
-          this.fullMdMap.set(k, x.summary);
-          this.fullMd[k] = x.summary;
+          this.summaryRevision.delete(k);
         },
       );
     }
@@ -289,6 +330,7 @@ class InsightsStore {
     const k = periodKey(r);
     this.fullMdMap.delete(k);
     delete this.fullMd[k];
+    this.summaryRevision.delete(k);
     this.summaryReads.delete(k);
     this.loadSummaries([r]);
   }
@@ -446,6 +488,7 @@ class InsightsStore {
       }
       this.pollCount += 1;
       let ready: InsightReport | null = null;
+      let noActivityDone = false;
       let tickError: string | null = null;
       try {
         if (!this.pollReportKey) {
@@ -453,14 +496,39 @@ class InsightsStore {
           this.pollError = null;
           return;
         }
-        const status = await insightsApi.reportStatus(this.pollReportKey);
+        const status = (await insightsApi.reportStatus(this.pollReportKey)) as Awaited<
+          ReturnType<typeof insightsApi.reportStatus>
+        > & {
+          complete?: boolean;
+          completed_run_id?: string | null;
+          no_activity?: boolean;
+        };
         if (gen !== this.pollGen || this.pollRunId !== runId) return;
-        if (status.report?.html_path && status.html_revision && status.html_revision !== this.reportBeforeRun) {
+        if (status.no_activity && (!status.completed_run_id || status.completed_run_id === runId)) {
+          noActivityDone = true;
+        } else if (
+          status.report?.html_path &&
+          status.html_revision &&
+          (status.complete !== undefined
+            ? status.complete &&
+              (status.completed_run_id
+                ? status.completed_run_id === runId
+                : status.html_revision !== this.reportBeforeRun)
+            : status.html_revision !== this.reportBeforeRun)
+        ) {
           ready = status.report;
         }
       } catch (e) {
         if (gen !== this.pollGen || this.pollRunId !== runId) return;
         tickError = loadErrorText(e);
+      }
+      if (noActivityDone && this.pollRunId === runId) {
+        this.pollRunId = null;
+        this.pollError = null;
+        this.pollGoneTicks = 0;
+        void this.load(null, false);
+        toasts.info('No activity in period', 'No agent sessions were found for this period.');
+        return;
       }
       if (!ready && this.pollRunId === runId) {
         try {
@@ -497,6 +565,7 @@ class InsightsStore {
         this.reports = mergeReportsSorted(this.reports, [ready]);
         this.fullMdMap.clear();
         this.fullMd = {};
+        this.summaryRevision.clear();
         this.summaryError = {};
         this.setFilter('all');
         this.selectedKey = periodKey(ready);
@@ -517,6 +586,8 @@ class InsightsStore {
     this.routeLookupSeq++;
     this.routeChecked.clear();
     this.routeLoadingKey = null;
+    this.routeError = {};
+    this.summaryRevision.clear();
     this.reports = [];
     this.loading = true;
     this.loadedOnce = false;

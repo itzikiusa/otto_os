@@ -17,6 +17,42 @@ import type {
   VolumeSummary,
 } from '../../lib/api/types/containers';
 import type { BadgeTone } from '../../lib/status';
+import {
+  filterIndexedContainers,
+  findLongestOverlapLinear,
+  indexContainers,
+  volumeUsageState,
+} from './containers-perf.ts';
+
+export {
+  MAX_LOG_LINE_CHARS,
+  MAX_RETAINED_LOG_BYTES,
+  MAX_RETAINED_LOG_LINES,
+  RESOURCE_PAGE_SIZE,
+  applyPullStreamEvent,
+  clampLogLineText,
+  computeStackStats,
+  containerActionConfirm,
+  enforceLogRetentionBudget,
+  estimateLogLineBytes,
+  filterIndexedContainers,
+  findLongestOverlapLinear,
+  flattenContainerGroups,
+  imageUsageState,
+  indexContainers,
+  paginateItems,
+  runtimeActionConfirm,
+  stackActionConfirm,
+  volumeUsageState,
+  type ConfirmPromptSpec,
+  type ContainerListRow,
+  type ImagePullJob,
+  type ImagePullLayer,
+  type IndexedContainer,
+  type PullStreamEvent,
+  type ResourceUsageState,
+  type StackCounts,
+} from './containers-perf.ts';
 
 export type ContainersMainTab = 'containers' | 'images' | 'volumes' | 'networks';
 export type ContainerDetailTab = 'overview' | 'logs' | 'terminal' | 'stats';
@@ -151,31 +187,7 @@ export function filterContainers(
   query: string,
   stateFilter: ContainerStateFilter = 'all',
 ): ContainerSummary[] {
-  const q = query.trim().toLowerCase();
-  return containers.filter((c) => {
-    const st = c.state.toLowerCase();
-    if (stateFilter === 'running' && st !== 'running' && st !== 'restarting') return false;
-    if (stateFilter === 'paused' && st !== 'paused') return false;
-    if (stateFilter === 'stopped' && (st === 'running' || st === 'restarting' || st === 'paused')) return false;
-    if (!q) return true;
-    const project = composeProjectOf(c) ?? '';
-    const service = composeServiceOf(c) ?? '';
-    if (
-      c.name.toLowerCase().includes(q) ||
-      c.short_id.toLowerCase().includes(q) ||
-      c.id.toLowerCase().includes(q) ||
-      c.image.toLowerCase().includes(q) ||
-      project.toLowerCase().includes(q) ||
-      service.toLowerCase().includes(q)
-    ) {
-      return true;
-    }
-    return c.ports.some(
-      (p) =>
-        String(p.private_port).includes(q) ||
-        (p.public_port != null && String(p.public_port).includes(q)),
-    );
-  });
+  return filterIndexedContainers(indexContainers(containers), query, stateFilter).map((i) => i.container);
 }
 
 /** Mask an env value when it is a secret and not explicitly revealed. */
@@ -184,17 +196,21 @@ export function maskEnvValue(value: string, isSecret: boolean, revealed = false)
   return SECRET_MASK;
 }
 
-/** Resolve how an `EnvEntry` renders given the set of user-revealed keys.
- *  Relies solely on backend-authoritative `entry.secret` and `entry.masked` flags. */
+/** Resolve how an `EnvEntry` renders given either explicitly revealed key
+ *  plaintext (`revealedValues`) or legacy `revealedKeys` over an unmasked entry. */
 export function displayEnvEntry(
   entry: EnvEntry,
   revealedKeys: ReadonlySet<string>,
+  revealedValues?: ReadonlyMap<string, string>,
 ): { isSecret: boolean; isMasked: boolean; text: string } {
   const isSecret = Boolean(entry.secret || entry.masked);
-  const revealed = revealedKeys.has(entry.key);
   if (!isSecret) {
     return { isSecret: false, isMasked: false, text: entry.value };
   }
+  if (revealedValues && revealedValues.has(entry.key)) {
+    return { isSecret: true, isMasked: false, text: revealedValues.get(entry.key) ?? '' };
+  }
+  const revealed = revealedKeys.has(entry.key);
   if (revealed && !entry.masked) {
     return { isSecret: true, isMasked: false, text: entry.value };
   }
@@ -524,8 +540,8 @@ export function lastLogSinceSeconds(lines: readonly ContainerLogLine[]): number 
 
 /**
  * Deduplicate an incremental `since`-cursor Docker log response against the
- * tail of `existing` and return ONLY newly arrived lines plus whether a burst
- * gap was detected (M07 / UX #87).
+ * tail of `existing` in linear O(N + M) time and return ONLY newly arrived
+ * lines plus whether a burst gap was detected (M07 / UX #87).
  */
 export function extractIncrementalLogLines(
   existing: readonly ContainerLogLine[],
@@ -552,24 +568,7 @@ export function extractIncrementalLogLines(
   }
   boundarySuffix.reverse();
 
-  let matchedOverlap = 0;
-  const maxOverlap = Math.min(boundarySuffix.length, incoming.length);
-  for (let len = maxOverlap; len >= 1; len--) {
-    let ok = true;
-    const startIdx = boundarySuffix.length - len;
-    for (let j = 0; j < len; j++) {
-      const a = boundarySuffix[startIdx + j];
-      const b = incoming[j];
-      if (a.timestamp !== b.timestamp || a.stream !== b.stream || a.text !== b.text) {
-        ok = false;
-        break;
-      }
-    }
-    if (ok) {
-      matchedOverlap = len;
-      break;
-    }
-  }
+  const matchedOverlap = findLongestOverlapLinear(boundarySuffix, incoming);
 
   let added: ContainerLogLine[];
   if (matchedOverlap > 0) {
@@ -664,11 +663,11 @@ export function filterImages(images: readonly ImageSummary[], query: string, onl
   });
 }
 
-/** Filter volumes by query and optional unused-only flag. */
+/** Filter volumes by query and optional unused-only flag (excludes unknown-usage volumes from Unused). */
 export function filterVolumes(volumes: readonly VolumeSummary[], query: string, onlyUnused = false): VolumeSummary[] {
   const q = query.trim().toLowerCase();
   return volumes.filter((v) => {
-    if (onlyUnused && v.in_use) return false;
+    if (onlyUnused && volumeUsageState(v) !== 'unused') return false;
     if (!q) return true;
     return (
       v.name.toLowerCase().includes(q) ||

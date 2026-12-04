@@ -8,7 +8,6 @@
   import Icon from '../../lib/components/Icon.svelte';
   import { toastError } from '../../lib/toastError';
   import { tabKeys } from '../../lib/tabKeys';
-  import EmptyState from '../../lib/components/EmptyState.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import StatusBadge from '../../lib/components/StatusBadge.svelte';
   import RelTime from '../../lib/components/RelTime.svelte';
@@ -52,6 +51,7 @@
   // Split-out tabs and the import dialog: one promise each, with a designed
   // loading / failed-chunk state (LazyMount) instead of a bare `{#await}`.
   const LearningsLazy = lazyComponent(() => import('./LearningsView.svelte'));
+  const EmptyStateLazy = lazyComponent(() => import('../../lib/components/EmptyState.svelte'));
   const HistoryLazy = lazyComponent(() => import('./HistoryTab.svelte'));
   const InjectLazy = lazyComponent(() => import('./InjectTab.svelte'));
   const ImportLazy = lazyComponent(() => import('./ImportDialog.svelte'));
@@ -536,12 +536,10 @@
 {#if !canProduct}
 <div class="product-shell">
   <PageHeader title="Product" />
-  <EmptyState
-    variant="page"
-    icon="note"
-    title="You don’t have access to Product"
-    body="Ask a workspace admin to grant the Product or Design Hall feature (Settings → Users)."
-  />
+  <LazyMount lazy={EmptyStateLazy} what="empty state" quiet props={{
+    variant: 'page', icon: 'note', title: 'You don’t have access to Product',
+    body: 'Ask a workspace admin to grant the Product or Design Hall feature (Settings → Users).',
+  }} />
 </div>
 {:else}
 <div class="product-shell">
@@ -670,15 +668,15 @@
           <LoadState what="stories" variant="compact" loading={product.loadingStories} error={storiesError} onretry={() => void loadStories()} />
         {/if}
         {#if filteredStories.length === 0}
-          <EmptyState
-            icon="filter"
-            title={storyQuery.trim()
+          <LazyMount lazy={EmptyStateLazy} what="empty state" quiet props={{
+            icon: 'filter',
+            title: storyQuery.trim()
               ? `No stories match “${storyQuery.trim()}”`
-              : `No stories tagged “${activeTagFilter}”`}
-            actionLabel="Clear filter"
-            actionKind="secondary"
-            onaction={() => { activeTagFilter = null; storyQuery = ''; }}
-          />
+              : `No stories tagged “${activeTagFilter}”`,
+            actionLabel: 'Clear filter',
+            actionKind: 'secondary',
+            onaction: () => { activeTagFilter = null; storyQuery = ''; },
+          }} />
         {:else}
           {#each tree as node (node.story.id)}
             {@render storyRow(node.story, node)}
@@ -761,15 +759,11 @@
       {:else if storiesError && product.stories.length === 0}
         <LoadState what="stories" variant="page" loading={product.loadingStories} error={storiesError} empty onretry={() => void loadStories()} />
       {:else if noStories}
-        <EmptyState
-          variant="page"
-          icon="file"
-          title="No stories yet"
-          body="Import a Jira / Confluence issue, then ask questions, draft a plan and test cases, and publish back. Or start a blank draft from New."
-          actionLabel="Import story"
-          actionIcon="plus"
-          onaction={() => (importOpen = true)}
-        />
+        <LazyMount lazy={EmptyStateLazy} what="empty state" quiet props={{
+          variant: 'page', icon: 'file', title: 'No stories yet',
+          body: 'Import a Jira / Confluence issue, then ask questions, draft a plan and test cases, and publish back. Or start a blank draft from New.',
+          actionLabel: 'Import story', actionIcon: 'plus', onaction: () => (importOpen = true),
+        }} />
       {:else if product.selectedId && detailError && product.detail?.story.id !== product.selectedId}
         <LoadState what="this story" variant="page" loading={product.loadingDetail} error={detailError} empty onretry={() => void openStory(product.selectedId!)} />
       {:else if !product.selectedId}

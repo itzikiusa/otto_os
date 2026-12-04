@@ -124,7 +124,7 @@ export function nodeSummary(node: WorkflowNode, ctx: SummaryContext = {}): strin
     case 'delay':
       return `Waits ${waits(typeof p.ms === 'number' ? p.ms : 0)}`;
     case 'human_approval':
-      return str(p.message) ? `Asks: ${str(p.message)}` : 'Waits for your approval';
+      return str(p.prompt) ? `Asks: ${cut(str(p.prompt), 60)}` : 'Waits for your approval';
     case 'http_request':
     case 'api_run': {
       const url = str(p.url);
@@ -142,7 +142,7 @@ export function nodeSummary(node: WorkflowNode, ctx: SummaryContext = {}): strin
       return str(p.topic) || 'No topic yet';
     case 'channel_notify': {
       const ch = str(p.channel);
-      return [ch === 'slack' ? 'Slack' : ch === 'telegram' ? 'Telegram' : ch || 'Chat', str(p.message) ? cut(str(p.message), 40) : ''].filter(Boolean).join(' · ');
+      return [ch === 'slack' ? 'Slack' : ch === 'telegram' ? 'Telegram' : ch || 'Every enabled channel', str(p.message) ? cut(str(p.message), 40) : ''].filter(Boolean).join(' · ');
     }
     case 'prepare_context':
       // An agent runs only when the step has a prompt.

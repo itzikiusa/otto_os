@@ -40,6 +40,7 @@
   // left the pane on the generic "Eval matrix" intro, as if nothing existed).
   let detailError: string | null = $state(null);
   let detailLoading = $state(false);
+  let pollError: string | null = $state(null);
 
 
   // --- New-matrix form fields --------------------------------------------
@@ -57,9 +58,18 @@
   let fPrompts: MatrixPrompt[] = $state([{ label: '', task: '' }]);
 
   // Load the workspace's matrices whenever the active workspace changes.
+  let workspaceGen = 0;
+  let listGeneration = 0;
   $effect(() => {
     const wsId = ws.currentId;
-    // A workspace switch drops the previous workspace's open matrix.
+    ++workspaceGen;
+    ++listGeneration;
+    // A workspace switch drops the previous workspace's open matrix & rail immediately.
+    matrices = [];
+    loadError = null;
+    detailError = null;
+    pollError = null;
+    showForm = false;
     selected = null;
     selectedId = null;
     fSkills = [];
@@ -68,11 +78,9 @@
       void loadList(wsId);
     } else {
       loading = false;
-      matrices = [];
     }
   });
 
-  let listGeneration = 0;
   async function loadList(wsId: string): Promise<void> {
     const generation = ++listGeneration;
     loading = true;
@@ -90,21 +98,25 @@
     }
   }
 
-  async function selectMatrix(id: string): Promise<void> {
+  async function selectMatrix(id: string, wg = workspaceGen): Promise<void> {
+    const wsId = ws.currentId;
     selectedId = id;
     showForm = false;
     phoneOpen = true;
     detailError = null;
+    pollError = null;
     if (selected?.id !== id) selected = null;
     detailLoading = true;
     try {
       const m = await skillsEvalApi.getMatrix(id);
+      if (wg !== workspaceGen || ws.currentId !== wsId) return;
       if (selectedId === id) selected = m;
       syncListEntry(m);
     } catch (e) {
+      if (wg !== workspaceGen || ws.currentId !== wsId) return;
       if (selectedId === id) detailError = loadErrorText(e);
     } finally {
-      if (selectedId === id) detailLoading = false;
+      if (wg === workspaceGen && ws.currentId === wsId && selectedId === id) detailLoading = false;
     }
   }
 
@@ -133,13 +145,21 @@
     return () => p.stop();
   });
 
-  async function refreshSelected(id: string): Promise<void> {
+  async function refreshSelected(id: string): Promise<boolean> {
+    const wg = workspaceGen;
+    const wsId = ws.currentId;
     try {
       const m = await skillsEvalApi.getMatrix(id);
+      if (wg !== workspaceGen || ws.currentId !== wsId) return true;
+      pollError = null;
       if (selectedId === id) selected = m;
       syncListEntry(m);
-    } catch {
-      /* transient — next tick retries */
+      return true;
+    } catch (e) {
+      if (wg === workspaceGen && ws.currentId === wsId && selectedId === id) {
+        pollError = loadErrorText(e);
+      }
+      return false;
     }
   }
 
@@ -194,9 +214,8 @@
   const duplicateSkill = $derived.by(() => {
     const seen = new Set<string>();
     for (const s of fSkills) {
-      const k = `${s.kind}\u0000${s.provider ?? ''}\u0000${s.reference}`;
-      if (seen.has(k)) return s.reference;
-      seen.add(k);
+      if (seen.has(s.reference)) return s.reference;
+      seen.add(s.reference);
     }
     return '';
   });
@@ -209,7 +228,7 @@
     return '';
   });
   const formValidation = $derived.by(() => {
-    if (duplicateSkill) return `Duplicate skill “${duplicateSkill}” — remove one copy before creating the matrix.`;
+    if (duplicateSkill) return `Duplicate skill name “${duplicateSkill}” — matrix cells are keyed by skill name, so pick distinct skill names.`;
     if (duplicatePromptLabel) return `Duplicate prompt label “${duplicatePromptLabel}” — give each prompt a distinct label.`;
     if (cellCount > MAX_MATRIX_CELLS)
       return `Too many cells (${cellCount} of ${MAX_MATRIX_CELLS} max) — reduce agents, skills, or prompts.`;
@@ -498,6 +517,9 @@
           {/if}
         </div>
 
+        {#if pollError}
+          <LoadState what="matrix updates" variant="compact" error={pollError} empty onretry={() => selected && void refreshSelected(selected.id)} />
+        {/if}
         {#if cols.length === 0}
           <EmptyState icon="grid" title="No cells yet" body="Cells appear as the matrix begins running." />
         {:else}

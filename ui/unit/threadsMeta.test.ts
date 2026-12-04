@@ -48,7 +48,13 @@ function createFakeTimers() {
 function load(patch: (path: string, body: unknown) => Promise<unknown>, rows: Record<string, Record<string, unknown>> = {}) {
   const toasts: string[] = [];
   const patched: [string, unknown][] = [];
-  const store = { byId: rows, get: (id: string) => rows[id] ?? null, removed: () => false, loadAll: async () => {} };
+  const store = {
+    byId: rows,
+    get: (id: string) => rows[id] ?? null,
+    patchMeta: (id: string, meta: Record<string, unknown> | null) => { if (rows[id]) rows[id] = { ...rows[id], meta }; },
+    removed: () => false,
+    loadAll: async () => {},
+  };
   const wsMock = { getSession: () => null, otherWsSessions: [], archivedSessions: [], updateSessionMeta: async () => {}, sessionsLoading: false, listSettled: true, refreshOtherSessions: async () => {} };
   const ls = new Map<string, string>();
   const doc = { hidden: false };

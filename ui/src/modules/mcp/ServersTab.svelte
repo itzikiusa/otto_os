@@ -63,7 +63,15 @@
   });
   let formOpen = $state(false);
   let editing = $state<McpServerDetail | null>(null);
+  let editingGoverned = $state<McpServerDetail | null>(null);
   let rulesOpen = $state(false);
+  $effect(() => {
+    void wsId;
+    editing = null;
+    editingGoverned = null;
+    scoping = null;
+    accessId = null;
+  });
   let serverQuery = $state('');
   /** Per-server discovery revision passed to an open ToolsTab so clicking Discover refreshes it (Codex UX #126). */
   let toolsRev = $state<Record<string, number>>({});
@@ -209,6 +217,7 @@
     const items: MenuItem[] = serverRuns(s) === 'native'
       ? [{ label: 'Edit…', icon: 'edit', disabled: !configure, action: () => (editing = s) }]
       : [
+          { label: 'Edit…', icon: 'edit', disabled: !configure, action: () => (editingGoverned = s) },
           { label: busy[s.id] === 'health' ? 'Checking health…' : 'Check health', icon: 'radar', disabled: !configure, action: () => void health(s) },
           { label: expandedId === s.id ? 'Hide tools' : 'View tools', icon: 'eye', action: () => toggleExpanded(s.id) },
         ];
@@ -473,6 +482,10 @@
 
 {#if editing}
   <NativeServerForm server={editing} onclose={() => (editing = null)} onsaved={() => void onReload()} />
+{/if}
+
+{#if editingGoverned}
+  <ServerForm {wsId} server={editingGoverned} onclose={() => (editingGoverned = null)} onsaved={() => void onReload()} />
 {/if}
 
 {#if formOpen}

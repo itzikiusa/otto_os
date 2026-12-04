@@ -310,11 +310,20 @@ pub(super) async fn history_list(
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<IdeHistoryListQuery>,
 ) -> ApiResult<Json<IdeHistoryListResp>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct CancelOnDrop(Arc<AtomicBool>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
     let has_root_auth = otto_core::auth::root_authority(&user);
     let (canon_root, extra_roots) = authorize_history_root(&ctx, &user, &q.root, false).await?;
     let store = ctx.ide().history.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
     let resp = tokio::task::spawn_blocking(move || {
-        store.list_entries(
+        store.list_entries_cancellable(
             &canon_root,
             &extra_roots,
             has_root_auth,
@@ -322,6 +331,7 @@ pub(super) async fn history_list(
             q.include_deleted,
             q.limit,
             q.q.as_deref(),
+            Some(&cancel),
         )
     })
     .await

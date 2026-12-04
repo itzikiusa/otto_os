@@ -278,25 +278,67 @@ fn same_commit(a: &str, b: &str) -> bool {
     a.len() >= 7 && b.len() >= 7 && (a.starts_with(&b) || b.starts_with(&a))
 }
 
+const TTL_CHECK_WINDOW: Duration = Duration::from_secs(30);
+
+fn ttl_memo() -> &'static Mutex<HashMap<String, (Instant, Duration)>> {
+    static M: OnceLock<Mutex<HashMap<String, (Instant, Duration)>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn ttl_locks() -> &'static otto_core::keyed_lock::KeyedLocks<String> {
+    static L: OnceLock<otto_core::keyed_lock::KeyedLocks<String>> = OnceLock::new();
+    L.get_or_init(otto_core::keyed_lock::KeyedLocks::new)
+}
+
 /// The memo lifetime for PR `number`'s diff fetched at `rev`: asks the forge
 /// for the PR's head (an ETag-cached read on GitHub / GitLab) only when the
-/// read is pinned. A failed lookup keeps the short lifetime.
+/// read is pinned, single-flighted + cached briefly so parallel per-file reads
+/// share one check. A failed lookup keeps the short lifetime.
 pub(crate) async fn pr_diff_ttl_for(
     provider: &dyn crate::providers::GitProvider,
     remote: &crate::providers::RemoteRef,
     number: u64,
     rev: &str,
+    key: &str,
 ) -> Duration {
     if rev.trim().is_empty() {
         return PR_DIFF_TTL;
     }
-    match provider.pr_diff_target(remote, number).await {
+    let key = key.to_owned();
+    if let Some((at, ttl)) = ttl_memo()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&key)
+        .copied()
+    {
+        if at.elapsed() < TTL_CHECK_WINDOW {
+            return ttl;
+        }
+    }
+    let _guard = ttl_locks().lock(&key).await;
+    if let Some((at, ttl)) = ttl_memo()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&key)
+        .copied()
+    {
+        if at.elapsed() < TTL_CHECK_WINDOW {
+            return ttl;
+        }
+    }
+    let ttl = match provider.pr_diff_target(remote, number).await {
         Ok(Some(
             crate::local::DiffTarget::Range(_, head) | crate::local::DiffTarget::MergeBase(_, head),
         )) => pr_diff_ttl_checked(rev, Some(head.as_str())),
         Ok(_) => pr_diff_ttl_checked(rev, None),
         Err(_) => PR_DIFF_TTL,
+    };
+    let mut memo = ttl_memo().lock().unwrap_or_else(|p| p.into_inner());
+    if memo.len() > 256 {
+        memo.retain(|_, (at, _)| at.elapsed() < TTL_CHECK_WINDOW);
     }
+    memo.insert(key, (Instant::now(), ttl));
+    ttl
 }
 
 fn pr_diffs_raw() -> &'static Mutex<ByteLru<Arc<DiffResp>>> {

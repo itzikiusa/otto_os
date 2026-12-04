@@ -13,6 +13,7 @@ export type ApprovalTriageAction =
 
 interface TriageKeyEvent {
   key: string;
+  repeat?: boolean;
   metaKey?: boolean;
   ctrlKey?: boolean;
   altKey?: boolean;
@@ -22,6 +23,8 @@ interface TriageKeyEvent {
 interface TriageOptions {
   modalOpen?: boolean;
   canDecideId?: (id: string) => boolean;
+  /** When supplied, A/D only act if focus is inside that specific pending card. */
+  activeCardId?: string | null;
 }
 
 function isEditableOrDialogTarget(target: unknown): boolean {
@@ -64,7 +67,14 @@ export function approvalTriageAction(
     return { kind: 'select', id: pendingIds[nextIdx] };
   }
   if (key === 'a' || key === 'd') {
-    const id = currentIdx >= 0 ? pendingIds[currentIdx] : pendingIds[0];
+    if (ev.repeat) return null;
+    let id: string;
+    if (opts.activeCardId !== undefined) {
+      if (!opts.activeCardId || !pendingIds.includes(opts.activeCardId)) return null;
+      id = opts.activeCardId;
+    } else {
+      id = currentIdx >= 0 ? pendingIds[currentIdx] : pendingIds[0];
+    }
     if (opts.canDecideId && !opts.canDecideId(id)) return null;
     return { kind: key === 'a' ? 'approve' : 'deny', id };
   }

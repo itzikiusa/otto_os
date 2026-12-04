@@ -148,14 +148,29 @@ class OttoTelemetryStore {
   async toggleEnabled(nextEnabled: boolean): Promise<void> {
     if (!this.config || this.togglingEnabled || this.savingRetention) return;
     const prevEnabled = this.config.enabled;
+    // Submit only the last saved config with `enabled` flipped so toggling
+    // collection never silently commits unrelated unsaved draft edits.
+    let base: TelemetryConfig = this.config;
+    if (this.savedConfig) {
+      try {
+        base = JSON.parse(this.savedConfig) as TelemetryConfig;
+      } catch {
+        base = this.config;
+      }
+    }
     this.config = { ...this.config, enabled: nextEnabled };
     this.togglingEnabled = true;
     this.setError('');
     this.setMessage('');
     try {
-      const next = await api.put<TelemetryConfig>('/telemetry/config', { ...this.config });
-      this.config = next;
+      const next = await api.put<TelemetryConfig>('/telemetry/config', {
+        ...base,
+        enabled: nextEnabled,
+      });
       this.savedConfig = JSON.stringify(next);
+      // Preserve any unrelated draft fields (e.g. retention edits) in `config`
+      // while applying the server-confirmed `enabled` state.
+      this.config = this.config ? { ...this.config, enabled: next.enabled } : next;
       telemetrySettingsChanged();
       this.setMessage(
         next.enabled

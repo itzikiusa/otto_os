@@ -11,6 +11,7 @@
 //! chronological.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::DbPool;
 use chrono::Utc;
@@ -399,6 +400,9 @@ pub struct AgentSchedulePatch {
     pub rearm_at: Option<String>,
     /// With `rearm_at`: also forget a fired `once` (its cursor is the flag).
     pub reset_once: bool,
+    pub permission: Option<String>,
+    pub delivery: Option<Option<Value>>,
+    pub expected_admission_generation: Option<i64>,
 }
 
 /// Fields for opening a run row (status starts `running`).
@@ -552,6 +556,13 @@ fn row_to_message(r: &sqlx::sqlite::SqliteRow) -> Result<AgentRoomMessage> {
 
 // --- Agents + schedules + runs -------------------------------------------
 
+#[derive(Debug)]
+pub struct PrunedAgentRun {
+    pub id: String,
+    pub session_id: Option<String>,
+    pub report_path: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct PersonalAgentsRepo {
     pool: DbPool,
@@ -566,13 +577,20 @@ impl PersonalAgentsRepo {
     // -- Agents ------------------------------------------------------------
 
     pub async fn create(&self, a: NewPersonalAgent) -> Result<PersonalAgent> {
+        Self::insert_agent(&self.pool, a).await
+    }
+
+    async fn insert_agent<'e>(
+        executor: impl sqlx::SqliteExecutor<'e>,
+        a: NewPersonalAgent,
+    ) -> Result<PersonalAgent> {
         let id = new_id();
         let now = fmt(Utc::now());
-        sqlx::query(
+        let row = sqlx::query(
             "INSERT INTO personal_agents (id, workspace_id, name, avatar, soul_md, provider, \
              model, cwd, browser, delivery_json, enabled, created_by, created_by_agent, \
              created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
         )
         .bind(&id)
         .bind(&a.workspace_id)
@@ -589,10 +607,10 @@ impl PersonalAgentsRepo {
         .bind(&a.created_by_agent)
         .bind(&now)
         .bind(&now)
-        .execute(&self.pool)
+        .fetch_one(executor)
         .await
         .map_err(dberr("create personal agent"))?;
-        self.get(&id).await
+        row_to_agent(&row)
     }
 
     pub async fn get(&self, id: &str) -> Result<PersonalAgent> {
@@ -613,6 +631,58 @@ impl PersonalAgentsRepo {
         .await
         .map_err(dberr("list personal agents"))?;
         rows.iter().map(row_to_agent).collect()
+    }
+
+    /// Full detail in two set reads, with a consistent workspace snapshot.
+    pub async fn list_workspace_details(
+        &self,
+        ws: &str,
+    ) -> Result<Vec<(PersonalAgent, AgentAutonomy, Vec<PersonalAgentSchedule>)>> {
+        let mut tx = self
+            .pool
+            .begin_read()
+            .await
+            .map_err(dberr("begin agent details read"))?;
+        let agents = sqlx::query(
+            "SELECT a.*, x.config_json FROM personal_agents a
+             LEFT JOIN personal_agent_autonomy x ON x.agent_id = a.id
+             WHERE a.workspace_id = ? ORDER BY a.created_at ASC, a.id ASC",
+        )
+        .bind(ws)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(dberr("list agents and autonomy"))?;
+        let schedules = sqlx::query(
+            "SELECT s.* FROM personal_agent_schedules s
+             JOIN personal_agents a ON a.id = s.agent_id WHERE a.workspace_id = ?
+             ORDER BY s.created_at ASC, s.id ASC",
+        )
+        .bind(ws)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(dberr("list workspace routines"))?;
+        tx.commit().await.map_err(dberr("end agent details read"))?;
+        let mut by_agent: HashMap<String, Vec<PersonalAgentSchedule>> = HashMap::new();
+        for row in schedules {
+            let schedule = row_to_schedule(&row)?;
+            by_agent
+                .entry(schedule.agent_id.clone())
+                .or_default()
+                .push(schedule);
+        }
+        agents
+            .iter()
+            .map(|row| {
+                let agent = row_to_agent(row)?;
+                let config = row
+                    .get::<Option<String>, _>("config_json")
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str(raw).ok())
+                    .unwrap_or_default();
+                let schedules = by_agent.remove(&agent.id).unwrap_or_default();
+                Ok((agent, config, schedules))
+            })
+            .collect()
     }
 
     /// User-maintained context is independent of filesystem memory and persona.
@@ -654,6 +724,24 @@ impl PersonalAgentsRepo {
     }
 
     pub async fn update(&self, id: &str, p: PersonalAgentPatch) -> Result<PersonalAgent> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(dberr("begin agent update"))?;
+        let now = fmt(Utc::now());
+        if p.enabled == Some(true) {
+            sqlx::query(
+                "UPDATE personal_agent_schedules SET armed_at = ?, next_run_at = NULL
+                 WHERE agent_id = ? AND EXISTS (SELECT 1 FROM personal_agents WHERE id = ? AND enabled = 0)",
+            )
+            .bind(&now)
+            .bind(id)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(dberr("rearm resumed agent schedules"))?;
+        }
         sqlx::query(
             "UPDATE personal_agents SET \
                name = COALESCE(?, name), \
@@ -677,11 +765,12 @@ impl PersonalAgentsRepo {
         .bind(p.browser.map(|b| b as i64))
         .bind(p.delivery.map(|v| v.to_string()))
         .bind(p.enabled.map(|b| b as i64))
-        .bind(fmt(Utc::now()))
+        .bind(now)
         .bind(id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(dberr("update personal agent"))?;
+        tx.commit().await.map_err(dberr("commit agent update"))?;
         self.get(id).await
     }
 
@@ -708,6 +797,130 @@ impl PersonalAgentsRepo {
         Ok(())
     }
 
+    /// The daemon-owned proposal and whether an applied change is still undoable.
+    pub async fn instruction_review(&self, agent_id: &str) -> Result<(Option<Value>, bool)> {
+        let row: Option<(Option<String>, bool)> = sqlx::query_as(
+            "SELECT r.proposal_json, COALESCE(r.applied_instructions = a.soul_md, 0)
+             FROM personal_agent_instruction_review r JOIN personal_agents a ON a.id = r.agent_id
+             WHERE r.agent_id = ?",
+        )
+        .bind(agent_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(dberr("read instruction review"))?;
+        let (proposal, can_undo) = row.unwrap_or_default();
+        Ok((
+            proposal.and_then(|raw| serde_json::from_str(&raw).ok()),
+            can_undo,
+        ))
+    }
+
+    pub async fn set_instruction_proposal(
+        &self,
+        agent_id: &str,
+        proposal: Option<&Value>,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO personal_agent_instruction_review (agent_id, proposal_json) VALUES (?, ?)
+             ON CONFLICT(agent_id) DO UPDATE SET proposal_json = excluded.proposal_json",
+        )
+        .bind(agent_id)
+        .bind(proposal.map(Value::to_string))
+        .execute(&self.pool)
+        .await
+        .map_err(dberr("write instruction proposal"))?;
+        Ok(())
+    }
+
+    /// Apply the exact reviewed proposal, or consume the one-step undo record.
+    /// The instructions and review state commit together.
+    pub async fn settle_instruction_review(
+        &self,
+        agent_id: &str,
+        apply: Option<(&str, Option<&str>)>,
+    ) -> Result<String> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(dberr("begin instruction review"))?;
+        let (current, proposal, previous, applied): (String, Option<String>, Option<String>, Option<String>) =
+            sqlx::query_as(
+                "SELECT a.soul_md, r.proposal_json, r.previous_instructions, r.applied_instructions
+                 FROM personal_agents a LEFT JOIN personal_agent_instruction_review r ON r.agent_id = a.id
+                 WHERE a.id = ?",
+            )
+            .bind(agent_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(dberr("read instruction review"))?;
+        let next = if let Some((proposal_id, text)) = apply {
+            let proposal: Value = proposal
+                .as_deref()
+                .and_then(|raw| serde_json::from_str(raw).ok())
+                .ok_or_else(|| {
+                    otto_core::Error::NotFound("no pending instruction proposal".into())
+                })?;
+            if proposal["id"].as_str() != Some(proposal_id)
+                || proposal["from"].as_str() != Some(&current)
+            {
+                return Err(otto_core::Error::Conflict(
+                    "the proposal or instructions changed — reload and review them again".into(),
+                ));
+            }
+            let next = text
+                .or_else(|| proposal["to"].as_str())
+                .unwrap_or_default()
+                .trim();
+            if next.is_empty() || next.len() > 32 * 1024 {
+                return Err(otto_core::Error::Invalid(
+                    "instructions must be 1 byte – 32 KB".into(),
+                ));
+            }
+            next.to_string()
+        } else {
+            if applied.as_deref() != Some(&current) {
+                return Err(otto_core::Error::NotFound("nothing to undo".into()));
+            }
+            previous.ok_or_else(|| otto_core::Error::NotFound("nothing to undo".into()))?
+        };
+        sqlx::query("UPDATE personal_agents SET soul_md = ?, updated_at = ? WHERE id = ?")
+            .bind(&next)
+            .bind(fmt(Utc::now()))
+            .bind(agent_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(dberr("write reviewed instructions"))?;
+        sqlx::query(
+            "UPDATE personal_agent_instruction_review
+             SET proposal_json = CASE WHEN ? THEN NULL ELSE proposal_json END,
+                 previous_instructions = ?, applied_instructions = ? WHERE agent_id = ?",
+        )
+        .bind(apply.is_some())
+        .bind(apply.map(|_| current.as_str()))
+        .bind(apply.map(|_| next.as_str()))
+        .bind(agent_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(dberr("settle instruction review"))?;
+        tx.commit()
+            .await
+            .map_err(dberr("commit instruction review"))?;
+        Ok(next)
+    }
+
+    pub async fn chat_reset_at(&self, agent_id: &str) -> Result<Option<chrono::DateTime<Utc>>> {
+        let raw: Option<String> =
+            sqlx::query_scalar("SELECT chat_reset_at FROM personal_agents WHERE id = ?")
+                .bind(agent_id)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(dberr("read chat reset boundary"))?;
+        Ok(raw
+            .and_then(|v| chrono::DateTime::parse_from_rfc3339(&v).ok())
+            .map(|t| t.with_timezone(&Utc)))
+    }
+
     // -- Schedules ----------------------------------------------------------
 
     pub async fn create_schedule(&self, s: NewAgentSchedule) -> Result<PersonalAgentSchedule> {
@@ -721,6 +934,32 @@ impl PersonalAgentsRepo {
         request_key: Option<&str>,
         permission: &str,
     ) -> Result<PersonalAgentSchedule> {
+        self.create_schedule_configured(s, request_key, permission, None)
+            .await
+    }
+
+    pub async fn create_schedule_configured(
+        &self,
+        s: NewAgentSchedule,
+        request_key: Option<&str>,
+        permission: &str,
+        delivery: Option<&Value>,
+    ) -> Result<PersonalAgentSchedule> {
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(dberr("open routine writer"))?;
+        Self::insert_schedule(&mut conn, s, request_key, permission, delivery).await
+    }
+
+    async fn insert_schedule(
+        conn: &mut sqlx::SqliteConnection,
+        s: NewAgentSchedule,
+        request_key: Option<&str>,
+        permission: &str,
+        delivery: Option<&Value>,
+    ) -> Result<PersonalAgentSchedule> {
         if request_key.is_some_and(|k| k.is_empty() || k.len() > 128 || !k.is_ascii()) {
             return Err(otto_core::Error::Invalid(
                 "idempotency_key must contain 1–128 ASCII characters".into(),
@@ -728,10 +967,10 @@ impl PersonalAgentsRepo {
         }
         let id = new_id();
         let now = fmt(Utc::now());
-        sqlx::query(
+        let row = sqlx::query(
             "INSERT INTO personal_agent_schedules (id, agent_id, schedule_json, timezone, \
-             directive, enabled, created_at, updated_at, armed_at, request_key, permission) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(agent_id, request_key) DO NOTHING",
+             directive, enabled, created_at, updated_at, armed_at, request_key, permission, delivery_json) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(agent_id, request_key) DO NOTHING RETURNING *",
         )
         .bind(&id)
         .bind(&s.agent_id)
@@ -745,26 +984,28 @@ impl PersonalAgentsRepo {
         .bind(&now)
         .bind(request_key)
         .bind(permission)
-        .execute(&self.pool)
+        .bind(delivery.map(Value::to_string))
+        .fetch_optional(&mut *conn)
         .await
         .map_err(dberr("create personal agent schedule"))?;
-        let saved = if let Some(key) = request_key {
+        let saved = if let Some(row) = row {
+            row_to_schedule(&row)?
+        } else {
             let row = sqlx::query(
                 "SELECT * FROM personal_agent_schedules WHERE agent_id = ? AND request_key = ?",
             )
             .bind(&s.agent_id)
-            .bind(key)
-            .fetch_one(&self.pool)
+            .bind(request_key)
+            .fetch_one(&mut *conn)
             .await
             .map_err(dberr("schedule retry"))?;
             row_to_schedule(&row)?
-        } else {
-            self.get_schedule(&id).await?
         };
         if saved.schedule != s.schedule
             || saved.timezone != s.timezone
             || saved.directive != s.directive
             || saved.permission != permission
+            || saved.delivery.as_ref() != delivery
         {
             return Err(otto_core::Error::Conflict(
                 "idempotency_key was already used for different schedule settings".into(),
@@ -797,32 +1038,43 @@ impl PersonalAgentsRepo {
     /// query. Returns (schedule, agent) pairs so the tick needn't re-fetch.
     pub async fn list_enabled_schedules(
         &self,
-    ) -> Result<Vec<(PersonalAgentSchedule, PersonalAgent)>> {
+        cutoff: Option<&str>,
+    ) -> Result<Vec<(PersonalAgentSchedule, Arc<PersonalAgent>)>> {
         // Perf W3: TWO set queries whatever N is (it was 1 + 2N per minute),
         // reusing the row parsers. A row that fails to parse — or an agent
         // deleted between the reads — is skipped, never failing the tick.
         let sched_rows = sqlx::query(
-            "SELECT s.* FROM personal_agent_schedules s \
-             JOIN personal_agents a ON a.id = s.agent_id \
-             WHERE s.enabled = 1 AND a.enabled = 1",
+            "SELECT s.* FROM personal_agent_schedules s
+             JOIN personal_agents a ON a.id = s.agent_id
+             WHERE s.enabled = 1 AND a.enabled = 1 AND s.next_run_at <= ?
+             UNION ALL
+             SELECT s.* FROM personal_agent_schedules s
+             JOIN personal_agents a ON a.id = s.agent_id
+             WHERE s.enabled = 1 AND a.enabled = 1 AND s.next_run_at IS NULL",
         )
+        .bind(cutoff.unwrap_or("9999"))
         .fetch_all(&self.pool)
         .await
         .map_err(dberr("list enabled personal agent schedules"))?;
         if sched_rows.is_empty() {
             return Ok(vec![]);
         }
+        let ids = serde_json::json!(sched_rows
+            .iter()
+            .map(|r| r.get::<&str, _>("agent_id"))
+            .collect::<std::collections::HashSet<_>>());
         let agent_rows = sqlx::query(
-            "SELECT a.* FROM personal_agents a WHERE a.enabled = 1 AND EXISTS \
-             (SELECT 1 FROM personal_agent_schedules s WHERE s.agent_id = a.id AND s.enabled = 1)",
+            "SELECT * FROM personal_agents WHERE enabled = 1
+             AND id IN (SELECT value FROM json_each(?))",
         )
+        .bind(ids.to_string())
         .fetch_all(&self.pool)
         .await
-        .map_err(dberr("list enabled personal agents"))?;
-        let agents: std::collections::HashMap<String, PersonalAgent> = agent_rows
+        .map_err(dberr("list due personal agents"))?;
+        let agents: HashMap<_, _> = agent_rows
             .iter()
             .filter_map(|r| row_to_agent(r).ok())
-            .map(|a| (a.id.clone(), a))
+            .map(|a| (a.id.clone(), Arc::new(a)))
             .collect();
         Ok(sched_rows
             .iter()
@@ -837,27 +1089,40 @@ impl PersonalAgentsRepo {
         p: AgentSchedulePatch,
     ) -> Result<PersonalAgentSchedule> {
         sqlx::query(
-            "UPDATE personal_agent_schedules SET \
-               schedule_json = COALESCE(?, schedule_json), \
-               timezone = COALESCE(?, timezone), \
-               directive = COALESCE(?, directive), \
-               enabled = COALESCE(?, enabled), \
-               armed_at = COALESCE(?, armed_at), \
-               last_run_at = CASE WHEN ? THEN NULL ELSE last_run_at END, \
-               updated_at = ? \
-             WHERE id = ?",
+            "UPDATE personal_agent_schedules SET
+               schedule_json = COALESCE(?, schedule_json),
+               timezone = COALESCE(?, timezone),
+               directive = COALESCE(?, directive),
+               enabled = COALESCE(?, enabled),
+               next_run_at = CASE WHEN ? THEN NULL ELSE next_run_at END,
+               armed_at = COALESCE(?, armed_at),
+               last_run_at = CASE WHEN ? THEN NULL ELSE last_run_at END,
+               permission = COALESCE(?, permission),
+               delivery_json = CASE WHEN ? THEN ? ELSE delivery_json END,
+               updated_at = ?
+             WHERE id = ? AND (? IS NULL OR admission_generation = ?)
+             RETURNING id",
         )
         .bind(p.schedule.map(|v| v.to_string()))
         .bind(p.timezone)
         .bind(p.directive)
         .bind(p.enabled.map(|b| b as i64))
+        .bind(p.rearm_at.is_some())
         .bind(p.rearm_at.as_deref())
         .bind(p.rearm_at.is_some() && p.reset_once)
+        .bind(p.permission)
+        .bind(p.delivery.is_some())
+        .bind(p.delivery.flatten().map(|v| v.to_string()))
         .bind(fmt(Utc::now()))
         .bind(id)
-        .execute(&self.pool)
+        .bind(p.expected_admission_generation)
+        .bind(p.expected_admission_generation)
+        .fetch_optional(&self.pool)
         .await
-        .map_err(dberr("update personal agent schedule"))?;
+        .map_err(dberr("update personal agent schedule"))?
+        .ok_or_else(|| {
+            otto_core::Error::Conflict("the routine changed — reload and retry".into())
+        })?;
         self.get_schedule(id).await
     }
 
@@ -933,6 +1198,25 @@ impl PersonalAgentsRepo {
         Ok(())
     }
 
+    pub async fn set_schedule_next_if_current(
+        &self,
+        schedule: &PersonalAgentSchedule,
+        next: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE personal_agent_schedules SET next_run_at = ?
+             WHERE id = ? AND admission_generation = ? AND last_run_at IS ?",
+        )
+        .bind(next)
+        .bind(&schedule.id)
+        .bind(schedule.admission_generation)
+        .bind(&schedule.last_run_at)
+        .execute(&self.pool)
+        .await
+        .map_err(dberr("refresh personal agent next run"))?;
+        Ok(())
+    }
+
     /// Settle only the schedule generation captured by this occurrence.
     pub async fn settle_captured_schedule(
         &self,
@@ -996,6 +1280,21 @@ impl PersonalAgentsRepo {
             if changed.rows_affected() != 1 {
                 return Err(otto_core::Error::Conflict(
                     "personal agent schedule changed or was already dispatched".into(),
+                ));
+            }
+        } else if let Some(schedule) = schedule {
+            let current: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM personal_agent_schedules WHERE id = ? AND agent_id = ? AND admission_generation = ?)",
+            )
+            .bind(&schedule.id)
+            .bind(&agent.id)
+            .bind(schedule.admission_generation)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(dberr("check manual routine configuration"))?;
+            if !current {
+                return Err(otto_core::Error::Conflict(
+                    "the routine changed — reload and review it before running".into(),
                 ));
             }
         } else if trigger == "schedule" {
@@ -1380,6 +1679,26 @@ impl PersonalAgentsRepo {
 
     /// The workspace's main agent (autonomy `primary`), if one is set — the
     /// lead its other agents report back to.
+    pub async fn primary_for_owner(
+        &self,
+        ws: &str,
+        owner: Option<&str>,
+    ) -> Result<Option<PersonalAgent>> {
+        let row = sqlx::query(
+            "SELECT a.* FROM personal_agents a
+             JOIN personal_agent_autonomy x ON x.agent_id = a.id
+             WHERE a.workspace_id = ? AND NULLIF(a.created_by, '') IS ?
+               AND json_valid(x.config_json) AND json_extract(x.config_json, '$.primary') = 1
+             ORDER BY a.created_at ASC, a.id ASC LIMIT 1",
+        )
+        .bind(ws)
+        .bind(owner.filter(|o| !o.is_empty()))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(dberr("get owner's primary agent"))?;
+        row.as_ref().map(row_to_agent).transpose()
+    }
+
     pub async fn primary_agent(&self, ws: &str) -> Result<Option<PersonalAgent>> {
         let row = sqlx::query(
             "SELECT a.* FROM personal_agents a \
@@ -1422,20 +1741,172 @@ impl PersonalAgentsRepo {
 
     /// Replace the agent's autonomy config.
     pub async fn save_autonomy(&self, agent_id: &str, cfg: &AgentAutonomy) -> Result<()> {
+        self.save_autonomy_if_unchanged(agent_id, None, cfg).await
+    }
+
+    /// Update the config observed by the caller; a concurrent goal stamp or
+    /// config edit requires the caller to reload rather than overwrite it.
+    pub async fn save_autonomy_if_unchanged(
+        &self,
+        agent_id: &str,
+        expected: Option<&AgentAutonomy>,
+        cfg: &AgentAutonomy,
+    ) -> Result<()> {
         let body = serde_json::to_string(cfg)
             .map_err(|e| otto_core::Error::Internal(format!("autonomy json: {e}")))?;
+        let now = fmt(Utc::now());
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(dberr("begin autonomy save"))?;
+        if let Some(expected) = expected {
+            let raw: Option<String> = sqlx::query_scalar(
+                "SELECT config_json FROM personal_agent_autonomy WHERE agent_id = ?",
+            )
+            .bind(agent_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(dberr("check autonomy version"))?;
+            let current: AgentAutonomy = raw
+                .as_deref()
+                .and_then(|v| serde_json::from_str(v).ok())
+                .unwrap_or_default();
+            if current != *expected {
+                return Err(otto_core::Error::Conflict(
+                    "agent settings changed — reload and try again".into(),
+                ));
+            }
+        }
+        let demoted = Self::write_autonomy(&mut tx, agent_id, body, cfg.primary, &now).await?;
+        tx.commit().await.map_err(dberr("commit autonomy save"))?;
+        autonomy_cache::invalidate(self.pool.id(), agent_id);
+        for id in demoted {
+            autonomy_cache::invalidate(self.pool.id(), &id);
+        }
+        Ok(())
+    }
+
+    async fn write_autonomy(
+        conn: &mut sqlx::SqliteConnection,
+        agent_id: &str,
+        body: String,
+        primary: bool,
+        now: &str,
+    ) -> Result<Vec<String>> {
         sqlx::query(
-            "INSERT INTO personal_agent_autonomy (agent_id, config_json, updated_at) \
-             VALUES (?, ?, ?) ON CONFLICT(agent_id) DO UPDATE SET \
+            "INSERT INTO personal_agent_autonomy (agent_id, config_json, updated_at)
+             VALUES (?, ?, ?) ON CONFLICT(agent_id) DO UPDATE SET
              config_json = excluded.config_json, updated_at = excluded.updated_at",
         )
         .bind(agent_id)
         .bind(body)
-        .bind(fmt(Utc::now()))
-        .execute(&self.pool)
+        .bind(now)
+        .execute(&mut *conn)
         .await
         .map_err(dberr("save agent autonomy"))?;
-        autonomy_cache::invalidate(self.pool.id(), agent_id);
+        if primary {
+            sqlx::query_scalar(
+                "UPDATE personal_agent_autonomy
+                 SET config_json = json_set(config_json, '$.primary', json('false')), updated_at = ?
+                 WHERE json_valid(config_json) AND json_extract(config_json, '$.primary') = 1
+                   AND agent_id IN (
+                       SELECT other.id FROM personal_agents other
+                       JOIN personal_agents a ON a.id = ? AND a.workspace_id = other.workspace_id
+                        AND NULLIF(other.created_by, '') IS NULLIF(a.created_by, '')
+                       WHERE other.id != a.id
+                   ) RETURNING agent_id",
+            )
+            .bind(now)
+            .bind(agent_id)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(dberr("assign primary agent"))
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Create an agent and its validated routines together.
+    pub async fn create_with_schedules(
+        &self,
+        agent: NewPersonalAgent,
+        schedules: Vec<(NewAgentSchedule, Option<String>, String)>,
+        primary: bool,
+    ) -> Result<(PersonalAgent, Vec<PersonalAgentSchedule>)> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(dberr("begin agent creation"))?;
+        let agent = Self::insert_agent(&mut *tx, agent).await?;
+        let mut created = Vec::with_capacity(schedules.len());
+        for (mut schedule, key, permission) in schedules {
+            schedule.agent_id.clone_from(&agent.id);
+            created.push(
+                Self::insert_schedule(&mut tx, schedule, key.as_deref(), &permission, None).await?,
+            );
+        }
+        let demoted = if primary {
+            Self::write_autonomy(
+                &mut tx,
+                &agent.id,
+                r#"{"primary":true}"#.into(),
+                true,
+                &agent.created_at,
+            )
+            .await?
+        } else {
+            Vec::new()
+        };
+        tx.commit().await.map_err(dberr("commit agent creation"))?;
+        for id in demoted {
+            autonomy_cache::invalidate(self.pool.id(), &id);
+        }
+        Ok((agent, created))
+    }
+
+    /// Seed only an empty workspace, atomically with the persistent marker.
+    pub async fn seed_main_agent(&self, seed: NewPersonalAgent) -> Result<()> {
+        let marker = format!("personal_agents_seeded_{}", seed.workspace_id);
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(dberr("begin main agent seed"))?;
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM settings WHERE key = ?)")
+                .bind(&marker)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(dberr("read main agent seed marker"))?;
+        if exists {
+            return Ok(());
+        }
+        let occupied: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM personal_agents WHERE workspace_id = ?)",
+        )
+        .bind(&seed.workspace_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(dberr("check main agent seed workspace"))?;
+        if !occupied {
+            let agent = Self::insert_agent(&mut *tx, seed).await?;
+            Self::write_autonomy(
+                &mut tx,
+                &agent.id,
+                r#"{"primary":true}"#.into(),
+                true,
+                &agent.created_at,
+            )
+            .await?;
+        }
+        sqlx::query("INSERT INTO settings (key, value_json) VALUES (?, 'true')")
+            .bind(marker)
+            .execute(&mut *tx)
+            .await
+            .map_err(dberr("write main agent seed marker"))?;
+        tx.commit().await.map_err(dberr("commit main agent seed"))?;
         Ok(())
     }
 
@@ -1461,7 +1932,7 @@ impl PersonalAgentsRepo {
         for sql in [
             "DELETE FROM personal_agent_runs WHERE agent_id = ?",
             "DELETE FROM personal_agent_schedules WHERE agent_id = ?",
-            "UPDATE personal_agents SET chat_session_id = NULL WHERE id = ?",
+            "UPDATE personal_agents SET chat_session_id = NULL, chat_reset_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
         ] {
             sqlx::query(sql)
                 .bind(agent_id)
@@ -1469,7 +1940,31 @@ impl PersonalAgentsRepo {
                 .await
                 .map_err(dberr("reset agent"))?;
         }
+        let raw: Option<String> = sqlx::query_scalar(
+            "SELECT config_json FROM personal_agent_autonomy WHERE agent_id = ?",
+        )
+        .bind(agent_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(dberr("reset agent goals"))?;
+        let mut config: AgentAutonomy = raw
+            .as_deref()
+            .and_then(|v| serde_json::from_str(v).ok())
+            .unwrap_or_default();
+        for goal in &mut config.goals {
+            goal.last_run_at = None;
+        }
+        sqlx::query("UPDATE personal_agent_autonomy SET config_json = ? WHERE agent_id = ?")
+            .bind(
+                serde_json::to_string(&config)
+                    .map_err(|e| otto_core::Error::Internal(e.to_string()))?,
+            )
+            .bind(agent_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(dberr("reset agent goal cursors"))?;
         tx.commit().await.map_err(dberr("reset agent: commit"))?;
+        autonomy_cache::invalidate(self.pool.id(), agent_id);
         Ok(paths)
     }
 
@@ -1538,46 +2033,73 @@ impl PersonalAgentsRepo {
         &self,
         agent_id: &str,
         exclude_run: &str,
+        schedule_id: Option<&str>,
     ) -> Result<Option<String>> {
         let row = sqlx::query(
             "SELECT CASE WHEN delivery_error IS NULL AND (delivered = 1 OR skipped_delivery = 1) \
              THEN report_hash ELSE NULL END AS report_hash FROM personal_agent_runs \
              WHERE agent_id = ? AND status = 'ok' AND mode != 'proactive' \
-             AND id != ? ORDER BY started_at DESC, id DESC LIMIT 1",
+             AND id != ? AND schedule_id IS ? ORDER BY started_at DESC, id DESC LIMIT 1",
         )
         .bind(agent_id)
         .bind(exclude_run)
+        .bind(schedule_id)
         .fetch_optional(&self.pool)
         .await
         .map_err(dberr("last ok personal agent report hash"))?;
         Ok(row.and_then(|r| r.get::<Option<String>, _>("report_hash")))
     }
 
-    /// Delete all but the most-recent `keep` runs for an agent. Returns the
-    /// `report_path`s of deleted rows so the caller can unlink the report files.
-    pub async fn prune_runs(&self, agent_id: &str, keep: i64) -> Result<Vec<String>> {
-        let rows = sqlx::query(
-            "SELECT id, report_path FROM personal_agent_runs WHERE agent_id = ? \
-             ORDER BY started_at DESC LIMIT -1 OFFSET ?",
+    /// Delete all but the most-recent runs in one transaction. Only unlink a
+    /// report when no retained row refers to it (older runs shared filenames).
+    pub async fn prune_runs(&self, agent_id: &str, keep: i64) -> Result<Vec<PrunedAgentRun>> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(dberr("begin pruning personal agent runs"))?;
+        let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            "DELETE FROM personal_agent_runs WHERE id IN (
+                 SELECT id FROM personal_agent_runs WHERE agent_id = ? AND status != 'running'
+                 ORDER BY started_at DESC, id DESC LIMIT -1 OFFSET ?
+             ) RETURNING id, session_id, report_path",
         )
         .bind(agent_id)
         .bind(keep.max(0))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await
-        .map_err(dberr("select prunable personal agent runs"))?;
-        let mut paths = Vec::new();
-        for r in &rows {
-            let id: String = r.get("id");
-            if let Some(p) = r.get::<Option<String>, _>("report_path") {
-                paths.push(p);
-            }
-            let _ = sqlx::query("DELETE FROM personal_agent_runs WHERE id = ?")
-                .bind(&id)
-                .execute(&self.pool)
+        .map_err(dberr("prune personal agent runs"))?;
+        let paths = serde_json::json!(rows
+            .iter()
+            .filter_map(|(_, _, path)| path.as_deref())
+            .collect::<Vec<_>>());
+        let retained: std::collections::HashSet<String> =
+            if paths.as_array().is_some_and(|v| !v.is_empty()) {
+                sqlx::query_scalar(
+                    "SELECT DISTINCT report_path FROM personal_agent_runs WHERE agent_id = ?
+                    AND report_path IN (SELECT value FROM json_each(?))",
+                )
+                .bind(agent_id)
+                .bind(paths.to_string())
+                .fetch_all(&mut *tx)
                 .await
-                .map_err(dberr("prune personal agent run"))?;
-        }
-        Ok(paths)
+                .map_err(dberr("check retained personal agent reports"))?
+                .into_iter()
+                .collect()
+            } else {
+                Default::default()
+            };
+        tx.commit()
+            .await
+            .map_err(dberr("commit personal agent run pruning"))?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, session_id, report_path)| PrunedAgentRun {
+                id,
+                session_id,
+                report_path: report_path.filter(|p| !retained.contains(p)),
+            })
+            .collect())
     }
 
     /// Mark every still-`running` run as `error` — called once at boot to clear
@@ -1676,6 +2198,24 @@ impl AgentRoomsRepo {
     /// Member agent ids of every room in workspace `ws`, keyed by room id
     /// (join order) — one query for the whole rooms list instead of one per
     /// room.
+    /// Only the caller's own rooms and the display names of their other members.
+    pub async fn room_names_for_agent(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<(String, String, Option<String>)>> {
+        sqlx::query_as(
+            "SELECT mine.room_id, room.name, a.name FROM agent_room_members mine
+             JOIN agent_rooms room ON room.id = mine.room_id
+             LEFT JOIN agent_room_members other ON other.room_id = mine.room_id AND other.agent_id != mine.agent_id
+             LEFT JOIN personal_agents a ON a.id = other.agent_id
+             WHERE mine.agent_id = ? ORDER BY mine.room_id, a.name",
+        )
+        .bind(agent_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("list agent room peers"))
+    }
+
     pub async fn members_by_workspace(&self, ws: &str) -> Result<HashMap<String, Vec<String>>> {
         let rows = sqlx::query(
             "SELECT m.room_id, m.agent_id FROM agent_room_members m \
@@ -2868,7 +3408,7 @@ mod tests {
         assert!(fast2.last_run_at.is_some());
         assert_eq!(repo.list_schedules(&a.id).await.unwrap().len(), 2);
         // Enabled tick sees both; disabling the agent hides both.
-        assert_eq!(repo.list_enabled_schedules().await.unwrap().len(), 2);
+        assert_eq!(repo.list_enabled_schedules(None).await.unwrap().len(), 2);
         repo.update(
             &a.id,
             PersonalAgentPatch {
@@ -2878,7 +3418,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(repo.list_enabled_schedules().await.unwrap().len(), 0);
+        assert_eq!(repo.list_enabled_schedules(None).await.unwrap().len(), 0);
     }
 
     /// Perf W3/W12 budget: the scheduler's per-minute scan is a constant
@@ -2908,7 +3448,7 @@ mod tests {
         }
         let probe = p.statement_probe();
         probe.reset();
-        let pairs = repo.list_enabled_schedules().await.unwrap();
+        let pairs = repo.list_enabled_schedules(None).await.unwrap();
         assert_eq!(pairs.len(), 12);
         assert!(pairs.iter().all(|(s, a)| s.agent_id == a.id));
         let stmts = probe.take();
@@ -2919,7 +3459,7 @@ mod tests {
             .await
             .unwrap();
         probe.reset();
-        assert!(repo.list_enabled_schedules().await.unwrap().is_empty());
+        assert!(repo.list_enabled_schedules(None).await.unwrap().is_empty());
         assert_eq!(probe.take().len(), 1);
     }
 
@@ -3175,7 +3715,7 @@ mod tests {
                 .execute(&p)
                 .await
                 .unwrap();
-            let hash = repo.last_ok_report_hash(&a.id, "next").await.unwrap();
+            let hash = repo.last_ok_report_hash(&a.id, "next", None).await.unwrap();
             let expected = match i {
                 3 => Some("h3"),
                 6 => Some("h6"),
@@ -3222,7 +3762,10 @@ mod tests {
             .await
             .unwrap();
         }
-        let h = repo.last_ok_report_hash(&a.id, "other").await.unwrap();
+        let h = repo
+            .last_ok_report_hash(&a.id, "other", None)
+            .await
+            .unwrap();
         assert_eq!(h.as_deref(), Some("h4"));
         let deleted = repo.prune_runs(&a.id, 2).await.unwrap();
         assert_eq!(deleted.len(), 3);

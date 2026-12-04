@@ -25,6 +25,16 @@ pub struct RunHead {
     pub workflow_name: Option<String>,
 }
 
+/// Compact snapshot row for daemon-wide queue position and admission checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveQueueRow {
+    pub id: Id,
+    pub workspace_id: Id,
+    pub lane: Option<String>,
+    pub waiting_approval: bool,
+    pub is_queued: bool,
+}
+
 /// Why a scheduled task stopped when the workflow it runs was deleted
 /// (data-integrity-5-03) — the paused task's run history shows it.
 pub const WORKFLOW_DELETED_NOTE: &str = "workflow deleted – task paused";
@@ -282,6 +292,62 @@ impl WorkflowsRepo {
             .collect()
     }
 
+    pub async fn review_checkpoint_outputs(
+        &self,
+        run_id: &Id,
+    ) -> Result<Vec<(String, serde_json::Value)>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT node_id, json_extract(checkpoint_json,'$.output')
+             FROM workflow_checkpoints WHERE run_id=? AND json_valid(checkpoint_json)
+               AND json_extract(checkpoint_json,'$.kind')='review_run'
+               AND json_type(checkpoint_json,'$.output')='object'
+             ORDER BY json_extract(checkpoint_json,'$.updated_at')",
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("read review checkpoint outputs"))?;
+        rows.into_iter()
+            .map(|(node, data)| Ok((node, serde_json::from_str(&data)?)))
+            .collect()
+    }
+
+    /// Review associations without materializing checkpoint bodies on cancel.
+    pub async fn checkpoint_review_ids(&self, run_id: &Id) -> Result<Vec<Id>> {
+        sqlx::query_scalar(
+            "SELECT json_extract(checkpoint_json, '$.output.review_id')
+             FROM workflow_checkpoints WHERE run_id=? AND json_valid(checkpoint_json)
+             AND json_extract(checkpoint_json, '$.kind') = 'review_run'
+             AND json_type(checkpoint_json, '$.output.review_id') = 'text'",
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("checkpoint review IDs"))
+    }
+
+    pub async fn checkpoint_revision(&self, run_id: &Id) -> Result<i64> {
+        sqlx::query_scalar("SELECT checkpoint_rev FROM workflow_runs WHERE id=?")
+            .bind(run_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(dberr("checkpoint revision"))
+    }
+
+    /// Active time banked by the loop's inner checkpoints, maintained by SQLite
+    /// in the same transaction as each checkpoint write.
+    pub async fn loop_active_ms(&self, run_id: &Id, loop_id: &str) -> Result<u64> {
+        let total: Option<i64> = sqlx::query_scalar(
+            "SELECT active_ms FROM workflow_loop_active_time WHERE run_id = ? AND loop_id = ?",
+        )
+        .bind(run_id)
+        .bind(loop_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(dberr("read loop active time"))?;
+        Ok(total.unwrap_or(0).max(0) as u64)
+    }
+
     /// Compact checkpoint read for goal progress (`goal_progress::compute`):
     /// pulls only iteration/active-time metadata and settled `check` outputs
     /// via SQLite `json_extract`, avoiding full deserialization of unrelated
@@ -410,29 +476,26 @@ impl WorkflowsRepo {
         checkpoint: &WorkflowCheckpoint,
         generation: Option<i64>,
     ) -> Result<()> {
-        let json = serde_json::to_string(checkpoint).map_err(|e| Error::Internal(e.to_string()))?;
-        let projection = crate::workflow_progress::checkpoint_projection(checkpoint)?;
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(dberr("begin checkpoint write"))?;
-        let written = sqlx::query("INSERT INTO workflow_checkpoints (run_id, node_id, checkpoint_json) SELECT ?1, ?2, ?3 WHERE ?4 IS NULL OR ?4 = (SELECT checkpoint_generation FROM workflow_runs WHERE id = ?1) ON CONFLICT(run_id, node_id) DO UPDATE SET checkpoint_json = excluded.checkpoint_json")
-            .bind(run_id).bind(&checkpoint.node_id).bind(json).bind(generation).execute(&mut *tx).await.map_err(dberr("save loop checkpoint"))?;
-        if written.rows_affected() == 0 {
-            return Ok(());
-        }
-        crate::workflow_progress::publish_checkpoint(
-            &mut tx,
-            run_id,
-            &checkpoint.node_id,
-            &projection,
+        let owned = checkpoint.clone();
+        let (json, projection) = tokio::task::spawn_blocking(move || {
+            let json = serde_json::to_string(&owned).map_err(|e| Error::Internal(e.to_string()))?;
+            let projection = crate::workflow_progress::checkpoint_projection(&owned)?;
+            Ok::<_, Error>((json, projection))
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("checkpoint write: {e}")))??;
+        let written = sqlx::query(
+            "INSERT INTO workflow_checkpoints (run_id,node_id,checkpoint_json,summary_json,summary_stamp)
+             SELECT ?1,?2,?3,?4,1
+             WHERE ?5 IS NULL OR ?5 = (SELECT checkpoint_generation FROM workflow_runs WHERE id=?1)
+             ON CONFLICT(run_id,node_id) DO UPDATE SET checkpoint_json=excluded.checkpoint_json,
+                 summary_json=excluded.summary_json, summary_stamp=summary_stamp+1",
         )
-        .await?;
-        tx.commit()
-            .await
-            .map_err(dberr("commit checkpoint write"))?;
-        CHECKPOINT_WRITE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        .bind(run_id).bind(&checkpoint.node_id).bind(json).bind(projection).bind(generation)
+        .execute(&self.pool).await.map_err(dberr("save loop checkpoint"))?;
+        if written.rows_affected() > 0 {
+            CHECKPOINT_WRITE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
         Ok(())
     }
 
@@ -445,6 +508,38 @@ impl WorkflowsRepo {
         replay: bool,
         scope: &otto_core::workflows::RunScope,
     ) -> Result<()> {
+        self.prepare_reentry(run_id, node_ids, replay, scope, None)
+            .await
+    }
+
+    pub async fn prepare_held_resume(
+        &self,
+        run_id: &Id,
+        node_ids: &[String],
+        scope: &otto_core::workflows::RunScope,
+        hold_snapshot: &str,
+        limits: &otto_core::workflows::RunLimits,
+    ) -> Result<()> {
+        let limits = serde_json::to_string(limits).map_err(|e| Error::Internal(e.to_string()))?;
+        self.prepare_reentry(
+            run_id,
+            node_ids,
+            false,
+            scope,
+            Some((hold_snapshot, &limits)),
+        )
+        .await
+    }
+
+    async fn prepare_reentry(
+        &self,
+        run_id: &Id,
+        node_ids: &[String],
+        replay: bool,
+        scope: &otto_core::workflows::RunScope,
+        held: Option<(&str, &str)>,
+    ) -> Result<()> {
+        let (hold_snapshot, limits) = held.unzip();
         let scope_json =
             serde_json::to_string(scope).map_err(|e| Error::Internal(e.to_string()))?;
         let mut tx = self
@@ -452,49 +547,96 @@ impl WorkflowsRepo {
             .begin()
             .await
             .map_err(dberr("begin workflow retry"))?;
-        let changed = sqlx::query("UPDATE workflow_runs SET status = 'pending', finished_at = NULL, error = NULL, resume_scope_json = ?, waiting_approval = 0, approval_node_id = NULL, attention = 0, overview_json = NULL, hold_json = NULL, resume_attempts = 0, rev = rev + 1, checkpoint_generation = checkpoint_generation + 1 WHERE id = ? AND status IN ('success','error','canceled')")
-            .bind(scope_json).bind(run_id).execute(&mut *tx).await.map_err(dberr("prepare workflow retry"))?.rows_affected();
+        let changed = sqlx::query("UPDATE workflow_runs SET status = 'pending', finished_at = NULL, error = NULL, resume_scope_json = ?, waiting_approval = 0, approval_node_id = NULL, attention = 0, overview_json = NULL, hold_json = NULL, resume_attempts = 0, rev = rev + 1, checkpoint_generation = checkpoint_generation + 1, limits_json = COALESCE(?2, limits_json) WHERE id = ?3 AND status IN ('success','error','canceled') AND (?4 IS NULL OR hold_json = ?4)")
+            .bind(scope_json).bind(limits).bind(run_id).bind(hold_snapshot).execute(&mut *tx).await.map_err(dberr("prepare workflow retry"))?.rows_affected();
         if changed == 0 {
-            return Err(Error::Conflict("run is still active".into()));
+            return Err(Error::Conflict(
+                if held.is_some() {
+                    "The held run changed. Reload it before resuming."
+                } else {
+                    "run is still active"
+                }
+                .into(),
+            ));
         }
-        let rows: Vec<(String,)> =
-            sqlx::query_as("SELECT checkpoint_json FROM workflow_checkpoints WHERE run_id = ?")
-                .bind(run_id)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(dberr("read loop checkpoints"))?;
-        for (json,) in rows {
-            let mut cp: WorkflowCheckpoint =
-                serde_json::from_str(&json).map_err(|e| Error::Internal(e.to_string()))?;
-            if !node_ids
-                .iter()
-                .any(|id| cp.node_id == *id || cp.node_id.starts_with(&format!("{id}#")))
-            {
-                continue;
-            }
+        if !node_ids.is_empty() {
+            let selected: std::collections::HashSet<&str> =
+                node_ids.iter().map(String::as_str).collect();
+            let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+                "SELECT node_id, json_extract(checkpoint_json, '$.status') FROM workflow_checkpoints WHERE run_id = ?",
+            )
+            .bind(run_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(dberr("read loop checkpoints"))?;
+            let matching: Vec<String> = rows
+                .into_iter()
+                .filter(|(nid, status)| {
+                    let in_scope = selected.contains(nid.as_str())
+                        || nid
+                            .match_indices('#')
+                            .any(|(index, _)| selected.contains(&nid[..index]));
+                    in_scope && (replay || matches!(status.as_deref(), Some("error" | "running")))
+                })
+                .map(|(nid, _)| nid)
+                .collect();
             if replay {
-                sqlx::query("DELETE FROM workflow_checkpoints WHERE run_id = ? AND node_id = ?")
-                    .bind(run_id)
-                    .bind(&cp.node_id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(dberr("reset loop checkpoint"))?;
-            } else if matches!(cp.status, NodeStatus::Error | NodeStatus::Running) {
-                cp.status = NodeStatus::Pending;
-                cp.attempts = 0;
-                cp.error = None;
-                let json =
-                    serde_json::to_string(&cp).map_err(|e| Error::Internal(e.to_string()))?;
-                sqlx::query("UPDATE workflow_checkpoints SET checkpoint_json = ? WHERE run_id = ? AND node_id = ?")
-                    .bind(json).bind(run_id).bind(&cp.node_id).execute(&mut *tx).await.map_err(dberr("reset loop checkpoint"))?;
-                let projection = crate::workflow_progress::checkpoint_projection(&cp)?;
-                crate::workflow_progress::publish_checkpoint(
-                    &mut tx,
-                    run_id,
-                    &cp.node_id,
-                    &projection,
-                )
-                .await?;
+                let ids =
+                    serde_json::to_string(node_ids).map_err(|e| Error::Internal(e.to_string()))?;
+                sqlx::query("DELETE FROM workflow_verification_receipts WHERE run_id=? AND node_id IN (SELECT value FROM json_each(?))")
+                    .bind(run_id).bind(ids).execute(&mut *tx).await.map_err(dberr("reset loop verification"))?;
+
+                for chunk in matching.chunks(400) {
+                    let marks = vec!["?"; chunk.len()].join(",");
+                    let sql = format!(
+                        "DELETE FROM workflow_checkpoints WHERE run_id = ? AND node_id IN ({marks})"
+                    );
+                    let mut del = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(run_id);
+                    for nid in chunk {
+                        del = del.bind(nid);
+                    }
+                    del.execute(&mut *tx)
+                        .await
+                        .map_err(dberr("reset loop checkpoint"))?;
+                }
+            } else {
+                for chunk in matching.chunks(400) {
+                    let marks = vec!["?"; chunk.len()].join(",");
+                    let sql = format!(
+                        "SELECT checkpoint_json FROM workflow_checkpoints WHERE run_id = ? AND node_id IN ({marks})"
+                    );
+                    let mut sel =
+                        sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql.as_str()))
+                            .bind(run_id);
+                    for nid in chunk {
+                        sel = sel.bind(nid);
+                    }
+                    let bodies = sel
+                        .fetch_all(&mut *tx)
+                        .await
+                        .map_err(dberr("read loop checkpoints"))?;
+                    for json in bodies {
+                        let mut cp: WorkflowCheckpoint = serde_json::from_str(&json)
+                            .map_err(|e| Error::Internal(e.to_string()))?;
+                        if matches!(cp.status, NodeStatus::Error | NodeStatus::Running) {
+                            cp.status = NodeStatus::Pending;
+                            cp.attempts = 0;
+                            cp.error = None;
+                            let json = serde_json::to_string(&cp)
+                                .map_err(|e| Error::Internal(e.to_string()))?;
+                            sqlx::query("UPDATE workflow_checkpoints SET checkpoint_json = ? WHERE run_id = ? AND node_id = ?")
+                                .bind(json).bind(run_id).bind(&cp.node_id).execute(&mut *tx).await.map_err(dberr("reset loop checkpoint"))?;
+                            let projection = crate::workflow_progress::checkpoint_projection(&cp)?;
+                            crate::workflow_progress::publish_checkpoint(
+                                &mut tx,
+                                run_id,
+                                &cp.node_id,
+                                &projection,
+                            )
+                            .await?;
+                        }
+                    }
+                }
             }
         }
         tx.commit().await.map_err(dberr("commit workflow retry"))?;
@@ -516,15 +658,38 @@ impl WorkflowsRepo {
         graph: &WorkflowGraph,
         created_by: &Id,
     ) -> Result<Workflow> {
-        let id = new_id();
-        let now = fmt(Utc::now());
-        let graph_json =
-            serde_json::to_string(graph).map_err(|e| Error::Internal(e.to_string()))?;
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(dberr("begin create workflow"))?;
+        let wf = Self::create_in(
+            &mut tx,
+            workspace_id,
+            name,
+            description,
+            instructions,
+            graph,
+            created_by,
+        )
+        .await?;
+        tx.commit().await.map_err(dberr("commit create workflow"))?;
+        Ok(wf)
+    }
+
+    pub(crate) async fn create_in(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        workspace_id: &Id,
+        name: &str,
+        description: &str,
+        instructions: &str,
+        graph: &WorkflowGraph,
+        created_by: &Id,
+    ) -> Result<Workflow> {
+        let id = new_id();
+        let now = fmt(Utc::now());
+        let graph_json =
+            serde_json::to_string(graph).map_err(|e| Error::Internal(e.to_string()))?;
         sqlx::query(
             "INSERT INTO workflows (id, workspace_id, name, description, instructions, graph_json,
                                     created_by, created_at, updated_at)
@@ -539,18 +704,16 @@ impl WorkflowsRepo {
         .bind(created_by)
         .bind(&now)
         .bind(&now)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(dberr("create workflow"))?;
-        Self::snapshot_live(&mut tx, &id, "initial", Some(created_by), None).await?;
+        Self::snapshot_live(tx, &id, "initial", Some(created_by), None).await?;
         let row = sqlx::query("SELECT * FROM workflows WHERE id=?")
             .bind(&id)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await
             .map_err(dberr("created workflow"))?;
-        let wf = row_to_workflow(&row)?;
-        tx.commit().await.map_err(dberr("commit create workflow"))?;
-        Ok(wf)
+        row_to_workflow(&row)
     }
 
     pub async fn get(&self, id: &Id) -> Result<Workflow> {
@@ -809,6 +972,121 @@ impl WorkflowsRepo {
         Ok(run)
     }
 
+    /// Admit a new goal and, for a legacy continuation, stop its predecessor
+    /// in the same write transaction. Repeated continuation returns its run.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_goal_run(
+        &self,
+        workspace_id: &Id,
+        name: &str,
+        description: &str,
+        graph: &WorkflowGraph,
+        input: &serde_json::Value,
+        user: &Id,
+        origin_ref: Option<&str>,
+    ) -> Result<(Workflow, WorkflowRun, bool)> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(dberr("begin goal admission"))?;
+        let predecessor = origin_ref.and_then(|origin| origin.strip_prefix("goal_loop:"));
+        if predecessor.is_some() {
+            if let Some((workflow, run)) =
+                Self::continued_goal(&mut tx, workspace_id, origin_ref).await?
+            {
+                return Ok((workflow, run, false));
+            }
+        }
+        let mut wf =
+            Self::create_in(&mut tx, workspace_id, name, description, "", graph, user).await?;
+        sqlx::query("UPDATE workflows SET origin='goal', origin_ref=? WHERE id=?")
+            .bind(origin_ref)
+            .bind(&wf.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(dberr("mark goal origin"))?;
+        wf.origin = Some("goal".into());
+        wf.origin_ref = origin_ref.map(str::to_owned);
+        let run = Self::insert_run(&mut tx, &wf.id, workspace_id, input, Some(user)).await?;
+        if let Some(predecessor) = predecessor {
+            let changed = sqlx::query(
+                "UPDATE goal_loops SET status='stopped', phase='done', summary=?, error=NULL,
+                 finished_at=?, updated_at=?, run_started_at=NULL
+                 WHERE id=? AND workspace_id=? AND status IN ('draft','paused','blocked','exhausted')",
+            )
+            .bind(format!("Continued as a goal — run {}", run.id))
+            .bind(fmt(Utc::now())).bind(fmt(Utc::now())).bind(predecessor).bind(workspace_id)
+            .execute(&mut *tx).await.map_err(dberr("stop continued goal loop"))?;
+            if changed.rows_affected() == 0 {
+                return Err(Error::Conflict(
+                    "The legacy goal changed before continuation.".into(),
+                ));
+            }
+        }
+        tx.commit().await.map_err(dberr("commit goal admission"))?;
+        Ok((wf, run, true))
+    }
+
+    async fn continued_goal(
+        conn: &mut sqlx::SqliteConnection,
+        workspace_id: &Id,
+        origin_ref: Option<&str>,
+    ) -> Result<Option<(Workflow, WorkflowRun)>> {
+        let wf = sqlx::query(
+            "SELECT w.* FROM workflows w WHERE w.workspace_id=? AND w.origin='goal'
+             AND w.origin_ref=? AND EXISTS(SELECT 1 FROM workflow_runs WHERE workflow_id=w.id)
+             ORDER BY w.created_at DESC LIMIT 1",
+        )
+        .bind(workspace_id)
+        .bind(origin_ref)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(dberr("find continued goal"))?;
+        let Some(wf) = wf else { return Ok(None) };
+        let wf = row_to_workflow(&wf)?;
+        let run = sqlx::query("SELECT * FROM workflow_runs WHERE workflow_id=? ORDER BY started_at DESC,id DESC LIMIT 1")
+            .bind(&wf.id).fetch_one(conn).await.map_err(dberr("find continued run"))?;
+        Ok(Some((wf, row_to_run(&run)?)))
+    }
+
+    pub async fn existing_continuation(
+        &self,
+        workspace_id: &Id,
+        origin_ref: &str,
+    ) -> Result<Option<(Workflow, WorkflowRun)>> {
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(dberr("read continued goal"))?;
+        Self::continued_goal(&mut conn, workspace_id, Some(origin_ref)).await
+    }
+
+    /// Pin the validated definition and execution scope in the admission write.
+    pub async fn create_run_for_version(
+        &self,
+        workflow: &Workflow,
+        input: &serde_json::Value,
+        created_by: Option<&Id>,
+        scope: &otto_core::workflows::RunScope,
+    ) -> Result<WorkflowRun> {
+        let scope = serde_json::to_string(scope).map_err(|e| Error::Internal(e.to_string()))?;
+        let mut tx = self.pool.begin().await.map_err(dberr("begin scoped run"))?;
+        let run = Self::insert_run_scoped(
+            &mut tx,
+            &workflow.id,
+            &workflow.workspace_id,
+            input,
+            created_by,
+            Some(workflow.version),
+            Some(&scope),
+        )
+        .await?;
+        tx.commit().await.map_err(dberr("commit scoped run"))?;
+        Ok(run)
+    }
+
     /// Admit a run only while the workflow has no live (`pending`/`running`)
     /// run — the check and the insert share one `BEGIN IMMEDIATE` write
     /// transaction, so two admitters (a workflow-kind scheduled task, an event
@@ -853,23 +1131,45 @@ impl WorkflowsRepo {
         input: &serde_json::Value,
         created_by: Option<&Id>,
     ) -> Result<WorkflowRun> {
+        Self::insert_run_scoped(tx, workflow_id, workspace_id, input, created_by, None, None).await
+    }
+
+    pub(crate) async fn insert_run_scoped(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        workflow_id: &Id,
+        workspace_id: &Id,
+        input: &serde_json::Value,
+        created_by: Option<&Id>,
+        version: Option<i64>,
+        scope: Option<&str>,
+    ) -> Result<WorkflowRun> {
         let id = new_id();
         let now = fmt(Utc::now());
-        sqlx::query(
+        let created = sqlx::query(
             "INSERT INTO workflow_runs (id, workflow_id, workspace_id, status, input_json,
-                                        nodes_json, started_at, created_by, workflow_version)
-             VALUES (?, ?, ?, 'pending', ?, '[]', ?, ?, (SELECT version FROM workflows WHERE id = ?))",
+                                        nodes_json, started_at, created_by, workflow_version, resume_scope_json, lane)
+             SELECT ?1, id, workspace_id, 'pending', ?2, '[]', ?3, ?4, version, ?5,
+                    CASE WHEN EXISTS(SELECT 1 FROM json_each(graph_json,'$.nodes')
+                           WHERE json_extract(value,'$.kind')='manual_trigger'
+                             AND json_extract(value,'$.params.lane')='long') THEN 'long' END
+             FROM workflows WHERE id = ?6 AND workspace_id = ?7 AND (?8 IS NULL OR version = ?8)",
         )
         .bind(&id)
-        .bind(workflow_id)
-        .bind(workspace_id)
         .bind(input.to_string())
         .bind(&now)
         .bind(created_by)
+        .bind(scope)
         .bind(workflow_id)
+        .bind(workspace_id)
+        .bind(version)
         .execute(&mut **tx)
         .await
         .map_err(dberr("create run"))?;
+        if created.rows_affected() == 0 {
+            return Err(Error::Conflict(
+                "The workflow changed. Reload and review it before running.".into(),
+            ));
+        }
         crate::workflow_progress::publish_nodes(tx, &id, "[]").await?;
         let row = sqlx::query("SELECT * FROM workflow_runs WHERE id=?")
             .bind(&id)
@@ -886,6 +1186,17 @@ impl WorkflowsRepo {
             .await
             .map_err(dberr("run"))?;
         row_to_run(&r)
+    }
+
+    /// Read the raw hold with the run it describes so Resume compares the
+    /// exact hold while unrelated progress revisions can still advance.
+    pub async fn run_with_hold_snapshot(&self, id: &Id) -> Result<(WorkflowRun, Option<String>)> {
+        let row = sqlx::query("SELECT * FROM workflow_runs WHERE id=?")
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(dberr("read held run"))?;
+        Ok((row_to_run(&row)?, row.get("hold_json")))
     }
 
     /// Recent runs of `workflow_id`. Uses the lightweight `progress_json`
@@ -998,27 +1309,40 @@ impl WorkflowsRepo {
         Ok(res.rows_affected())
     }
 
-    /// The runs a dead daemon left in flight — EXECUTING (`running`) rows plus
-    /// `pending` rows that already carry node progress (a reopened
-    /// retry-a-step or a run the reconciler itself re-queued). Each row comes
-    /// with its persisted `resume_scope_json` so the startup reconciler can
-    /// re-enter with the exact scope the dead process was running. Oldest
-    /// first, mirroring the queue's FIFO order.
-    pub async fn interrupted_runs(&self) -> Result<Vec<(WorkflowRun, Option<String>)>> {
-        let rows = sqlx::query(
-            "SELECT * FROM workflow_runs
-             WHERE status = 'running' OR (status = 'pending' AND nodes_json != '[]')
+    /// Interrupted run IDs and their exact scope in FIFO order. The daemon
+    /// reads and releases each heavyweight body on its own recovery pass.
+    pub async fn interrupted_run_headers(&self) -> Result<Vec<(Id, Option<String>)>> {
+        sqlx::query_as(
+            "SELECT id, resume_scope_json FROM workflow_runs
+             WHERE status IN ('pending','running')
+               AND (status = 'running' OR octet_length(nodes_json) != 2)
              ORDER BY started_at ASC, id ASC",
         )
         .fetch_all(&self.pool)
         .await
-        .map_err(dberr("interrupted runs"))?;
-        rows.iter()
-            .map(|r| {
-                let scope: Option<String> = r.try_get("resume_scope_json").ok().flatten();
-                Ok((row_to_run(r)?, scope))
-            })
-            .collect()
+        .map_err(dberr("interrupted runs"))
+    }
+
+    /// Read the references needed by worktree cleanup without decoding node output.
+    pub async fn run_session_refs(
+        &self,
+        id: &str,
+    ) -> Result<Option<(Option<chrono::DateTime<Utc>>, Vec<Id>)>> {
+        let row: Option<(Option<String>, String)> = sqlx::query_as(
+            "SELECT finished_at, (SELECT json_group_array(s.value)
+                FROM json_each(nodes_json) n, json_each(n.value, '$.sessions') s)
+             FROM workflow_runs WHERE id=?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(dberr("run sessions"))?;
+        row.map(|(finished, ids)| {
+            let ids = serde_json::from_str(&ids)
+                .map_err(|e| Error::Internal(format!("run sessions: {e}")))?;
+            Ok((finished.as_deref().map(ts).transpose()?, ids))
+        })
+        .transpose()
     }
 
     /// Persist (or clear) the run's re-entry scope. Written by `spawn_run` the
@@ -1096,7 +1420,7 @@ impl WorkflowsRepo {
     pub async fn queued_run_ids(&self) -> Result<Vec<Id>> {
         sqlx::query_scalar::<_, String>(
             "SELECT id FROM workflow_runs
-             WHERE status = 'pending' AND nodes_json = '[]'
+             WHERE status IN ('pending','running') AND status = 'pending' AND octet_length(nodes_json) = 2
              ORDER BY started_at ASC, id ASC",
         )
         .fetch_all(&self.pool)
@@ -1153,9 +1477,7 @@ impl WorkflowsRepo {
 
     /// The live (`pending`/`running`) run a chat message controls: its input
     /// carries this `channel`/`chat` (and the message's workspace as origin or
-    /// owner). An exact `thread` match wins, else the newest channel/chat
-    /// match. Ids only, filtered in SQL — the old scan `SELECT *`-loaded every
-    /// active run's 50–200 KB `nodes_json` per inbound message (S3-09).
+    /// owner). Threaded and unthreaded conversations match only their own runs.
     pub async fn find_active_run_for_chat(
         &self,
         workspace_id: &str,
@@ -1165,19 +1487,19 @@ impl WorkflowsRepo {
     ) -> Result<Option<Id>> {
         sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
             "SELECT id FROM workflow_runs
-             WHERE (status IN ('pending','running') OR {HOLD_SQL})
-               AND json_valid(input_json)
-               AND json_extract(input_json, '$.channel') = ?
-               AND json_extract(input_json, '$.chat') = ?
+             WHERE json_valid(input_json)
+               AND (CASE WHEN json_valid(input_json) THEN json_extract(input_json, '$.channel') END) = ?
+               AND (CASE WHEN json_valid(input_json) THEN json_extract(input_json, '$.chat') END) = ?
+               AND (CASE WHEN json_valid(input_json) THEN json_extract(input_json, '$.thread') END) IS ?
                AND (json_extract(input_json, '$.origin_workspace_id') = ? OR workspace_id = ?)
-             ORDER BY (json_extract(input_json, '$.thread') IS ?) DESC, started_at DESC
-             LIMIT 1"
+               AND (status IN ('pending','running') OR {HOLD_SQL})
+             ORDER BY started_at DESC, id DESC LIMIT 1"
         )))
         .bind(channel)
         .bind(chat)
+        .bind(thread.filter(|s| !s.is_empty()))
         .bind(workspace_id)
         .bind(workspace_id)
-        .bind(thread)
         .fetch_optional(&self.pool)
         .await
         .map_err(dberr("active run for chat"))
@@ -1193,11 +1515,13 @@ impl WorkflowsRepo {
         thread: &str,
     ) -> Result<Option<Id>> {
         sqlx::query_scalar::<_, String>(
-            "SELECT id FROM workflow_runs WHERE json_valid(input_json)
-             AND json_extract(input_json, '$.channel') = ?
-             AND json_extract(input_json, '$.chat') = ?
-             AND json_extract(input_json, '$.thread') = ?
-             AND (json_extract(input_json, '$.origin_workspace_id') = ? OR workspace_id = ?)
+            "SELECT id FROM workflow_runs
+             WHERE json_valid(input_json)
+               AND json_extract(input_json, '$.thread') IS NOT NULL
+               AND (CASE WHEN json_valid(input_json) THEN json_extract(input_json, '$.channel') END) = ?
+               AND (CASE WHEN json_valid(input_json) THEN json_extract(input_json, '$.chat') END) = ?
+               AND (CASE WHEN json_valid(input_json) THEN json_extract(input_json, '$.thread') END) = ?
+               AND (json_extract(input_json, '$.origin_workspace_id') = ? OR workspace_id = ?)
              ORDER BY started_at DESC, id DESC LIMIT 1",
         )
         .bind(channel)
@@ -1487,6 +1811,23 @@ impl WorkflowsRepo {
         Ok(rev)
     }
 
+    /// Fail an admitted queue entry when its body cannot be read. Preserve
+    /// the recovery JSON and progress projection so a later read can retry.
+    pub async fn fail_pending_run(&self, id: &Id, error: &str) -> Result<Option<i64>> {
+        sqlx::query_scalar(
+            "UPDATE workflow_runs SET status='error', error=?, finished_at=?,
+             attention=0, overview_json=NULL, hold_json=NULL, resume_scope_json=NULL,
+             waiting_approval=0, approval_node_id=NULL, rev=rev+1
+             WHERE id=? AND status='pending' RETURNING rev",
+        )
+        .bind(error)
+        .bind(fmt(Utc::now()))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(dberr("fail pending workflow run"))
+    }
+
     /// Request a cancel: flip an in-flight (`pending`/`running`) run to
     /// `canceled` WITHOUT touching `nodes_json`. The API/chat cancel used to
     /// write back the node snapshot it had read, so a run the engine finished
@@ -1526,6 +1867,18 @@ impl WorkflowsRepo {
         .fetch_optional(&mut **tx)
         .await
         .map_err(dberr("cancel run"))
+    }
+
+    pub async fn pending_run_version(&self, id: &Id) -> Result<Option<Option<i64>>> {
+        sqlx::query_scalar(
+            "SELECT v.version FROM workflow_runs r LEFT JOIN workflow_versions v
+             ON v.workflow_id=r.workflow_id AND v.version=r.workflow_version
+             WHERE r.id=? AND r.status='pending'",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(dberr("pending run version"))
     }
 
     /// Lifecycle-only read of a run (perf W1): `(status, waiting_approval)`
@@ -1705,6 +2058,7 @@ impl WorkflowsRepo {
                 approval_note = ?, approved_at = ?, overview_json = NULL, rev = rev + 1
              WHERE id = ? AND rev = ? AND status = 'running'
                 AND waiting_approval = 1 AND approval_node_id = ?
+                AND (approval_deadline_ms IS NULL OR approval_deadline_ms > unixepoch('subsec') * 1000)
              RETURNING rev",
         )
         .bind(approved_by)
@@ -1721,6 +2075,110 @@ impl WorkflowsRepo {
                 "The pending approval changed. Reload and review it before deciding.".into(),
             )
         })
+    }
+
+    /// Mark a handoff complete only after the executor accepted the turn.
+    pub async fn record_handoff(&self, run_id: &Id, node_id: &str, step_file: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO workflow_handoff_receipts(run_id,node_id,step_file,completed_at)
+             VALUES(?,?,?,?) ON CONFLICT(run_id,node_id) DO UPDATE SET
+             step_file=excluded.step_file, completed_at=excluded.completed_at",
+        )
+        .bind(run_id)
+        .bind(node_id)
+        .bind(step_file)
+        .bind(fmt(Utc::now()))
+        .execute(&self.pool)
+        .await
+        .map_err(dberr("record workflow handoff"))?;
+        Ok(())
+    }
+
+    pub async fn handoff_completed_at(
+        &self,
+        run_id: &Id,
+        node_id: &str,
+        step_file: &str,
+    ) -> Result<Option<chrono::DateTime<Utc>>> {
+        let value: Option<String> = sqlx::query_scalar(
+            "SELECT completed_at FROM workflow_handoff_receipts
+             WHERE run_id=? AND node_id=? AND step_file=?",
+        )
+        .bind(run_id)
+        .bind(node_id)
+        .bind(step_file)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(dberr("read workflow handoff receipt"))?;
+        value.as_deref().map(ts).transpose()
+    }
+
+    /// Record the decision against the visible wait before waking its checker.
+    pub async fn record_verification(
+        &self,
+        run_id: &Id,
+        node_id: &str,
+        wait_id: &str,
+        entry: &otto_core::workflows::HumanEntry,
+    ) -> Result<()> {
+        let entry = serde_json::to_string(entry).map_err(|e| Error::Internal(e.to_string()))?;
+        let result = sqlx::query(
+            "INSERT INTO workflow_verification_receipts(run_id,node_id,wait_id,entry_json)
+             SELECT id, ?2, ?3, ?4 FROM workflow_runs
+             WHERE id=?1 AND status='running' AND EXISTS(
+                SELECT 1 FROM json_each(progress_json)
+                WHERE json_extract(value,'$.node_id')=?2
+                  AND json_extract(value,'$.attention.kind')='verify'
+                  AND json_extract(value,'$.attention.request_id')=?3
+             )
+             ON CONFLICT(run_id,node_id,wait_id) DO NOTHING",
+        )
+        .bind(run_id)
+        .bind(node_id)
+        .bind(wait_id)
+        .bind(entry)
+        .execute(&self.pool)
+        .await
+        .map_err(dberr("record verification"))?;
+        if result.rows_affected() == 0 {
+            return Err(Error::Conflict(
+                "That verification wait changed or was already answered.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The check's records, including any decisions accepted just before restart.
+    pub async fn verification_records(
+        &self,
+        run_id: &Id,
+        node_id: &str,
+    ) -> Result<Vec<otto_core::workflows::HumanEntry>> {
+        let log: Option<String> = sqlx::query_scalar(
+            "SELECT json_extract(value, '$.human_log')
+             FROM workflow_runs r, json_each(r.nodes_json) WHERE r.id=? AND json_extract(value,'$.node_id')=?",
+        )
+        .bind(run_id).bind(node_id).fetch_optional(&self.pool)
+        .await.map_err(dberr("read node human log"))?.flatten();
+        let mut entries: Vec<_> = log
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| Error::Internal(format!("node human log: {e}")))?
+            .unwrap_or_default();
+        let receipts = sqlx::query_scalar::<_, String>(
+            "SELECT entry_json FROM workflow_verification_receipts WHERE run_id=? AND node_id=? ORDER BY wait_id",
+        )
+        .bind(run_id).bind(node_id).fetch_all(&self.pool)
+        .await.map_err(dberr("read verification receipts"))?;
+        for receipt in receipts {
+            let entry = serde_json::from_str(&receipt)
+                .map_err(|e| Error::Internal(format!("verification receipt: {e}")))?;
+            if !entries.contains(&entry) {
+                entries.push(entry);
+            }
+        }
+        Ok(entries)
     }
 
     /// Persist per-node progress WITHOUT touching the run's lifecycle `status`
@@ -1853,7 +2311,7 @@ impl WorkflowsRepo {
         let rev: Option<i64> = sqlx::query_scalar(
             "UPDATE workflow_runs
              SET status = 'canceled', error = ?, hold_json = ?, finished_at = ?,
-                 resume_scope_json = NULL, waiting_approval = 0, approval_node_id = NULL,
+                 waiting_approval = 0, approval_node_id = NULL,
                  attention = 0, overview_json = NULL, rev = rev + 1
              WHERE id = ? AND status IN ('pending','running')
              RETURNING rev",
@@ -1896,7 +2354,7 @@ impl WorkflowsRepo {
         sqlx::query_scalar(
             "UPDATE workflow_runs
              SET status = ?, error = ?, hold_json = ?, nodes_json = ?, progress_json = ?,
-                 finished_at = COALESCE(finished_at, ?), resume_scope_json = NULL,
+                 finished_at = COALESCE(finished_at, ?),
                  waiting_approval = 0, approval_node_id = NULL,
                  attention = 0, overview_json = NULL, rev = rev + 1
              WHERE id = ? AND (hold_json IS NOT NULL OR status IN ('pending','running'))
@@ -1963,6 +2421,60 @@ impl WorkflowsRepo {
                 .await
                 .map_err(dberr("run lane"))?;
         Ok(lane.flatten())
+    }
+
+    /// Single-query daemon-wide snapshot of in-flight runs for queue position
+    /// and slot-outlook calculations, using `idx_workflow_runs_active`.
+    pub async fn active_run_queue_snapshot(&self) -> Result<Vec<ActiveQueueRow>> {
+        let rows: Vec<(String, String, Option<String>, i64, i64)> = sqlx::query_as(
+            "SELECT id, workspace_id, lane, COALESCE(waiting_approval, 0), (status = 'pending' AND octet_length(nodes_json) = 2)
+             FROM workflow_runs
+             WHERE status IN ('pending','running')
+             ORDER BY started_at ASC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("active run queue snapshot"))?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, workspace_id, lane, waiting_approval, is_queued)| ActiveQueueRow {
+                    id,
+                    workspace_id,
+                    lane,
+                    waiting_approval: waiting_approval != 0,
+                    is_queued: is_queued != 0,
+                },
+            )
+            .collect())
+    }
+
+    /// Subset of `ids` that are currently active or effectively held (so worktree
+    /// sweeps check batches in one query rather than one query per directory).
+    pub async fn active_or_held_run_ids_in(
+        &self,
+        ids: &[String],
+    ) -> Result<std::collections::HashSet<String>> {
+        let mut active = std::collections::HashSet::new();
+        for chunk in ids.chunks(400) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let marks = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT id FROM workflow_runs WHERE id IN ({marks}) AND (status IN ('pending','running') OR {HOLD_SQL})"
+            );
+            let mut q = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql.as_str()));
+            for id in chunk {
+                q = q.bind(id);
+            }
+            let rows = q
+                .fetch_all(&self.pool)
+                .await
+                .map_err(dberr("active or held run ids"))?;
+            active.extend(rows);
+        }
+        Ok(active)
     }
 
     /// Where a workflow came from (server-set: `goal` + `review:<id>` …).
@@ -2086,13 +2598,14 @@ impl WorkflowsRepo {
                  SELECT r.id, r.started_at,
                         ROW_NUMBER() OVER (PARTITION BY r.workflow_id
                                            ORDER BY r.started_at DESC, r.id DESC) AS rn,
-                        CASE WHEN w.origin = 'goal' THEN 0 ELSE ? END AS keep
+                        CASE WHEN w.origin = 'goal' THEN 0 ELSE ?1 END AS keep
                  FROM workflow_runs r LEFT JOIN workflows w ON w.id = r.workflow_id
                  WHERE r.status IN ('success','error','canceled')
                    AND COALESCE(r.waiting_approval, 0) = 0
                    AND NOT {HOLD_SQL}
+                   AND r.workflow_id IN (SELECT DISTINCT workflow_id FROM workflow_runs WHERE started_at < ?2)
              ) t
-             WHERE t.rn > t.keep AND t.started_at < ?
+             WHERE t.rn > t.keep AND t.started_at < ?2
                AND NOT EXISTS (SELECT 1 FROM scheduled_task_runs s
                                WHERE s.workflow_run_id = t.id)"
         );
@@ -2105,14 +2618,28 @@ impl WorkflowsRepo {
         let mut pruned = PrunedRuns::default();
         for chunk in ids.chunks(RUN_PRUNE_BATCH) {
             let marks = vec!["?"; chunk.len()].join(",");
-            let mut tx = self
+            let chunk_json =
+                serde_json::to_string(chunk).map_err(|e| Error::Internal(e.to_string()))?;
+            // Extract thread references on a read snapshot BEFORE acquiring
+            // the sole SQLite writer lock (`BEGIN IMMEDIATE`).
+            let mut rtx = self
                 .pool
-                .begin()
+                .begin_read()
                 .await
-                .map_err(dberr("prune runs: begin"))?;
-            // The threads the runs name (runtime ones only: a PTY step's
-            // `thread` is a session id), read before the rows go.
-            let threads: Vec<(String, String)> = sqlx::query_as(
+                .map_err(dberr("prune runs: read snapshot"))?;
+            let rev_sql = format!("SELECT id, rev FROM workflow_runs WHERE id IN ({marks})");
+            let mut rev_q =
+                sqlx::query_as::<_, (String, i64)>(sqlx::AssertSqlSafe(rev_sql.as_str()));
+            for id in chunk {
+                rev_q = rev_q.bind(id);
+            }
+            let snap_revs: std::collections::HashMap<String, i64> = rev_q
+                .fetch_all(&mut *rtx)
+                .await
+                .map_err(dberr("prune runs: snap revs"))?
+                .into_iter()
+                .collect();
+            let mut threads: Vec<(String, String)> = sqlx::query_as(
                 "SELECT r.id, json_extract(n.value, '$.thread.thread_id')
                  FROM workflow_runs r, json_each(r.nodes_json) n
                  WHERE r.id IN (SELECT value FROM json_each(?))
@@ -2124,11 +2651,60 @@ impl WorkflowsRepo {
                  WHERE r.id IN (SELECT value FROM json_each(?))
                    AND json_extract(c.value, '$.thread_id') IS NOT NULL",
             )
-            .bind(serde_json::to_string(chunk).map_err(|e| Error::Internal(e.to_string()))?)
-            .bind(serde_json::to_string(chunk).map_err(|e| Error::Internal(e.to_string()))?)
-            .fetch_all(&mut *tx)
+            .bind(&chunk_json)
+            .bind(&chunk_json)
+            .fetch_all(&mut *rtx)
             .await
             .map_err(dberr("prune runs: threads"))?;
+            rtx.rollback()
+                .await
+                .map_err(dberr("prune runs: end snapshot"))?;
+
+            let mut tx = self
+                .pool
+                .begin()
+                .await
+                .map_err(dberr("prune runs: begin"))?;
+            // Verify revisions before deleting: only re-scan the rare row whose
+            // rev changed between the reader snapshot and `BEGIN IMMEDIATE`.
+            let mut live_q =
+                sqlx::query_as::<_, (String, i64)>(sqlx::AssertSqlSafe(rev_sql.as_str()));
+            for id in chunk {
+                live_q = live_q.bind(id);
+            }
+            let changed_ids: Vec<String> = live_q
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(dberr("prune runs: live revs"))?
+                .into_iter()
+                .filter(|(id, rev)| snap_revs.get(id).copied() != Some(*rev))
+                .map(|(id, _)| id)
+                .collect();
+            if !changed_ids.is_empty() {
+                let changed_set: std::collections::HashSet<&str> =
+                    changed_ids.iter().map(String::as_str).collect();
+                threads.retain(|(id, _)| !changed_set.contains(id.as_str()));
+                let changed_json = serde_json::to_string(&changed_ids)
+                    .map_err(|e| Error::Internal(e.to_string()))?;
+                let fresh: Vec<(String, String)> = sqlx::query_as(
+                    "SELECT r.id, json_extract(n.value, '$.thread.thread_id')
+                     FROM workflow_runs r, json_each(r.nodes_json) n
+                     WHERE r.id IN (SELECT value FROM json_each(?))
+                       AND json_extract(n.value, '$.thread.runner') = 'threads'
+                     UNION
+                     SELECT r.id, json_extract(c.value, '$.thread_id')
+                     FROM workflow_runs r, json_each(r.nodes_json) n,
+                          json_each(n.value, '$.children') c
+                     WHERE r.id IN (SELECT value FROM json_each(?))
+                       AND json_extract(c.value, '$.thread_id') IS NOT NULL",
+                )
+                .bind(&changed_json)
+                .bind(&changed_json)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(dberr("prune runs: changed threads"))?;
+                threads.extend(fresh);
+            }
             // Re-check terminal status under the write lock: a run retried
             // between the scan and here is live again and must survive.
             let q = format!(
@@ -2600,10 +3176,27 @@ mod tests {
             )
             .await
             .unwrap();
+        let scope = otto_core::workflows::RunScope {
+            start_node: Some("partial".into()),
+            only_node: true,
+            ..Default::default()
+        };
+        let input = serde_json::json!({});
         let run = repo
-            .create_run(&wf.id, &wf.workspace_id, &serde_json::json!({}), None)
+            .create_run_for_version(&wf, &input, None, &scope)
             .await
             .unwrap();
+        assert_eq!(repo.run_scope(&run.id).await.unwrap(), scope);
+        let hold = otto_core::workflows::RunHold {
+            kind: otto_core::workflows::HoldKind::Paused,
+            reason: "paused while queued".into(),
+            since: Utc::now(),
+            by: None,
+            node_ids: vec![],
+            iteration: None,
+        };
+        repo.request_pause(&run.id, &hold).await.unwrap();
+        assert_eq!(repo.run_scope(&run.id).await.unwrap(), scope);
         assert_eq!(run.workflow_version, Some(1));
         repo.update(
             &wf.id,
@@ -2615,6 +3208,11 @@ mod tests {
         )
         .await
         .unwrap();
+        assert!(matches!(
+            repo.create_run_for_version(&wf, &input, None, &scope).await,
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(repo.list_runs(&wf.id).await.unwrap().len(), 1);
         let pinned = repo.definition_for_run(&run).await.unwrap();
         assert_eq!(pinned.name, "Original");
         assert_eq!(pinned.instructions, "original instruction");
@@ -3548,11 +4146,9 @@ mod tests {
         }
     }
 
-    /// S3-09: chat control resolves the run by SQL on the input keys — exact
-    /// thread first, then the newest channel/chat match; settled runs and
-    /// other chats never match.
+    /// Chat controls stay scoped to the conversation even after its run ends.
     #[tokio::test]
-    async fn find_active_run_for_chat_prefers_exact_thread() {
+    async fn find_active_run_for_chat_requires_exact_thread() {
         let pool = mem_pool().await;
         let repo = WorkflowsRepo::new(pool.clone());
         let wf = repo
@@ -3590,10 +4186,12 @@ mod tests {
         };
         assert_eq!(find(Some("t1")).await, Some(threaded.id.clone()));
         assert_eq!(find(None).await, Some(newer.id.clone()));
+        assert_eq!(find(Some("t9")).await, None);
+        repo.request_cancel(&threaded.id).await.unwrap();
         assert_eq!(
-            find(Some("t9")).await,
-            Some(newer.id.clone()),
-            "newest fallback"
+            find(Some("t1")).await,
+            None,
+            "another live run shares this chat"
         );
         assert_eq!(
             repo.find_active_run_for_chat("wsX", "slack", "C1", None)
@@ -3822,5 +4420,57 @@ mod tests {
                 .and_then(|o| o["verdict"].as_str()),
             Some("continue")
         );
+        assert_eq!(repo.loop_active_ms(&run.id, "lp").await.unwrap(), 45_000);
+    }
+
+    #[tokio::test]
+    async fn queue_snapshot_and_active_batch_and_chat_thread_index_work() {
+        let pool = mem_pool().await;
+        let repo = WorkflowsRepo::new(pool.clone());
+        let ws: Id = "ws".into();
+        let wf = repo
+            .create(
+                &ws,
+                "wf",
+                "",
+                "",
+                &WorkflowGraph::default(),
+                &"owner".into(),
+            )
+            .await
+            .unwrap();
+        let r1 = repo
+            .create_run(
+                &wf.id,
+                &ws,
+                &serde_json::json!({"channel":"slack","chat":"C1","thread":"1700.1"}),
+                None,
+            )
+            .await
+            .unwrap();
+        let r2 = repo
+            .create_run(&wf.id, &ws, &serde_json::json!({}), None)
+            .await
+            .unwrap();
+        repo.set_run_lane(&r2.id, Some("long")).await.unwrap();
+
+        let snap = repo.active_run_queue_snapshot().await.unwrap();
+        assert_eq!(snap.len(), 2);
+        assert!(snap[0].is_queued && snap[0].lane.is_none());
+        assert!(snap[1].is_queued && snap[1].lane.as_deref() == Some("long"));
+
+        let active = repo
+            .active_or_held_run_ids_in(&[r1.id.clone(), r2.id.clone(), "missing".into()])
+            .await
+            .unwrap();
+        assert!(active.contains(&r1.id));
+        assert!(active.contains(&r2.id));
+        assert!(!active.contains("missing"));
+
+        let found = repo
+            .latest_run_for_chat_thread(&ws, "slack", "C1", "1700.1")
+            .await
+            .unwrap();
+        assert_eq!(found.as_deref(), Some(r1.id.as_str()));
     }
 }

@@ -18,6 +18,7 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
+use otto_core::workflows::Workflow;
 use otto_state::{TriggersRepo, WorkflowsRepo};
 use serde_json::{json, Value};
 use tracing::{info, warn};
@@ -139,7 +140,7 @@ pub async fn tick(
         if cancelled() {
             return Ok(());
         }
-        let run = match admit_schedule_run(ctx, &trigger, &wf.workspace_id, &input, now).await {
+        let run = match admit_schedule_run(ctx, &trigger, &wf, &input, now).await {
             Ok(Some(run)) => {
                 active_cache.insert(wf.id.clone(), true);
                 run
@@ -202,12 +203,12 @@ pub fn schedule_run_input(spec: &Value) -> Value {
 pub async fn admit_schedule_run(
     ctx: &dyn WorkflowCtx,
     trigger: &otto_state::WorkflowTrigger,
-    workspace_id: &otto_core::Id,
+    workflow: &Workflow,
     input: &Value,
     now: DateTime<Utc>,
 ) -> otto_core::Result<Option<otto_core::workflows::WorkflowRun>> {
     TriggersRepo::new(ctx.pool().clone())
-        .claim_scheduled_run(trigger, workspace_id, input, &now.to_rfc3339())
+        .claim_scheduled_run(trigger, workflow, input, &now.to_rfc3339())
         .await
 }
 

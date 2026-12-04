@@ -2,6 +2,7 @@
 // extracted from VaultPage.svelte so VaultPage stays under its file-loc baseline.
 import { copyWithToast } from '../../lib/clipboard';
 import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
+import type { Vault } from '../../lib/api/types';
 import type { VaultTab } from './vault.svelte';
 import { shouldIgnoreVaultShortcut } from './vaultShortcuts';
 
@@ -21,6 +22,33 @@ export interface VaultPageChordHost {
   closeTabsToRight: (i: number) => Promise<void>;
   closeAllTabs: () => Promise<void>;
   revealInTree: (path: string) => Promise<void>;
+}
+
+export function openVaultSwitcherMenu(
+  e: MouseEvent,
+  opts: {
+    vaults: readonly Vault[];
+    current: Vault | null;
+    onSelect: (id: number) => void;
+    onAdd: () => void;
+    onToggleOkf: () => void;
+    onRescan: () => void;
+    onUnregister: (id: number) => void;
+  },
+): void {
+  const cur = opts.current;
+  ctxMenu.show(e, [
+    ...opts.vaults.map((v) => ({ label: v.name, checked: v.id === cur?.id, action: () => opts.onSelect(v.id) })),
+    { separator: true },
+    { label: 'Add vault…', icon: 'plus', action: opts.onAdd },
+    ...(cur
+      ? [
+          { label: 'OKF mode (validation + templates)', checked: cur.okf, action: opts.onToggleOkf },
+          { label: 'Rescan', icon: 'refresh', action: opts.onRescan },
+          { label: 'Unregister vault', icon: 'x', action: () => opts.onUnregister(cur.id) },
+        ]
+      : []),
+  ]);
 }
 
 /** Right-click context menu on Vault `.vtab` rows (consistent with IDE/Database/API/Git). */

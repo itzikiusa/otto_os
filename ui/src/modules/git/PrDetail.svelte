@@ -22,7 +22,7 @@
   import { pollWhileVisible } from '../../lib/poll';
   import DiffViewer from './DiffViewer.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
-  import { prCommitViewedKey, prFilesBridge, prFilesKey } from './prFilesBridge.svelte';
+  import { prCommitViewedKey, prFilesBridge, prFilesKey, publishPrFiles } from './prFilesBridge.svelte';
   import PrReviewButtons from './PrReviewButtons.svelte';
   import { myGitHandles } from './myGitHandles.svelte';
   import { createReviewReconciler, myReview, withMyReview } from './pr-review-state';
@@ -104,25 +104,31 @@
       return;
     }
     ctxMenu.show(e, previewUrls.map((p) => ({
-      label: p.name,
-      hint: new URL(p.url).hostname,
-      icon: 'globe',
+      label: p.name, hint: new URL(p.url).hostname, icon: 'globe',
       action: () => { const route = buildBrowserRoute(p.url, 'live'); if (route) router.go(route); },
     })));
   }
   const loadPrFile = $derived(prDiffFileLoader(repoId, number));
   let diffAbort: AbortController | null = null;
-  onDestroy(() => diffAbort?.abort());
+  let prAbort: AbortController | null = null;
+  let commitsAbort: AbortController | null = null;
+  onDestroy(() => { diffAbort?.abort(); prAbort?.abort(); commitsAbort?.abort(); });
   let loading = $state(true);
   let prError = $state<string | null>(null);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
   let commitsError = $state<string | null>(null);
-  /** The PR head the shown diff belongs to ('' = unknown); the merge dialog
-   *  compares it with the live head. `diffAsked`: the head the latest diff
-   *  load requested, so a head learned mid-load can tell the load is stale. */
   let diffHead = $state('');
   let diffAsked = '';
+  publishPrFiles(() => {
+    const err = commitSha ? commitError : diffError, busyLoad = commitSha ? commitLoading : diffLoading;
+    if ((commitSha ? commitDiff : diff) || (!err && !busyLoad)) return null;
+    return {
+      key: prFilesKey(repoId, number), files: [], viewed: new Set(), commentCounts: new Map(), current: null,
+      loading: busyLoad, error: err, onretry: () => void (commitSha ? pickCommit(commitSha) : loadDiff(repoId, number)),
+      jump: async () => {}, toggleViewed: () => {},
+    };
+  });
 
   let editMode = $state(untrack(() => initialDraft?.editMode ?? false));
   let editTitle = $state(untrack(() => initialDraft?.editTitle ?? ''));
@@ -140,7 +146,8 @@
   const inlineComments = $derived.by(() => (pr?.comments ?? []).filter((c) => c.path !== null));
   const generalComments = $derived.by(() => (pr?.comments ?? []).filter((c) => c.path === null));
   const visibleTabs = $derived(TABS.filter((t) => t.id !== 'review' || t.id === activeTab));
-  const jumpToCode = (path?: string | null): void => { if (path) void prFilesBridge.open(prFilesKey(repoId, number), path); else selectTab('code'); };
+  const jumpToCode = (path?: string | null, line?: number | null, side?: 'old' | 'new' | null): void =>
+    path ? void prFilesBridge.open(prFilesKey(repoId, number), path, line, side) : selectTab('code');
 
   // ── Loading ──────────────────────────────────────────────────────────────
   const reviewReconciler = createReviewReconciler();
@@ -173,36 +180,40 @@
     if ((tab === 'timeline' || tab === 'code') && commitsFor !== key) { commitsFor = key; untrack(() => void loadCommits(rid, num)); }
   });
 
-  async function load(rid: string, num: number, quiet = false, fresh = false): Promise<void> {
+  async function load(rid: string, num: number, quiet = false, fresh = false): Promise<boolean> {
+    prAbort?.abort();
+    const ctl = new AbortController();
+    prAbort = ctl;
     if (!quiet) loading = true;
     try {
-      const raw = await api.get<PrDetail>(`/repos/${rid}/prs/${num}${fresh ? '?fresh=true' : ''}`);
+      const raw = await api.get<PrDetail>(`/repos/${rid}/prs/${num}${fresh ? '?fresh=true' : ''}`, ctl.signal);
+      if (disposed || ctl.signal.aborted || rid !== repoId || num !== number) return false;
       const next = reviewReconciler.reconcile(rid, num, raw, isMe, myName, () => {
         if (!disposed && rid === repoId && num === number) { invalidatePr(rid, num); void load(rid, num, true, true); }
       });
       prDetailCache.set(prKey(rid, num), next);
-      if (disposed || rid !== repoId || num !== number) return;
       pr = next;
       prError = null;
       pending = null;
       onloaded?.(forRow(next));
-      // A push moved the head: re-read the diff under it (the old one stays
-      // up until the new one lands).
       const head = next.head_sha ?? '';
-      const shown = diff ? diffHead : diffAsked; // in flight: what it asked for
-      if (head && shown && shown !== head) void loadDiff(rid, num);
+      const shown = diff ? diffHead : diffAsked;
+      if (head && shown && shown !== head) await loadDiff(rid, num);
       else {
         notePrHead(rid, num, head);
         if (head && diff && !diffHead) diffHead = head;
       }
+      return true;
     } catch (e) {
+      if (isAbortError(e) || ctl.signal.aborted) return false;
       if (!disposed && rid === repoId && num === number) prError = loadErrorText(e);
+      return false;
     } finally {
-      if (!disposed) loading = false;
+      if (!disposed && prAbort === ctl) { loading = false; prAbort = null; }
     }
   }
 
-  async function loadDiff(rid: string, num: number): Promise<void> {
+  async function loadDiff(rid: string, num: number): Promise<boolean> {
     diffAbort?.abort();
     const ctl = new AbortController();
     diffAbort = ctl;
@@ -210,32 +221,35 @@
     const asked = (diffAsked = pr?.head_sha ?? '');
     try {
       const next = await prDiffSummary(rid, num, ctl.signal, asked || undefined, prIgnoreWhitespace());
-      if (disposed || ctl.signal.aborted || rid !== repoId || num !== number) return;
+      if (disposed || ctl.signal.aborted || rid !== repoId || num !== number) return false;
       diff = next;
-      // The head it was REQUESTED at — the cache entry may already be keyed to
-      // a newer head (notePrHead) while this older answer was in flight.
       diffHead = asked || prDiffHead(rid, num);
       diffError = null;
+      return true;
     } catch (e) {
-      if (isAbortError(e) || ctl.signal.aborted) return;
+      if (isAbortError(e) || ctl.signal.aborted) return false;
       if (!disposed && rid === repoId && num === number) diffError = loadErrorText(e);
+      return false;
     } finally {
-      if (!disposed && diffAbort === ctl) {
-        diffLoading = false;
-        diffAbort = null;
-      }
+      if (!disposed && diffAbort === ctl) { diffLoading = false; diffAbort = null; }
     }
   }
 
   async function loadCommits(rid: string, num: number): Promise<void> {
+    commitsAbort?.abort();
+    const ctl = new AbortController();
+    commitsAbort = ctl;
     try {
-      const next = await api.get<PrCommit[]>(`/repos/${rid}/prs/${num}/commits`);
+      const next = await api.get<PrCommit[]>(`/repos/${rid}/prs/${num}/commits`, ctl.signal);
       prCommitsCache.set(prKey(rid, num), next);
-      if (disposed || rid !== repoId || num !== number) return;
+      if (disposed || ctl.signal.aborted || rid !== repoId || num !== number) return;
       commits = next;
       commitsError = null;
     } catch (e) {
+      if (isAbortError(e) || ctl.signal.aborted) return;
       if (!disposed && rid === repoId && num === number) commitsError = loadErrorText(e);
+    } finally {
+      if (commitsAbort === ctl) commitsAbort = null;
     }
   }
 
@@ -288,18 +302,21 @@
     }, { ms: POLL_MS });
     return () => poller.stop();
   });
-  function applyPending(): Promise<void> {
+  async function applyPending(): Promise<boolean> {
     pending = null;
     headNote = null;
     invalidatePr(repoId, number);
     commits = null;
-    void load(repoId, number, false, true); // a moved head or manual refresh bypasses short-TTL cache
-    return loadCommits(repoId, number);
+    const [ok] = await Promise.all([load(repoId, number, false, true), loadCommits(repoId, number)]);
+    return ok;
   }
   async function followHead(rid: string, num: number): Promise<void> {
     const before = commits;
-    await applyPending();
-    if (!disposed && rid === repoId && num === number) headNote = headMovedLabel(newCommitCount(before, commits));
+    const ok = await applyPending();
+    if (!ok || disposed || rid !== repoId || num !== number) return;
+    if (!diff || (!diffError && diffHead && pr?.head_sha && diffHead === pr.head_sha)) {
+      headNote = headMovedLabel(newCommitCount(before, commits));
+    }
   }
   function refreshAll(): void {
     checksForKey = ''; checks = null; checksError = null;
@@ -453,14 +470,14 @@
   const prWhere = (): string => `${repoLabel} on ${providerName} · PR #${number}${pr ? ` “${pr.title}”` : ''}`;
   const withdraw = (kind: 'approved' | 'changes'): Promise<void> => withdrawMyReview(kind, {
     repoId, number, where: prWhere(), author: pr?.author ?? null, get: () => pr, patch: patchNow, isMe,
-    onConfirmed: () => reviewReconciler.note(repoId, number, null), reload: () => load(repoId, number, true, true),
+    onConfirmed: () => reviewReconciler.note(repoId, number, null), reload: async () => { await load(repoId, number, true, true); },
     setBusy: (b) => { if (disposed || (b !== '' && busy !== '')) return false; busy = b; return true; },
   });
   // Edit / delete / react on comments, for every CommentThread below (pr-comment-ctx).
   providePrCommentActions(createCommentOps({
     repoId: () => repoId, number: () => number, get: () => pr, set: patchNow, where: prWhere,
     postTarget: () => `PR #${number} on ${repoLabel}`,
-    reload: () => load(repoId, number, true, true), alive: (rid, num) => !disposed && rid === repoId && num === number,
+    reload: async () => { await load(repoId, number, true, true); }, alive: (rid, num) => !disposed && rid === repoId && num === number,
   }));
   const aiOverlay = createPrAiOverlay({ repoId: () => repoId, prNumber: () => number, where: prWhere, onPosted: () => { invalidatePr(repoId, number); void load(repoId, number, true, true); } });
 
@@ -745,6 +762,9 @@
           </span>
         {/if}
       </div>
+      {#if prError}
+        <LoadState variant="compact" what="the latest pull request details" error={prError} empty={false} onretry={() => void load(repoId, number, false, true)} />
+      {/if}
     </header>
 
     <div class="prd-body" class:code={activeTab === 'code'}>
@@ -778,7 +798,7 @@
       </div>
 
       {#if activeTab === 'timeline'}
-        <PrTimelineView {pr} {commits} {commitsError} onopencode={(path) => jumpToCode(path)} onpickcommit={(sha) => { selectTab('code'); void pickCommit(sha); }} />
+        <PrTimelineView {pr} {commits} {commitsError} onopencode={(path, line, side) => jumpToCode(path, line, side)} onpickcommit={(sha) => { selectTab('code'); void pickCommit(sha); }} />
       {/if}
 
       {#if activeTab === 'code' || diff}
@@ -837,57 +857,36 @@
   .prd-head.compact { gap: 4px; padding: 6px 16px; }
   .prd-head.compact .prd-tabs { margin-block: 0; }
   .prd-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
-  .prd-row-top { flex-wrap: wrap; row-gap: 6px; } /* actions wrap, never crush repo · #n · state */
+  .prd-row-top { flex-wrap: wrap; row-gap: 6px; }
   .prd-repo { display: inline-flex; align-items: center; gap: 4px; min-width: min(14ch, 100%); overflow: hidden; font-size: var(--fs-s); color: var(--text-dim); }
   .prd-slug { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .prd-num { color: var(--success); font-variant-numeric: tabular-nums; }
-  /* The status in words: the tone carries meaning, never colour alone. */
   .prd-status { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-m); font-weight: 600; white-space: nowrap; color: var(--text-dim); }
-  .prd-status[data-tone='danger'] { color: var(--danger); }
-  .prd-status[data-tone='warning'] { color: var(--warning); }
-  .prd-status[data-tone='success'] { color: var(--success); }
+  .prd-status[data-tone='danger'] { color: var(--danger); } .prd-status[data-tone='warning'] { color: var(--warning); } .prd-status[data-tone='success'] { color: var(--success); }
   .prd-actions { display: inline-flex; align-items: center; gap: 6px; flex: none; margin-inline-start: auto; }
   .icon-only { padding-inline: 6px; }
   .prd-title { margin: 2px 0 0; font-size: var(--fs-xl); font-weight: 600; line-height: 1.25; overflow-wrap: anywhere; }
   .prd-title-inline { margin: 0; flex: 1 1 160px; min-width: 0; font-size: var(--fs-m); font-weight: 600; line-height: 1.25; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .prd-title-input { width: 100%; font-size: var(--fs-l); height: 32px; }
-  .prd-meta { font-size: var(--fs-s); }
-  .prd-author { font-weight: 550; white-space: nowrap; }
-  .prd-meta .dim { white-space: nowrap; }
-  .prd-branches { font-size: var(--fs-s); }
-  .prd-branch { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .prd-copy-branch { flex: none; color: var(--text-dim); }
+  .prd-meta { font-size: var(--fs-s); } .prd-author { font-weight: 550; white-space: nowrap; } .prd-meta .dim { white-space: nowrap; }
+  .prd-branches { font-size: var(--fs-s); } .prd-branch { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .prd-copy-branch { flex: none; color: var(--text-dim); }
   .prd-stats { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--text-dim); }
-  .prd-stats-compact { font-size: var(--fs-xs); }
-  .add { color: var(--success); }
-  .del { color: var(--danger); }
-  .prd-tabs-row { flex-wrap: wrap; }
-  .prd-tabs { align-self: flex-start; margin-block: 6px 10px; }
-  .prd-tab-count { margin-inline-start: 4px; font-size: var(--fs-xs); color: var(--text-dim); }
-
+  .prd-stats-compact { font-size: var(--fs-xs); } .add { color: var(--success); } .del { color: var(--danger); }
+  .prd-tabs-row { flex-wrap: wrap; } .prd-tabs { align-self: flex-start; margin-block: 6px 10px; } .prd-tab-count { margin-inline-start: 4px; font-size: var(--fs-xs); color: var(--text-dim); }
   .prd-body { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px 24px; container-type: inline-size; }
-  .prd-body.code { padding: 0; display: flex; flex-direction: column; }
-  .prd-code { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-  .prd-code[hidden] { display: none; }
+  .prd-body.code { padding: 0; display: flex; flex-direction: column; } .prd-code { flex: 1; min-height: 0; display: flex; flex-direction: column; } .prd-code[hidden], .prd-summary[hidden] { display: none; }
   .prd-code-bar { padding: 8px 12px; border-block-end: 1px solid var(--separator); }
-  .prd-commit-pick { max-width: 340px; gap: 4px; font-weight: 550; }
-  .prd-commit-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .prd-commit-pick { max-width: 340px; gap: 4px; font-weight: 550; } .prd-commit-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .prd-summary { display: grid; grid-template-columns: minmax(0, var(--read-col)); justify-content: center; }
-  .prd-summary[hidden] { display: none; }
   .prd-main { min-width: 0; display: flex; flex-direction: column; gap: 12px; }
-  .prd-desc { position: relative; padding: 12px 16px; }
-  .prd-desc textarea { width: 100%; }
+  .prd-desc { position: relative; padding: 12px 16px; } .prd-desc textarea { width: 100%; }
   .edit-btn { float: inline-end; margin-block-start: -4px; margin-inline: 8px -8px; opacity: 0; transition: opacity var(--dur-fast) ease-out; }
   .prd-desc:hover .edit-btn, .prd-desc:focus-within .edit-btn, .edit-btn:focus-visible { opacity: 1; }
   @media (hover: none) { .edit-btn { opacity: 1; } }
   .prd-compose-foot { justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
   .prd-compose-foot .hint { flex: 1 1 220px; min-width: 0; font-size: var(--fs-xs); }
-
-  .link { background: none; border: none; padding: 0; color: var(--accent-text); cursor: pointer; font: inherit; }
-  .link:hover { text-decoration: underline; }
-  .prd-repo.link { color: var(--text-dim); }
-  .dir-arrow { display: inline-block; }
-  :global([dir='rtl']) .dir-arrow { transform: scaleX(-1); }
+  .link { background: none; border: none; padding: 0; color: var(--accent-text); cursor: pointer; font: inherit; } .link:hover { text-decoration: underline; }
+  .prd-repo.link { color: var(--text-dim); } .dir-arrow { display: inline-block; } :global([dir='rtl']) .dir-arrow { transform: scaleX(-1); }
 
   @media (max-width: 1024px) {
     /* One scroller for the whole PR: the header scrolls away with the content

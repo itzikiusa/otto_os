@@ -5,7 +5,7 @@
 // backoff on failures), stopping for good once Jenkins says the log is
 // complete or the last viewer releases it. Only the last LOG_KEEP lines are
 // kept.
-import { jenkinsApi } from '../../../lib/api/jenkins';
+import { jenkinsExtApi } from './jenkinsExtApi';
 import { pollWhileVisible, type Poller } from '../../../lib/poll';
 import { loadErrorText } from '../../../lib/loadError';
 import { appendLog, emptyLog, stripAnsi, type LogBuf } from './jenkinsModel';
@@ -49,9 +49,13 @@ export class BuildFeed {
   private async tick(signal: AbortSignal): Promise<boolean> {
     let changed = !this.loaded;
     try {
-      const chunk = await jenkinsApi.log(this.controller, this.job, this.number, this.offset, signal);
+      const chunk = await jenkinsExtApi.log(this.controller, this.job, this.number, this.offset, signal);
       if (chunk.dropped_lines > 0) {
         this.buf.dropped += chunk.dropped_lines;
+        changed = true;
+      }
+      if (chunk.omitted_bytes && chunk.omitted_bytes > 0) {
+        this.buf.omittedBytes += chunk.omitted_bytes;
         changed = true;
       }
       if (chunk.truncated) this.truncated = true;

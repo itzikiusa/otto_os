@@ -177,9 +177,11 @@ test.describe('Workflows & older goal loops UX closure (phone + tablet, light + 
       await expect(page.getByRole('heading', { name: 'Migrate Auth Service', exact: true })).toBeVisible();
 
       // 02-GL-01: The blocked evaluation remains selected without advertising live execution.
+      // The phase diagram is folded under "How goal loops worked" on the read-only history page.
+      await page.locator('details.how > summary', { hasText: 'How goal loops worked' }).click();
       const phases = page.getByRole('group', { name: 'Goal loop phases', exact: true });
       const evalStep = phases.getByRole('button', { name: 'Evaluate — Blocked', exact: true });
-      await expect(evalStep).toHaveAttribute('aria-pressed', 'true');
+      await expect(evalStep).toHaveAttribute('aria-current', 'true');
       await expect(evalStep).toHaveClass(/selected/);
       await expect(phases.locator('.diagram-node.running')).toHaveCount(0);
 

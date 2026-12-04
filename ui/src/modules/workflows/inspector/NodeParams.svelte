@@ -3,7 +3,7 @@
   // Each kind exposes only its meaningful params; unrecognised kinds fall
   // through to a raw JSON editor. Every edit goes through the page's `set`
   // (the selected node's `onParam`), which marks the canvas dirty.
-  import type { WorkflowNode } from '../../../lib/api/types';
+  import type { NodeTypeSpec, WorkflowNode } from '../../../lib/api/types';
   import BrokerPeek from './BrokerPeek.svelte';
   import Canvas from './Canvas.svelte';
   import DbQuery from './DbQuery.svelte';
@@ -12,7 +12,7 @@
   import ManualTrigger from './ManualTrigger.svelte';
   import PrepareContext from './PrepareContext.svelte';
   import ProductStep from './ProductStep.svelte';
-  import RawParams from './RawParams.svelte';
+  import RawParams, { type RawParamsDraft } from './RawParams.svelte';
   import SelfImprove from './SelfImprove.svelte';
   import Utility from './Utility.svelte';
   import type { InspectorOptions } from './options.svelte';
@@ -40,8 +40,12 @@
     /** The editor's own form for this kind (agent, review, git and the new
      *  deterministic steps — StepInspector.svelte), in place of the one below. */
     body?: Snippet;
+    rawDraft?: RawParamsDraft | null;
+    onrawchange?: (draft: RawParamsDraft | null) => void;
+    /** The node-type catalog: loop sub-step kinds show its labels. */
+    types?: readonly NodeTypeSpec[];
   }
-  let { node, set, setParams, wsId, pickers, workflowName, onzoom, body }: Props = $props();
+  let { node, set, setParams, wsId, pickers, workflowName, onzoom, body, rawDraft = null, onrawchange, types }: Props = $props();
   /** The other kinds that run an agent: provider · model · effort under their form. */
   const MODEL_KINDS = ['prepare_context', 'product_analyze', 'product_rewrite', 'product_plan', 'canvas'];
   const UTILITY_KINDS = ['delay', 'transform', 'game_engine', 'channel_notify', 'budget_gate', 'human_approval', 'condition'];
@@ -65,7 +69,7 @@
   {:else if node.kind === 'broker_peek'}
     <BrokerPeek {node} {set} {wsId} {pickers} />
   {:else if node.kind === 'loop'}
-    <Loop {node} {set} {onzoom} />
+    <Loop {node} {set} {onzoom} {types} />
   {:else if PRODUCT_STEP_KINDS.includes(node.kind)}
     <ProductStep {node} {set} {wsId} {pickers} />
   {:else if node.kind === 'product_publish'}
@@ -75,7 +79,7 @@
   {:else if node.kind === 'self_improve'}
     <SelfImprove {node} {set} />
   {:else if node.kind !== 'log' && node.kind !== 'verifier'}
-    <RawParams {node} {setParams} />
+    <RawParams {node} {setParams} {rawDraft} {onrawchange} />
   {/if}
 
   {#if MODEL_KINDS.includes(node.kind)}

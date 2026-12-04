@@ -2,7 +2,7 @@
 // Keeps `ContainersPage.svelte` focused on layout/chrome (<400 LOC).
 
 import { containersApi } from '../../lib/api/containers';
-import { ApiError } from '../../lib/api/client';
+import { ApiError, isAbortError, postNdjsonStream } from '../../lib/api/client';
 import { confirmer } from '../../lib/confirm.svelte';
 import { toasts } from '../../lib/toast.svelte';
 import { toastError } from '../../lib/toastError';
@@ -20,10 +20,17 @@ import type {
   VolumeSummary,
 } from '../../lib/api/types/containers';
 import {
+  applyPullStreamEvent,
+  computeStackStats,
+  containerActionConfirm,
   engineKindLabel,
   pickInitialContainer,
+  runtimeActionConfirm,
+  stackActionConfirm,
   type ContainerDetailTab,
   type ContainersMainTab,
+  type ImagePullJob,
+  type PullStreamEvent,
 } from './containers-util';
 
 export type ContainerLifecycleAction = 'start' | 'stop' | 'restart' | 'pause' | 'unpause' | 'kill' | 'remove';
@@ -71,10 +78,12 @@ export class ContainersController {
   phoneDetailOpen = $state(savedViewState.phoneDetailOpen);
 
   containers = $state.raw<ContainerSummary[]>([]);
+  containersTruncated = $state(false);
   containersLoading = $state(false);
   containersError = $state<string | null>(null);
 
   images = $state.raw<ImageSummary[]>([]);
+  imagesUsageUnknown = $state(false);
   imagesLoaded = $state(false);
   imagesLoading = $state(false);
   imagesError = $state<string | null>(null);
@@ -92,6 +101,7 @@ export class ContainersController {
   busyIds = $state<Set<string>>(new Set());
   busyStacks = $state<Set<string>>(new Set());
   pulling = $state(false);
+  pullJob = $state<ImagePullJob | null>(null);
   switchingContext = $state(false);
   detailRefreshTick = $state(0);
 
@@ -108,6 +118,7 @@ export class ContainersController {
   private imagesAbort: AbortController | null = null;
   private volumesAbort: AbortController | null = null;
   private networksAbort: AbortController | null = null;
+  private pullAbort: AbortController | null = null;
 
   private abortResourceLoads(): void {
     this.containersAbort?.abort();
@@ -131,9 +142,15 @@ export class ContainersController {
   private clearContextResources(): void {
     this.contextEpoch += 1;
     this.abortResourceLoads();
+    this.pullAbort?.abort();
+    this.pullAbort = null;
+    this.pulling = false;
+    this.pullJob = null;
     this.containers = [];
+    this.containersTruncated = false;
     this.containersError = null;
     this.images = [];
+    this.imagesUsageUnknown = false;
     this.imagesLoaded = false;
     this.imagesError = null;
     this.volumes = [];
@@ -157,6 +174,8 @@ export class ContainersController {
     this.bootAbort = null;
     this.statusAbort?.abort();
     this.statusAbort = null;
+    this.pullAbort?.abort();
+    this.pullAbort = null;
     this.abortResourceLoads();
   }
 
@@ -269,6 +288,7 @@ export class ContainersController {
       const resp = await containersApi.list({ all: true }, ac.signal);
       if (seq !== this.containersSeq || epoch !== this.contextEpoch || ac.signal.aborted) return;
       this.containers = resp.containers;
+      this.containersTruncated = Boolean(resp.truncated);
       const picked = pickInitialContainer(resp.containers, this.selectedId ?? recallSelection(SELECTION_KEY));
       this.selectedId = picked;
       savedViewState.selectedId = picked;
@@ -296,6 +316,7 @@ export class ContainersController {
       const resp = await containersApi.listImages(ac.signal);
       if (seq !== this.imagesSeq || epoch !== this.contextEpoch || ac.signal.aborted) return;
       this.images = resp.images;
+      this.imagesUsageUnknown = Boolean(resp.usage_unknown);
       this.imagesLoaded = true;
     } catch (e) {
       if (seq !== this.imagesSeq || epoch !== this.contextEpoch || ac.signal.aborted) return;
@@ -353,13 +374,27 @@ export class ContainersController {
     }
   }
 
-  async refreshActiveTab(): Promise<void> {
-    const ok = await this.loadStatusAndContexts();
-    if (!ok) return;
+  private async loadActiveInventory(): Promise<void> {
     if (this.activeTab === 'containers') await this.loadContainers();
     else if (this.activeTab === 'images') await this.loadImages();
     else if (this.activeTab === 'volumes') await this.loadVolumes();
     else if (this.activeTab === 'networks') await this.loadNetworks();
+  }
+
+  async refreshActiveTab(): Promise<void> {
+    // When already connected, refresh the selected inventory concurrently
+    // instead of gating it behind status, contexts, and Kiri runtime probes.
+    if (this.status?.available) {
+      const startEpoch = this.contextEpoch;
+      const [, ok] = await Promise.all([this.loadActiveInventory(), this.loadStatusAndContexts()]);
+      if (ok && this.contextEpoch !== startEpoch) {
+        await this.loadActiveInventory();
+      }
+      return;
+    }
+    const ok = await this.loadStatusAndContexts();
+    if (!ok) return;
+    await this.loadActiveInventory();
   }
 
   switchTab(tab: ContainersMainTab): void {
@@ -398,29 +433,13 @@ export class ContainersController {
     action: ContainerLifecycleAction,
   ): Promise<void> {
     const epoch = this.contextEpoch;
-    const ctxLabel = this.activeContextLabel;
-    if (action === 'remove') {
-      const isRunning = c.state.toLowerCase() === 'running';
-      const ok = await confirmer.ask(
-        isRunning
-          ? `Force remove running container “${c.name}” on ${ctxLabel}? The container will be stopped immediately and its writable layer deleted.`
-          : `Remove container “${c.name}” from ${ctxLabel}? Its writable filesystem layer will be deleted.`,
-        {
-          title: 'Remove container',
-          confirmLabel: isRunning ? 'Force remove container' : 'Remove container',
-          danger: true,
-        },
-      );
-      if (!ok || epoch !== this.contextEpoch) return;
-    } else if (action === 'kill') {
-      const ok = await confirmer.ask(
-        `Force-kill container “${c.name}” on ${ctxLabel} with SIGKILL? In-flight work inside the container will terminate immediately.`,
-        {
-          title: 'Kill container',
-          confirmLabel: 'Kill container',
-          danger: true,
-        },
-      );
+    const prompt = containerActionConfirm(c, action, this.activeContextLabel);
+    if (prompt) {
+      const ok = await confirmer.ask(prompt.body, {
+        title: prompt.title,
+        confirmLabel: prompt.confirmLabel,
+        danger: prompt.danger,
+      });
       if (!ok || epoch !== this.contextEpoch) return;
     }
 
@@ -471,16 +490,18 @@ export class ContainersController {
 
   async handleStackAction(project: string, action: 'start' | 'stop' | 'restart'): Promise<void> {
     const epoch = this.contextEpoch;
-    const ctxLabel = this.activeContextLabel;
-    if (action === 'stop') {
-      const ok = await confirmer.ask(
-        `Stop all running containers in Compose stack “${project}” on ${ctxLabel}?`,
-        {
-          title: 'Stop Compose stack',
-          confirmLabel: 'Stop stack',
-          danger: true,
-        },
-      );
+    const prompt = stackActionConfirm(
+      project,
+      action,
+      this.activeContextLabel,
+      computeStackStats(this.containers).get(project),
+    );
+    if (prompt) {
+      const ok = await confirmer.ask(prompt.body, {
+        title: prompt.title,
+        confirmLabel: prompt.confirmLabel,
+        danger: prompt.danger,
+      });
       if (!ok || epoch !== this.contextEpoch) return;
     }
     const nextBusy = new Set(this.busyStacks);
@@ -530,22 +551,96 @@ export class ContainersController {
       },
     );
     if (!ref || epoch !== this.contextEpoch) return;
+    await this.startImagePull(ref.trim());
+  }
+
+  async startImagePull(reference: string): Promise<void> {
+    if (this.pulling || !reference.trim()) return;
+    const epoch = this.contextEpoch;
+    const ac = new AbortController();
+    this.pullAbort = ac;
     this.pulling = true;
+    this.pullJob = {
+      reference,
+      status: 'running',
+      summary: 'Connecting to registry…',
+      layers: {},
+      digest: null,
+      error: null,
+      events: [],
+    };
     try {
-      const res = await containersApi.pullImage({ reference: ref });
-      if (epoch !== this.contextEpoch) return;
-      toasts.success(
-        'Image pulled',
-        res.digest ? `${res.reference} (${res.digest.slice(0, 19)})` : res.reference,
+      await postNdjsonStream(
+        '/containers/images/pull/stream',
+        { reference },
+        (raw) => {
+          if (epoch !== this.contextEpoch || !this.pullJob) return;
+          this.pullJob = applyPullStreamEvent(this.pullJob, raw as PullStreamEvent);
+        },
+        ac.signal,
       );
+      if (epoch !== this.contextEpoch) return;
+      const done = this.pullJob;
+      if (done?.status === 'error') {
+        toasts.error('Couldn’t pull image', done.error ?? done.summary);
+        return;
+      }
+      if (done && done.status === 'running') {
+        this.pullJob = { ...done, status: 'done', summary: 'Image pulled' };
+      }
+      const dig = this.pullJob?.digest;
+      toasts.success('Image pulled', dig ? `${reference} (${dig.slice(0, 19)})` : reference);
       await Promise.all([this.refreshStatusOnly(), this.loadImages()]);
     } catch (e) {
-      if (epoch === this.contextEpoch) {
-        toastError('Couldn’t pull image', e);
+      if (epoch !== this.contextEpoch) return;
+      if (isAbortError(e)) {
+        if (this.pullJob) {
+          this.pullJob = { ...this.pullJob, status: 'canceled', summary: 'Pull canceled', error: null };
+        }
+        toasts.info('Image pull canceled', reference);
+        return;
       }
+      if (e instanceof ApiError && e.status === 404) {
+        try {
+          const res = await containersApi.pullImage({ reference });
+          if (epoch !== this.contextEpoch) return;
+          this.pullJob = {
+            reference: res.reference,
+            status: 'done',
+            summary: res.status || 'Image pulled',
+            layers: {},
+            digest: res.digest ?? null,
+            error: null,
+            events: res.events,
+          };
+          toasts.success(
+            'Image pulled',
+            res.digest ? `${res.reference} (${res.digest.slice(0, 19)})` : res.reference,
+          );
+          await Promise.all([this.refreshStatusOnly(), this.loadImages()]);
+          return;
+        } catch (fallbackErr) {
+          e = fallbackErr;
+        }
+      }
+      const msg = loadErrorText(e);
+      if (this.pullJob) {
+        this.pullJob = { ...this.pullJob, status: 'error', summary: 'Pull failed', error: msg };
+      }
+      toastError('Couldn’t pull image', e);
     } finally {
+      if (this.pullAbort === ac) this.pullAbort = null;
       this.pulling = false;
     }
+  }
+
+  cancelImagePull(): void {
+    this.pullAbort?.abort();
+  }
+
+  dismissImagePull(): void {
+    if (this.pulling) return;
+    this.pullJob = null;
   }
 
   async handleSystemPrune(): Promise<void> {
@@ -568,17 +663,32 @@ export class ContainersController {
         res.images_deleted.length +
         res.networks_deleted.length +
         res.volumes_deleted.length;
-      toasts.success(
-        total > 0 ? `Pruned ${plural(total, 'item')}` : 'Nothing to prune',
-        res.space_reclaimed_bytes > 0 ? `Reclaimed ${formatBytes(res.space_reclaimed_bytes)}` : undefined,
-      );
-      this.imagesLoaded = false;
-      this.volumesLoaded = false;
-      this.networksLoaded = false;
-      await this.refreshActiveTab();
+      const errors = res.errors ?? [];
+      if (errors.length > 0) {
+        const deletedNote =
+          total > 0
+            ? `Removed ${plural(total, 'item')}${res.space_reclaimed_bytes > 0 ? ` (${formatBytes(res.space_reclaimed_bytes)})` : ''}. `
+            : '';
+        toasts.warn(
+          'System prune partially completed',
+          `${deletedNote}Failed: ${errors.map((e) => `${e.phase} (${e.error})`).join(' · ')}`,
+        );
+      } else {
+        toasts.success(
+          total > 0 ? `Pruned ${plural(total, 'item')}` : 'Nothing to prune',
+          res.space_reclaimed_bytes > 0 ? `Reclaimed ${formatBytes(res.space_reclaimed_bytes)}` : undefined,
+        );
+      }
     } catch (e) {
       if (epoch === this.contextEpoch) {
         toastError('Couldn’t prune container resources', e);
+      }
+    } finally {
+      if (epoch === this.contextEpoch) {
+        this.imagesLoaded = false;
+        this.volumesLoaded = false;
+        this.networksLoaded = false;
+        await this.refreshActiveTab();
       }
     }
   }
@@ -633,24 +743,13 @@ export class ContainersController {
 
   async stopRuntime(): Promise<void> {
     if (this.runtimeBusy) return;
-    const isKiriActive = this.status?.engine_kind === 'kiri';
-    const runningCount = isKiriActive ? (this.status?.containers_running ?? 0) : null;
-    const prompt = isKiriActive
-      ? runningCount && runningCount > 0
-        ? `Stop the embedded Kiri runtime? ${plural(runningCount, 'running Kiri container')} will be stopped.`
-        : 'Stop the embedded Kiri runtime? You can start it again at any time from Containers.'
-      : `Stop the embedded Kiri runtime? Any containers currently running inside Kiri will be stopped (${this.activeContextLabel} is currently active and won’t be affected).`;
-    const ok = await confirmer.ask(prompt, {
-      title: 'Stop Kiri runtime',
-      confirmLabel: 'Stop Kiri runtime',
-      danger: true,
-    });
-    if (!ok) return;
+    const isKiri = this.status?.engine_kind === 'kiri';
+    const prompt = runtimeActionConfirm('stop', isKiri, isKiri ? (this.status?.containers_running ?? 0) : null, this.activeContextLabel);
+    if (prompt && !(await confirmer.ask(prompt.body, { title: prompt.title, confirmLabel: prompt.confirmLabel, danger: prompt.danger }))) return;
     this.runtimeBusy = 'stop';
     this.runtimeError = null;
     try {
-      const rt = await containersApi.stopRuntime();
-      this.runtime = rt;
+      this.runtime = await containersApi.stopRuntime();
       toasts.info('Kiri runtime stopped');
       await this.refreshActiveTab();
     } catch (e) {
@@ -663,19 +762,9 @@ export class ContainersController {
 
   async restartRuntime(): Promise<void> {
     if (this.runtimeBusy) return;
-    const isKiriActive = this.status?.engine_kind === 'kiri';
-    const runningCount = isKiriActive ? (this.status?.containers_running ?? 0) : null;
-    if (!isKiriActive || (runningCount !== null && runningCount > 0)) {
-      const prompt = isKiriActive
-        ? `Restart the embedded Kiri runtime? ${plural(runningCount ?? 0, 'running Kiri container')} will be interrupted during restart.`
-        : `Restart the embedded Kiri runtime? Any containers currently running inside Kiri will be interrupted (${this.activeContextLabel} is currently active and won’t be affected).`;
-      const ok = await confirmer.ask(prompt, {
-        title: 'Restart Kiri runtime',
-        confirmLabel: 'Restart Kiri runtime',
-        danger: true,
-      });
-      if (!ok) return;
-    }
+    const isKiri = this.status?.engine_kind === 'kiri';
+    const prompt = runtimeActionConfirm('restart', isKiri, isKiri ? (this.status?.containers_running ?? 0) : null, this.activeContextLabel);
+    if (prompt && !(await confirmer.ask(prompt.body, { title: prompt.title, confirmLabel: prompt.confirmLabel, danger: prompt.danger }))) return;
     this.runtimeBusy = 'restart';
     this.runtimeError = null;
     try {

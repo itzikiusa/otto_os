@@ -76,19 +76,25 @@ class BrowserLiveStore {
   starting = $state(false);
   /** Per-device renderer preference (only meaningful in the desktop app). */
   pref: LiveRenderer = $state(lsGet(PREF_KEY) === 'remote' ? 'remote' : 'native');
+  /** A temporary renderer for this page visit (device preview, inspector):
+   *  never persisted, so the saved preference survives turning them off. */
+  override: LiveRenderer | null = $state(null);
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
 
   /** The renderer a live tab uses right now on this device. */
   get renderer(): LiveRenderer {
-    return nativeBrowserAvailable && this.pref === 'native' ? 'native' : 'remote';
+    return nativeBrowserAvailable && (this.override ?? this.pref) === 'native' ? 'native' : 'remote';
   }
 
   get engineState(): LiveEngineState {
     const s = this.status;
     if (!s) return 'unknown';
+    // The daemon's own verdict (the build launch would really use); an older
+    // daemon has none. Ready wins over an install job, so downloading an
+    // alternate build never unmounts a working stage.
+    if (s.ready ?? s.builds.some((b) => b.installed)) return 'ready';
     if (!s.platform_supported) return 'unsupported';
     if (s.install && RUNNING.includes(s.install.state)) return 'installing';
-    if (s.builds.some((b) => b.installed)) return 'ready';
     if (s.install?.state === 'failed') return 'failed';
     return 'missing';
   }

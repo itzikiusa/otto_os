@@ -19,9 +19,8 @@
     editable: boolean;
     /** May write its own words (owner-only). */
     ownerEditable: boolean;
-    onsaved: (a: PersonalAgentAutonomy) => void;
   }
-  let { agentId, name, autonomy, editable, ownerEditable, onsaved }: Props = $props();
+  let { agentId, name, autonomy, editable, ownerEditable }: Props = $props();
   const uid = $props.id();
 
   const PRESETS = personalityPresets();
@@ -31,18 +30,24 @@
   let saveState = $state<'' | 'saving' | 'saved'>('');
   let savedTimer: ReturnType<typeof setTimeout> | undefined;
 
-  async function save(body: { preset?: string; note?: string }): Promise<void> {
+  /** `select`: the tone control, put back on a failed save. */
+  async function save(body: { preset?: string; note?: string }, select?: HTMLSelectElement): Promise<void> {
+    const id = agentId;
     saveState = 'saving';
     clearTimeout(savedTimer);
     try {
-      await personalAgentsApi.setPersonality(agentId, body);
-      onsaved(await personalAgentsApi.autonomy(agentId));
-      void personalAgents.loadAutonomy(agentId);
-      noteDraft = null;
+      const { personality } = await personalAgentsApi.setPersonality(id, body);
+      // The reply carries the saved personality: merge it into the store's cache.
+      const cur = personalAgents.autonomyById[id];
+      if (cur) personalAgents.autonomyById = { ...personalAgents.autonomyById, [id]: { ...cur, personality } };
+      else void personalAgents.loadAutonomy(id);
+      // Only the submitted note leaves the editor; a newer draft stays.
+      if (body.note !== undefined && noteDraft === body.note) noteDraft = null;
       saveState = 'saved';
       savedTimer = setTimeout(() => (saveState = ''), 2000);
     } catch (e) {
       saveState = '';
+      if (select) select.value = persona?.id ?? '';
       toasts.error('Couldn’t change the personality', loadErrorText(e));
     }
   }
@@ -55,7 +60,7 @@
   </div>
   <div class="field">
     <label for="{uid}-tone">Tone</label>
-    <select id="{uid}-tone" class="input" value={persona?.id ?? ''} disabled={!editable} onchange={(e) => void save({ preset: (e.currentTarget as HTMLSelectElement).value })}>
+    <select id="{uid}-tone" class="input" value={persona?.id ?? ''} disabled={!editable} onchange={(e) => { const el = e.currentTarget as HTMLSelectElement; void save({ preset: el.value }, el); }}>
       {#each PRESETS as p (p.id)}<option value={p.id}>{p.label}</option>{/each}
     </select>
   </div>

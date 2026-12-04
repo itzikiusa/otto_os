@@ -704,3 +704,19 @@ export interface McpOAuthStatus {
   error?: string;
   auth_host?: string;
 }
+
+/** Keyset position for the next approvals page (`before_created_at` +
+ *  `before_id` query params); rows decided or expired meanwhile can't shift it. */
+export interface McpApprovalCursor {
+  before_created_at: string;
+  before_id: string;
+}
+
+/** `GET /mcp/approvals?paged=true`. `next_cursor` is absent on servers that
+ *  page by offset only. */
+export interface McpApprovalPage {
+  rows: McpApproval[];
+  next_offset: number;
+  has_more: boolean;
+  next_cursor?: McpApprovalCursor | null;
+}

@@ -27,7 +27,8 @@ class ScheduledTasksStore {
 
   async loadList(workspaceId: string): Promise<void> {
     // Another workspace's tasks are not "stale data" for this one.
-    if (this.wsId !== workspaceId) { this.list = []; this.listError = null; this.workspaceGeneration++; }
+    // Run histories are per workspace too: drop them (expanding reloads).
+    if (this.wsId !== workspaceId) { this.list = []; this.listError = null; this.runsByTask = {}; this.runsError = {}; this.workspaceGeneration++; }
     const generation = ++this.listGeneration;
     this.wsId = workspaceId;
     this.loadingList = true;
@@ -95,8 +96,30 @@ class ScheduledTasksStore {
 
   async runNow(id: string): Promise<void> {
     await scheduledTasksApi.run(id);
-    await this.loadRuns(id);
-    if (this.wsId) await this.loadList(this.wsId);
+    // One round trip: the run's events refresh both again as it moves.
+    await Promise.all([this.loadRuns(id), this.wsId ? this.loadList(this.wsId) : null]);
+  }
+
+  /** Mounted Scheduled Tasks views. Run events refetch only while one is
+   *  (the page's mount load refreshes the list; expanding reloads runs). */
+  private viewers = 0;
+  /** Events skipped while no view watched: replayed as one reload on mount. */
+  private missedList = false;
+  private missedRuns = new Set<string>();
+
+  /** Register a mounted view; call the returned fn on unmount. */
+  watch(): () => void {
+    this.viewers += 1;
+    if (this.missedList && this.wsId) void this.loadList(this.wsId);
+    for (const id of this.missedRuns) if (id in this.runsByTask) void this.loadRuns(id);
+    this.missedList = false;
+    this.missedRuns.clear();
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.viewers = Math.max(0, this.viewers - 1);
+    };
   }
 
   private listReload: ReturnType<typeof setTimeout> | null = null;
@@ -107,6 +130,11 @@ class ScheduledTasksStore {
    *  B6 / SE-23). */
   applyEvent(ev: Extract<OttoEvent, { type: 'scheduled_task_run_updated' }>): void {
     if (this.wsId && ev.workspace_id !== this.wsId) return;
+    if (this.viewers === 0) {
+      this.missedList = true;
+      if (ev.task_id in this.runsByTask) this.missedRuns.add(ev.task_id);
+      return;
+    }
     if (ev.task_id in this.runsByTask) void this.loadRuns(ev.task_id);
     if (!this.wsId || this.listReload) return;
     this.listReload = setTimeout(() => {

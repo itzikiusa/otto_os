@@ -873,6 +873,10 @@ fn slot_kinds() {
         "canvas",
         "git_pr",
         "product_plan",
+        "http_request",
+        "api_run",
+        "db_query",
+        "broker_peek",
     ] {
         assert!(takes_step_slot(&node("x", k)), "{k}");
     }

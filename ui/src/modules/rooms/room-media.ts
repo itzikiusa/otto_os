@@ -100,6 +100,8 @@ export class RoomMediaClient {
   private lastStreams = new Map<string, MediaStream>();
   private constraintKey = '';
   private joinEpoch = 0;
+  private mediaRev = 0;
+  private lastMediaKey = '';
 
   constructor(options: RoomMediaOptions) {
     this.options = options;
@@ -167,12 +169,26 @@ export class RoomMediaClient {
       else for (const [id, sub] of subs) if (this.source(id)?.generation !== sub.generation) subs.delete(id);
     }
     // Every state change (a chat line included) arrives as a snapshot. Rebuild
-    // the host audio mix only when an input of the mix changed — a teardown
-    // per chat message churned nodes and risked audible clicks. schedule()
-    // stays unconditional: a pending reconcile abandons itself on ANY newer
-    // snapshot (its `stale()` check), so skipping it here could strand it.
+    // the host audio mix only when an input of the mix changed, and schedule
+    // WebRTC reconciliation only when media-relevant state changed.
     this.refreshGraph();
-    this.publishStreams(); this.schedule();
+    this.publishStreams();
+    const mediaKey = this.mediaStateKey(snapshot);
+    if (mediaKey !== this.lastMediaKey) {
+      this.lastMediaKey = mediaKey;
+      this.mediaRev++;
+      this.schedule();
+    }
+  }
+
+  private mediaStateKey(snapshot: RoomSnapshot): string {
+    const members = (snapshot.members ?? [])
+      .map(m => `${m.id}:${m.admission}:${+m.connected}:${m.generation}:${+m.audio_joined}:${+m.muted}:${+m.room_muted}:${+m.presenter_allowed}`)
+      .join(',');
+    const pres = (snapshot.presentations ?? [])
+      .map(p => `${p.id}:${p.member_id}:${p.generation}:${p.width}x${p.height}`)
+      .join(',');
+    return `${snapshot.admission}|${snapshot.host_member_id ?? ''}|${snapshot.audio_epoch ?? ''}|${members}|${pres}`;
   }
 
   async joinAudio(): Promise<void> {
@@ -191,7 +207,7 @@ export class RoomMediaClient {
       this.state.audioJoined = true; this.state.muted = true; this.state.error = null;
       this.send({ type: 'audio', joined: true, muted: true });
       if (!this.ackTimer) this.ackTimer = setInterval(() => this.ackAudio(true), 2000);
-      this.emit(); this.schedule();
+      this.mediaRev++; this.emit(); this.schedule();
     } catch { this.error('Audio couldn’t start. Select Join audio again, or check the output device.'); }
   }
   async unmute(deviceId?: string): Promise<void> {
@@ -206,13 +222,13 @@ export class RoomMediaClient {
       if (!track) { this.mic.stop(); this.error('No microphone track was available. Choose another microphone.'); return; }
       track.addEventListener('ended', () => { if (this.mic.value === stream) this.mute(); }, { once: true });
       this.state.muted = false; this.state.error = null;
-      this.send({ type: 'audio', joined: true, muted: false }); this.emit(); this.schedule();
+      this.send({ type: 'audio', joined: true, muted: false }); this.mediaRev++; this.emit(); this.schedule();
     } catch { if (!this.disposed && this.state.audioJoined) this.error('Microphone access was not granted. Check Otto microphone permission in System Settings, then select Unmute.'); }
   }
   mute(): void {
     this.mic.stop(); this.state.muted = true; this.rebuildGraph();
     if (this.state.audioJoined) this.send({ type: 'audio', joined: true, muted: true });
-    this.emit(); this.schedule();
+    this.mediaRev++; this.emit(); this.schedule();
   }
   leaveAudio(): void {
     const joined = this.state.audioJoined;
@@ -221,7 +237,7 @@ export class RoomMediaClient {
     this.clearGraph(); for (const p of this.peers.values()) this.removeAudio(p);
     if (this.context) { const context = this.context; this.context = null; void context.close().catch(() => {}); }
     if (joined) this.send({ type: 'audio', joined: false, muted: true });
-    this.emit(); this.schedule();
+    this.mediaRev++; this.emit(); this.schedule();
   }
   async startPresentation(): Promise<void> {
     if (!this.canPresent()) { this.error('Ask the host for permission to present first.'); return; }
@@ -250,7 +266,7 @@ export class RoomMediaClient {
       this.captureDeadline = setTimeout(() => { if (!this.ownSource && this.screen.value) {
         this.stopPresentation(); this.error('The room did not accept the presentation. Ask for permission and try again.');
       } }, 10_000);
-      this.emit(); this.schedule();
+      this.mediaRev++; this.emit(); this.schedule();
     } catch { if (!this.disposed) this.error('Screen sharing was canceled or is unavailable. Choose a supported window or display and check macOS screen-recording permission.'); }
   }
   stopPresentation(): void {
@@ -259,7 +275,7 @@ export class RoomMediaClient {
     if (this.geometryTimer) clearInterval(this.geometryTimer); this.geometryTimer = null; this.geometry = null;
     this.state.presenting = false; this.constraintKey = '';
     if (previous && this.source(previous)) this.send({ type: 'stop_present', source_id: previous });
-    this.publishStreams(); this.emit(); this.schedule();
+    this.mediaRev++; this.publishStreams(); this.emit(); this.schedule();
   }
   setSubscriptions(values: readonly RoomMediaSubscription[]): void {
     const previous = this.subscriptions.get(this.options.memberId) ?? new Map<string, RoomMediaSubscription>();
@@ -273,7 +289,7 @@ export class RoomMediaClient {
       this.send({ type: 'subscribe', source_id: id, source_generation: sub.generation, tier: 'hidden' });
     for (const [id, sub] of current) if (remote(id) && (previous.get(id)?.tier !== sub.tier || previous.get(id)?.generation !== sub.generation))
       this.send({ type: 'subscribe', source_id: id, source_generation: sub.generation, tier: sub.tier });
-    this.subscriptions.set(this.options.memberId, current); this.publishStreams(); this.schedule();
+    this.subscriptions.set(this.options.memberId, current); this.mediaRev++; this.publishStreams(); this.schedule();
   }
   handleEvent(event: RoomEvent): void {
     if (this.disposed) return;
@@ -285,14 +301,14 @@ export class RoomMediaClient {
       if (this.iceRefresh) clearTimeout(this.iceRefresh);
       const remaining = Date.parse(event.expires_at) - Date.now() - 60_000;
       this.iceRefresh = setTimeout(() => this.send({ type: 'request_ice' }), Math.max(30_000, Math.min(remaining, 30 * 60_000)));
-      this.emit(); this.schedule(); return;
+      this.mediaRev++; this.emit(); this.schedule(); return;
     }
     if (event.type === 'subscription' && this.isHost) {
       const source = this.source(event.source_id);
       if (!source || source.generation !== event.source_generation || !this.snapshot?.members?.some(m => m.id === event.member_id && m.connected && m.admission === 'admitted')) return;
       let subs = this.subscriptions.get(event.member_id);
       if (!subs) { subs = new Map(); this.subscriptions.set(event.member_id, subs); }
-      subs.set(source.id, { sourceId: source.id, generation: source.generation, tier: event.tier }); this.schedule(); return;
+      subs.set(source.id, { sourceId: source.id, generation: source.generation, tier: event.tier }); this.mediaRev++; this.schedule(); return;
     }
     if (event.type !== 'signal' || event.to !== this.options.memberId) return;
     const sender = this.snapshot?.members?.find(m => m.id === event.from);
@@ -304,7 +320,7 @@ export class RoomMediaClient {
       const source = this.source(media.sourceId);
       if (!this.isHost && source?.member_id === this.options.memberId && source.generation === media.generation
         && (this.publisherDemand?.sourceId !== source.id || this.publisherDemand?.generation !== source.generation || this.publisherDemand?.tier !== media.tier)) {
-        this.publisherDemand = { sourceId: source.id, generation: source.generation, tier: media.tier }; this.schedule();
+        this.publisherDemand = { sourceId: source.id, generation: source.generation, tier: media.tier }; this.mediaRev++; this.schedule();
       }
       return;
     }
@@ -443,10 +459,11 @@ export class RoomMediaClient {
       .catch(() => { if (!this.disposed) this.error('A media update failed. Stop and restart the affected stream.'); });
   }
   private async reconcile(): Promise<void> {
-    const self = this.self(), snapshot = this.snapshot, lifecycle = this.lifecycle;
+    const self = this.self(), snapshot = this.snapshot, lifecycle = this.lifecycle, mediaRev = this.mediaRev;
     // A snapshot may revoke a source or remove a later target while a sender
-    // operation is pending. update() queues a fresh pass; abandon this one.
-    const stale = () => this.lifecycle !== lifecycle || this.snapshot !== snapshot;
+    // operation is pending. update() increments mediaRev on media changes;
+    // chat/annotation snapshots leave mediaRev untouched so they never interrupt.
+    const stale = () => this.lifecycle !== lifecycle || this.mediaRev !== mediaRev;
     if (!self?.connected || !snapshot?.host_member_id) return;
     const members = snapshot.members ?? [], sources = snapshot.presentations ?? [];
     const targets = this.isHost ? members.filter(m => m.id !== self.id && m.connected && m.admission === 'admitted')
@@ -514,12 +531,21 @@ export class RoomMediaClient {
       // blocking every later source in this client's update queue. The remote
       // description handler schedules another pass once negotiation completes.
       if (!parameters.encodings?.length || !parameters.codecs?.length || peer.pc.signalingState !== 'stable') continue;
+      const targetBitrate = Math.floor(b.maxBitrate / parameters.encodings.length);
+      const targetFps = b.maxFramerate || 1;
+      const alreadyApplied = parameters.degradationPreference === 'maintain-resolution' && parameters.encodings.every(e =>
+        e.active === b.active &&
+        e.maxBitrate === targetBitrate &&
+        e.maxFramerate === targetFps &&
+        e.scaleResolutionDownBy === b.scaleResolutionDownBy
+      );
+      if (alreadyApplied) continue;
       parameters.degradationPreference = 'maintain-resolution';
       for (const encoding of parameters.encodings) {
-        encoding.active = b.active; encoding.maxBitrate = Math.floor(b.maxBitrate / parameters.encodings.length);
+        encoding.active = b.active; encoding.maxBitrate = targetBitrate;
         // WebKit can exceed this cadence despite accepting the parameter. The
         // native probe documents the unmet target; never canvas-recapture.
-        encoding.maxFramerate = b.maxFramerate || 1; encoding.scaleResolutionDownBy = b.scaleResolutionDownBy;
+        encoding.maxFramerate = targetFps; encoding.scaleResolutionDownBy = b.scaleResolutionDownBy;
       }
       await sender.setParameters(parameters);
       if (stale() || this.peers.get(peer.id) !== peer) return;
@@ -675,7 +701,7 @@ export class RoomMediaClient {
     this.state.audioJoined = false; this.state.muted = true; this.state.presenting = false;
     this.clearGraph(); for (const id of [...this.peers.keys()]) this.closePeer(id);
     if (this.context) { void this.context.close().catch(() => {}); this.context = null; }
-    this.subscriptions.clear(); this.constraintKey = ''; this.publishStreams(); this.emit();
+    this.subscriptions.clear(); this.constraintKey = ''; this.lastMediaKey = ''; this.mediaRev++; this.publishStreams(); this.emit();
   }
   /** Socket loss stops all devices immediately; reconnect never restarts capture. */
   disconnect(): void { this.reset(); this.snapshot = null; }

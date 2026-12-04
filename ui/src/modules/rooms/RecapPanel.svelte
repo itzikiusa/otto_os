@@ -28,7 +28,7 @@
   import {recapStateLabel, sentenceCase} from '../../lib/labels';
   import {pollWhileVisible} from '../../lib/poll';
   import type {RecapDetail, RecapDraft, RecapEventData, RecapRevision} from '../../lib/api/room-recap-types';
-  import {recapRequest, recapBlob} from './recap-client';
+  import {recapRequest, recapExportStream} from './recap-client';
   import {confirmer} from '../../lib/confirm.svelte';
   import {copyTextOrThrow} from '../../lib/clipboard';
   import {formatBytes} from '../../lib/metric-format';
@@ -58,6 +58,7 @@
     {id: 'summary', label: 'Summary'},
   ];
   let live = true, request = 0, loadingBody = false, copiedTimer: ReturnType<typeof setTimeout> | null = null;
+  let exportAbort: AbortController | null = null;
   const exportTimers = new Map<ReturnType<typeof setTimeout>, string>();
   let revision: RecapRevision | null = null, loadedAfter: number | null = null;
   $effect(() => { void detail?.draft; copied = false; if (copiedTimer) { clearTimeout(copiedTimer); copiedTimer = null; } });
@@ -65,6 +66,7 @@
     const poller = pollWhileVisible(signal => busy ? undefined : poll(signal), {ms: 4000});
     return () => {
       live = false; request++; poller.stop();
+      exportAbort?.abort(); exportAbort = null;
       if (copiedTimer) { clearTimeout(copiedTimer); copiedTimer = null; }
       for (const [timer, url] of exportTimers) { clearTimeout(timer); URL.revokeObjectURL(url); }
       exportTimers.clear();
@@ -193,7 +195,26 @@
     }
   }
   async function cancel() { cancelling = true; try { await recapRequest(`/room-recaps/${recapId}/summary`, undefined, undefined, 'DELETE'); await load(false); } catch { actionError = 'Couldn’t cancel generation. Try again.'; } finally { cancelling = false; } }
-  async function exportArchive() { exporting = true; try { const blob = await recapBlob(`/room-recaps/${recapId}/export`); const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = `room-recap-${recapId}.json`; link.click(); const timer = setTimeout(() => { exportTimers.delete(timer); URL.revokeObjectURL(url); }, 30000); exportTimers.set(timer, url); } catch { actionError = 'Couldn’t export the recap. Try again.'; } finally { exporting = false; } }
+  async function exportArchive() {
+    if (exporting) { exportAbort?.abort(); return; }
+    exporting = true;
+    actionError = '';
+    const ac = new AbortController();
+    exportAbort = ac;
+    try {
+      const res = await recapExportStream(`/room-recaps/${recapId}/export`, `room-recap-${recapId}.jsonl`, ac.signal);
+      if (res.revokeUrl) {
+        const url = res.revokeUrl;
+        const timer = setTimeout(() => { exportTimers.delete(timer); URL.revokeObjectURL(url); }, 30000);
+        exportTimers.set(timer, url);
+      }
+    } catch (e) {
+      if (!(e instanceof Error && e.name === 'AbortError')) actionError = 'Couldn’t export the recap timeline. Try again.';
+    } finally {
+      if (exportAbort === ac) exportAbort = null;
+      exporting = false;
+    }
+  }
   function draftText(draft: RecapDraft) { return ['Codex draft', draft.overview, 'Decisions', ...draft.decisions, 'Actions', ...draft.actions, 'Open questions', ...draft.open_questions, 'Coverage', ...draft.coverage].join('\n\n'); }
   async function copyDraft() { if (!detail?.draft) return; try { await copyTextOrThrow(draftText(detail.draft)); copied = true; if (copiedTimer) clearTimeout(copiedTimer); copiedTimer = setTimeout(() => { copied = false; copiedTimer = null; }, 2500); } catch { actionError = 'Couldn’t copy the draft. Select the text and copy it manually.'; } }
   function activity(payload: RecapEventData): string {
@@ -219,20 +240,21 @@
   <LoadState what="this recap" variant="compact" {loading} {error} empty={!detail} onretry={() => load()}>
   {#if actionError}<p class="error">{actionError}</p>{/if}
   {#if detail}
-    <div class="recap-heading"><div><strong>{detail.metadata.session_title}</strong><p>{recapStateLabel(detail.metadata.status)} · {formatBytes(detail.metadata.bytes_used)} of {formatBytes(detail.metadata.quota_bytes)}</p></div><button class="btn small" disabled={loading} onclick={() => load()}>Refresh</button><button class="btn small" disabled={exporting} onclick={exportArchive}>{exporting ? 'Exporting…' : 'Export full archive'}</button></div>
+    <div class="recap-heading"><div><strong>{detail.metadata.session_title}</strong><p>{recapStateLabel(detail.metadata.status)} · {formatBytes(detail.metadata.bytes_used)} of {formatBytes(detail.metadata.quota_bytes)}</p></div><button class="btn small" disabled={loading} onclick={() => load()}>Refresh</button><button class="btn small" title="Download the event timeline as NDJSON (.jsonl)" onclick={exportArchive}>{exporting ? 'Cancel export' : 'Export timeline'}</button></div>
     {#if !detail.metadata.speech_available}<p class="coverage">Speech is unavailable: {detail.metadata.speech_error ?? 'The archive contains available room activity only.'}</p>{/if}
     <div class="recap-tabs"><Tabs label="Recap sections" idBase="recap-sec" tabs={RECAP_TABS} value={tab} onchange={(v) => (tab = v)} /></div>
     {#if tab === 'summary'}
       <p class="hint">{summaryPrivacyNote}</p>
       <div class="summary-actions">{#if ['queued', 'running'].includes(detail.metadata.summary_status)}<p>Codex is preparing a draft…</p><button class="btn" disabled={cancelling} onclick={cancel}>{cancelling ? 'Canceling…' : 'Cancel generation'}</button>{:else}<button class="btn" disabled={busy} onclick={generate}>{detail.draft ? 'Regenerate summary…' : 'Generate summary…'}</button>{/if}</div>
       {#if detail.metadata.summary_error}<p class="error">{detail.metadata.summary_error}</p>{/if}
+      {#if detail.metadata.summary_error?.includes('3 MiB')}<p class="coverage">This timeline is larger than the 3 MiB automatic summary limit. Use Export timeline (.jsonl) above to download and summarize sections directly.</p>{/if}
       {#if detail.draft}<article class="draft"><header><strong>Codex draft</strong><button class="btn small" onclick={copyDraft}>{copied ? 'Copied' : 'Copy draft'}</button></header><p>{detail.draft.overview}</p>
         {#each [{title: 'Decisions', items: detail.draft.decisions, isActions: false}, {title: 'Actions', items: detail.draft.actions, isActions: true}, {title: 'Open questions', items: detail.draft.open_questions, isActions: false}, {title: 'Coverage', items: detail.draft.coverage, isActions: false}] as group}<h3>{group.title}</h3>{#if group.items.length}<ul>{#each group.items as item}<li class:action-item={group.isActions}><span>{item}</span>{#if group.isActions}<button type="button" class="btn small ghost" data-testid="recap-action-start-thread" title="Open a new thread prefilled with this action" onclick={() => startThreadFromAction(item)}><Icon name="threads" size={12} /> Start thread</button>{/if}</li>{/each}</ul>{:else}<p>None recorded.</p>{/if}{/each}
         <p class="hint">Source events: {detail.draft.source_event_ids.join(', ') || 'Not supplied'}</p>
         {#if detail.metadata.summary_through_seq !== null && detail.metadata.last_seq > detail.metadata.summary_through_seq}<p class="coverage">New activity arrived after this draft. Generate again to include it.</p>{/if}
       </article>{:else}<p>No summary yet. Your transcript and activity remain available independently.</p>{/if}
     {:else}
-      <p class="hint">Archive events {detail.events[0]?.seq ?? 0}–{detail.events.at(-1)?.seq ?? 0}. Speech and room activity are paginated; export includes the full archive.</p>
+      <p class="hint">Archive events {detail.events[0]?.seq ?? 0}–{detail.events.at(-1)?.seq ?? 0}. Speech and room activity are paginated; Export timeline downloads the full event journal (.jsonl).</p>
       <div class="events">{#each detail.events as event (event.seq)}{@const payload = event.payload}
         {#if tab === 'activity' || ['speech', 'chat', 'terminal', 'gap', 'capture', 'audio_pending'].includes(payload.type)}<article class:gap={payload.type === 'gap'}>
           <header><span>#{event.seq} · {formatEventTime(event.created_at)}</span><span>{sentenceCase(payload.type)}</span></header>

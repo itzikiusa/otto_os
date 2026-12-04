@@ -13,6 +13,14 @@ export { CELL_MAX, previewJson };
 /** Non-grid views draw ALT_BATCH records at a time and grow on demand (see
  *  ResultsGrid's `altShown`); the "Show N more" button reads it too. */
 export const ALT_BATCH = 25;
+/** Approximate field-slot budget per Vertical/JSON batch so wide 300-col tables stay responsive. */
+export const ALT_CELL_BUDGET = 600;
+/** Number of top-level fields drawn per record in Vertical view before "+ Show more fields". */
+export const VERTICAL_FIELD_STEP = 60;
+
+export function altBatchSize(colCount: number): number {
+  return Math.max(4, Math.min(ALT_BATCH, Math.floor(ALT_CELL_BUDGET / Math.max(1, colCount))));
+}
 
 // Explicit NULL / empty-string pending markers (context-menu "Set NULL" /
 // "Set empty string"). Typed text can't express the difference — an empty

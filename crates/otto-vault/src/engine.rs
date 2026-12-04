@@ -506,8 +506,17 @@ impl VaultEngine {
             .await
         {
             tracing::debug!(vault = id, error = %e, "vault scan batch failed; retrying per note");
+            // `notes` is in preparation-completion order (parallel), so a bad
+            // file must not strand the notes that finished after it: publish
+            // every note and surface the first error once all were tried.
+            let mut first_err = None;
             for note in notes {
-                self.index_prepared(id, state, note, false).await?;
+                if let Err(e) = self.index_prepared(id, state, note, false).await {
+                    first_err.get_or_insert(e);
+                }
+            }
+            if let Some(e) = first_err {
+                return Err(e);
             }
             return Ok(false);
         }
@@ -542,7 +551,7 @@ impl VaultEngine {
         reconcile_added: bool,
     ) -> Result<bool> {
         state.check_active()?;
-        let (added, old_sig) = {
+        let (added, old_sig, old_tl_sig) = {
             let cached = state.cache.read().unwrap();
             let index = cached
                 .as_ref()
@@ -550,6 +559,7 @@ impl VaultEngine {
             let old = index.records.get(&note.row.path);
             let added = old.is_none();
             let old_sig = old.and_then(|r| r.graph_sig);
+            let old_tl_sig = old.and_then(|r| r.tags_links_sig);
             if added && reconcile_added {
                 for link in &mut note.links {
                     link.dst_path = index.resolver.resolve_with_overlay(
@@ -563,7 +573,7 @@ impl VaultEngine {
                     link.dst_path = index.resolver.resolve(&note.row.path, &link.raw_target);
                 }
             }
-            (added, old_sig)
+            (added, old_sig, old_tl_sig)
         };
         let mut incoming = vec![];
         if added && reconcile_added {
@@ -602,17 +612,27 @@ impl VaultEngine {
             state.links_dirty.store(true, Ordering::Relaxed);
         }
         let sig = graph_sig(&note);
+        let tl_sig = crate::graph_build::tags_links_sig(&note);
+        let rewrite_tags_links = added || old_tl_sig != Some(tl_sig);
         let graph_changed = added || old_sig != Some(sig) || !incoming.is_empty();
         let mut record = crate::index::IndexRecord::from_prepared(&note);
         record.graph_sig = Some(sig);
+        record.tags_links_sig = Some(tl_sig);
         let mut repair = IndexRepair {
             state,
             last_scan: self.last_scan_cell(id),
             graph: self.graph_generation(id),
-            complete: false,
+            complete: true,
         };
         self.store
-            .index_note(id, &note, &incoming, self.fts_indexing().await)
+            .index_note_delta(
+                id,
+                &note,
+                &incoming,
+                self.fts_indexing().await,
+                rewrite_tags_links,
+                || repair.complete = false,
+            )
             .await?;
         #[cfg(test)]
         Self::pause_publication(state).await;
@@ -716,12 +736,25 @@ impl VaultEngine {
             .clone()
     }
 
-    /// Fire-and-forget scan kick (coalesced).
+    /// Fire-and-forget scan kick (coalesced). Observed invalidations mark an
+    /// active scan to rerun so no change between scan start and finish is lost.
     pub fn kick_scan(self: &Arc<Self>, id: i64) {
+        self.kick_scan_inner(id, true);
+    }
+
+    /// Join-only scan kick for freshness reads: if a scan is already running,
+    /// join it without scheduling a redundant second full-vault pass.
+    pub fn kick_scan_join_only(self: &Arc<Self>, id: i64) {
+        self.kick_scan_inner(id, false);
+    }
+
+    fn kick_scan_inner(self: &Arc<Self>, id: i64, rerun_if_active: bool) {
         {
             let mut pending = self.pending_scans.lock().unwrap();
             if let Some(rerun) = pending.get_mut(&id) {
-                *rerun = true;
+                if rerun_if_active {
+                    *rerun = true;
+                }
                 return;
             }
             pending.insert(id, false);
@@ -730,8 +763,6 @@ impl VaultEngine {
         tokio::spawn(async move {
             loop {
                 let _ = eng.scan(id).await;
-                // Clear or consume the rerun bit under the same mutex used by
-                // producers: no event can fall between the decision and clear.
                 let rerun = {
                     let mut pending = eng.pending_scans.lock().unwrap();
                     if pending.get(&id) == Some(&true) {
@@ -746,8 +777,6 @@ impl VaultEngine {
                     break;
                 }
             }
-            // The scan probed FTS5: a first start after the v2 upgrade (or a
-            // lost index) begins its background backfill here.
             eng.kick_search_backfill(id);
         });
     }
@@ -762,7 +791,7 @@ impl VaultEngine {
         let now = chrono::Utc::now().timestamp();
         let window = self.stale_after(id).unwrap_or(STALE_AFTER_SECS);
         if now - cell.load(Ordering::Relaxed) > window {
-            self.kick_scan(id);
+            self.kick_scan_join_only(id);
         }
         self.kick_search_backfill(id);
     }
@@ -1079,6 +1108,7 @@ impl VaultEngine {
         let directories: HashSet<_> = walk.directories.into_iter().collect();
         let mut indexed_dirs = state.disk_dirs.lock().unwrap();
         if *indexed_dirs != directories {
+            *state.disk_dir_children.lock().unwrap() = rebuild_disk_dir_children(&directories);
             *indexed_dirs = directories;
             self.generation(id).fetch_add(1, Ordering::Relaxed);
         }
@@ -1734,8 +1764,13 @@ impl VaultEngine {
         // child folders in memory; otherwise read just this one level off-runtime.
         let dirs =
             if self.stale_after(id).is_some() && state.disk_dirs_scanned.load(Ordering::Acquire) {
-                let indexed_dirs = state.disk_dirs.lock().unwrap();
-                direct_child_dirs(&indexed_dirs, &rel)
+                state
+                    .disk_dir_children
+                    .lock()
+                    .unwrap()
+                    .get(&rel)
+                    .cloned()
+                    .unwrap_or_default()
             } else {
                 let root = PathBuf::from(v.root_path);
                 let directory = rel.clone();
@@ -1786,10 +1821,7 @@ impl VaultEngine {
             String::from_utf8(bytes).map_err(|_| Error::Invalid("note is not UTF-8".into()))?;
         // Metadata and hash describe these exact response bytes, even if an
         // external scan has not indexed them yet. Parsing uses the same limit.
-        let mut prepared = self
-            .preparation
-            .bytes(rel.clone(), raw.as_bytes(), 0)
-            .await?;
+        let (mut prepared, raw) = self.preparation.text_for_read(rel.clone(), raw).await?;
         let state = self.index_state(id);
         state.ensure(&self.store, id).await?;
         {
@@ -2073,8 +2105,71 @@ impl VaultEngine {
             rustix::fs::RenameFlags::NOREPLACE,
         )
         .map_err(|e| Error::Internal(format!("trash move: {e}")))?;
-        drop(publication);
-        self.rescan_after_mutation(id).await;
+        let is_dir = entry.kind == "dir";
+        let (removed_notes, removed_files) = {
+            let guard = state.cache.read().unwrap();
+            let mut notes = Vec::new();
+            let mut files = Vec::new();
+            if let Some(cache) = guard.as_ref() {
+                if is_dir {
+                    let prefix = format!("{rel}/");
+                    for (p, rec) in cache.records.range(prefix.clone()..) {
+                        if !p.starts_with(&prefix) {
+                            break;
+                        }
+                        if rec.kind == "note" {
+                            notes.push(p.clone());
+                        } else {
+                            files.push(p.clone());
+                        }
+                    }
+                } else if let Some(rec) = cache.records.get(&rel) {
+                    if rec.kind == "note" {
+                        notes.push(rel.clone());
+                    } else {
+                        files.push(rel.clone());
+                    }
+                }
+            }
+            (notes, files)
+        };
+        if let Err(e) = async {
+            if !removed_notes.is_empty() {
+                self.store.remove_notes_batch(id, &removed_notes).await?;
+                for p in &removed_notes {
+                    self.store.fts_remove(id, p).await;
+                }
+            }
+            if !removed_files.is_empty() {
+                self.store.remove_files_batch(id, &removed_files).await?;
+            }
+            if let Some(cache) = state.cache.write().unwrap().as_mut() {
+                for p in removed_notes.iter().chain(removed_files.iter()) {
+                    cache.remove(p);
+                }
+            }
+            if is_dir && state.disk_dirs_scanned.load(Ordering::Acquire) {
+                let prefix = format!("{rel}/");
+                let mut dirs = state.disk_dirs.lock().unwrap();
+                let before = dirs.len();
+                dirs.retain(|d| d != &rel && !d.starts_with(&prefix));
+                if dirs.len() != before {
+                    *state.disk_dir_children.lock().unwrap() = rebuild_disk_dir_children(&dirs);
+                }
+            }
+            if !removed_notes.is_empty() {
+                self.reconcile_links(id, &state).await?;
+                self.graph_generation(id).fetch_add(1, Ordering::Relaxed);
+            }
+            self.generation(id).fetch_add(1, Ordering::Relaxed);
+            Ok::<_, Error>(())
+        }
+        .await
+        {
+            tracing::warn!(vault = id, path = %rel, error = %e, "vault delta after delete failed; falling back to rescan");
+            drop(publication);
+            self.rescan_after_mutation(id).await;
+        }
         Ok(())
     }
 
@@ -2088,13 +2183,7 @@ impl VaultEngine {
             .await
             .map_err(|e| Error::Internal(format!("mkdir: {e}")))?;
         let state = self.index_state(id);
-        if state.disk_dirs_scanned.load(Ordering::Acquire) {
-            let mut indexed_dirs = state.disk_dirs.lock().unwrap();
-            for (i, _) in rel.match_indices('/') {
-                indexed_dirs.insert(rel[..i].to_string());
-            }
-            indexed_dirs.insert(rel);
-        }
+        state.record_disk_dir(&rel);
         self.generation(id).fetch_add(1, Ordering::Relaxed);
         self.kick_scan(id);
         Ok(())
@@ -2184,31 +2273,40 @@ impl VaultEngine {
         // Everything fallible that only READS the index runs before the move:
         // once the file has moved, nothing below may return early (the
         // index would keep the old path while the disk has the new one).
-        // Moved-path map (old rel → new rel).
-        let mut moved: HashMap<String, String> = HashMap::new();
-        if is_dir {
-            for (p, ..) in self.store.all_notes(id).await? {
-                if let Some(rest) = p.strip_prefix(&format!("{from_rel}/")) {
+        // Moved-path map (old rel → new rel) and pre-move resolver from warm index.
+        let (moved, ix_before) = {
+            let guard = state.cache.read().unwrap();
+            let ix = guard
+                .as_ref()
+                .ok_or_else(|| Error::Conflict("Vault index is refreshing; retry".into()))?;
+            let mut moved: HashMap<String, String> = HashMap::new();
+            if is_dir {
+                let prefix = format!("{from_rel}/");
+                for p in ix
+                    .records
+                    .keys()
+                    .skip_while(|k| k.as_str() < prefix.as_str())
+                {
+                    let Some(rest) = p.strip_prefix(&prefix) else {
+                        break;
+                    };
                     moved.insert(p.clone(), format!("{to_rel}/{rest}"));
                 }
+            } else {
+                moved.insert(from_rel.clone(), to_rel.clone());
             }
-            for p in self.store.all_file_paths(id).await? {
-                if let Some(rest) = p.strip_prefix(&format!("{from_rel}/")) {
-                    moved.insert(p.clone(), format!("{to_rel}/{rest}"));
-                }
-            }
-        } else {
-            moved.insert(from_rel.clone(), to_rel.clone());
-        }
+            (moved, ix.resolver.clone())
+        };
 
         // Sources that link to any moved path (their links need rewriting) +
         // moved notes themselves (their RELATIVE md links now start elsewhere).
-        let mut affected: HashSet<String> = HashSet::new();
-        for old in moved.keys() {
-            for src in self.store.linking_sources(id, old).await? {
-                affected.insert(src);
-            }
-        }
+        let old_keys: Vec<String> = moved.keys().cloned().collect();
+        let mut affected: HashSet<String> = self
+            .store
+            .linking_sources_batch(id, &old_keys)
+            .await?
+            .into_iter()
+            .collect();
         for (old, new) in &moved {
             if old.to_ascii_lowercase().ends_with(".md") {
                 affected.remove(old); // it moved — rewrite at its NEW path
@@ -2216,15 +2314,6 @@ impl VaultEngine {
             }
         }
 
-        // Resolution snapshot BEFORE the move (the index still holds the old
-        // paths — the scan below refreshes it), built once for every source.
-        let mut ix_before = ResolveIndex::default();
-        for (p, ..) in self.store.all_notes(id).await? {
-            ix_before.insert(p);
-        }
-        for p in self.store.all_file_paths(id).await? {
-            ix_before.insert(p);
-        }
         let moved_new_to_old: HashMap<&String, &String> =
             moved.iter().map(|(o, n)| (n, o)).collect();
         // …and AFTER it: every rewritten raw is checked against this so a
@@ -2527,8 +2616,7 @@ impl VaultEngine {
             let ix = cached
                 .as_ref()
                 .ok_or_else(|| Error::Conflict("Vault index is refreshing; retry".into()))?;
-            let key = (gen, graph_gen, ix as *const _ as usize, ix.records.len());
-            self.search_index.switcher_snapshot(id, key, ix)
+            self.search_index.switcher_snapshot(id, gen, graph_gen, ix)
         };
         let q_owned = q.to_string();
         tokio::task::spawn_blocking(move || {
@@ -2830,21 +2918,23 @@ impl VaultEngine {
         };
         // Built against `gen`: if the shape moved meanwhile, a later request
         // sees a newer generation and rebuilds — never a stale hit.
-        let mut cache = self.graph_cache.lock().unwrap();
-        let entry = cache.entry(id).or_insert_with(|| (gen, Vec::new()));
-        if entry.0 != gen {
-            *entry = (gen, Vec::new());
+        if est_bytes <= GRAPH_CACHE_MAX_BYTES_PER_VAULT {
+            let mut cache = self.graph_cache.lock().unwrap();
+            let entry = cache.entry(id).or_insert_with(|| (gen, Vec::new()));
+            if entry.0 != gen {
+                *entry = (gen, Vec::new());
+            }
+            entry.1.retain(|(k, _)| *k != key);
+            let mut used_bytes: usize = entry.1.iter().map(|(_, g)| g.est_bytes).sum();
+            while !entry.1.is_empty()
+                && (entry.1.len() >= GRAPH_CACHE_PER_VAULT
+                    || used_bytes.saturating_add(est_bytes) > GRAPH_CACHE_MAX_BYTES_PER_VAULT)
+            {
+                let (_, dropped) = entry.1.remove(0);
+                used_bytes = used_bytes.saturating_sub(dropped.est_bytes);
+            }
+            entry.1.push((key, cached.clone()));
         }
-        entry.1.retain(|(k, _)| *k != key);
-        let mut used_bytes: usize = entry.1.iter().map(|(_, g)| g.est_bytes).sum();
-        while !entry.1.is_empty()
-            && (entry.1.len() >= GRAPH_CACHE_PER_VAULT
-                || used_bytes.saturating_add(est_bytes) > GRAPH_CACHE_MAX_BYTES_PER_VAULT)
-        {
-            let (_, dropped) = entry.1.remove(0);
-            used_bytes = used_bytes.saturating_sub(dropped.est_bytes);
-        }
-        entry.1.push((key, cached.clone()));
         Ok(cached)
     }
 
@@ -3279,8 +3369,26 @@ impl VaultEngine {
     }
 }
 
-/// Direct child directory relative paths under `parent` from a vault's scanned
-/// `disk_dirs` set.
+/// Build a parent -> sorted direct-child directory map from `disk_dirs`.
+fn rebuild_disk_dir_children(dirs: &HashSet<String>) -> HashMap<String, Vec<String>> {
+    let mut children: HashMap<String, Vec<String>> = HashMap::new();
+    for d in dirs {
+        if d.is_empty() {
+            continue;
+        }
+        let parent = d.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        children
+            .entry(parent.to_string())
+            .or_default()
+            .push(d.clone());
+    }
+    for list in children.values_mut() {
+        list.sort();
+    }
+    children
+}
+
+#[allow(dead_code)]
 fn direct_child_dirs(dirs: &HashSet<String>, parent: &str) -> Vec<String> {
     if parent.is_empty() {
         dirs.iter()
@@ -3443,16 +3551,44 @@ pub(crate) fn fuzzy_score(query: &str, cand: &str) -> Option<f32> {
     Some(score - (c_len as f32) * 0.01)
 }
 
-/// Build a safe FTS5 MATCH expression: bare terms, quoted, prefix-matched.
-/// Tokens that become empty after stripping quotes (e.g. a lone `"` or `""`)
-/// are dropped so they do not emit an invalid `""*` FTS5 token.
+/// Build a safe FTS5 MATCH expression: quoted `"phrase words"` stay exact
+/// adjacent phrases in FTS5; unquoted terms become `"term"*` prefix matches.
 pub(crate) fn fts_expr(text: &str) -> String {
-    text.split_whitespace()
-        .map(|t| t.replace('"', ""))
-        .filter(|t| !t.is_empty())
-        .map(|t| format!("\"{t}\"*"))
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        if ch == '"' {
+            chars.next();
+            let mut phrase = String::new();
+            for c in chars.by_ref() {
+                if c == '"' {
+                    break;
+                }
+                phrase.push(c);
+            }
+            let cleaned: String = phrase.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !cleaned.is_empty() {
+                out.push(format!("\"{cleaned}\""));
+            }
+        } else {
+            let mut term = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() || c == '"' {
+                    break;
+                }
+                term.push(c);
+                chars.next();
+            }
+            if !term.is_empty() {
+                out.push(format!("\"{term}\"*"));
+            }
+        }
+    }
+    out.join(" ")
 }
 
 /// rustix uses signed nanoseconds on macOS, unsigned c_ulong/u32 on Linux.
@@ -3602,8 +3738,14 @@ mod asset_read_tests {
     fn fts_expr_filters_empty_quote_stripped_tokens() {
         assert_eq!(fts_expr("\""), "");
         assert_eq!(fts_expr("\"\" \"\"\""), "");
-        assert_eq!(fts_expr("alpha \" beta"), "\"alpha\"* \"beta\"*");
-        assert_eq!(fts_expr("\"hello\" \"world\""), "\"hello\"* \"world\"*");
+        // Unquoted terms are prefix matches; a quoted run stays an exact phrase
+        // (an unterminated quote runs to the end of the text).
+        assert_eq!(fts_expr("alpha \" beta"), "\"alpha\"* \"beta\"");
+        assert_eq!(fts_expr("\"hello\" \"world\""), "\"hello\" \"world\"");
+        assert_eq!(
+            fts_expr("deploy \"rollback  plan\" now"),
+            "\"deploy\"* \"rollback plan\" \"now\"*"
+        );
     }
 
     #[test]
@@ -3785,6 +3927,36 @@ fn parse_bool_predicate(val: &str) -> Option<bool> {
     }
 }
 
+/// Split a search query into tokens, keeping double-quoted phrases (`"a b"`)
+/// and quoted predicate values (`path:"Team Docs/"`) intact as single tokens.
+fn tokenize_search_query(query: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    for ch in query.chars() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            cur.push(ch);
+        } else if ch.is_whitespace() && !in_quotes {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn strip_outer_quotes(val: &str) -> &str {
+    val.strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or_else(|| val.trim_matches('"'))
+}
+
 fn parse_search_query(
     query: &str,
     mut tag: Option<String>,
@@ -3796,8 +3968,9 @@ fn parse_search_query(
     let mut orphan = None;
     let mut links_to = None;
     let mut terms: Vec<String> = Vec::new();
-    for tok in query.split_whitespace() {
-        if let Some((key, val)) = tok.split_once(':') {
+    for tok in tokenize_search_query(query) {
+        if let Some((key, raw_val)) = tok.split_once(':') {
+            let val = strip_outer_quotes(raw_val);
             match key.to_ascii_lowercase().as_str() {
                 "tag" if !val.is_empty() => {
                     tag = Some(val.trim_start_matches('#').to_string());
@@ -3828,13 +4001,13 @@ fn parse_search_query(
                     }
                 }
                 "links-to" | "links_to" if !val.is_empty() => {
-                    links_to = Some(val.trim_matches('"').to_string());
+                    links_to = Some(val.to_string());
                     continue;
                 }
                 _ => {}
             }
         }
-        terms.push(tok.to_string());
+        terms.push(tok);
     }
     ParsedSearchQuery {
         tag,

@@ -354,9 +354,13 @@ impl ContainersService {
 
     /// Gracefully stop every Otto-managed Kiri daemon owned by this service.
     /// Invoked during `ottod` teardown so child daemons are never orphaned.
+    /// Bounds wait on the per-`data_dir` runtime lock so teardown cannot hang
+    /// behind an in-flight download or codesign step.
     pub async fn shutdown(&self) {
         let lock = self.runtime_lock_for(&self.config.data_dir);
-        let _guard = lock.lock().await;
+        let _guard = tokio::time::timeout(Duration::from_secs(5), lock.lock())
+            .await
+            .ok();
         shutdown_all_managed(&self.managed).await;
         self.invalidate_cache().await;
     }

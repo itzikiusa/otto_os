@@ -3,6 +3,7 @@
 //! HTTP requests target a fixture listener that the production guard must deny.
 use super::super::chrome::LaunchSpec;
 use super::super::hooks::NoopHooks;
+use super::super::process::ProcessKey;
 use super::super::proxy::GuardProxy;
 use super::super::types::{ChromeBuild, DownloadPolicy};
 use super::*;
@@ -49,6 +50,7 @@ async fn real_chromium_resource_bursts_keep_navigation_and_frames_live() {
         },
         DownloadPolicy::Block,
         data.path().join("downloads"),
+        tokio::sync::watch::channel(false).1,
     )
     .await
     .unwrap();

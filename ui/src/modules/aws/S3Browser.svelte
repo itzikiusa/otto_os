@@ -15,7 +15,7 @@
   import { onDestroy, untrack } from 'svelte';
   import { aws } from '../../lib/stores/aws.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
-  import { awsApi, awsDownloadBlob, awsS3Upload, isLoginRequired, saveBlob } from '../../lib/api/aws';
+  import { awsApi, awsS3Upload, isLoginRequired, saveBlob } from '../../lib/api/aws';
   import { api, ApiError, isAbortError } from '../../lib/api/client';
   import { confirmer } from '../../lib/confirm.svelte';
   import { confirmProd } from '../../lib/confirmProd';
@@ -25,6 +25,7 @@
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { copyTextOrThrow } from '../../lib/clipboard';
+  import { openExternal } from '../../lib/external';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
@@ -33,9 +34,16 @@
   import FolderPicker from '../../lib/components/FolderPicker.svelte';
   import { TableWindow } from '../../lib/tableWindow.svelte';
   import ViewToolbar from './ViewToolbar.svelte';
-  import { fmtAgo, fmtBytes, fmtDate, splitBucketSegment, awsErrorText, mergeS3Head } from './util';
+  import { fmtAgo, fmtBytes, fmtDate, parseS3Route, s3Route, awsErrorText, mergeS3Head } from './util';
   import { awsLoadText } from './loadText';
-  import type { AwsAccount, S3Object, S3PreviewResp } from '../../lib/api/types';
+  import {
+    BLOB_DOWNLOAD_CAP,
+    buildS3BaseIndex,
+    downloadS3BlobCapped,
+    mergeS3SearchRows,
+    s3Leaf,
+  } from './s3Model';
+  import type { AwsAccount, S3Bucket, S3Object, S3PreviewResp } from '../../lib/api/types';
 
   interface Props {
     account: AwsAccount;
@@ -43,10 +51,12 @@
   }
   let { account, onsignin }: Props = $props();
 
-  // Route-driven bucket + prefix.
-  const routeSeg = $derived(router.parts[3]);
-  const bucket = $derived(splitBucketSegment(routeSeg)[0]);
-  const prefix = $derived(splitBucketSegment(routeSeg)[1]);
+  // Route-driven bucket + prefix (supports dedicated prefix segment + legacy ?prefix=).
+  const routeTarget = $derived.by(() =>
+    parseS3Route(router.parts, typeof window !== 'undefined' ? window.location.hash : undefined),
+  );
+  const bucket = $derived(routeTarget[0]);
+  const prefix = $derived(routeTarget[1]);
   $effect(() => { if (bucket) void resourceAccess.load('aws_account', account.id, `bucket:${bucket}`); });
   const canRead = $derived(resourceAccess.can('aws_account', account.id, 's3_read', 'aws_s3', 'view', `bucket:${bucket}`));
   const canWrite = $derived(resourceAccess.can('aws_account', account.id, 's3_write', 'aws_s3', 'edit', `bucket:${bucket}`));
@@ -58,31 +68,67 @@
   const isProd = $derived(account.environment === 'prod');
 
   function goTo(b: string, p: string): void {
-    const seg = p ? `${encodeURIComponent(b)}?prefix=${encodeURIComponent(p)}` : encodeURIComponent(b);
-    router.go(`aws/${account.id}/s3/${seg}`);
+    router.go(s3Route(account.id, b, p));
   }
 
-  // ── buckets ──
-  const buckets = $derived(aws.s3Buckets[account.id] ?? null);
+  // ── buckets (paged + windowed) ──
+  let pagedBuckets = $state.raw<S3Bucket[] | null>(null);
+  let bucketsNextToken = $state<string | null>(null);
+  let bucketsMoreError = $state('');
+  const buckets = $derived(pagedBuckets ?? aws.s3Buckets[account.id] ?? null);
   let bucketsLoading = $state(false);
   let bucketsError = $state('');
   let bucketFilter = $state('');
   let auto = $state(false);
+  let bucketsReq = 0;
   const bucketsShown = $derived.by(() => {
     const q = bucketFilter.trim().toLowerCase();
     const list = buckets ?? [];
     return q ? list.filter((b) => b.name.toLowerCase().includes(q)) : list;
   });
+  const btw = new TableWindow();
+  let bucketWrap = $state<HTMLDivElement | null>(null);
+  const bwin = $derived(btw.range(bucketsShown.length));
+  const bucketsWindow = $derived(bucketsShown.slice(bwin.start, bwin.end));
+  $effect(() => { void bucketsWindow; btw.measure(bucketWrap); });
+  $effect(() => { void bucketFilter; btw.reset(bucketWrap); });
+  // Revoked access drops the paged copy too (it would otherwise outlive the cleared cache).
+  $effect(() => {
+    void aws.accessRevision;
+    untrack(() => {
+      bucketsReq++;
+      pagedBuckets = null;
+      bucketsNextToken = null;
+      bucketsLoading = false;
+    });
+  });
 
-  async function loadBuckets(): Promise<void> {
+  async function loadBuckets(more = false): Promise<void> {
+    const req = ++bucketsReq;
+    const acctId = account.id;
+    // Access revocation bumps the revision: an in-flight page that lands after
+    // it must neither repopulate the (just-cleared) cache nor the local list.
+    const revision = aws.accessRevision;
     bucketsLoading = true;
     try {
-      await aws.loadS3Buckets(account.id);
+      const qs = new URLSearchParams({ max: '200' });
+      if (more && bucketsNextToken) qs.set('token', bucketsNextToken);
+      const r = await api.get<{ buckets: S3Bucket[]; next_token?: string | null }>(
+        `/aws/accounts/${encodeURIComponent(acctId)}/s3/buckets?${qs}`,
+      );
+      if (req !== bucketsReq || account.id !== acctId || revision !== aws.accessRevision) return;
+      const merged = more ? (buckets ?? []).concat(r.buckets) : r.buckets;
+      pagedBuckets = merged;
+      aws.s3Buckets = { ...aws.s3Buckets, [acctId]: merged };
+      bucketsNextToken = r.next_token ?? null;
       bucketsError = '';
+      bucketsMoreError = '';
     } catch (e) {
-      bucketsError = awsLoadText(e);
+      if (req !== bucketsReq || account.id !== acctId || revision !== aws.accessRevision) return;
+      if (more) bucketsMoreError = awsLoadText(e);
+      else bucketsError = awsLoadText(e);
     } finally {
-      bucketsLoading = false;
+      if (req === bucketsReq) bucketsLoading = false;
     }
   }
 
@@ -96,39 +142,9 @@
   let pagesLoaded = 0;
   let objLoading = $state(false);
   let objError = $state('');
+  let moreError = $state('');
   let objectRequest = 0;
   let objFilter = $state('');
-  const scopeKey = $derived(`${account.id}/${bucket}/${prefix}`);
-  // Split row-building (data-driven) from substring filtering (keystroke-driven)
-  // so typing in the filter box never re-deduplicates 100k objects.
-  const allRows = $derived.by(() => {
-    // Server prefix-search hits for the current filter join the loaded rows.
-    const s = search && search.scope === scopeKey && search.q === objFilter.trim() ? search : null;
-    const seen = new Set<string>();
-    const allPrefixes = s ? prefixes.concat(s.prefixes) : prefixes;
-    const allObjects = s ? objects.concat(s.objects) : objects;
-    const folders = allPrefixes
-      .filter((p) => !seen.has(p) && (seen.add(p), true))
-      .map((p) => ({ kind: 'folder' as const, name: leaf(p), lower: leaf(p).toLowerCase(), key: p }));
-    const files = allObjects
-      .filter((o) => o.key !== prefix) // the "directory marker" object itself
-      .filter((o) => !seen.has(o.key) && (seen.add(o.key), true))
-      .map((o) => {
-        const name = leaf(o.key);
-        return { kind: 'file' as const, name, lower: name.toLowerCase(), key: o.key, obj: o };
-      });
-    return [...folders, ...files];
-  });
-  const rowsShown = $derived.by(() => {
-    const q = objFilter.trim().toLowerCase();
-    return q ? allRows.filter((r) => r.lower.includes(q)) : allRows;
-  });
-
-  // ── server-side search (A-2) ──
-  // The filter above only sees loaded pages. When more pages exist, the
-  // bucket itself is searched by key prefix (`prefix + q`, case-sensitive —
-  // S3 has no substring search): automatically 400 ms after typing (unless
-  // the query has a `*`), or via the explicit "Search the bucket" row.
   let search = $state<{
     scope: string;
     q: string;
@@ -139,6 +155,25 @@
     error: string;
   } | null>(null);
   let searchCtrl: AbortController | null = null;
+  const scopeKey = $derived(`${account.id}/${bucket}/${prefix}`);
+  // Memoize base row index by loaded page data only; never rebuilds on filter keystrokes.
+  const baseIndex = $derived(buildS3BaseIndex(prefixes, objects, prefix));
+  const activeSearch = $derived(
+    search && search.scope === scopeKey && search.q === objFilter.trim() ? search : null,
+  );
+  const allRows = $derived(
+    activeSearch ? mergeS3SearchRows(baseIndex, activeSearch.prefixes, activeSearch.objects, prefix) : baseIndex.rows,
+  );
+  const rowsShown = $derived.by(() => {
+    const q = objFilter.trim().toLowerCase();
+    return q ? allRows.filter((r) => r.lower.includes(q)) : allRows;
+  });
+
+  // ── server-side search (A-2) ──
+  // The filter above only sees loaded pages. When more pages exist, the
+  // bucket itself is searched by key prefix (`prefix + q`, case-sensitive —
+  // S3 has no substring search): automatically 400 ms after typing (unless
+  // the query has a `*`), or via the explicit "Search the bucket" row.
 
   async function runSearch(q: string, more = false): Promise<void> {
     if (!bucket || !q) return;
@@ -211,10 +246,7 @@
     ),
   );
 
-  function leaf(key: string): string {
-    const trimmed = key.endsWith('/') ? key.slice(0, -1) : key;
-    return trimmed.slice(trimmed.lastIndexOf('/') + 1) || key;
-  }
+  const leaf = s3Leaf;
 
   async function loadObjects(more = false, keepScroll = false): Promise<void> {
     if (!bucket) return;
@@ -223,6 +255,7 @@
     const pfx = prefix;
     const sc = `${acctId}/${bkt}/${pfx}`;
     objLoading = true;
+    if (more) moreError = '';
     const request = ++objectRequest;
     try {
       const r = await awsApi.s3Objects(acctId, bkt, pfx, more ? nextToken : undefined);
@@ -233,9 +266,11 @@
       if (!more && !keepScroll) tw.reset(objWrap);
       nextToken = r.is_truncated ? (r.next_token ?? null) : null;
       objError = '';
+      moreError = '';
     } catch (e) {
       if (request !== objectRequest || scopeKey !== sc) return;
-      objError = awsLoadText(e);
+      if (more) moreError = awsLoadText(e);
+      else objError = awsLoadText(e);
     } finally {
       if (request === objectRequest) objLoading = false;
     }
@@ -265,9 +300,11 @@
         pagesLoaded = 1;
       }
       objError = '';
+      moreError = '';
     } catch (e) {
       if (request !== objectRequest || scopeKey !== sc) return;
-      objError = awsLoadText(e);
+      if (objects.length > 0 || prefixes.length > 0) moreError = awsLoadText(e);
+      else objError = awsLoadText(e);
     } finally {
       if (request === objectRequest) objLoading = false;
     }
@@ -289,6 +326,7 @@
       nextToken = null;
       pagesLoaded = 0;
       objError = '';
+      moreError = '';
       writeDenied = '';
       deleteDenied = '';
       preview = null;
@@ -339,10 +377,10 @@
   }
 
   // ── download ──
-  // Objects over BIG_DOWNLOAD go daemon-side straight to a local folder (the
-  // in-webview path holds every chunk plus a Blob — up to 2× the object in
-  // WKWebView memory); smaller ones stream into a Blob as before.
-  const BIG_DOWNLOAD = 100 * 1024 * 1024;
+  // Objects over BLOB_DOWNLOAD_CAP never buffer into WKWebView JS memory:
+  // root Edit users stream daemon-side to a chosen folder; View-only / remote
+  // users stream straight through the desktop/browser download manager via a
+  // short-lived presigned link. Smaller objects use a capped Blob stream.
   const DL_DIR_KEY = 'otto_s3_download_dir';
   let dl = $state<{ key: string; received: number; total: number | null; ctrl: AbortController; job?: string } | null>(null);
   let pickDirFor = $state<S3Object | null>(null);
@@ -401,21 +439,33 @@
       toasts.warn('A download is already running', leaf(dl.key));
       return;
     }
-    // Download-to writes a file on the daemon host, so it needs aws_s3:Edit
-    // (r3-10-01). A View-only user keeps the streamed browser download.
-    if (o.size > BIG_DOWNLOAD && auth.can('aws_s3', 'edit')) {
-      pickDirFor = o;
+    if (o.size > BLOB_DOWNLOAD_CAP) {
+      if (auth.can('aws_s3', 'edit') && auth.isRoot) {
+        pickDirFor = o;
+        return;
+      }
+      // View-only or non-root: never buffer up to 2 GiB in WKWebView RAM.
+      // Hand a short-lived presigned URL (View-authorized + audited) to the
+      // system browser: an <a download> to that cross-origin URL ignores
+      // `download` and navigates the webview away from the app instead.
+      try {
+        const r = await awsApi.s3Presign(account.id, bucket, o.key, 300);
+        await openExternal(r.url);
+        toasts.success('Download opened in your browser', `${leaf(o.key)} (${fmtBytes(o.size)})`);
+      } catch (e) {
+        toastError('Couldn’t start large download', e);
+      }
       return;
     }
     const ctrl = new AbortController();
     dl = { key: o.key, received: 0, total: o.size || null, ctrl };
-    // Progress lands once per frame, not per 64 KiB chunk (~32k state writes
-    // for a 2 GiB object).
+    // Progress lands once per frame, not per 64 KiB chunk.
     let pending: { received: number; total: number | null } | null = null;
     let raf = 0;
     try {
-      const { blob, filename } = await awsDownloadBlob(
+      const { blob, filename } = await downloadS3BlobCapped(
         awsApi.s3DownloadPath(account.id, bucket, o.key),
+        BLOB_DOWNLOAD_CAP,
         (received, total) => {
           pending = { received, total };
           if (raf) return;
@@ -649,18 +699,26 @@
   {:else if bucketsError}
     <LoadState what="buckets" error={awsErrorText(bucketsError)} empty onretry={() => void loadBuckets()}>{#snippet errorActions()}{#if loginNeeded}<button class="btn primary" onclick={onsignin}><Icon name="key" size={12} /> Sign in</button>{/if}{/snippet}</LoadState>
   {:else if bucketsShown.length === 0}
-    <EmptyState icon="archive" title={bucketFilter ? 'No matching buckets' : 'No buckets'} body={bucketFilter ? '' : 'This account has no S3 buckets (or s3:ListAllMyBuckets is denied).'} />
+    <EmptyState
+      icon="archive"
+      title={bucketFilter ? 'No matching buckets' : 'No buckets'}
+      body={bucketsNextToken ? 'None in the loaded buckets — more exist.' : bucketFilter ? '' : 'This account has no S3 buckets (or s3:ListAllMyBuckets is denied).'}
+      actionLabel={bucketsNextToken ? (bucketsLoading ? 'Loading more buckets…' : 'Load more buckets') : undefined}
+      onaction={bucketsNextToken ? () => void loadBuckets(true) : undefined}
+      actionKind="secondary"
+    />
   {:else}
-    <div class="tbl-wrap">
+    <div class="tbl-wrap" bind:this={bucketWrap} bind:clientHeight={btw.viewH} onscroll={btw.onscroll}>
       <table class="tbl">
         <thead><tr><th>Bucket</th><th class="hide-sm">Region</th><th class="hide-sm">Created</th></tr></thead>
         <tbody>
-          {#each bucketsShown as b (b.name)}
+          {#if bwin.top}<tr class="tw-spacer" aria-hidden="true"><td colspan="3" style="height:{bwin.top}px"></td></tr>{/if}
+          {#each bucketsWindow as b (b.name)}
             <tr use:rowMenuKeys
               class="trow"
               tabindex="0"
               onclick={() => goTo(b.name, '')}
-              onkeydown={(e) => { if (e.key === 'Enter') goTo(b.name, ''); }}
+              onkeydown={(e) => { if (e.target === e.currentTarget && e.key === 'Enter') { e.preventDefault(); goTo(b.name, ''); } }}
               oncontextmenu={(e) => ctxMenu.show(e, [
                 { label: 'Open', icon: 'folder', action: () => goTo(b.name, '') },
                 { label: 'Copy S3 URI', icon: 'copy', action: () => void copy(`s3://${b.name}/`, 'S3 URI') },
@@ -671,8 +729,18 @@
               <td class="dim hide-sm" title={fmtDate(b.creation_date)}>{fmtAgo(b.creation_date)}</td>
             </tr>
           {/each}
+          {#if bwin.bottom}<tr class="tw-spacer" aria-hidden="true"><td colspan="3" style="height:{bwin.bottom}px"></td></tr>{/if}
         </tbody>
       </table>
+      {#if bucketsMoreError}
+        <div class="more-row">
+          <LoadState variant="compact" what="more buckets" error={awsErrorText(bucketsMoreError)} empty={false} onretry={() => void loadBuckets(true)} />
+        </div>
+      {:else if bucketsNextToken}
+        <div class="more-row">
+          <button class="btn" onclick={() => void loadBuckets(true)} disabled={bucketsLoading}>{bucketsLoading ? 'Loading more buckets…' : 'Load more buckets'}</button>
+        </div>
+      {/if}
     </div>
   {/if}
 {:else}
@@ -740,7 +808,14 @@
           {/if}
         </div>
       {:else if rowsShown.length === 0}
-        <EmptyState icon="folder" title="Empty" body={objFilter ? 'Nothing matches the filter.' : canWrite ? 'No objects under this prefix. Drop files here or use Upload.' : 'No objects under this prefix.'} />
+        <EmptyState
+          icon="folder"
+          title="Empty"
+          body={nextToken ? 'Nothing in the loaded page — more objects exist.' : objFilter ? 'Nothing matches the filter.' : canWrite ? 'No objects under this prefix. Drop files here or use Upload.' : 'No objects under this prefix.'}
+          actionLabel={nextToken ? (objLoading ? 'Loading more objects…' : 'Load more') : undefined}
+          onaction={nextToken ? () => void loadObjects(true) : undefined}
+          actionKind="secondary"
+        />
       {:else}
         {#if objFilter.trim() && (nextToken || search)}
           <div class="s3-search-row">
@@ -767,7 +842,7 @@
                 class:sel={selKey === r.key}
                 tabindex="0"
                 onclick={() => (r.kind === 'folder' ? goTo(bucket, r.key) : void openPreview(r.obj))}
-                onkeydown={(e) => { if (e.key === 'Enter') r.kind === 'folder' ? goTo(bucket, r.key) : void openPreview(r.obj); }}
+                onkeydown={(e) => { if (e.target === e.currentTarget && e.key === 'Enter') { e.preventDefault(); if (r.kind === 'folder') goTo(bucket, r.key); else void openPreview(r.obj); } }}
                 oncontextmenu={(e) => rowMenu(e, r)}
               >
                 <td class="name" title={r.key}>
@@ -790,7 +865,11 @@
             {#if win.bottom}<tr class="tw-spacer" aria-hidden="true"><td colspan="5" style="height:{win.bottom}px"></td></tr>{/if}
           </tbody>
         </table>
-        {#if nextToken}
+        {#if moreError}
+          <div class="more-row">
+            <LoadState variant="compact" what="more objects" error={awsErrorText(moreError)} empty={false} onretry={() => void (nextToken ? loadObjects(true) : refreshObjects())} />
+          </div>
+        {:else if nextToken}
           <div class="more-row">
             <button class="btn" onclick={() => void loadObjects(true)} disabled={objLoading}>{objLoading ? 'Loading more objects…' : 'Load more'}</button>
           </div>

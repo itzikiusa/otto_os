@@ -89,9 +89,34 @@
   const hasLoader = $derived(box.kind in BODY_LOADERS);
   let loadFailed = $state<string | null>(null);
   let loadAttempt = $state(0);
+  let el = $state<HTMLElement | null>(null);
+  let inView = $state(typeof IntersectionObserver === 'undefined');
+  let bodyActivated = $state(false);
+  $effect(() => {
+    const node = el;
+    if (!node || typeof IntersectionObserver === 'undefined') {
+      inView = true;
+      return;
+    }
+    const io = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          inView = entry.isIntersecting;
+        }
+      },
+      { rootMargin: '120px' },
+    );
+    io.observe(node);
+    return () => io.disconnect();
+  });
+  const effectiveActive = $derived(active && (zoomed || inView));
+  $effect(() => {
+    if (effectiveActive) bodyActivated = true;
+  });
   $effect(() => {
     const kind = box.kind;
     void loadAttempt;
+    if (!bodyActivated && !effectiveActive) return;
     if (bodies.has(kind)) return;
     let live = true;
     loadFailed = null;
@@ -112,7 +137,6 @@
   // Pointer-capture drag on the corner handle. The column width is measured
   // from the tile’s own box (cols = current span) so no grid metrics need to
   // be threaded down; rows are the fixed ROW_PX unit.
-  let el = $state<HTMLElement | null>(null);
   let resizing = $state(false);
   let stopResize: (() => void) | null = null;
   let dragging = false;
@@ -298,8 +322,8 @@
     <button class="icon-btn" onclick={menu} title="{def.label} widget options" aria-label="{def.label} widget options" aria-haspopup="menu"><Icon name="more" size={14} /></button>
   </header>
   <div class="hb-body">
-    {#if Body}
-      <Body {box} {viewId} {zoomed} {tick} {active} />
+    {#if Body && bodyActivated}
+      <Body {box} {viewId} {zoomed} {tick} active={effectiveActive} />
     {:else if loadFailed}
       <LoadState what="this widget" variant="compact" error={loadFailed} empty={true} onretry={retryLoad} />
     {:else if hasLoader}

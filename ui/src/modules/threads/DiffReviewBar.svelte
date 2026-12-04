@@ -4,6 +4,7 @@
   // the daemon took it), Add to message (the notes in the draft, to add a
   // sentence first) in ⋯-less form as the quiet second action, Clear, and
   // every note (any file) one tap away.
+  import { confirmer } from '../../lib/confirm.svelte';
   import { plural } from '../../lib/plural';
   import { toasts } from '../../lib/toast.svelte';
   import DiffNoteCard from './DiffNoteCard.svelte';
@@ -25,10 +26,21 @@
   let open = $state(false);
   const drafts = $derived(notes.filter((n) => n.state === 'draft').length);
 
-  function handleClear(): void {
+  async function handleClear(): Promise<void> {
     const snapshot = notes.map((n) => ({ ...n }));
+    if (snapshot.length === 0) return;
+    const sent = snapshot.length - drafts;
+    const detail = sent > 0
+      ? `This clears ${plural(snapshot.length, 'review note')} (${drafts} draft, ${sent} sent) from this thread.`
+      : `This clears ${plural(snapshot.length, 'draft review note')} from this thread.`;
+    const ok = await confirmer.ask(detail, {
+      title: `Clear ${plural(snapshot.length, 'review note')}?`,
+      confirmLabel: 'Clear',
+      danger: true,
+    });
+    if (!ok) return;
     onclear();
-    if (snapshot.length > 0 && onrestore) {
+    if (onrestore) {
       toasts.push('info', `Cleared ${plural(snapshot.length, 'review note')}`, undefined, 7000, {
         action: { label: 'Undo', run: () => onrestore(snapshot) },
       });
@@ -44,7 +56,7 @@
         <span class="drb-count">{drafts ? plural(drafts, 'note') : `${plural(notes.length, 'note')} sent`}</span>
       </button>
       <span class="drb-grow"></span>
-      <button type="button" class="btn small ghost" data-testid="diff-review-clear" onclick={handleClear}>Clear</button>
+      <button type="button" class="btn small ghost" data-testid="diff-review-clear" onclick={() => void handleClear()}>Clear</button>
       {#if ondraft}<button type="button" class="btn small ghost" data-testid="diff-review-draft" disabled={!drafts || sending} title="Put the notes in this thread’s message, to add a sentence before sending" onclick={ondraft}>Add to message</button>{/if}
       <button type="button" class="btn small primary" data-testid="diff-review-send" disabled={!drafts || sending} title="Send the notes to this thread’s agent now (queued while it works)" onclick={onsend}>{sending ? 'Sending…' : 'Send to agent'}</button>
     </div>

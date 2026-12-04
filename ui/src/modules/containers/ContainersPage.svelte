@@ -395,6 +395,7 @@
             {#snippet list()}
               <ContainersList
                 containers={ctrl.containers}
+                truncated={ctrl.containersTruncated}
                 selectedId={ctrl.selectedId}
                 busyIds={ctrl.busyIds}
                 busyStacks={ctrl.busyStacks}
@@ -432,13 +433,18 @@
             variant="panel"
             props={{
               images: ctrl.images,
+              usageUnknown: ctrl.imagesUsageUnknown,
               loading: ctrl.imagesLoading,
               error: ctrl.imagesError,
               pulling: ctrl.pulling,
+              pullJob: ctrl.pullJob,
               contextKey: ctrl.activeContextKey,
               contextLabel: ctrl.activeContextLabel,
               onrefresh: () => void ctrl.loadImages(),
               onpull: () => void ctrl.pullImagePrompt(),
+              oncancelpull: () => ctrl.cancelImagePull(),
+              onretrypull: (ref: string) => void ctrl.startImagePull(ref),
+              ondismisspull: () => ctrl.dismissImagePull(),
               onrunimage: (ref: string) => openRunModal(ref),
             }}
           />

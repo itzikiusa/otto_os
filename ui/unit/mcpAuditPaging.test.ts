@@ -68,3 +68,13 @@ test('a filter change during Load more does not leave Load more stuck', async ()
   assert.equal(s.loadingMore, false, 'Load more is usable again');
   assert.ok(!s.rows.some((r: { id: number }) => r.id === 99), 'the stale page is dropped');
 });
+
+test('approvalTriageAction ignores key repeats and unrelated queue controls when activeCardId is provided', async () => {
+  const { approvalTriageAction } = await import('../src/modules/mcp/approvalKeys.ts');
+  const pending = ['p1', 'p2'];
+  assert.equal(approvalTriageAction({ key: 'a', repeat: true }, pending, 'p1', { activeCardId: 'p1' }), null);
+  assert.equal(approvalTriageAction({ key: 'd', repeat: true }, pending, 'p1', { activeCardId: 'p1' }), null);
+  assert.equal(approvalTriageAction({ key: 'a' }, pending, 'p1', { activeCardId: null }), null);
+  assert.equal(approvalTriageAction({ key: 'd' }, pending, 'p1', { activeCardId: 'decided-1' }), null);
+  assert.deepEqual(approvalTriageAction({ key: 'a' }, pending, 'p1', { activeCardId: 'p2' }), { kind: 'approve', id: 'p2' });
+});

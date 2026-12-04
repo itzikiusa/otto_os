@@ -336,9 +336,47 @@ struct CatFileBatchWorker {
     last_used: Instant,
 }
 
-fn cat_file_pool() -> &'static Mutex<HashMap<PathBuf, CatFileBatchWorker>> {
-    static POOL: OnceLock<Mutex<HashMap<PathBuf, CatFileBatchWorker>>> = OnceLock::new();
-    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+struct CatFilePool {
+    workers: HashMap<PathBuf, CatFileBatchWorker>,
+    reaper_running: bool,
+}
+
+fn cat_file_pool() -> &'static Mutex<CatFilePool> {
+    static POOL: OnceLock<Mutex<CatFilePool>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(CatFilePool::default()))
+}
+
+fn cache_cat_file_worker(key: PathBuf, mut worker: CatFileBatchWorker) {
+    worker.last_used = Instant::now();
+    let mut pool = cat_file_pool().lock().unwrap_or_else(|e| e.into_inner());
+    let workers = &mut pool.workers;
+    if workers.len() >= CAT_FILE_POOL_CAP && !workers.contains_key(&key) {
+        if let Some(oldest) = workers
+            .iter()
+            .min_by_key(|(_, w)| w.last_used)
+            .map(|(k, _)| k.clone())
+        {
+            workers.remove(&oldest);
+        }
+    }
+    workers.insert(key, worker);
+    if pool.reaper_running {
+        return;
+    }
+    pool.reaper_running = true;
+    tokio::spawn(async {
+        loop {
+            tokio::time::sleep(CAT_FILE_IDLE_TTL / 2).await;
+            let mut pool = cat_file_pool().lock().unwrap_or_else(|e| e.into_inner());
+            pool.workers
+                .retain(|_, worker| worker.last_used.elapsed() < CAT_FILE_IDLE_TTL);
+            if pool.workers.is_empty() {
+                pool.reaper_running = false;
+                break;
+            }
+        }
+    });
 }
 
 fn spawn_cat_file_batch(toplevel: &Path) -> std::io::Result<CatFileBatchWorker> {
@@ -497,8 +535,9 @@ async fn read_head_blob(toplevel: &Path, rel_path: &str) -> Result<Option<HeadBl
 
     let cached_worker = {
         let mut pool = cat_file_pool().lock().unwrap_or_else(|e| e.into_inner());
-        pool.retain(|_, w| w.last_used.elapsed() < CAT_FILE_IDLE_TTL);
-        pool.remove(&repo_key)
+        pool.workers
+            .retain(|_, w| w.last_used.elapsed() < CAT_FILE_IDLE_TTL);
+        pool.workers.remove(&repo_key)
     };
 
     let (mut worker, was_reused) = match cached_worker {
@@ -530,35 +569,13 @@ async fn read_head_blob(toplevel: &Path, rel_path: &str) -> Result<Option<HeadBl
     match outcome {
         Ok(BatchOutcome::Blob { data, keep }) => {
             if keep {
-                worker.last_used = Instant::now();
-                let mut pool = cat_file_pool().lock().unwrap_or_else(|e| e.into_inner());
-                if pool.len() >= CAT_FILE_POOL_CAP && !pool.contains_key(&repo_key) {
-                    if let Some(oldest) = pool
-                        .iter()
-                        .min_by_key(|(_, w)| w.last_used)
-                        .map(|(k, _)| k.clone())
-                    {
-                        pool.remove(&oldest);
-                    }
-                }
-                pool.insert(repo_key, worker);
+                cache_cat_file_worker(repo_key, worker);
             }
             Ok(Some(data))
         }
         Ok(BatchOutcome::Missing { keep }) => {
             if keep {
-                worker.last_used = Instant::now();
-                let mut pool = cat_file_pool().lock().unwrap_or_else(|e| e.into_inner());
-                if pool.len() >= CAT_FILE_POOL_CAP && !pool.contains_key(&repo_key) {
-                    if let Some(oldest) = pool
-                        .iter()
-                        .min_by_key(|(_, w)| w.last_used)
-                        .map(|(k, _)| k.clone())
-                    {
-                        pool.remove(&oldest);
-                    }
-                }
-                pool.insert(repo_key, worker);
+                cache_cat_file_worker(repo_key, worker);
             }
             Ok(None)
         }

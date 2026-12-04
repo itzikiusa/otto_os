@@ -20,17 +20,19 @@ pub(super) const FINISHED_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// How often the janitor expires parked outcomes nobody came back for.
 const FINISHED_SWEEP_EVERY: Duration = Duration::from_secs(60);
 
-/// Estimated resident size of a parked outcome (JSON-size estimate of every
-/// cell, across `more_results` too).
-pub(super) fn outcome_bytes(outcome: &std::result::Result<QueryResult, String>) -> usize {
-    fn result_bytes(r: &QueryResult) -> usize {
-        let rows: usize = r
-            .rows
-            .iter()
-            .map(|row| 16 + row.iter().map(crate::types::approx_json_len).sum::<usize>())
-            .sum();
-        256 + r.columns.len() * 64 + rows + r.more_results.iter().map(result_bytes).sum::<usize>()
-    }
+/// Estimated resident size of a query result (JSON-size estimate of every cell,
+/// across `more_results` too).
+pub(super) fn result_bytes(r: &QueryResult) -> usize {
+    let rows: usize = r
+        .rows
+        .iter()
+        .map(|row| 16 + row.iter().map(crate::types::approx_json_len).sum::<usize>())
+        .sum();
+    256 + r.columns.len() * 64 + rows + r.more_results.iter().map(result_bytes).sum::<usize>()
+}
+
+/// Estimated resident size of a parked outcome.
+pub(super) fn outcome_bytes(outcome: &std::result::Result<Arc<QueryResult>, String>) -> usize {
     match outcome {
         Ok(r) => result_bytes(r),
         Err(e) => 64 + e.len(),
@@ -42,7 +44,7 @@ pub(super) fn outcome_bytes(outcome: &std::result::Result<QueryResult, String>) 
 /// client can re-attach by `query_id` and still see the result.
 pub(super) struct FinishedQuery {
     pub(super) conn_id: Id,
-    pub(super) outcome: std::result::Result<QueryResult, String>,
+    pub(super) outcome: std::result::Result<Arc<QueryResult>, String>,
     pub(super) at: Instant,
     pub(super) bytes: usize,
 }
@@ -65,13 +67,13 @@ impl FinishedStore {
         &mut self,
         query_id: String,
         conn_id: Id,
-        outcome: std::result::Result<QueryResult, String>,
+        outcome: std::result::Result<Arc<QueryResult>, String>,
         now: Instant,
     ) {
         self.prune(now);
         let bytes = outcome_bytes(&outcome);
         if let Some(old) = self.map.remove(&query_id) {
-            self.total -= old.bytes;
+            self.total = self.total.saturating_sub(old.bytes);
         }
         while !self.map.is_empty()
             && (self.map.len() >= FINISHED_MAX || self.total + bytes > FINISHED_MAX_BYTES)
@@ -85,10 +87,10 @@ impl FinishedStore {
                 break;
             };
             if let Some(f) = self.map.remove(&oldest) {
-                self.total -= f.bytes;
+                self.total = self.total.saturating_sub(f.bytes);
             }
         }
-        self.total += bytes;
+        self.total = self.total.saturating_add(bytes);
         self.map.insert(
             query_id,
             FinishedQuery {
@@ -101,15 +103,15 @@ impl FinishedStore {
     }
 
     pub(super) fn prune(&mut self, now: Instant) {
-        let mut freed = 0;
+        let mut freed = 0usize;
         self.map.retain(|_, f| {
             let keep = now.duration_since(f.at) < FINISHED_TTL;
             if !keep {
-                freed += f.bytes;
+                freed = freed.saturating_add(f.bytes);
             }
             keep
         });
-        self.total -= freed;
+        self.total = self.total.saturating_sub(freed);
         if self.map.is_empty() {
             self.map.shrink_to_fit();
         }

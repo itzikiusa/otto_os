@@ -76,7 +76,7 @@ export const KEEP_ALIVE_MS = 10 * 60_000;
 export const newQueryId = newId;
 
 
-/** Glyph (Icon name) for a connection engine. */
+/** Glyph (Icon name) for a connection engine. (Mirrored in lib/database/engineGlyph.ts for lightweight imports.) */
 export function engineGlyph(kind: string): IconName {
   switch (kind) {
     case 'redis':

@@ -428,10 +428,10 @@ async fn adopt_socket_inner(
     });
 
     let (ev_tx, ev_rx) = mpsc::channel::<HolderEvent>(EVENT_CHANNEL_DEPTH);
-    let initial_for_stream = if inline_initial_replay {
-        (replay_lines.clone(), exited.clone())
+    let (initial_for_stream, returned_replay) = if inline_initial_replay {
+        ((replay_lines, exited.clone()), Vec::new())
     } else {
-        (Vec::new(), None)
+        ((Vec::new(), None), replay_lines)
     };
     tokio::spawn(stream_holder_events(reader, ev_tx, initial_for_stream));
 
@@ -447,11 +447,7 @@ async fn adopt_socket_inner(
         child_pid,
         checkpoint,
         exited,
-        replay_lines: if inline_initial_replay {
-            Vec::new()
-        } else {
-            replay_lines
-        },
+        replay_lines: returned_replay,
         client,
         events: ev_rx,
     })

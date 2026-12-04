@@ -343,7 +343,7 @@
             <SideSection title="Watches" count={ide.watches.length} foldable={false}>
               {#snippet actions()}
                 {#if ide.watches.length > 0}
-                  <button type="button" class="icon-btn" aria-label="Refresh watches" title="Refresh watches" disabled={!isPaused} onclick={() => void ide.refreshWatches()}><Icon name="refresh" size={12} /></button>
+                  <button type="button" class="icon-btn" aria-label="Refresh watches" title="Refresh watches" disabled={!isPaused} onclick={() => void ide.refreshWatches(true)}><Icon name="refresh" size={12} /></button>
                 {/if}
                 {#if !showWatchForm}
                   <button type="button" class="icon-btn" aria-label="Add watch" title="Add watch" onclick={() => void openWatchForm()} data-testid="ide-debug-add-watch"><Icon name="plus" size={12} /></button>

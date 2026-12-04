@@ -3,13 +3,15 @@
   // start from a template, or start blank. Each lands in the editor of the
   // new workflow (`oncreated`). The describe-it text survives closing (it is
   // workflowsUi.prompt), so a half-written description is never lost.
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { focusOnMount } from '../../../lib/focusOnMount';
   import Badge from '../../../lib/components/Badge.svelte';
   import Icon, { asIcon } from '../../../lib/components/Icon.svelte';
+  import LoadState from '../../../lib/components/LoadState.svelte';
   import Modal from '../../../lib/components/Modal.svelte';
   import { api } from '../../../lib/api/client';
   import type { Workflow, WorkflowTemplate } from '../../../lib/api/types';
+  import { loadErrorText } from '../../../lib/loadError';
   import { plural } from '../../../lib/plural';
   import { toasts } from '../../../lib/toast.svelte';
   import { toastError } from '../../../lib/toastError';
@@ -24,12 +26,33 @@
   let { workspaceId, oncreated, onclose }: Props = $props();
 
   let templates = $state<WorkflowTemplate[]>([]);
+  let tplLoading = $state(true);
+  let tplError = $state<string | null>(null);
+  let tplRetry = $state(0);
   let tplQuery = $state('');
   let tplCat = $state('All');
   let busy = $state(false);
+  let closed = false;
+  let alive = true;
+  onDestroy(() => { alive = false; });
+
   $effect(() => {
+    void tplRetry;
     const ac = new AbortController();
-    untrack(() => void api.get<WorkflowTemplate[]>('/workflows/templates', ac.signal).then((t) => { if (!ac.signal.aborted) templates = t; }, () => {}));
+    tplLoading = true;
+    tplError = null;
+    untrack(() => void api.get<WorkflowTemplate[]>('/workflows/templates', ac.signal).then(
+      (t) => {
+        if (ac.signal.aborted) return;
+        templates = t;
+        tplError = null;
+      },
+      (e) => {
+        if (!ac.signal.aborted) tplError = loadErrorText(e);
+      },
+    ).finally(() => {
+      if (!ac.signal.aborted) tplLoading = false;
+    }));
     return () => ac.abort();
   });
 
@@ -37,7 +60,7 @@
     const kinds = new Set((t.graph?.nodes ?? []).map((n) => n.kind));
     const hay = `${t.name} ${t.description}`.toLowerCase();
     if (kinds.has('review_run') || kinds.has('post_review_comments') || hay.includes('review')) return 'Review';
-    if (kinds.has('git_pr') || kinds.has('git_checkout') || hay.includes('pr') || hay.includes('git')) return 'Git & PR';
+    if (kinds.has('git_pr') || kinds.has('git_checkout') || /\b(pr|prs|pull request|git)\b/.test(hay)) return 'Git & PR';
     if (kinds.has('agent_prompt')) return 'Agent';
     return 'Automation';
   }
@@ -60,46 +83,64 @@
     });
   });
 
-  async function done(p: Promise<Workflow | null>): Promise<void> {
+  function cancel(): void {
+    closed = true;
+    onclose();
+  }
+
+  async function done(p: Promise<Workflow | null>, notifyOnDismiss = true): Promise<void> {
     busy = true;
     try {
       const wf = await p;
-      if (wf) oncreated(wf);
+      if (!wf) return;
+      if (closed || !alive) {
+        if (notifyOnDismiss) {
+          toasts.info(`Created “${wf.name}”`, 'Added to your Workflows list — you stayed on this page.');
+        }
+        return;
+      }
+      oncreated(wf);
     } finally {
       busy = false;
     }
   }
-  const generate = () => void done(workflowsUi.generate(workspaceId));
+  const generate = () => void done(workflowsUi.generate(workspaceId), false);
   const blank = () => void done(createBlankWorkflow(workspaceId));
   const fromTemplate = (t: WorkflowTemplate) => void done(
     api.post<Workflow>(`/workspaces/${workspaceId}/workflows/from-template`, { template_id: t.id }).then(
-      (wf) => { toasts.success(`Created “${wf.name}”`, 'Ready to run.'); return wf; },
+      (wf) => {
+        if (!closed && alive) toasts.success(`Created “${wf.name}”`, 'Ready to run.');
+        return wf;
+      },
       (e) => { toastError('Couldn’t create the workflow from the template', e); return null; },
     ),
   );
 </script>
 
-<Modal title="New workflow" width={640} {onclose} dismissable={!workflowsUi.generating}>
+<Modal title="New workflow" width={640} onclose={cancel} dismissable={!workflowsUi.generating}>
   <div class="nw" data-testid="wf-new-workflow">
     <label for="wf-prompt">Describe the flow</label>
     <textarea dir="auto" id="wf-prompt" rows="4" use:focusOnMount bind:value={workflowsUi.prompt}
       placeholder="e.g. Ask an agent to summarize the repo, then POST the summary to our webhook."
       onkeydown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) generate(); }}></textarea>
-    {#if templates.length}
-      <div class="tpl-head">
-        <h3>Or start from a template</h3>
-        {#if templates.length > 2}
-          <input
-            type="search"
-            dir="auto"
-            class="tpl-search"
-            placeholder="Filter templates…"
-            aria-label="Filter templates"
-            bind:value={tplQuery}
-            onkeydown={(e) => { if (e.key === 'Escape' && tplQuery) { e.stopPropagation(); tplQuery = ''; } }}
-          />
-        {/if}
-      </div>
+    <div class="tpl-head">
+      <h3>Or start from a template</h3>
+      {#if templates.length > 2}
+        <input
+          type="search"
+          dir="auto"
+          class="tpl-search"
+          placeholder="Filter templates…"
+          aria-label="Filter templates"
+          bind:value={tplQuery}
+          onkeydown={(e) => { if (e.key === 'Escape' && tplQuery) { e.stopPropagation(); tplQuery = ''; } }}
+        />
+      {/if}
+    </div>
+    <LoadState what="workflow templates" variant="compact" loading={tplLoading} error={tplError} empty={templates.length === 0} onretry={() => tplRetry++}>
+      {#snippet emptyView()}
+        <p class="ts">No workflow templates available yet.</p>
+      {/snippet}
       {#if categories.length > 2}
         <div class="tpl-cats" role="group" aria-label="Template categories">
           {#each categories as cat (cat)}
@@ -130,12 +171,12 @@
           {/if}
         </p>
       {/if}
-    {/if}
+    </LoadState>
   </div>
   {#snippet footer()}
     <button type="button" class="btn ghost" disabled={busy} onclick={blank}><Icon name="plus" size={13} /> Start blank</button>
     <span class="grow"></span>
-    <button type="button" class="btn" onclick={onclose}>Cancel</button>
+    <button type="button" class="btn" onclick={cancel}>Cancel</button>
     <button type="button" class="btn primary" disabled={busy || workflowsUi.generating || !workflowsUi.prompt.trim()}
       title={workflowsUi.prompt.trim() ? 'Generate the workflow (⌘↵)' : 'Describe the flow first'} onclick={generate}>
       {#if workflowsUi.generating}<span class="spinner" style="--spinner-size: 11px" aria-hidden="true"></span> Building…{:else}<Icon name="zap" size={13} /> Generate{/if}

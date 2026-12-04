@@ -99,6 +99,8 @@ struct RepoState {
     events: Mutex<broadcast::Sender<Event>>,
     /// Set by the first change of a burst, cleared when its event is sent.
     pending: AtomicBool,
+    /// True if the burst touched refs/HEAD or triggered a kernel rescan.
+    refs_dirty: AtomicBool,
     /// The burst's changed paths ([`Touched`]), taken when its event is sent.
     touched: Mutex<Touched>,
     last_emit: Mutex<Option<Instant>>,
@@ -140,6 +142,21 @@ impl Touched {
             Touched::Paths(v) => Some(v),
             Touched::Any => None,
         }
+    }
+}
+
+fn is_ref_metadata_path(git_dir: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(git_dir) else {
+        return false;
+    };
+    let mut c = rel.components().map(|c| c.as_os_str());
+    match c.next().and_then(|s| s.to_str()) {
+        Some(
+            "HEAD" | "packed-refs" | "FETCH_HEAD" | "ORIG_HEAD" | "MERGE_HEAD" | "REBASE_HEAD"
+            | "CHERRY_PICK_HEAD" | "refs",
+        ) => true,
+        Some("logs") => c.next().and_then(|s| s.to_str()) == Some("refs") || c.next().is_some(),
+        _ => false,
     }
 }
 
@@ -225,7 +242,12 @@ fn spawn_dispatcher() -> mpsc::UnboundedSender<Arc<RepoState>> {
                 *state.last_emit.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                 // Invalidate the shared status memo BEFORE anyone hears
                 // of the change, so no reader is served the old tree.
-                crate::status_cache::bump(&state.repo_id);
+                // Worktree/index-only bursts preserve ref-keyed commit history caches.
+                if state.refs_dirty.swap(false, Ordering::SeqCst) {
+                    crate::status_cache::bump(&state.repo_id);
+                } else {
+                    crate::status_cache::bump_worktree(&state.repo_id);
+                }
                 let events = state
                     .events
                     .lock()
@@ -336,6 +358,7 @@ impl RepoWatchers {
             root: root.clone(),
             git_dir: git_dir.clone(),
             pending: AtomicBool::new(false),
+            refs_dirty: AtomicBool::new(false),
             touched: Mutex::new(Touched::default()),
             last_emit: Mutex::new(None),
         });
@@ -351,6 +374,7 @@ impl RepoWatchers {
                 return;
             }
             let mut hit = false;
+            let mut refs_hit = false;
             for p in &ev.paths {
                 if p.file_name().is_some_and(|n| n == ".gitignore")
                     && !cb_state.rebuilding_ignore.swap(true, Ordering::SeqCst)
@@ -370,13 +394,20 @@ impl RepoWatchers {
                 let ignore = cb_state.ignore.read().unwrap_or_else(|e| e.into_inner());
                 if relevant(&cb_state.root, &cb_state.git_dir, p, &ignore) {
                     hit = true;
+                    if is_ref_metadata_path(&cb_state.git_dir, p) {
+                        refs_hit = true;
+                    }
                     let mut t = cb_state.touched.lock().unwrap_or_else(|e| e.into_inner());
                     note_touched(&cb_state.root, &cb_state.git_dir, p, &mut t);
                 }
             }
             // A rescan request (dropped kernel events) may hide anything.
             if ev.need_rescan() {
+                refs_hit = true;
                 *cb_state.touched.lock().unwrap_or_else(|e| e.into_inner()) = Touched::Any;
+            }
+            if refs_hit {
+                cb_state.refs_dirty.store(true, Ordering::SeqCst);
             }
             // Recorded BEFORE `pending` is set, so the dispatcher that wakes
             // for this burst always sees the path.

@@ -17,38 +17,47 @@ pub(in crate::workflow_engine) async fn finish(
     input: Value,
     files: std::sync::Arc<crate::workflow_context::RunContextFiles>,
     progress: ProgressSink,
-    progress_pump: Option<tokio::task::JoinHandle<()>>,
+    mut progress_pump: Option<tokio::task::JoinHandle<()>>,
     canceled: bool,
     timed_out: bool,
 ) {
     step_thread::forget(&run_id);
-    // A stopped run stops its agents and reviewers NOW: the drain below can
-    // take minutes (each queued chat post has a 30 s timeout on a slow or
-    // offline Slack), and the agents kept editing the worktree meanwhile.
-    // The finalize paths repeat this (idempotent).
-    if canceled || timed_out {
-        stop_run_reviews(&ctx, &repo, &workflow.workspace_id, &run_id, &states).await;
-        kill_run_sessions(&ctx, &states).await;
-        step_thread::retain_run(&ctx, &mut states, false).await;
-    }
-    // Flush all streamed progress lines (close the channel, await the pump) so the
-    // per-step updates land in the thread BEFORE the final summary is delivered.
+    otto_workflows::checkpoint::flush_abandoned_time(&run_id).await;
     drop(progress);
-    if let Some(h) = progress_pump {
-        let _ = h.await;
-    }
-    if super::hold::settle_held(&ctx, &repo, &workflow, &run_id, &mut states, &input).await {
-        return;
-    }
-
     if canceled {
-        finalize_canceled_run(&ctx, &repo, &workflow, &run_id, &mut states, &input).await;
+        finalize_canceled_run(
+            &ctx,
+            &repo,
+            &workflow,
+            &run_id,
+            &mut states,
+            &input,
+            &mut progress_pump,
+        )
+        .await;
         return;
     }
 
     if timed_out {
-        stop_run_reviews(&ctx, &repo, &workflow.workspace_id, &run_id, &states).await;
         kill_run_sessions(&ctx, &states).await;
+        stop_run_reviews(&ctx, &repo, &workflow.workspace_id, &run_id, &states).await;
+        step_thread::retain_run(&ctx, &mut states, false).await;
+    }
+    if super::hold::settle_held(
+        &ctx,
+        &repo,
+        &workflow,
+        &run_id,
+        &mut states,
+        &input,
+        &mut progress_pump,
+    )
+    .await
+    {
+        return;
+    }
+
+    if timed_out {
         // Keep the interrupted step retryable; only unreached work is skipped.
         for s in states.iter_mut() {
             if s.status == NodeStatus::Running {
@@ -76,7 +85,16 @@ pub(in crate::workflow_engine) async fn finish(
         {
             Ok(Some(rev)) => rev,
             Ok(None) => {
-                finalize_canceled_run(&ctx, &repo, &workflow, &run_id, &mut states, &input).await;
+                finalize_canceled_run(
+                    &ctx,
+                    &repo,
+                    &workflow,
+                    &run_id,
+                    &mut states,
+                    &input,
+                    &mut progress_pump,
+                )
+                .await;
                 return;
             }
             // The row is still live: delivering a result now would disagree
@@ -88,6 +106,10 @@ pub(in crate::workflow_engine) async fn finish(
             }
         };
         let ov = store_overview(&repo, &workflow, &run_id, rev).await;
+        let at = (&workflow.workspace_id, &run_id, "error", rev);
+        emit_run_updated_with(&ctx, at, None, None, &states, false, ov.as_ref());
+        release_run_permit();
+        super::chat::drain(&mut progress_pump).await;
         deliver_run_result(
             &ctx,
             &workflow,
@@ -98,8 +120,6 @@ pub(in crate::workflow_engine) async fn finish(
             None,
         )
         .await;
-        let at = (&workflow.workspace_id, &run_id, "error", rev);
-        emit_run_updated_with(&ctx, at, None, None, &states, false, ov.as_ref());
         clear_skip_markers(&ctx, &run_id);
         reap_run_worktrees(&ctx, &run_id).await;
         return;
@@ -113,6 +133,12 @@ pub(in crate::workflow_engine) async fn finish(
     };
     let err_msg = if any_error {
         Some("one or more nodes failed".to_string())
+    } else {
+        None
+    };
+    let final_output = if final_status == RunStatus::Success {
+        let files = files.clone();
+        crate::offload::blocking(move || files.write_final_output()).await
     } else {
         None
     };
@@ -130,7 +156,16 @@ pub(in crate::workflow_engine) async fn finish(
         // Canceled after the last node boundary: the cancel wins (it used to
         // be silently overwritten with success).
         Ok(None) => {
-            finalize_canceled_run(&ctx, &repo, &workflow, &run_id, &mut states, &input).await;
+            finalize_canceled_run(
+                &ctx,
+                &repo,
+                &workflow,
+                &run_id,
+                &mut states,
+                &input,
+                &mut progress_pump,
+            )
+            .await;
             return;
         }
         // The row is still live: delivering a result now would disagree with
@@ -146,11 +181,11 @@ pub(in crate::workflow_engine) async fn finish(
     // to hand back, so delivery falls back to the per-step summary.md instead.
     let ov = store_overview(&repo, &workflow, &run_id, rev).await;
     step_thread::retain_run(&ctx, &mut states, final_status == RunStatus::Success).await;
-    let final_output = if final_status == RunStatus::Success {
-        files.write_final_output()
-    } else {
-        None
-    };
+    // Final event: run complete.
+    let at = (&workflow.workspace_id, &run_id, final_status.as_str(), rev);
+    emit_run_updated_with(&ctx, at, None, None, &states, false, ov.as_ref());
+    release_run_permit();
+    super::chat::drain(&mut progress_pump).await;
     // Report the result back to wherever the run was triggered from (Slack
     // thread / webhook): a brief status + the run's deliverable (final-output.md
     // when the run produced one, else the generated summary.md). Best-effort.
@@ -164,9 +199,6 @@ pub(in crate::workflow_engine) async fn finish(
         final_output.as_deref(),
     )
     .await;
-    // Final event: run complete.
-    let at = (&workflow.workspace_id, &run_id, final_status.as_str(), rev);
-    emit_run_updated_with(&ctx, at, None, None, &states, false, ov.as_ref());
     // Free the run's provisioned worktrees (+ safe branch cleanup) — repeat
     // automations must not accumulate one worktree/branch per run.
     clear_skip_markers(&ctx, &run_id);
@@ -174,6 +206,37 @@ pub(in crate::workflow_engine) async fn finish(
     // Reap earlier runs whose worktrees were kept for a reopenable session
     // that has since gone (or aged past the reopen TTL).
     sweep_stale_run_worktrees(&ctx).await;
+}
+
+/// Rebuild the same deliverable if a restart settled the run before finalization.
+pub(in crate::workflow_engine) async fn recover_final_output(
+    ctx: &ServerCtx,
+    workflow: &Workflow,
+    run_id: &Id,
+    nodes: &[NodeRunState],
+) -> Option<Vec<u8>> {
+    let files = crate::workflow_context::RunContextFiles::create(&ctx.data_dir, run_id);
+    for node in nodes
+        .iter()
+        .filter(|node| node.status == NodeStatus::Success)
+    {
+        if let Some(definition) = workflow.graph.nodes.iter().find(|n| n.id == node.node_id) {
+            let base = node.step_file.clone().or_else(|| {
+                node.step_no.map(|step| {
+                    crate::workflow_context::step_base_name(
+                        step as usize,
+                        node_display_name(definition),
+                        None,
+                        None,
+                    )
+                })
+            });
+            if let Some(base) = base {
+                files.adopt_step(&base, &definition.kind);
+            }
+        }
+    }
+    crate::offload::blocking(move || files.write_final_output()).await
 }
 
 /// A terminal write cleared the overview: store the settled run's (CAS on

@@ -263,12 +263,33 @@ pub(crate) fn graph_sig(note: &crate::prepare::PreparedNote) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let row = &note.row;
     (&row.title, &row.okf_type, row.reserved, &row.tags_json).hash(&mut h);
+    // Quick Switcher uses the same generation for its searchable strings.
+    note.aliases.hash(&mut h);
     // Raw targets only: a destination changes solely when the resolver does
     // (a note added/removed or links reconciled), and those bump the graph
     // generation themselves. A scan-time row may also hold a destination
     // reconcile fixed later in SQL only, which must not read as a change.
     for link in &note.links {
         link.raw_target.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Hash of tags + every outgoing link attribute stored in SQLite so prose
+/// autosaves can skip deleting and reinserting identical tag/link rows.
+pub(crate) fn tags_links_sig(note: &crate::prepare::PreparedNote) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    note.row.tags_json.hash(&mut h);
+    for link in &note.links {
+        (
+            &link.raw_target,
+            &link.dst_path,
+            &link.kind,
+            &link.anchor,
+            &link.alias,
+        )
+            .hash(&mut h);
     }
     h.finish()
 }

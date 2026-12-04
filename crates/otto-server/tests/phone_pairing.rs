@@ -147,6 +147,167 @@ enum Via {
     Funnel,
 }
 
+#[tokio::test]
+async fn browser_status_reflects_paired_phone_install_policy() {
+    use reqwest::Method as M;
+
+    let d = boot().await;
+    let (phone, _) = d.paired_phone().await;
+    let (code, device) = d
+        .send(
+            Via::Tailnet,
+            M::GET,
+            "/browser/live/status",
+            Some(&phone),
+            None,
+        )
+        .await;
+    assert_eq!(code, 200, "{device}");
+    assert_eq!(device["install_allowed"], false);
+    let (code, desktop) = d
+        .send(
+            Via::Mac,
+            M::GET,
+            "/browser/live/status",
+            Some(&d.human),
+            None,
+        )
+        .await;
+    assert_eq!(code, 200, "{desktop}");
+    assert_eq!(desktop["install_allowed"], desktop["download_supported"]);
+    assert!(device["ready"].is_boolean());
+    assert_eq!(device["ready"], desktop["ready"]);
+    let (code, _) = d
+        .send(
+            Via::Tailnet,
+            M::POST,
+            "/browser/live/install",
+            Some(&phone),
+            None,
+        )
+        .await;
+    assert_eq!(code, 403);
+}
+
+#[tokio::test]
+#[ignore = "requires OTTO_CHROME_BIN pointing to an installed Chromium-family executable"]
+async fn paired_phone_opens_and_streams_a_local_page_through_real_browser_routes() {
+    use futures_util::SinkExt;
+    use reqwest::Method as M;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let d = boot().await;
+    let (phone, _) = d.paired_phone().await;
+    let dev = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", dev.local_addr().unwrap());
+    let fixture = tokio::spawn(async move {
+        axum::serve(
+            dev,
+            axum::Router::new().route(
+                "/",
+                axum::routing::get(|| async {
+                    axum::response::Html(
+                        "<!doctype html><title>Paired phone fixture</title><h1>Remote browser</h1>",
+                    )
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    });
+    let (code, status) = d
+        .send(
+            Via::Tailnet,
+            M::GET,
+            "/browser/live/status",
+            Some(&phone),
+            None,
+        )
+        .await;
+    assert_eq!(code, 200, "{status}");
+    assert_eq!(status["ready"], true);
+    assert_eq!(status["install_allowed"], false);
+    let (code, tab) = d
+        .send(
+            Via::Tailnet,
+            M::POST,
+            "/workspaces/ws1/browser/tabs",
+            Some(&phone),
+            Some(json!({ "url": url })),
+        )
+        .await;
+    assert_eq!(code, 200, "{tab}");
+    let id = tab["id"].as_str().unwrap();
+    let http_path = format!("/browser/tabs/{id}/live");
+    let (code, session) = d
+        .send(Via::Tailnet, M::POST, &http_path, Some(&phone), None)
+        .await;
+    assert_eq!(code, 200, "{session}");
+    let socket_request = |origin: &str| {
+        let mut request = format!("{}/ws/browser/{id}/live", d.ws_base)
+            .into_client_request()
+            .unwrap();
+        let headers = request.headers_mut();
+        headers.insert("host", TS_HOST.parse().unwrap());
+        headers.insert("x-forwarded-for", PHONE_IP.parse().unwrap());
+        headers.insert("origin", origin.parse().unwrap());
+        headers.insert(
+            "sec-websocket-protocol",
+            format!("otto-bearer, {phone}").parse().unwrap(),
+        );
+        request
+    };
+    let invalid = tokio_tungstenite::connect_async(socket_request("https://example.invalid"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(invalid, tokio_tungstenite::tungstenite::Error::Http(response) if response.status() == 403)
+    );
+    let (mut ws, response) =
+        tokio_tungstenite::connect_async(socket_request(&format!("https://{TS_HOST}")))
+            .await
+            .unwrap();
+    assert_eq!(response.headers()["sec-websocket-protocol"], "otto-bearer");
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut page_loaded = false;
+        let mut saw_frame = false;
+        while let Some(frame) = ws.next().await {
+            match frame.unwrap() {
+                Message::Text(text) => {
+                    let msg: Value = serde_json::from_str(&text).unwrap();
+                    page_loaded |=
+                        msg["session"]["url"] == url && msg["session"]["loading"] == false;
+                }
+                Message::Binary(bytes) => {
+                    let end = 5 + u32::from_be_bytes(bytes[1..5].try_into().unwrap()) as usize;
+                    assert_eq!(&bytes[end..end + 2], &[0xff, 0xd8]);
+                    let header: Value = serde_json::from_slice(&bytes[5..end]).unwrap();
+                    ws.send(Message::Text(
+                        json!({"type": "ack", "seq": header["seq"]})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                    saw_frame = true;
+                }
+                _ => {}
+            }
+            if page_loaded && saw_frame {
+                return;
+            }
+        }
+        panic!("connection closed before the development page streamed");
+    })
+    .await
+    .unwrap();
+    let (code, body) = d
+        .send(Via::Tailnet, M::DELETE, &http_path, Some(&phone), None)
+        .await;
+    assert_eq!(code, 204, "{body}");
+    fixture.abort();
+}
+
 impl Daemon {
     async fn send(
         &self,

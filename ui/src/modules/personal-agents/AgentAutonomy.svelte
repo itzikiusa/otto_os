@@ -2,8 +2,8 @@
   // An agent's rules and background work (standing goals it works on by
   // itself, read-only, within a daily budget) plus Slack-as-me. Saved as you
   // go (on each change / when a field loses focus), like the tone select — the
-  // daemon derives which rules it can enforce. "Main agent" lives
-  // in the settings' About; its saved value rides along unchanged.
+  // daemon derives which rules it can enforce. A save sends only the sections
+  // that changed; "Main agent" lives in the settings' About and is never sent.
   import { tick, untrack } from 'svelte';
   import { personalAgentsApi } from '../../lib/api/personalAgents';
   import { router } from '../../lib/router.svelte';
@@ -14,7 +14,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import RelTime from '../../lib/components/RelTime.svelte';
   import AgentSlackAsMe from './AgentSlackAsMe.svelte';
-  import type { PersonalAgentAutonomy, PersonalAgentRule } from '../../lib/api/types';
+  import type { PersonalAgentAutonomy, PersonalAgentRule, SavePersonalAgentAutonomyReq } from '../../lib/api/types';
 
   interface Props {
     agentId: string;
@@ -75,7 +75,8 @@
   let maxMinutes = $state(15);
   let goals = $state<GoalDraft[]>([]);
   let rules = $state<RuleDraft[]>([]);
-  let primary = $state(false);
+  /** The daemon's limits (contracts: ≤20 goals, ≤30 rules, ≤500 chars each). */
+  const MAX_GOALS = 20, MAX_RULES = 30, MAX_TEXT = 500;
 
 
   function apply(a: PersonalAgentAutonomy): void {
@@ -85,7 +86,6 @@
     maxMinutes = a.proactive.max_minutes;
     goals = a.goals.map((g) => ({ ...g }));
     rules = a.rules.map((r) => ({ ...r }));
-    primary = a.primary;
   }
 
   /** The draft moved on while a save was in flight (a row added or edited):
@@ -127,26 +127,23 @@
     untrack(() => void load());
   });
 
-  /** The draft as the dirty check and the save see it. */
-  function draftKey(): string {
-    return JSON.stringify({
-      p: [proactiveOn, Number(runsPerDay), Number(maxMinutes)],
-      g: goals.map((g) => [g.id ?? '', g.text.trim(), g.enabled]).filter((g) => g[1] !== ''),
-      r: rules.map((r) => [r.id ?? '', r.text.trim()]).filter((r) => r[1] !== ''),
-      primary,
-    });
+  /** The draft, per section, as the dirty check and the save see it. */
+  function draftParts(): { p: string; g: string; r: string } {
+    return {
+      p: JSON.stringify([proactiveOn, Number(runsPerDay), Number(maxMinutes)]),
+      g: JSON.stringify(goals.map((g) => [g.id ?? '', g.text.trim(), g.enabled]).filter((g) => g[1] !== '')),
+      r: JSON.stringify(rules.map((r) => [r.id ?? '', r.text.trim()]).filter((r) => r[1] !== '')),
+    };
   }
-  const dirty = $derived.by(() => {
-    if (!saved) return false;
-    const cur = draftKey();
-    const was = JSON.stringify({
-      p: [saved.proactive.enabled, saved.proactive.runs_per_day, saved.proactive.max_minutes],
-      g: saved.goals.map((g) => [g.id, g.text, g.enabled]),
-      r: saved.rules.map((r) => [r.id, r.text]),
-      primary: saved.primary,
-    });
-    return cur !== was;
-  });
+  function savedParts(a: PersonalAgentAutonomy): { p: string; g: string; r: string } {
+    return {
+      p: JSON.stringify([a.proactive.enabled, a.proactive.runs_per_day, a.proactive.max_minutes]),
+      g: JSON.stringify(a.goals.map((g) => [g.id, g.text, g.enabled])),
+      r: JSON.stringify(a.rules.map((r) => [r.id, r.text])),
+    };
+  }
+  const draftKey = (): string => JSON.stringify(draftParts());
+  const dirty = $derived(!!saved && draftKey() !== JSON.stringify(savedParts(saved)));
   $effect(() => router.guard(() => !saving));
   $effect(() => guardUnsaved(() => dirty, { what: 'this agent’s autonomy settings' }));
 
@@ -166,17 +163,21 @@
     saving = true;
     again = false;
     const sent = draftKey();
+    const cur = draftParts();
+    const was = saved ? savedParts(saved) : { p: '', g: '', r: '' };
+    // Only the changed sections: an unrelated save never rewrites another one.
+    const body: SavePersonalAgentAutonomyReq = {};
+    if (cur.p !== was.p) {
+      body.proactive = {
+        enabled: proactiveOn,
+        runs_per_day: Math.min(24, Math.max(1, Math.round(Number(runsPerDay) || 1))),
+        max_minutes: Math.min(60, Math.max(1, Math.round(Number(maxMinutes) || 1))),
+      };
+    }
+    if (cur.g !== was.g) body.goals = goals.map((g) => ({ id: g.id, text: g.text, enabled: g.enabled }));
+    if (cur.r !== was.r) body.rules = rules.map((r) => ({ id: r.id, text: r.text }));
     try {
-      const next = await personalAgentsApi.saveAutonomy(id, {
-        proactive: {
-          enabled: proactiveOn,
-          runs_per_day: Math.min(24, Math.max(1, Math.round(Number(runsPerDay) || 1))),
-          max_minutes: Math.min(60, Math.max(1, Math.round(Number(maxMinutes) || 1))),
-        },
-        goals: goals.map((g) => ({ id: g.id, text: g.text, enabled: g.enabled })),
-        rules: rules.map((r) => ({ id: r.id, text: r.text })),
-        primary,
-      });
+      const next = await personalAgentsApi.saveAutonomy(id, body);
       if (id !== agentId) return;
       if (draftKey() === sent) apply(next);
       else adopt(next);
@@ -215,14 +216,15 @@
   }
 </script>
 
-<LoadState what="this agent’s autonomy settings" {loading} error={loadError} rows={4} onretry={() => void load()}>
+<!-- empty until loaded: no default-valued form a save could write back. -->
+<LoadState what="this agent’s autonomy settings" {loading} error={loadError} empty={!saved} rows={4} onretry={() => void load()}>
   <div class="autonomy">
     <p class="meta save-state" aria-live="polite">{!editable ? '' : saving ? 'Saving…' : justSaved ? 'Saved' : ''}</p>
     <section class="pa-panel" aria-labelledby="rules-h">
       <div class="card-head">
         <h2 id="rules-h">Rules</h2>
         {#if ownerEdit}
-          <button class="btn small" disabled={saving} bind:this={addRuleBtn} onclick={() => void addRow('rule')}>
+          <button class="btn small" disabled={saving || rules.length >= MAX_RULES} bind:this={addRuleBtn} onclick={() => void addRow('rule')}>
             <Icon name="plus" size={12} /> Add rule
           </button>
         {/if}
@@ -235,7 +237,7 @@
         <ul class="list" bind:this={rulesList}>
           {#each rules as r, i (r.id ?? `new-${i}`)}
             <li class="item rule">
-              <input dir="auto" class="input grow" bind:value={r.text} onchange={autosave} disabled={!ownerEdit} placeholder="e.g. Never post in #general" aria-label={rules.length > 1 ? `Rule ${i + 1}` : 'Rule'} />
+              <input dir="auto" class="input grow" maxlength={MAX_TEXT} bind:value={r.text} onchange={autosave} disabled={!ownerEdit} placeholder="e.g. Never post in #general" aria-label={rules.length > 1 ? `Rule ${i + 1}` : 'Rule'} />
               {#if r.id && saved?.rules.some((x) => x.id === r.id && x.text === r.text.trim())}
                 <span class="chip" class:pa-enf={!!r.enforce} title="Derived by Otto from the rule’s wording">
                   {#if r.enforce}<Icon name="lock" size={12} />{/if}{enforceLabel(r)}
@@ -258,7 +260,7 @@
       <div class="card-head">
         <h2 id="goals-h">Background work</h2>
         {#if ownerEdit}
-          <button class="btn small" disabled={saving} bind:this={addGoalBtn} onclick={() => void addRow('goal')}>
+          <button class="btn small" disabled={saving || goals.length >= MAX_GOALS} bind:this={addGoalBtn} onclick={() => void addRow('goal')}>
             <Icon name="plus" size={12} /> Add goal
           </button>
         {/if}
@@ -285,7 +287,7 @@
           {#each goals as g, i (g.id ?? `new-${i}`)}
             <li class="item">
               <input type="checkbox" bind:checked={g.enabled} onchange={autosave} disabled={!editable} aria-label={g.text.trim() ? `Goal enabled: ${g.text.trim()}` : 'Goal enabled'} title="Enabled" />
-              <input dir="auto" class="input grow" bind:value={g.text} onchange={autosave} disabled={!ownerEdit} placeholder="What should it keep an eye on?" aria-label={g.text.trim() ? `Goal: ${g.text.trim()}` : 'Goal'} />
+              <input dir="auto" class="input grow" maxlength={MAX_TEXT} bind:value={g.text} onchange={autosave} disabled={!ownerEdit} placeholder="What should it keep an eye on?" aria-label={g.text.trim() ? `Goal: ${g.text.trim()}` : 'Goal'} />
               <span class="meta">Worked <RelTime iso={g.last_run_at} fallback="never" /></span>
               {#if editable && g.id}
                 <button class="btn small" disabled={workingGoal !== null || dirty || saving} aria-label={g.text.trim() ? `Work on it now: ${g.text.trim()}` : 'Work on it now'} title={dirty ? 'Saving your change first' : 'Start a read-only run on this goal now'} onclick={() => g.id && workNow(g.id)}>Work on it now</button>

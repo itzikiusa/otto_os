@@ -37,7 +37,7 @@ use otto_sessions::submit::SubmitOpts;
 use otto_state::FinishRun;
 #[cfg(test)]
 use otto_state::NewScheduledRun;
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
@@ -197,14 +197,15 @@ async fn acquire_run_permit() -> Result<RunPermit> {
 /// Workflow handoffs do not take this permit: they are a separate run.
 fn run_semaphore() -> &'static Arc<Semaphore> {
     static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    SEM.get_or_init(|| {
-        let n = std::env::var("OTTO_SCHEDULED_MAX_CONCURRENT")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(2);
-        Arc::new(Semaphore::new(n))
-    })
+    SEM.get_or_init(|| Arc::new(Semaphore::new(scheduled_parallelism())))
+}
+
+pub(crate) fn scheduled_parallelism() -> usize {
+    std::env::var("OTTO_SCHEDULED_MAX_CONCURRENT")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| (1..=Semaphore::MAX_PERMITS).contains(n))
+        .unwrap_or(2)
 }
 
 // Run bookkeeping (in-flight claims, run cancel registry) is shared with the
@@ -305,7 +306,7 @@ pub async fn run_task(
 ) -> Result<String> {
     let run = open_run(ctx, task, trigger).await?;
     let cancel = run_cancels().register(&run.id);
-    complete_run(ctx, task, &run.id, trigger, cancel).await
+    complete_run(ctx, task, &run, cancel).await
 }
 
 /// Scheduler entry. [`otto_state::ScheduledTasksRepo::admit_run`] may commit
@@ -332,7 +333,7 @@ pub async fn run_task_after_supervisor(
     }
     emit(ctx, task, &run.id, "running");
     let cancel = run_cancels().register(&run.id);
-    complete_run(ctx, task, &run.id, "schedule", cancel).await
+    complete_run(ctx, task, &run, cancel).await
 }
 
 fn parse_task_ts(s: &str) -> Option<DateTime<Utc>> {
@@ -357,6 +358,55 @@ fn served_for(task: &ScheduledTask, now: DateTime<Utc>) -> DateTime<Utc> {
     )
 }
 
+pub async fn claim_for_removal(
+    ctx: &dyn AutomationCtx,
+    id: &str,
+) -> Result<otto_core::cancel_signal::InFlightGuard> {
+    let tasks = ctx.scheduled_tasks();
+    if let Some(run_id) = tasks.running_run_id(id).await? {
+        cancel_run(&run_id);
+    }
+    let guard = in_flight().wait_to_claim(id, Duration::from_secs(15)).await
+        .ok_or_else(|| Error::Conflict("the scheduled task still has work in progress — try deleting again after it settles".into()))?;
+    if tasks.running_run_id(id).await?.is_some() {
+        return Err(Error::Conflict(
+            "the scheduled task's run has not settled".into(),
+        ));
+    }
+    if let Some(run) = tasks
+        .list_runs(id, 1)
+        .await?
+        .into_iter()
+        .next()
+        .filter(|r| r.status == "canceled")
+    {
+        if run
+            .session_id
+            .as_ref()
+            .is_some_and(|sid| ctx.manager().is_live(sid))
+        {
+            return Err(Error::Conflict(
+                "the task's session is still shutting down".into(),
+            ));
+        }
+        if let Some(wf) = run.workflow_run_id {
+            use otto_core::workflows::RunStatus;
+            let workflows = otto_state::WorkflowsRepo::new(ctx.pool().clone());
+            if workflows.run_status(&wf).await?.is_some_and(|(status, _)| {
+                !matches!(
+                    status,
+                    RunStatus::Success | RunStatus::Error | RunStatus::Canceled
+                )
+            }) {
+                return Err(Error::Conflict(
+                    "the task's workflow is still shutting down".into(),
+                ));
+            }
+        }
+    }
+    Ok(guard)
+}
+
 /// Start a run in the BACKGROUND and return its freshly-opened (`running`)
 /// row at once — the manual "Run now" path. Running the whole task inside the
 /// HTTP request made the MCP self-call time out at 30s (the agent was told
@@ -376,32 +426,15 @@ pub async fn spawn_run(
             "a run of this task is already in progress".into(),
         ));
     };
-    let busy = ctx
-        .scheduled_tasks()
-        .list_runs(&task.id, 1)
-        .await?
-        .first()
-        .is_some_and(|r| r.status == "running");
-    if busy {
-        return Err(otto_core::Error::Conflict(
-            "a run of this task is already in progress".into(),
-        ));
-    }
     let run = open_run(ctx, task, trigger).await?;
     // Stoppable from the moment the `running` row is returned — registering
     // inside the spawned task left a window where Stop got "not running"
     // for a row that said running (S3-12).
     let cancel = run_cancels().register(&run.id);
-    let (ctx2, task2, run_id, trigger2) = (
-        ctx.clone_arc(),
-        task.clone(),
-        run.id.clone(),
-        trigger.to_string(),
-    );
+    let (ctx2, task2, run2) = (ctx.clone_arc(), task.clone(), run.clone());
     tokio::spawn(async move {
-        // Held until the run settles, so the scheduler skips this task meanwhile.
         let _guard = guard;
-        let _ = complete_run(ctx2.as_ref(), &task2, &run_id, &trigger2, cancel).await;
+        let _ = complete_run(ctx2.as_ref(), &task2, &run2, cancel).await;
     });
     Ok(run)
 }
@@ -426,23 +459,14 @@ pub async fn open_run(
 async fn complete_run(
     ctx: &dyn AutomationCtx,
     task: &ScheduledTask,
-    run_id: &str,
-    trigger: &str,
+    run: &ScheduledTaskRun,
     // Registered by the caller as soon as the run row opened. Dropped once
     // execution ends: delivery/proof can't be stopped midway, and the cancel
     // route then answers "finishing" instead of a false "not running".
     cancel: RunCancelGuard,
 ) -> Result<String> {
     let signal = cancel.signal.clone();
-    complete_run_with(
-        ctx,
-        task,
-        run_id,
-        trigger,
-        cancel,
-        execute(ctx, task, run_id, signal),
-    )
-    .await
+    complete_run_with(ctx, task, run, cancel, execute(ctx, task, &run.id, signal)).await
 }
 
 /// [`complete_run`] over a given execution future — boot's re-attached
@@ -451,17 +475,19 @@ async fn complete_run(
 async fn complete_run_with(
     ctx: &dyn AutomationCtx,
     task: &ScheduledTask,
-    run_id: &str,
-    trigger: &str,
+    run: &ScheduledTaskRun,
     cancel: RunCancelGuard,
     exec: impl std::future::Future<Output = ExecResult>,
 ) -> Result<String> {
     let repo = ctx.scheduled_tasks();
-    let run_id = run_id.to_string();
+    let run_id = run.id.clone();
+    let trigger = run.trigger.as_str();
     // The slot this run is serving, taken before the work. Settlement writes
     // this instant so a later fire that arrives while we are busy is not
     // swallowed by the completion clock.
-    let served = served_for(task, Utc::now());
+    let started = parse_task_ts(&run.started_at)
+        .ok_or_else(|| Error::Internal("the run has an invalid admission timestamp".into()))?;
+    let served = served_for(task, started);
     // A user's Stop drops the execution future (its permit, its shell's
     // process group, its wait) and stops what it started — see `stop_run`.
     let result = tokio::select! {
@@ -494,7 +520,9 @@ async fn complete_run_with(
                     .flatten()
                     .is_some_and(|prev| report_hash_matches(&prev, &out.report));
 
-            let (delivered, derr, skipped) = if unchanged {
+            let (delivered, derr, skipped) = if saved.error.is_some() {
+                (false, None, false)
+            } else if unchanged {
                 (false, None, true)
             } else {
                 let (d, e) = deliver(ctx, task, &out.summary, &out.report).await;
@@ -502,7 +530,7 @@ async fn complete_run_with(
             };
 
             let derr_for_notice = derr.clone();
-            record_finish(
+            let status = record_finish(
                 repo,
                 &run_id,
                 FinishRun {
@@ -522,14 +550,14 @@ async fn complete_run_with(
             )
             .await;
             if settles_schedule(trigger, false) {
-                settle_with_retry(repo, task, status, served).await;
+                settle_with_retry(repo, task, &status, served).await;
             } else {
                 // A manual run's outcome is the task's latest status too — a
                 // failed "Run now" used to leave the row saying "Succeeded".
-                set_status_logged(repo, task, status).await;
+                set_status_logged(repo, task, &status).await;
             }
             prune(ctx, &task.id).await;
-            emit(ctx, task, &run_id, status);
+            emit(ctx, task, &run_id, &status);
             // The body already went out. An attachment error stays on the row
             // and must not read as "the report was not delivered".
             let notice_delivery = derr_for_notice.as_deref().filter(|_| !delivered);
@@ -542,7 +570,6 @@ async fn complete_run_with(
             // notify about.
             let quiet = fail.canceled || fail.skipped;
             let msg_for_notice = msg.clone();
-            let status = fail_status(&fail);
             if fail.skipped {
                 info!(task = %task.id, "scheduled task run skipped: {msg}");
             } else {
@@ -568,7 +595,7 @@ async fn complete_run_with(
                 None => (None, None, String::new()),
             };
             let skipped = fail.skipped;
-            record_finish(
+            let status = record_finish(
                 repo,
                 &run_id,
                 failure_finish(fail, msg, summary, report_path, report_rel_opt),
@@ -577,14 +604,14 @@ async fn complete_run_with(
             // A skipped overlap did not run this occurrence. Settling would
             // spend `once` and hide the slot. Status only; the cursor stays due.
             if settles_schedule(trigger, skipped) {
-                settle_with_retry(repo, task, status, served).await;
+                settle_with_retry(repo, task, &status, served).await;
             } else {
-                set_status_logged(repo, task, status).await;
+                set_status_logged(repo, task, &status).await;
             }
             // Failed runs count against the history cap too — a task that
             // always fails used to grow its run list without bound.
             prune(ctx, &task.id).await;
-            emit(ctx, task, &run_id, status);
+            emit(ctx, task, &run_id, &status);
             if !quiet {
                 task_notice(ctx, task, &run_id, Some(&msg_for_notice), None).await;
             }
@@ -599,11 +626,15 @@ async fn complete_run_with(
 /// restart reaped it. Retry the full write briefly, then fall back to a
 /// minimal `error` row (smaller write, nothing derived to fail); the caller
 /// settles the schedule cursor either way.
-async fn record_finish(repo: &otto_state::ScheduledTasksRepo, run_id: &str, f: FinishRun) {
+async fn record_finish(
+    repo: &otto_state::ScheduledTasksRepo,
+    run_id: &str,
+    f: FinishRun,
+) -> String {
     let mut last_err = None;
     for attempt in 0..3u64 {
         match repo.finish_run(run_id, f.clone()).await {
-            Ok(()) => return,
+            Ok(()) => return f.status,
             Err(e) => {
                 warn!(run = %run_id, "scheduled task: finish_run attempt {} failed: {e}", attempt + 1);
                 last_err = Some(e);
@@ -619,8 +650,14 @@ async fn record_finish(repo: &otto_state::ScheduledTasksRepo, run_id: &str, f: F
         )),
         ..Default::default()
     };
-    if let Err(e) = repo.finish_run(run_id, minimal).await {
-        warn!(run = %run_id, "scheduled task: minimal finish_run failed too: {e}");
+    let mut delay = Duration::from_secs(1);
+    loop {
+        match repo.finish_run(run_id, minimal.clone()).await {
+            Ok(()) => return minimal.status,
+            Err(e) => warn!(run = %run_id, "retrying run settlement: {e}"),
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(30));
     }
 }
 
@@ -836,6 +873,42 @@ fn failure_finish(
     }
 }
 
+/// Translate the task fields the Workflow runner can preserve. An explicit
+/// recipient and delivery identity cannot be expressed by channel_notify.
+pub fn conversion_params(task: &ScheduledTask, provider: &str) -> Result<Value> {
+    let dest = task
+        .destination
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("none");
+    if dest != "none" {
+        return Err(Error::Invalid(
+            "conversion cannot preserve this task's report destination and posting identity".into(),
+        ));
+    }
+    if task.kind != "agent_prompt" || provider == "shell" {
+        return Err(Error::Invalid(
+            "only agent-prompt tasks can be converted".into(),
+        ));
+    }
+    if task.sandbox != "none" || task.max_retries != 0 {
+        return Err(Error::Invalid(
+            "conversion cannot preserve task isolation or retries".into(),
+        ));
+    }
+    let mut params = json!({"prompt": task.prompt, "provider": provider});
+    for (key, value) in [
+        ("skill", task.skill.as_deref().unwrap_or_default()),
+        ("model", &task.model),
+        ("cwd", &task.cwd),
+    ] {
+        if !value.trim().is_empty() {
+            params[key] = json!(value);
+        }
+    }
+    Ok(params)
+}
+
 /// Dispatch a task by kind/provider: a handed-off workflow, a shell command, or
 /// (the default) an agent run.
 async fn execute(
@@ -1048,7 +1121,7 @@ async fn run_one_agent_session(
     out_path: &std::path::Path,
     captured_sid: &Arc<Mutex<Option<String>>>,
 ) -> RunOutcome {
-    let _ = std::fs::remove_file(out_path);
+    let _ = tokio::fs::remove_file(out_path).await;
     let mut meta = json!({ "source": "scheduled_task", "task_id": task.id, "run_id": run_id });
     // Carry the task's model into meta so SessionManager can inject `--model
     // <name>` for providers that support it — the headless path (execute_agent)
@@ -1122,24 +1195,18 @@ async fn execute_shell(ctx: &dyn AutomationCtx, task: &ScheduledTask) -> ExecRes
     // Under the sandbox the shared package caches are read-only, so package
     // managers cache into a private per-task dir under temp (`env` sets it
     // inside the profile, ahead of the shell).
-    let confine: Option<ShellArgv> = sandbox.map(|p| {
+    let confine = if let Some(policy) = sandbox {
         let cache = std::env::temp_dir()
             .join("otto-agent-cache")
             .join(format!("scheduled-{}", task.id));
-        if let Some(home) = std::env::var_os("HOME") {
-            otto_sandbox::seed_agent_cache(&cache, std::path::Path::new(&home), |k| {
-                std::env::var(k).ok()
-            });
-        }
-        let mut argv: Vec<String> = otto_sandbox::agent_cache_env(&cache)
-            .into_iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect();
+        let mut argv = shell_cache_args(cache).await;
         argv.extend(["/bin/sh".to_string(), "-c".to_string(), cmd.clone()]);
-        p.wrap("/usr/bin/env", &argv)
-    });
-    // The retry policy applies to shell tasks too: a failing command (spawn error,
-    // timeout, or non-zero exit) is retried up to `1 + max_retries` times.
+        Some(policy.wrap("/usr/bin/env", &argv))
+    } else {
+        None
+    };
+    // Spawn failures and timeouts may be retried. A command that exited
+    // already ran and may have changed state.
     let (res, attempts) = run_shell_with_retry(
         &cmd,
         &cwd,
@@ -1187,7 +1254,7 @@ async fn execute_shell(ctx: &dyn AutomationCtx, task: &ScheduledTask) -> ExecRes
 
 /// Run `/bin/sh -c <cmd>` up to `1 + max_retries` times (clamped to 6), returning
 /// the final attempt's captured output and the number of attempts made. Retries on
-/// spawn error, timeout, or non-zero exit, sleeping `backoff[min(i, len-1)]` between
+/// spawn error or timeout, sleeping `backoff[min(i, len-1)]` between
 /// attempts. Context-free and provider-agnostic so it is directly unit-tested.
 async fn run_shell_with_retry(
     cmd: &str,
@@ -1203,9 +1270,9 @@ async fn run_shell_with_retry(
     for i in 0..max_attempts {
         attempts += 1;
         let res = run_shell_once(cmd, cwd, timeout, confine).await;
-        let success = matches!(&res, Ok(out) if out.status.success());
+        let exited = res.is_ok();
         last = Some(res);
-        if success {
+        if exited {
             break;
         }
         if i + 1 < max_attempts {
@@ -1223,6 +1290,19 @@ async fn run_shell_with_retry(
         last.unwrap_or_else(|| Err(Error::Internal("shell command never ran".into()))),
         attempts,
     )
+}
+
+pub(crate) async fn shell_cache_args(cache: std::path::PathBuf) -> Vec<String> {
+    let env = otto_sandbox::agent_cache_env(&cache);
+    if let Some(home) = std::env::var_os("HOME") {
+        let _ = tokio::task::spawn_blocking(move || {
+            otto_sandbox::seed_agent_cache(&cache, std::path::Path::new(&home), |key| {
+                std::env::var(key).ok()
+            });
+        })
+        .await;
+    }
+    env.into_iter().map(|(k, v)| format!("{k}={v}")).collect()
 }
 
 /// A confined shell argv: `(program, args)` from `SandboxPolicy::wrap`.
@@ -1288,14 +1368,27 @@ async fn run_shell_once(
     let pid = child.id();
     // Dropped mid-run (a user's Stop drops the whole execution): kill the
     // group, not just the shell (kill_on_drop) — its children would run on.
-    let mut group = GroupKill(pid);
+    let group = GroupKill(pid);
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
+    let exited = tokio::sync::Notify::new();
     let capture = async {
+        let stdout_grace = exited.notified();
+        let stderr_grace = exited.notified();
+        let status = async {
+            let status = child.wait().await;
+            drop(group);
+            exited.notify_waiters();
+            status
+        };
+        async fn pipe_grace(exit: impl std::future::Future<Output = ()>) {
+            exit.await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
         let (status, stdout, stderr) = tokio::try_join!(
-            child.wait(),
-            crate::command_output::drain(stdout),
-            crate::command_output::drain(stderr)
+            status,
+            crate::command_output::drain(stdout, pipe_grace(stdout_grace)),
+            crate::command_output::drain(stderr, pipe_grace(stderr_grace))
         )?;
         Ok::<_, std::io::Error>(std::process::Output {
             status,
@@ -1304,21 +1397,12 @@ async fn run_shell_once(
         })
     };
     match tokio::time::timeout(timeout, capture).await {
-        Ok(Ok(out)) => {
-            group.0 = None;
-            Ok(out)
-        }
+        Ok(Ok(out)) => Ok(out),
         Ok(Err(e)) => Err(Error::Internal(format!("shell: {e}"))),
-        Err(_) => {
-            // The shell itself died with the dropped future (kill_on_drop);
-            // take its children with it.
-            group.0 = None;
-            kill_process_group(pid);
-            Err(Error::Internal(format!(
-                "shell command timed out after {}s (killed)",
-                timeout.as_secs()
-            )))
-        }
+        Err(_) => Err(Error::Internal(format!(
+            "shell command timed out after {}s (killed)",
+            timeout.as_secs()
+        ))),
     }
 }
 
@@ -1497,7 +1581,7 @@ pub fn resume_workflow_handoff(ctx: &dyn AutomationCtx, run: ScheduledTaskRun) {
         };
         info!(run = %run.id, workflow_run = %wf_run_id, "scheduled task: re-attached workflow hand-off after restart");
         let wait = wait_workflow_outcome(&wf_repo, ctx.events(), &name, wf_run_id);
-        let _ = complete_run_with(ctx.as_ref(), &task, &run.id, &run.trigger, cancel, wait).await;
+        let _ = complete_run_with(ctx.as_ref(), &task, &run, cancel, wait).await;
     });
 }
 
@@ -1607,36 +1691,20 @@ async fn resolve_cwd(
     _permit: &RunPermit,
 ) -> Result<String> {
     let trimmed = task.cwd.trim();
-    let is_dir =
+    let cwd_exists =
         !trimmed.is_empty() && tokio::fs::metadata(trimmed).await.is_ok_and(|m| m.is_dir());
-    let base_dir = is_dir.then(|| trimmed.to_string());
-
-    match plan_cwd(&task.sandbox, base_dir.is_some()) {
-        CwdPlan::Worktree => {
-            if let Some(repo_path) = &base_dir {
-                if let Some(wt) = make_worktree(ctx, task, repo_path).await {
-                    return Ok(wt);
-                }
-                // Not a git repo → no tree to isolate; run in the dir. A REAL
-                // repo whose worktree add failed must not fall back to the
-                // user's own checkout: the task asked for isolation, and an
-                // agent (or shell command) would edit their working tree.
-                if tokio::fs::try_exists(std::path::Path::new(repo_path).join(".git"))
-                    .await
-                    .unwrap_or(false)
-                {
-                    return Err(Error::Internal(format!(
-                        "could not create the isolated worktree in {repo_path} — refusing to \
-                         run in your checkout (see the daemon log for the git error)"
-                    )));
-                }
-                return Ok(repo_path.clone());
-            }
-        }
-        CwdPlan::Dir => {
-            if let Some(dir) = base_dir {
-                return Ok(dir);
-            }
+    if !trimmed.is_empty() && !cwd_exists {
+        return Err(Error::Invalid(format!(
+            "working folder {trimmed} is unavailable"
+        )));
+    }
+    match plan_cwd(&task.sandbox, cwd_exists) {
+        CwdPlan::Worktree => return make_worktree(ctx, task, trimmed).await,
+        CwdPlan::Dir => return Ok(trimmed.to_string()),
+        CwdPlan::Scratch if task.sandbox == "worktree" => {
+            return Err(Error::Invalid(
+                "worktree isolation needs a repository working folder".into(),
+            ));
         }
         CwdPlan::Scratch => {}
     }
@@ -1664,18 +1732,26 @@ fn plan_cwd(sandbox: &str, base_dir_present: bool) -> CwdPlan {
     }
 }
 
-/// Provision a fresh git worktree for a sandboxed run (best-effort). Returns the
-/// worktree path, or `None` if `repo_path` isn't a git repo / the add failed (the
-/// caller then falls back to running in `repo_path` directly).
+/// Provision a fresh, task-scoped worktree before launching isolated work.
 async fn make_worktree(
     ctx: &dyn AutomationCtx,
     task: &ScheduledTask,
     repo_path: &str,
-) -> Option<String> {
-    let git = otto_git::LocalGit::new(repo_path);
+) -> Result<String> {
+    let repo_root = otto_git::LocalGit::new(repo_path).toplevel().await?;
+    let repo_root = tokio::fs::canonicalize(repo_root)
+        .await
+        .map_err(|e| Error::Internal(format!("resolve repository root: {e}")))?;
+    let cwd = tokio::fs::canonicalize(repo_path)
+        .await
+        .map_err(|e| Error::Internal(format!("resolve working folder: {e}")))?;
+    let subdir = cwd
+        .strip_prefix(&repo_root)
+        .map_err(|e| Error::Invalid(format!("working folder is outside its repository: {e}")))?;
+    let git = otto_git::LocalGit::new(&repo_root);
     let base = git.current_branch().await.unwrap_or_else(|_| "HEAD".into());
     let stamp = Utc::now().format("%Y%m%dT%H%M%SZ");
-    let branch = format!("otto/scheduled/{}/{stamp}", short(&task.id));
+    let branch = format!("otto/scheduled/{}/{stamp}", task.id);
     let worktrees_dir = task_data_dir(ctx, &task.id).join("worktrees");
     let wt = worktrees_dir
         .join(stamp.to_string())
@@ -1690,12 +1766,27 @@ async fn make_worktree(
             tokio::spawn(async move {
                 gc_old_worktrees(&git, &task_id, &worktrees_dir, KEEP_WORKTREES).await;
             });
-            Some(wt)
+            let root = tokio::fs::canonicalize(&wt)
+                .await
+                .map_err(|e| Error::Internal(format!("resolve isolated worktree: {e}")))?;
+            let cwd = tokio::fs::canonicalize(root.join(subdir))
+                .await
+                .map_err(|e| {
+                    Error::Invalid(format!(
+                        "working folder is unavailable in the isolated worktree: {repo_path}: {e}"
+                    ))
+                })?;
+            if !cwd.starts_with(&root) || !tokio::fs::metadata(&cwd).await.is_ok_and(|m| m.is_dir())
+            {
+                return Err(Error::Invalid(format!(
+                    "working folder is outside the isolated worktree: {repo_path}"
+                )));
+            }
+            Ok(cwd.to_string_lossy().into_owned())
         }
-        Err(e) => {
-            warn!(task = %task.id, "scheduled task: worktree add failed ({repo_path}): {e}; running in repo");
-            None
-        }
+        Err(e) => Err(Error::Internal(format!(
+            "could not create an isolated worktree in {repo_path}: {e}"
+        ))),
     }
 }
 
@@ -1741,9 +1832,15 @@ async fn gc_old_worktrees(
         if !path.starts_with(worktrees_dir) {
             continue;
         }
-        let branch = format!("otto/scheduled/{}/{stamp}", short(task_id));
-        let _ = git.worktree_remove(&path.to_string_lossy()).await;
-        let _ = git.delete_branch(&branch, true).await;
+        let branch = otto_git::LocalGit::new(&path).current_branch().await.ok();
+        let removed = git.worktree_remove(&path.to_string_lossy()).await.is_ok();
+        if let Some(branch) = branch.filter(|b| {
+            removed
+                && (b == &format!("otto/scheduled/{task_id}/{stamp}")
+                    || b == &format!("otto/scheduled/{}/{stamp}", short(task_id)))
+        }) {
+            let _ = git.delete_branch(&branch, true).await;
+        }
         // worktree_remove --force usually deletes the dir; ensure it (best-effort).
         let _ = tokio::fs::remove_dir_all(&path).await;
     }
@@ -1836,6 +1933,23 @@ async fn deliver(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn conversion_refuses_a_destination_it_cannot_preserve() {
+        let (_, _, mut task) = failing_settle_fixture("convert-ws").await;
+        task.prompt = "Summarize recent work".into();
+        task.skill = Some("review".into());
+        task.model = "test-model".into();
+        task.cwd = "/tmp/project".into();
+        task.destination = json!({"type":"slack", "chat_id":"C-EXACT"});
+        assert!(conversion_params(&task, "claude").is_err());
+        let mut local = task;
+        local.destination = json!({"type":"none"});
+        let params = conversion_params(&local, "claude").unwrap();
+        assert_eq!(params["model"], "test-model");
+        assert_eq!(params["cwd"], "/tmp/project");
+        assert_eq!(params["skill"], "review");
+    }
 
     /// A scheduled task plus a plain (non-temp: the pool has one connection,
     /// but this keeps it independent of that) trigger that fails every cursor
@@ -2635,15 +2749,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shell_retry_counts_attempts_and_stops_on_success() {
+    async fn shell_retries_never_repeat_an_exited_command() {
         let cwd = std::env::temp_dir();
         let cwd = cwd.to_string_lossy();
         let zero = [Duration::ZERO];
-        // An always-failing command runs 1 + max_retries times, and still returns
-        // its (failed) output so a report can be built.
+        // A process that exited may have already changed state. Keep its
+        // failed output, but don't repeat the side effects.
         let (res, attempts) =
             run_shell_with_retry("exit 3", &cwd, 2, Duration::from_secs(10), &zero, None).await;
-        assert_eq!(attempts, 3);
+        assert_eq!(attempts, 1);
         let out = res.expect("output captured even when the command fails");
         assert!(!out.status.success());
         // A succeeding command runs exactly once.

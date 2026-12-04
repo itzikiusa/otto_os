@@ -71,7 +71,7 @@
           aria-label={link.label}
           title={link.label}
           onclick={(e) => { e.stopPropagation(); void openExternal(link.url); }}
-        ><Icon name="slack" size={13} /></button>
+        ><Icon name={run.origin?.source === 'slack' ? 'slack' : 'external'} size={13} /></button>
       {/if}
       {#if primaryAction && primaryAction.action && primaryAction.label}
         {@const act = primaryAction}

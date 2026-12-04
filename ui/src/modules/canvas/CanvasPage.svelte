@@ -96,11 +96,27 @@
     if (id) void canvas.open(id).catch(() => {});
   }
 
+  // Track requested scene switch so a slow GET shows an "Opening..." state
+  // instead of leaving the previous board looking current.
+  let openingScene = $state<{ id: string; title: string } | null>(null);
+  const openingTitle = $derived(
+    openingScene && openingScene.id !== canvas.currentId && canvas.loadErrorId !== openingScene.id
+      ? openingScene.title
+      : null,
+  );
+  $effect(() => {
+    if (openingScene && (canvas.currentId === openingScene.id || canvas.loadErrorId === openingScene.id)) {
+      openingScene = null;
+    }
+  });
+
   // Honor a deep-link request (e.g. Discovery-Chat "Open in Canvas").
   $effect(() => {
     const id = canvas.pendingOpenId;
     if (id) {
       canvas.pendingOpenId = null;
+      const match = canvas.scenes.find((s) => s.id === id);
+      openingScene = { id, title: match?.title ?? 'scene' };
       picking = true;
       phoneOpen = true;
       void canvas
@@ -220,9 +236,20 @@
     testid="canvas-page"
   >
     {#snippet list()}
-      <SceneList onnew={newSceneMenu} onpick={() => (phoneOpen = true)} />
+      <SceneList
+        onnew={newSceneMenu}
+        onpick={(s) => {
+          phoneOpen = true;
+          if (canvas.currentId !== s.id) openingScene = { id: s.id, title: s.title };
+        }}
+      />
     {/snippet}
     <section class="main">
+      {#if openingTitle}
+        <div class="opening-bar" use:announceShown={`Opening ${openingTitle}`} data-testid="canvas-opening">
+          Opening “{openingTitle}”…
+        </div>
+      {/if}
       {#if canvas.loadError && canvas.scene && canvas.currentId}
         <!-- Opening another scene failed: keep the open board, say so above it. -->
         <LoadState what="that scene" variant="compact" error={canvas.loadError} empty onretry={retryOpen} />
@@ -241,7 +268,7 @@
       {:else if canvas.scene && canvas.currentId}
         <!-- Remount the board when switching scenes so each loads its own source. -->
         {#key canvas.currentId}
-          <div class="editor-host">
+          <div class="editor-host" class:is-opening={!!openingTitle} aria-busy={!!openingTitle}>
             {#if isExcalidraw}
               <ExcalidrawCanvas bind:this={editor} />
             {:else if isD2}
@@ -334,12 +361,23 @@
     display: flex;
     flex-direction: column;
   }
+  .opening-bar {
+    padding: 6px 14px;
+    border-block-end: 1px solid var(--border);
+    background: var(--info-soft);
+    color: var(--text);
+    font-size: var(--fs-s);
+  }
   .editor-host {
     container: canvas-editor / inline-size;
     flex: 1 1 auto;
     position: relative;
     min-width: 0;
     min-height: 0;
+  }
+  .editor-host.is-opening {
+    opacity: var(--disabled-opacity);
+    pointer-events: none;
   }
   /* Ask-AI launcher — bottom-center so it clears Excalidraw's top toolbar. */
   .ai-bar {

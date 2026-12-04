@@ -412,13 +412,75 @@ export function normalizeNotebookOutputs(outputs: readonly NotebookOutput[]): No
   return items;
 }
 
-/** Apply one streamed `/ide/notebooks/stream` output event to a cell's live outputs. */
+export type NotebookStreamEventInput =
+  | { kind: 'clear_output' }
+  | { kind: 'output_snapshot'; outputs: Record<string, unknown>[] }
+  | {
+      kind: 'output';
+      index: number;
+      output: Record<string, unknown>;
+      append?: boolean;
+      delta?: string;
+    }
+  | {
+      kind: 'output_delta' | 'output_append';
+      index: number;
+      name?: string;
+      delta?: string;
+      text?: string;
+      append?: boolean;
+      output?: Record<string, unknown>;
+    };
+
+function mergeStreamChunk(prevText: unknown, chunk: string): string {
+  const base = Array.isArray(prevText) ? prevText.join('') : typeof prevText === 'string' ? prevText : '';
+  return `${base}${chunk}`;
+}
+
+/** Apply one streamed `/ide/notebooks/stream` output event (snapshot or append delta)
+ *  to a cell's live outputs without O(N^2) line re-concatenation. */
 export function applyNotebookStreamOutput(
   outputs: readonly NotebookOutput[],
-  ev: { kind: 'output'; index: number; output: Record<string, unknown> } | { kind: 'clear_output' },
+  ev: NotebookStreamEventInput,
 ): NotebookOutput[] {
   if (ev.kind === 'clear_output') return [];
+  if (ev.kind === 'output_snapshot') {
+    return (Array.isArray(ev.outputs) ? ev.outputs : []) as unknown as NotebookOutput[];
+  }
   const next = [...outputs];
+  const existing = next[ev.index] as unknown as Record<string, unknown> | undefined;
+  if (ev.kind === 'output_delta' || ev.kind === 'output_append' || (ev.kind === 'output' && (ev.append || typeof ev.delta === 'string'))) {
+    const chunk =
+      ev.kind === 'output_delta' || ev.kind === 'output_append'
+        ? (ev.delta ?? ev.text ?? (typeof ev.output?.text === 'string' ? ev.output.text : ''))
+        : (ev.delta ?? (typeof ev.output?.text === 'string' ? ev.output.text : ''));
+    const streamName =
+      ev.kind === 'output_delta' || ev.kind === 'output_append'
+        ? ev.name === 'stderr'
+          ? 'stderr'
+          : (typeof existing?.name === 'string' ? existing.name : 'stdout')
+        : (typeof existing?.name === 'string'
+            ? existing.name
+            : typeof ev.output?.name === 'string'
+              ? ev.output.name
+              : 'stdout');
+    if (existing && existing.output_type === 'stream') {
+      next[ev.index] = {
+        ...existing,
+        name: streamName,
+        text: mergeStreamChunk(existing.text, chunk),
+      } as unknown as NotebookOutput;
+    } else if (ev.output && !existing) {
+      next[ev.index] = ev.output as unknown as NotebookOutput;
+    } else {
+      next[ev.index] = {
+        output_type: 'stream',
+        name: streamName,
+        text: chunk,
+      } as unknown as NotebookOutput;
+    }
+    return next.filter((o) => o !== undefined);
+  }
   next[ev.index] = ev.output as unknown as NotebookOutput;
   return next.filter((o) => o !== undefined);
 }

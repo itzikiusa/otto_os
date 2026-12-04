@@ -16,6 +16,13 @@ import {
   visibleRightTabs,
   withFolderPick,
 } from '../src/lib/rightTabs.ts';
+import {
+  addOpenTab,
+  keepOnlyOpenTab,
+  parseOpenTabs,
+  removeOpenTab,
+  resolveOpenTabs,
+} from '../src/shell/rightPanelTabs.ts';
 
 const ids = (place: Parameters<typeof visibleRightTabs>[0]) => visibleRightTabs(place).map((t) => t.id);
 
@@ -125,4 +132,106 @@ test('RightPanel flushNotes clears earlier failed draft A when newer save B succ
   await ctx.flushNotes();
   assert.equal(ctx.saveState, 'saved');
   assert.equal(failedNotesDrafts.has(notesKey('ws1', 'tok1')), false, 'newer successful save B must clear failed draft A');
+});
+
+test('on-demand open tabs: parseOpenTabs deduplicates and ignores malformed input', () => {
+  assert.deepEqual(parseOpenTabs(null), []);
+  assert.deepEqual(parseOpenTabs('not-json'), []);
+  assert.deepEqual(parseOpenTabs('{}'), []);
+  assert.deepEqual(parseOpenTabs('["git","files","git","",42,"notes"]'), ['git', 'files', 'notes']);
+});
+
+test('on-demand open tabs: resolveOpenTabs keeps page-available order and always includes shown', () => {
+  const avail = [
+    { id: 'git', label: 'Git' },
+    { id: 'files', label: 'Files' },
+    { id: 'notes', label: 'Notes' },
+  ];
+  assert.deepEqual(
+    resolveOpenTabs(avail, ['notes', 'activity', 'files'], 'files').map((t) => t.id),
+    ['notes', 'files'],
+  );
+  // Active tab not yet in openIds is always surfaced so the header matches the body.
+  assert.deepEqual(
+    resolveOpenTabs(avail, ['notes'], 'git').map((t) => t.id),
+    ['notes', 'git'],
+  );
+  assert.deepEqual(resolveOpenTabs(avail, [], null), []);
+});
+
+test('on-demand open tabs: addOpenTab, removeOpenTab and keepOnlyOpenTab handle tab switching & drawer collapse', () => {
+  const initial = ['git', 'files'];
+  assert.equal(addOpenTab(initial, 'git'), initial);
+  assert.deepEqual(addOpenTab(initial, 'notes'), ['git', 'files', 'notes']);
+
+  // Closing an inactive tab keeps the active tab selected.
+  assert.deepEqual(removeOpenTab(['git', 'files', 'notes'], ['git', 'files', 'notes'], 'notes', 'files'), {
+    openIds: ['git', 'files'],
+    nextActive: 'files',
+  });
+  // Closing the active tab selects the neighbor at the same/previous index.
+  assert.deepEqual(removeOpenTab(['git', 'files', 'notes'], ['git', 'files', 'notes'], 'files', 'files'), {
+    openIds: ['git', 'notes'],
+    nextActive: 'notes',
+  });
+  assert.deepEqual(removeOpenTab(['git', 'files'], ['git', 'files'], 'files', 'files'), {
+    openIds: ['git'],
+    nextActive: 'git',
+  });
+  // Closing the last visible tab returns nextActive: null (collapsing the drawer) while preserving off-page tabs.
+  assert.deepEqual(removeOpenTab(['activity', 'git'], ['git', 'files'], 'git', 'git'), {
+    openIds: ['activity'],
+    nextActive: null,
+  });
+
+  const only = keepOnlyOpenTab(['git', 'files', 'notes'], 'files');
+  assert.deepEqual(only, ['files']);
+  assert.equal(keepOnlyOpenTab(only, 'files'), only);
+});
+
+test('RightPanel selectTab, closeTab and collapse drive on-demand drawer state cleanly', () => {
+  const setRightCalls: Array<[boolean, string]> = [];
+  let toggleCount = 0;
+  const pageEvents: boolean[] = [];
+  let nextCloseResult: string | null = 'files';
+  const ensured: string[] = [];
+
+  const ctx = componentFunctions(
+    new URL('../src/shell/RightPanel.svelte', import.meta.url),
+    ['selectTab', 'closeTab', 'collapse'],
+    {
+      shown: 'page:agents-session',
+      tabsEl: null,
+      addBtnEl: null,
+      tick: () => Promise.resolve(),
+      rightPanel: {
+        pageTabs: [{ id: 'page:agents-session', onshow: (v: boolean) => pageEvents.push(v) }],
+        ensureOpenTab: (id: string) => ensured.push(id),
+        closeOpenTab: () => nextCloseResult,
+      },
+      ui: {
+        rightTabNow: 'git',
+        setRight: (open: boolean, tab: string) => setRightCalls.push([open, tab]),
+        toggleRight: () => {
+          toggleCount += 1;
+        },
+      },
+    },
+  );
+
+  ctx.selectTab('files');
+  assert.deepEqual(ensured, ['files']);
+  assert.deepEqual(setRightCalls, [[true, 'files']]);
+
+  ctx.closeTab('page:agents-session');
+  assert.deepEqual(pageEvents, [false]);
+  assert.deepEqual(setRightCalls.at(-1), [true, 'files']);
+
+  nextCloseResult = null;
+  ctx.closeTab('files');
+  assert.deepEqual(setRightCalls.at(-1), [false, 'git']);
+
+  ctx.collapse();
+  assert.equal(toggleCount, 1);
+  assert.deepEqual(pageEvents, [false, false]);
 });

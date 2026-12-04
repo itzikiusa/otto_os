@@ -14,11 +14,11 @@ use crate::types::{
 };
 
 use super::fs_ops::{
-    build_file_read_resp_owned, build_remote_tree_entries, invalidate_dir_listing_cache,
-    list_local_dir_canonical_sync, mutate_local_fs_in_roots, mutate_remote_fs, normalize_arch_name,
-    normalize_os_name, parse_uname_output, read_local_file_sync, resolve_local_existing_in_roots,
-    sha256_hex, verify_local_expected_sha, verify_remote_expected_sha, write_local_atomic,
-    HistoryWriteOpts,
+    build_file_read_resp_owned, build_remote_tree_entries, entry_byte_weight,
+    invalidate_dir_listing_cache, list_local_dir_canonical_sync, mutate_local_fs_in_roots,
+    mutate_remote_fs, normalize_arch_name, normalize_os_name, parse_uname_output,
+    read_and_verify_local_expected_sha, read_local_file_sync, resolve_local_existing_in_roots,
+    sha256_hex, verify_remote_expected_sha, write_local_atomic, HistoryWriteOpts,
 };
 use super::sdk_paths::{
     is_virtual_archive_uri, read_virtual_java_archive, resolve_local_readable_lazy,
@@ -27,6 +27,61 @@ use super::{
     remote_parent, resolve_local_prospective_in_roots, resolve_remote_in_roots,
     resolve_remote_in_roots_or_sdk, ResolvedTarget, TargetManager, MAX_FILE_READ_BYTES,
 };
+
+/// Aggregate entry and payload budgets shared across a single `/ide/fs/tree`
+/// response (primary directory + `paths` batch).
+const MAX_TREE_BATCH_ENTRIES: usize = 5_000;
+const MAX_TREE_BATCH_BYTES: usize = 2 * 1024 * 1024;
+/// Raw `ls -la` lines one SSH tree read buffers. Paging (`offset`/`limit`) applies to the
+/// sorted FULL listing, so the cap must sit far above one page or every page past the
+/// first [`MAX_TREE_BATCH_ENTRIES`] raw lines would come back empty.
+const MAX_SSH_TREE_RAW_ENTRIES: usize = 100_000;
+
+/// Filter + sort a raw SFTP listing and cut the requested page from the FULL result.
+/// Returns `(page, total_entries, entries_truncated)`; `entries_truncated` is also set
+/// when the raw listing itself hit [`MAX_SSH_TREE_RAW_ENTRIES`] (`sftp_truncated`).
+fn page_remote_tree_listing(
+    remote_dir: &str,
+    raw_entries: Vec<otto_ssh::SftpEntry>,
+    sftp_truncated: bool,
+    show_hidden: bool,
+    offset: usize,
+    limit: usize,
+) -> (Vec<crate::types::IdeFsEntry>, usize, bool) {
+    let all_entries = build_remote_tree_entries(remote_dir, raw_entries, show_hidden);
+    let total_entries = all_entries.len();
+    let (entries, _, page_truncated) =
+        take_paged_entries(&all_entries, offset, limit, MAX_TREE_BATCH_BYTES);
+    (entries, total_entries, sftp_truncated || page_truncated)
+}
+
+fn take_paged_entries(
+    all: &[crate::types::IdeFsEntry],
+    offset: usize,
+    max_entries: usize,
+    max_bytes: usize,
+) -> (Vec<crate::types::IdeFsEntry>, usize, bool) {
+    let total = all.len();
+    let start = offset.min(total);
+    if start >= total || max_entries == 0 {
+        return (Vec::new(), 0, start < total);
+    }
+    let mut out = Vec::with_capacity((total - start).min(max_entries));
+    let mut bytes = 0usize;
+    for entry in &all[start..] {
+        if out.len() >= max_entries {
+            break;
+        }
+        let w = entry_byte_weight(entry);
+        if !out.is_empty() && bytes.saturating_add(w) > max_bytes {
+            break;
+        }
+        bytes = bytes.saturating_add(w);
+        out.push(entry.clone());
+    }
+    let truncated = start + out.len() < total;
+    (out, bytes, truncated)
+}
 
 impl TargetManager {
     /// Detect `(os, arch)` of `target` (`macos`/`linux` × `aarch64`/`x86_64`).
@@ -75,7 +130,24 @@ impl TargetManager {
         path: Option<&str>,
         show_hidden: bool,
     ) -> Result<IdeFsTreeResp> {
+        self.list_tree_paged(target, path, show_hidden, None, None)
+            .await
+    }
+
+    /// Paged shallow 1-level directory listing on `target` bounded by entry and byte budgets.
+    pub async fn list_tree_paged(
+        &self,
+        target: &ResolvedTarget,
+        path: Option<&str>,
+        show_hidden: bool,
+        offset: Option<usize>,
+        limit: Option<usize>,
+    ) -> Result<IdeFsTreeResp> {
         let platform = self.detect_platform(target).await?;
+        let req_offset = offset.unwrap_or(0);
+        let req_limit = limit
+            .unwrap_or(MAX_TREE_BATCH_ENTRIES)
+            .clamp(1, MAX_TREE_BATCH_ENTRIES);
         match target {
             ResolvedTarget::Local {
                 root,
@@ -91,22 +163,38 @@ impl TargetManager {
                 let path_is_empty = path_owned.trim().is_empty();
                 // Collapse canonicalize + read_dir + in-process gitignore evaluation
                 // into a single spawn_blocking hop.
-                let (resolved_dir, matched_root, mut entries, fallback_cands) =
-                    tokio::task::spawn_blocking(move || {
-                        let (resolved_dir, matched_root) = resolve_local_existing_in_roots(
-                            &root_buf,
-                            &add_roots_buf,
-                            is_root,
-                            &path_owned,
-                        )?;
-                        let mut entries =
-                            list_local_dir_canonical_sync(&resolved_dir, show_hidden, !is_root)?;
-                        let fallback =
-                            super::tree_ignored::mark_git_ignored_sync(&resolved_dir, &mut entries);
-                        Ok::<_, Error>((resolved_dir, matched_root, entries, fallback))
-                    })
-                    .await
-                    .map_err(|e| Error::Internal(format!("list_tree join: {e}")))??;
+                let (
+                    resolved_dir,
+                    matched_root,
+                    mut entries,
+                    total_entries,
+                    truncated,
+                    fallback_cands,
+                ) = tokio::task::spawn_blocking(move || {
+                    let (resolved_dir, matched_root) = resolve_local_existing_in_roots(
+                        &root_buf,
+                        &add_roots_buf,
+                        is_root,
+                        &path_owned,
+                    )?;
+                    let cached =
+                        list_local_dir_canonical_sync(&resolved_dir, show_hidden, !is_root)?;
+                    let total_entries = cached.len();
+                    let (mut entries, _, truncated) =
+                        take_paged_entries(&cached, req_offset, req_limit, MAX_TREE_BATCH_BYTES);
+                    let fallback =
+                        super::tree_ignored::mark_git_ignored_sync(&resolved_dir, &mut entries);
+                    Ok::<_, Error>((
+                        resolved_dir,
+                        matched_root,
+                        entries,
+                        total_entries,
+                        truncated,
+                        fallback,
+                    ))
+                })
+                .await
+                .map_err(|e| Error::Internal(format!("list_tree join: {e}")))??;
                 if path_is_empty {
                     if let Some(pool) = &self.lsp_pool {
                         pool.evict_detached_other_roots_for_user(
@@ -141,6 +229,10 @@ impl TargetManager {
                     target_arch: platform.arch,
                     entries,
                     listings: Vec::new(),
+                    total_entries: Some(total_entries),
+                    truncated,
+                    deferred_paths: Vec::new(),
+                    entries_truncated: truncated,
                 })
             }
             ResolvedTarget::Ssh {
@@ -152,8 +244,17 @@ impl TargetManager {
                 let (remote_dir, matched_root) =
                     resolve_remote_in_roots(root, additional_roots, path.unwrap_or(""))?;
                 let sftp = self.acquire_sftp(actor_id, spec)?;
-                let (raw_entries, _) = sftp.list_capped(&remote_dir, 5_000).await?;
-                let entries = build_remote_tree_entries(&remote_dir, raw_entries, show_hidden);
+                let (raw_entries, sftp_truncated) = sftp
+                    .list_capped(&remote_dir, MAX_SSH_TREE_RAW_ENTRIES)
+                    .await?;
+                let (entries, total_entries, entries_truncated) = page_remote_tree_listing(
+                    &remote_dir,
+                    raw_entries,
+                    sftp_truncated,
+                    show_hidden,
+                    req_offset,
+                    req_limit,
+                );
                 let parent = if remote_dir == matched_root {
                     None
                 } else {
@@ -167,6 +268,10 @@ impl TargetManager {
                     target_arch: platform.arch,
                     entries,
                     listings: Vec::new(),
+                    total_entries: Some(total_entries),
+                    truncated: entries_truncated,
+                    deferred_paths: Vec::new(),
+                    entries_truncated,
                 })
             }
         }
@@ -182,10 +287,31 @@ impl TargetManager {
         more: Vec<String>,
         show_hidden: bool,
     ) -> Result<IdeFsTreeResp> {
+        self.list_tree_with_more_paged(target, path, more, show_hidden, None, None)
+            .await
+    }
+
+    /// Paged shallow 1-level directory listing for `path` plus `more` folders sharing an
+    /// aggregate entry and byte budget across the whole response.
+    pub async fn list_tree_with_more_paged(
+        &self,
+        target: &ResolvedTarget,
+        path: Option<&str>,
+        more: Vec<String>,
+        show_hidden: bool,
+        offset: Option<usize>,
+        limit: Option<usize>,
+    ) -> Result<IdeFsTreeResp> {
         if more.is_empty() {
-            return self.list_tree(target, path, show_hidden).await;
+            return self
+                .list_tree_paged(target, path, show_hidden, offset, limit)
+                .await;
         }
         let platform = self.detect_platform(target).await?;
+        let req_offset = offset.unwrap_or(0);
+        let req_limit = limit
+            .unwrap_or(MAX_TREE_BATCH_ENTRIES)
+            .clamp(1, MAX_TREE_BATCH_ENTRIES);
         match target {
             ResolvedTarget::Local {
                 root,
@@ -200,39 +326,68 @@ impl TargetManager {
                 let path_owned = path.unwrap_or("").to_string();
                 let path_is_empty = path_owned.trim().is_empty();
                 // Collapse path resolution, directory listing, and in-process gitignore
-                // evaluation for primary + all extra dirs into ONE spawn_blocking hop.
-                let (resolved_dir, matched_root, req_paths, mut batch, fallbacks) =
-                    tokio::task::spawn_blocking(move || {
-                        let (resolved_dir, matched_root) = resolve_local_existing_in_roots(
-                            &root_buf,
-                            &add_roots_buf,
-                            is_root,
-                            &path_owned,
-                        )?;
-                        let restricted = !is_root;
-                        let primary =
-                            list_local_dir_canonical_sync(&resolved_dir, show_hidden, restricted)?;
-                        let mut batch: Vec<(std::path::PathBuf, Vec<crate::types::IdeFsEntry>)> =
-                            Vec::with_capacity(1 + more.len());
-                        let mut req_paths: Vec<String> = Vec::with_capacity(more.len());
-                        batch.push((resolved_dir.clone(), primary));
-                        if more.len() >= 8 {
-                            // Bounded scan concurrency for large expanded-folder batches (`I09`),
-                            // preserving exact `more` input order.
+                // evaluation for primary + budgeted extra dirs into ONE spawn_blocking hop.
+                let (
+                    resolved_dir,
+                    matched_root,
+                    total_entries,
+                    truncated,
+                    primary_truncated,
+                    deferred_paths,
+                    req_paths,
+                    mut batch,
+                    fallbacks,
+                ) = tokio::task::spawn_blocking(move || {
+                    let (resolved_dir, matched_root) = resolve_local_existing_in_roots(
+                        &root_buf,
+                        &add_roots_buf,
+                        is_root,
+                        &path_owned,
+                    )?;
+                    let restricted = !is_root;
+                    let primary_arc =
+                        list_local_dir_canonical_sync(&resolved_dir, show_hidden, restricted)?;
+                    let total_entries = primary_arc.len();
+                    let (primary, primary_bytes, primary_truncated) = take_paged_entries(
+                        &primary_arc,
+                        req_offset,
+                        req_limit,
+                        MAX_TREE_BATCH_BYTES,
+                    );
+                    let mut truncated = primary_truncated;
+                    let mut agg_entries = primary.len();
+                    let mut agg_bytes = primary_bytes;
+                    let mut batch: Vec<(std::path::PathBuf, Vec<crate::types::IdeFsEntry>)> =
+                        Vec::with_capacity(1 + more.len().min(64));
+                    // `(requested path, listing cut short)` per extra `batch` slot.
+                    let mut req_paths: Vec<(String, bool)> = Vec::with_capacity(more.len().min(64));
+                    let mut deferred_paths: Vec<String> = Vec::new();
+                    batch.push((resolved_dir.clone(), primary));
+
+                    let scan_wave = |wave: &[String]| -> Vec<
+                        Option<(
+                            std::path::PathBuf,
+                            std::sync::Arc<[crate::types::IdeFsEntry]>,
+                        )>,
+                    > {
+                        if wave.len() >= 4 {
                             let worker_count = std::thread::available_parallelism()
                                 .map(|n| n.get())
                                 .unwrap_or(4)
                                 .clamp(2, 4)
-                                .min(more.len());
-                            type TreeScanSlot =
-                                Option<(String, std::path::PathBuf, Vec<crate::types::IdeFsEntry>)>;
+                                .min(wave.len());
                             let next = std::sync::atomic::AtomicUsize::new(0);
-                            let slots: Vec<std::sync::Mutex<TreeScanSlot>> = (0..more.len())
+                            type DirListingSlot = std::sync::Mutex<
+                                Option<(
+                                    std::path::PathBuf,
+                                    std::sync::Arc<[crate::types::IdeFsEntry]>,
+                                )>,
+                            >;
+                            let slots: Vec<DirListingSlot> = (0..wave.len())
                                 .map(|_| std::sync::Mutex::new(None))
                                 .collect();
                             std::thread::scope(|scope| {
                                 for _ in 0..worker_count {
-                                    let more_ref = &more;
                                     let slots_ref = &slots;
                                     let next_ref = &next;
                                     let root_ref = &root_buf;
@@ -240,10 +395,10 @@ impl TargetManager {
                                     scope.spawn(move || loop {
                                         let idx = next_ref
                                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                        if idx >= more_ref.len() {
+                                        if idx >= wave.len() {
                                             break;
                                         }
-                                        let raw = &more_ref[idx];
+                                        let raw = &wave[idx];
                                         if let Ok((dir, _)) = resolve_local_existing_in_roots(
                                             root_ref, add_ref, is_root, raw,
                                         ) {
@@ -255,43 +410,92 @@ impl TargetManager {
                                                 *slots_ref[idx]
                                                     .lock()
                                                     .unwrap_or_else(|e| e.into_inner()) =
-                                                    Some((raw.clone(), dir, entries));
+                                                    Some((dir, entries));
                                             }
                                         }
                                     });
                                 }
                             });
-                            for slot in slots {
-                                if let Some((raw, dir, entries)) =
-                                    slot.into_inner().unwrap_or_else(|e| e.into_inner())
-                                {
-                                    req_paths.push(raw);
-                                    batch.push((dir, entries));
-                                }
-                            }
+                            slots
+                                .into_iter()
+                                .map(|s| s.into_inner().unwrap_or_else(|e| e.into_inner()))
+                                .collect()
                         } else {
-                            for raw in more {
-                                if let Ok((dir, _)) = resolve_local_existing_in_roots(
-                                    &root_buf,
-                                    &add_roots_buf,
-                                    is_root,
-                                    &raw,
-                                ) {
-                                    if let Ok(entries) =
-                                        list_local_dir_canonical_sync(&dir, show_hidden, restricted)
-                                    {
-                                        req_paths.push(raw);
-                                        batch.push((dir, entries));
-                                    }
-                                }
-                            }
+                            wave.iter()
+                                .map(|raw| {
+                                    let (dir, _) = resolve_local_existing_in_roots(
+                                        &root_buf,
+                                        &add_roots_buf,
+                                        is_root,
+                                        raw,
+                                    )
+                                    .ok()?;
+                                    let entries = list_local_dir_canonical_sync(
+                                        &dir,
+                                        show_hidden,
+                                        restricted,
+                                    )
+                                    .ok()?;
+                                    Some((dir, entries))
+                                })
+                                .collect()
                         }
-                        let fallbacks =
-                            super::tree_ignored::mark_git_ignored_batch_sync(&mut batch);
-                        Ok::<_, Error>((resolved_dir, matched_root, req_paths, batch, fallbacks))
-                    })
-                    .await
-                    .map_err(|e| Error::Internal(format!("list_tree_with_more join: {e}")))??;
+                    };
+
+                    for wave in more.chunks(8) {
+                        if agg_entries >= MAX_TREE_BATCH_ENTRIES
+                            || agg_bytes >= MAX_TREE_BATCH_BYTES
+                        {
+                            truncated = true;
+                            deferred_paths.extend(wave.iter().cloned());
+                            continue;
+                        }
+                        let scanned = scan_wave(wave);
+                        for (raw, slot) in wave.iter().zip(scanned) {
+                            let Some((dir, entries_arc)) = slot else {
+                                continue;
+                            };
+                            if agg_entries >= MAX_TREE_BATCH_ENTRIES
+                                || agg_bytes >= MAX_TREE_BATCH_BYTES
+                            {
+                                truncated = true;
+                                deferred_paths.push(raw.clone());
+                                continue;
+                            }
+                            let rem_entries = MAX_TREE_BATCH_ENTRIES - agg_entries;
+                            let rem_bytes = MAX_TREE_BATCH_BYTES - agg_bytes;
+                            let (taken, taken_bytes, dir_truncated) =
+                                take_paged_entries(&entries_arc, 0, rem_entries, rem_bytes);
+                            if dir_truncated && taken.is_empty() && !entries_arc.is_empty() {
+                                truncated = true;
+                                deferred_paths.push(raw.clone());
+                                continue;
+                            }
+                            if dir_truncated {
+                                truncated = true;
+                            }
+                            agg_entries = agg_entries.saturating_add(taken.len());
+                            agg_bytes = agg_bytes.saturating_add(taken_bytes);
+                            req_paths.push((raw.clone(), dir_truncated));
+                            batch.push((dir, taken));
+                        }
+                    }
+
+                    let fallbacks = super::tree_ignored::mark_git_ignored_batch_sync(&mut batch);
+                    Ok::<_, Error>((
+                        resolved_dir,
+                        matched_root,
+                        total_entries,
+                        truncated,
+                        primary_truncated,
+                        deferred_paths,
+                        req_paths,
+                        batch,
+                        fallbacks,
+                    ))
+                })
+                .await
+                .map_err(|e| Error::Internal(format!("list_tree_with_more join: {e}")))??;
 
                 if path_is_empty {
                     if let Some(pool) = &self.lsp_pool {
@@ -313,9 +517,10 @@ impl TargetManager {
                 let listings: Vec<IdeFsTreeListing> = req_paths
                     .into_iter()
                     .zip(batch_iter)
-                    .map(|(req_path, (_, dir_entries))| IdeFsTreeListing {
+                    .map(|((req_path, cut), (_, dir_entries))| IdeFsTreeListing {
                         path: req_path,
                         entries: dir_entries,
+                        truncated: cut,
                     })
                     .collect();
 
@@ -335,25 +540,66 @@ impl TargetManager {
                     target_arch: platform.arch,
                     entries,
                     listings,
+                    total_entries: Some(total_entries),
+                    truncated,
+                    deferred_paths,
+                    entries_truncated: primary_truncated,
                 })
             }
             ResolvedTarget::Ssh { .. } => {
                 use futures_util::StreamExt;
-                let mut resp = self.list_tree(target, path, show_hidden).await?;
-                resp.listings = futures_util::stream::iter(more)
-                    .map(|p| async move {
-                        self.list_tree(target, Some(&p), show_hidden)
-                            .await
-                            .ok()
-                            .map(|l| IdeFsTreeListing {
-                                path: p,
-                                entries: l.entries,
+                let mut resp = self
+                    .list_tree_paged(target, path, show_hidden, offset, limit)
+                    .await?;
+                let mut agg_entries = resp.entries.len();
+                let mut agg_bytes: usize = resp.entries.iter().map(entry_byte_weight).sum();
+                for wave in more.chunks(8) {
+                    if agg_entries >= MAX_TREE_BATCH_ENTRIES || agg_bytes >= MAX_TREE_BATCH_BYTES {
+                        resp.truncated = true;
+                        resp.deferred_paths.extend(wave.iter().cloned());
+                        continue;
+                    }
+                    let wave_results: Vec<(String, Option<IdeFsTreeResp>)> =
+                        futures_util::stream::iter(wave.iter().cloned())
+                            .map(|p| async move {
+                                let res = self.list_tree(target, Some(&p), show_hidden).await.ok();
+                                (p, res)
                             })
-                    })
-                    .buffered(8)
-                    .filter_map(std::future::ready)
-                    .collect()
-                    .await;
+                            .buffered(8)
+                            .collect()
+                            .await;
+                    for (p, res_opt) in wave_results {
+                        let Some(l) = res_opt else {
+                            continue;
+                        };
+                        if agg_entries >= MAX_TREE_BATCH_ENTRIES
+                            || agg_bytes >= MAX_TREE_BATCH_BYTES
+                        {
+                            resp.truncated = true;
+                            resp.deferred_paths.push(p);
+                            continue;
+                        }
+                        let rem_entries = MAX_TREE_BATCH_ENTRIES - agg_entries;
+                        let rem_bytes = MAX_TREE_BATCH_BYTES - agg_bytes;
+                        let (taken, taken_bytes, dir_truncated) =
+                            take_paged_entries(&l.entries, 0, rem_entries, rem_bytes);
+                        let cut = dir_truncated || l.entries_truncated;
+                        if cut {
+                            resp.truncated = true;
+                        }
+                        if cut && taken.is_empty() && !l.entries.is_empty() {
+                            resp.deferred_paths.push(p);
+                            continue;
+                        }
+                        agg_entries = agg_entries.saturating_add(taken.len());
+                        agg_bytes = agg_bytes.saturating_add(taken_bytes);
+                        resp.listings.push(IdeFsTreeListing {
+                            path: p,
+                            entries: taken,
+                            truncated: cut,
+                        });
+                    }
+                }
                 Ok(resp)
             }
         }
@@ -526,30 +772,17 @@ impl TargetManager {
                         }
                     }
                 }
-                if let Some(exp) = expected_sha256.filter(|s| !s.is_empty()) {
-                    verify_local_expected_sha(&dest, exp).await?;
-                }
-                if history_opts.enabled {
-                    if let Some(hist) = &self.history {
-                        let hist_clone = hist.clone();
-                        let mr = matched_root.clone();
-                        let dest_clone = dest.clone();
-                        let ret = history_opts.retention_days;
-                        let _ = tokio::task::spawn_blocking(move || {
-                            if dest_clone.is_file() {
-                                let _ = hist_clone.record_existing_file_with_retention_sync(
-                                    &mr,
-                                    &dest_clone,
-                                    "external",
-                                    "Before edit",
-                                    true,
-                                    ret,
-                                );
-                            }
-                        })
-                        .await;
-                    }
-                }
+                let capture_cap = if history_opts.enabled && self.history.is_some() {
+                    Some(crate::local_history::MAX_HISTORY_FILE_BYTES)
+                } else {
+                    None
+                };
+                let pre_edit = read_and_verify_local_expected_sha(
+                    &dest,
+                    expected_sha256.filter(|s| !s.is_empty()),
+                    capture_cap,
+                )
+                .await?;
                 write_local_atomic(&dest, new_bytes, self.lsp_pool.as_deref()).await?;
                 if matches!(
                     dest.file_name().and_then(|n| n.to_str()),
@@ -563,15 +796,16 @@ impl TargetManager {
                         let mr = matched_root.clone();
                         let dest_clone = dest.clone();
                         let saved_bytes = new_bytes.to_vec();
+                        let saved_sha = new_sha.clone();
                         let ret = history_opts.retention_days;
                         let _ = tokio::task::spawn_blocking(move || {
-                            let _ = hist_clone.record_bytes_with_retention_sync(
+                            let pre_ref =
+                                pre_edit.as_ref().map(|(b, s)| (b.as_slice(), s.as_str()));
+                            let _ = hist_clone.record_save_pair_with_retention_sync(
                                 &mr,
                                 &dest_clone,
-                                &saved_bytes,
-                                "saved",
-                                "Saved",
-                                true,
+                                pre_ref,
+                                (&saved_bytes, &saved_sha),
                                 ret,
                             );
                         })

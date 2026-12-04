@@ -25,8 +25,9 @@
     onrun?: () => void;
     onnewworkflow?: () => void;
     workflowFilter?: string | null;
+    refreshKey?: number;
   }
-  let { workspaceId, active, workflows, onopen, menu, onrun, onnewworkflow, workflowFilter = $bindable(null) }: Props = $props();
+  let { workspaceId, active, workflows, onopen, menu, onrun, onnewworkflow, workflowFilter = $bindable(null), refreshKey = 0 }: Props = $props();
 
   const unread = seenRuns();
   onDestroy(markInboxSeen);
@@ -45,6 +46,7 @@
   let q = $state('');
   let statusFilter = $state<RunStatusFilter>('all');
   let recent = $state<InboxRun[]>([]);
+  let recentKey = $state('');
   let next = $state<string | null>(null);
   let loading = $state(true);
   let error = $state<string | null>(null);
@@ -79,6 +81,7 @@
     const wid = workspaceId;
     const key = params();
     void reload;
+    void refreshKey;
     moreSeq++;
     moreAc?.abort();
     moreAc = null;
@@ -87,6 +90,15 @@
     loadingMore = false;
     error = null;
     moreError = null;
+    // Running runs live in the Running / Needs you folds (from `active`);
+    // Recent only holds finished ones, so a Running filter fetches nothing.
+    if (statusFilter === 'running') {
+      recent = [];
+      recentKey = key;
+      next = null;
+      loading = false;
+      return;
+    }
     let firstFetch = true;
     const poller = liveQuery({
       on: ['workflow_run_updated'],
@@ -101,6 +113,7 @@
           const incoming = page.items.map(fromHistory);
           const preserveTail = !firstFetch && loadedMore;
           recent = mergeRecentPage(recent, incoming, preserveTail);
+          recentKey = key;
           if (!preserveTail) next = page.next_cursor ?? null;
           firstFetch = false;
           error = null;
@@ -141,10 +154,18 @@
     }
   }
 
+  const currentFilterKey = $derived(params());
   const live = $derived(active.map(fromActive).filter((r) => matchesRunFilter(r, { q, statusFilter, workflowFilter })));
   const folds = $derived.by(() => {
     const ids = new Set(live.map((r) => r.id));
-    const filteredRecent = recent.filter((r) => !ids.has(r.id) && inboxFold(r.state) === 'recent' && matchesRunFilter(r, { q, statusFilter, workflowFilter }));
+    // Trust server-matched recent runs for the current query/filter; only apply client-side filter while a stale page is still in flight.
+    const trustServer = recentKey === currentFilterKey;
+    const filteredRecent = recent.filter(
+      (r) =>
+        !ids.has(r.id) &&
+        inboxFold(r.state) === 'recent' &&
+        (trustServer || matchesRunFilter(r, { q, statusFilter, workflowFilter })),
+    );
     return inboxFolds([...live, ...filteredRecent], isUnread);
   });
   const allRows = $derived([...folds.needs, ...folds.running, ...folds.recent]);
@@ -174,11 +195,20 @@
     ], { filter: workflows.length > 8, filterPlaceholder: 'Find a workflow' });
   }
 
+  function focusRunRow(id: string): void {
+    focusedRunId = id;
+    const rowEl = document.querySelector<HTMLElement>(`[data-run-id="${CSS.escape(id)}"]`);
+    const btn = rowEl?.querySelector<HTMLButtonElement>('button.tr-main') ?? rowEl;
+    btn?.focus();
+    rowEl?.scrollIntoView({ block: 'nearest' });
+  }
+
   function onWindowKeydown(e: KeyboardEvent): void {
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
-    const tag = (e.target as HTMLElement | null)?.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    const target = e.target as HTMLElement | null;
+    const tag = target?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return;
     if (e.key === '/') {
       e.preventDefault();
       searchEl?.focus();
@@ -186,16 +216,11 @@
     } else if (e.key === 'j' && allRows.length > 0) {
       e.preventDefault();
       const nextIdx = Math.min(allRows.length - 1, focusedIdx + 1);
-      focusedRunId = allRows[nextIdx].id;
-      document.querySelector(`[data-run-id="${CSS.escape(focusedRunId)}"]`)?.scrollIntoView({ block: 'nearest' });
+      focusRunRow(allRows[nextIdx].id);
     } else if (e.key === 'k' && allRows.length > 0) {
       e.preventDefault();
       const prevIdx = Math.max(0, focusedIdx <= 0 ? 0 : focusedIdx - 1);
-      focusedRunId = allRows[prevIdx].id;
-      document.querySelector(`[data-run-id="${CSS.escape(focusedRunId)}"]`)?.scrollIntoView({ block: 'nearest' });
-    } else if (e.key === 'Enter' && focusedIdx >= 0 && focusedIdx < allRows.length) {
-      e.preventDefault();
-      openRow(allRows[focusedIdx]);
+      focusRunRow(allRows[prevIdx].id);
     } else if (e.key === 'Escape' && focusedRunId) {
       focusedRunId = null;
     }
@@ -232,11 +257,9 @@
         >{c.label}</button>
       {/each}
     </div>
-    {#if !viewport.isPhone || workflowFilter}
-      <button type="button" class="chip wfchip" aria-pressed={!!workflowFilter} data-testid="wf-runs-filter-workflow" onclick={pickWorkflow}>
-        <span class="ellipsis">{filterName}</span><Icon name="chevronDown" size={12} />
-      </button>
-    {/if}
+    <button type="button" class="chip wfchip" aria-pressed={!!workflowFilter} data-testid="wf-runs-filter-workflow" onclick={pickWorkflow}>
+      <span class="ellipsis">{filterName}</span><Icon name="chevronDown" size={12} />
+    </button>
     {#if filtered}
       <button type="button" class="btn small ghost" onclick={clearFilters}>Clear</button>
     {/if}
@@ -271,18 +294,18 @@
         <LoadState what="runs" {loading} {error} empty={folds.recent.length === 0} onretry={() => reload++} rows={4}>
           {#snippet emptyView()}
             <p class="none">
-              {q ? `No runs match “${q}”.` : filtered ? 'No runs match these filters.' : 'No finished runs yet.'}
+              {statusFilter === 'running' ? (folds.running.length + folds.needs.length ? 'Running runs show above.' : 'No runs are running.') : q ? `No runs match “${q}”.` : filtered ? 'No runs match these filters.' : next ? 'No finished runs in this batch.' : 'No finished runs yet.'}
               {#if filtered}<button type="button" class="btn small ghost" onclick={clearFilters}>Clear filters</button>{/if}
             </p>
           {/snippet}
           {#each folds.recent as run (run.id)}<RunRow {run} unread={isUnread(run)} now={calmNow} focused={focusedRunId === run.id} onopen={openRow} {menu} />{/each}
-          {#if moreError}
-            <LoadState what="more runs" variant="compact" error={moreError} onretry={() => void more()} />
-          {/if}
-          {#if next}
-            <div class="more"><button type="button" class="btn" disabled={loadingMore} onclick={more}>{loadingMore ? 'Loading more…' : 'Show more'}</button></div>
-          {/if}
         </LoadState>
+        {#if moreError}
+          <LoadState what="more runs" variant="compact" error={moreError} empty onretry={() => void more()} />
+        {/if}
+        {#if next}
+          <div class="more"><button type="button" class="btn" disabled={loadingMore} onclick={more}>{loadingMore ? 'Loading more…' : 'Show more'}</button></div>
+        {/if}
       </InboxFold>
     </div>
   {/if}

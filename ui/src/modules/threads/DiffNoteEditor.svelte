@@ -10,12 +10,13 @@
     /** "src/a.ts · new 12–14". */
     where: string;
     initial?: string;
+    onchange?: (draft: string) => void;
     onsave: (comment: string) => void;
     oncancel: () => void;
     /** Add the lines to the chat as context, without a note. */
     onplain?: () => void;
   }
-  let { where, initial = '', onsave, oncancel, onplain }: Props = $props();
+  let { where, initial = '', onchange, onsave, oncancel, onplain }: Props = $props();
   let text = $state(untrack(() => initial)); // the box starts from it, then it is the person's
   let box = $state<HTMLTextAreaElement | null>(null);
   $effect(() => box?.focus({ preventScroll: false }));
@@ -48,7 +49,7 @@
     aria-label="Note on {where}"
     placeholder="Note for the agent on these lines"
     data-testid="diff-note-input"
-    oninput={() => { if (keyboard.open) root?.querySelector('.dne-actions')?.scrollIntoView({ block: 'nearest' }); }}
+    oninput={() => { onchange?.(text); if (keyboard.open) root?.querySelector('.dne-actions')?.scrollIntoView({ block: 'nearest' }); }}
     onkeydown={(e) => {
       if (e.key === 'Escape') {
         e.preventDefault();

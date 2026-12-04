@@ -4,6 +4,7 @@
   // text changes) and the UI's ticking sub line, the facts line in names
   // (who, where, the PR and ticket, when, which version), then the one runState card.
   import Icon from '../../../lib/components/Icon.svelte';
+  import LoadState from '../../../lib/components/LoadState.svelte';
   import { elapsed } from '../../../lib/statusWords';
   import type { Criterion, RunState, WorkflowRun } from '../../../lib/api/types';
   import type { RunSync } from '../runSync.svelte';
@@ -30,8 +31,13 @@
     staleSince?: number | null;
     /** The run's exact workflow version could not be fetched; showing current definition instead. */
     fellBackToCurrentDef?: boolean;
+    /** Both historical and current workflow definitions failed to load. */
+    defUnavailable?: boolean;
+    defError?: string | null;
+    defRetrying?: boolean;
+    onretrydef?: () => void;
   }
-  let { run, runState, word, entries, sync, now, nodeName, criteria = [], onopenstep, staleSince = null, fellBackToCurrentDef = false }: Props = $props();
+  let { run, runState, word, entries, sync, now, nodeName, criteria = [], onopenstep, staleSince = null, fellBackToCurrentDef = false, defUnavailable = false, defError = null, defRetrying = false, onretrydef }: Props = $props();
 
   const ov = $derived(run.overview ?? null);
   const live = $derived(run.status === 'pending' || run.status === 'running');
@@ -94,6 +100,17 @@
     <span class="chip" title="This run finished before Workflows moved to threads: phase timings and conversations are not available; logs and outputs are.">Older run</span>
   {/if}
 </p>
+{#if defUnavailable}
+  <LoadState
+    what="the workflow definition"
+    errorTitle="Workflow definition unavailable"
+    variant="compact"
+    loading={defRetrying}
+    error={defError || 'Step names, wiring, and criteria couldn’t be loaded.'}
+    empty
+    onretry={onretrydef}
+  />
+{/if}
 
 <style>
   .top {

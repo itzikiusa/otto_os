@@ -155,6 +155,7 @@ export async function writeCurrentAndSyncIde(
   wasMissing = false,
   diskBaseline: string | null = null,
   sourceTruncated = false,
+  opts?: { expectedCurrent?: string | null; onStale?: () => void },
 ): Promise<string | null> {
   const clean = ide.resolvePath(absPath);
   if (sourceTruncated || truncatedComparePayloads.has(nextContent)) {
@@ -174,7 +175,17 @@ export async function writeCurrentAndSyncIde(
       toasts.error(`${ideBasename(clean)} is read-only`, 'Nothing was changed.');
       return null;
     }
-    if (ide.getBuffer(clean) !== tab.savedContent) {
+    const curBuf = ide.getBuffer(clean);
+    const normBase = diskBaseline !== null ? normalizeEditorLf(diskBaseline) : null;
+    const normExpected = opts?.expectedCurrent != null ? normalizeEditorLf(opts.expectedCurrent) : null;
+    const baseDrifted = normBase !== null && tab.savedContent !== normBase;
+    const curDrifted = normExpected !== null && curBuf !== normExpected && curBuf === tab.savedContent;
+    if (baseDrifted || curDrifted) {
+      toasts.error(`${ideBasename(clean)} refreshed since comparison started`, 'Reloading comparison with the current file.');
+      opts?.onStale?.();
+      return null;
+    }
+    if (curBuf !== tab.savedContent) {
       const ok = await confirmer.ask(
         `“${tab.name}” has unsaved changes. Applying this change saves them to disk together with it.`,
         { title: 'Unsaved changes', confirmLabel: 'Apply and save' },

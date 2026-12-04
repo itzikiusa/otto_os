@@ -131,18 +131,21 @@ function friendlyError(raw: string): string {
   return raw.replace(/^Error:\s*/, '').trim() || 'Diagram error';
 }
 
-/** Render `src` (D2 source) to an SVG string. Returns `{ error }` on any
- *  compile/render failure — never throws — so the caller can show it inline. */
+/** Render `src` (D2 source) to an SVG string. Returns `{ error, errorKind }` on any
+ *  startup or compile/render failure — never throws — so the caller can show it inline. */
 export async function renderD2(
   _id: string,
   src: string,
   opts: { sketch?: boolean; dark?: boolean; isStale?: () => boolean } = {},
-): Promise<{ svg?: string; error?: string; stale?: boolean }> {
+): Promise<{ svg?: string; error?: string; errorKind?: 'startup' | 'compile'; stale?: boolean }> {
   const text = src.trim();
-  if (!text) return { error: 'Empty diagram' };
+  if (!text) return { error: 'Empty diagram', errorKind: 'compile' };
+  let phase: 'startup' | 'compile' = 'compile';
   try {
     const svg = await enqueue(async () => {
+      phase = 'startup';
       const api = await load();
+      phase = 'compile';
       try {
         const compiled = await api.compile(text, {
           sketch: opts.sketch ?? false,
@@ -157,16 +160,16 @@ export async function renderD2(
     if (isStaleResult(svg)) return { stale: true };
     // Belt-and-braces: never hand a non-SVG payload to innerHTML.
     if (typeof svg !== 'string' || !svg.includes('<svg')) {
-      return { error: 'D2 returned an unexpected render payload' };
+      return { error: 'D2 returned an unexpected render payload', errorKind: 'compile' };
     }
     // Every caller injects this via innerHTML / {@html}: purify centrally so
     // a `link: javascript:…` or an HTML label with `onerror` can't run.
     const purify = (await import('dompurify')).default;
     const clean = sanitizeD2Svg(svg, purify);
-    if (!clean) return { error: 'D2 returned an unexpected render payload' };
+    if (!clean) return { error: 'D2 returned an unexpected render payload', errorKind: 'compile' };
     return { svg: clean };
   } catch (e) {
-    return { error: friendlyError(loadErrorText(e)) };
+    return { error: friendlyError(loadErrorText(e)), errorKind: phase };
   }
 }
 

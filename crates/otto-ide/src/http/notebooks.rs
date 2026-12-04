@@ -13,7 +13,7 @@ use otto_core::auth::AuthUser;
 use otto_core::{Error, Id, Result};
 use serde::Deserialize;
 
-use super::sse_framing::build_notebook_sse_response;
+use super::sse_framing::build_notebook_sse_response_with_resync;
 use super::ApiResult;
 use crate::notebooks::kernelspecs::KernelLaunch;
 use crate::notebooks::{
@@ -333,11 +333,16 @@ pub(super) async fn notebook_stream(
     }
     .into_target_spec()?;
     authorize_notebook_target(&ctx, &auth, &target, false).await?;
-    let (initial, rx) =
-        ctx.ide()
-            .notebooks
-            .subscribe(&auth.0.id, &target.project_key(), &q.notebook_path);
-    Ok(build_notebook_sse_response(initial, rx))
+    let project_key = target.project_key();
+    let mgr = ctx.ide().notebooks.clone();
+    let (initial, rx) = mgr.subscribe(&auth.0.id, &project_key, &q.notebook_path);
+    let owner = auth.0.id;
+    let nb_path = q.notebook_path;
+    Ok(build_notebook_sse_response_with_resync(
+        initial,
+        rx,
+        move || mgr.resync_events(&owner, &project_key, &nb_path),
+    ))
 }
 
 pub(super) async fn notebook_variables(

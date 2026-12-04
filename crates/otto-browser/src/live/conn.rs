@@ -58,7 +58,7 @@ impl Drop for PendingCall<'_> {
 }
 
 pub struct CdpConn {
-    next_id: AtomicU64,
+    next_id: Arc<AtomicU64>,
     pending: Pending,
     routes: Routes,
     out: mpsc::Sender<(Vec<u8>, OwnedSemaphorePermit)>,
@@ -81,6 +81,8 @@ impl CdpConn {
         let (out_tx, mut out_rx) = mpsc::channel::<(Vec<u8>, OwnedSemaphorePermit)>(QUEUE_MESSAGES);
         let (browser_tx, browser_rx) = mpsc::channel::<CdpEvent>(QUEUE_MESSAGES);
         let event_budget = Arc::new(Semaphore::new(QUEUE_BYTES));
+        let out_budget = Arc::new(Semaphore::new(QUEUE_BYTES));
+        let next_id = Arc::new(AtomicU64::new(1));
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let routes: Routes = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
@@ -130,6 +132,9 @@ impl CdpConn {
         let reader_closed = closed_tx.clone();
         let mut stop = closed_rx.clone();
         let stop_writer = writer.abort_handle();
+        let recovery_out = out_tx.clone();
+        let recovery_budget = out_budget.clone();
+        let recovery_id = next_id.clone();
         let reader = tokio::spawn(async move {
             let mut buf_reader = BufReader::with_capacity(1 << 16, read);
             let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
@@ -154,6 +159,16 @@ impl CdpConn {
                 let Ok(v) = parsed else {
                     continue;
                 };
+                let discarded_frame = match (
+                    v["method"].as_str(),
+                    v["params"]["sessionId"].as_i64(),
+                    v["sessionId"].as_str(),
+                ) {
+                    (Some("Page.screencastFrame"), Some(ack), Some(sid)) => {
+                        Some((ack, sid.to_string()))
+                    }
+                    _ => None,
+                };
                 if !dispatch(
                     v,
                     wire_len,
@@ -162,7 +177,24 @@ impl CdpConn {
                     &routes_r,
                     &browser_tx,
                 ) {
-                    break; // Critical events cannot be dropped: fail the connection closed.
+                    // A dropped screencast sample must release Chrome's frame
+                    // window. Reliable event overload still fails closed.
+                    let Some((ack, sid)) = discarded_frame else {
+                        break;
+                    };
+                    let id = recovery_id.fetch_add(1, Ordering::Relaxed);
+                    let frame = build_command(
+                        id,
+                        "Page.screencastFrameAck",
+                        json!({"sessionId": ack}),
+                        Some(&sid),
+                    );
+                    if let Ok(permit) = recovery_budget
+                        .clone()
+                        .try_acquire_many_owned((frame.len() + 64) as u32)
+                    {
+                        let _ = recovery_out.try_send((frame, permit));
+                    }
                 }
             }
             stop_writer.abort();
@@ -171,11 +203,11 @@ impl CdpConn {
 
         (
             Arc::new(Self {
-                next_id: AtomicU64::new(1),
+                next_id,
                 pending,
                 routes,
                 out: out_tx,
-                out_budget: Arc::new(Semaphore::new(QUEUE_BYTES)),
+                out_budget,
                 closed_tx,
                 closed,
                 closed_rx,
@@ -381,7 +413,7 @@ fn dispatch(
         if let Some(tx) = tx {
             let result = match v.get("error") {
                 Some(err) => Err(CdpError::Protocol(err.to_string())),
-                None => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
+                None => Ok(v.get_mut("result").map(Value::take).unwrap_or(Value::Null)),
             };
             let _ = tx.send(result);
         }
@@ -390,32 +422,52 @@ fn dispatch(
     let Some(method) = v.get("method").and_then(Value::as_str) else {
         return true;
     };
+    let frame = method == "Page.screencastFrame";
+    let telemetry = method.starts_with("Network.")
+        || matches!(
+            method,
+            "Runtime.consoleAPICalled" | "Runtime.exceptionThrown"
+        );
+    let mut session_id = v
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let route = session_id
+        .as_deref()
+        .and_then(|sid| routes.lock().ok()?.get(sid).cloned());
+    if frame && route.is_none() {
+        return false;
+    }
+    let tx = route.as_ref().unwrap_or(browser_tx);
+    let charge = wire_bytes
+        .saturating_mul(if frame { 1 } else { 4 })
+        .saturating_add(512);
+    // Keep capacity for navigation, Fetch and dialog messages when a page
+    // produces large volumes of optional inspector updates.
+    if telemetry
+        && (tx.capacity() <= 16
+            || budget.available_permits() < charge.saturating_add(8 * 1024 * 1024))
+    {
+        return true;
+    }
     let method = method.to_string();
-    let charge = wire_bytes.saturating_mul(4).saturating_add(512);
     let Some(permit) = u32::try_from(charge)
         .ok()
         .and_then(|n| budget.clone().try_acquire_many_owned(n).ok())
     else {
-        return false;
+        return telemetry;
     };
-    let session_id = v
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .map(str::to_string);
     let ev = CdpEvent {
         method,
         params: v.get_mut("params").map(Value::take).unwrap_or(Value::Null),
         _charge: permit,
-        session_id: session_id.clone(),
+        session_id: session_id.take(),
     };
-    if let Some(sid) = &session_id {
-        let route = routes.lock().ok().and_then(|r| r.get(sid).cloned());
-        if let Some(tx) = route {
-            // A closed receiver means the session is gone: drop its late events.
-            return !matches!(tx.try_send(ev), Err(mpsc::error::TrySendError::Full(_)));
-        }
+    match tx.try_send(ev) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Closed(_)) if route.is_some() => !frame,
+        Err(_) => telemetry,
     }
-    browser_tx.try_send(ev).is_ok()
 }
 
 #[cfg(test)]

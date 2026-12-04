@@ -6,11 +6,12 @@
 //! group that is not done yet comes back `lag_pending` (the UI re-fetches); a
 //! group whose lag could not be computed is `None` ("—"), never 0.
 
-use crate::types::GroupSummary;
+use crate::types::{GroupLagDelta, GroupLagDeltasResp, GroupSummary};
 use dashmap::DashMap;
 use otto_core::{Id, Result};
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long a computed lag (or "unknown") is served before recomputing.
@@ -24,13 +25,30 @@ pub(crate) const LAG_WAIT: Duration = Duration::from_millis(1200);
 /// faster groups from landing in the cache (G21).
 const LAG_WAVE: usize = 16;
 
+/// How long a discovered group catalog is reused during lag-completion
+/// polling without re-hitting broker group discovery.
+pub(crate) const CATALOG_TTL: Duration = Duration::from_secs(90);
+
 type Key = (Id, String);
+
+#[derive(Clone)]
+struct CachedCatalog {
+    generation: u64,
+    fetched_at: Instant,
+    groups: Vec<GroupSummary>,
+}
 
 #[derive(Default)]
 pub(crate) struct GroupLagCache {
-    entries: DashMap<Key, (Instant, Option<i64>)>,
+    /// `(cluster_id, group_id) -> (computed_at, total_lag, lag_seq)`.
+    entries: DashMap<Key, (Instant, Option<i64>, u64)>,
     /// Clusters with a lag job in flight (single-flight per cluster).
     running: DashMap<Id, ()>,
+    /// Per-cluster discovered group catalog so lag-completion polls don't
+    /// re-run `fetch_group_list` or re-serialize unchanged metadata.
+    catalogs: DashMap<Id, CachedCatalog>,
+    seq: Mutex<u64>,
+    catalog_gen: AtomicU64,
 }
 
 /// Only a consumer group (or a simple `assign()` group, whose protocol type is
@@ -43,13 +61,115 @@ impl GroupLagCache {
     /// Drop a cluster's cached lags (edit/delete: other credentials or brokers).
     pub(crate) fn forget_cluster(&self, id: &Id) {
         self.entries.retain(|(cid, _), _| cid != id);
+        self.catalogs.remove(id);
     }
 
     /// Reap all entries older than [`LAG_TTL`] so deleted groups and idle
     /// clusters do not linger indefinitely.
     pub(crate) fn prune_expired(&self, now: Instant) {
         self.entries
-            .retain(|_, (at, _)| now.saturating_duration_since(*at) < LAG_TTL);
+            .retain(|_, (at, _, _)| now.saturating_duration_since(*at) < LAG_TTL);
+    }
+
+    fn record_entry(&self, id: &Id, group: String, now: Instant, lag: Option<i64>) {
+        let mut seq = self.seq.lock().unwrap_or_else(|p| p.into_inner());
+        *seq += 1;
+        self.entries.insert((id.clone(), group), (now, lag, *seq));
+    }
+
+    /// Store a freshly discovered group catalog and return its new generation.
+    pub(crate) fn store_catalog(&self, id: &Id, groups: &[GroupSummary]) -> u64 {
+        let gen = self.catalog_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let base_groups: Vec<GroupSummary> = groups
+            .iter()
+            .map(|g| GroupSummary {
+                group_id: g.group_id.clone(),
+                state: g.state.clone(),
+                protocol_type: g.protocol_type.clone(),
+                members: g.members,
+                total_lag: None,
+                lag_pending: false,
+            })
+            .collect();
+        self.catalogs.insert(
+            id.clone(),
+            CachedCatalog {
+                generation: gen,
+                fetched_at: Instant::now(),
+                groups: base_groups,
+            },
+        );
+        gen
+    }
+
+    pub(crate) fn current_seq(&self) -> u64 {
+        *self.seq.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Incremental lag updates landed since `since_seq` for `id`, reusing the
+    /// cached group catalog (no broker discovery). Sets `resync: true` if the
+    /// catalog expired or `expected_gen` no longer matches.
+    pub(crate) fn deltas_since(
+        &self,
+        id: &Id,
+        expected_gen: Option<u64>,
+        since_seq: u64,
+    ) -> GroupLagDeltasResp {
+        let Some(cat) = self.catalogs.get(id) else {
+            return GroupLagDeltasResp {
+                generation: 0,
+                seq: self.current_seq(),
+                lag_pending: false,
+                resync: true,
+                deltas: Vec::new(),
+            };
+        };
+        if cat.fetched_at.elapsed() >= CATALOG_TTL
+            || expected_gen.is_some_and(|g| g != cat.generation)
+        {
+            return GroupLagDeltasResp {
+                generation: cat.generation,
+                seq: self.current_seq(),
+                lag_pending: false,
+                resync: true,
+                deltas: Vec::new(),
+            };
+        }
+        // Take the high-water mark before reading entries. Concurrent writes
+        // beyond it will be returned on the next page, even if we see some now.
+        let through = self.current_seq();
+        let now = Instant::now();
+        let running = self.running.contains_key(id);
+        let mut deltas = Vec::new();
+        let mut any_pending = false;
+        for g in cat.groups.iter().filter(|g| has_consumer_offsets(g)) {
+            let key = (id.clone(), g.group_id.clone());
+            if let Some(e) = self.entries.get(&key) {
+                let (at, val, eseq) = (e.0, e.1, e.2);
+                if now.saturating_duration_since(at) < LAG_TTL {
+                    if eseq > through {
+                        any_pending = true;
+                    } else if eseq > since_seq {
+                        deltas.push(GroupLagDelta {
+                            group_id: g.group_id.clone(),
+                            total_lag: val,
+                            lag_pending: false,
+                        });
+                    }
+                    continue;
+                }
+            }
+            if running {
+                any_pending = true;
+            }
+        }
+        GroupLagDeltasResp {
+            generation: cat.generation,
+            seq: since_seq.max(through),
+            lag_pending: any_pending,
+            resync: false,
+            deltas,
+        }
     }
 
     fn fresh(&self, id: &Id, group: &str, now: Instant) -> Option<Option<i64>> {
@@ -59,7 +179,7 @@ impl GroupLagCache {
             return Some(entry.1);
         }
         drop(entry);
-        self.entries.remove_if(&key, |_, (at, _)| {
+        self.entries.remove_if(&key, |_, (at, _, _)| {
             now.saturating_duration_since(*at) >= LAG_TTL
         });
         None
@@ -166,7 +286,7 @@ impl GroupLagCache {
             _ => {
                 let now = Instant::now();
                 for g in groups {
-                    self.entries.insert((id.clone(), g), (now, None));
+                    self.record_entry(&id, g, now, None);
                 }
                 self.running.remove(&id);
                 return;
@@ -241,10 +361,10 @@ impl GroupLagCache {
             };
             match commits_opt {
                 None => {
-                    self.entries.insert((id.clone(), g), (Instant::now(), None));
+                    self.record_entry(&id, g, Instant::now(), None);
                 }
                 Some(c) if c.is_empty() => {
-                    self.entries.insert((id.clone(), g), (Instant::now(), None));
+                    self.record_entry(&id, g, Instant::now(), None);
                 }
                 Some(c) => {
                     wave.push((g, c));
@@ -257,7 +377,7 @@ impl GroupLagCache {
                             let v = crate::kafka::sum_group_lag(&commits, &wm_cache)
                                 .ok()
                                 .flatten();
-                            me.entries.insert((cid.clone(), grp), (now, v));
+                            me.record_entry(&cid, grp, now, v);
                         }
                     }
                 }
@@ -272,7 +392,7 @@ impl GroupLagCache {
                 let v = crate::kafka::sum_group_lag(&commits, &wm_cache)
                     .ok()
                     .flatten();
-                me.entries.insert((cid.clone(), grp), (now, v));
+                me.record_entry(&cid, grp, now, v);
             }
         }
         self.running.remove(&id);
@@ -290,7 +410,7 @@ impl GroupLagCache {
             _ => {
                 let now = Instant::now();
                 for g in groups {
-                    self.entries.insert((id.clone(), g), (now, None));
+                    self.record_entry(&id, g, now, None);
                 }
                 self.running.remove(&id);
                 return;
@@ -314,7 +434,7 @@ impl GroupLagCache {
                         .ok()
                         .and_then(|r| r.ok())
                         .flatten();
-                me.entries.insert((id, g), (Instant::now(), v));
+                me.record_entry(&id, g, Instant::now(), v);
             });
         };
         for _ in 0..LAG_WORKERS {
@@ -476,7 +596,7 @@ mod tests {
         let expired_at = Instant::now() - LAG_TTL - Duration::from_secs(1);
         cache.entries.insert(
             (old_cluster.clone(), "deleted-group".into()),
-            (expired_at, Some(99)),
+            (expired_at, Some(99), 1),
         );
         assert_eq!(cache.entries.len(), 1);
 
@@ -517,5 +637,50 @@ mod tests {
         assert!(groups.iter().all(|g| g.total_lag == Some(5)));
         let peak = peak.load(Ordering::SeqCst);
         assert!((1..=LAG_WORKERS).contains(&peak), "peak concurrency {peak}");
+    }
+
+    #[tokio::test]
+    async fn deltas_since_returns_only_newly_landed_lags_without_rediscovery() {
+        let cache = Arc::new(GroupLagCache::default());
+        let id = Id::from("c-delta");
+        let mut groups = vec![group("g1", "consumer"), group("g2", "consumer")];
+        let gen = cache.store_catalog(&id, &groups);
+        let seq0 = cache.current_seq();
+
+        // Populate g1 at seq1, g2 slower.
+        let committed = move |g: &str, _: &[(String, i32)]| {
+            if g == "g2" {
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            Ok(vec![("t".to_string(), 0, 10)])
+        };
+        let watermarks = |_: &[(&str, i32)]| {
+            let mut m = HashMap::new();
+            m.insert(("t".to_string(), 0), (0, 25));
+            m
+        };
+        cache
+            .fill_batched(
+                &id,
+                &mut groups,
+                parts,
+                committed,
+                watermarks,
+                Duration::from_millis(30),
+            )
+            .await;
+
+        let d1 = cache.deltas_since(&id, Some(gen), seq0);
+        assert!(!d1.resync);
+        // Wait for the background job to finish g2.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let d2 = cache.deltas_since(&id, Some(gen), d1.seq);
+        assert!(!d2.resync);
+        assert!(!d2.lag_pending);
+        let total_deltas = d1.deltas.len() + d2.deltas.len();
+        assert_eq!(total_deltas, 2);
+        // Stale generation triggers resync.
+        let stale = cache.deltas_since(&id, Some(gen + 99), seq0);
+        assert!(stale.resync);
     }
 }

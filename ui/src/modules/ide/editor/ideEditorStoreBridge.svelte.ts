@@ -114,6 +114,10 @@ export async function navigateIdeForward(): Promise<void> {
   await ide.navigateForward();
 }
 
+export async function navigateIdeHistoryIndex(idx: number): Promise<void> {
+  await ide.navigateToHistoryIndex(idx);
+}
+
 // ── External / SDK Read-Only File Classification ─────────────────────────────
 
 export function classifyIdeFile(tab: IdeOpenTab, rootPath: string, additionalRoots: string[] = []): {

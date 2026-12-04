@@ -41,6 +41,8 @@ pub(in crate::workflow_engine) async fn execute(
     } = call;
     let run_id: &Id = &env.run_id;
     let p = &node.params;
+    let park = env.budget.park();
+    let slot = otto_workflows::approval::enter(run_id).await;
     let exposed = product_publication::expose_pending(ctx, run_id, node, &input).await?;
     let prompt = p
         .get("prompt")
@@ -61,15 +63,28 @@ pub(in crate::workflow_engine) async fn execute(
         g.insert(run_id.clone(), (node.id.clone(), exposed));
     }
     let waiting = Waiting(run_id);
+    let timeout_s = p
+        .get("timeout_s")
+        .and_then(Value::as_u64)
+        .unwrap_or(86_400)
+        .max(60);
+    let timeout = Duration::from_secs(timeout_s);
+    let deadline = tokio::time::Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| otto_core::Error::Invalid("approval timeout is too large".into()))?;
+    let deadline_ms = chrono::Utc::now()
+        .timestamp_millis()
+        .saturating_add(i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX));
     let rev: i64 = sqlx::query_scalar(
         "UPDATE workflow_runs
                  SET waiting_approval = 1, approval_node_id = ?,
                      approved_by = NULL, approval_note = NULL, approved_at = NULL,
-                     rev = rev + 1
+                     approval_deadline_ms = ?, rev = rev + 1
                  WHERE id = ? AND status = 'running'
                  RETURNING rev",
     )
     .bind(&node.id)
+    .bind(deadline_ms)
     .bind(run_id)
     .fetch_optional(pool)
     .await
@@ -84,44 +99,18 @@ pub(in crate::workflow_engine) async fn execute(
     let at = (&ws.id, run_id, "running", rev);
     emit_run_updated_with(ctx, at, Some(&node.id), None, &[], true, ov.as_ref());
 
-    // Poll for the operator's decision. Operators are HUMANS: the
-    // deadline defaults to 24h and is node-tunable via
-    // `params.timeout_s` (min 60s) — this arm previously reused the
-    // 120-second agent-turn budget, which no PO can meet.
-    let timeout_s = p
-        .get("timeout_s")
-        .and_then(Value::as_u64)
-        .unwrap_or(86_400)
-        .max(60);
-    let deadline = Instant::now() + Duration::from_secs(timeout_s);
-    // Parked while a human decides (up to 24h): when nothing else of the run
-    // works, the run hands its run-gate slot back and re-takes it — FIFO —
-    // once decided (`ActiveBudget::park`).
-    let park = env.budget.park();
-    let tokio_deadline = tokio::time::Instant::from_std(deadline);
     let decision = loop {
         // Wake on THIS gate's decision (`approve_run` emits a
         // non-waiting update for the gate node), else re-read on the
         // safety cadence. It used to read the row every 2 s for up to
         // 24 h (~43 k reads per parked run).
-        let wake_at = (tokio::time::Instant::now() + APPROVAL_SAFETY_RECHECK).min(tokio_deadline);
+        let wake_at = (tokio::time::Instant::now() + APPROVAL_SAFETY_RECHECK).min(deadline);
         wake_on_event(
             &mut decisions,
             |ev| is_gate_decision(ev, run_id, &node.id),
             wake_at,
         )
         .await;
-        if Instant::now() >= deadline {
-            // Clear the pause flag before erroring so the run doesn't
-            // appear stuck after it errors out.
-            let _ = sqlx::query("UPDATE workflow_runs SET waiting_approval = 0 WHERE id = ?")
-                .bind(run_id)
-                .execute(pool)
-                .await;
-            break Err(otto_core::Error::Upstream(
-                "human_approval: timed out waiting for operator decision".into(),
-            ));
-        }
         // Read the current state of the run row.
         let row = match sqlx::query(
             "SELECT status, waiting_approval, approved_by, approval_note
@@ -146,13 +135,11 @@ pub(in crate::workflow_engine) async fn execute(
         };
 
         use sqlx::Row as _;
-        // A cancel clears `waiting_approval` too — it is NOT a
-        // decision. Reading it as one recorded "approved by <the
-        // previous approver>" (or "rejected") for a canceled run; keep
-        // waiting and let the run's cancel poll stop this step.
         let status: String = row.get("status");
-        if status == "canceled" {
-            continue;
+        if status != "running" {
+            break Err(otto_core::Error::Conflict(
+                "human_approval: run is no longer running".into(),
+            ));
         }
         let still_waiting: i64 = row.get("waiting_approval");
         if still_waiting == 0 {
@@ -183,10 +170,29 @@ pub(in crate::workflow_engine) async fn execute(
                 }
             }
         }
+        if tokio::time::Instant::now() >= deadline {
+            // Race the approval CAS. If it won after our read, consume that
+            // decision on the next pass even though its deadline has elapsed.
+            let expired = sqlx::query(
+                "UPDATE workflow_runs SET waiting_approval=0
+                 WHERE id=? AND status='running' AND approval_node_id=? AND waiting_approval=1",
+            )
+            .bind(run_id)
+            .bind(&node.id)
+            .execute(pool)
+            .await
+            .map_err(|e| otto_core::Error::Internal(format!("human_approval expiry: {e}")))?;
+            if expired.rows_affected() == 1 {
+                break Err(otto_core::Error::Upstream(
+                    "human_approval: timed out waiting for operator decision".into(),
+                ));
+            }
+        }
     };
     // Decided: no sibling's publish says "waiting" while this step waits
     // for the run's slot.
     drop(waiting);
+    drop(slot);
     park.unpark().await;
     decision
 }

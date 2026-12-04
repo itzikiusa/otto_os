@@ -236,7 +236,14 @@ async fn a_failed_middle_step_reruns_with_the_steps_it_blocked() {
     assert_eq!(failed.status, RunStatus::Error);
     assert_eq!(node(&failed, "c").status, NodeStatus::Skipped);
     std::fs::write(&marker, "").unwrap();
-    let after = d.retry(&failed, "flaky", false).await;
+    let (status, _) = d
+        .post(
+            &format!("/workflow-runs/{}/retry-node", failed.id),
+            json!({"node_id": "flaky"}),
+        )
+        .await;
+    assert_eq!(status, 409, "downstream work requires an explicit choice");
+    let after = d.retry(&failed, "flaky", true).await;
     assert_eq!(after.status, RunStatus::Success, "{:?}", after.nodes);
     adopted(&failed, &after, "a");
     ran_again(&failed, &after, "flaky");
@@ -257,7 +264,14 @@ async fn a_failed_branch_of_a_fork_reruns_and_its_join_follows() {
     assert_eq!(node(&failed, "q").status, NodeStatus::Success);
     assert_eq!(node(&failed, "join").status, NodeStatus::Skipped);
     std::fs::write(&marker, "").unwrap();
-    let after = d.retry(&failed, "p", false).await;
+    let (status, _) = d
+        .post(
+            &format!("/workflow-runs/{}/retry-node", failed.id),
+            json!({"node_id": "p"}),
+        )
+        .await;
+    assert_eq!(status, 409, "downstream work requires an explicit choice");
+    let after = d.retry(&failed, "p", true).await;
     assert_eq!(after.status, RunStatus::Success, "{:?}", after.nodes);
     adopted(&failed, &after, "q");
     ran_again(&failed, &after, "p");

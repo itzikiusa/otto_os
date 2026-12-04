@@ -138,76 +138,51 @@
   // register commands, so a small set is built from the API: Go to <module>,
   // Focus session, Open repo — each opens the main window at that route.
   let windowCommands: Command[] = $state([]);
+  let cmdLoadInFlight: { key: string; promise: Promise<void> } | null = null;
+  let cmdLastLoaded: { key: string; at: number } | null = null;
 
-  async function loadWindowCommands(): Promise<void> {
-    if (auth.phase !== 'ready') {
-      windowCommands = [];
-      return;
-    }
-    const go = (route?: string) => () => openInOtto(route);
-    // Go-to rows for every module the user may open — plugins included, like
-    // the in-app list (App.svelte). Built at once from what is known, rebuilt
-    // when the plugin list arrives (fetched alongside the workspaces).
-    const buildBase = (): Command[] => {
-      const pluginEntries = plugins.list
-        .filter((p) => auth.canPlugin(p.slug, 'view'))
-        .map((p) => ({ id: `plugin/${p.slug}`, icon: p.icon, label: p.name }));
-      const mods = availableModules((f) => auth.can(f, 'view'), pluginEntries);
-      return [
-        { id: 'bar.open-otto', title: 'Open Otto', group: 'Navigate', keywords: 'main window app show', run: go() },
-        ...goToEntries(mods).map((e) => ({
-          id: e.id,
-          title: e.title,
-          group: 'Navigate',
-          detail: e.detail,
-          keywords: e.keywords,
-          run: go(e.route),
-        })),
-        { id: 'core.go-settings', title: 'Go to Settings', group: 'Navigate', keywords: 'preferences appearance', run: go('settings/appearance') },
+  async function loadWindowCommands(force = false): Promise<void> {
+    if (auth.phase !== 'ready') { windowCommands = []; cmdLastLoaded = null; return; }
+    const loadKey = `${auth.me?.id ?? ''}:${spaceWorkspace ?? ''}`;
+    if (cmdLoadInFlight?.key === loadKey) return cmdLoadInFlight.promise;
+    if (!force && cmdLastLoaded?.key === loadKey && Date.now() - cmdLastLoaded.at < 15_000) return;
+    const run = (async () => {
+      const go = (route?: string) => () => openInOtto(route);
+      const buildBase = (): Command[] => {
+        const pluginEntries = plugins.list
+          .filter((p) => auth.canPlugin(p.slug, 'view'))
+          .map((p) => ({ id: `plugin/${p.slug}`, icon: p.icon, label: p.name }));
+        const mods = availableModules((f) => auth.can(f, 'view'), pluginEntries);
+        return [
+          { id: 'bar.open-otto', title: 'Open Otto', group: 'Navigate', keywords: 'main window app show', run: go() },
+          ...goToEntries(mods).map((e) => ({ id: e.id, title: e.title, group: 'Navigate', detail: e.detail, keywords: e.keywords, run: go(e.route) })),
+          { id: 'core.go-settings', title: 'Go to Settings', group: 'Navigate', keywords: 'preferences appearance', run: go('settings/appearance') },
+        ];
+      };
+      if (windowCommands.length === 0) windowCommands = buildBase();
+      const pluginsLoaded = plugins.load();
+      try { workspaces = await api.get<WorkspaceWithRole[]>('/workspaces'); } catch { workspaces = []; }
+      await pluginsLoaded;
+      const base = buildBase();
+      const wsId = spaceWorkspace;
+      if (!wsId) { windowCommands = base; cmdLastLoaded = { key: loadKey, at: Date.now() }; return; }
+      let failed = false;
+      const [sessions, repos] = await Promise.all([
+        api.get<Session[]>(`/workspaces/${wsId}/sessions?archived=false&foreground=true`).catch(() => ((failed = true), [] as Session[])),
+        api.get<Repo[]>(`/workspaces/${wsId}/repos`).catch(() => ((failed = true), [] as Repo[])),
+      ]);
+      windowCommands = [
+        ...base,
+        ...(failed ? [{ id: 'bar.load-failed', title: 'Couldn’t load sessions and repositories', group: 'Session', keywords: 'session repo focus open', disabled: true, run: () => {} }] : []),
+        ...sessions
+          .filter((s) => !s.archived && isForeground(s) && !hiddenFromAgents(s) && visibleOnThisDevice(s))
+          .map((s) => ({ id: `session.${s.id}`, title: `Focus ${s.title}`, detail: 'Session', group: 'Session', keywords: s.provider, run: go(`agents/${s.id}`) })),
+        ...repos.map((r) => ({ id: `repo.${r.id}`, title: `Open repository ${r.name}`, group: 'Git', keywords: `repository ${r.path}`, run: go(`git/${r.id}`) })),
       ];
-    };
-    windowCommands = buildBase();
-    const pluginsLoaded = plugins.load();
-    try {
-      workspaces = await api.get<WorkspaceWithRole[]>('/workspaces');
-    } catch {
-      workspaces = [];
-    }
-    await pluginsLoaded;
-    const base = buildBase();
-    windowCommands = base;
-    const wsId = spaceWorkspace;
-    if (!wsId) return;
-    // A failed fetch must not look like "no sessions": one disabled row says
-    // so (the Go-to list above still works).
-    let failed = false;
-    const [sessions, repos] = await Promise.all([
-      api.get<Session[]>(`/workspaces/${wsId}/sessions?archived=false`).catch(() => ((failed = true), [] as Session[])),
-      api.get<Repo[]>(`/workspaces/${wsId}/repos`).catch(() => ((failed = true), [] as Repo[])),
-    ]);
-    windowCommands = [
-      ...base,
-      ...(failed
-        ? [{ id: 'bar.load-failed', title: 'Couldn’t load sessions and repositories', group: 'Session', keywords: 'session repo focus open', disabled: true, run: () => {} }]
-        : []),
-      ...sessions
-        .filter((s) => !s.archived && isForeground(s) && !hiddenFromAgents(s) && visibleOnThisDevice(s))
-        .map((s) => ({
-          id: `session.${s.id}`,
-          title: `Focus ${s.title}`,
-          detail: 'Session',
-          group: 'Session',
-          keywords: s.provider,
-          run: go(`agents/${s.id}`),
-        })),
-      ...repos.map((r) => ({
-        id: `repo.${r.id}`,
-        title: `Open repository ${r.name}`,
-        group: 'Git',
-        keywords: `repository ${r.path}`,
-        run: go(`git/${r.id}`),
-      })),
-    ];
+      if (!failed) cmdLastLoaded = { key: `${auth.me?.id ?? ''}:${wsId}`, at: Date.now() };
+    })();
+    cmdLoadInFlight = { key: loadKey, promise: run };
+    try { await run; } finally { if (cmdLoadInFlight?.promise === run) cmdLoadInFlight = null; }
   }
 
   const commands = $derived(inApp ? registry.all : windowCommands);
@@ -595,7 +570,6 @@
     if (!inApp) {
       let offShown: (() => void) | null = null;
       let offHidden: (() => void) | null = null;
-      void loadWindowCommands();
       void onDesktopEvent('otto://bar-shown', () => {
         void loadWindowCommands();
         void openBar();

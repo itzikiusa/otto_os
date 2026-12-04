@@ -8,7 +8,7 @@
 //! The HTTP handlers stay in `otto-server` (`routes::personal_agents`): they
 //! authenticate, check the workspace role and call in here.
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use otto_core::{Error, Result};
 use otto_state::{
     NewAgentSchedule, NewPersonalAgent, PersonalAgent, PersonalAgentSchedule, PersonalAgentsRepo,
@@ -372,27 +372,81 @@ pub async fn refresh_next_run<C: AssistantCtx>(
 }
 
 pub(crate) async fn refresh_next_run_inner(repo: &PersonalAgentsRepo, s: &PersonalAgentSchedule) {
-    let next = otto_core::cadence::next_run(
-        &s.schedule,
-        Utc::now(),
-        otto_core::cadence::task_tz(&s.timezone),
-    )
-    .map(|d| d.to_rfc3339());
-    let _ = repo
-        .set_schedule_runtime(&s.id, None, next.as_deref())
-        .await;
+    let parse = |value: &str| {
+        DateTime::parse_from_rfc3339(value)
+            .ok()
+            .map(|d| d.with_timezone(&Utc))
+    };
+    let last = s.last_run_at.as_deref().and_then(parse);
+    let arm = s.armed_at.as_deref().and_then(parse);
+    let anchor = otto_core::cadence::effective_cursor(&s.schedule, last, arm)
+        .or(arm)
+        .or_else(|| parse(&s.created_at))
+        .unwrap_or_else(Utc::now);
+    let next = (s.enabled && !(s.schedule["cadence"] == "once" && last.is_some()))
+        .then(|| {
+            otto_core::cadence::next_run(
+                &s.schedule,
+                anchor,
+                otto_core::cadence::task_tz(&s.timezone),
+            )
+            .map(|d| d.to_rfc3339())
+        })
+        .flatten();
+    let _ = repo.set_schedule_next_if_current(s, next.as_deref()).await;
+}
+
+#[derive(serde::Serialize)]
+pub struct AgentListItem {
+    #[serde(flatten)]
+    agent: PersonalAgent,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    autonomy: Option<otto_state::AgentAutonomy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schedules: Option<Vec<PersonalAgentSchedule>>,
+}
+
+pub async fn list_workspace(
+    repo: &PersonalAgentsRepo,
+    ws: &str,
+    details: bool,
+) -> Result<Vec<AgentListItem>> {
+    if details {
+        Ok(repo
+            .list_workspace_details(ws)
+            .await?
+            .into_iter()
+            .map(|(agent, autonomy, schedules)| AgentListItem {
+                agent,
+                autonomy: Some(autonomy),
+                schedules: Some(schedules),
+            })
+            .collect())
+    } else {
+        Ok(repo
+            .list_by_workspace(ws)
+            .await?
+            .into_iter()
+            .map(|agent| AgentListItem {
+                agent,
+                autonomy: None,
+                schedules: None,
+            })
+            .collect())
+    }
 }
 
 /// Make `agent` its owner's main agent in its workspace (one per person per
 /// workspace: the flag is cleared on the owner's other agents there, never
 /// on another member's).
 pub async fn make_primary(repo: &PersonalAgentsRepo, agent: &PersonalAgent) -> Result<()> {
-    let mut cfg = repo.autonomy(&agent.id).await?;
-    if !cfg.primary {
-        cfg.primary = true;
-        repo.save_autonomy(&agent.id, &cfg).await?;
-    }
-    clear_other_primaries(repo, agent).await
+    let current = repo.autonomy(&agent.id).await?;
+    let next = otto_state::AgentAutonomy {
+        primary: true,
+        ..current.clone()
+    };
+    repo.save_autonomy_if_unchanged(&agent.id, Some(&current), &next)
+        .await
 }
 
 /// `agent`'s owner's main agent in its workspace, if one is set (the oldest
@@ -402,14 +456,8 @@ pub async fn primary_of(
     repo: &PersonalAgentsRepo,
     agent: &PersonalAgent,
 ) -> Result<Option<PersonalAgent>> {
-    // `list_by_workspace` is oldest first; the autonomy read is cached.
-    for a in repo.list_by_workspace(&agent.workspace_id).await? {
-        if crate::personal_agent_team::same_owner(&a, agent) && repo.autonomy(&a.id).await?.primary
-        {
-            return Ok(Some(a));
-        }
-    }
-    Ok(None)
+    repo.primary_for_owner(&agent.workspace_id, agent.created_by.as_deref())
+        .await
 }
 
 /// Setting up a routine means "run this": a paused agent is resumed, or the
@@ -428,23 +476,6 @@ pub async fn resume_for_routine(repo: &PersonalAgentsRepo, agent: &PersonalAgent
     )
     .await?;
     Ok(true)
-}
-
-/// Clear `primary` on every other agent of `agent`'s owner in its
-/// workspace. "Main agent" is per (workspace, owner): one member choosing
-/// theirs must not demote another member's.
-pub async fn clear_other_primaries(repo: &PersonalAgentsRepo, agent: &PersonalAgent) -> Result<()> {
-    for other in repo.list_by_workspace(&agent.workspace_id).await? {
-        if other.id == agent.id || !crate::personal_agent_team::same_owner(&other, agent) {
-            continue;
-        }
-        let mut cfg = repo.autonomy(&other.id).await?;
-        if cfg.primary {
-            cfg.primary = false;
-            repo.save_autonomy(&other.id, &cfg).await?;
-        }
-    }
-    Ok(())
 }
 
 /// 409 when `owner` already has another agent named `name` in `ws` (ignoring
@@ -539,35 +570,55 @@ pub async fn create(
     }
     let repo = pa_engine::repo(ctx);
     check_name_free(&repo, ws, Some(owner), &name, None).await?;
-    let agent = repo
-        .create(NewPersonalAgent {
-            avatar: req.avatar.clone().unwrap_or_else(|| from_tpl("avatar")),
-            soul_md: req.soul_md.clone().unwrap_or_else(|| from_tpl("soul_md")),
-            provider: if provider.trim().is_empty() {
-                "claude".into()
-            } else {
-                provider
-            },
-            model: req.model.clone().unwrap_or_default(),
-            cwd: req.cwd.clone().unwrap_or_default(),
-            browser: req.browser.unwrap_or(false),
-            delivery,
-            enabled: req.enabled.unwrap_or(true),
-            created_by: Some(owner.to_string()),
-            ..NewPersonalAgent::defaults(ws.to_string(), name.trim().to_string())
-        })
-        .await?;
-    let mut made = Vec::new();
-    for s in schedules {
-        made.push(add_schedule_inner(&repo, &agent.id, s).await?);
-    }
-    // A template may make its agent the main agent (`main-agent`); an
-    // explicit `primary` wins.
     let primary = req
         .primary
         .or_else(|| tpl.as_ref().and_then(|t| t["primary"].as_bool()));
-    if primary == Some(true) {
-        make_primary(&repo, &agent).await?;
+    let schedules = schedules
+        .into_iter()
+        .map(|s| {
+            (
+                NewAgentSchedule {
+                    agent_id: String::new(),
+                    schedule: s.schedule,
+                    timezone: s
+                        .timezone
+                        .filter(|t| !t.trim().is_empty())
+                        .unwrap_or_else(crate::personal_agent_routines::local_timezone),
+                    directive: s.directive,
+                    enabled: s.enabled,
+                },
+                s.idempotency_key,
+                s.permission.unwrap_or_else(|| "directed".into()),
+            )
+        })
+        .collect();
+    let (agent, mut made) = repo
+        .create_with_schedules(
+            NewPersonalAgent {
+                avatar: req.avatar.clone().unwrap_or_else(|| from_tpl("avatar")),
+                soul_md: req.soul_md.clone().unwrap_or_else(|| from_tpl("soul_md")),
+                provider: if provider.trim().is_empty() {
+                    "claude".into()
+                } else {
+                    provider
+                },
+                model: req.model.clone().unwrap_or_default(),
+                cwd: req.cwd.clone().unwrap_or_default(),
+                browser: req.browser.unwrap_or(false),
+                delivery,
+                enabled: req.enabled.unwrap_or(true),
+                created_by: Some(owner.to_string()),
+                ..NewPersonalAgent::defaults(ws.to_string(), name.trim().to_string())
+            },
+            schedules,
+            primary == Some(true),
+        )
+        .await?;
+    for schedule in &mut made {
+        refresh_next_run_inner(&repo, schedule).await;
+        if let Ok(fresh) = repo.get_schedule(&schedule.id).await {
+            *schedule = fresh;
+        }
     }
     let mut out = serde_json::to_value(&agent).map_err(|e| Error::Internal(e.to_string()))?;
     out["schedules"] = json!(made);

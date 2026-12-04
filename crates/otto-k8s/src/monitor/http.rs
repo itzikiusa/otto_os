@@ -148,7 +148,32 @@ pub async fn metrics_scope_with(
         .and_then(|policy| metrics_scope_in(ev, &policy, id)))
 }
 
-/// Pure half of [`metrics_scope_with`].
+/// Read the registry and its policies in one statement so additions, removals,
+/// and policy changes cannot turn a restricted cluster into a legacy grant.
+pub(crate) async fn clusters_with_scopes(
+    ev: &crate::access::Evaluator,
+    pool: &DbPool,
+) -> otto_core::Result<(Vec<K8sCluster>, std::collections::HashMap<Id, NsScope>)> {
+    use otto_core::access::{AccessPolicy, ResourceKind};
+    let mut clusters = Vec::new();
+    let mut scopes = std::collections::HashMap::new();
+    if ev.has_tier() {
+        for (cluster, policy) in otto_state::K8sClustersRepo::new(pool.clone())
+            .list_with_policies()
+            .await?
+        {
+            let policy = policy.unwrap_or_else(|| {
+                AccessPolicy::legacy(ResourceKind::K8sCluster, cluster.id.clone())
+            });
+            if let Some(scope) = metrics_scope_in(ev, &policy, &cluster.id) {
+                scopes.insert(cluster.id.clone(), scope);
+            }
+            clusters.push(cluster);
+        }
+    }
+    Ok((clusters, scopes))
+}
+
 fn metrics_scope_in(
     ev: &crate::access::Evaluator,
     policy: &otto_core::access::AccessPolicy,
@@ -572,11 +597,11 @@ async fn overview(
     // error figures) — the cached full row is cluster-wide data.
     let pool = ctx.pool();
     let ev = crate::access::Evaluator::load(&pool, &user).await?;
+    let (clusters, scopes) = clusters_with_scopes(&ev, &pool).await?;
     let mut visible = Vec::new();
-    for cluster in Clusters::new(&ctx).list().await? {
-        match metrics_scope_with(&ev, &pool, &cluster.id).await? {
-            None => {}
-            Some(scope) => visible.push((cluster, scope == NsScope::All)),
+    for cluster in clusters {
+        if let Some(scope) = scopes.get(&cluster.id) {
+            visible.push((cluster, *scope == NsScope::All));
         }
     }
     let rows: Vec<ApiResult<Value>> = stream::iter(visible)

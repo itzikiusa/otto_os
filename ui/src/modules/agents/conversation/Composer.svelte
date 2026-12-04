@@ -22,6 +22,7 @@
   // typeahead alongside `/` slash-command completion.
   import { tick, untrack } from 'svelte';
   import { toastError } from '../../../lib/toastError';
+  import { loadErrorText } from '../../../lib/loadError';
   import { announce } from '../../../lib/announce.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import { composerViewState } from '../../../lib/stores/runtimeDraftCursor';
@@ -123,23 +124,22 @@
   const sessionObj = $derived(ws.getSession(sessionId));
   const threadCfg = $derived(resolveSessionThreadConfig(sessionObj, model));
 
-  function runCfg(fn: () => Promise<void>): Promise<void> {
+  function runCfg<T>(fn: () => Promise<T>): Promise<T> {
     cfgPending += 1;
-    const run = async (): Promise<void> => {
-      try {
-        await fn();
-      } finally {
+    const next = cfgQueue.then(async () => {
+      try { return await fn(); }
+      finally {
         cfgPending = Math.max(0, cfgPending - 1);
         if (cfgPending === 0) restoreComposerFocus();
       }
-    };
-    cfgQueue = cfgQueue.then(run, run);
-    return cfgQueue;
+    });
+    cfgQueue = next.then(() => undefined, () => undefined);
+    return next;
   }
   const applyModelChange = (m: string | null) => runCfg(() => patchComposerModel(ownerId, provider, m));
   const applyEffortChange = (eff: EffortLevel | null) => runCfg(() => patchComposerEffort(ownerId, eff));
   const applyModeChange = (mode: InteractionMode) =>
-    mode === threadCfg.interactionMode ? Promise.resolve() : runCfg(() => patchComposerMode(ownerId, mode));
+    mode === threadCfg.interactionMode ? Promise.resolve(true) : runCfg(() => patchComposerMode(ownerId, mode));
 
   function restoreComposerFocus(): void {
     const focused = document.activeElement;
@@ -274,50 +274,39 @@
   let mentionDismissed = $state(false);
   let fileHits = $state<MentionEntry[]>([]);
   let fileSearching = $state(false);
+  let fileError = $state<string | null>(null);
+  let fileRetryTick = $state(0);
   let fileIdx = $state(0);
 
-  function syncCaret(): void {
-    if (ta) caret = ta.selectionStart ?? text.length;
-  }
+  function syncCaret(): void { if (ta) caret = ta.selectionStart ?? text.length; }
 
   const activeMention = $derived(!cmdOpen && !mentionDismissed ? detectMentionAtCaret(text, caret) : null);
-  const mentionOpen = $derived(activeMention !== null && (fileSearching || fileHits.length > 0 || activeMention.query.length > 0));
+  const mentionOpen = $derived(activeMention !== null && (fileSearching || fileHits.length > 0 || fileError !== null || activeMention.query.length > 0));
 
   const MENTION_DEBOUNCE_MS = 120;
   $effect(() => {
-    const m = activeMention;
-    const root = workspaceRoot;
-    if (!m || !root) {
-      fileHits = [];
-      fileSearching = false;
-      return;
-    }
+    void fileRetryTick;
+    const m = activeMention, root = workspaceRoot;
+    if (!m || !root) { fileHits = []; fileSearching = false; fileError = null; return; }
     const ctrl = new AbortController();
     fileSearching = true;
+    fileError = null;
     const run = (): void => {
       void searchWorkspaceFiles(root, m.query, ctrl.signal)
         .then((hits) => {
-          if (!ctrl.signal.aborted) {
-            fileHits = hits;
-            fileIdx = 0;
-            fileSearching = false;
-          }
+          if (ctrl.signal.aborted) return;
+          fileHits = hits; fileIdx = 0; fileError = null; fileSearching = false;
+          announce(hits.length ? `${hits.length} matching ${hits.length === 1 ? 'file' : 'files'}` : 'No matching files');
         })
-        .catch(() => {
-          if (!ctrl.signal.aborted) {
-            fileHits = [];
-            fileSearching = false;
-          }
+        .catch((e) => {
+          if (ctrl.signal.aborted) return;
+          fileHits = []; fileError = loadErrorText(e); fileSearching = false;
+          announce(`File search unavailable: ${fileError}`);
         });
     };
-    // Debounce typed `@file` queries by 120ms to avoid a 9-request storm per keystroke;
-    // bare `@` still opens immediately so the root directory feels instant.
     const timer = m.query.length > 0 ? setTimeout(run, MENTION_DEBOUNCE_MS) : null;
     if (timer === null) run();
-    return () => {
-      if (timer !== null) clearTimeout(timer);
-      ctrl.abort();
-    };
+    return () => { if (timer !== null) clearTimeout(timer); ctrl.abort(); };
   });
 
   $effect(() => {
@@ -337,11 +326,10 @@
     mentionDismissed = false;
   });
 
-  async function executeSlashIntent(intent: ParsedSlashIntent): Promise<void> {
-    transcript.setDraft(ownerId, '');
+  async function executeSlashIntent(intent: ParsedSlashIntent, submitted = text): Promise<void> {
+    const snap = submitted.replace(/\s+$/, '');
     cmdDismissed = true;
-    queueMicrotask(autosize);
-    await runComposerSlashIntent(intent, {
+    const ok = await runComposerSlashIntent(intent, {
       openModelPicker: () => (calm ? boxBar?.openModelPicker() : footerRef?.openModelPicker()),
       openEffortPicker: () => (calm ? boxBar?.openEffortPicker() : footerRef?.openEffortPicker()),
       openModePicker: () => footerRef?.openModePicker(),
@@ -357,6 +345,10 @@
       onnewthread,
       onsidechat,
     });
+    if (ok && transcript.draft(ownerId).replace(/\s+$/, '') === snap) {
+      transcript.setDraft(ownerId, '');
+      queueMicrotask(autosize);
+    }
   }
 
   function acceptCmd(c: ComposerSlashCommand): void {
@@ -409,11 +401,11 @@
     ta?.focus();
   }
 
-  async function sendDirectPrompt(promptText: string): Promise<void> {
-    if (!promptText || uploading > 0 || !transcript.tryBeginSend(ownerId)) return;
+  async function sendDirectPrompt(promptText: string): Promise<boolean> {
+    if (!promptText || uploading > 0 || !transcript.tryBeginSend(ownerId)) return false;
     transcript.recordOptimisticPrompt(ownerId, promptText);
-    try { await submitPrompt(ownerId, promptText); }
-    catch (e) { transcript.clearOptimisticPrompt(ownerId); toastError('Couldn’t send the message', e); }
+    try { await submitPrompt(ownerId, promptText); return true; }
+    catch (e) { transcript.clearOptimisticPrompt(ownerId); toastError('Couldn’t send the message', e); return false; }
     finally { transcript.finishSend(ownerId); restoreComposerFocus(); }
   }
 
@@ -468,7 +460,7 @@
   let emojiEl = $state<{ onKey: (e: KeyboardEvent) => boolean } | null>(null);
   function onKeydown(e: KeyboardEvent): void {
     if (e.isComposing || emojiEl?.onKey(e)) return;
-    if (e.key === 'Tab' && e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && !mentionOpen && !cmdOpen) {
+    if (e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey && (e.key === 'P' || e.key === 'p' || e.code === 'KeyP') && !mentionOpen && !cmdOpen) {
       if (supportsInteractionMode(provider)) {
         e.preventDefault();
         void applyModeChange(nextInteractionModeToggle(threadCfg.interactionMode));
@@ -560,8 +552,8 @@
       : busy
         ? `Queue a follow-up (⏎) or steer ${agentName} mid-turn (⇧⌘⏎)…`
         : threadCfg.interactionMode === 'plan'
-          ? `Describe what ${agentName} should investigate and plan — @ files · / commands · ⇧⇥ exit Plan`
-          : `Message ${agentName} — @ files · / commands · ⇧⇥ Plan`,
+          ? `Describe what ${agentName} should investigate and plan — @ files · / commands · ⌃⇧P exit Plan`
+          : `Message ${agentName} — @ files · / commands · ⌃⇧P Plan`,
   );
 </script>
 
@@ -598,14 +590,16 @@
         {mentionOpen}
         {fileHits}
         {fileSearching}
+        {fileError}
+        onretryfiles={() => { fileError = null; fileRetryTick += 1; }}
         {fileIdx}
-        onfilehover={(i) => (fileIdx = i)}
+        onfilehover={(i: number) => (fileIdx = i)}
         onacceptmention={acceptMention}
         {cmdOpen}
         {cmdPrefix}
         {suggestions}
         {cmdIdx}
-        oncmdhover={(i) => (cmdIdx = i)}
+        oncmdhover={(i: number) => (cmdIdx = i)}
         onacceptcmd={acceptCmd}
       />
       <div class="box" class:busy class:drop-active={dragDepth > 0} class:needs-approval={needsApproval} class:plan-mode={threadCfg.interactionMode === 'plan'}>
@@ -640,7 +634,7 @@
           onpaste={onPaste}
           aria-autocomplete="list"
           aria-controls={mentionOpen ? `${popId}-files` : cmdOpen ? `${popId}-list` : undefined}
-          aria-activedescendant={mentionOpen ? `${popId}-file-${fileIdx}` : cmdOpen ? `${popId}-opt-${cmdIdx}` : undefined}
+          aria-activedescendant={mentionOpen && fileHits[fileIdx] ? `${popId}-file-${fileIdx}` : cmdOpen && suggestions[cmdIdx] ? `${popId}-opt-${cmdIdx}` : undefined}
         ></textarea>
         <div class="tools">
           <input bind:this={fileEl} type="file" accept="image/*" multiple hidden onchange={pickImages} />
@@ -747,50 +741,15 @@
     overflow-x: hidden; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere;
     scrollbar-gutter: stable; unicode-bidi: plaintext; text-align: start;
   }
-  .tools {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-height: 28px;
-    min-width: 0;
-  }
-  .tool {
-    color: var(--text-dim);
-  }
-  .keys {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    min-width: 0;
-  }
-  .grow {
-    flex: 1;
-  }
-  textarea::placeholder {
-    color: var(--text-dim);
-  }
-  .exited {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 10px;
-    padding: 6px 0;
-    font-size: var(--fs-s);
-  }
+  .tools { display: flex; align-items: center; gap: 6px; min-height: 28px; min-width: 0; }
+  .tool { color: var(--text-dim); }
+  .keys { font-size: var(--fs-xs); color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .grow { flex: 1; }
+  textarea::placeholder { color: var(--text-dim); }
+  .exited { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 6px 0; font-size: var(--fs-s); }
   @container (max-width: 480px) {
-    .composer {
-      padding-block: 6px 4px;
-      padding-inline: 8px;
-    }
-    textarea {
-      min-height: 22px;
-    }
+    .composer { padding-block: 6px 4px; padding-inline: 8px; }
+    textarea { min-height: 22px; }
   }
-  @container (max-width: 420px) {
-    .keys {
-      display: none;
-    }
-  }
+  @container (max-width: 420px) { .keys { display: none; } }
 </style>

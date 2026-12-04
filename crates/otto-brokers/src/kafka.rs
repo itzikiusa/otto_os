@@ -9,10 +9,10 @@
 //! (incl. async schema-registry Avro) is the service's job.
 
 use crate::types::{
-    BrokerNode, ClusterOverview, ConfigKv, ConsumeReq, CreateTopicReq, GroupDetail, GroupMember,
-    GroupOffset, GroupSummary, OffsetResetMode, PartitionInfo, PartitionRange, ProduceReq,
-    ProduceResp, SaslMechanism, SecurityProtocol, StartPosition, TestClusterResp, TopicConfigEntry,
-    TopicPartition, TopicSummary,
+    BrokerNode, ClusterOverview, ConfigKv, ConsumeReq, CreateTopicReq, DecodedPayload, GroupDetail,
+    GroupMember, GroupOffset, GroupSummary, OffsetResetMode, PartitionInfo, PartitionRange,
+    PartitionStart, ProduceReq, ProduceResp, SaslMechanism, SecurityProtocol, StartPosition,
+    TestClusterResp, TopicConfigEntry, TopicPartition, TopicSummary,
 };
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -55,6 +55,9 @@ pub const WATERMARK_WORKERS: usize = 16;
 /// Raw key/value/header byte budget for one peek or replay read. Viewer
 /// responses are marked truncated; replay refuses incomplete reads before sending.
 pub const MAX_CONSUME_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum raw bytes scanned across candidate messages when a value filter is
+/// active (bounds decode CPU and memory on sparse filters).
+pub const MAX_SCAN_BYTES: usize = 32 * 1024 * 1024;
 
 fn kerr(e: KafkaError) -> Error {
     // `rdkafka_error_code()` is None for admin operations, which carry their
@@ -164,6 +167,9 @@ pub struct RawMessage {
     pub value: Option<Vec<u8>>,
     pub headers: Vec<(String, Option<Vec<u8>>)>,
     pub size: usize,
+    /// Present when a value filter already decoded and matched this payload
+    /// during the scan so `decode_batch` does not decode it a second time.
+    pub decoded_value: Option<DecodedPayload>,
 }
 
 pub struct RawConsume {
@@ -178,11 +184,20 @@ pub struct RawConsume {
     /// A filtered scan stopped at [`MAX_SCAN_WITH_FILTER`] raw messages with
     /// the range not exhausted — older/newer matches may exist.
     pub scan_capped: bool,
+    /// Continuation cursors `(partition, next_offset)` for any partition with
+    /// unread messages remaining when the scan stopped early.
+    pub next_offsets: Option<Vec<PartitionStart>>,
 }
 
 /// A predicate over a message's raw value bytes, evaluated in the scan loop so
 /// a filtered peek's `limit` counts only matches (see [`KafkaClient::consume_raw_filtered`]).
 pub type ValueMatch<'a> = &'a dyn Fn(Option<&[u8]>) -> bool;
+
+/// Batch value-filter callback receiving a slice of candidate payloads plus the
+/// remaining scan deadline. Returns `Some(decoded)` for matches so matched
+/// payloads are decoded once and reused.
+pub type BatchValueFilter<'a> =
+    &'a dyn Fn(&[Option<&[u8]>], Instant) -> Vec<Option<DecodedPayload>>;
 
 pub struct KafkaClient {
     /// Created on the first admin op / produce (see [`lazy_client`]): each
@@ -747,6 +762,173 @@ impl ClientContext for QuietContext {
 
 impl ConsumerContext for QuietContext {}
 
+struct ConsumeAssignment {
+    ranges: Vec<PartitionRange>,
+    high_of: HashMap<i32, i64>,
+    expected: i64,
+    start_of: HashMap<i32, i64>,
+}
+
+struct FilterCandidate {
+    part: i32,
+    offset: i64,
+    timestamp_ms: Option<i64>,
+    key: Option<Vec<u8>>,
+    value: Option<Vec<u8>>,
+    headers: Vec<(String, Option<Vec<u8>>)>,
+    size: usize,
+}
+
+struct ConsumeScanState {
+    messages: Vec<RawMessage>,
+    bytes: usize,
+    over_budget: bool,
+    done: HashSet<i32>,
+    next_offset_of: HashMap<i32, i64>,
+}
+
+fn collect_headers<H: Headers>(headers: Option<&H>) -> Vec<(String, Option<Vec<u8>>)> {
+    let mut out = Vec::new();
+    if let Some(hs) = headers {
+        for i in 0..hs.count() {
+            let h = hs.get(i);
+            out.push((h.key.to_string(), h.value.map(|v| v.to_vec())));
+        }
+    }
+    out
+}
+
+fn header_bytes<H: Headers>(headers: Option<&H>) -> usize {
+    headers.map_or(0usize, |hs| {
+        (0..hs.count()).fold(0usize, |total, i| {
+            let h = hs.get(i);
+            total
+                .saturating_add(h.key.len())
+                .saturating_add(h.value.map_or(0, |v| v.len()))
+        })
+    })
+}
+
+fn key_matches_filter(key: Option<&[u8]>, filter: &str) -> bool {
+    key.is_some_and(|k| {
+        if filter.is_ascii() {
+            let needle = filter.as_bytes();
+            needle.is_empty()
+                || k.windows(needle.len())
+                    .any(|w| w.eq_ignore_ascii_case(needle))
+        } else {
+            String::from_utf8_lossy(k).to_lowercase().contains(filter)
+        }
+    })
+}
+
+fn advance_partition_cursor(
+    next_offset_of: &mut HashMap<i32, i64>,
+    done: &mut HashSet<i32>,
+    high_of: &HashMap<i32, i64>,
+    part: i32,
+    offset: i64,
+) {
+    let next = offset + 1;
+    next_offset_of
+        .entry(part)
+        .and_modify(|cur| *cur = (*cur).max(next))
+        .or_insert(next);
+    if next >= high_of.get(&part).copied().unwrap_or(i64::MAX) {
+        done.insert(part);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FilterScanLimits {
+    deadline: Instant,
+    want: usize,
+    byte_budget: Option<usize>,
+}
+
+fn flush_filter_batch(
+    pending: &mut Vec<FilterCandidate>,
+    pending_bytes: &mut usize,
+    state: &mut ConsumeScanState,
+    high_of: &HashMap<i32, i64>,
+    batch_filter: Option<BatchValueFilter<'_>>,
+    limits: FilterScanLimits,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let Some(filter_fn) = batch_filter else {
+        pending.clear();
+        *pending_bytes = 0;
+        return;
+    };
+    let batch = std::mem::take(pending);
+    *pending_bytes = 0;
+    let payload_refs: Vec<Option<&[u8]>> = batch.iter().map(|c| c.value.as_deref()).collect();
+    let decoded = filter_fn(&payload_refs, limits.deadline);
+    for (cand, dec_opt) in batch.into_iter().zip(decoded) {
+        if state.messages.len() >= limits.want {
+            // Leave next_offset_of[cand.part] at <= cand.offset so
+            // continuation resumes from this unconsumed candidate.
+            break;
+        }
+        if let Some(dec) = dec_opt {
+            if limits
+                .byte_budget
+                .is_some_and(|budget| cand.size > budget.saturating_sub(state.bytes))
+            {
+                state.over_budget = true;
+                break;
+            }
+            state.bytes += cand.size;
+            state.messages.push(RawMessage {
+                partition: cand.part,
+                offset: cand.offset,
+                timestamp_ms: cand.timestamp_ms,
+                key: cand.key,
+                value: cand.value,
+                headers: cand.headers,
+                size: cand.size,
+                decoded_value: Some(dec),
+            });
+        }
+        advance_partition_cursor(
+            &mut state.next_offset_of,
+            &mut state.done,
+            high_of,
+            cand.part,
+            cand.offset,
+        );
+    }
+}
+
+fn compute_next_offsets(
+    parts: &[i32],
+    next_offset_of: &HashMap<i32, i64>,
+    high_of: &HashMap<i32, i64>,
+) -> Option<Vec<PartitionStart>> {
+    let mut rem: Vec<PartitionStart> = parts
+        .iter()
+        .filter_map(|&p| {
+            let next = next_offset_of.get(&p).copied()?;
+            let high = high_of.get(&p).copied().unwrap_or(next);
+            (next < high).then_some(PartitionStart {
+                partition: p,
+                offset: next,
+            })
+        })
+        .collect();
+    rem.sort_by_key(|s| s.partition);
+    (!rem.is_empty()).then_some(rem)
+}
+
+struct ConsumeAssignmentArgs<'a> {
+    req: &'a ConsumeReq,
+    starts: Option<&'a HashMap<i32, i64>>,
+    limit: usize,
+    filtered: bool,
+}
+
 impl KafkaClient {
     pub fn connect(spec: &KafkaConnSpec) -> Result<Self> {
         let base = build_config(spec);
@@ -1152,6 +1334,172 @@ impl KafkaClient {
         byte_budget: Option<usize>,
         value_match: Option<ValueMatch<'_>>,
     ) -> Result<RawConsume> {
+        let batch_wrapper = value_match.map(|f| {
+            move |payloads: &[Option<&[u8]>], _dl: Instant| -> Vec<Option<DecodedPayload>> {
+                payloads
+                    .iter()
+                    .map(|&p| {
+                        if f(p) {
+                            // Sentinel: test/raw callers don't use decoded_value directly;
+                            // `decode_batch` still checks `raw_base64` / `text` only when
+                            // `consume_raw_with_filter_batch` provides a real DecodedPayload.
+                            Some(DecodedPayload {
+                                format: String::new(),
+                                text: String::new(),
+                                schema_id: None,
+                                raw_base64: None,
+                                truncated: false,
+                                notice: None,
+                            })
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            }
+        });
+        let mut raw = self.consume_raw_with_filter_batch(
+            topic,
+            req,
+            starts,
+            byte_budget,
+            batch_wrapper.as_ref().map(|f| f as BatchValueFilter<'_>),
+        )?;
+        // Legacy ValueMatch callers only need a match boolean, not pre-decoded values.
+        for m in &mut raw.messages {
+            m.decoded_value = None;
+        }
+        Ok(raw)
+    }
+
+    fn prepare_consume_assignment(
+        &self,
+        consumer: &BaseConsumer<QuietContext>,
+        topic: &str,
+        parts: &[i32],
+        args: ConsumeAssignmentArgs<'_>,
+    ) -> Result<ConsumeAssignment> {
+        let ConsumeAssignmentArgs {
+            req,
+            starts,
+            limit,
+            filtered,
+        } = args;
+        // Watermarks per partition — one batched pass on the metadata consumer.
+        let targets: Vec<(&str, i32)> = parts.iter().map(|&p| (topic, p)).collect();
+        let wm = self.batch_watermarks(&targets);
+        let mut ranges = Vec::new();
+        let mut high_of: HashMap<i32, i64> = HashMap::new();
+        let mut low_of: HashMap<i32, i64> = HashMap::new();
+        for &p in parts {
+            let (low, high) = wm.get(&(topic.to_string(), p)).copied().ok_or_else(|| {
+                Error::Upstream(format!("could not read offsets for {topic} partition {p}; retry after the broker recovers"))
+            })?;
+            ranges.push(PartitionRange {
+                partition: p,
+                low,
+                high,
+            });
+            high_of.insert(p, high);
+            low_of.insert(p, low);
+        }
+
+        // Resolve timestamp starts up front.
+        let ts_starts: HashMap<i32, i64> = match req.start {
+            StartPosition::Timestamp { timestamp_ms } => {
+                let mut q = TopicPartitionList::new();
+                for &p in parts {
+                    q.add_partition_offset(topic, p, Offset::Offset(timestamp_ms))
+                        .map_err(kerr)?;
+                }
+                let resolved = consumer
+                    .offsets_for_times(q, WATERMARK_TIMEOUT)
+                    .map_err(kerr)?;
+                resolved
+                    .elements()
+                    .iter()
+                    .map(|e| {
+                        let off = match e.offset() {
+                            Offset::Offset(o) => o,
+                            Offset::End => *high_of.get(&e.partition()).unwrap_or(&0),
+                            _ => *low_of.get(&e.partition()).unwrap_or(&0),
+                        };
+                        (e.partition(), off)
+                    })
+                    .collect()
+            }
+            _ => HashMap::new(),
+        };
+
+        // When find_from_beginning is requested alongside a filter, scan from
+        // the earliest offset so the filter can match older messages regardless of
+        // the caller's `start` position.
+        let effective_start = if req.find_from_beginning && filtered {
+            StartPosition::Beginning
+        } else {
+            req.start
+        };
+
+        let latest_take = latest_split(
+            &parts
+                .iter()
+                .map(|&p| (p, (high_of[&p] - low_of[&p]).max(0)))
+                .collect::<Vec<_>>(),
+            limit as i64,
+        );
+
+        // Build the assignment with per-partition start offsets.
+        let mut tpl = TopicPartitionList::new();
+        let mut expected = 0i64;
+        for &p in parts {
+            let low = low_of[&p];
+            let high = high_of[&p];
+            let explicit = starts
+                .and_then(|st| st.get(&p))
+                .map(|&o| o.clamp(low, high));
+            let start = match (explicit, effective_start) {
+                (Some(o), _) => o,
+                (None, StartPosition::Beginning) => low,
+                (None, StartPosition::Latest) => {
+                    (high - latest_take.get(&p).copied().unwrap_or(0)).max(low)
+                }
+                (None, StartPosition::Offset { offset }) => offset.clamp(low, high),
+                (None, StartPosition::Timestamp { .. }) => {
+                    ts_starts.get(&p).copied().unwrap_or(low)
+                }
+            };
+            expected += (high - start).max(0);
+            tpl.add_partition_offset(topic, p, Offset::Offset(start))
+                .map_err(kerr)?;
+        }
+        consumer.assign(&tpl).map_err(kerr)?;
+        let start_of: HashMap<i32, i64> = tpl
+            .elements()
+            .iter()
+            .filter_map(|e| match e.offset() {
+                Offset::Offset(o) => Some((e.partition(), o)),
+                _ => None,
+            })
+            .collect();
+        Ok(ConsumeAssignment {
+            ranges,
+            high_of,
+            expected,
+            start_of,
+        })
+    }
+
+    /// Budgeted consume supporting a batched value filter with scan deadline
+    /// enforcement, scanned-byte budgeting, decoded-match reuse, and exact
+    /// continuation cursors (`next_offsets`) when a budget expires.
+    pub fn consume_raw_with_filter_batch(
+        &self,
+        topic: &str,
+        req: &ConsumeReq,
+        starts: Option<&HashMap<i32, i64>>,
+        byte_budget: Option<usize>,
+        batch_filter: Option<BatchValueFilter<'_>>,
+    ) -> Result<RawConsume> {
         // Partition ids from the per-cluster cache (60 s TTL, invalidated on
         // create/delete): a live-tail tick every 3 s no longer pays a metadata
         // round trip before its ListOffsets batch.
@@ -1181,129 +1529,46 @@ impl KafkaClient {
                 incomplete: false,
                 scanned: 0,
                 scan_capped: false,
+                next_offsets: None,
             });
         }
         let limit = req.limit.clamp(1, 5000);
+        let filtered = req.key_filter.is_some() || batch_filter.is_some();
 
         // Pooled peek consumer (one bootstrap/TLS/SASL handshake per cluster,
         // not per peek); returned to the pool on every exit path by the guard.
         let lease = self.peek_lease()?;
         let consumer = lease.consumer();
+        let ConsumeAssignment {
+            ranges,
+            high_of,
+            expected,
+            start_of,
+        } = self.prepare_consume_assignment(
+            consumer,
+            topic,
+            &parts,
+            ConsumeAssignmentArgs {
+                req,
+                starts,
+                limit,
+                filtered,
+            },
+        )?;
 
-        // Watermarks per partition — one batched pass on the metadata consumer.
-        let targets: Vec<(&str, i32)> = parts.iter().map(|&p| (topic, p)).collect();
-        let wm = self.batch_watermarks(&targets);
-        let mut ranges = Vec::new();
-        let mut high_of: HashMap<i32, i64> = HashMap::new();
-        let mut low_of: HashMap<i32, i64> = HashMap::new();
-        for &p in &parts {
-            let (low, high) = wm.get(&(topic.to_string(), p)).copied().ok_or_else(|| {
-                Error::Upstream(format!("could not read offsets for {topic} partition {p}; retry after the broker recovers"))
-            })?;
-            ranges.push(PartitionRange {
-                partition: p,
-                low,
-                high,
-            });
-            high_of.insert(p, high);
-            low_of.insert(p, low);
-        }
-
-        // Resolve timestamp starts up front.
-        let ts_starts: HashMap<i32, i64> = match req.start {
-            StartPosition::Timestamp { timestamp_ms } => {
-                let mut q = TopicPartitionList::new();
-                for &p in &parts {
-                    q.add_partition_offset(topic, p, Offset::Offset(timestamp_ms))
-                        .map_err(kerr)?;
-                }
-                let resolved = consumer
-                    .offsets_for_times(q, WATERMARK_TIMEOUT)
-                    .map_err(kerr)?;
-                resolved
-                    .elements()
-                    .iter()
-                    .map(|e| {
-                        let off = match e.offset() {
-                            Offset::Offset(o) => o,
-                            Offset::End => *high_of.get(&e.partition()).unwrap_or(&0),
-                            _ => *low_of.get(&e.partition()).unwrap_or(&0),
-                        };
-                        (e.partition(), off)
-                    })
-                    .collect()
-            }
-            _ => HashMap::new(),
-        };
-
-        // When find_from_beginning is requested alongside a key_filter, scan from
-        // the earliest offset so the filter can match older messages regardless of
-        // the caller's `start` position.
-        let filtered = req.key_filter.is_some() || value_match.is_some();
-        let effective_start = if req.find_from_beginning && filtered {
-            StartPosition::Beginning
-        } else {
-            req.start
-        };
-
-        // "Latest N" across partitions: split N over the partitions (water-fill,
-        // so short partitions hand their unused share to busy ones). Starting
-        // every partition at `high - N` assigned up to N × partitions messages
-        // (prefetching ~64 MB+ to return 50) and returned whichever arrived
-        // first, not the latest.
-        let latest_take = latest_split(
-            &parts
-                .iter()
-                .map(|&p| (p, (high_of[&p] - low_of[&p]).max(0)))
-                .collect::<Vec<_>>(),
-            limit as i64,
-        );
-
-        // Build the assignment with per-partition start offsets.
-        let mut tpl = TopicPartitionList::new();
-        let mut expected = 0i64;
-        for &p in &parts {
-            let low = low_of[&p];
-            let high = high_of[&p];
-            let explicit = starts
-                .and_then(|st| st.get(&p))
-                .map(|&o| o.clamp(low, high));
-            let start = match (explicit, effective_start) {
-                (Some(o), _) => o,
-                (None, StartPosition::Beginning) => low,
-                (None, StartPosition::Latest) => {
-                    (high - latest_take.get(&p).copied().unwrap_or(0)).max(low)
-                }
-                (None, StartPosition::Offset { offset }) => offset.clamp(low, high),
-                (None, StartPosition::Timestamp { .. }) => {
-                    ts_starts.get(&p).copied().unwrap_or(low)
-                }
-            };
-            expected += (high - start).max(0);
-            tpl.add_partition_offset(topic, p, Offset::Offset(start))
-                .map_err(kerr)?;
-        }
-        consumer.assign(&tpl).map_err(kerr)?;
-
-        let mut messages = Vec::new();
         if expected == 0 {
             return Ok(RawConsume {
-                messages,
+                messages: Vec::new(),
                 partitions: ranges,
                 truncated: false,
                 incomplete: false,
                 scanned: 0,
                 scan_capped: false,
+                next_offsets: None,
             });
         }
 
-        // Pre-compile the key filter to lowercase once (raw bytes are interpreted
-        // as UTF-8 best-effort; non-UTF-8 keys never match the filter).
         let key_filter_lower: Option<String> = req.key_filter.as_ref().map(|f| f.to_lowercase());
-
-        // When a key filter is active the want quota counts only matching messages
-        // so we may scan more than `limit` raw messages from the broker. Use a
-        // large enough inner cap so we don't spin forever on sparse matches.
         let raw_cap = if filtered {
             expected.min(MAX_SCAN_WITH_FILTER as i64) as usize
         } else {
@@ -1311,24 +1576,34 @@ impl KafkaClient {
         };
         let want = (limit as i64).min(expected) as usize;
         let deadline = Instant::now() + Duration::from_millis(req.max_wait_ms.unwrap_or(5000));
-        let mut done: HashSet<i32> = HashSet::new();
         let mut scanned = 0usize;
-        // Stop before copying beyond the response budget: 5000 × MB-sized
-        // payloads would otherwise accumulate GBs before replay publication.
-        let mut bytes = 0usize;
-        let mut over_budget = false;
-        let start_of: HashMap<i32, i64> = tpl
-            .elements()
-            .iter()
-            .filter_map(|e| match e.offset() {
-                Offset::Offset(o) => Some((e.partition(), o)),
-                _ => None,
-            })
-            .collect();
-        while messages.len() < want
+        let mut scan_bytes = 0usize;
+        let scan_byte_budget = byte_budget
+            .map(|b| b.saturating_mul(2))
+            .unwrap_or(MAX_SCAN_BYTES);
+        let mut state = ConsumeScanState {
+            messages: Vec::new(),
+            bytes: 0,
+            over_budget: false,
+            done: HashSet::new(),
+            next_offset_of: start_of.clone(),
+        };
+
+        const FILTER_BATCH_LEN: usize = 16;
+        const FILTER_BATCH_BYTES: usize = 4 * 1024 * 1024;
+        let filter_limits = FilterScanLimits {
+            deadline,
+            want,
+            byte_budget,
+        };
+        let mut pending: Vec<FilterCandidate> = Vec::new();
+        let mut pending_bytes = 0usize;
+
+        while state.messages.len() < want
             && scanned < raw_cap
+            && !state.over_budget
             && Instant::now() < deadline
-            && done.len() < parts.len()
+            && state.done.len() < parts.len()
         {
             let poll_wait = deadline
                 .saturating_duration_since(Instant::now())
@@ -1350,95 +1625,331 @@ impl KafkaClient {
                     // Server-side key filter: evaluate against raw bytes before
                     // paying the cost of allocation / pushing to results.
                     if let Some(ref filter) = key_filter_lower {
-                        let matches = m.key().is_some_and(|k| {
-                            if filter.is_ascii() {
-                                let needle = filter.as_bytes();
-                                needle.is_empty()
-                                    || k.windows(needle.len())
-                                        .any(|w| w.eq_ignore_ascii_case(needle))
-                            } else {
-                                String::from_utf8_lossy(k)
-                                    .to_lowercase()
-                                    .contains(filter.as_str())
+                        if !key_matches_filter(m.key(), filter.as_str()) {
+                            let next = offset + 1;
+                            if pending.is_empty() {
+                                state
+                                    .next_offset_of
+                                    .entry(part)
+                                    .and_modify(|cur| *cur = (*cur).max(next))
+                                    .or_insert(next);
                             }
-                        });
-                        if !matches {
-                            if offset + 1 >= high_of.get(&part).copied().unwrap_or(i64::MAX) {
-                                done.insert(part);
+                            if next >= high_of.get(&part).copied().unwrap_or(i64::MAX) {
+                                state.done.insert(part);
                             }
                             continue;
                         }
                     }
-                    if value_match.is_some_and(|matches| !matches(m.payload())) {
-                        if offset + 1 >= high_of.get(&part).copied().unwrap_or(i64::MAX) {
-                            done.insert(part);
+
+                    let size = m
+                        .key_len()
+                        .saturating_add(m.payload_len())
+                        .saturating_add(header_bytes(m.headers()));
+
+                    if batch_filter.is_some() {
+                        // Charge scanned bytes BEFORE decoding candidates so a
+                        // sparse value filter cannot decode unbounded GBs.
+                        if scan_bytes > 0 && scan_bytes.saturating_add(size) > scan_byte_budget {
+                            flush_filter_batch(
+                                &mut pending,
+                                &mut pending_bytes,
+                                &mut state,
+                                &high_of,
+                                batch_filter,
+                                filter_limits,
+                            );
+                            state.over_budget = true;
+                            break;
+                        }
+                        scan_bytes += size;
+                        pending_bytes += size;
+                        pending.push(FilterCandidate {
+                            part,
+                            offset,
+                            timestamp_ms: m.timestamp().to_millis(),
+                            key: m.key().map(|k| k.to_vec()),
+                            value: m.payload().map(|v| v.to_vec()),
+                            headers: collect_headers(m.headers()),
+                            size,
+                        });
+                        if pending.len() >= FILTER_BATCH_LEN || pending_bytes >= FILTER_BATCH_BYTES
+                        {
+                            flush_filter_batch(
+                                &mut pending,
+                                &mut pending_bytes,
+                                &mut state,
+                                &high_of,
+                                batch_filter,
+                                filter_limits,
+                            );
                         }
                         continue;
                     }
 
-                    let header_bytes = m.headers().map_or(0usize, |hs| {
-                        (0..hs.count()).fold(0usize, |total, i| {
-                            let h = hs.get(i);
-                            total
-                                .saturating_add(h.key.len())
-                                .saturating_add(h.value.map_or(0, |v| v.len()))
-                        })
-                    });
-                    let size = m
-                        .key_len()
-                        .saturating_add(m.payload_len())
-                        .saturating_add(header_bytes);
                     // Inspect borrowed lengths before copying any payload/header.
-                    if byte_budget.is_some_and(|budget| size > budget.saturating_sub(bytes)) {
-                        over_budget = true;
+                    if byte_budget.is_some_and(|budget| size > budget.saturating_sub(state.bytes)) {
+                        state.over_budget = true;
                         break;
                     }
-                    let mut headers = Vec::new();
-                    if let Some(hs) = m.headers() {
-                        for i in 0..hs.count() {
-                            let h = hs.get(i);
-                            headers.push((h.key.to_string(), h.value.map(|v| v.to_vec())));
-                        }
-                    }
-                    let key = m.key().map(|k| k.to_vec());
-                    let value = m.payload().map(|v| v.to_vec());
-                    bytes += size;
-                    messages.push(RawMessage {
+                    state.bytes += size;
+                    state.messages.push(RawMessage {
                         partition: part,
                         offset,
                         timestamp_ms: m.timestamp().to_millis(),
-                        key,
-                        value,
-                        headers,
+                        key: m.key().map(|k| k.to_vec()),
+                        value: m.payload().map(|v| v.to_vec()),
+                        headers: collect_headers(m.headers()),
                         size,
+                        decoded_value: None,
                     });
-                    if offset + 1 >= high_of.get(&part).copied().unwrap_or(i64::MAX) {
-                        done.insert(part);
-                    }
+                    advance_partition_cursor(
+                        &mut state.next_offset_of,
+                        &mut state.done,
+                        &high_of,
+                        part,
+                        offset,
+                    );
                 }
                 Some(Err(KafkaError::PartitionEOF(p))) => {
-                    done.insert(p);
+                    state.done.insert(p);
                 }
                 Some(Err(_)) => {}
                 None => {
-                    if done.len() == parts.len() {
+                    if !pending.is_empty() {
+                        flush_filter_batch(
+                            &mut pending,
+                            &mut pending_bytes,
+                            &mut state,
+                            &high_of,
+                            batch_filter,
+                            filter_limits,
+                        );
+                    }
+                    if state.done.len() == parts.len() {
                         break;
                     }
                 }
             }
         }
-        let incomplete = over_budget || (messages.len() < want && done.len() < parts.len());
-        let truncated =
-            incomplete || ((messages.len() as i64) < expected && messages.len() >= want);
-        let scan_capped =
-            filtered && scanned >= raw_cap && messages.len() < want && done.len() < parts.len();
+        if !pending.is_empty() && !state.over_budget && state.messages.len() < want {
+            flush_filter_batch(
+                &mut pending,
+                &mut pending_bytes,
+                &mut state,
+                &high_of,
+                batch_filter,
+                filter_limits,
+            );
+        }
+
+        let incomplete =
+            state.over_budget || (state.messages.len() < want && state.done.len() < parts.len());
+        let truncated = incomplete
+            || ((state.messages.len() as i64) < expected && state.messages.len() >= want);
+        let scan_capped = filtered
+            && scanned >= raw_cap
+            && state.messages.len() < want
+            && state.done.len() < parts.len();
+        let next_offsets = if incomplete || truncated || scan_capped {
+            compute_next_offsets(&parts, &state.next_offset_of, &high_of)
+        } else {
+            None
+        };
         Ok(RawConsume {
-            messages: time_order::merge_by_timestamp(messages),
+            messages: time_order::merge_by_timestamp(state.messages),
             partitions: ranges,
             truncated,
             incomplete,
             scanned,
             scan_capped,
+            next_offsets,
+        })
+    }
+
+    /// Hydrate an exact set of `(partition, offset)` records (e.g. exporting
+    /// displayed messages without latest-offset drift), preserving the order of
+    /// `targets`. Seeks past large gaps so sparse selections stay fast.
+    pub fn consume_exact_offsets(
+        &self,
+        topic: &str,
+        targets: &[PartitionStart],
+        byte_budget: Option<usize>,
+    ) -> Result<RawConsume> {
+        if targets.is_empty() {
+            return Ok(RawConsume {
+                messages: Vec::new(),
+                partitions: Vec::new(),
+                truncated: false,
+                incomplete: false,
+                scanned: 0,
+                scan_capped: false,
+                next_offsets: None,
+            });
+        }
+        let mut by_part: std::collections::BTreeMap<i32, Vec<i64>> =
+            std::collections::BTreeMap::new();
+        for t in targets.iter().take(5000) {
+            by_part.entry(t.partition).or_default().push(t.offset);
+        }
+        for offs in by_part.values_mut() {
+            offs.sort_unstable();
+            offs.dedup();
+        }
+        let parts: Vec<i32> = by_part.keys().copied().collect();
+        let lease = self.peek_lease()?;
+        let consumer = lease.consumer();
+
+        let wm_targets: Vec<(&str, i32)> = parts.iter().map(|&p| (topic, p)).collect();
+        let wm = self.batch_watermarks(&wm_targets);
+        let mut ranges = Vec::with_capacity(parts.len());
+        let mut tpl = TopicPartitionList::new();
+        let mut remaining_by_part: HashMap<i32, std::collections::VecDeque<i64>> = HashMap::new();
+        for &p in &parts {
+            let (low, high) = wm.get(&(topic.to_string(), p)).copied().ok_or_else(|| {
+                Error::Upstream(format!(
+                    "could not read offsets for {topic} partition {p}; retry after the broker recovers"
+                ))
+            })?;
+            ranges.push(PartitionRange {
+                partition: p,
+                low,
+                high,
+            });
+            let mut valid: std::collections::VecDeque<i64> = by_part
+                .get(&p)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|&o| o >= low && o < high)
+                .collect();
+            if let Some(&first) = valid.front() {
+                tpl.add_partition_offset(topic, p, Offset::Offset(first))
+                    .map_err(kerr)?;
+                remaining_by_part.insert(p, valid);
+            } else {
+                valid.clear();
+            }
+        }
+        if remaining_by_part.is_empty() {
+            return Ok(RawConsume {
+                messages: Vec::new(),
+                partitions: ranges,
+                truncated: false,
+                incomplete: false,
+                scanned: 0,
+                scan_capped: false,
+                next_offsets: None,
+            });
+        }
+        consumer.assign(&tpl).map_err(kerr)?;
+
+        let deadline = Instant::now() + Duration::from_millis(10_000);
+        let mut collected: HashMap<(i32, i64), RawMessage> =
+            HashMap::with_capacity(targets.len().min(5000));
+        let mut bytes = 0usize;
+        let mut over_budget = false;
+        let mut scanned = 0usize;
+
+        while !remaining_by_part.is_empty() && !over_budget && Instant::now() < deadline {
+            let poll_wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(250));
+            if poll_wait.is_zero() {
+                break;
+            }
+            match consumer.poll(poll_wait) {
+                Some(Ok(m)) => {
+                    if m.topic() != topic {
+                        continue;
+                    }
+                    let part = m.partition();
+                    let offset = m.offset();
+                    let Some(queue) = remaining_by_part.get_mut(&part) else {
+                        continue;
+                    };
+                    scanned += 1;
+                    while queue.front().is_some_and(|&want| want < offset) {
+                        queue.pop_front();
+                    }
+                    if queue.front().copied() == Some(offset) {
+                        let header_bytes = m.headers().map_or(0usize, |hs| {
+                            (0..hs.count()).fold(0usize, |total, i| {
+                                let h = hs.get(i);
+                                total
+                                    .saturating_add(h.key.len())
+                                    .saturating_add(h.value.map_or(0, |v| v.len()))
+                            })
+                        });
+                        let size = m
+                            .key_len()
+                            .saturating_add(m.payload_len())
+                            .saturating_add(header_bytes);
+                        if byte_budget.is_some_and(|budget| size > budget.saturating_sub(bytes)) {
+                            over_budget = true;
+                            break;
+                        }
+                        let mut headers = Vec::new();
+                        if let Some(hs) = m.headers() {
+                            for i in 0..hs.count() {
+                                let h = hs.get(i);
+                                headers.push((h.key.to_string(), h.value.map(|v| v.to_vec())));
+                            }
+                        }
+                        bytes += size;
+                        collected.insert(
+                            (part, offset),
+                            RawMessage {
+                                partition: part,
+                                offset,
+                                timestamp_ms: m.timestamp().to_millis(),
+                                key: m.key().map(|k| k.to_vec()),
+                                value: m.payload().map(|v| v.to_vec()),
+                                headers,
+                                size,
+                                decoded_value: None,
+                            },
+                        );
+                        queue.pop_front();
+                    }
+                    if queue.is_empty() {
+                        remaining_by_part.remove(&part);
+                    } else if let Some(&next_want) = queue.front() {
+                        if next_want.saturating_sub(offset) > 128 {
+                            let _ = consumer.seek(
+                                topic,
+                                part,
+                                Offset::Offset(next_want),
+                                Duration::from_millis(500),
+                            );
+                        }
+                    }
+                }
+                Some(Err(KafkaError::PartitionEOF(p))) => {
+                    remaining_by_part.remove(&p);
+                }
+                Some(Err(_)) => {}
+                None => {}
+            }
+        }
+
+        let mut messages = Vec::with_capacity(collected.len());
+        let mut seen = HashSet::new();
+        for t in targets.iter().take(5000) {
+            if seen.insert((t.partition, t.offset)) {
+                if let Some(msg) = collected.remove(&(t.partition, t.offset)) {
+                    messages.push(msg);
+                }
+            }
+        }
+        let incomplete = over_budget || !remaining_by_part.is_empty();
+        Ok(RawConsume {
+            messages,
+            partitions: ranges,
+            truncated: over_budget,
+            incomplete,
+            scanned,
+            scan_capped: false,
+            next_offsets: None,
         })
     }
 
@@ -1488,43 +1999,23 @@ impl KafkaClient {
             })
             .collect();
 
-        // Committed offsets for this group across all non-internal partitions.
-        let md = self
-            .consumer
-            .fetch_metadata(None, META_TIMEOUT)
-            .map_err(kerr)?;
-        let mut tpl = TopicPartitionList::new();
-        for t in md.topics() {
-            if is_internal(t.name()) {
-                continue;
-            }
-            for p in t.partitions() {
-                let _ = tpl.add_partition(t.name(), p.id());
-            }
-        }
+        // Committed offsets for this group: prefer Kafka's broker-native
+        // all-committed-offsets request (`partitions = NULL`) so a single group
+        // detail never multiplies by every partition in the cluster; only fetch
+        // cluster metadata lazily when the broker requires explicit-partition
+        // fallback.
+        let mut parts_cache = None;
+        let commits = self.group_committed_offsets_lazy(group, &mut parts_cache)?;
 
-        let committed = self.with_group_consumer(group, |c| {
-            c.committed_offsets(tpl, GROUP_TIMEOUT).map_err(kerr)
-        })?;
-
-        // High watermarks for every committed partition in one batched pass
-        // (was one serial ListOffsets pair per partition — ~60 s for a
-        // 600-partition group over a tunnel).
-        let committed_elems = committed.elements();
-        let committed_parts: Vec<(&str, i32)> = committed_elems
-            .iter()
-            .filter(|e| matches!(e.offset(), Offset::Offset(o) if o >= 0))
-            .map(|e| (e.topic(), e.partition()))
-            .collect();
+        // High watermarks ONLY for the group's committed partitions in one
+        // batched pass.
+        let committed_parts: Vec<(&str, i32)> =
+            commits.iter().map(|(t, p, _)| (t.as_str(), *p)).collect();
         let wm = self.batch_watermarks(&committed_parts);
-        let mut offsets = Vec::new();
+        let mut offsets = Vec::with_capacity(commits.len());
         let mut total_lag = 0i64;
-        for e in committed.elements() {
-            let current = match e.offset() {
-                Offset::Offset(o) if o >= 0 => o,
-                _ => continue,
-            };
-            let offset = group_offset(e.topic(), e.partition(), current, &wm)?;
+        for (topic, partition, current) in commits {
+            let offset = group_offset(&topic, partition, current, &wm)?;
             total_lag += offset.lag;
             offsets.push(offset);
         }

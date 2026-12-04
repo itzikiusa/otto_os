@@ -1,6 +1,6 @@
 <script lang="ts">
   // Step log viewer with a compact toolbar: bounded count summary, live line
-  // filter, line-wrap toggle, auto-tail Follow toggle, and 1-click Copy log.
+  // filter, line-wrap toggle, auto-tail Follow (live steps), and one Copy.
   import Icon from '../../../lib/components/Icon.svelte';
   import { copyWithToast } from '../../../lib/clipboard';
 
@@ -48,6 +48,13 @@
     preEl.scrollTop = preEl.scrollHeight;
   });
 
+  /** The whole log, or every matching line while filtering (not just the shown window). */
+  function copyLog(): void {
+    const q = query.trim().toLowerCase();
+    const lines = q ? logs.filter((line) => line.toLowerCase().includes(q)) : logs;
+    void copyWithToast(lines.join('\n'), q ? 'Matching log lines' : 'Step log');
+  }
+
   function onScroll(): void {
     if (!preEl || !live) return;
     const atBottom = preEl.scrollHeight - preEl.scrollTop - preEl.clientHeight < 28;
@@ -69,9 +76,9 @@
         onkeydown={(e) => { if (e.key === 'Escape' && query) { e.stopPropagation(); query = ''; } }}
       />
       <button type="button" class="btn small" aria-pressed={wrap} onclick={() => (wrap = !wrap)}>Wrap</button>
-      <button type="button" class="btn small" aria-pressed={follow} onclick={() => (follow = !follow)}>Follow</button>
-      <button type="button" class="btn small" onclick={() => void copyWithToast(text, 'Step log')}>
-        <Icon name="copy" size={12} />Copy log
+      {#if live}<button type="button" class="btn small" aria-pressed={follow} onclick={() => (follow = !follow)}>Follow</button>{/if}
+      <button type="button" class="btn small" disabled={filtered.length === 0} title={matchInfo.active ? 'Copy every matching line' : 'Copy the whole log'} onclick={copyLog}>
+        <Icon name="copy" size={12} />Copy
       </button>
     </div>
     {#if filtered.length}

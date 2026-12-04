@@ -219,6 +219,16 @@ fn install_binary(src: &PathBuf, dst: &PathBuf) -> Result<bool, String> {
     // inode with an intact seal in <2 ms on APFS, and is atomic on one volume.
     let tmp = unique_temp_path(dst);
     clonefile_or_copy(src, &tmp).map_err(|e| format!("copy ottod: {e}"))?;
+    // Pre-warm macOS's per-inode AMFI / syspolicyd code-signature cache on the
+    // freshly cloned binary BEFORE renaming and BEFORE `launchctl bootout` stops
+    // the running daemon. On macOS, the first execve() of a fresh ~220 MiB inode
+    // blocks synchronously for ~2.0–2.3 s; warming it here keeps the old daemon
+    // alive while AMFI hashes the binary, and rename() preserves the inode cache
+    // so launchd's exec takes ~15 ms instead of ~2.2 s.
+    if let Err(e) = prewarm_binary(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     // Keep the binary being replaced as `bin/ottod.prev` so a bad update can
     // be rolled back by hand (or by deploy.sh) without a rebuild.
     keep_previous_daemon(dst);
@@ -228,6 +238,73 @@ fn install_binary(src: &PathBuf, dst: &PathBuf) -> Result<bool, String> {
     })?;
     write_install_stamp(src, dst);
     Ok(true)
+}
+
+/// Bounded wait for [`prewarm_binary`].
+const PREWARM_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Warm macOS's per-inode AMFI/syspolicyd code-signature cache for `path` by
+/// executing `<path> prewarm-exec` (zero-work exit in `ottod`). Skipped on
+/// non-macOS or tiny test fixtures (`< STAMP_MIN_BYTES`). Fails only if the
+/// OS kills the binary with a signal (e.g. `SIGKILL` = invalid code signature),
+/// preventing a broken binary from replacing a working daemon.
+fn prewarm_binary(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if len < STAMP_MIN_BYTES {
+            return Ok(());
+        }
+        prewarm_binary_exec(path, PREWARM_TIMEOUT)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn prewarm_binary_exec(path: &std::path::Path, timeout: Duration) -> Result<(), String> {
+    use std::process::Stdio;
+    let mut child = std::process::Command::new(path)
+        .arg("prewarm-exec")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("prewarm ottod spawn: {e}"))?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::ExitStatusExt;
+                    if let Some(sig) = status.signal() {
+                        return Err(format!(
+                            "prewarm ottod terminated by signal {sig} (invalid code signature?)"
+                        ));
+                    }
+                }
+                let _ = status;
+                return Ok(());
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(());
+            }
+        }
+    }
 }
 
 /// Unique sibling temp path per swap (PID + monotonic sequence) so two swaps
@@ -373,17 +450,68 @@ mod recovery_tests {
         let healthy: Vec<u64> = (0..10)
             .map(|i| backoff_delay(WAIT_HEALTHY_STEPS_MS, i).as_millis() as u64)
             .collect();
-        assert_eq!(healthy, vec![15, 20, 30, 50, 75, 100, 150, 200, 200, 200]);
+        assert_eq!(healthy, vec![10, 15, 25, 40, 60, 100, 150, 200, 200, 200]);
 
-        let gone: Vec<u64> = (0..6)
+        let gone: Vec<u64> = (0..7)
             .map(|i| backoff_delay(WAIT_GONE_STEPS_MS, i).as_millis() as u64)
             .collect();
-        assert_eq!(gone, vec![20, 40, 80, 120, 120, 120]);
+        assert_eq!(gone, vec![10, 15, 25, 40, 60, 60, 60]);
 
         let boot: Vec<u64> = (0..5)
             .map(|i| backoff_delay(BOOTSTRAP_RETRY_STEPS_MS, i).as_millis() as u64)
             .collect();
         assert_eq!(boot, vec![50, 100, 200, 200, 200]);
+    }
+
+    #[test]
+    fn parse_launchctl_pid_extracts_running_pid_only() {
+        let running = "\tstate = running\n\tpid = 46195\n\t\tstate = active\n";
+        assert_eq!(parse_launchctl_pid(running), Some(46195));
+        let stopped = "\tstate = not running\n\tlast exit code = 0\n";
+        assert_eq!(parse_launchctl_pid(stopped), None);
+        assert_eq!(parse_launchctl_pid("pid = not-a-number\n"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prewarm_binary_exec_handles_clean_exit_and_signal_kill() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("otto-sup-prewarm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ok_bin = dir.join("ok.sh");
+        std::fs::write(
+            &ok_bin,
+            "#!/bin/sh\n[ \"$1\" = prewarm-exec ] && exit 0 || exit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ok_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(prewarm_binary_exec(&ok_bin, Duration::from_secs(2)).is_ok());
+
+        let sig_bin = dir.join("sig.sh");
+        std::fs::write(&sig_bin, "#!/bin/sh\nkill -9 $$\n").unwrap();
+        std::fs::set_permissions(&sig_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = prewarm_binary_exec(&sig_bin, Duration::from_secs(2))
+            .expect_err("signal-killed binary must fail prewarm");
+        assert!(err.contains("signal 9"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn restart_preempt_cancels_passive_boot_wait_immediately() {
+        let start_gen = RESTART_PREEMPT_GEN.load(std::sync::atomic::Ordering::Acquire);
+        let waiter = tokio::spawn(async move {
+            wait_healthy_or_preempt(Duration::from_secs(30), start_gen).await
+        });
+        tokio::task::yield_now().await;
+        signal_restart_preempt();
+        let res = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("preempted well inside 1 s")
+            .unwrap();
+        assert_eq!(res, None, "preempted boot wait returns None");
     }
 
     #[test]
@@ -728,12 +856,16 @@ fn install_daemon() -> Result<String, String> {
         ));
     }
     // RunAtLoad starts it, but kickstart guarantees it's running right now.
-    let _ = std::process::Command::new("launchctl")
+    // A successful kickstart also proves the label is registered, avoiding an
+    // extra `launchctl print` subprocess on the happy path.
+    let kicked = std::process::Command::new("launchctl")
         .args(["kickstart", &target])
-        .output();
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
     // Never report success on an unregistered service: that is the exact state
     // that used to go unnoticed until the user found a UI with no backend.
-    if !service_loaded(&target) {
+    if !kicked && !service_loaded(&target) {
         return Err(format!(
             "launchctl reported success but {LAUNCHD_LABEL} is not loaded \
              (recover with: launchctl bootstrap {domain} {})",
@@ -743,20 +875,39 @@ fn install_daemon() -> Result<String, String> {
     Ok("installed and started".into())
 }
 
+/// Extract `pid = <N>` from `launchctl print <target>` stdout.
+fn parse_launchctl_pid(stdout: &str) -> Option<u32> {
+    stdout.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("pid = ")?;
+        rest.trim().parse::<u32>().ok()
+    })
+}
+
+/// Query `(loaded, running_pid)` in a single `launchctl print` invocation.
+fn service_state(target: &str) -> (bool, Option<u32>) {
+    let Ok(out) = std::process::Command::new("launchctl")
+        .args(["print", target])
+        .output()
+    else {
+        return (false, None);
+    };
+    if !out.status.success() {
+        return (false, None);
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    (true, parse_launchctl_pid(&stdout))
+}
+
 /// Is the launchd job registered in the domain? `launchctl print` exits non-zero
 /// ("Could not find service …") when it is not.
 fn service_loaded(target: &str) -> bool {
-    std::process::Command::new("launchctl")
-        .args(["print", target])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    service_state(target).0
 }
 
 /// Adaptive polling schedules (ms) — fast detection on the first few polls
 /// without burning CPU during long waits.
-const WAIT_HEALTHY_STEPS_MS: &[u64] = &[15, 20, 30, 50, 75, 100, 150, 200];
-const WAIT_GONE_STEPS_MS: &[u64] = &[20, 40, 80, 120];
+const WAIT_HEALTHY_STEPS_MS: &[u64] = &[10, 15, 25, 40, 60, 100, 150, 200];
+const WAIT_GONE_STEPS_MS: &[u64] = &[10, 15, 25, 40, 60];
 const BOOTSTRAP_RETRY_STEPS_MS: &[u64] = &[50, 100, 200];
 
 fn backoff_delay(steps_ms: &[u64], attempt: usize) -> Duration {
@@ -824,12 +975,37 @@ async fn wait_healthy(budget: Duration) -> (bool, Option<String>) {
     }
 }
 
+/// Wait until `target`'s running PID is no longer `old_pid` (up to `budget`),
+/// so a subsequent `/health` probe never accidentally hits the old daemon right
+/// before `launchctl kickstart -k` finishes stopping it.
+fn wait_pid_changed(target: &str, old_pid: u32, budget: Duration) -> bool {
+    let deadline = std::time::Instant::now() + budget;
+    let mut attempt = 0_usize;
+    loop {
+        if service_state(target).1 != Some(old_pid) {
+            return true;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let delay =
+            backoff_delay(WAIT_GONE_STEPS_MS, attempt).min(deadline.saturating_duration_since(now));
+        attempt = attempt.saturating_add(1);
+        std::thread::sleep(delay);
+    }
+}
+
 /// `launchctl print` off the async runtime (it is a blocking process spawn).
-async fn service_loaded_async(target: &str) -> bool {
+async fn service_state_async(target: &str) -> (bool, Option<u32>) {
     let t = target.to_string();
-    tokio::task::spawn_blocking(move || service_loaded(&t))
+    tokio::task::spawn_blocking(move || service_state(&t))
         .await
-        .unwrap_or(false)
+        .unwrap_or((false, None))
+}
+
+async fn service_loaded_async(target: &str) -> bool {
+    service_state_async(target).await.0
 }
 
 /// The final detail when a loaded daemon never answered: this path only
@@ -852,6 +1028,37 @@ static LAST_REPORT: std::sync::Mutex<Option<DaemonReport>> = std::sync::Mutex::n
 /// boot path, `daemon_start`, `daemon_restart` and `daemon_install`. Using a
 /// mutex guard guarantees release even if an operation panics or is cancelled.
 static SUPERVISOR_OP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Monotonic counter + wakeup used by `daemon_restart` to preempt a passive
+/// `Recovery::WaitForBoot` poll inside `ensure_daemon` immediately instead of
+/// queuing behind up to 40 s of boot waiting.
+static RESTART_PREEMPT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RESTART_PREEMPT: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+fn signal_restart_preempt() {
+    RESTART_PREEMPT_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    RESTART_PREEMPT.notify_waiters();
+}
+
+/// Poll [`wait_healthy`] unless a user-initiated `daemon_restart` preempts the
+/// passive wait (returns `None` on preemption).
+async fn wait_healthy_or_preempt(
+    budget: Duration,
+    start_gen: u64,
+) -> Option<(bool, Option<String>)> {
+    if RESTART_PREEMPT_GEN.load(std::sync::atomic::Ordering::Acquire) != start_gen {
+        return None;
+    }
+    let notified = RESTART_PREEMPT.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if RESTART_PREEMPT_GEN.load(std::sync::atomic::Ordering::Acquire) != start_gen {
+        return None;
+    }
+    tokio::select! {
+        res = wait_healthy(budget) => Some(res),
+        _ = notified => None,
+    }
+}
 
 /// Emit `report` as `otto://daemon-state` to every window and remember it.
 pub fn publish(app: &tauri::AppHandle, report: &DaemonReport) {
@@ -879,10 +1086,11 @@ fn last_unhealthy_detail() -> String {
 /// another supervisor operation is already in flight, answers the current
 /// status instead of starting a second install.
 pub async fn ensure_and_publish(app: &tauri::AppHandle) -> DaemonReport {
+    let start_gen = RESTART_PREEMPT_GEN.load(std::sync::atomic::Ordering::Acquire);
     let Ok(_guard) = SUPERVISOR_OP.try_lock() else {
         return daemon_status().await;
     };
-    let report = ensure_daemon(|interim| publish(app, interim)).await;
+    let report = ensure_daemon(start_gen, |interim| publish(app, interim)).await;
     publish(app, &report);
     // Readiness handshakes on fast `/health`; fill in `daemon_version` from
     // `/meta` asynchronously so first paint never waits on cold tool probes.
@@ -904,7 +1112,7 @@ pub async fn ensure_and_publish(app: &tauri::AppHandle) -> DaemonReport {
 /// before a long wait (up to [`BOOT_WAIT`] + 10 s for a booting daemon) or
 /// before an out-of-stamp binary inspection on an already-healthy daemon, so
 /// the UI connects immediately without blocking on a full binary compare.
-pub async fn ensure_daemon(progress: impl Fn(&DaemonReport)) -> DaemonReport {
+async fn ensure_daemon(start_gen: u64, progress: impl Fn(&DaemonReport)) -> DaemonReport {
     let app_version = env!("CARGO_PKG_VERSION").to_string();
     let (healthy, daemon_version) = probe_health().await;
     let fast_check = daemon_needs_install_fast();
@@ -966,7 +1174,16 @@ pub async fn ensure_daemon(progress: impl Fn(&DaemonReport)) -> DaemonReport {
                     BOOT_WAIT.as_secs() + 10
                 ),
             });
-            let (healthy, daemon_version) = match wait_healthy(BOOT_WAIT).await {
+            let Some(first) = wait_healthy_or_preempt(BOOT_WAIT, start_gen).await else {
+                return DaemonReport {
+                    healthy: false,
+                    installed: installed_bin().exists(),
+                    daemon_version: None,
+                    app_version,
+                    detail: "boot wait preempted by restart".into(),
+                };
+            };
+            let (healthy, daemon_version) = match first {
                 (true, v) => (true, v),
                 (false, _) => {
                     // Still silent: start it if launchd isn't running it (no -k —
@@ -978,7 +1195,18 @@ pub async fn ensure_daemon(progress: impl Fn(&DaemonReport)) -> DaemonReport {
                             .output()
                     })
                     .await;
-                    wait_healthy(Duration::from_secs(10)).await
+                    match wait_healthy_or_preempt(Duration::from_secs(10), start_gen).await {
+                        Some(res) => res,
+                        None => {
+                            return DaemonReport {
+                                healthy: false,
+                                installed: installed_bin().exists(),
+                                daemon_version: None,
+                                app_version,
+                                detail: "boot wait preempted by restart".into(),
+                            };
+                        }
+                    }
                 }
             };
             return DaemonReport {
@@ -1006,7 +1234,17 @@ pub async fn ensure_daemon(progress: impl Fn(&DaemonReport)) -> DaemonReport {
     };
 
     // Give launchd + ottod enough room to finish DB startup/compaction.
-    let (healthy, daemon_version) = wait_healthy(POST_INSTALL_WAIT).await;
+    let Some((healthy, daemon_version)) =
+        wait_healthy_or_preempt(POST_INSTALL_WAIT, start_gen).await
+    else {
+        return DaemonReport {
+            healthy: false,
+            installed: installed_bin().exists(),
+            daemon_version: None,
+            app_version,
+            detail: "boot wait preempted by restart".into(),
+        };
+    };
     if healthy {
         return DaemonReport {
             healthy: true,
@@ -1059,32 +1297,79 @@ pub async fn daemon_start(app: tauri::AppHandle) -> Result<DaemonReport, String>
 }
 
 #[tauri::command]
-pub async fn daemon_restart() -> Result<String, String> {
+pub async fn daemon_restart(app: tauri::AppHandle) -> Result<String, String> {
+    // Wake any passive `Recovery::WaitForBoot` poll inside `ensure_daemon` so
+    // an explicit user restart never blocks behind up to 40 s of boot waiting.
+    signal_restart_preempt();
     let _guard = SUPERVISOR_OP.lock().await;
     let uid = libc_getuid();
     let target = format!("gui/{uid}/{LAUNCHD_LABEL}");
+    let (loaded, old_pid) = service_state_async(&target).await;
     // `kickstart` only restarts an ALREADY-REGISTERED job — against an unloaded
     // label it just fails with "Could not find service". That is precisely the
     // state a user hits "Restart daemon" in, so fall back to a full (re)install,
     // which writes the plist and bootstraps.
-    if !service_loaded_async(&target).await {
-        return tokio::task::spawn_blocking(install_daemon)
+    let detail = if !loaded {
+        tokio::task::spawn_blocking(install_daemon)
             .await
-            .map_err(|e| format!("install panicked: {e}"))?;
-    }
-    let out = tokio::task::spawn_blocking(move || {
-        std::process::Command::new("launchctl")
-            .args(["kickstart", "-k", &target])
-            .output()
-    })
-    .await
-    .map_err(|e| format!("kickstart panicked: {e}"))?
-    .map_err(|e| e.to_string())?;
-    if out.status.success() {
-        Ok("restarted".into())
+            .map_err(|e| format!("install panicked: {e}"))??
     } else {
-        Err(String::from_utf8_lossy(&out.stderr).into_owned())
+        let kick_target = target.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            let out = std::process::Command::new("launchctl")
+                .args(["kickstart", "-k", &kick_target])
+                .output();
+            if let (Ok(ref o), Some(pid)) = (&out, old_pid) {
+                if o.status.success()
+                    && !wait_pid_changed(&kick_target, pid, Duration::from_secs(4))
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "previous daemon process did not stop",
+                    ));
+                }
+            }
+            out
+        })
+        .await
+        .map_err(|e| format!("kickstart panicked: {e}"))?
+        .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+        }
+        "restarted".into()
+    };
+
+    // Wait for the restarted daemon to answer `/health` and publish immediately
+    // so every open window wakes on `otto://daemon-state` instead of racing the
+    // restarting daemon and waiting on UI backoff timers.
+    let (healthy, daemon_version) = wait_healthy(POST_INSTALL_WAIT).await;
+    let report = DaemonReport {
+        healthy,
+        installed: installed_bin().exists(),
+        daemon_version,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        detail: if healthy {
+            detail.clone()
+        } else {
+            not_answering_detail(POST_INSTALL_WAIT)
+        },
+    };
+    publish(&app, &report);
+    if !report.healthy {
+        return Err(report.detail);
     }
+    if report.daemon_version.is_none() {
+        let handle = app.clone();
+        let mut updated = report;
+        tauri::async_runtime::spawn(async move {
+            if let Some(version) = fetch_daemon_version().await {
+                updated.daemon_version = Some(version);
+                publish(&handle, &updated);
+            }
+        });
+    }
+    Ok(detail)
 }
 
 /// Force reinstall (used after an app update ships a newer ottod).

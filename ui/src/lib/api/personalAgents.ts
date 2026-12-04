@@ -7,6 +7,7 @@ import type {
   AgentRoomMessage,
   AgentRoomWithMembers,
   PersonalAgent,
+  PersonalAgentListItem,
   PersonalAgentActivity,
   PersonalAgentAutonomy,
   PersonalAgentDelegation,
@@ -47,7 +48,10 @@ export interface AgentScheduleInput {
 }
 
 export const personalAgentsApi = {
-  list: (ws: string) => api.get<PersonalAgent[]>(`/workspaces/${ws}/personal-agents`),
+  list: (ws: string, opts?: { includeDetails?: boolean }) =>
+    api.get<PersonalAgentListItem[]>(
+      `/workspaces/${ws}/personal-agents${opts?.includeDetails ? '?include_details=true' : ''}`,
+    ),
   create: (ws: string, body: PersonalAgentInput & { name: string }) =>
     api.post<PersonalAgent>(`/workspaces/${ws}/personal-agents`, body),
   get: (id: string) => api.get<PersonalAgent>(`/personal-agents/${id}`),

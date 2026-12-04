@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_MONITOR_UI, monitorPath, parseClusterUi, parseK8sRoute, resourcesPath } from '../src/lib/k8s/viewState.ts';
+import { DEFAULT_MONITOR_UI, monitorPath, parseClusterUi, parseK8sRoute, resolveDrawerTab, resourcesPath } from '../src/lib/k8s/viewState.ts';
 
 test('per-cluster view state round-trips and repairs malformed fields', () => {
   const ui = parseClusterUi(
@@ -33,4 +33,12 @@ test('route grammar: workspace monitor, legacy monitor, fleet and resources', ()
   assert.equal(monitorPath('a b', 'events'), 'kubernetes/a%20b/monitor/events');
   assert.equal(resourcesPath('c', 'nodes', '', 'n1'), 'kubernetes/c/nodes/-/n1');
   assert.equal(resourcesPath('c', 'pods'), 'kubernetes/c/pods');
+});
+
+test('resolveDrawerTab falls back to overview when remembered tab is unavailable', () => {
+  const serviceTabs = [{ id: 'overview' as const }, { id: 'manifest' as const }, { id: 'describe' as const }, { id: 'events' as const }];
+  assert.equal(resolveDrawerTab('terminal', serviceTabs), 'overview');
+  assert.equal(resolveDrawerTab('metrics', serviceTabs), 'overview');
+  assert.equal(resolveDrawerTab('manifest', serviceTabs), 'manifest');
+  assert.equal(resolveDrawerTab('logs', [{ id: 'manifest' as const }]), 'manifest');
 });

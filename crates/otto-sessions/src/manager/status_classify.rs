@@ -429,7 +429,7 @@ pub(super) struct StatusClassifier {
     marks: TurnMarks,
     input_reopens: bool,
     screen: ScreenTracker,
-    seen_output: Option<Instant>,
+    seen_rev: Option<u64>,
     transcript: Option<TranscriptProbe>,
     /// An open mark already outlived [`OPEN_TURN_SILENCE`]: ignored from then
     /// on, so a later stray repaint cannot revive it (a flap every repaint).
@@ -469,7 +469,7 @@ impl StatusClassifier {
             marks: Arc::clone(&manager.turn_marks),
             input_reopens: family != "claude",
             screen: ScreenTracker::default(),
-            seen_output: None,
+            seen_rev: None,
             transcript,
             spent_open: None,
             adopted,
@@ -483,9 +483,10 @@ impl StatusClassifier {
         let now = Instant::now();
         let last_out = self.handle.last_output_at();
         let mut burst = false;
-        let pty_moved = self.seen_output != Some(last_out);
+        let rev = self.handle.screen_revision();
+        let pty_moved = self.seen_rev != Some(rev);
         if pty_moved {
-            self.seen_output = Some(last_out);
+            self.seen_rev = Some(rev);
             let h = Arc::clone(&self.handle);
             let sample = tokio::task::spawn_blocking(move || h.screen_size_and_rows()).await;
             if let Ok((size, rows)) = sample {

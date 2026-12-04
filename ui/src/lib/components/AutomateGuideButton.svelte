@@ -4,7 +4,8 @@
   // guide expanded in a sheet.
   import Icon from './Icon.svelte';
   import Modal from './Modal.svelte';
-  import AutomateGuide, { type AutomateModule } from './AutomateGuide.svelte';
+  import AutomateGuide from './LazyAutomateGuide.svelte';
+  import type { AutomateModule } from './AutomateGuide.svelte';
 
   let { current }: { current: AutomateModule } = $props();
   let open = $state(false);

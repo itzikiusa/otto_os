@@ -45,14 +45,13 @@ pub(super) async fn start(
     Json(req): Json<StartMultiRunReq>,
 ) -> ApiResult<Response> {
     let conns = check_targets(&ctx, &user, &req.spec).await?;
-    let (job, plan) = ctx.db().multi_run_start(&user.id, &req).await?;
+    let (job, meta) = ctx.db().multi_run_start(&user.id, &req).await?;
     // Audit every confirmed guarded write — the same hook a confirmed single
     // run fires — once per run, with the exact statement it sends.
     if req.confirm_write {
-        for run in plan.runs.iter().filter(|r| r.needs_confirm) {
-            let target = &plan.targets[run.target];
-            if let Some(conn) = conns.iter().find(|c| c.id == target.connection_id) {
-                ctx.on_confirmed_write(&user, conn, &run.statement);
+        for (conn_id, statement) in &meta.confirmed_writes {
+            if let Some(conn) = conns.iter().find(|c| &c.id == conn_id) {
+                ctx.on_confirmed_write(&user, conn, statement);
             }
         }
     }

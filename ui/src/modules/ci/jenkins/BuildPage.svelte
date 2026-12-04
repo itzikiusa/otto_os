@@ -3,18 +3,19 @@
   // cause, branch / commit, parameters), the stage graph (parallel branches
   // stacked), then Log · Tests · Artefacts · Changes. A failed build opens
   // on its failing stage's log (the console picks the stage).
+  import { untrack } from 'svelte';
+  import { SvelteMap } from 'svelte/reactivity';
   import StatusBadge from '../../../lib/components/StatusBadge.svelte';
   import Badge from '../../../lib/components/Badge.svelte';
   import Tabs from '../../../lib/components/Tabs.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
-  import { authedBlobUrl } from '../../../lib/api/client';
-  import { downloadBlobUrl } from '../../../lib/downloadBlob';
   import { copyWithToast } from '../../../lib/clipboard';
   import { now } from '../../../lib/stores/now.svelte';
   import { toastError } from '../../../lib/toastError';
   import { jenkinsApi } from '../../../lib/api/jenkins';
-  import type { JenkinsBuildSummary, JenkinsBuildView, JenkinsStage } from '../../../lib/api/types';
+  import type { JenkinsBuildSummary, JenkinsBuildViewExt, JenkinsStage } from '../../../lib/api/types';
+  import { formatBytes, streamArtifactDownload } from './artifactDownload';
   import StageGraph from './StageGraph.svelte';
   import BuildLog from './BuildLog.svelte';
   import { buildStatus, durationText } from './jenkinsModel';
@@ -25,7 +26,7 @@
     controller: string;
     job: string;
     builds: JenkinsBuildSummary[];
-    view: JenkinsBuildView;
+    view: JenkinsBuildViewExt;
     /** The stage whose log is shown; null = the whole log. */
     stage: JenkinsStage | null;
     onstage: (s: JenkinsStage | null) => void;
@@ -38,8 +39,42 @@
     ontab?: (t: JenkinsBuildTab) => void;
     /** "Diagnose with an agent" (a failed or unstable build). */
     ondiagnose?: () => void;
+    /** Targeted retry for stages without replacing the build or log. */
+    onretrystages?: () => void;
+    stagesRetrying?: boolean;
+    /** Targeted retry / on-demand loading for JUnit test results. */
+    onretrytests?: () => void;
+    testsLoading?: boolean;
+    onmoretests?: () => void;
+    testsLoadingMore?: boolean;
+    /** On-demand loading / retry for artefacts and change sets. */
+    extrasLoading?: boolean;
+    extrasError?: string;
+    onretryextras?: () => void;
   }
-  let { controller, job, builds, view, stage, onstage, onpick, refresh, buildUrl, tab: controlledTab, ontab, ondiagnose }: Props = $props();
+  let {
+    controller,
+    job,
+    builds,
+    view,
+    stage,
+    onstage,
+    onpick,
+    refresh,
+    buildUrl,
+    tab: controlledTab,
+    ontab,
+    ondiagnose,
+    onretrystages,
+    stagesRetrying = false,
+    onretrytests,
+    testsLoading = false,
+    onmoretests,
+    testsLoadingMore = false,
+    extrasLoading = false,
+    extrasError = '',
+    onretryextras,
+  }: Props = $props();
 
   type Tab = JenkinsBuildTab;
   let localTab = $state<Tab>('log');
@@ -87,11 +122,54 @@
     ctxMenu.show(e, items, { filter: list.length > 8, filterPlaceholder: 'Find a build' });
   }
 
+  interface ActiveDownload {
+    ac: AbortController;
+    loaded: number;
+    total: number | null;
+  }
+  const activeDownloads = new SvelteMap<string, ActiveDownload>();
+  const buildKey = $derived(`${controller}|${job}|${d.number}`);
+
+  $effect(() => {
+    void buildKey;
+    return () => {
+      untrack(() => {
+        for (const dl of activeDownloads.values()) dl.ac.abort();
+        activeDownloads.clear();
+      });
+    };
+  });
+
+  function cancelDownload(relativePath: string): void {
+    const dl = activeDownloads.get(relativePath);
+    if (!dl) return;
+    dl.ac.abort();
+    activeDownloads.delete(relativePath);
+  }
+
   async function download(a: { file_name: string; relative_path: string }): Promise<void> {
+    if (activeDownloads.has(a.relative_path)) return;
+    const ac = new AbortController();
+    const key = a.relative_path;
+    const myBuildKey = buildKey;
+    activeDownloads.set(key, { ac, loaded: 0, total: null });
     try {
-      downloadBlobUrl(await authedBlobUrl(jenkinsApi.artifactPath(controller, job, d.number, a.relative_path)), a.file_name);
+      await streamArtifactDownload(
+        jenkinsApi.artifactPath(controller, job, d.number, a.relative_path),
+        a.file_name,
+        ac.signal,
+        (p) => {
+          if (buildKey !== myBuildKey) return;
+          const cur = activeDownloads.get(key);
+          if (cur && cur.ac === ac) {
+            activeDownloads.set(key, { ac, loaded: p.loaded, total: p.total });
+          }
+        },
+      );
     } catch (e) {
-      toastError(`Couldn’t download ${a.file_name}`, e);
+      if (!ac.signal.aborted) toastError(`Couldn’t download ${a.file_name}`, e);
+    } finally {
+      if (activeDownloads.get(key)?.ac === ac) activeDownloads.delete(key);
     }
   }
 </script>
@@ -118,7 +196,7 @@
 
   {#if view.stages_error}
     <div class="part-error" data-testid="jk-stages-error">
-      <LoadState variant="compact" what="the stages" error={view.stages_error} empty />
+      <LoadState variant="compact" what="the stages" loading={stagesRetrying} error={stagesRetrying ? '' : view.stages_error} onretry={onretrystages} empty />
     </div>
   {:else if view.stages.source === 'none'}
     <p class="notice">This controller has neither Pipeline Graph View nor Stage View, so Otto shows the console only.</p>
@@ -158,32 +236,74 @@
       <div class="scroll" data-testid="jk-tests">
         {#if view.tests_error}
           <div class="part-error" data-testid="jk-tests-error">
-            <LoadState variant="compact" what="the test results" error={view.tests_error} empty />
+            <LoadState variant="compact" what="the test results" loading={testsLoading} error={testsLoading ? '' : view.tests_error} onretry={onretrytests} empty />
           </div>
         {:else if !tests}
-          <p class="none">This build recorded no test results.</p>
+          {#if testsLoading}
+            <div class="part-error">
+              <LoadState variant="compact" what="the test results" loading empty rows={3} />
+            </div>
+          {:else}
+            <p class="none">This build recorded no test results.</p>
+          {/if}
         {:else}
           <p class="sum">{tests.passed} passed · {tests.failed} failed · {tests.skipped} skipped</p>
-          <!-- By index: the same case fails in several parallel or matrix branches. -->
-          {#each tests.failures as f, i (i)}
-            <div class="fail">
-              <div class="fail-name"><Icon name="x" size={12} /> <span class="mono">{f.class_name}.{f.name}</span></div>
-              {#if f.error}<pre class="mono">{f.error}</pre>{/if}
+          {#if testsLoading && tests.failures.length === 0}
+            <div class="part-error">
+              <LoadState variant="compact" what="failed test details" loading empty rows={3} />
             </div>
-          {/each}
+          {:else}
+            <!-- By index: the same case fails in several parallel or matrix branches. -->
+            {#each tests.failures as f, i (i)}
+              <div class="fail">
+                <div class="fail-name"><Icon name="x" size={12} /> <span class="mono">{f.class_name}.{f.name}</span></div>
+                {#if f.error}<pre class="mono">{f.error}</pre>{/if}
+              </div>
+            {/each}
+            {#if tests.next_suite_offset !== undefined && onmoretests}
+              <div class="more-row">
+                <button type="button" class="btn small" disabled={testsLoadingMore} onclick={onmoretests} data-testid="jk-tests-more">
+                  {testsLoadingMore ? 'Scanning more suites…' : 'Scan more test suites'}
+                </button>
+                <span class="meta">Showing {tests.failures.length} of {tests.failed} failed</span>
+              </div>
+            {:else if tests.truncated && tests.failures.length < tests.failed}
+              <p class="notice">Showing the first {tests.failures.length} of {tests.failed} failed tests.</p>
+            {/if}
+          {/if}
         {/if}
       </div>
     {:else if tab === 'artefacts'}
       <div class="scroll" data-testid="jk-artefacts">
-        {#if d.artifacts.length === 0}
+        {#if extrasError && d.extras_loaded === false}
+          <div class="part-error">
+            <LoadState variant="compact" what="the artefacts" error={extrasError} onretry={onretryextras} empty />
+          </div>
+        {:else if extrasLoading && d.extras_loaded === false}
+          <div class="part-error">
+            <LoadState variant="compact" what="the artefacts" loading empty rows={3} />
+          </div>
+        {:else if d.artifacts.length === 0}
           <p class="none">This build archived no artefacts.</p>
         {:else}
           <ul class="list">
             {#each d.artifacts as a (a.relative_path)}
+              {@const dl = activeDownloads.get(a.relative_path)}
               <li>
                 <Icon name="file" size={14} />
                 <span class="mono grow">{a.relative_path}</span>
-                <button type="button" class="btn small" onclick={() => void download(a)}><Icon name="download" size={12} /> Download</button>
+                {#if dl}
+                  <span class="meta mono">
+                    {#if dl.total && dl.total > 0}
+                      {Math.min(100, Math.round((dl.loaded / dl.total) * 100))}% · {formatBytes(dl.loaded)} / {formatBytes(dl.total)}
+                    {:else}
+                      {formatBytes(dl.loaded)}…
+                    {/if}
+                  </span>
+                  <button type="button" class="btn small" onclick={() => cancelDownload(a.relative_path)}>Cancel</button>
+                {:else}
+                  <button type="button" class="btn small" onclick={() => void download(a)}><Icon name="download" size={12} /> Download</button>
+                {/if}
               </li>
             {/each}
           </ul>
@@ -191,7 +311,15 @@
       </div>
     {:else}
       <div class="scroll" data-testid="jk-changes">
-        {#if d.changes.length === 0}
+        {#if extrasError && d.extras_loaded === false}
+          <div class="part-error">
+            <LoadState variant="compact" what="the changes" error={extrasError} onretry={onretryextras} empty />
+          </div>
+        {:else if extrasLoading && d.extras_loaded === false}
+          <div class="part-error">
+            <LoadState variant="compact" what="the changes" loading empty rows={3} />
+          </div>
+        {:else if d.changes.length === 0}
           <p class="none">No changes since the previous build.</p>
         {:else}
           <ul class="list">
@@ -317,5 +445,11 @@
   }
   .sha {
     color: var(--text-dim);
+  }
+  .more-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 16px;
   }
 </style>

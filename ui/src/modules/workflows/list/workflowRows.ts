@@ -30,8 +30,7 @@ export function workflowRow(w: Pick<Workflow, 'graph' | 'description' | 'last_ru
   };
 }
 
-/** Goals (`origin: goal`) fold apart from authored workflows; both by name. */
-export function splitGoals<W extends Pick<Workflow, 'name' | 'origin'>>(list: readonly W[]): { workflows: W[]; goals: W[] } {
-  const byName = (a: W, b: W) => a.name.localeCompare(b.name);
-  return { workflows: list.filter((w) => w.origin !== 'goal').sort(byName), goals: list.filter((w) => w.origin === 'goal').sort(byName) };
+/** Goals (`origin: goal`) fold apart from authored workflows; both keep the caller's order. */
+export function splitGoals<W extends Pick<Workflow, 'origin'>>(list: readonly W[]): { workflows: W[]; goals: W[] } {
+  return { workflows: list.filter((w) => w.origin !== 'goal'), goals: list.filter((w) => w.origin === 'goal') };
 }

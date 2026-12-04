@@ -28,6 +28,9 @@ pub(crate) struct IndexRecord {
     /// reserved, tags, link targets). `None` = unknown (hydrated from the DB),
     /// so the first re-index of such a note counts as a graph change.
     pub graph_sig: Option<u64>,
+    /// Hash of `tags_json` and full outgoing link attributes; unchanged prose
+    /// autosaves skip deleting and reinserting tags/links in SQLite.
+    pub tags_links_sig: Option<u64>,
     /// Lower-cased switcher candidates `[title, path, aliases…]`, built once
     /// per (re)index instead of per record per keystroke (F8).
     pub search_lc: Vec<String>,
@@ -52,6 +55,7 @@ impl IndexRecord {
             aliases: serde_json::from_str(&row.aliases_json).unwrap_or_default(),
             mtime_ns: row.mtime_ns,
             graph_sig: None,
+            tags_links_sig: None,
             search_lc: Vec::new(),
         }
         .with_search()
@@ -67,6 +71,7 @@ impl IndexRecord {
             aliases: note.aliases.clone(),
             mtime_ns: row.mtime_ns,
             graph_sig: None,
+            tags_links_sig: None,
             search_lc: Vec::new(),
         }
         .with_search()
@@ -81,6 +86,7 @@ impl IndexRecord {
             aliases: vec![],
             mtime_ns: 0,
             graph_sig: None,
+            tags_links_sig: None,
             search_lc: Vec::new(),
         }
     }
@@ -183,6 +189,8 @@ pub(crate) struct IndexState {
     /// from file descendants, and `/dir` serves child dirs directly from here
     /// while the FSEvents watcher is healthy and `disk_dirs_scanned` is true.
     pub disk_dirs: Mutex<std::collections::HashSet<String>>,
+    /// Parent-to-immediate-children index built alongside `disk_dirs` for O(1) folder expansion.
+    pub disk_dir_children: Mutex<HashMap<String, Vec<String>>>,
     /// True once at least one complete scan has populated `disk_dirs`.
     pub disk_dirs_scanned: AtomicBool,
     fence: Mutex<ScanFence>,
@@ -249,6 +257,7 @@ impl IndexState {
                         .unwrap_or_default(),
                     mtime_ns: r.get("mtime_ns"),
                     graph_sig: None,
+                    tags_links_sig: None,
                     search_lc: Vec::new(),
                 }
                 .with_search()
@@ -311,11 +320,40 @@ impl IndexState {
         }
         Ok(())
     }
+    pub fn record_disk_dir(&self, rel: &str) {
+        if !self.disk_dirs_scanned.load(Ordering::Acquire) {
+            return;
+        }
+        let mut dirs = self.disk_dirs.lock().unwrap();
+        let mut inserted = Vec::new();
+        for (i, _) in rel.match_indices('/') {
+            let p = &rel[..i];
+            if dirs.insert(p.to_string()) {
+                inserted.push(p.to_string());
+            }
+        }
+        if !rel.is_empty() && dirs.insert(rel.to_string()) {
+            inserted.push(rel.to_string());
+        }
+        if !inserted.is_empty() {
+            let mut children = self.disk_dir_children.lock().unwrap();
+            for d in inserted {
+                let parent = d.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                let list = children.entry(parent.to_string()).or_default();
+                if !list.contains(&d) {
+                    list.push(d);
+                    list.sort();
+                }
+            }
+        }
+    }
+
     /// Caller owns publication; existing scan/read handles cannot republish.
     pub fn retire(&self) {
         self.retired.store(true, Ordering::Release);
         self.disk_dirs_scanned.store(false, Ordering::Release);
         self.disk_dirs.lock().unwrap().clear();
+        self.disk_dir_children.lock().unwrap().clear();
         self.invalidate();
     }
     pub fn invalidate(&self) {

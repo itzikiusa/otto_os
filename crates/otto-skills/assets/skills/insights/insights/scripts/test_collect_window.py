@@ -269,5 +269,75 @@ class UnavailableMetricsTest(unittest.TestCase):
         self.assertNotIn("git_commits", got["unavailable_window_metrics"])
 
 
+class CodexIndexAndSamplerTest(unittest.TestCase):
+    def test_codex_coverage_skips_out_of_window_files_and_reuses_window_cache(self):
+        with tempfile.TemporaryDirectory() as d:
+            codex_dir = os.path.join(d, "codex")
+            hist_dir = os.path.join(d, "history")
+            old_day = os.path.join(codex_dir, "2026", "09", "01")
+            cur_day = os.path.join(codex_dir, "2026", "10", "18")
+            future_day = os.path.join(codex_dir, "2026", "10", "25")
+            for p in (old_day, cur_day, future_day):
+                os.makedirs(p)
+            old_file = os.path.join(old_day, "rollout-old.jsonl")
+            cur_file = os.path.join(cur_day, "rollout-cur.jsonl")
+            future_file = os.path.join(future_day, "rollout-future.jsonl")
+            with open(old_file, "w") as fh:
+                fh.write(json.dumps({"timestamp": "2026-09-01T10:00:00Z", "type": "event_msg", "payload": {"type": "user_message", "message": "old"}}) + "\n")
+            with open(cur_file, "w") as fh:
+                fh.write(json.dumps({"type": "session_meta", "payload": {"id": "s-cur", "cwd": "/p"}}) + "\n")
+                fh.write(json.dumps({"timestamp": "2026-10-18T10:00:00Z", "type": "event_msg", "payload": {"type": "user_message", "message": "today"}}) + "\n")
+            with open(future_file, "w") as fh:
+                fh.write(json.dumps({"timestamp": "2026-10-25T10:00:00Z", "type": "event_msg", "payload": {"type": "user_message", "message": "future"}}) + "\n")
+
+            start = datetime(2026, 10, 18)
+            end = datetime(2026, 10, 18, 23, 59, 59, 999999)
+            with patch.multiple(collector, CODEX_SESSIONS_DIR=codex_dir, HISTORY_ROOT=hist_dir):
+                first = collector.collect_codex(start, end)
+                self.assertEqual(len(first), 1)
+                self.assertEqual(first[0]["meta"]["session_id"], "s-cur")
+
+                with patch.object(collector, "_parse_codex_jsonl", side_effect=AssertionError("should hit caches")) as _:
+                    second = collector.collect_codex(start, end)
+                    self.assertEqual(len(second), 1)
+                    # Different window that overlaps nothing still skips old_file via coverage index
+                    other_start = datetime(2026, 10, 19)
+                    other_end = datetime(2026, 10, 19, 23, 59, 59, 999999)
+                    third = collector.collect_codex(other_start, other_end)
+                    self.assertEqual(third, [])
+
+    def test_user_msg_sampler_clips_on_read_and_bounds_middle(self):
+        sampler = collector._UserMsgSampler(cap=12)
+        for i in range(100):
+            sampler.add(f"msg-{i} " + ("x" * 1000))
+        self.assertEqual(sampler.count, 100)
+        self.assertLessEqual(len(sampler.first), collector.EXTRACT_MSG_CHARS)
+        self.assertLessEqual(len(sampler.last), collector.EXTRACT_MSG_CHARS)
+        sample = sampler.sample()
+        self.assertLessEqual(len(sample), collector.EXTRACT_MAX_REP_MESSAGES)
+        self.assertTrue(all(len(s) <= collector.EXTRACT_MSG_CHARS for s in sample))
+
+    def test_update_index_preserves_concurrent_series_and_ledger(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(d, exist_ok=True)
+            idx_path = os.path.join(d, "index.json")
+            with open(idx_path, "w") as fh:
+                json.dump({"series": [{"period_key": "weekly:20261012_20261018", "start": "2026-10-12", "kind": "weekly"}],
+                           "action_ledger": [{"id": "a1", "status": "open"}]}, fh)
+            combined = {"stats": {
+                "total_sessions": 1, "total_messages": 2, "active_days": 1,
+                "msgs_per_day": 2.0, "achievement_rate": 100, "median_response_time": 10.0,
+                "total_duration_minutes": 5,
+            }, "charts": {"tool_error_categories": None}, "provider_mix": {"claude": 1}}
+            with patch.object(collector, "HISTORY_ROOT", d):
+                collector.update_index("daily", datetime(2026, 10, 18), datetime(2026, 10, 18), "Sun", combined)
+            with open(idx_path) as fh:
+                saved = json.load(fh)
+            keys = [r["period_key"] for r in saved["series"]]
+            self.assertIn("weekly:20261012_20261018", keys)
+            self.assertIn("daily:20261018_20261018", keys)
+            self.assertEqual(saved["action_ledger"], [{"id": "a1", "status": "open"}])
+
+
 if __name__ == "__main__":
     unittest.main()

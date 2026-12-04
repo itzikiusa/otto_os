@@ -5,7 +5,8 @@
   import Modal from '../../../lib/components/Modal.svelte';
   import { api } from '../../../lib/api/client';
   import { loadErrorText } from '../../../lib/loadError';
-  import type { WorkflowGraph, WorkflowVersion } from '../../../lib/api/types';
+  import type { Workflow, WorkflowGraph, WorkflowVersion } from '../../../lib/api/types';
+  import { formatWorkflowText } from './versionCompare';
 
   interface Props {
     workflowId: string;
@@ -13,36 +14,24 @@
     currentVersion: number;
     currentGraph: WorkflowGraph;
     currentInstructions: string;
-    onrestore: (v: number) => void;
+    currentOnRestart?: string;
+    /** Optional already-loaded workflow snapshot (used for save-conflict comparison). */
+    theirs?: Workflow | null;
+    onrestore?: (v: number) => void;
     onclose: () => void;
   }
-  let { workflowId, version, currentVersion, currentGraph, currentInstructions, onrestore, onclose }: Props = $props();
+  let { workflowId, version, currentVersion, currentGraph, currentInstructions, currentOnRestart, theirs = null, onrestore, onclose }: Props = $props();
 
   let loaded = $state<WorkflowVersion | null>(null);
   let error = $state<string | null>(null);
   let retry = $state(0);
 
-  function formatWorkflowText(g: WorkflowGraph, instr: string): string {
-    const lines: string[] = [];
-    if (instr.trim()) {
-      lines.push('# Instructions', instr.trim(), '');
-    }
-    lines.push(`# Steps (${g.nodes.length})`);
-    for (const n of g.nodes) {
-      lines.push(`- [${n.id}] ${n.name || n.kind} (${n.kind})`);
-      const params = n.params && Object.keys(n.params).length ? JSON.stringify(n.params, null, 2) : '';
-      if (params) {
-        for (const pl of params.split('\n')) lines.push(`    ${pl}`);
-      }
-    }
-    lines.push('', `# Connections (${g.edges.length})`);
-    for (const e of g.edges) {
-      lines.push(`- ${e.source} -> ${e.target}${e.condition ? ` [when: ${e.condition}]` : ''}`);
-    }
-    return lines.join('\n') + '\n';
-  }
-
   $effect(() => {
+    if (theirs) {
+      loaded = null;
+      error = null;
+      return;
+    }
     const id = workflowId;
     const v = version;
     void retry;
@@ -54,15 +43,16 @@
       .catch((e) => (error = loadErrorText(e)));
   });
 
-  const oldText = $derived(loaded ? formatWorkflowText(loaded.graph, (loaded as WorkflowVersion & { instructions?: string }).instructions ?? '') : '');
-  const newText = $derived(formatWorkflowText(currentGraph, currentInstructions));
+  const target = $derived(theirs ?? loaded);
+  const oldText = $derived(target ? formatWorkflowText(target.graph, target.instructions ?? '', target.on_restart ?? 'resume') : '');
+  const newText = $derived(formatWorkflowText(currentGraph, currentInstructions, currentOnRestart ?? 'resume'));
 </script>
 
-<Modal title="Compare version {version} with current (v{currentVersion})" width={920} {onclose}>
-  <LoadState what="version {version}" variant="compact" loading={!loaded && !error} {error} empty={!loaded} onretry={() => retry++}>
+<Modal title={theirs ? `Compare saved v${theirs.version ?? version} with your unsaved draft` : `Compare version ${version} with current (v${currentVersion})`} width={920} {onclose}>
+  <LoadState what="version {version}" variant="compact" loading={!target && !error} {error} empty={!target} onretry={() => retry++}>
     <div class="vc-legend">
-      <span>Version {version}</span>
-      <span>Current (v{currentVersion})</span>
+      <span>{theirs ? `Theirs (v${theirs.version ?? version})` : `Version ${version}`}</span>
+      <span>{theirs ? 'Your unsaved draft' : `Current (v${currentVersion})`}</span>
     </div>
     <div class="vc-diff">
       <DiffView before={oldText} after={newText} mode="split" />
@@ -70,7 +60,9 @@
   </LoadState>
   {#snippet footer()}
     <button type="button" class="btn" onclick={onclose}>Close</button>
-    <button type="button" class="btn primary" onclick={() => { onclose(); onrestore(version); }}>Restore version {version}…</button>
+    {#if onrestore && !theirs}
+      <button type="button" class="btn primary" onclick={() => { onclose(); onrestore(version); }}>Restore version {version}…</button>
+    {/if}
   {/snippet}
 </Modal>
 

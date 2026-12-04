@@ -57,9 +57,6 @@ pub fn chrome_args(spec: &LaunchSpec) -> Vec<String> {
         "--disable-domain-reliability".into(),
         "--disable-hang-monitor".into(),
         "--disable-ipc-flooding-protection".into(),
-        "--disable-background-timer-throttling".into(),
-        "--disable-backgrounding-occluded-windows".into(),
-        "--disable-renderer-backgrounding".into(),
         "--metrics-recording-only".into(),
         "--no-service-autorun".into(),
         // Never touch the login Keychain (no macOS password prompts).

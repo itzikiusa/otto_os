@@ -25,6 +25,7 @@
   import { cardKind } from './StateCards.svelte';
   import StepConversation from './StepConversation.svelte';
   import StepDataView from './StepDataView.svelte';
+  import StepErrorBanner from './StepErrorBanner.svelte';
   import StepFiles from './StepFiles.svelte';
   import StepLogView from './StepLogView.svelte';
   import { openReview, retryStep, skipStep } from './runActions';
@@ -104,8 +105,9 @@
   });
   const tab = $derived(picked && tabs.includes(picked) ? picked : tabs[0]);
 
-  // Full node detail (output, logs, digest): cached per run; 0 ms on step switch, 1 s throttle on same-step ticks.
+  // Full node detail (output, logs, digest): byte-bounded cache per run pinning active step; 0 ms on step switch, 1 s throttle on same-step ticks.
   const detailCache = new StepDetailCache();
+  onDestroy(() => detailCache.pin(null, null));
   let detail = $state<NodeRunState | null>(null);
   let detailError = $state<string | null>(null);
   let retry = $state(0);
@@ -145,6 +147,7 @@
     const identity = nodeExec;
     const retried = retry !== lastRetry;
     lastRetry = retry;
+    detailCache.pin(rid, identity?.nodeId ?? null);
     if (!identity || !needsBody) return;
     const cached = detailCache.get(rid, identity);
     if (cached) {
@@ -161,7 +164,7 @@
       lastFetchedNodeId = identity.nodeId;
       workflowNodeDetail(rid, identity.nodeId, ac.signal).then(
         (r) => {
-          detailCache.set(rid, r.body, identity.detailVersion);
+          detailCache.set(rid, r.body, r.detail_version);
           detail = r.body;
           detailError = null;
         },
@@ -253,20 +256,22 @@
     }
   }
 
+  // Retry needs a settled run; Skip a running step. Neither: no ⋯ at all.
+  const runLive = $derived(run.status === 'pending' || run.status === 'running');
+  const hasStepMenu = $derived(!!node && ((!runLive && node.status !== 'pending' && node.status !== 'running') || (node.status === 'running' && step?.kind !== 'human_approval')));
   function stepMenu(e: MouseEvent): void {
     if (!node) return;
     const id = node.node_id;
     const items: MenuItem[] = [];
     // Only a failed step re-runs alone (the server refuses it otherwise); any other step that ran re-runs with what follows.
     if (!(run.status === 'pending' || run.status === 'running')) {
-      if (node.status === 'error') items.push({ label: 'Retry only this step', icon: 'refresh', action: () => void retryStep(run.id, id, false) });
-      else if (node.status !== 'pending' && node.status !== 'running') items.push({ label: 'Retry from here', icon: 'refresh', action: () => void retryStep(run.id, id) });
+      if (node.status === 'error') {
+        items.push({ label: 'Retry only this step', icon: 'refresh', action: () => void retryStep(run.id, id, false) });
+      } else if (node.status !== 'pending' && node.status !== 'running') {
+        items.push({ label: 'Retry from here', icon: 'refresh', action: () => void retryStep(run.id, id, true, { stepName: step?.name, canRetryOnly: false }) });
+      }
     }
-    items.push({ label: 'Copy step output', icon: 'copy', action: async () => {
-      const d = body ?? (await workflowNodeDetail(run.id, id)).body;
-      void copyWithToast(typeof d.output === 'string' ? d.output : JSON.stringify(d.output ?? null, null, 2), 'Step output');
-    } });
-    if (node.status === 'running' && step?.kind !== 'human_approval') items.push({ separator: true }, { label: 'Skip this step', icon: 'stepOver', action: () => void skipStep(run.id, id) });
+    if (node.status === 'running' && step?.kind !== 'human_approval') items.push(...(items.length ? [{ separator: true }] : []), { label: 'Skip this step…', icon: 'stepOver', danger: true, action: () => void skipStep(run.id, id) });
     ctxMenu.showAt(e.currentTarget as HTMLElement, items, { align: 'end' });
   }
 </script>
@@ -316,7 +321,7 @@
       {#if listDetail?.canHide}
         <button type="button" class="icon-btn" aria-label="Maximize conversation" title="Maximize conversation (⌘B)" onclick={() => listDetail.hide()}><Icon name="maximize" size={13} /></button>
       {/if}
-      {#if node && !child}
+      {#if node && !child && hasStepMenu}
         <button type="button" class="icon-btn" aria-label="Step actions" title="Step actions" onclick={stepMenu}><Icon name="more" size={14} /></button>
       {/if}
     </div>
@@ -357,19 +362,7 @@
       </div>
     {/if}
     {#if failed}
-      <div class="failed" data-testid="wf-step-error">
-        <p class="ftitle" dir="auto"><Icon name="x" size={13} />{failed.title}</p>
-        {#if failed.body}
-          {#if failed.collapseBody}
-            <details class="fmore" data-testid="wf-step-error-details">
-              <summary class="fsum"><Icon name="chevronRight" size={12} /><span>Details</span></summary>
-              <p class="fbody" dir="auto">{failed.body}</p>
-            </details>
-          {:else}
-            <p class="fbody" dir="auto">{failed.body}</p>
-          {/if}
-        {/if}
-      </div>
+      <StepErrorBanner title={failed.title} body={failed.body} collapseBody={failed.collapseBody} />
     {/if}
   </header>
 
@@ -377,7 +370,7 @@
     <Tabs label="Step details" tabs={tabItems} value={tab} onchange={pickTab} idBase="wf-step" />
   {/if}
 
-  <div class="body" class:conv={showingThread} data-conv-thread={showingThread ? '1' : undefined} role="tabpanel" id="wf-step-panel-{tab}" aria-labelledby="wf-step-tab-{tab}">
+  <div class="body" class:conv={showingThread} data-conv-thread={showingThread ? '1' : undefined} role={tabs.length > 1 ? 'tabpanel' : 'region'} id="wf-step-panel-{tab}" aria-labelledby={tabs.length > 1 ? `wf-step-tab-${tab}` : undefined} aria-label={tabs.length > 1 ? undefined : TAB_LABEL[tab]}>
     {#if tab === 'conversation'}
       <!-- A reviewer keeps no digest file of its own: no nodeId, so it never reads the step's. -->
       <StepConversation {thread} sessions={child ? EMPTY_SESSIONS : (node?.sessions ?? EMPTY_SESSIONS)} digest={child ? null : (body?.thread?.digest ?? null)} {workspaceId} runId={run.id} nodeId={child ? '' : (node?.node_id ?? '')} attempt={node?.attempts ?? 1} onselectthread={onselectchild ? selectThread : undefined} onunavailable={onConversationUnavailable} />
@@ -425,13 +418,17 @@
         <p class="none">{child?.status === 'success' ? 'This reviewer reported no findings.' : agent ? 'Findings appear when this reviewer finishes.' : 'No findings recorded for this reviewer.'}</p>
       {/if}
     {:else if tab === 'files'}
-      <StepFiles runId={run.id} contextDir={run.context_dir} stepFile={node?.step_file ?? null} />
+      <StepFiles runId={run.id} contextDir={run.context_dir} stepFile={node?.step_file ?? null} version={node?.detail_version ?? null} />
     {:else if tab === 'result'}
       <!-- A goal run whose card is taken by a hold, a person or an error: its criteria head the Result. -->
       {#if run.overview?.goal && cardKind(run, runState) !== 'goal'}<GoalCard goal={run.overview.goal} {run} {criteria} checkpoints={sync.checkpoints} />{/if}
       {#if run.status === 'success'}
         <RunFinalOutput mon={sync} {run} />
-        {#if !sync.hasFinalOutput(run) && !sync.finalOutputError}<p class="none">This run wrote no final output.</p>{/if}
+        {#if sync.isFinalOutputLoading(run)}
+          <LoadState what="final output" variant="compact" loading empty />
+        {:else if sync.isFinalOutputMissing(run)}
+          <p class="none">This run wrote no final output.</p>
+        {/if}
       {:else}
         <p class="none">The run has no result{run.status === 'running' || run.status === 'pending' ? ' yet' : ''}.</p>
       {/if}
@@ -712,69 +709,6 @@
   .att li.attprev {
     display: block;
     border-block-start: 0;
-  }
-  .failed {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-2);
-    margin-block-start: var(--sp-4);
-    padding: var(--sp-4) var(--sp-5);
-    border: 1px solid var(--danger);
-    border-radius: var(--radius-m);
-    background: var(--danger-soft);
-  }
-  .ftitle {
-    display: flex;
-    align-items: flex-start;
-    gap: var(--sp-3);
-    margin: 0;
-    font-size: var(--fs-m);
-    font-weight: 600;
-    color: var(--danger);
-    overflow-wrap: anywhere;
-  }
-  .ftitle :global(svg) {
-    flex: none;
-    margin-block-start: var(--sp-1);
-  }
-  .fmore {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-2);
-  }
-  .fsum {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--sp-1);
-    align-self: flex-start;
-    padding: 0;
-    font-size: var(--fs-s);
-    font-weight: 500;
-    color: var(--danger);
-    list-style: none;
-    cursor: pointer;
-  }
-  .fsum::-webkit-details-marker {
-    display: none;
-  }
-  .fsum:focus-visible {
-    outline: 2px solid var(--accent-text);
-    outline-offset: 2px;
-    border-radius: var(--radius-s);
-  }
-  .fmore[open] > .fsum :global(svg) {
-    transform: rotate(90deg);
-  }
-  @media (pointer: coarse) {
-    .fsum {
-      min-block-size: var(--hit-min);
-    }
-  }
-  .fbody {
-    margin: 0;
-    font-size: var(--fs-s);
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
   }
   .findings li {
     align-items: flex-start;

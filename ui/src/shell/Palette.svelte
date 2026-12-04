@@ -643,7 +643,7 @@
             </button>
           {/if}
         </div>
-        <div class="pal-status" id="pal-status" role="status" class:pal-error={!!searchError}>{#if searchError}{statusText} <button class="btn small" onclick={() => scheduleSearch(query)}>Retry</button>{:else if searchHits.length > 0 && !searchBusy}<span class="sr-only">{statusText}</span>{:else}{statusText}{/if}</div>
+        <div class="pal-status" id="pal-status" role="status" class:pal-error={!!searchError}>{#if searchError}{statusText} <button class="btn small" onclick={() => { scheduleSearch(query); inputEl?.focus(); }}>Retry</button>{:else if searchHits.length > 0 && !searchBusy}<span class="sr-only">{statusText}</span>{:else}{statusText}{/if}</div>
         <div class="pal-list" role="listbox" id="pal-listbox" aria-label="Commands" bind:this={listEl}>
           {#each filtered as item, i (item.cmd.id)}
             {#if i === 0 && item.cmd.id.startsWith('thread:') && item.cmd.id !== 'thread:new'}<div class="pal-section-header pal-first" aria-hidden="true">{threadPick.label}</div>{/if}

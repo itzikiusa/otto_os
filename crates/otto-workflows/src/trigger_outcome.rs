@@ -77,7 +77,14 @@ pub async fn stamp(pool: &DbPool, trigger_id: &str, outcome: &TriggerOutcome) {
 /// now, not counting `run_id` itself (its row already exists).
 pub async fn stamp_admitted(pool: &DbPool, trigger_id: &str, run_id: &str) {
     let repo = WorkflowsRepo::new(pool.clone());
-    let outlook = slot_outlook_now(&repo, max_parallel_runs(), Some(run_id)).await;
+    let id = run_id.to_string();
+    let lane = repo.run_lane(&id).await.ok().flatten();
+    let cap = if lane.as_deref() == Some("long") {
+        crate::run_queue::max_long_runs()
+    } else {
+        max_parallel_runs()
+    };
+    let outlook = slot_outlook_now(&repo, cap, Some(run_id), lane.as_deref()).await;
     stamp(pool, trigger_id, &admitted(outlook)).await;
 }
 

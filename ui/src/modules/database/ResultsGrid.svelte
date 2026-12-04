@@ -21,17 +21,8 @@
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { formatBytes } from '../../lib/metric-format';
   import { pluralNoun } from '../../lib/plural';
-  // Result view orchestrator: sticky-header grid (GridView), a JSON array view
-  // (JsonView) or a vertical row-per-record layout (VerticalView) over the same
-  // rows, plus everything around them — result-set switcher, running overlay,
-  // toolbar search · view switch · Copy (TSV) · Export CSV/JSON · streaming
-  // export, quick-filter chips, selection bar, pending-edits bar and the footer
-  // (rows · ms · pager). Client-side filter + sort live here and feed the views;
-  // the edit flow (cell drafts, selection, viewer, doc editor, review modal) is
-  // one `EditFlow` instance shared with the views through their `flow` prop.
-  // When the result comes from a simple single-table SELECT with a known
-  // primary key, cells become double-click editable (issues an UPDATE via the
-  // connection's query API after a review).
+  // Result view orchestrator (GridView / JsonView / VerticalView) with
+  // toolbar search, copy/export, quick-filter chips, selection, pending edits and footer.
   import { onDestroy, untrack } from 'svelte';
   import { stashGridState, takeGridState, type GridTabState } from '../../lib/database/grid-tab-state';
   import Icon from '../../lib/components/Icon.svelte';
@@ -66,7 +57,7 @@
   // (and Home's DB widget) stays lean.
   import { EditFlow, SET_EMPTY, SET_NULL, type RowPatch } from './EditFlow.svelte';
   import { qid, valueLiteral } from './edit-sql';
-  import { ALT_BATCH, cellStr, copyWithToast, isComplex } from './results-format';
+  import { ALT_BATCH, altBatchSize, cellStr, copyWithToast, isComplex } from './results-format';
   import { newExpansionState } from '../../lib/jsonTree/expansion-plan';
   import { cellMatchesFilter } from './grid-format';
   import { exactIntTie } from './sort-keys';
@@ -76,13 +67,15 @@
   import { hiddenCols } from './hidden-cols.svelte';
   import { binaryFilterOff } from '../../lib/database/binary-cells';
   import {
-    colScanFor as cachedColScan,
+    colCellAt,
     dropColScans,
     dropScan,
+    filterRowsChunked,
     memoFilter,
     memoSort,
     prebuild,
-    scanFor,
+    scanRowAt,
+    type ViewRow,
   } from './grid-view-cache';
   import RowDetail from './RowDetail.svelte';
   import AddRowButton from './AddRowButton.svelte';
@@ -359,6 +352,7 @@
         sortCol = saved.sortCol;
         sortDir = saved.sortDir;
         setColFilters(saved.colFilters);
+        filterRow = Object.values(saved.colFilters).some((v) => v.trim() !== '');
         detailIdx = null; expansion = newExpansionState();
         prevColKey = colKey;
         flow.resetForResult();
@@ -379,6 +373,7 @@
       sortCol = null;
       sortDir = null;
       setColFilters({});
+      filterRow = false;
       detailIdx = null; expansion = newExpansionState(); // a different shape invalidates every per-path toggle
       prevColKey = colKey;
     }
@@ -445,18 +440,12 @@
   const autoTitle = $derived(
     `Back to automatic: ${VIEW_LABEL[effectiveViewMode(autoInputs)]} (${viewModeReason(autoInputs)})`,
   );
-  // Non-grid views aren't virtualized, and one document can be enormous on its
-  // own (a `lobby_format_history` doc is ~88KB, so 100 rows ≈ 9MB). A flat 500-row
-  // cap is therefore no protection at all — rendering is BATCHED instead: draw
-  // ALT_BATCH records, grow on demand. VIEW_CAP stays the hard ceiling.
   const VIEW_CAP = 500;
   let altShown = $state(ALT_BATCH);
-  // Collapse the window back whenever the result or the view mode changes —
-  // otherwise a big window opened on one result silently applies to the next.
   $effect(() => {
-    void result;
+    const r = result;
     void mode;
-    altShown = ALT_BATCH;
+    altShown = altBatchSize(r?.columns.length ?? 1);
   });
 
   // ── Search / filter ─────────────────────────────────────────────────────────
@@ -642,10 +631,6 @@
   // following key and every other box until the rows change — for a JSON
   // column `cellStr` is a full `JSON.stringify` per document. Cached per rows
   // array in grid-view-cache.ts; columns whose filter is cleared are freed.
-  function colScanFor(ci: number): (string | null)[] {
-    return cachedColScan(liveRows, ci, cellStr);
-  }
-  /** The filter box that has focus (its column's text is being pre-built). */
   let focusedFilterCol: number | null = null;
   function onColFilterFocus(ci: number | null): void {
     stopPrebuild();
@@ -663,9 +648,9 @@
     void activeColFilters;
     untrack(() => freeColScans(rows));
   });
-  function colFilterMatches(idx: number): boolean {
+  function colFilterMatches(rows: unknown[][], idx: number): boolean {
     for (const [ci, text] of activeColFilters) {
-      const s = colScanFor(ci)[idx];
+      const s = colCellAt(rows, ci, idx, cellStr);
       const isNull = s === null || s === undefined;
       if (!cellMatchesFilter(isNull ? '' : s, isNull, text)) return false;
     }
@@ -676,10 +661,8 @@
     if (!filterRow) setColFilters({});
   }
 
-  // The unfiltered `{row, idx}` wrappers, memoised per rows array: switching
-  // back to a 100k-row tab used to re-allocate 100k wrappers every time.
-  const unfilteredMemo = new WeakMap<unknown[][], { row: unknown[]; idx: number }[]>();
-  function unfilteredView(rows: unknown[][]): { row: unknown[]; idx: number }[] {
+  const unfilteredMemo = new WeakMap<unknown[][], ViewRow[]>();
+  function unfilteredView(rows: unknown[][]): ViewRow[] {
     let v = unfilteredMemo.get(rows);
     if (!v) {
       v = rows.map((row, idx) => ({ row, idx }));
@@ -688,30 +671,55 @@
     return v;
   }
 
-  // Rows passing the filter, carrying their original index so edits target the
-  // right entry in `liveRows`. Purely client-side over the fetched rows.
-  // The last filtered view is kept per rows array (grid-view-cache.ts), so a
-  // tab switch back to a filtered 100k-row result is O(1).
-  const filteredRows = $derived.by<{ row: unknown[]; idx: number }[]>(() => {
+  let asyncFiltered = $state.raw<{ key: string; rows: unknown[][]; view: ViewRow[] } | null>(null);
+  let filteringBusy = $state(false);
+  const filterKey = $derived.by(() => {
     const hasChips = activeChips.length > 0;
     const hasCols = activeColFilters.length > 0;
+    if (!filtering && !hasChips && !hasCols) return '';
+    return [filtering ? searchLc : '', JSON.stringify(activeColFilters), JSON.stringify(activeChips.map((c) => (c.kind === 'col' ? [c.column, c.op, c.values] : null)))].join('\u0001');
+  });
+  $effect(() => {
     const rows = liveRows;
-    if (!filtering && !hasChips && !hasCols) return unfilteredView(rows);
-    const key = [
-      filtering ? searchLc : '',
-      JSON.stringify(activeColFilters),
-      JSON.stringify(activeChips.map((c) => (c.kind === 'col' ? [c.column, c.op, c.values] : null))),
-    ].join('\u0001');
+    const key = filterKey;
+    const hasChips = activeChips.length > 0;
+    const hasCols = activeColFilters.length > 0;
+    const needle = searchLc;
+    if (!key || rows.length <= SEARCH_DEBOUNCE_ROWS || (!filtering && !hasCols)) {
+      asyncFiltered = null;
+      filteringBusy = false;
+      return;
+    }
+    filteringBusy = true;
+    return filterRowsChunked(
+      rows,
+      (row, idx) => (!hasChips || chipMatches(row)) && (!hasCols || colFilterMatches(rows, idx)) && (!needle || scanRowAt(rows, idx, cellStr).includes(needle)),
+      (view) => { asyncFiltered = { key, rows, view }; filteringBusy = false; },
+    );
+  });
+  // A large-result filter for the CURRENT key hasn't landed: viewRows is the unfiltered stand-in, so row actions wait.
+  const filterStale = $derived(!!filterKey && liveRows.length > SEARCH_DEBOUNCE_ROWS && (filtering || activeColFilters.length > 0)
+    && !(asyncFiltered && asyncFiltered.rows === liveRows && asyncFiltered.key === filterKey));
+  const filteredRows = $derived.by<ViewRow[]>(() => {
+    const rows = liveRows;
+    const key = filterKey;
+    if (!key) return unfilteredView(rows);
+    if (rows.length > SEARCH_DEBOUNCE_ROWS && (filtering || activeColFilters.length > 0)) {
+      // Only a result for THIS rows array AND filter key may stand in (else rows from an older filter show).
+      if (asyncFiltered && asyncFiltered.rows === rows && asyncFiltered.key === key) return asyncFiltered.view;
+      return unfilteredView(rows);
+    }
+    const hasChips = activeChips.length > 0;
+    const hasCols = activeColFilters.length > 0;
     return memoFilter(rows, key, () => {
       const all = unfilteredView(rows);
-      const scan = filtering ? scanFor(rows, cellStr) : null;
       const needle = searchLc;
-      const out: { row: unknown[]; idx: number }[] = [];
+      const out: ViewRow[] = [];
       for (let idx = 0; idx < rows.length; idx++) {
         const row = rows[idx];
         if (hasChips && !chipMatches(row)) continue;
-        if (hasCols && !colFilterMatches(idx)) continue;
-        if (scan && !(scan[idx] ?? '').includes(needle)) continue;
+        if (hasCols && !colFilterMatches(rows, idx)) continue;
+        if (needle && !scanRowAt(rows, idx, cellStr).includes(needle)) continue;
         out.push(all[idx]);
       }
       return out;
@@ -1187,12 +1195,6 @@
   function exportRows(): unknown[][] {
     return filtering || sorting || chipFiltering ? viewRows.map((r) => r.row) : liveRows;
   }
-  // ── Chunked export text ─────────────────────────────────────────────────────
-  // Copy / Download of a 100k-row result used to build the whole string in ONE
-  // task (hundreds of ms of frozen UI, no feedback). Past CHUNKED_FROM rows the
-  // text is built CHUNK_ROWS at a time, yielding between chunks, behind a
-  // "Preparing…" toast; downloads hand the parts straight to a Blob (no single
-  // giant string). Small results stay synchronous.
   const CHUNKED_FROM = 20_000;
   const CHUNK_ROWS = 5_000;
   const yieldTask = (): Promise<void> => new Promise((res) => setTimeout(res, 0));
@@ -1276,6 +1278,7 @@
   });
 
   async function copyTsv(): Promise<void> {
+    if (filterStale) return;
     try {
       await withProgress('TSV', () => copyBuilt(tsvParts));
       toasts.success('Copied', `Result copied as TSV${exportScope}`);
@@ -1403,12 +1406,12 @@
   // buttons that re-flowed when the editability probe added items. 
   function copyItems(): MenuItem[] {
     const items: MenuItem[] = [
-      { label: `Copy ${copyScopeLabel} as TSV`, icon: 'copy', action: () => void copyTsv() },
-      { label: `Copy ${copyScopeLabel} as CSV`, icon: 'copy', action: () => void copyAs('csv') },
-      { label: `Copy ${copyScopeLabel} as JSON`, icon: 'copy', action: () => void copyAs('json') },
-      { label: `Copy ${copyScopeLabel} as Markdown table`, icon: 'copy', action: () => void copyAs('markdown') },
+      { label: `Copy ${copyScopeLabel} as TSV`, icon: 'copy', disabled: filterStale, action: () => void copyTsv() },
+      { label: `Copy ${copyScopeLabel} as CSV`, icon: 'copy', disabled: filterStale, action: () => void copyAs('csv') },
+      { label: `Copy ${copyScopeLabel} as JSON`, icon: 'copy', disabled: filterStale, action: () => void copyAs('json') },
+      { label: `Copy ${copyScopeLabel} as Markdown table`, icon: 'copy', disabled: filterStale, action: () => void copyAs('markdown') },
       ...(activeStatsCol !== null && result?.columns[activeStatsCol]
-        ? [{ label: `Copy ${result.columns[activeStatsCol].name} as IN (…)`, icon: 'copy' as const, action: () => copyColumnAsIn(activeStatsCol) }]
+        ? [{ label: `Copy ${result.columns[activeStatsCol].name} as IN (…)`, icon: 'copy' as const, disabled: filterStale, action: () => copyColumnAsIn(activeStatsCol) }]
         : []),
       { label: 'Copy column names', icon: 'file', action: () => void copyAs('columns') },
     ];
@@ -1421,6 +1424,7 @@
             ? `Open ${flow.selected.size > 0 ? 'selected' : 'all'} as insertMany(…)`
             : `Open ${flow.selected.size > 0 ? 'selected' : 'all'} as INSERT statements`,
           icon: 'external',
+          disabled: filterStale,
           action: () => flow.copyRowsAsInsert(rows),
         },
       );
@@ -1431,8 +1435,8 @@
     const items: MenuItem[] = [
       ...copyItems(),
       { separator: true },
-      { label: `Download ${copyScopeLabel} as CSV`, icon: 'download', disabled: !canExport, action: exportCsv },
-      { label: `Download ${copyScopeLabel} as JSON`, icon: 'download', disabled: !canExport, action: exportJson },
+      { label: `Download ${copyScopeLabel} as CSV`, icon: 'download', disabled: !canExport || filterStale, action: exportCsv },
+      { label: `Download ${copyScopeLabel} as JSON`, icon: 'download', disabled: !canExport || filterStale, action: exportJson },
     ];
     if (connectionId && statement) {
       // Export RE-RUNS the statement uncapped — for an obvious write
@@ -1506,6 +1510,7 @@
       toasts.error('No result to send', 'Run a query first');
       return;
     }
+    if (filterStale) return;
     const cols = result.columns.map((c) => c.name);
     const cap = 50;
     const rowsObj = viewRows.slice(0, cap).map(({ row }) => {
@@ -1771,7 +1776,7 @@
           <button class="sel-gen" onclick={() => (compare = [...flow.selected] as [number, number])} title="Compare the two selected records side by side"><Icon name="split" size={12} />Compare</button>
         {/if}
         {#if flow.editable}
-        <button class="sel-del" onclick={() => flow.deleteSelected()} title="Delete selected rows (you review before it runs)">
+        <button class="sel-del" onclick={() => flow.deleteSelected(filtering || chipFiltering ? new Set(viewRows.map((r) => r.idx)) : undefined)} disabled={filterStale} title={filterStale ? 'Still filtering…' : 'Delete selected rows (you review before it runs)'}>
           <Icon name="trash" size={12} />Delete…
         </button>
         {/if}
@@ -1819,6 +1824,22 @@
       </div>
     {/if}
 
+    {#if !mini && activeColFilters.length > 0 && (!filterRow || mode !== 'grid')}
+      <div class="filter-bar">
+        <span class="fb-label"><Icon name="filter" size={12} />Column filters</span>
+        {#each activeColFilters as [ci, text] (ci)}
+          <span class="cond">
+            <span class="cond-col mono">{result.columns[ci]?.name ?? `#${ci + 1}`}</span>
+            <span class="cond-val mono">{text}
+              <button class="val-x" aria-label="Clear filter on {result.columns[ci]?.name ?? 'column'}" title="Clear column filter" onclick={() => setColFilter(ci, '')}><Icon name="x" size={12} /></button>
+            </span>
+          </span>
+        {/each}
+        {#if mode === 'grid'}<button class="fb-clear" onclick={() => (filterRow = true)}>Edit</button>{/if}
+        <button class="fb-clear" onclick={() => setColFilters({})}>Clear</button>
+      </div>
+    {/if}
+
     {#if !mini && liveRows.length === 0 && !running && offset === 0}<AddRowButton {flow} variant="cta" />{/if}
     <!-- WP4: filter bar -->
     {#if engine === 'mongodb' && !mini && statement}
@@ -1849,7 +1870,8 @@
           viewTruncated,
           viewCap: VIEW_CAP,
           totalRows: viewRows.length,
-          onshowmore: () => (altShown += ALT_BATCH),
+          onshowmore: () => (altShown += altBatchSize(result?.columns.length ?? 1)),
+          oncopyall: () => void copyAs('json'),
           expansion,
           oncompare: (l: number, r: number) => (compare = [l, r]),
           findRows,
@@ -1871,7 +1893,8 @@
           viewTruncated,
           viewCap: VIEW_CAP,
           totalRows: viewRows.length,
-          onshowmore: () => (altShown += ALT_BATCH),
+          onshowmore: () => (altShown += altBatchSize(result?.columns.length ?? 1)),
+          oncopyall: () => void copyAs('json'),
           expansion,
           oncompare: (l: number, r: number) => (compare = [l, r]),
           findRows,
@@ -1937,8 +1960,9 @@
       <div class="grid-foot">
         {#if (filtering || chipFiltering) && showPager && pageRowCount > 0}
           <span><strong>{viewRows.length.toLocaleString()}</strong> shown from rows {pageFrom.toLocaleString()}–{pageTo.toLocaleString()}</span>
+        {:else if filterStale}<span>Filtering {liveRows.length.toLocaleString()} {pluralNoun(liveRows.length, 'row')}…</span>
         {:else if filtering || chipFiltering}
-          <span><strong>{viewRows.length.toLocaleString()}</strong> of {liveRows.length.toLocaleString()} {pluralNoun(liveRows.length, 'row')}</span>
+          <span><strong>{viewRows.length.toLocaleString()}</strong> of {liveRows.length.toLocaleString()} {pluralNoun(liveRows.length, 'row')}{filteringBusy ? ' (filtering…)' : ''}</span>
         {:else}
           <span><strong>{result.stats.row_count.toLocaleString()}</strong> {pluralNoun(result.stats.row_count, 'row')}</span>
         {/if}
@@ -1956,8 +1980,12 @@
         {#if sorting && sortCol !== null && sortDir !== null}
           <!-- A capped / paged result sorts only its loaded rows: the chip says so and offers an ORDER BY re-run. -->
           <SortChip name={result.columns[sortCol].name} dir={sortDir} loaded={result.truncated || (showPager && (hasNextPage || offset > 0)) ? liveRows.length : null}
+            scopeLabel={ranNode}
             serverSql={serverSortSql(database.tab?.statement, statement, result.columns, sortCol, sortDir, engine)} onclear={() => { sortCol = null; sortDir = null; }}
-            onserver={(q) => { sortCol = null; sortDir = null; database.setStatementFromCellFilter(q); void database.runQuery(); }} />
+            onserver={(q) => {
+              if (connectionId && database.selectedConnId !== connectionId) { toasts.info('Connection changed', 'Switch back to that connection before re-sorting on the server.'); return; }
+              sortCol = null; sortDir = null; database.setStatementFromCellFilter(q); void database.runQuery(undefined, ranNode);
+            }} />
         {/if}
         <span class="dot">·</span>
         <span>{result.stats.duration_ms.toLocaleString()} ms</span>
@@ -2047,7 +2075,7 @@
     lazy={ExportDialogLazy}
     what="the export dialog"
     quiet
-    props={{ statement, connectionId, node: ranNode, canExport, onclose: () => (showExportDialog = false) }}
+    props={{ statement, connectionId, node: ranNode, canExport, mask: !!(result?.masked ?? database.tab?.mask), onclose: () => (showExportDialog = false) }}
     onerror={() => (showExportDialog = false)}
   />
 {/if}
@@ -2094,6 +2122,7 @@
       title: flow.reviewSql.title,
       sql: flow.reviewSql.sql,
       diff: flow.reviewSql.diff,
+      target: flow.reviewSql.target,
       error: flow.reviewError,
       running: flow.runningReview,
       onsql: (s: string) => flow.setReviewSql(s),

@@ -14,7 +14,9 @@
 //! `Quantity` strings are parsed here (`parse_cpu_millicores` /
 //! `parse_mem_bytes`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use otto_core::{Error, Result};
@@ -1596,9 +1598,102 @@ pub(crate) fn is_dns_name(x: &str) -> bool {
         && !x.contains("..")
 }
 
+/// Default max rows returned by one inventory list call (`GET …/resources`).
+/// Larger clusters page via `limit` + `continue` tokens instead of buffering
+/// an unbounded all-namespace response in daemon RAM.
+pub const DEFAULT_INVENTORY_LIMIT: usize = 2000;
+/// Hard ceiling on caller-supplied `?limit=` for `/resources`.
+pub const MAX_INVENTORY_LIMIT: usize = 5000;
+/// Cap on upstream API-server pages drained during one `/resources` request
+/// (protects against needle-in-a-haystack `?q=` scans across huge clusters).
+pub const MAX_INVENTORY_PAGES: usize = 10;
+/// Overall wall-clock deadline covering every upstream page in one inventory request.
+pub const INVENTORY_DEADLINE: Duration = Duration::from_secs(30);
+/// Short deadline for optional inline pod-metrics enrichment on pod lists so a
+/// slow metrics-server never stalls a healthy pod inventory.
+pub const METRICS_INLINE_DEADLINE: Duration = Duration::from_secs(2);
+/// Maximum extra wait for in-flight pod metrics after the pod list itself lands.
+pub const METRICS_INLINE_GRACE: Duration = Duration::from_millis(1200);
+const POD_METRICS_CACHE_TTL: Duration = Duration::from_secs(15);
+const POD_METRICS_STALE_TTL: Duration = Duration::from_secs(60);
+const POD_METRICS_CACHE_CAP: usize = 64;
+
+/// Bounded page returned by [`list_page`].
+#[derive(Debug, Clone)]
+pub struct ListPage {
+    pub items: Vec<K8sRow>,
+    pub has_metrics: bool,
+    pub continue_token: Option<String>,
+    pub truncated: bool,
+}
+
+struct CachedPodMetrics {
+    at: Instant,
+    pods: Vec<PodMetrics>,
+}
+
+fn pod_metrics_cache() -> &'static Mutex<HashMap<String, CachedPodMetrics>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, CachedPodMetrics>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn pod_metrics_cache_key(k: &Kubectl, ns: Option<&str>) -> String {
+    format!("{}\u{1f}{}", k.cluster_key(), ns.map_or("", str::trim))
+}
+
+fn get_cached_pod_metrics(key: &str, max_age: Duration) -> Option<Vec<PodMetrics>> {
+    let m = pod_metrics_cache().lock().ok()?;
+    let entry = m.get(key)?;
+    (entry.at.elapsed() < max_age).then(|| entry.pods.clone())
+}
+
+fn put_cached_pod_metrics(key: String, pods: Vec<PodMetrics>) {
+    let Ok(mut m) = pod_metrics_cache().lock() else {
+        return;
+    };
+    if m.len() >= POD_METRICS_CACHE_CAP && !m.contains_key(&key) {
+        m.retain(|_, e| e.at.elapsed() < POD_METRICS_STALE_TTL);
+        if m.len() >= POD_METRICS_CACHE_CAP {
+            if let Some(oldest) = m.iter().min_by_key(|(_, e)| e.at).map(|(k, _)| k.clone()) {
+                m.remove(&oldest);
+            }
+        }
+    }
+    m.insert(
+        key,
+        CachedPodMetrics {
+            at: Instant::now(),
+            pods,
+        },
+    );
+}
+
+/// Store a freshly fetched sample. A sample that *came from* the cache is
+/// never written back: that would re-stamp it as fresh and, with the UI
+/// polling, keep an old sample alive forever.
+fn remember_pod_metrics(key: &str, pods: &[PodMetrics], from_cache: bool) {
+    if !from_cache {
+        put_cached_pod_metrics(key.to_string(), pods.to_vec());
+    }
+}
+
+pub(crate) fn clear_pod_metrics_cache() {
+    if let Ok(mut m) = pod_metrics_cache().lock() {
+        m.clear();
+    }
+}
+
+/// Upstream `limit` for the next page: never more rows than still fit under
+/// `row_cap`. The continue token advances past the *whole* fetched page, so
+/// over-fetching then truncating would silently drop rows from the listing.
+fn next_page_limit(upstream_page: usize, row_cap: usize, have: usize) -> usize {
+    upstream_page.min(row_cap.saturating_sub(have)).max(1)
+}
+
 /// Page a collection straight off the API server through the console's
 /// list gateway (perf R3): `limit`/`continue` chunks, each parsed +
-/// normalised on the blocking pool. Any non-200 / truncated page is an
+/// normalised on the blocking pool, bounded by `row_cap`, page budget, and an
+/// overall [`INVENTORY_DEADLINE`]. Any non-200 / truncated upstream page is an
 /// error — the caller then uses kubectl, which maps errors exactly.
 async fn list_via_gateway(
     gw: &KubeProxy,
@@ -1606,12 +1701,31 @@ async fn list_via_gateway(
     kind: Kind,
     label: Option<&str>,
     q: Option<&str>,
-) -> Result<Vec<K8sRow>> {
+    limit: Option<usize>,
+    continue_token: Option<&str>,
+) -> Result<(Vec<K8sRow>, Option<String>, bool)> {
     use crate::list_gateway::{encode_query, MAX_PAGE_BYTES, PAGE, PAGE_TIMEOUT};
+    let deadline = tokio::time::Instant::now() + INVENTORY_DEADLINE;
+    let row_cap = limit
+        .unwrap_or(DEFAULT_INVENTORY_LIMIT)
+        .clamp(1, MAX_INVENTORY_LIMIT);
+    let upstream_page = limit.map(|l| l.clamp(1, PAGE)).unwrap_or(PAGE);
     let mut rows: Vec<K8sRow> = Vec::new();
-    let mut cont = String::new();
+    let mut cont = continue_token.unwrap_or("").trim().to_string();
+    let mut pages = 0usize;
     loop {
-        let mut url = format!("{path}?limit={PAGE}");
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            if rows.is_empty() {
+                return Err(Error::Upstream(format!(
+                    "list gateway timed out after {}s",
+                    INVENTORY_DEADLINE.as_secs()
+                )));
+            }
+            return Ok((rows, (!cont.is_empty()).then_some(cont), true));
+        }
+        let requested = next_page_limit(upstream_page, row_cap, rows.len());
+        let mut url = format!("{path}?limit={requested}");
         if let Some(l) = label.map(str::trim).filter(|l| !l.is_empty()) {
             url.push_str("&labelSelector=");
             url.push_str(&encode_query(l));
@@ -1626,7 +1740,7 @@ async fn list_via_gateway(
                 &url,
                 &[("accept".into(), "application/json".into())],
                 None,
-                PAGE_TIMEOUT,
+                remaining.min(PAGE_TIMEOUT),
                 MAX_PAGE_BYTES,
             )
             .await?;
@@ -1655,17 +1769,30 @@ async fn list_via_gateway(
         })
         .await
         .map_err(|e| Error::Internal(format!("k8s list task: {e}")))??;
+        pages += 1;
+        if rows.len().saturating_add(page.len()) > row_cap {
+            return Err(Error::Upstream(
+                "Kubernetes server exceeded the requested page size".into(),
+            ));
+        }
         rows.extend(page);
         if next.is_empty() {
-            return Ok(rows);
+            return Ok((rows, None, false));
+        }
+        if limit.is_some() || rows.len() >= row_cap || pages >= MAX_INVENTORY_PAGES {
+            return Ok((rows, Some(next), true));
         }
         cont = next;
     }
 }
 
 /// metrics-server pod metrics through the list gateway, parsed off the
-/// runtime.
-async fn pod_metrics_via_gateway(gw: &KubeProxy, ns: Option<&str>) -> Result<Vec<PodMetrics>> {
+/// runtime, bounded by `timeout`.
+async fn pod_metrics_via_gateway(
+    gw: &KubeProxy,
+    ns: Option<&str>,
+    timeout: Duration,
+) -> Result<Vec<PodMetrics>> {
     let path = match ns.map(str::trim).filter(|n| !n.is_empty()) {
         Some(n) if is_dns_name(n) => format!("/apis/metrics.k8s.io/v1beta1/namespaces/{n}/pods"),
         Some(_) => return Err(Error::Invalid("invalid namespace".into())),
@@ -1677,7 +1804,7 @@ async fn pod_metrics_via_gateway(gw: &KubeProxy, ns: Option<&str>) -> Result<Vec
             &path,
             &[],
             None,
-            crate::list_gateway::PAGE_TIMEOUT,
+            timeout,
             crate::list_gateway::MAX_PAGE_BYTES,
         )
         .await?;
@@ -1737,11 +1864,124 @@ async fn gateway_json(gw: &KubeProxy, path: &str) -> Result<Value> {
     .map_err(|e| Error::Internal(format!("k8s gateway parse task: {e}")))?
 }
 
-/// `GET /k8s/clusters/{id}/resources` — list + normalise + filter (+ metrics).
+/// `GET /k8s/clusters/{id}/resources` — bounded list + normalise + filter (+ metrics).
 /// With the console's list gateway (`gw`) the list is paged off the API
-/// server directly; without it, or when it fails, `kubectl get -o json`.
-/// For Pods with `metrics_server`, pods and pod metrics run concurrently via
-/// `tokio::join!`.
+/// server directly under [`INVENTORY_DEADLINE`]; without it, or when it fails,
+/// `kubectl get -o json`. For Pods with `metrics_server`, metrics come from a
+/// short-lived cache or a shorter-deadline concurrent read so a slow metrics
+/// server never holds a healthy pod list.
+#[allow(clippy::too_many_arguments)]
+pub async fn list_page(
+    k: &Kubectl,
+    gw: Option<&KubeProxy>,
+    kind: Kind,
+    ns: Option<&str>,
+    label: Option<&str>,
+    q: Option<&str>,
+    metrics_server: bool,
+    limit: Option<usize>,
+    continue_token: Option<&str>,
+) -> Result<ListPage> {
+    let list_fut = async {
+        if let (Some(gw), Some(path)) = (gw, api_collection_path(kind, ns)) {
+            match list_via_gateway(gw, &path, kind, label, q, limit, continue_token).await {
+                Ok(page) => return Ok::<_, otto_core::Error>(page),
+                Err(e) if continue_token.is_some_and(|token| !token.trim().is_empty()) => {
+                    return Err(e)
+                }
+                Err(e) => tracing::debug!("k8s list gateway failed, using kubectl: {e}"),
+            }
+        }
+        let (rows, truncated) = list_via_kubectl(k, kind, ns, label, q, limit).await?;
+        Ok((rows, None, truncated))
+    };
+
+    let want_metrics = kind == Kind::Pods && metrics_server;
+    let mkey = want_metrics.then(|| pod_metrics_cache_key(k, ns));
+    let cached_fresh = mkey
+        .as_deref()
+        .and_then(|key| get_cached_pod_metrics(key, POD_METRICS_CACHE_TTL));
+    let has_cached_fresh = cached_fresh.is_some();
+
+    let metrics_fut = async {
+        if !want_metrics || has_cached_fresh {
+            return None;
+        }
+        let m_deadline = tokio::time::Instant::now() + METRICS_INLINE_DEADLINE;
+        // Best-effort under one tight budget: never chain a slow gateway
+        // timeout into a second slow kubectl call.
+        let res = match gw {
+            Some(gw) => match pod_metrics_via_gateway(gw, ns, METRICS_INLINE_DEADLINE).await {
+                Ok(m) => Ok(m),
+                Err(_) => {
+                    let rem = m_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if rem < Duration::from_millis(250) {
+                        Err(Error::Upstream("metrics deadline reached".into()))
+                    } else {
+                        pod_metrics_timeout(k, ns, rem).await
+                    }
+                }
+            },
+            None => pod_metrics_timeout(k, ns, METRICS_INLINE_DEADLINE).await,
+        };
+        res.ok()
+    };
+
+    let (rows_res, mut metrics_opt) = if !want_metrics || has_cached_fresh {
+        (list_fut.await, cached_fresh)
+    } else {
+        tokio::pin!(list_fut);
+        tokio::pin!(metrics_fut);
+        let mut early_metrics: Option<Option<Vec<PodMetrics>>> = None;
+        let rows_res = loop {
+            tokio::select! {
+                r = &mut list_fut => break r,
+                m = &mut metrics_fut, if early_metrics.is_none() => {
+                    early_metrics = Some(m);
+                }
+            }
+        };
+        let metrics_opt = match early_metrics {
+            Some(m) => m,
+            None => {
+                // Give already-in-flight metrics a short grace window after
+                // the pod list completes, then return the pod list promptly.
+                tokio::time::timeout(METRICS_INLINE_GRACE, metrics_fut)
+                    .await
+                    .ok()
+                    .flatten()
+            }
+        };
+        (rows_res, metrics_opt)
+    };
+
+    if let (Some(key), Some(m)) = (mkey.as_ref(), metrics_opt.as_ref()) {
+        remember_pod_metrics(key, m, has_cached_fresh);
+    } else if metrics_opt.is_none() {
+        // If metrics timed out / hiccuped, reuse a recent sample if available.
+        metrics_opt = mkey
+            .as_deref()
+            .and_then(|key| get_cached_pod_metrics(key, POD_METRICS_STALE_TTL));
+    }
+
+    let (mut rows, continue_token, truncated) = rows_res?;
+    let mut has_metrics = false;
+    if !rows.is_empty() {
+        if let Some(m) = metrics_opt {
+            merge_pod_metrics(&mut rows, &m);
+            has_metrics = true;
+        }
+    }
+    Ok(ListPage {
+        items: rows,
+        has_metrics,
+        continue_token,
+        truncated,
+    })
+}
+
+/// Compatibility wrapper returning `(items, has_metrics)` for callers that
+/// don't inspect pagination metadata.
 pub async fn list(
     k: &Kubectl,
     gw: Option<&KubeProxy>,
@@ -1751,39 +1991,8 @@ pub async fn list(
     q: Option<&str>,
     metrics_server: bool,
 ) -> Result<(Vec<K8sRow>, bool)> {
-    let list_fut = async {
-        if let (Some(gw), Some(path)) = (gw, api_collection_path(kind, ns)) {
-            match list_via_gateway(gw, &path, kind, label, q).await {
-                Ok(rows) => return Ok(rows),
-                Err(e) => tracing::debug!("k8s list gateway failed, using kubectl: {e}"),
-            }
-        }
-        list_via_kubectl(k, kind, ns, label, q).await
-    };
-    let metrics_fut = async {
-        if kind != Kind::Pods || !metrics_server {
-            return None;
-        }
-        // Best-effort: a metrics hiccup must not blank the pod table.
-        let m = match gw {
-            Some(gw) => match pod_metrics_via_gateway(gw, ns).await {
-                Ok(m) => Ok(m),
-                Err(_) => pod_metrics(k, ns).await,
-            },
-            None => pod_metrics(k, ns).await,
-        };
-        m.ok()
-    };
-    let (rows_res, metrics_opt) = tokio::join!(list_fut, metrics_fut);
-    let mut rows = rows_res?;
-    let mut has_metrics = false;
-    if !rows.is_empty() {
-        if let Some(m) = metrics_opt {
-            merge_pod_metrics(&mut rows, &m);
-            has_metrics = true;
-        }
-    }
-    Ok((rows, has_metrics))
+    let page = list_page(k, gw, kind, ns, label, q, metrics_server, None, None).await?;
+    Ok((page.items, page.has_metrics))
 }
 
 async fn list_via_kubectl(
@@ -1792,7 +2001,11 @@ async fn list_via_kubectl(
     ns: Option<&str>,
     label: Option<&str>,
     q: Option<&str>,
-) -> Result<Vec<K8sRow>> {
+    limit: Option<usize>,
+) -> Result<(Vec<K8sRow>, bool)> {
+    let row_cap = limit
+        .unwrap_or(DEFAULT_INVENTORY_LIMIT)
+        .clamp(1, MAX_INVENTORY_LIMIT);
     let mut args: Vec<String> = vec![
         "get".into(),
         kind.kubectl_resource().into(),
@@ -1806,16 +2019,21 @@ async fn list_via_kubectl(
     }
     // Parse + normalize off the async runtime: 5k pods is ~42 MB of JSON and
     // ~120 ms into a `Value` (every 10 s with auto-refresh on).
-    let out = k.run(args).await?;
+    let out = k.run_timeout(args, INVENTORY_DEADLINE).await?;
     let q_owned = q.map(str::to_string);
-    tokio::task::spawn_blocking(move || -> Result<Vec<K8sRow>> {
+    tokio::task::spawn_blocking(move || -> Result<(Vec<K8sRow>, bool)> {
         let list = crate::cli::parse_json(&out.stdout)?;
         let now = Utc::now();
-        Ok(arr(&list, "/items")
+        let mut rows: Vec<K8sRow> = arr(&list, "/items")
             .iter()
             .map(|item| normalize(kind, item, now))
             .filter(|r| q_owned.as_deref().is_none_or(|q| matches_query(r, q)))
-            .collect())
+            .collect();
+        let truncated = rows.len() > row_cap;
+        if truncated {
+            rows.truncate(row_cap);
+        }
+        Ok((rows, truncated))
     })
     .await
     .map_err(|e| Error::Internal(format!("k8s list task: {e}")))?
@@ -1825,16 +2043,54 @@ async fn list_via_kubectl(
 /// list is MBs on a big cluster) is parsed on the blocking pool, not a
 /// runtime worker (perf R3).
 pub async fn pod_metrics(k: &Kubectl, ns: Option<&str>) -> Result<Vec<PodMetrics>> {
+    pod_metrics_timeout(k, ns, crate::cli::DEFAULT_TIMEOUT).await
+}
+
+async fn pod_metrics_timeout(
+    k: &Kubectl,
+    ns: Option<&str>,
+    timeout: Duration,
+) -> Result<Vec<PodMetrics>> {
     let path = match ns.map(str::trim).filter(|n| !n.is_empty()) {
         Some(n) => format!("/apis/metrics.k8s.io/v1beta1/namespaces/{n}/pods"),
         None => "/apis/metrics.k8s.io/v1beta1/pods".to_string(),
     };
-    let out = k.run(["get", "--raw", &path]).await?;
+    let out = k.run_timeout(["get", "--raw", &path], timeout).await?;
     tokio::task::spawn_blocking(move || {
         crate::cli::parse_json(&out.stdout).map(|v| parse_pod_metrics(&v))
     })
     .await
     .map_err(|e| Error::Internal(format!("k8s metrics task: {e}")))?
+}
+
+/// Detailed response for `GET /k8s/clusters/{id}/metrics`, distinguishing an
+/// absent metrics-server (`"unsupported"`) from transient upstream failures
+/// (`"unavailable"` + `error`).
+#[derive(Debug, Clone, Serialize)]
+pub struct MetricsResult {
+    pub pods: Vec<PodMetrics>,
+    pub available: bool,
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+fn is_metrics_unsupported(err: &Error) -> bool {
+    match err {
+        Error::NotFound(m) => {
+            let l = m.to_ascii_lowercase();
+            l.contains("could not find the requested resource")
+                || l.contains("metrics.k8s.io")
+                || !l.contains("podmetrics")
+        }
+        Error::Invalid(m) => {
+            let l = m.to_ascii_lowercase();
+            l.contains("the server could not find the requested resource")
+                || l.contains("no matches for kind")
+                || l.contains("could not find the requested resource")
+        }
+        _ => false,
+    }
 }
 
 /// ONE pod's metrics (`…/namespaces/{ns}/pods/{pod}`) — the drawer's Metrics
@@ -1855,15 +2111,16 @@ pub async fn one_pod_metrics(k: &Kubectl, ns: &str, pod: &str) -> Result<Option<
     }
 }
 
-/// `GET /k8s/clusters/{id}/metrics` — pods + `available` flag; with `pod`
-/// (and `ns`) only that pod.
-pub async fn metrics(
+/// `GET /k8s/clusters/{id}/metrics` — pods + structured status distinguishing
+/// unsupported (not installed) from transient unavailability.
+pub async fn metrics_detailed(
     k: &Kubectl,
     ns: Option<&str>,
     pod: Option<&str>,
-) -> Result<(Vec<PodMetrics>, bool)> {
+) -> Result<MetricsResult> {
     let ns_s = ns.map(str::trim).filter(|n| !n.is_empty());
-    let res = match (ns_s, pod.map(str::trim).filter(|p| !p.is_empty())) {
+    let pod_s = pod.map(str::trim).filter(|p| !p.is_empty());
+    let res = match (ns_s, pod_s) {
         (Some(n), Some(p)) => one_pod_metrics(k, n, p)
             .await
             .map(|m| m.into_iter().collect()),
@@ -1871,14 +2128,46 @@ pub async fn metrics(
         _ => pod_metrics(k, ns).await,
     };
     match res {
-        Ok(p) => Ok((p, true)),
+        Ok(pods) => Ok(MetricsResult {
+            pods,
+            available: true,
+            status: "ok",
+            error: None,
+        }),
         Err(Error::Forbidden(m)) => Err(Error::Forbidden(m)),
-        Err(Error::Invalid(m)) => Err(Error::Invalid(m)),
+        Err(e) if is_metrics_unsupported(&e) => {
+            tracing::debug!("metrics-server unsupported: {e}");
+            Ok(MetricsResult {
+                pods: vec![],
+                available: false,
+                status: "unsupported",
+                error: None,
+            })
+        }
+        Err(Error::Invalid(m)) if m == "invalid namespace or pod name" || m == "pod needs ns" => {
+            Err(Error::Invalid(m))
+        }
         Err(e) => {
-            tracing::debug!("metrics unavailable: {e}");
-            Ok((vec![], false))
+            tracing::debug!("metrics transiently unavailable: {e}");
+            Ok(MetricsResult {
+                pods: vec![],
+                available: false,
+                status: "unavailable",
+                error: Some(e.to_string()),
+            })
         }
     }
+}
+
+/// `GET /k8s/clusters/{id}/metrics` — compatibility wrapper returning
+/// `(pods, available)`.
+pub async fn metrics(
+    k: &Kubectl,
+    ns: Option<&str>,
+    pod: Option<&str>,
+) -> Result<(Vec<PodMetrics>, bool)> {
+    let r = metrics_detailed(k, ns, pod).await?;
+    Ok((r.pods, r.available))
 }
 
 /// `GET /k8s/clusters/{id}/nodes` — `get nodes` merged with node metrics,
@@ -1995,9 +2284,125 @@ fn describe_args(kind: Kind, ns_args: &[String], name: &str) -> Vec<String> {
     a
 }
 
+/// Which sections of `GET /k8s/clusters/{id}/resource` to fetch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetailSections {
+    pub manifest: bool,
+    pub describe: bool,
+    pub events: bool,
+}
+
+impl DetailSections {
+    pub const fn all() -> Self {
+        Self {
+            manifest: true,
+            describe: true,
+            events: true,
+        }
+    }
+
+    pub fn parse(raw: Option<&str>) -> Result<Self> {
+        let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(Self::all());
+        };
+        let mut s = Self {
+            manifest: false,
+            describe: false,
+            events: false,
+        };
+        for part in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            match part {
+                "manifest" => s.manifest = true,
+                "describe" => s.describe = true,
+                "events" => s.events = true,
+                other => {
+                    return Err(Error::Invalid(format!(
+                        "unknown resource detail section '{other}'"
+                    )));
+                }
+            }
+        }
+        if !s.manifest && !s.describe && !s.events {
+            return Ok(Self::all());
+        }
+        Ok(s)
+    }
+
+    fn as_names(self) -> Vec<&'static str> {
+        let mut out = Vec::with_capacity(3);
+        if self.manifest {
+            out.push("manifest");
+        }
+        if self.describe {
+            out.push("describe");
+        }
+        if self.events {
+            out.push("events");
+        }
+        out
+    }
+}
+
+async fn fetch_events_for(
+    k: &Kubectl,
+    gw: Option<&KubeProxy>,
+    kind: Kind,
+    ns: Option<&str>,
+    ns_args: &[String],
+    name: &str,
+    uid: Option<&str>,
+) -> Result<Vec<EventRow>> {
+    let selector = events_selector(kind, name, uid)?;
+    if let Some(gw) = gw {
+        if let Some(base) =
+            api_collection_path(Kind::Events, if kind.namespaced() { ns } else { None })
+        {
+            let path = format!(
+                "{base}?fieldSelector={}",
+                crate::list_gateway::encode_query(&selector)
+            );
+            if let Ok(v) = gateway_json(gw, &path).await {
+                return Ok(parse_events(&v));
+            }
+        }
+    }
+    let mut events_args: Vec<String> =
+        vec!["get".into(), "events".into(), "-o".into(), "json".into()];
+    events_args.extend(ns_args.iter().cloned());
+    events_args.push("--field-selector".into());
+    events_args.push(selector);
+    k.json(events_args).await.map(|v| parse_events(&v))
+}
+
+/// The events field selector. The UID must come from the *authorized*
+/// manifest (never a caller hint). Without one, namespaced kinds fall back to
+/// the namespace-scoped name selector; a cluster-scoped kind has no namespace
+/// to confine a name match to (the query is cluster-wide), so it is refused.
+fn events_selector(kind: Kind, name: &str, uid: Option<&str>) -> Result<String> {
+    match uid {
+        Some(u) if valid_uid(u) => Ok(format!("involvedObject.uid={u}")),
+        _ if kind.namespaced() => Ok(format!("involvedObject.name={name}")),
+        _ => Err(Error::Invalid(
+            "object uid unavailable; cluster-scoped events need the manifest uid".into(),
+        )),
+    }
+}
+
+/// The UID to query events by: the authorized manifest's own `metadata.uid`.
+/// A caller-supplied hint is only validated (shape) — it is never trusted, so
+/// it cannot widen the event query to another object.
+fn event_uid(manifest: Option<&Value>) -> Option<String> {
+    manifest.and_then(|m| s(m, "/metadata/uid").map(str::to_string))
+}
+
+fn valid_uid(u: &str) -> bool {
+    !u.is_empty()
+        && u.len() <= 128
+        && u.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 /// `GET /k8s/clusters/{id}/resource` — sanitized manifest + describe + events.
-/// Routes object GET and events through the console's `list_gateway` when
-/// available and runs GET + describe concurrently via `tokio::join!`.
 pub async fn detail(
     k: &Kubectl,
     gw: Option<&KubeProxy>,
@@ -2005,55 +2410,114 @@ pub async fn detail(
     ns: Option<&str>,
     name: &str,
 ) -> Result<Value> {
+    detail_sections(k, gw, kind, ns, name, DetailSections::all(), None).await
+}
+
+/// `GET /k8s/clusters/{id}/resource` with selective section loading:
+/// - `sections=manifest` fetches only the object (fast Overview/Manifest open);
+/// - `sections=describe` runs only `kubectl describe`;
+/// - `sections=events` derives the UID from the authorized object manifest
+///   and reports event fetch failures in `events_error`.
+///
+/// When all sections are requested, events start as soon as manifest arrives
+/// without waiting for `kubectl describe` to finish.
+pub async fn detail_sections(
+    k: &Kubectl,
+    gw: Option<&KubeProxy>,
+    kind: Kind,
+    ns: Option<&str>,
+    name: &str,
+    sections: DetailSections,
+    uid_hint: Option<&str>,
+) -> Result<Value> {
     validate_name("object", name)?;
     let ns_args = ns_flag(kind, ns)?;
-    let describe_args = describe_args(kind, &ns_args, name);
-    let manifest_fut = async {
-        if let (Some(gw), Some(path)) = (gw, api_object_path(kind, ns, name)) {
-            if let Ok(v) = gateway_json(gw, &path).await {
-                return Ok(v);
-            }
+    let uid_hint = uid_hint.map(str::trim).filter(|u| !u.is_empty());
+    if let Some(u) = uid_hint {
+        if !valid_uid(u) {
+            return Err(Error::Invalid("invalid object uid".into()));
         }
-        get_one(k, kind, ns, name).await
-    };
-    let (manifest_res, describe_res) = tokio::join!(manifest_fut, k.run(describe_args));
-    let manifest = manifest_res?;
-    let uid = s(&manifest, "/metadata/uid").map(str::to_string);
-    let selector = match &uid {
-        Some(u) => format!("involvedObject.uid={u}"),
-        None => format!("involvedObject.name={name}"),
-    };
-    let events_val = 'ev: {
-        if let Some(gw) = gw {
-            if let Some(base) =
-                api_collection_path(Kind::Events, if kind.namespaced() { ns } else { None })
-            {
-                let path = format!(
-                    "{base}?fieldSelector={}",
-                    crate::list_gateway::encode_query(&selector)
-                );
-                if let Ok(v) = gateway_json(gw, &path).await {
-                    break 'ev Ok(v);
+    }
+
+    // Events always derive their UID from the authorized manifest, so the
+    // manifest is fetched whenever events are requested; `uid_hint` is never
+    // trusted for the query.
+    let need_manifest = sections.manifest || sections.events;
+    let manifest_and_events_fut = async {
+        let manifest = if need_manifest {
+            let m = if let (Some(gw), Some(path)) = (gw, api_object_path(kind, ns, name)) {
+                match gateway_json(gw, &path).await {
+                    Ok(v) => v,
+                    Err(_) => get_one(k, kind, ns, name).await?,
                 }
-            }
+            } else {
+                get_one(k, kind, ns, name).await?
+            };
+            Some(m)
+        } else {
+            None
+        };
+        let events_res = if sections.events {
+            let uid = event_uid(manifest.as_ref());
+            Some(fetch_events_for(k, gw, kind, ns, &ns_args, name, uid.as_deref()).await)
+        } else {
+            None
+        };
+        Ok::<_, Error>((manifest, events_res))
+    };
+
+    let describe_fut = async {
+        if !sections.describe {
+            return None;
         }
-        let mut events_args: Vec<String> =
-            vec!["get".into(), "events".into(), "-o".into(), "json".into()];
-        events_args.extend(ns_args.iter().cloned());
-        events_args.push("--field-selector".into());
-        events_args.push(selector);
-        k.json(events_args).await
+        let d_args = describe_args(kind, &ns_args, name);
+        Some(k.run(d_args).await)
     };
-    let describe = match describe_res {
-        Ok(o) => sanitize_describe(kind, &o.stdout),
-        Err(e) => format!("(describe failed: {e})"),
-    };
-    let events = events_val.map(|v| parse_events(&v)).unwrap_or_default();
-    Ok(json!({
-        "manifest": sanitize_manifest(manifest),
-        "describe": describe,
-        "events": events,
-    }))
+
+    let (me_res, describe_opt) = tokio::join!(manifest_and_events_fut, describe_fut);
+    let (manifest_opt, events_opt) = me_res?;
+
+    let mut out = Map::new();
+    out.insert(
+        "manifest".into(),
+        match manifest_opt.filter(|_| sections.manifest) {
+            Some(m) => sanitize_manifest(m),
+            None => Value::Null,
+        },
+    );
+    match describe_opt {
+        Some(Ok(o)) => {
+            out.insert(
+                "describe".into(),
+                Value::String(sanitize_describe(kind, &o.stdout)),
+            );
+        }
+        Some(Err(e)) => {
+            let msg = e.to_string();
+            out.insert(
+                "describe".into(),
+                Value::String(format!("(describe failed: {msg})")),
+            );
+            out.insert("describe_error".into(), Value::String(msg));
+        }
+        None => {
+            out.insert("describe".into(), Value::String(String::new()));
+        }
+    }
+    match events_opt {
+        Some(Ok(events)) => {
+            out.insert("events".into(), json!(events));
+        }
+        Some(Err(e)) => {
+            out.insert("events".into(), json!([]));
+            out.insert("events_error".into(), Value::String(e.to_string()));
+        }
+        None => {
+            out.insert("events".into(), json!([]));
+        }
+    }
+    out.insert("sections".into(), json!(sections.as_names()));
+    Ok(Value::Object(out))
 }
 
 /// `kubectl describe secret` only prints sizes, but keep the invariant explicit:
@@ -2095,6 +2559,66 @@ mod tests {
         DateTime::parse_from_rfc3339("2026-09-01T12:00:00Z")
             .unwrap()
             .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn events_uid_comes_from_manifest_never_hint() {
+        let manifest = json!({"metadata": {"uid": "uid-own", "name": "n"}});
+        assert_eq!(event_uid(Some(&manifest)).as_deref(), Some("uid-own"));
+        assert_eq!(event_uid(None), None);
+        assert_eq!(event_uid(Some(&json!({"metadata": {}}))), None);
+        assert_eq!(
+            events_selector(Kind::Pods, "p", Some("uid-own")).unwrap(),
+            "involvedObject.uid=uid-own"
+        );
+        // Namespaced + no uid: namespace-scoped name fallback.
+        assert_eq!(
+            events_selector(Kind::Pods, "p", None).unwrap(),
+            "involvedObject.name=p"
+        );
+        // Cluster-scoped + no uid would be a cluster-wide name match: refused.
+        assert!(events_selector(Kind::Nodes, "n", None).is_err());
+        assert!(events_selector(Kind::Nodes, "n", Some("bad uid;")).is_err());
+    }
+
+    #[test]
+    fn page_limit_never_overfetches_past_row_cap() {
+        // 2000 cap, 500/page: the 5th page asks for 0 more -> clamped to 1,
+        // and mid-way pages shrink to exactly what still fits.
+        assert_eq!(next_page_limit(500, 2000, 0), 500);
+        assert_eq!(next_page_limit(500, 2000, 1800), 200);
+        assert_eq!(next_page_limit(500, 2000, 1999), 1);
+        assert_eq!(next_page_limit(500, 2000, 2000), 1);
+        assert_eq!(next_page_limit(500, 300, 0), 300);
+    }
+
+    #[test]
+    fn metrics_cache_hit_does_not_refresh_timestamp() {
+        let key = "test-metrics-cache-hit\u{1f}ns";
+        let sample = vec![PodMetrics {
+            name: "p".into(),
+            namespace: "ns".into(),
+            cpu_millicores: 1,
+            mem_bytes: 1,
+            containers: vec![],
+        }];
+        let old = Instant::now()
+            .checked_sub(Duration::from_secs(40))
+            .expect("monotonic clock far enough from boot");
+        pod_metrics_cache().lock().unwrap().insert(
+            key.to_string(),
+            CachedPodMetrics {
+                at: old,
+                pods: sample.clone(),
+            },
+        );
+        remember_pod_metrics(key, &sample, true);
+        let at = pod_metrics_cache().lock().unwrap().get(key).unwrap().at;
+        assert_eq!(at, old, "cache hit must not re-stamp the entry");
+        assert!(get_cached_pod_metrics(key, POD_METRICS_CACHE_TTL).is_none());
+        remember_pod_metrics(key, &sample, false);
+        assert!(get_cached_pod_metrics(key, POD_METRICS_CACHE_TTL).is_some());
+        pod_metrics_cache().lock().unwrap().remove(key);
     }
 
     #[test]

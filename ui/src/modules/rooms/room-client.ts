@@ -25,15 +25,35 @@ export async function joinRoom(origin: string, roomId: string, invite: string, n
 }
 /** A request to the room host authenticated ONLY by the room capability
  *  (header, never the URL) — owner auth is never read or sent. */
-export async function roomFetch(origin: string, credential: RoomCredential, path: string, init: RequestInit = {}): Promise<Response> {
+export async function roomFetch(
+  origin: string,
+  credential: RoomCredential,
+  path: string,
+  init: RequestInit & { timeoutMs?: number } = {},
+): Promise<Response> {
+  const { timeoutMs = 15_000, signal: callerSignal, ...rest } = init;
+  const controller = new AbortController();
+  let timedOut = false;
+  const onCallerAbort = () => controller.abort(callerSignal?.reason);
+  if (callerSignal?.aborted) controller.abort(callerSignal.reason);
+  callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+  const timer = timeoutMs > 0 ? setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs) : null;
   let response: Response;
   try {
     response = await fetch(new URL(`/api/v1${path}`, origin), {
-      ...init, credentials: 'omit', referrerPolicy: 'no-referrer',
-      headers: {...(init.headers as Record<string, string> | undefined), 'x-otto-room-token': credential.token},
+      ...rest,
+      signal: controller.signal,
+      credentials: 'omit',
+      referrerPolicy: 'no-referrer',
+      headers: {...(rest.headers as Record<string, string> | undefined), 'x-otto-room-token': credential.token},
     });
-  } catch {
+  } catch (e) {
+    if (callerSignal?.aborted) throw e;
+    if (timedOut) throw new Error('The host took too long to respond. Try again.');
     throw new Error(JOIN_UNREACHABLE);
+  } finally {
+    if (timer) clearTimeout(timer);
+    callerSignal?.removeEventListener('abort', onCallerAbort);
   }
   if (!response.ok) {
     const problem = await response.json().catch(() => ({})) as {message?: string};
@@ -48,8 +68,15 @@ export async function pasteRoomImage(origin: string, credential: RoomCredential,
   });
 }
 /** The shared session's conversation page (same shape as the owner's `GET …/transcript`). */
-export async function fetchRoomTranscript(origin: string, credential: RoomCredential, limit = 80): Promise<Transcript> {
-  const r = await roomFetch(origin, credential, `/room-transcript/${encodeURIComponent(credential.room_id)}?limit=${limit}`);
+export async function fetchRoomTranscript(
+  origin: string,
+  credential: RoomCredential,
+  opts: number | { limit?: number; before?: string; signal?: AbortSignal } = 80,
+): Promise<Transcript> {
+  const { limit = 80, before, signal } = typeof opts === 'number' ? { limit: opts } : opts;
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (before) params.set('before', before);
+  const r = await roomFetch(origin, credential, `/room-transcript/${encodeURIComponent(credential.room_id)}?${params.toString()}`, { signal });
   return await r.json() as Transcript;
 }
 /** A transcript image as a revocable blob URL. */

@@ -101,11 +101,25 @@ function tzOffset(at: number, tz: string): number {
   return Date.UTC(p.year, p.month - 1, p.day, p.hour % 24, p.minute, p.second) - at;
 }
 
-/** The instant of a wall-clock time in `tz`. */
+/** The instant of a wall-clock time in `tz`, by the daemon's rule
+ *  (otto-core cadence.rs resolve_local): an ambiguous fall-back time takes the
+ *  earlier instant; one in a spring-forward gap, the moment the clock jumps. */
 function wallToInstant(y: number, mo: number, d: number, h: number, mi: number, tz: string): number {
   const guess = Date.UTC(y, mo, d, h, mi);
-  const first = guess - tzOffset(guess, tz);
-  return guess - tzOffset(first, tz);
+  // The offsets either side of any transition that day.
+  const offs = [tzOffset(guess - 86_400_000, tz), tzOffset(guess + 86_400_000, tz)];
+  const valid = offs.map((o) => guess - o).filter((t) => tzOffset(t, tz) === guess - t);
+  if (valid.length > 0) return Math.min(...valid);
+  // In the gap: binary-search the jump (transitions fall on whole minutes).
+  let lo = Math.min(guess - offs[0], guess - offs[1]);
+  let hi = Math.max(guess - offs[0], guess - offs[1]);
+  const after = tzOffset(hi, tz);
+  while (hi - lo > 60_000) {
+    const mid = lo + Math.floor((hi - lo) / 120_000) * 60_000;
+    if (tzOffset(mid, tz) === after) hi = mid;
+    else lo = mid;
+  }
+  return hi;
 }
 
 /** Parse a `datetime-local` value (`YYYY-MM-DDTHH:MM`) in `tz` into a Date, or null. */

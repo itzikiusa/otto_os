@@ -171,6 +171,8 @@ pub struct ExportSink<W: Write> {
     /// Reusable per-row formatting buffer so streaming exports allocate zero
     /// per-cell Strings or `serde_json::Map`s per row.
     scratch: Vec<u8>,
+    masked: bool,
+    masked_row: Vec<Value>,
     counts: ExportCounts,
     /// JSON-array state: whether the opening `[` has been written and whether a
     /// row has already been written (so the next needs a leading comma).
@@ -186,10 +188,18 @@ impl<W: Write> ExportSink<W> {
             columns: Vec::new(),
             json_keys: Vec::new(),
             scratch: Vec::with_capacity(1024),
+            masked: false,
+            masked_row: Vec::new(),
             counts: ExportCounts::default(),
             json_started: false,
             json_any: false,
         }
+    }
+
+    /// Enable server-side PII masking (`otto_core::redact`) on every exported cell.
+    pub fn with_masked(mut self, masked: bool) -> Self {
+        self.masked = masked;
+        self
     }
 
     /// Record the column names and emit the textual header for the `*_with_names`
@@ -231,6 +241,14 @@ impl<W: Write> ExportSink<W> {
     /// Write one result row. `row` cells align positionally with the columns
     /// passed to `write_header`.
     pub fn write_row(&mut self, row: &[Value]) -> std::io::Result<()> {
+        let row: &[Value] = if self.masked {
+            self.masked_row.clear();
+            self.masked_row
+                .extend(row.iter().map(|v| otto_core::redact::redact_json(v).value));
+            &self.masked_row
+        } else {
+            row
+        };
         match self.format {
             ExportFormat::Csv
             | ExportFormat::CsvWithNames
@@ -450,9 +468,24 @@ pub enum ExportWriter {
         buf: Vec<u8>,
         tx: mpsc::Sender<Vec<u8>>,
     },
+    Masked(Box<ExportWriter>),
 }
 
 impl ExportWriter {
+    /// Wrap this writer so [`ExportSink::for_writer`] applies server-side PII
+    /// masking on every written row.
+    pub fn with_masked(self, masked: bool) -> Self {
+        if masked && !self.is_masked() {
+            Self::Masked(Box::new(self))
+        } else {
+            self
+        }
+    }
+
+    pub fn is_masked(&self) -> bool {
+        matches!(self, Self::Masked(_))
+    }
+
     /// A paced writer plus the receiving end of its bounded chunk channel.
     /// Dropping the writer (the driver returned) ends the receiver's stream; a
     /// dropped receiver (consumer gone) fails the next hand-off as `BrokenPipe`.
@@ -469,25 +502,35 @@ impl ExportWriter {
 
     /// Hand the filled chunk to the consumer, waiting while the channel is
     /// full. A no-op below [`EXPORT_CHUNK_BYTES`] and for `Direct`.
-    pub async fn pace(&mut self) -> std::io::Result<()> {
-        match self {
-            Self::Channel { buf, tx } if buf.len() >= EXPORT_CHUNK_BYTES => {
-                let chunk = std::mem::replace(buf, Vec::with_capacity(EXPORT_CHUNK_BYTES));
-                tx.send(chunk).await.map_err(|_| closed())
+    pub fn pace<'a>(
+        &'a mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            match self {
+                Self::Channel { buf, tx } if buf.len() >= EXPORT_CHUNK_BYTES => {
+                    let chunk = std::mem::replace(buf, Vec::with_capacity(EXPORT_CHUNK_BYTES));
+                    tx.send(chunk).await.map_err(|_| closed())
+                }
+                Self::Masked(inner) => inner.pace().await,
+                _ => Ok(()),
             }
-            _ => Ok(()),
-        }
+        })
     }
 
     /// Hand over whatever is left (the last, short chunk) / flush `Direct`.
-    pub async fn close(&mut self) -> std::io::Result<()> {
-        match self {
-            Self::Channel { buf, tx } if !buf.is_empty() => {
-                tx.send(std::mem::take(buf)).await.map_err(|_| closed())
+    pub fn close<'a>(
+        &'a mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            match self {
+                Self::Channel { buf, tx } if !buf.is_empty() => {
+                    tx.send(std::mem::take(buf)).await.map_err(|_| closed())
+                }
+                Self::Channel { .. } => Ok(()),
+                Self::Direct(w) => w.flush(),
+                Self::Masked(inner) => inner.close().await,
             }
-            Self::Channel { .. } => Ok(()),
-            Self::Direct(w) => w.flush(),
-        }
+        })
     }
 }
 
@@ -509,6 +552,7 @@ impl Write for ExportWriter {
                 buf.extend_from_slice(bytes);
                 Ok(bytes.len())
             }
+            Self::Masked(inner) => inner.write(bytes),
         }
     }
     /// `Channel`: bytes leave through [`ExportWriter::pace`] / `close` only.
@@ -516,11 +560,18 @@ impl Write for ExportWriter {
         match self {
             Self::Direct(w) => w.flush(),
             Self::Channel { .. } => Ok(()),
+            Self::Masked(inner) => inner.flush(),
         }
     }
 }
 
 impl ExportSink<ExportWriter> {
+    /// Construct a sink inheriting any masking flag from `w`.
+    pub fn for_writer(w: ExportWriter, format: ExportFormat) -> Self {
+        let masked = w.is_masked();
+        Self::new(w, format).with_masked(masked)
+    }
+
     /// Await the consumer when a chunk is ready — call after each row / raw
     /// block, so the driver's read loop runs at the consumer's pace.
     pub async fn pace(&mut self) -> std::io::Result<()> {
@@ -772,7 +823,16 @@ pub fn write_buffered_result_to<W: Write>(
     format: ExportFormat,
     result: &crate::types::QueryResult,
 ) -> std::io::Result<ExportCounts> {
-    let mut sink = ExportSink::new(w, format);
+    write_buffered_result_to_masked(w, format, result, false)
+}
+
+pub fn write_buffered_result_to_masked<W: Write>(
+    w: W,
+    format: ExportFormat,
+    result: &crate::types::QueryResult,
+    masked: bool,
+) -> std::io::Result<ExportCounts> {
+    let mut sink = ExportSink::new(w, format).with_masked(masked);
     sink.write_header(&result.columns)?;
     for row in &result.rows {
         sink.write_row(row)?;

@@ -56,27 +56,41 @@ fn split_source(body: &str) -> (String, String) {
     ("notes".into(), body.to_string())
 }
 
-/// Every memory item in the file, in file order.
-pub fn parse_items(md: &str) -> Vec<MemoryItem> {
-    let mut section = String::new();
+/// A bounded inspector page. Keep the original line and text for edits; the
+/// one-file input limit bounds even a single unusually long item.
+pub fn page_items(md: &str, from_line: usize) -> (Vec<MemoryItem>, Option<usize>) {
+    const MAX_ITEMS: usize = 256;
+    const MAX_PAGE_BYTES: usize = 256 * 1024;
+    const MAX_SECTION_BYTES: usize = 256;
+    let mut section = "";
+    let mut size: usize = 0;
     let mut out = Vec::new();
     for (i, line) in md.lines().enumerate() {
         if let Some(h) = line.strip_prefix('#') {
-            section = h.trim_start_matches('#').trim().to_string();
+            let heading = h.trim_start_matches('#').trim();
+            section = &heading[..heading.floor_char_boundary(MAX_SECTION_BYTES)];
+            continue;
+        }
+        if i < from_line {
             continue;
         }
         if let Some(body) = bullet_body(line) {
+            let item_size = line.len() + body.len() + section.len();
+            if !out.is_empty() && (out.len() == MAX_ITEMS || size + item_size > MAX_PAGE_BYTES) {
+                return (out, Some(i));
+            }
             let (source, text) = split_source(body);
             out.push(MemoryItem {
                 line: i,
                 text,
                 source,
-                section: section.clone(),
+                section: section.to_string(),
                 raw: line.to_string(),
             });
+            size += item_size;
         }
     }
-    out
+    (out, None)
 }
 
 /// Replace (`Some`) or forget (`None`) the item at `line`, which must still be
@@ -144,7 +158,7 @@ mod tests {
 
     #[test]
     fn parses_items_with_sources_and_sections() {
-        let items = parse_items(DOC);
+        let items = page_items(DOC, 0).0;
         assert_eq!(items.len(), 4);
         assert_eq!(items[0].source, "slack");
         assert_eq!(items[0].text, "Dana owns billing");
@@ -157,13 +171,29 @@ mod tests {
     }
 
     #[test]
+    fn large_shared_headings_and_short_items_are_bounded() {
+        let doc = format!(
+            "# {}\n{}- final\n",
+            "é".repeat(100_000),
+            "- x\n".repeat(1000)
+        );
+        let (first, next) = page_items(&doc, 0);
+        assert_eq!(first.len(), 256);
+        assert!(first.iter().all(|item| item.section.len() <= 256));
+        let line = next.unwrap();
+        let (second, _) = page_items(&doc, line);
+        assert_eq!(second[0].line, line);
+        assert!(second[0].line > first.last().unwrap().line);
+    }
+
+    #[test]
     fn forget_and_edit_are_content_checked() {
-        let items = parse_items(DOC);
+        let items = page_items(DOC, 0).0;
         let dana = &items[0];
         let forgotten = edit_item(DOC, dana.line, &dana.raw, None).unwrap();
         assert!(!forgotten.contains("Dana"));
         assert!(forgotten.ends_with('\n'));
-        assert_eq!(parse_items(&forgotten).len(), 3);
+        assert_eq!(page_items(&forgotten, 0).0.len(), 3);
         // Edit keeps the source tag.
         let edited = edit_item(DOC, dana.line, &dana.raw, Some("Dana owns payments")).unwrap();
         assert!(edited.contains("- [slack] Dana owns payments"));

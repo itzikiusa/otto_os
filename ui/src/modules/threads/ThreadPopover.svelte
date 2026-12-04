@@ -7,6 +7,7 @@
   import { onMount, tick, type Snippet } from 'svelte';
   import { placeAnchored } from '../../lib/anchorPlace';
   import { backCloses } from '../../lib/backCloses';
+  import { ui } from '../../lib/stores/ui.svelte';
 
   interface Props {
     anchor: HTMLElement;
@@ -24,6 +25,7 @@
   }
   onMount(() => backCloses(() => onclose())); // a phone's Back closes it
   onMount(() => {
+    ui.pushModal();
     void tick().then(() => {
       place();
       panel?.focus();
@@ -36,6 +38,7 @@
     window.addEventListener('pointerdown', onDown, true);
     window.addEventListener('resize', place);
     return () => {
+      ui.popModal();
       window.removeEventListener('pointerdown', onDown, true);
       window.removeEventListener('resize', place);
     };
@@ -45,6 +48,18 @@
     return { destroy: () => node.remove() };
   }
   function onKey(e: KeyboardEvent): void {
+    if (e.key === 'Tab' && panel) {
+      const items = [...panel.querySelectorAll<HTMLElement>('a[href], button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])')];
+      if (items.length > 0) {
+        const first = items[0], last = items[items.length - 1];
+        const cur = document.activeElement as HTMLElement | null;
+        if (e.shiftKey ? (cur === first || cur === panel || !panel.contains(cur)) : (cur === last || !panel.contains(cur))) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+        }
+      }
+      return;
+    }
     if (e.key !== 'Escape') return;
     e.preventDefault();
     e.stopPropagation();

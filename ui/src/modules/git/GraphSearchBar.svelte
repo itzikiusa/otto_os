@@ -35,15 +35,25 @@
   /** Keyboard-highlighted result SHA (↑/↓ navigation). */
   let activeSha = $state<string | null>(null);
   let listOpen = $state(false);
+  const listId = $props.id();
   let rootEl = $state<HTMLDivElement | null>(null);
   let listEl = $state<HTMLUListElement | null>(null);
   /** Result-list height cap: the room under the bar in the window (not a fixed
-   *  50vh), re-measured each time the list opens. */
+   *  50vh), re-measured when open or resized. */
   let listMaxH = $state(320);
+  function measureListMaxH(): void {
+    if (!rootEl) return;
+    listMaxH = Math.max(120, Math.min(480, window.innerHeight - rootEl.getBoundingClientRect().bottom - 12));
+  }
   $effect(() => {
     if (!listOpen || !rootEl) return;
-    listMaxH = Math.max(160, Math.min(480, window.innerHeight - rootEl.getBoundingClientRect().bottom - 12));
+    void results.length;
+    void searching;
+    measureListMaxH();
+    window.addEventListener('resize', measureListMaxH);
+    return () => window.removeEventListener('resize', measureListMaxH);
   });
+  const activeIndex = $derived(activeSha ? results.findIndex((c) => c.sha === activeSha) : -1);
   let inputEl: HTMLInputElement | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let inflight: AbortController | null = null;
@@ -219,6 +229,11 @@
         oninput={schedule}
         onkeydown={onInputKeydown}
         onfocus={() => (listOpen = results.length > 0)}
+        role="combobox"
+        aria-autocomplete="list"
+        aria-expanded={listOpen && results.length > 0}
+        aria-controls={listId}
+        aria-activedescendant={listOpen && activeIndex >= 0 ? `${listId}-opt-${activeIndex}` : undefined}
         placeholder={byAuthor ? 'Search commits by author — ⌘F' : 'Search commit messages — ⌘F'}
         aria-label={byAuthor ? 'Search commits by author' : 'Search commit messages'}
         spellcheck="false"
@@ -260,10 +275,10 @@
   {#if listOpen && results.length > 0}
     <!-- Anchored to the input (not free coordinates) and height-capped, so a
          200-row result set stays scrollable inside the viewport. -->
-    <ul class="gsb-results" class:stale={!queryComplete} bind:this={listEl} style="max-height:{listMaxH}px" role="listbox" aria-label="Matching commits">
-      {#each results as c (c.sha)}
+    <ul id={listId} class="gsb-results" class:stale={!queryComplete} bind:this={listEl} style="max-height:{listMaxH}px" role="listbox" aria-label="Matching commits">
+      {#each results as c, i (c.sha)}
         {@const isActive = activeSha === c.sha}
-        <li role="option" aria-selected={isActive}>
+        <li id={`${listId}-opt-${i}`} role="option" aria-selected={isActive}>
           <button
             type="button"
             class="gsb-result"

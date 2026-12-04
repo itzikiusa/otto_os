@@ -60,15 +60,60 @@ export function prettyJson(text: string): string {
   }
 }
 
-/** Parse the `?prefix=` deep-link tail out of the router's (already decoded)
- *  bucket segment: `"my-bucket?prefix=logs/2024/"` → `["my-bucket", "logs/2024/"]`. */
-export function splitBucketSegment(seg: string | undefined): [string, string] {
+/** Build the S3 object-browser route, placing the prefix in its own encoded
+ *  segment so `&`, `?`, `=` and `/` inside folder names never collide with
+ *  query delimiters after router segment decoding. */
+export function s3Route(accountId: string, bucket: string, prefix = ''): string {
+  if (!bucket) return `aws/${encodeURIComponent(accountId)}/s3`;
+  const base = `aws/${encodeURIComponent(accountId)}/s3/${encodeURIComponent(bucket)}`;
+  return prefix ? `${base}/${encodeURIComponent(prefix)}` : base;
+}
+
+function safeDecodeSeg(seg: string): string {
+  try {
+    return decodeURIComponent(seg);
+  } catch {
+    return seg;
+  }
+}
+
+/** Parse the `?prefix=` deep-link tail out of a legacy bucket segment.
+ *  When `rawHash` is supplied (the undecoded `window.location.hash`), query
+ *  delimiters are split BEFORE decoding so legacy links containing `%26` (`&`)
+ *  still resolve to the exact prefix. */
+export function splitBucketSegment(seg: string | undefined, rawHash?: string): [string, string] {
+  if (rawHash) {
+    const rawParts = rawHash.replace(/^#\/?/, '').split('/');
+    if (rawParts[0] === 'aws' && rawParts[2] === 's3') {
+      if (rawParts.length >= 5 && rawParts[4] !== '') {
+        return [safeDecodeSeg(rawParts[3] ?? ''), safeDecodeSeg(rawParts[4])];
+      }
+      const rawSeg = rawParts[3] ?? '';
+      const rq = rawSeg.indexOf('?');
+      if (rq >= 0) {
+        const b = safeDecodeSeg(rawSeg.slice(0, rq));
+        const params = new URLSearchParams(rawSeg.slice(rq + 1));
+        return [b, params.get('prefix') ?? ''];
+      }
+    }
+  }
   if (!seg) return ['', ''];
   const q = seg.indexOf('?');
   if (q < 0) return [seg, ''];
   const bucket = seg.slice(0, q);
-  const m = /(?:^|&)prefix=([^&]*)/.exec(seg.slice(q + 1));
+  const query = seg.slice(q + 1);
+  // `prefix` is the sole query param on legacy S3 routes; if already decoded
+  // without `rawHash`, keep any embedded `&` that isn't another param.
+  if (query.startsWith('prefix=')) return [bucket, query.slice('prefix='.length)];
+  const m = /(?:^|&)prefix=([^&]*)/.exec(query);
   return [bucket, m ? m[1] : ''];
+}
+
+/** Resolve `[bucket, prefix]` from router segments, preferring the dedicated
+ *  prefix segment (`parts[4]`) and falling back to legacy `?prefix=` links. */
+export function parseS3Route(parts: readonly string[], rawHash?: string): [string, string] {
+  if (parts[4]) return [parts[3] ?? '', parts[4]];
+  return splitBucketSegment(parts[3], rawHash);
 }
 
 /** A daemon/CLI error made readable for an inline error state: drops the

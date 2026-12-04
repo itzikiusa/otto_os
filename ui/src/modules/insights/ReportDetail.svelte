@@ -47,7 +47,7 @@
   import type { InsightReport } from '../../lib/api/types';
   import { insightsApi } from '../../lib/api/insights';
   import { openExternal } from '../../lib/external';
-  import { reportLinkBridge } from './reportFrame';
+  import { reportLinkBridge, withLinkBridge } from './reportFrame';
   import { renderMarkdownGfm } from '../../lib/md';
   import { rel } from '../../lib/stores/now.svelte';
   import Icon from '../../lib/components/Icon.svelte';
@@ -72,6 +72,7 @@
     summaryError?: string | null;
     /** The summary read (Retry) is under way. */
     summaryLoading?: boolean;
+    summaryReady?: boolean;
     onretrysummary?: () => void;
     kpis: Kpi[];
     /** Label of the report the deltas compare against ("Tue 22 Sep"), if any. */
@@ -83,7 +84,7 @@
     onexportmd: () => void;
     ondownloadhtml: () => void;
   }
-  let { report, parsed, markdown, summaryError = null, summaryLoading = false, onretrysummary, kpis, compareLabel, ledger, mode, onmode, onopenwindow, onexportmd, ondownloadhtml }: Props =
+  let { report, parsed, markdown, summaryError = null, summaryLoading = false, summaryReady = true, onretrysummary, kpis, compareLabel, ledger, mode, onmode, onopenwindow, onexportmd, ondownloadhtml }: Props =
     $props();
 
   const hasHtml = $derived(!!report.html_path);
@@ -93,14 +94,6 @@
   // The report runs sandboxed WITHOUT popups: a link click is posted to us
   // (`otto-insights-open`) and opened in the system browser, so the report can
   // never spawn an unsandboxed window of its own.
-  const LINK_BRIDGE =
-    "<script>document.addEventListener('click',function(e){var a=e.target&&e.target.closest&&e.target.closest('a[href]');" +
-    "if(!a)return;var h=a.href;if(!/^https?:/i.test(h))return;e.preventDefault();" +
-    "parent.postMessage({type:'otto-insights-open',url:h},'*');},true);<\/script>";
-  function withLinkBridge(doc: string): string {
-    const i = doc.toLowerCase().lastIndexOf('</body>');
-    return i >= 0 ? doc.slice(0, i) + LINK_BRIDGE + doc.slice(i) : doc + LINK_BRIDGE;
-  }
   let frameEl = $state<HTMLIFrameElement | null>(null);
   // The report's JS is agent-written (possibly prompt-injected): it may post
   // `otto-insights-open` itself, without a click. The bridge (reportFrame.ts)
@@ -115,6 +108,7 @@
    *  the same period invalidates the cached HTML (Codex UX #143). */
   const htmlKey = $derived(report.html_path ? `${report.html_path}|${report.created_at ?? ''}` : null);
   let html = $state<string | null>(null);
+  const bridgedHtml = $derived(html ? withLinkBridge(html) : '');
   let htmlFor = $state<string | null>(null);
   let htmlError = $state<string | null>(null);
   let htmlLoading = $state(false);
@@ -248,6 +242,7 @@
   // Spoken at the state edge through the shell's always-mounted announcer: a
   // live region inserted together with its text is not read (WebKit/VoiceOver).
   $effect(() => { if (htmlError) announce(`Couldn’t load the HTML report. ${htmlError}`, { assertive: true }); });
+  const canExportMd = $derived(summaryReady && !summaryError && !summaryLoading && markdown.trim().length > 0);
 </script>
 
 <article class="report" data-testid="insight-report">
@@ -271,8 +266,8 @@
       </div>
       <!-- Rare actions in ⋯: the view switch and the report share the meta row. -->
       <button class="icon-btn" aria-haspopup="menu" aria-label="More report actions" title="More report actions" onclick={(e) => ctxMenu.showAt(e.currentTarget, [
-        { label: 'Copy Markdown', icon: 'copy', action: () => void copyWithToast(markdown, 'summary markdown') },
-        { label: 'Export .md', icon: 'download', action: onexportmd },
+        { label: 'Copy Markdown', icon: 'copy', disabled: !canExportMd, action: () => void copyWithToast(markdown, 'summary markdown') },
+        { label: 'Export .md', icon: 'download', disabled: !canExportMd, action: onexportmd },
         ...(hasHtml ? [{ label: 'Download HTML report', icon: 'file' as const, action: ondownloadhtml }, { label: 'Open in new window', icon: 'external' as const, action: onopenwindow }] : []),
       ], { align: 'end' })}><Icon name="more" size={14} /></button>
     </div>
@@ -303,13 +298,20 @@
           bind:this={frameEl}
           class="r-frame"
           sandbox="allow-scripts"
-          srcdoc={withLinkBridge(html)}
+          srcdoc={bridgedHtml}
           title="Insight report {periodText}"
         ></iframe>
       {/if}
     </div>
   {:else if effectiveMode === 'markdown'}
-    <pre class="r-source" dir="ltr" data-testid="report-markdown">{markdown}</pre>
+    <div class="r-scroll">
+      {#if summaryError || summaryLoading}
+        <LoadState what="this report’s summary" variant="compact" error={summaryError} loading={summaryLoading} empty={!markdown.trim()} onretry={onretrysummary} />
+      {/if}
+      {#if markdown.trim()}
+        <pre class="r-source" dir="ltr" data-testid="report-markdown">{markdown}</pre>
+      {/if}
+    </div>
   {:else}
     <div class="r-scroll">
       {#if summaryError}

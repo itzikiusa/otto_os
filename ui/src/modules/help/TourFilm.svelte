@@ -36,10 +36,12 @@
     film: FilmManifest | null;
     /** Guide ids that exist (a chapter links to its guide only when it does). */
     guideIds: Set<string>;
-    /** Open a guide (from a chapter's "Read the guide"). */
-    onopenguide: (id: string) => void;
+    /** Open a guide (from a chapter's "Read the guide"), carrying the chapter id. */
+    onopenguide: (id: string, chapterId?: string) => void;
+    /** Pause playback while hidden (e.g. mobile rail filter active). */
+    paused?: boolean;
   }
-  let { film, guideIds, onopenguide }: Props = $props();
+  let { film, guideIds, onopenguide, paused = false }: Props = $props();
 
   const customBase: string | undefined =
     import.meta.env.VITE_WALKTHROUGHS_V2_BASE?.trim() || import.meta.env.VITE_WALKTHROUGHS_BASE?.trim() || undefined;
@@ -60,8 +62,17 @@
   let currentTime = $state(0);
   let mediaDuration = $state(0);
   let captionsOn = $state(true);
+  let captionsState = $state<'loading' | 'ready' | 'failed'>('loading');
+  let captionsReloadNonce = $state(0);
+  let playBlocked = $state(false);
   let pendingSeek: number | null = null;
   let resolveNonce = 0;
+
+  $effect(() => {
+    if (paused && videoEl && !videoEl.paused) {
+      videoEl.pause();
+    }
+  });
 
   const duration = $derived(mediaDuration || film?.duration || 0);
   const chapters = $derived(film?.chapters ?? []);
@@ -71,15 +82,25 @@
   const loadBundledVtt = $derived(film?.captions ? BUNDLED_CAPTIONS[film.captions] : undefined);
   let bundledVtt = $state<string | undefined>(undefined);
   $effect(() => {
+    void captionsReloadNonce;
     bundledVtt = undefined;
     const load = loadBundledVtt;
-    if (!load) return;
+    if (!load) {
+      captionsState = film?.captions && !isGithub ? 'loading' : 'ready';
+      return;
+    }
+    captionsState = 'loading';
     let live = true;
     void load().then(
       (raw) => {
-        if (live) bundledVtt = raw;
+        if (live) {
+          bundledVtt = raw;
+          captionsState = 'ready';
+        }
       },
-      () => {}, // no captions is the fallback
+      () => {
+        if (live) captionsState = 'failed';
+      },
     );
     return () => {
       live = false;
@@ -97,15 +118,24 @@
     }
     return isGithub ? null : assetUrl(film.captions);
   });
+  function retryCaptions(): void {
+    captionsReloadNonce++;
+  }
   // A remote track needs a CORS-mode media request (never for GitHub, see above).
   const corsMode = $derived(!!captionsSrc && !loadBundledVtt ? 'anonymous' : undefined);
   onDestroy(() => {
     if (captionsBlob) URL.revokeObjectURL(captionsBlob);
   });
 
+  const resolvedUrlCache = new Map<string, string>();
   async function resolve(): Promise<void> {
     if (!film) return;
     const raw = assetUrl(film.file);
+    const cached = resolvedUrlCache.get(raw);
+    if (cached) {
+      src = cached;
+      return;
+    }
     const nonce = ++resolveNonce;
     let url = raw;
     if (isGithub) {
@@ -115,6 +145,7 @@
         url = raw;
       }
     }
+    resolvedUrlCache.set(raw, url);
     if (nonce === resolveNonce) src = url;
   }
 
@@ -127,8 +158,10 @@
 
   function retry(): void {
     // The signed URL expires (~1h) — re-resolve rather than re-hit a dead one.
+    if (film) resolvedUrlCache.delete(assetUrl(film.file));
     status = 'loading';
     src = null;
+    playBlocked = false;
     void resolve();
   }
 
@@ -156,6 +189,15 @@
     applyCaptions();
   }
 
+  function startPlayback(): void {
+    if (!videoEl) return;
+    playBlocked = false;
+    void videoEl.play().catch((err) => {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      playBlocked = true;
+    });
+  }
+
   function onMetadata(): void {
     status = 'ready';
     mediaDuration = Number.isFinite(videoEl?.duration) ? (videoEl?.duration ?? 0) : 0;
@@ -164,7 +206,7 @@
       videoEl.currentTime = pendingSeek;
       pendingSeek = null;
       revealPlayer();
-      void videoEl.play().catch(() => {});
+      startPlayback();
     }
   }
 
@@ -173,6 +215,7 @@
   export function playAt(seconds: number): void {
     revealPlayer();
     currentTime = seconds;
+    playBlocked = false;
     if (status === 'failed') {
       pendingSeek = seconds;
       retry();
@@ -180,7 +223,7 @@
     }
     if (videoEl && videoEl.readyState >= 1) {
       videoEl.currentTime = seconds;
-      void videoEl.play().catch(() => {});
+      startPlayback();
     } else {
       pendingSeek = seconds;
     }
@@ -233,11 +276,20 @@
           src={src ?? undefined}
           onloadedmetadata={onMetadata}
           oncanplay={() => (status = 'ready')}
+          onplay={() => (playBlocked = false)}
           ontimeupdate={() => (currentTime = videoEl?.currentTime ?? 0)}
           onerror={() => (status = 'failed')}
           data-testid="tour-film-video"
         >
-          <track kind="captions" srclang="en" label="English" src={captionsSrc ?? undefined} default={!!captionsSrc} />
+          <track
+            kind="captions"
+            srclang="en"
+            label="English"
+            src={captionsSrc ?? undefined}
+            default={!!captionsSrc}
+            onload={() => (captionsState = 'ready')}
+            onerror={() => (captionsState = 'failed')}
+          />
         </video>
         {#if status === 'loading'}
           <div class="film-loading" role="img" aria-label="Loading the tour"><span class="spinner" style:--spinner-size="24px" aria-hidden="true"></span></div>
@@ -250,7 +302,14 @@
         <strong>Tour of Otto</strong>
         {#if duration}<span class="dim">{timeLabel(duration)}{chapters.length ? ` · ${chapters.length} chapters` : ''}</span>{/if}
       </div>
-      {#if captionsSrc && status !== 'failed'}
+      {#if playBlocked}
+        <button class="btn small primary" onclick={startPlayback}>
+          <Icon name="play" size={12} /> Play from {timeLabel(currentTime)}
+        </button>
+      {/if}
+      {#if captionsState === 'failed'}
+        <LoadState what="captions" variant="compact" error="Captions unavailable" empty={false} onretry={retryCaptions} />
+      {:else if captionsSrc && status !== 'failed'}
         <button
           class="btn small ghost cc"
           aria-pressed={captionsOn}
@@ -294,7 +353,7 @@
               <span class="chapter-title">{c.title}</span>
             </button>
             {#if guideIds.has(c.section)}
-              <button class="chapter-guide" onclick={() => onopenguide(c.section)}>Read the guide</button>
+              <button class="chapter-guide" onclick={() => onopenguide(c.section, c.id)}>Read the guide</button>
             {/if}
           </li>
         {/each}

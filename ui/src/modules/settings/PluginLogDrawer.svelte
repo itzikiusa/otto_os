@@ -1,11 +1,13 @@
 <script lang="ts">
   // Collapsible live log tail drawer for a managed runtime plugin helper (E-20).
   // Reads GET /api/v1/plugins/{slug}/logs?limit=200 (root only).
+  import { onDestroy } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { api } from '../../lib/api/client';
   import { copyWithToast } from '../../lib/clipboard';
   import { loadErrorText } from '../../lib/loadError';
+  import { pollWhileVisible, type Poller } from '../../lib/poll';
 
   export interface PluginLogLine {
     ts: string;
@@ -30,24 +32,45 @@
   let error = $state<string | null>(null);
   let lines = $state<PluginLogLine[]>([]);
   let streamFilter = $state<'all' | 'stderr' | 'stdout'>('all');
+  let liveTail = $state(false);
+  let lastReadAt = $state<number | null>(null);
+  let poller: Poller | null = null;
   let seq = 0;
 
-  async function fetchLogs(): Promise<void> {
+  async function fetchLogs(signal?: AbortSignal): Promise<boolean> {
     const mySeq = ++seq;
     const s = slug;
     loading = true;
     error = null;
     try {
-      const resp = await api.get<PluginLogsResp>(`/plugins/${encodeURIComponent(s)}/logs?limit=200`);
-      if (mySeq !== seq || s !== slug) return;
+      const resp = await api.get<PluginLogsResp>(`/plugins/${encodeURIComponent(s)}/logs?limit=200`, signal);
+      if (mySeq !== seq || s !== slug || signal?.aborted) return false;
       lines = resp.lines ?? [];
+      lastReadAt = Date.now();
+      return true;
     } catch (e) {
-      if (mySeq !== seq || s !== slug) return;
+      if (mySeq !== seq || s !== slug || signal?.aborted) return false;
       error = loadErrorText(e);
+      return false;
     } finally {
       if (mySeq === seq && s === slug) loading = false;
     }
   }
+
+  $effect(() => {
+    if (!open || !liveTail) {
+      poller?.stop();
+      poller = null;
+      return;
+    }
+    const p = pollWhileVisible((signal) => fetchLogs(signal), { ms: 4000, immediate: false });
+    poller = p;
+    return () => {
+      p.stop();
+      if (poller === p) poller = null;
+    };
+  });
+  onDestroy(() => poller?.stop());
 
   function toggle(): void {
     open = !open;
@@ -77,6 +100,13 @@
           <button type="button" class:active={streamFilter === 'stdout'} aria-pressed={streamFilter === 'stdout'} onclick={() => (streamFilter = 'stdout')}>stdout</button>
         </div>
         <span class="grow"></span>
+        {#if lastReadAt}
+          <span class="plog-snap">{liveTail ? 'Live' : `Snapshot ${new Date(lastReadAt).toLocaleTimeString()}`}</span>
+        {/if}
+        <label class="checkbox-row plog-live">
+          <input type="checkbox" bind:checked={liveTail} />
+          Live
+        </label>
         <button type="button" class="btn small ghost" disabled={shown.length === 0} onclick={copyLogs}>
           <Icon name="copy" size={12} /> Copy
         </button>
@@ -108,6 +138,7 @@
   }
   .plog-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .grow { flex: 1; }
+  .plog-snap, .plog-live { font-size: var(--fs-xs); color: var(--text-dim); }
   .plog-empty { margin: 4px 0; font-size: var(--fs-xs); color: var(--text-dim); }
   .plog-pre {
     margin: 0; max-height: 240px; overflow: auto; font-family: var(--font-mono); font-size: var(--fs-xs);

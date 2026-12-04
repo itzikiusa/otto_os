@@ -190,6 +190,12 @@ pub const PIN_PROBES: &[(&str, &str, &str, &str)] = &[
         "/workspace_id",
     ),
     (
+        "close_session",
+        "session_id",
+        "/api/v1/sessions/",
+        "/workspace_id",
+    ),
+    (
         "send_message",
         "session_id",
         "/api/v1/sessions/",

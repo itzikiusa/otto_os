@@ -278,6 +278,8 @@ export interface BrowserLiveSettings {
   /** Page-initiated downloads: refused, or saved (never opened) into the
    *  per-profile quarantine folder. Default `'quarantine'`. */
   downloads: 'block' | 'quarantine';
+  /** Let live pages reach development servers on the host and LAN (metadata and Otto's own ports stay blocked). */
+  allow_local?: boolean;
 }
 
 /** One pinned Chromium build as seen by `GET /browser/live/status`. */
@@ -296,8 +298,8 @@ export interface BrowserEngineBuildStatus {
   sha256_pinned: boolean;
   /** Where the binary lives when installed (or the `OTTO_CHROME_BIN` path). */
   path: string | null;
-  /** `managed` = downloaded into the data dir; `env` = `OTTO_CHROME_BIN`. */
-  source: 'managed' | 'env' | null;
+  /** `managed` = downloaded into the data dir; `env` = `OTTO_CHROME_BIN`; `system` = a detected Chrome/Chromium/Edge/Brave. */
+  source: 'managed' | 'env' | 'system' | null;
 }
 
 /** The (single, daemon-wide) Chromium download job. */
@@ -314,8 +316,16 @@ export interface BrowserEngineInstallJob {
 
 /** `GET /browser/live/status`. */
 export interface BrowserLiveStatus {
-  /** `false` off mac-arm64 — the remote engine can't be installed here. */
+  /** True when a browser can launch here or Otto can download one for this host. */
   platform_supported: boolean;
+  /** An executable for a new live process was found (the one launch uses). Absent on older daemons. */
+  ready?: boolean;
+  /** The build a new process would launch; null when none is installed. */
+  selected_build?: BrowserChromeBuild | null;
+  /** A pinned managed download exists for this host. */
+  download_supported?: boolean;
+  /** The caller may start that download (Browser Admin, and not a paired phone). */
+  install_allowed?: boolean;
   builds: BrowserEngineBuildStatus[];
   settings: BrowserLiveSettings;
   /** The current/last install job this daemon run, if any. */
@@ -521,13 +531,15 @@ export type BrowserLiveClientMsg =
   | { type: 'emulate'; viewport?: BrowserViewport; emulation: BrowserLiveEmulation }
   | { type: 'devtools'; enabled: boolean }
   | { type: 'clear_devtools' }
-  | { type: 'inspect'; x: number; y: number };
+  | { type: 'inspect'; x: number; y: number }
+  | { type: 'visibility'; visible: boolean };
 
 /** Daemon → client JSON frames on `WS /ws/browser/{tab_id}/live` (binary
  *  frames are screencast images — see `BrowserLiveFrameHeader`). */
 export type BrowserLiveServerMsg =
   | { type: 'state'; session: BrowserLiveSession }
   | { type: 'cursor'; cursor: string }
+  | { type: 'clipboard'; text: string }
   | {
       type: 'dialog';
       dialog_type: 'alert' | 'confirm' | 'prompt' | 'beforeunload';

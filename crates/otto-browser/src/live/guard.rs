@@ -54,7 +54,7 @@ impl Paused {
             post_data: params
                 .pointer("/request/postData")
                 .and_then(Value::as_str)
-                .map(str::to_string),
+                .map(|raw| raw.chars().take(MAX_BODY_PREVIEW_CHARS * 4).collect()),
         })
     }
 
@@ -278,13 +278,40 @@ impl VerdictCache {
 }
 
 /// Vet one URL through the netguard rule, consulting/updating `cache`.
+#[cfg(test)]
 pub async fn vet(url: &str, cache: &std::sync::Mutex<VerdictCache>) -> bool {
-    let key = origin_key(url);
+    vet_for(url, cache, false).await
+}
+
+pub(super) fn verdict_key(url: &str, allow_local: bool) -> String {
+    let origin = origin_key(url);
+    if allow_local {
+        format!("local:{origin}")
+    } else {
+        origin
+    }
+}
+
+pub(super) async fn vet_for(
+    url: &str,
+    cache: &std::sync::Mutex<VerdictCache>,
+    allow_local: bool,
+) -> bool {
+    let key = verdict_key(url, allow_local);
     let now = Instant::now();
     if let Some(v) = cache.lock().ok().and_then(|c| c.get(&key, now)) {
         return v;
     }
-    let v = crate::cdp::request_allowed(url).await;
+    let v = match reqwest::Url::parse(url) {
+        Ok(parsed) => match parsed.scheme() {
+            "data" | "blob" | "about" => true,
+            "http" | "https" | "ws" | "wss" => {
+                super::proxy::check_url(&parsed, allow_local).await.is_ok()
+            }
+            _ => false,
+        },
+        Err(_) => false,
+    };
     if let Ok(mut c) = cache.lock() {
         c.insert(key, v, now);
     }

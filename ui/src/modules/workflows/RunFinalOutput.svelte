@@ -12,33 +12,19 @@
   let { mon, run }: { mon: RunSync; run: WorkflowRun } = $props();
   let expanded = $state(false);
 
-  function copyRaw(e: MouseEvent): void {
-    e.preventDefault();
-    e.stopPropagation();
-    void copyWithToast(mon.finalOutputRaw, 'Final output');
-  }
-
-  function downloadMd(e: MouseEvent): void {
-    e.preventDefault();
-    e.stopPropagation();
+  function downloadMd(): void {
     downloadBlob(new Blob([mon.finalOutputRaw], { type: 'text/markdown;charset=utf-8' }), `${run.id}-final-output.md`);
-  }
-
-  function toggleHeight(e: MouseEvent): void {
-    e.preventDefault();
-    e.stopPropagation();
-    expanded = !expanded;
   }
 </script>
 
 {#if mon.hasFinalOutput(run)}
-  <details open class="final-output">
-    <summary>
+  <section class="final-output" aria-label="Final output">
+    <div class="fo-head">
       <Icon name="check" size={13} />
       <span>Final output</span>
       <span class="fo-actions">
         {#if mon.finalOutputRaw}
-          <button type="button" class="icon-btn" aria-label="Copy final output" title="Copy final output" onclick={copyRaw}>
+          <button type="button" class="icon-btn" aria-label="Copy final output" title="Copy final output" onclick={() => void copyWithToast(mon.finalOutputRaw, 'Final output')}>
             <Icon name="copy" size={12} />
           </button>
           <button type="button" class="icon-btn" aria-label="Download final output (.md)" title="Download final output (.md)" onclick={downloadMd}>
@@ -51,14 +37,14 @@
           aria-label={expanded ? 'Compact height' : 'Expand height'}
           title={expanded ? 'Compact height' : 'Expand height'}
           aria-pressed={expanded}
-          onclick={toggleHeight}
+          onclick={() => (expanded = !expanded)}
         >
           <Icon name={expanded ? 'minimize' : 'maximize'} size={12} />
         </button>
       </span>
-    </summary>
+    </div>
     <iframe class="final-output-frame" class:tall={expanded} title="Final output" sandbox="" srcdoc={mon.finalOutputSrcdoc}></iframe>
-  </details>
+  </section>
 {:else if mon.finalOutputError?.runId === run.id}
   {@const runId = run.id}
   <LoadState what="the final output" variant="compact" error={mon.finalOutputError.text} empty onretry={() => void mon.loadFinalOutput(runId)} />
@@ -76,15 +62,13 @@
     background: var(--surface-2);
     flex-shrink: 0;
   }
-  .final-output > summary {
+  .fo-head {
     display: flex;
     align-items: center;
     gap: 6px;
     padding: 6px 10px;
     font-size: var(--fs-s);
     font-weight: 600;
-    cursor: pointer;
-    user-select: none;
   }
   .fo-actions {
     margin-inline-start: auto;

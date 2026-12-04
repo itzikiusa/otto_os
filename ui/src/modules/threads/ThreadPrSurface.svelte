@@ -1,8 +1,9 @@
 <script lang="ts">
   // Right-panel "Pull request" surface: the open PR from the thread's branch —
   // title, state, checks, branches — with Open in Git and Open on the forge.
-  import type { Repo, PrDetail } from '../../lib/api/types';
+  import type { GitAccount, PrDetail, PrSummary, Repo } from '../../lib/api/types';
   import { api, isAbortError } from '../../lib/api/client';
+  import { gitApi } from '../../lib/api/git';
   import { loadErrorText } from '../../lib/loadError';
   import Markdown from '../agents/conversation/Markdown.svelte'; // ui-guards: allow — shared chat markdown
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -24,9 +25,65 @@
   }
   let { repo, branch, threadId = null, oncontext }: Props = $props();
 
-  const pr = $derived(threadPrs.prFor(repo, branch));
-  const checked = $derived(threadPrs.checked(repo, branch));
+  const cachedPr = $derived(threadPrs.prFor(repo, branch));
   const forge = $derived(forgeLabel(repo));
+  let lookedUpPr = $state<PrSummary | null>(null);
+  let lookupLoading = $state(false);
+  let lookupError = $state<string | null>(null);
+  let lookupNoAccount = $state(false);
+  let lookupRetry = $state(0);
+
+  $effect(() => {
+    const r = repo;
+    const b = branch;
+    void lookupRetry;
+    lookedUpPr = null;
+    lookupError = null;
+    lookupNoAccount = false;
+    if (!r || !b || !r.provider || !forgeLabel(r)) {
+      lookupLoading = false;
+      return;
+    }
+    if (cachedPr) {
+      lookedUpPr = cachedPr;
+      lookupLoading = false;
+      return;
+    }
+    let alive = true;
+    lookupLoading = true;
+    void (async () => {
+      try {
+        if (!r.git_account_id) {
+          const accounts = await api.get<GitAccount[]>('/git/accounts');
+          if (!alive) return;
+          if (!accounts.some((a) => a.provider === r.provider)) {
+            lookupNoAccount = true;
+            return;
+          }
+        }
+        // Paginate open PRs (up to 5 pages / 250 PRs) before reporting absence.
+        for (let page = 1; page <= 5; page++) {
+          const res = await gitApi.prs.list(r.id, 'open', page, 50);
+          if (!alive) return;
+          const hit = res.items.find((item) => item.source_branch === b) ?? null;
+          if (hit) {
+            lookedUpPr = hit;
+            return;
+          }
+          if (!res.has_more) break;
+        }
+      } catch (e) {
+        if (!alive || isAbortError(e)) return;
+        lookupError = loadErrorText(e);
+      } finally {
+        if (alive) lookupLoading = false;
+      }
+    })();
+    return () => { alive = false; };
+  });
+
+  const pr = $derived(cachedPr ?? lookedUpPr);
+  const needsAccount = $derived(lookupNoAccount || threadPrs.needsAccount(repo, branch));
   let detail = $state.raw<PrDetail | null>(null);
   let loading = $state(false);
   let error = $state<string | null>(null);
@@ -53,9 +110,21 @@
 </script>
 
 <div class="tps" data-testid="threads-pr-surface">
-  {#if !checked}
+  {#if lookupLoading && !pr}
     <div class="tps-pad"><Skeleton rows={4} height={22} label="the pull request" /></div>
-  {:else if threadPrs.needsAccount(repo, branch)}
+  {:else if lookupError && !pr}
+    <EmptyState
+      variant="panel"
+      icon="warning"
+      tone="error"
+      title="Couldn’t check pull requests"
+      body={lookupError}
+      actionLabel="Retry"
+      actionIcon="refresh"
+      actionKind="secondary"
+      onaction={() => { threadPrs.forget(repo, branch); lookupRetry++; }}
+    />
+  {:else if needsAccount}
     <EmptyState
       variant="panel"
       icon="pr"
@@ -100,7 +169,7 @@
           class="icon-btn"
           aria-label="Refresh pull request"
           title="Refresh"
-          onclick={() => { threadPrs.forget(repo, branch); retry++; }}
+          onclick={() => { threadPrs.forget(repo, branch); lookupRetry++; retry++; }}
         >
           <Icon name="refresh" size={12} />
         </button>

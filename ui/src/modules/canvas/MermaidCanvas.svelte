@@ -12,7 +12,7 @@
   // Mermaid. Mermaid's own renderer draws the full rich spectrum (subgraphs, classDef
   // colours, every shape). Pan/zoom the preview.
   import { PAN_LABEL } from './panKeys';
-  import { PanZoom, type Transform } from './pointerZoom';
+  import { CANVAS_PAN_HELP, PanZoom, type Transform } from './pointerZoom';
   import { toastAgentEdit } from './agentUndo';
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';
@@ -47,6 +47,7 @@
   let renderError = $state('');
   let notMermaid = $state(false);
   let generating = $state(false);
+  let exportingPng = $state(false);
   let codeOpen = $state(false);
 
   // Pan/zoom transform (driven by PanZoom — pointerZoom.ts).
@@ -191,9 +192,20 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
   async function downloadPng(): Promise<void> {
+    if (exportingPng) return;
     const svg = await exportSvg();
     if (!svg) return;
-    svgToPngDownload(svg, `${fileBase()}.png`);
+    exportingPng = true;
+    try {
+      const res = await svgToPngDownload(svg, `${fileBase()}.png`);
+      if (res.scaledDown) {
+        toasts.info('Exported scaled PNG', `Capped to ${res.width}×${res.height} px to stay within raster limits.`);
+      }
+    } catch (e) {
+      toastError('Couldn’t export PNG', e);
+    } finally {
+      exportingPng = false;
+    }
   }
   async function copySource(): Promise<void> {
     const ok = await copyText(pendingCode ?? canvas.source ?? '');
@@ -316,7 +328,7 @@
         class:grabbing={dragging}
         role="application"
         aria-label={PAN_LABEL}
-        title="Drag to pan · scroll to zoom · arrow keys pan when focused (Shift = bigger steps)"
+        title={CANVAS_PAN_HELP}
         bind:this={surface}
         {@attach (el) => pz.attach(el)}
       >
@@ -372,7 +384,7 @@
           <button onclick={() => void downloadSvg()} title="Download SVG" aria-label="Download SVG">
             <Icon name="file" size={14} />
           </button>
-          <button onclick={() => void downloadPng()} title="Download PNG" aria-label="Download PNG">
+          <button onclick={() => void downloadPng()} disabled={exportingPng} title={exportingPng ? 'Exporting PNG…' : 'Download PNG'} aria-label="Download PNG">
             <Icon name="image" size={14} />
           </button>
           <button onclick={() => void copySource()} title="Copy source" aria-label="Copy source">

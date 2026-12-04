@@ -20,8 +20,9 @@
   import Modal from '../../lib/components/Modal.svelte';
   import DiffView from '../../lib/components/DiffView.svelte';
   import Icon from '../../lib/components/Icon.svelte';
-  import { fetchContent, listVersions } from '../../lib/api/design';
+  import { fetchContent } from '../../lib/api/design';
   import type { DesignArtifact, DesignVersion } from '../../lib/api/types';
+  import { listVersionsPage } from './versionList.svelte';
   import ArtifactStage from './ArtifactStage.svelte';
   import { isJsonFormat, isTextFormat, versionAuthor } from './model';
 
@@ -46,21 +47,30 @@
   let mode = $state<'side' | 'changes'>('side');
   let innerH = $state(800);
 
-  // Version lists per artifact (for the pickers), fetched once each with
-  // independent error state + retry (Codex UX #91 & #92).
+  // Version lists per artifact (for the pickers), paged with independent error
+  // state + retry (Codex UX #91 & #92) and a direct seq fallback for old versions.
+  const VERSION_PAGE_SIZE = 200;
   let versionsOf = $state<Record<string, DesignVersion[]>>({});
+  let versionsTotalOf = $state<Record<string, number | null>>({});
   let versionsErrorOf = $state<Record<string, string | null>>({});
   let versionsLoading = $state<ReadonlySet<string>>(new Set());
   const inFlightVersions = new Set<string>();
 
-  function fetchVersionsFor(id: string): void {
+  function fetchVersionsFor(id: string, append = false): void {
     if (inFlightVersions.has(id)) return;
     inFlightVersions.add(id);
     versionsLoading = new Set([...versionsLoading, id]);
     versionsErrorOf = { ...versionsErrorOf, [id]: null };
-    void listVersions(id).then(
-      (v) => {
-        versionsOf = { ...versionsOf, [id]: v };
+    const existing = append ? (versionsOf[id] ?? []) : [];
+    void listVersionsPage(id, existing.length, VERSION_PAGE_SIZE).then(
+      ({ items, total }) => {
+        if (append && existing.length > 0) {
+          const seen = new Set(existing.map((v) => v.id));
+          versionsOf = { ...versionsOf, [id]: [...existing, ...items.filter((v) => !seen.has(v.id))] };
+        } else {
+          versionsOf = { ...versionsOf, [id]: items };
+        }
+        versionsTotalOf = { ...versionsTotalOf, [id]: total };
         versionsErrorOf = { ...versionsErrorOf, [id]: null };
       },
       (e) => {
@@ -97,6 +107,7 @@
     key: string;
     text: string | null;
     blobUrl: string | null;
+    seq: number | null;
     error: string | null;
   }
   let loadedL = $state<Loaded | null>(null);
@@ -116,7 +127,10 @@
       void retry;
       const had = untrack(get);
       if (had?.key === key && !had.error) return;
-      if (had?.error) set(null);
+      if (had?.error) {
+        if (had.blobUrl) URL.revokeObjectURL(had.blobUrl);
+        set(null);
+      }
       const asText = isTextFormat(s.artifact.format);
       let canceled = false;
       void fetchContent(s.artifact.id, { version: s.versionId, asText }).then(
@@ -126,11 +140,15 @@
             return;
           }
           const prev = untrack(get);
-          if (prev?.blobUrl) URL.revokeObjectURL(prev.blobUrl);
-          set({ key, text: c.text, blobUrl: c.blobUrl, error: null });
+          if (prev?.blobUrl && prev.blobUrl !== c.blobUrl) URL.revokeObjectURL(prev.blobUrl);
+          set({ key, text: c.text, blobUrl: c.blobUrl, seq: c.seq ?? null, error: null });
         },
         (e) => {
-          if (!canceled) set({ key, text: null, blobUrl: null, error: loadErrorText(e) });
+          if (!canceled) {
+            const prev = untrack(get);
+            if (prev?.blobUrl) URL.revokeObjectURL(prev.blobUrl);
+            set({ key, text: null, blobUrl: null, seq: null, error: loadErrorText(e) });
+          }
         },
       );
       return () => {
@@ -156,16 +174,22 @@
     }
   }
 
-  function seqOf(side: CompareSide): number | null {
-    return versionsOf[side.artifact.id]?.find((v) => v.id === side.versionId)?.seq ?? null;
+  function seqOf(side: CompareSide, loaded: Loaded | null): number | null {
+    return versionsOf[side.artifact.id]?.find((v) => v.id === side.versionId)?.seq ?? loaded?.seq ?? null;
+  }
+  function hasMoreVersions(id: string): boolean {
+    const list = versionsOf[id];
+    const total = versionsTotalOf[id];
+    if (!list) return false;
+    return total != null ? list.length < total : list.length >= VERSION_PAGE_SIZE;
   }
   function labelOf(side: CompareSide, v: DesignVersion): string {
     const cur = side.artifact.id === currentId && v.id === headId ? ', current' : '';
     return `v${v.seq} (${versionAuthor(v, meId)}${cur})`;
   }
 
-  const canRestore = $derived(left.artifact.id === currentId && left.versionId !== headId && seqOf(left) != null);
-  const canApproveLeft = $derived(canApprove && !!onapprove && left.artifact.id === currentId && left.versionId !== approvedId && seqOf(left) != null);
+  const canRestore = $derived(left.artifact.id === currentId && left.versionId !== headId && seqOf(left, curL) != null);
+  const canApproveLeft = $derived(canApprove && !!onapprove && left.artifact.id === currentId && left.versionId !== approvedId && seqOf(left, curL) != null);
   const loadFailed = $derived(curL?.error ?? curR?.error ?? null);
   const paneH = $derived(Math.max(260, Math.round(innerH * 0.58)));
 </script>
@@ -185,17 +209,35 @@
       </button>
     </div>
     <div class="pickers">
-      {#each [{ s: left, set: (v: string) => (left = { ...left, versionId: v }), n: 'Left' }, { s: right, set: (v: string) => (right = { ...right, versionId: v }), n: 'Right' }] as p (p.n)}
+      {#each [{ s: left, l: curL, set: (v: string) => (left = { ...left, versionId: v }), n: 'Left' }, { s: right, l: curR, set: (v: string) => (right = { ...right, versionId: v }), n: 'Right' }] as p (p.n)}
         {@const verErr = versionsErrorOf[p.s.artifact.id]}
         {@const verList = versionsOf[p.s.artifact.id] ?? []}
+        {@const selectedInList = verList.some((v) => v.id === p.s.versionId)}
+        {@const selectedSeq = seqOf(p.s, p.l)}
         <div class="picker-col">
-          <label class="picker">
-            <span class="title" title={p.s.artifact.title}>{p.s.artifact.id === currentId ? '' : `${p.s.artifact.title} · `}</span>
-            <select class="input" aria-label={`${p.n} version`} value={p.s.versionId} onchange={(e) => p.set((e.currentTarget as HTMLSelectElement).value)}>
-              {#each verList as v (v.id)}<option value={v.id}>{labelOf(p.s, v)}</option>{/each}
-              {#if !verList.length}<option value={p.s.versionId}>{versionsLoading.has(p.s.artifact.id) ? 'Loading versions…' : 'Selected version'}</option>{/if}
-            </select>
-          </label>
+          <div class="picker-row">
+            <label class="picker">
+              <span class="title" title={p.s.artifact.title}>{p.s.artifact.id === currentId ? '' : `${p.s.artifact.title} · `}</span>
+              <select class="input" aria-label={`${p.n} version`} value={p.s.versionId} onchange={(e) => p.set((e.currentTarget as HTMLSelectElement).value)}>
+                {#if !selectedInList}
+                  <option value={p.s.versionId}>
+                    {selectedSeq != null ? `v${selectedSeq}` : versionsLoading.has(p.s.artifact.id) ? 'Loading versions…' : 'Selected version'}
+                  </option>
+                {/if}
+                {#each verList as v (v.id)}<option value={v.id}>{labelOf(p.s, v)}</option>{/each}
+              </select>
+            </label>
+            {#if hasMoreVersions(p.s.artifact.id)}
+              <button
+                type="button"
+                class="btn small ghost"
+                disabled={versionsLoading.has(p.s.artifact.id)}
+                onclick={() => fetchVersionsFor(p.s.artifact.id, true)}
+              >
+                {versionsLoading.has(p.s.artifact.id) ? 'Loading versions…' : 'Load older'}
+              </button>
+            {/if}
+          </div>
           {#if verErr}
             <LoadState what="versions" variant="compact" error={verErr} empty onretry={() => fetchVersionsFor(p.s.artifact.id)} />
           {/if}
@@ -233,12 +275,12 @@
   {#snippet footer()}
     {#if canApproveLeft}
       <button class="btn" onclick={() => onapprove?.(left.versionId)} data-testid="design-compare-approve">
-        <Icon name="check" size={13} /> Approve v{seqOf(left)}
+        <Icon name="check" size={13} /> Approve v{seqOf(left, curL)}
       </button>
     {/if}
     {#if canRestore}
-      <button class="btn" onclick={() => onrestore(left.versionId, seqOf(left)!)} data-testid="design-restore">
-        <Icon name="refresh" size={13} /> Restore v{seqOf(left)}
+      <button class="btn" onclick={() => onrestore(left.versionId, seqOf(left, curL)!)} data-testid="design-restore">
+        <Icon name="refresh" size={13} /> Restore v{seqOf(left, curL)}
       </button>
     {/if}
     <button class="btn primary" onclick={onclose}>Done</button>
@@ -266,6 +308,13 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
+    min-width: 0;
+  }
+  .picker-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
     min-width: 0;
   }
   .picker {

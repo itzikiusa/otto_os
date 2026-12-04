@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::java_workspace::{
@@ -45,6 +45,8 @@ pub(super) struct CachedJavaProjectIndex {
     pub(super) ws_by_simple: HashMap<String, Vec<String>>,
     manifest_fingerprints: Vec<(PathBuf, Option<(u128, u64)>)>,
     dir_fingerprints: Vec<(PathBuf, Option<u128>)>,
+    norm_roots: Vec<PathBuf>,
+    watch_generation: Option<u64>,
     dirs_complete: bool,
     built_at: Instant,
 }
@@ -55,8 +57,22 @@ type WorkspaceCacheKey = (Vec<PathBuf>, Option<PathBuf>);
 type WorkspaceCacheEntry = (u64, Arc<CachedJavaProjectIndex>);
 type WorkspaceCacheMap = HashMap<WorkspaceCacheKey, WorkspaceCacheEntry>;
 
+enum InflightState {
+    Pending,
+    Done(Arc<CachedJavaProjectIndex>),
+    Aborted,
+}
+
+struct InflightWorkspaceBuild {
+    state: Mutex<InflightState>,
+    cvar: Condvar,
+}
+
+type InflightBuildMap = HashMap<WorkspaceCacheKey, Arc<InflightWorkspaceBuild>>;
+
 static JAR_SYMBOL_CACHE: OnceLock<RwLock<JarCacheMap>> = OnceLock::new();
 static WORKSPACE_INDEX_CACHE: OnceLock<RwLock<WorkspaceCacheMap>> = OnceLock::new();
+static INFLIGHT_WORKSPACE_BUILDS: OnceLock<Mutex<InflightBuildMap>> = OnceLock::new();
 static CACHE_TICK: AtomicU64 = AtomicU64::new(1);
 #[cfg(test)]
 static WORKSPACE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
@@ -98,6 +114,13 @@ fn dir_mtime_ns(path: &Path) -> Option<u128> {
 
 impl CachedJavaProjectIndex {
     fn is_fresh(&self) -> bool {
+        if let Some(cached_gen) = self.watch_generation {
+            if self.built_at.elapsed() < LARGE_TREE_DIR_TTL
+                && crate::fs_watch::watched_roots_generation(&self.norm_roots) == Some(cached_gen)
+            {
+                return true;
+            }
+        }
         for (path, expected) in &self.manifest_fingerprints {
             if file_fingerprint(path) != *expected {
                 return false;
@@ -115,6 +138,45 @@ impl CachedJavaProjectIndex {
     }
 }
 
+struct InflightBuildGuard {
+    key: WorkspaceCacheKey,
+    inflight: Arc<InflightWorkspaceBuild>,
+    completed: bool,
+}
+
+impl Drop for InflightBuildGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let inflight_map = INFLIGHT_WORKSPACE_BUILDS.get_or_init(|| Mutex::new(HashMap::new()));
+        {
+            let mut map = inflight_map.lock().unwrap_or_else(|e| e.into_inner());
+            if map
+                .get(&self.key)
+                .is_some_and(|e| Arc::ptr_eq(e, &self.inflight))
+            {
+                map.remove(&self.key);
+            }
+        }
+        let mut state = self
+            .inflight
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if matches!(*state, InflightState::Pending) {
+            *state = InflightState::Aborted;
+            self.inflight.cvar.notify_all();
+        }
+    }
+}
+
+enum RefreshClaim {
+    Hit(Arc<CachedJavaProjectIndex>),
+    Wait(Arc<InflightWorkspaceBuild>),
+    Lead(Arc<InflightWorkspaceBuild>),
+}
+
 #[allow(clippy::disallowed_methods)]
 pub(super) fn load_or_build_java_project_index(
     project_roots: &[PathBuf],
@@ -129,6 +191,8 @@ pub(super) fn load_or_build_java_project_index(
             ws_by_simple: HashMap::new(),
             manifest_fingerprints: Vec::new(),
             dir_fingerprints: Vec::new(),
+            norm_roots: Vec::new(),
+            watch_generation: None,
             dirs_complete: true,
             built_at: Instant::now(),
         });
@@ -141,24 +205,117 @@ pub(super) fn load_or_build_java_project_index(
     let m2_repo = resolve_m2_repo(env_map);
     let key = (norm_roots.clone(), m2_repo.clone());
     let cache = WORKSPACE_INDEX_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let inflight_registry = INFLIGHT_WORKSPACE_BUILDS.get_or_init(|| Mutex::new(HashMap::new()));
 
-    let cached_opt = cache
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-        .map(|(_, entry)| Arc::clone(entry));
-    if let Some(existing) = cached_opt {
-        if existing.is_fresh() {
+    loop {
+        if let Some(existing) = cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .map(|(_, entry)| Arc::clone(entry))
+            .filter(|entry| entry.is_fresh())
+        {
             #[cfg(test)]
             WORKSPACE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
             return existing;
         }
+
+        let claim = {
+            let mut inflight_map = inflight_registry.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing_build) = inflight_map.get(&key) {
+                RefreshClaim::Wait(Arc::clone(existing_build))
+            } else if let Some(existing) = cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .map(|(_, entry)| Arc::clone(entry))
+                .filter(|entry| entry.is_fresh())
+            {
+                RefreshClaim::Hit(existing)
+            } else {
+                let created = Arc::new(InflightWorkspaceBuild {
+                    state: Mutex::new(InflightState::Pending),
+                    cvar: Condvar::new(),
+                });
+                inflight_map.insert(key.clone(), Arc::clone(&created));
+                RefreshClaim::Lead(created)
+            }
+        };
+
+        match claim {
+            RefreshClaim::Hit(existing) => {
+                #[cfg(test)]
+                WORKSPACE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                return existing;
+            }
+            RefreshClaim::Wait(inflight) => {
+                let mut guard = inflight.state.lock().unwrap_or_else(|e| e.into_inner());
+                while matches!(*guard, InflightState::Pending) {
+                    guard = inflight.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                match &*guard {
+                    InflightState::Done(built) => {
+                        #[cfg(test)]
+                        WORKSPACE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                        return Arc::clone(built);
+                    }
+                    InflightState::Aborted | InflightState::Pending => continue,
+                }
+            }
+            RefreshClaim::Lead(inflight) => {
+                let mut guard = InflightBuildGuard {
+                    key: key.clone(),
+                    inflight: Arc::clone(&inflight),
+                    completed: false,
+                };
+                #[cfg(test)]
+                WORKSPACE_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+
+                let built = build_java_project_index(&norm_roots, m2_repo.as_deref());
+
+                let tick = CACHE_TICK.fetch_add(1, Ordering::Relaxed);
+                {
+                    let mut map = cache.write().unwrap_or_else(|e| e.into_inner());
+                    if !map.contains_key(&key) && map.len() >= MAX_WORKSPACE_INDEX_ENTRIES {
+                        if let Some(oldest) = map
+                            .iter()
+                            .min_by_key(|(_, (t, _))| *t)
+                            .map(|(k, _)| k.clone())
+                        {
+                            map.remove(&oldest);
+                        }
+                    }
+                    map.insert(key.clone(), (tick, Arc::clone(&built)));
+                }
+                {
+                    let mut inflight_map =
+                        inflight_registry.lock().unwrap_or_else(|e| e.into_inner());
+                    if inflight_map
+                        .get(&key)
+                        .is_some_and(|e| Arc::ptr_eq(e, &inflight))
+                    {
+                        inflight_map.remove(&key);
+                    }
+                }
+                {
+                    let mut state = inflight.state.lock().unwrap_or_else(|e| e.into_inner());
+                    *state = InflightState::Done(Arc::clone(&built));
+                    inflight.cvar.notify_all();
+                }
+                guard.completed = true;
+                return built;
+            }
+        }
     }
+}
 
-    #[cfg(test)]
-    WORKSPACE_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
-
-    let ws = scan_java_workspace(&norm_roots);
+#[allow(clippy::disallowed_methods)]
+fn build_java_project_index(
+    norm_roots: &[PathBuf],
+    m2_repo: Option<&Path>,
+) -> Arc<CachedJavaProjectIndex> {
+    let start_watch_gen = crate::fs_watch::watched_roots_generation(norm_roots);
+    let ws = scan_java_workspace(norm_roots);
     let mut tracked_dirs: Vec<PathBuf> = Vec::new();
     let mut tracked_dir_set: HashSet<PathBuf> = HashSet::new();
     let mut dirs_complete = true;
@@ -172,7 +329,7 @@ pub(super) fn load_or_build_java_project_index(
         }
     };
 
-    for root in &norm_roots {
+    for root in norm_roots {
         push_dir(root.clone());
     }
     for module in &ws.modules {
@@ -193,12 +350,12 @@ pub(super) fn load_or_build_java_project_index(
     }
 
     let (ext_classes, ext_packages, ext_by_simple) =
-        collect_external_jar_symbols(&ws, m2_repo.as_deref(), &mut push_dir);
+        collect_external_jar_symbols(&ws, m2_repo, &mut push_dir);
     let ws_by_simple = index_workspace_simple_classes(&ws, &mut push_dir);
 
     let mut manifest_paths: Vec<PathBuf> = Vec::new();
     let mut manifest_set: HashSet<PathBuf> = HashSet::new();
-    for root in &norm_roots {
+    for root in norm_roots {
         for name in MANIFEST_NAMES {
             let p = root.join(name);
             if manifest_set.insert(p.clone()) {
@@ -228,8 +385,10 @@ pub(super) fn load_or_build_java_project_index(
             (d, mt)
         })
         .collect();
+    let end_watch_gen = crate::fs_watch::watched_roots_generation(norm_roots);
+    let watch_generation = start_watch_gen.filter(|g| end_watch_gen == Some(*g));
 
-    let built = Arc::new(CachedJavaProjectIndex {
+    Arc::new(CachedJavaProjectIndex {
         ws,
         ext_classes,
         ext_packages,
@@ -237,23 +396,11 @@ pub(super) fn load_or_build_java_project_index(
         ws_by_simple,
         manifest_fingerprints,
         dir_fingerprints,
+        norm_roots: norm_roots.to_vec(),
+        watch_generation,
         dirs_complete,
         built_at: Instant::now(),
-    });
-
-    let tick = CACHE_TICK.fetch_add(1, Ordering::Relaxed);
-    let mut map = cache.write().unwrap_or_else(|e| e.into_inner());
-    if !map.contains_key(&key) && map.len() >= MAX_WORKSPACE_INDEX_ENTRIES {
-        if let Some(oldest) = map
-            .iter()
-            .min_by_key(|(_, (t, _))| *t)
-            .map(|(k, _)| k.clone())
-        {
-            map.remove(&oldest);
-        }
-    }
-    map.insert(key, (tick, Arc::clone(&built)));
-    built
+    })
 }
 
 fn read_cached_jar_symbols(jar: &Path) -> (Arc<Vec<String>>, Arc<Vec<String>>) {
@@ -569,4 +716,58 @@ pub(crate) fn expected_package_from_path(path: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_cold_loads_coalesce_into_one_workspace_index_build() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("coalesce-app");
+        let pkg = ws.join("src/main/java/com/acme");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(
+            ws.join("pom.xml"),
+            "<project><modelVersion>4.0.0</modelVersion><groupId>com.acme</groupId><artifactId>coalesce</artifactId><version>1.0.0</version></project>\n",
+        )
+        .unwrap();
+        std::fs::write(pkg.join("App.java"), "package com.acme; class App {}\n").unwrap();
+
+        let roots = vec![ws.canonicalize().unwrap()];
+        let env = BTreeMap::new();
+        let (_, misses_before) = workspace_cache_stats();
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+
+        let built: Vec<Arc<CachedJavaProjectIndex>> = std::thread::scope(|scope| {
+            (0..4)
+                .map(|_| {
+                    let roots_ref = &roots;
+                    let env_ref = &env;
+                    let b = Arc::clone(&barrier);
+                    scope.spawn(move || {
+                        b.wait();
+                        load_or_build_java_project_index(roots_ref, env_ref)
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect()
+        });
+
+        for other in &built[1..] {
+            assert!(
+                Arc::ptr_eq(&built[0], other),
+                "concurrent loads for same workspace must share one built index"
+            );
+        }
+        let (_, misses_after) = workspace_cache_stats();
+        assert_eq!(
+            misses_after - misses_before,
+            1,
+            "4 concurrent cold loads must trigger only 1 build"
+        );
+    }
 }

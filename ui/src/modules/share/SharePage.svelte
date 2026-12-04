@@ -11,11 +11,11 @@
   // "email-OTP verification" signal, we show an OTP entry screen before attaching.
   // After verification, `getSharedSession` is retried. An "Extend" control allows
   // re-sending a fresh OTP to the locked original recipient.
-  import { onDestroy } from 'svelte';
-  import { announceShown } from '../../lib/announce.svelte';
+  import { onDestroy, tick } from 'svelte';
+  import { announce, announceShown } from '../../lib/announce.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { pollWhileVisible } from '../../lib/poll';
-  import Terminal from '../../lib/components/Terminal.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { PRIMARY_SCROLLBACK } from '../../lib/components/termFlow';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -24,6 +24,8 @@
   import type { Session, SessionStatus } from '../../lib/api/types';
   import { ApiError } from '../../lib/api/client';
   import { ui } from '../../lib/stores/ui.svelte';
+
+  const TerminalLazy = lazyComponent(() => import('../../lib/components/Terminal.svelte'));
 
   interface Props {
     sessionId: string;
@@ -52,6 +54,7 @@
 
   // ── OTP form state ─────────────────────────────────────────────────────────
   let otpInput = $state('');
+  let otpInputEl = $state<HTMLInputElement | null>(null);
   let otpError = $state<string | null>(null);
   let otpBusy = $state(false);
   let extendBusy = $state(false);
@@ -76,6 +79,39 @@
     return e instanceof ApiError && (e.status === 404 || e.status === 405 || e.status === 501);
   }
 
+  const WHOAMI_TIMEOUT_MS = 8_000;
+  const RECHECK_TIMEOUT_MS = 15_000;
+
+  function withDeadline<T>(promise: Promise<T>, ms: number, signal?: AbortSignal): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new DOMException('Aborted', 'AbortError'));
+        return;
+      }
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(new DOMException('Aborted', 'AbortError'));
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        reject(new Error('Request timed out'));
+      }, ms);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      promise.then(
+        (v) => {
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', onAbort);
+          resolve(v);
+        },
+        (err) => {
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', onAbort);
+          reject(err);
+        },
+      );
+    });
+  }
+
   async function verifyRole(): Promise<void> {
     const t = token;
     if (!t || roleState === 'verifying') return;
@@ -83,7 +119,7 @@
     const seq = generation;
     roleState = 'verifying';
     try {
-      const who = await getShareWhoami(t);
+      const who = await withDeadline(getShareWhoami(t), WHOAMI_TIMEOUT_MS);
       if (!isCurrent(seq, id, t)) return;
       isViewer = who.role !== 'editor';
       roleState = 'ok';
@@ -109,37 +145,40 @@
     session = null;
     liveStatus = null;
 
-    // Codex UX #131: fetch session and role in parallel to cut connect latency.
-    const [sessionRes, whoamiRes] = await Promise.allSettled([
-      getSharedSession(id, t),
-      getShareWhoami(t),
-    ]);
-    if (!isCurrent(seq, id, t)) return;
-
-    if (sessionRes.status === 'fulfilled') {
-      session = sessionRes.value;
-      if (whoamiRes.status === 'fulfilled') {
-        isViewer = whoamiRes.value.role !== 'editor';
+    // Start role lookup concurrently without blocking session / OTP rendering.
+    const whoamiPromise = withDeadline(getShareWhoami(t), WHOAMI_TIMEOUT_MS).then(
+      (who) => {
+        if (!isCurrent(seq, id, t)) return;
+        isViewer = who.role !== 'editor';
         roleState = 'ok';
-      } else {
+      },
+      (e: unknown) => {
+        if (!isCurrent(seq, id, t)) return;
         isViewer = true;
-        roleState = isOlderDaemonWhoamiError(whoamiRes.reason) ? 'ok' : 'error';
-      }
-      viewState = 'ok';
-      return;
-    }
+        roleState = isOlderDaemonWhoamiError(e) ? 'ok' : 'error';
+      },
+    );
 
-    roleState = 'ok';
-    const e: unknown = sessionRes.reason;
-    if (e instanceof ApiError && e.status === 403 && isOtpPending(e)) {
-      // The share requires email-OTP verification before attaching.
-      viewState = 'otp';
-    } else {
-      loadError = loadErrorText(e);
-      loadCause = shareErrorCause(e);
-      linkDead = isDeadLink(e);
-      if (linkDead) forgetStoredShareToken(id);
-      viewState = 'error';
+    try {
+      const sessionPromise = getSharedSession(id, t);
+      const loaded = await sessionPromise;
+      if (!isCurrent(seq, id, t)) return;
+      session = loaded;
+      viewState = 'ok';
+      void whoamiPromise;
+    } catch (e: unknown) {
+      if (!isCurrent(seq, id, t)) return;
+      roleState = 'ok';
+      if (e instanceof ApiError && e.status === 403 && isOtpPending(e)) {
+        // The share requires email-OTP verification before attaching.
+        viewState = 'otp';
+      } else {
+        loadError = loadErrorText(e);
+        loadCause = shareErrorCause(e);
+        linkDead = isDeadLink(e);
+        if (linkDead) forgetStoredShareToken(id);
+        viewState = 'error';
+      }
     }
   }
 
@@ -182,23 +221,29 @@
     void loadSession();
   });
 
+  $effect(() => {
+    if (viewState === 'otp') {
+      void tick().then(() => otpInputEl?.focus({ preventScroll: true }));
+    }
+  });
+
   // While attached, re-check access quietly (every minute, and when the tab
   // comes back into focus): an OTP window that lapsed needs a fresh code, and
   // a revoked/expired link must say so — not leave a terminal that silently
   // stopped updating.
   let termView = $state<{ reconnect: () => void } | null>(null);
-  async function recheckAccess(): Promise<void> {
+  async function recheckAccess(signal?: AbortSignal): Promise<void> {
     const t = token;
-    if (!t || viewState !== 'ok') return;
+    if (!t || viewState !== 'ok' || signal?.aborted) return;
     const id = sessionId;
     const seq = generation;
     try {
-      await getSharedSession(id, t);
       // The link answers again: a terminal whose reconnects gave up during
       // a long daemon restart picks back up on its own (S14-303).
-      if (isCurrent(seq, id, t) && viewState === 'ok') termView?.reconnect();
+      await getSharedSession(id, t);
+      if (!signal?.aborted && isCurrent(seq, id, t) && viewState === 'ok') termView?.reconnect();
     } catch (e: unknown) {
-      if (!isCurrent(seq, id, t) || viewState !== 'ok') return;
+      if (signal?.aborted || !isCurrent(seq, id, t) || viewState !== 'ok') return;
       if (e instanceof ApiError && e.status === 403 && isOtpPending(e)) {
         otpReason = 'lapsed';
         otpInput = '';
@@ -219,7 +264,10 @@
   $effect(() => {
     if (viewState !== 'ok') return;
     // Pause background rechecks while the tab is hidden; run one catch-up check on return.
-    const poller = pollWhileVisible(() => recheckAccess(), { ms: 60_000, immediate: false });
+    const poller = pollWhileVisible(
+      (signal) => withDeadline(recheckAccess(signal), RECHECK_TIMEOUT_MS, signal).catch(() => {}),
+      { ms: 60_000, immediate: false },
+    );
     const onFocus = (): void => poller.now({ background: true });
     window.addEventListener('focus', onFocus);
     return () => {
@@ -255,7 +303,7 @@
     } catch (e: unknown) {
       if (!isCurrent(seq, id, t)) return;
       if (e instanceof ApiError && e.status === 429) {
-        otpError = 'Too many attempts. Wait a minute, then try again.';
+        otpError = e.message ? `${e.message}.` : 'Too many attempts. Wait a few minutes, then try again.';
       } else if (e instanceof ApiError && e.status === 401) {
         otpError = 'That code is wrong or has expired. Check the latest email, or re-send a code.';
       } else if (e instanceof TypeError) {
@@ -281,13 +329,14 @@
       await extendShare(t);
       if (!isCurrent(seq, id, t)) return;
       extendSent = true;
+      announce('A fresh access code has been sent to your email.');
       // After extend, show the OTP prompt again for the fresh code.
       otpInput = '';
       viewState = 'otp';
     } catch (e: unknown) {
       if (!isCurrent(seq, id, t)) return;
       if (e instanceof ApiError && e.status === 429) {
-        otpError = 'Too many requests. Wait a minute, then re-send the code.';
+        otpError = e.message ? `${e.message}.` : 'Too many requests. Wait a few minutes, then re-send the code.';
       } else if (e instanceof ApiError && e.status === 400) {
         otpError = 'A new code can’t be sent for this link. Ask the person who shared it for a new link.';
       } else {
@@ -378,6 +427,7 @@
           maxlength="6"
           placeholder="000000"
           autocomplete="one-time-code"
+          bind:this={otpInputEl}
           bind:value={otpInput}
           onkeydown={onOtpKeydown}
           aria-label="One-time access code"
@@ -457,18 +507,30 @@
 
     <div class="terminal-fill">
       {#if session}
-        <!-- Pass shareToken so Terminal opens the WS with the otto-bearer
-             subprotocol (Task 3.2). readOnly mirrors the viewer badge. -->
-        <Terminal
-          bind:this={termView}
-          {sessionId}
-          readOnly={isViewer}
-          forceDark
-          preferDom
-          shareToken={token}
-          onstatus={onTermStatus}
-          scrollback={PRIMARY_SCROLLBACK}
-        />
+        {#if TerminalLazy.component}
+          {@const T = TerminalLazy.component}
+          <!-- Pass shareToken so Terminal opens the WS with the otto-bearer
+               subprotocol (Task 3.2). readOnly mirrors the viewer badge. -->
+          <T
+            bind:this={termView}
+            {sessionId}
+            readOnly={isViewer}
+            forceDark
+            preferDom
+            shareToken={token}
+            onstatus={onTermStatus}
+            scrollback={PRIMARY_SCROLLBACK}
+          />
+        {:else}
+          <LoadState
+            what="the terminal"
+            variant="panel"
+            empty
+            loading={!TerminalLazy.error}
+            error={TerminalLazy.error}
+            onretry={() => TerminalLazy.retry()}
+          />
+        {/if}
       {:else}
         <div class="connecting-overlay">
           <span>Connecting…</span>
@@ -481,13 +543,16 @@
 <style>
   /* ---- error / OTP state ---- */
   .share-error {
+    min-height: 100%;
     height: 100%;
+    overflow-y: auto;
     display: flex;
-    align-items: center;
-    justify-content: center;
+    padding: 16px;
+    box-sizing: border-box;
     background: var(--bg);
   }
   .error-card {
+    margin: auto;
     max-width: 380px;
     width: 92vw;
     padding: 32px 28px;
@@ -499,6 +564,15 @@
     flex-direction: column;
     gap: 12px;
     align-items: center;
+  }
+  @media (max-height: 500px) {
+    .error-card {
+      padding: 16px 20px;
+      gap: 8px;
+    }
+    .otp-input {
+      padding: 6px 10px;
+    }
   }
   .otp-card {
     max-width: 400px;

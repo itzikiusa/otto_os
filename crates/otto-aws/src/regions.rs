@@ -170,22 +170,26 @@ where
     Fut: Future<Output = Result<T>> + Send + 'static,
 {
     let total = regions.len();
-    // `buffered` (not `tokio::spawn`): the calls live inside this future, so
-    // dropping the request cancels them — and kills their children.
-    let results: Vec<(String, Result<T>)> = futures_util::stream::iter(regions)
-        .map(|region| {
-            let fut = call(region.clone());
-            // Fan-out children draw from the background share of the CLI cap,
-            // so a click elsewhere never queues behind 6 regions (N1).
-            async move { (region, crate::cli::background(fut).await) }
-        })
-        .buffered(FANOUT_CONCURRENCY)
-        .collect()
-        .await;
+    // `buffer_unordered` (not `tokio::spawn`, and not `buffered`): the calls
+    // live inside this future so dropping the request cancels them and kills
+    // their children, while a slow early region never holds completed slots
+    // behind it. Results are sorted back into the caller's input region order.
+    let mut results: Vec<(usize, String, Result<T>)> =
+        futures_util::stream::iter(regions.into_iter().enumerate())
+            .map(|(idx, region)| {
+                let fut = call(region.clone());
+                // Fan-out children draw from the background share of the CLI cap,
+                // so a click elsewhere never queues behind 6 regions (N1).
+                async move { (idx, region, crate::cli::background(fut).await) }
+            })
+            .buffer_unordered(FANOUT_CONCURRENCY)
+            .collect()
+            .await;
+    results.sort_unstable_by_key(|(idx, _, _)| *idx);
     let mut ok = Vec::new();
     let mut errs = Vec::new();
     let mut login: Option<Error> = None;
-    for (region, r) in results {
+    for (_, region, r) in results {
         match r {
             Ok(v) => ok.push((region, v)),
             Err(e) => {
@@ -430,6 +434,30 @@ mod tests {
             }]
         );
         assert!(peak.load(Ordering::SeqCst) <= FANOUT_CONCURRENCY);
+    }
+
+    #[tokio::test]
+    async fn fan_out_does_not_head_of_line_block_behind_a_slow_region() {
+        let regions: Vec<String> = (0..(FANOUT_CONCURRENCY + 4))
+            .map(|i| format!("r-{i}"))
+            .collect();
+        let started = Instant::now();
+        let (ok, errs) = fan_out(regions.clone(), |r| async move {
+            if r == "r-0" {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Ok::<_, Error>(r)
+        })
+        .await
+        .unwrap();
+        assert!(errs.is_empty());
+        // Output stays in caller's input order even with unordered execution.
+        let names: Vec<String> = ok.into_iter().map(|(k, _)| k).collect();
+        assert_eq!(names, regions);
+        // If r-0 held slots until it finished, the second wave couldn't run in parallel.
+        assert!(started.elapsed() < Duration::from_millis(200));
     }
 
     #[tokio::test]

@@ -514,9 +514,8 @@ export function timelineRows(items: readonly TurnItem[], turns: readonly Provide
     for (let i = 0; same && i < tailFinalRows.length; i++) if (prevFinal[prefixFinalLen + i] !== tailFinalRows[i]) same = false;
     if (same) finalRows = prevFinal;
     else {
-      finalRows = new Array<TimelineRow>(prefixFinalLen + tailFinalRows.length);
-      for (let i = 0; i < prefixFinalLen; i++) finalRows[i] = prevFinal[i];
-      for (let i = 0; i < tailFinalRows.length; i++) finalRows[prefixFinalLen + i] = tailFinalRows[i];
+      finalRows = prevFinal.slice(0, prefixFinalLen);
+      for (let i = 0; i < tailFinalRows.length; i++) finalRows.push(tailFinalRows[i]);
     }
     rawRows = alreadyMultiDay ? EMPTY_ROWS : finalRows;
   } else {

@@ -24,19 +24,19 @@
 use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 
 use crate::holder::{
     frame, AdoptError, Hello, HolderInfo, InputAck, HANDSHAKE_TIMEOUT, PROTO_MAJOR,
 };
 use crate::ring::RingBuffer;
-use crate::{lock_unpoisoned, ChildState, Mirror, PtyHandle};
+use crate::{lock_unpoisoned, ChildState, Mirror, PtyHandle, EMULATOR_SCROLLBACK_LINES};
 
 /// Largest INPUT frame payload; a bigger write is split by the writer loop.
 const MAX_INPUT_CHUNK: usize = 1 << 20;
@@ -54,6 +54,7 @@ const TERMINATE_CONFIRM: Duration = Duration::from_secs(2 * crate::KILL_GRACE.as
 const FALLBACK_ROUNDS: u32 = 3;
 
 type Ack = io::Result<()>;
+type SnapshotReply = (u16, u16, Vec<u8>, broadcast::Receiver<Bytes>);
 
 pub(crate) struct HeldConn {
     path: PathBuf,
@@ -63,6 +64,10 @@ pub(crate) struct HeldConn {
     /// The one in-flight input job awaiting its INPUT_ACK.
     pending: Mutex<Option<(u64, SyncSender<Ack>)>>,
     seq: AtomicU64,
+    /// Serializes on-demand snapshot requests to the holder.
+    snapshot_lock: Mutex<()>,
+    snapshot_seq: AtomicU32,
+    snapshot_waiter: Mutex<Option<(u32, SyncSender<SnapshotReply>)>>,
     /// Let go without ending the session (daemon shutdown for a restart).
     detached: AtomicBool,
     /// The handle is being dropped: stop reading, never reconnect.
@@ -146,6 +151,58 @@ impl HeldConn {
         if self.send(frame::HISTORY_CAP, &payload).is_err() {
             self.history_cap.store(0, Ordering::SeqCst);
         }
+    }
+
+    pub(crate) fn has_history_cap(&self, lines: usize) -> bool {
+        self.history_cap.load(Ordering::Relaxed) == lines
+    }
+
+    /// Ask the authoritative holder to format `lines` of scrollback + current
+    /// screen atomically with respect to the output stream. Returns `None` if
+    /// the holder is an older minor, disconnected, or timed out (callers fall
+    /// back to the shallow daemon mirror).
+    pub(crate) fn request_snapshot(&self, lines: usize) -> Option<SnapshotReply> {
+        if self.info.proto_minor < 3 || self.closed.load(Ordering::SeqCst) || self.has_exited() {
+            return None;
+        }
+        let _guard = lock_unpoisoned(&self.snapshot_lock);
+        if self.has_exited() {
+            return None;
+        }
+        // Zero is reserved for the exit reader's final snapshot.
+        let seq = self
+            .snapshot_seq
+            .load(Ordering::Relaxed)
+            .wrapping_add(1)
+            .max(1);
+        self.snapshot_seq.store(seq, Ordering::Relaxed);
+        let (tx, rx) = sync_channel::<SnapshotReply>(1);
+        *lock_unpoisoned(&self.snapshot_waiter) = Some((seq, tx));
+        if self.send_snapshot_request(seq, lines).is_err() {
+            lock_unpoisoned(&self.snapshot_waiter).take();
+            return None;
+        }
+        match rx.recv_timeout(HANDSHAKE_TIMEOUT) {
+            Ok(reply) => Some(reply),
+            Err(_) => {
+                let mut waiter = lock_unpoisoned(&self.snapshot_waiter);
+                if waiter.as_ref().is_some_and(|(s, _)| *s == seq) {
+                    waiter.take();
+                }
+                None
+            }
+        }
+    }
+
+    fn send_snapshot_request(&self, seq: u32, lines: usize) -> io::Result<()> {
+        let mut payload = [0u8; 8];
+        payload[..4].copy_from_slice(&seq.to_be_bytes());
+        payload[4..].copy_from_slice(&(lines.min(u32::MAX as usize) as u32).to_be_bytes());
+        self.send(frame::SNAPSHOT_REQ, &payload)
+    }
+
+    pub(crate) fn has_exited(&self) -> bool {
+        self.exited.load(Ordering::SeqCst)
     }
 
     /// End the child. If the KILL can't go out on the current connection (it
@@ -265,10 +322,12 @@ impl HeldConn {
         if let Some(stream) = lock_unpoisoned(&self.write).take() {
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
+        lock_unpoisoned(&self.snapshot_waiter).take();
         self.fail_pending(io::ErrorKind::BrokenPipe);
     }
 
     fn fail_pending(&self, kind: io::ErrorKind) {
+        lock_unpoisoned(&self.snapshot_waiter).take();
         if let Some((_, tx)) = lock_unpoisoned(&self.pending).take() {
             let _ = tx.send(Err(io::Error::new(kind, "pty holder connection lost")));
         }
@@ -429,10 +488,15 @@ pub(crate) fn adopt(path: &Path) -> Result<PtyHandle, AdoptError> {
         .try_clone()
         .map_err(|e| AdoptError::Failed(format!("pty holder socket: {e}")))?;
 
-    // The holder's emulator is authoritative; only guard against nonsense
-    // (the LIVE bounds — a holder may be up to 300 rows tall).
+    // The holder's emulator is authoritative; keep only a shallow daemon mirror
+    // for hot-path screen reads and visible-grid reflow while deeper history
+    // is fetched on demand from the holder.
     let (cols, rows) = crate::clamp_live_grid(cols, rows);
-    let mut mirror = Mirror::new(cols, rows, RingBuffer::default());
+    let mut mirror = if info.proto_minor < 3 || info.exited.is_some() {
+        Mirror::new(cols, rows, RingBuffer::default())
+    } else {
+        Mirror::new_shallow(cols, rows, RingBuffer::default())
+    };
     mirror.reset_to(cols, rows, snapshot, true);
     // Carry the holder's last-output clock over: the snapshot replay is not
     // new output, and a daemon restart must not make every re-adopted session
@@ -453,6 +517,9 @@ pub(crate) fn adopt(path: &Path) -> Result<PtyHandle, AdoptError> {
         write: Mutex::new(Some(write)),
         pending: Mutex::new(None),
         seq: AtomicU64::new(0),
+        snapshot_lock: Mutex::new(()),
+        snapshot_seq: AtomicU32::new(0),
+        snapshot_waiter: Mutex::new(None),
         detached: AtomicBool::new(false),
         closed: AtomicBool::new(false),
         exited: AtomicBool::new(false),
@@ -541,14 +608,58 @@ pub(crate) fn wait_holder_gone(path: &Path, within: Duration) -> io::Result<()> 
     }
 }
 
+fn finish_exit(conn: &Arc<HeldConn>, code: i32) {
+    conn.mark_exited(code);
+    // A detached holder remains available to the next daemon.
+    if !conn.is_detached() {
+        conn.release();
+    }
+}
+
 fn reader_loop(mut stream: UnixStream, conn: Arc<HeldConn>, mirror: Mirror) {
     let mut slab = BytesMut::new();
+    let mut final_exit: Option<(i32, std::time::Instant)> = None;
     loop {
+        if let Some((code, deadline)) = final_exit {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() || stream.set_read_timeout(Some(remaining)).is_err() {
+                finish_exit(&conn, code);
+                return;
+            }
+        }
         match frame::read_sync_into(&mut stream, &mut slab) {
             Ok((frame::OUTPUT, data)) => mirror.feed_bytes(data),
             Ok((frame::SNAPSHOT, payload)) => {
                 if let Some((cols, rows, _)) = frame::parse_grid(&payload) {
                     mirror.reset_to(cols, rows, payload.slice(4..), false);
+                }
+            }
+            Ok((frame::SNAPSHOT_RESP, payload)) => {
+                if payload.len() >= 8 {
+                    let seq = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                    if let Some((cols, rows, data)) = frame::parse_grid(&payload[4..]) {
+                        if seq == 0 {
+                            if let Some((code, _)) = final_exit.take() {
+                                mirror.install_snapshot(
+                                    cols,
+                                    rows,
+                                    payload.slice(8..),
+                                    false,
+                                    EMULATOR_SCROLLBACK_LINES,
+                                );
+                                finish_exit(&conn, code);
+                                return;
+                            }
+                            continue;
+                        }
+                        let mut waiter = lock_unpoisoned(&conn.snapshot_waiter);
+                        if waiter.as_ref().is_some_and(|(s, _)| *s == seq) {
+                            if let Some((_, tx)) = waiter.take() {
+                                let output = mirror.tx.subscribe();
+                                let _ = tx.send((cols, rows, data.to_vec(), output));
+                            }
+                        }
+                    }
                 }
             }
             Ok((frame::INPUT_ACK, payload)) => {
@@ -561,14 +672,20 @@ fn reader_loop(mut stream: UnixStream, conn: Arc<HeldConn>, mirror: Mirror) {
                     .ok()
                     .and_then(|v| v.get("code").and_then(|c| c.as_i64()))
                     .unwrap_or(-1) as i32;
-                conn.mark_exited(code);
-                // We hold the whole final state: the holder may go — unless
-                // this handle was detached (daemon handing over for a
-                // restart): then the next daemon adopts the exited holder and
-                // learns the exit from it, so it must linger.
-                if !conn.is_detached() {
-                    conn.release();
+                conn.exited.store(true, Ordering::SeqCst);
+                conn.fail_pending(io::ErrorKind::BrokenPipe);
+                if conn.info.proto_minor >= 3 && !conn.is_detached() {
+                    let deadline = std::time::Instant::now() + HANDSHAKE_TIMEOUT;
+                    if conn
+                        .send_snapshot_request(0, EMULATOR_SCROLLBACK_LINES)
+                        .is_ok()
+                    {
+                        final_exit = Some((code, deadline));
+                        continue;
+                    }
                 }
+                finish_exit(&conn, code);
+                return;
             }
             Ok((frame::SUPERSEDED, _)) => {
                 conn.fail_pending(io::ErrorKind::ConnectionReset);
@@ -592,6 +709,9 @@ fn reader_loop(mut stream: UnixStream, conn: Arc<HeldConn>, mirror: Mirror) {
                 // go without ending it (our Drop must not kill it) and
                 // without reporting an exit.
                 conn.detach();
+                if let Some((code, _)) = final_exit {
+                    conn.mark_exited(code);
+                }
                 conn.fail_pending(io::ErrorKind::ConnectionReset);
                 lock_unpoisoned(&conn.write).take();
                 return;
@@ -599,6 +719,10 @@ fn reader_loop(mut stream: UnixStream, conn: Arc<HeldConn>, mirror: Mirror) {
             // Unknown kinds: a newer holder's additions — ignore.
             Ok(_) => {}
             Err(_) => {
+                if let Some((code, _)) = final_exit {
+                    finish_exit(&conn, code);
+                    return;
+                }
                 conn.fail_pending(io::ErrorKind::ConnectionReset);
                 if conn.closed.load(Ordering::SeqCst)
                     || conn.is_detached()

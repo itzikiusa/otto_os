@@ -33,19 +33,29 @@ export function releaseFiles(owner: unknown): void {
   cache.release(owner);
 }
 
+export interface ResolveFilesOptions {
+  /** Max concurrent image fetches (default 4). */
+  concurrency?: number;
+  /** Called incrementally as each small batch of resolved files arrives. */
+  onBatch?: (files: ExFile[]) => void;
+  /** Called with file IDs whose fetch failed. */
+  onFailed?: (failedIds: string[]) => void;
+}
+
+const DEFAULT_CONCURRENCY = 4;
+
 /**
- * Resolve a scene's `files` map for Excalidraw: ref entries get their data URL
- * fetched (and `known` learns id → sha); inline entries pass through. Files
- * whose fetch fails are left out (Excalidraw shows its placeholder) rather
- * than failing the whole load, and remembered (`markUnloaded`) so the next
- * save still carries their ref instead of dropping the image. `owner` = the board (released on unmount via
- * `releaseFiles`); `skip` = ids the editor already holds.
+ * Resolve a scene's `files` map for Excalidraw with bounded concurrency and
+ * incremental batch callbacks so slow images never block earlier ones.
+ * Failed fetches are remembered (`markUnloaded`) so saves preserve their ref,
+ * and reported via `opts.onFailed` for user-triggered retry.
  */
 export async function resolveFiles(
   files: Record<string, ExFile> | null | undefined,
   known: Map<string, string>,
   owner: unknown,
   skip: ReadonlySet<string> = new Set(),
+  opts: ResolveFilesOptions = {},
 ): Promise<ExFile[]> {
   const entries = Object.entries(files ?? {}).filter(([id, f]) => {
     if (!f || typeof f !== 'object') return false;
@@ -53,17 +63,33 @@ export async function resolveFiles(
     if (sha) known.set(id, sha); // held server-side, even when we skip the fetch
     return !skip.has(id);
   });
-  const out = await Promise.all(
-    entries.map(async ([id, f]) => {
-      const sha = refSha(f.dataURL);
-      if (!sha) return f;
-      try {
-        return { ...f, dataURL: await fetchFile(sha, owner) };
-      } catch {
-        markUnloaded(known, id, f);
-        return null;
-      }
-    }),
-  );
-  return out.filter((f): f is ExFile => f !== null);
+
+  const concurrency = Math.max(1, opts.concurrency ?? DEFAULT_CONCURRENCY);
+  const resolved: ExFile[] = [];
+  const failedIds: string[] = [];
+
+  // Process in bounded waves so each completed batch is registered incrementally.
+  for (let i = 0; i < entries.length; i += concurrency) {
+    const slice = entries.slice(i, i + concurrency);
+    const wave = await Promise.all(
+      slice.map(async ([id, f]) => {
+        const sha = refSha(f.dataURL);
+        if (!sha) return f;
+        try {
+          return { ...f, dataURL: await fetchFile(sha, owner) };
+        } catch {
+          markUnloaded(known, id, f);
+          failedIds.push(id);
+          return null;
+        }
+      }),
+    );
+    const batch = wave.filter((f): f is ExFile => f !== null);
+    if (batch.length) {
+      resolved.push(...batch);
+      opts.onBatch?.(batch);
+    }
+  }
+  opts.onFailed?.(failedIds);
+  return resolved;
 }

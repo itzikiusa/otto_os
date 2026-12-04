@@ -12,11 +12,12 @@
   import { toasts } from '../../lib/toast.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { ws } from '../../lib/stores/workspace.svelte';
+  import { auth } from '../../lib/stores/auth.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
   import { router } from '../../lib/router.svelte';
   import { registry } from '../../lib/commands.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
-  import AutomateGuide from '../../lib/components/AutomateGuide.svelte';
+  import AutomateGuide from '../../lib/components/LazyAutomateGuide.svelte';
   import AutomateGuideButton from '../../lib/components/AutomateGuideButton.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
@@ -29,7 +30,6 @@
   import { focusAgent, railOrder } from './agentHome';
   import { confirmDeleteAgent } from './confirmDelete';
   import { MASCOT } from './characters';
-  import { loadErrorOf } from './loadError';
   import type { PersonalAgent, RuntimeEvent } from '../../lib/api/types';
   import { onLive } from '../../lib/live';
   import { paListPort } from '../../lib/uiCommands/personalAgentsPort';
@@ -68,13 +68,16 @@
   $effect(() => personalAgents.watch());
   $effect(() => onLive(['agent_runtime_event'], (ev) => personalAgents.applyThreadEvent(ev.event as RuntimeEvent)));
 
-  const agents = $derived(railOrder(personalAgents.agents, (id) => !!personalAgents.autonomyById[id]?.primary));
+  // "Main agent" is per (workspace, owner): another member's never leads here.
+  const isMain = (id: string) => personalAgents.isMain(id, auth.me?.id);
+  const agents = $derived(railOrder(personalAgents.agents, isMain));
   const autonomyLoaded = $derived(agents.length > 0 && agents.every((a) => a.id in personalAgents.autonomyById));
-  const hasMain = $derived(!!personalAgents.primary);
+  const primary = $derived(personalAgents.primaryOf(auth.me?.id));
+  const hasMain = $derived(!!primary);
   const selected = $derived.by<PersonalAgent | null>(() => {
-    return focusAgent(agents, sub === 'rooms' ? '' : sub, personalAgents.primary?.id ?? null);
+    return focusAgent(agents, sub === 'rooms' ? '' : sub, primary?.id ?? null);
   });
-  const loadError = $derived(loadErrorOf(personalAgents, 'agentsError'));
+  const loadError = $derived(personalAgents.agentsError);
 
   // Routines (the Detail pane) and the History / Settings sheet are
   // route-backed. Opening one never replaces the conversation.
@@ -90,7 +93,7 @@
   function chooseAgent(event: MouseEvent): void {
     ctxMenu.showAt(event.currentTarget as HTMLElement, [
       ...agents.map((a) => ({
-        label: `${a.name}${personalAgents.autonomyById[a.id]?.primary ? ' · Main agent' : ''}${!a.enabled ? ' · Paused' : personalAgents.presence(a.id) === 'needs_you' ? ' · Needs you' : personalAgents.presence(a.id) === 'working' ? ' · Working' : ''}`,
+        label: `${a.name}${isMain(a.id) ? ' · Main agent' : ''}${!a.enabled ? ' · Paused' : personalAgents.presence(a.id) === 'needs_you' ? ' · Needs you' : personalAgents.presence(a.id) === 'working' ? ' · Working' : ''}`,
         icon: a.id === selected?.id ? 'check' as const : 'user' as const,
         action: () => select(a.id),
       })),
@@ -103,12 +106,13 @@
     router.go(`personal-agents/${id}`);
   }
 
-  // ⌘K verbs while the module is open.
+  // ⌘K verbs while the module is open — keyed on the agent list itself (order
+  // doesn't matter here), not the rail order that re-sorts per autonomy load.
   $effect(() =>
     registry.register('personal-agents', [
       { id: 'personal-agents.new', title: 'New personal agent…', group: 'Personal Agents', keywords: 'create agent assistant schedule', run: () => { creating = true; } },
       { id: 'personal-agents.rooms', title: 'Open agent channels', group: 'Personal Agents', keywords: 'channel agent rooms talk', run: () => router.go('personal-agents/rooms') },
-      ...agents.flatMap((a) => [
+      ...personalAgents.agents.flatMap((a) => [
         { id: `personal-agents.chat.${a.id}`, title: `Chat with ${a.name}`, group: 'Personal Agents', keywords: 'agent message talk', run: () => router.go(`personal-agents/${a.id}`) },
         { id: `personal-agents.open.${a.id}`, title: `${a.name}: settings`, group: 'Personal Agents', detail: 'Personal agent', keywords: 'agent page settings runs routines', run: () => router.go(`personal-agents/${a.id}/about`) },
       ]),

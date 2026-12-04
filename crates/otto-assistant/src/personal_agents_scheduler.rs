@@ -83,8 +83,11 @@ async fn tick(
     cancel: &CancelSignal,
 ) -> otto_core::Result<()> {
     let now = Utc::now();
-    let mut due = repo.list_enabled_schedules().await?;
-    fixed_times_first(&mut due);
+    let cutoff = (now + chrono::Duration::seconds(1))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let mut due = repo.list_enabled_schedules(Some(&cutoff)).await?;
+    oldest_due_first(&mut due, now);
     // Stop can land while the schedule list is in flight. Do not claim or spawn.
     if !launch_after_await(cancel) {
         return Ok(());
@@ -105,7 +108,11 @@ async fn tick(
         );
         let tz = otto_core::cadence::task_tz(schedule.timezone.as_str());
         // The creation time anchors a never-run cron (first-fire catch-up).
-        let created = parse_ts(&schedule.created_at);
+        let created = schedule
+            .armed_at
+            .as_deref()
+            .and_then(parse_ts)
+            .or_else(|| parse_ts(&schedule.created_at));
         if !otto_core::cadence::is_due_since(&schedule.schedule, last, created, now, tz) {
             continue;
         }
@@ -132,15 +139,30 @@ async fn tick(
     Ok(())
 }
 
-/// An agent runs one routine at a time, and a busy agent's routine is
-/// skipped until a later tick. Tried in creation order, a frequent interval
-/// routine ("every 15 min") that is due again by the time its run ends kept
-/// winning the agent, and a fixed-time routine of the same agent ("Sun–Thu at
-/// 09:00") was skipped every tick and never ran. Fixed times go first; the
-/// interval simply runs on the next free tick.
-fn fixed_times_first<A>(due: &mut [(otto_state::PersonalAgentSchedule, A)]) {
-    due.sort_by_key(|(s, _)| {
-        s.schedule.get("cadence").and_then(|c| c.as_str()) == Some("interval")
+/// An agent services the oldest outstanding occurrence first. Fixed times
+/// win a tie with an interval; the id makes equivalent runs deterministic.
+fn oldest_due_first<A>(due: &mut [(otto_state::PersonalAgentSchedule, A)], now: DateTime<Utc>) {
+    due.sort_by_cached_key(|(s, _)| {
+        let last = s.last_run_at.as_deref().and_then(parse_ts);
+        let armed = s.armed_at.as_deref().and_then(parse_ts);
+        let anchor = otto_core::cadence::effective_cursor(&s.schedule, last, armed)
+            .or(armed)
+            .or_else(|| parse_ts(&s.created_at));
+        let deadline = s
+            .next_run_at
+            .as_deref()
+            .and_then(parse_ts)
+            .or_else(|| {
+                anchor.and_then(|a| {
+                    otto_core::cadence::next_run(
+                        &s.schedule,
+                        a,
+                        otto_core::cadence::task_tz(&s.timezone),
+                    )
+                })
+            })
+            .unwrap_or(now);
+        (deadline, s.schedule["cadence"] == "interval", s.id.clone())
     });
 }
 
@@ -287,7 +309,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fixed_time_routine_is_tried_before_an_interval_of_the_same_agent() {
+    fn fixed_times_win_equal_deadlines() {
         let sched = |id: &str, spec: serde_json::Value| otto_state::PersonalAgentSchedule {
             id: id.into(),
             schedule: spec,
@@ -321,7 +343,7 @@ mod tests {
                 (),
             ),
         ];
-        fixed_times_first(&mut due);
+        oldest_due_first(&mut due, Utc::now());
         let order: Vec<&str> = due.iter().map(|(s, _)| s.id.as_str()).collect();
         assert_eq!(order, ["brief", "daily", "poll"]);
     }

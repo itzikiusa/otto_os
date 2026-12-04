@@ -582,14 +582,17 @@ pub fn proxy_refused(status: u16, body: &[u8]) -> bool {
 pub async fn run(k: &Kubectl, cluster_id: &str, v: &Validated) -> Result<PodHttpResp> {
     let pods = resolve_pods(k, &v.namespace, &v.target).await?;
     let gw = gateway(cluster_id, k).await;
-    let results: Vec<PodHttpResult> = futures_util::stream::iter(pods)
-        .map(|pod| {
-            let gw = gw.clone();
-            async move { one_pod(k, gw.as_deref(), v, pod).await }
-        })
-        .buffered(v.concurrency)
-        .collect()
-        .await;
+    let mut indexed: Vec<(usize, PodHttpResult)> =
+        futures_util::stream::iter(pods.into_iter().enumerate())
+            .map(|(idx, pod)| {
+                let gw = gw.clone();
+                async move { (idx, one_pod(k, gw.as_deref(), v, pod).await) }
+            })
+            .buffer_unordered(v.concurrency)
+            .collect()
+            .await;
+    indexed.sort_by_key(|(idx, _)| *idx);
+    let results: Vec<PodHttpResult> = indexed.into_iter().map(|(_, r)| r).collect();
     if gw.is_some()
         && results
             .iter()

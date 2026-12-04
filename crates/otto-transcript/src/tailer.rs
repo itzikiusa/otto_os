@@ -8,10 +8,35 @@
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use serde_json::Value;
 
 use crate::records::parse_line;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    dev_ino: Option<(u64, u64)>,
+}
+
+impl FileStamp {
+    fn from_meta(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let dev_ino = {
+            use std::os::unix::fs::MetadataExt;
+            Some((meta.dev(), meta.ino()))
+        };
+        #[cfg(not(unix))]
+        let dev_ino = None;
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            dev_ino,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct Tailer {
@@ -21,6 +46,7 @@ pub struct Tailer {
     /// Bytes after the last newline — an in-flight write; prepended on the
     /// next poll.
     pub partial_line: Vec<u8>,
+    last_stamp: Option<FileStamp>,
 }
 
 /// Outcome of one poll.
@@ -39,6 +65,7 @@ impl Tailer {
             path: path.into(),
             offset: 0,
             partial_line: Vec::new(),
+            last_stamp: None,
         }
     }
 
@@ -49,7 +76,15 @@ impl Tailer {
             path: path.into(),
             offset,
             partial_line: Vec::new(),
+            last_stamp: None,
         }
+    }
+
+    /// True when `meta` proves the file has neither grown past `self.offset`
+    /// nor been replaced since the last observed poll.
+    pub fn is_unchanged(&self, meta: &std::fs::Metadata) -> bool {
+        let stamp = FileStamp::from_meta(meta);
+        stamp.len == self.offset && self.last_stamp.as_ref() == Some(&stamp)
     }
 
     /// Read whatever appeared since the last poll. A missing file is not an
@@ -80,19 +115,43 @@ impl Tailer {
         end: Option<u64>,
     ) -> std::io::Result<TailDelta> {
         let mut out = TailDelta::default();
+        if self.last_stamp.is_some() {
+            match std::fs::metadata(&self.path) {
+                Ok(meta) if self.is_unchanged(&meta) => return Ok(out),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    self.last_stamp = None;
+                    return Ok(out);
+                }
+                Err(e) => return Err(e),
+            }
+        }
         let mut f = match std::fs::File::open(&self.path) {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.last_stamp = None;
+                return Ok(out);
+            }
             Err(e) => return Err(e),
         };
-        let len = f.metadata()?.len().min(end.unwrap_or(u64::MAX));
-        if len < self.offset {
+        let meta = f.metadata()?;
+        let stamp = FileStamp::from_meta(&meta);
+        let len = stamp.len.min(end.unwrap_or(u64::MAX));
+        let replaced = self
+            .last_stamp
+            .as_ref()
+            .is_some_and(|prev| prev.dev_ino != stamp.dev_ino);
+        if len < self.offset || replaced {
             // Replaced or truncated: restart from the top.
             self.offset = 0;
             self.partial_line.clear();
+            self.last_stamp = None;
             out.restarted = true;
         }
         if len == self.offset {
+            if self.offset == stamp.len {
+                self.last_stamp = Some(stamp);
+            }
             return Ok(out);
         }
         f.seek(SeekFrom::Start(self.offset))?;
@@ -115,6 +174,7 @@ impl Tailer {
         // The offset tracks every byte READ; the partial line is carried in
         // memory, not re-read.
         self.offset += fresh.len() as u64;
+        self.last_stamp = (self.offset == stamp.len).then_some(stamp);
         let mut buf = std::mem::take(&mut self.partial_line);
         buf.extend_from_slice(&fresh);
         match buf.iter().rposition(|b| *b == b'\n') {
@@ -215,5 +275,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut t = Tailer::new(dir.path().join("nope.jsonl"));
         assert!(t.poll().unwrap().records.is_empty());
+    }
+
+    #[test]
+    fn is_unchanged_tracks_metadata_and_inode_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("t.jsonl");
+        std::fs::write(&p, b"{\"type\":\"a\"}\n").unwrap();
+        let mut t = Tailer::new(&p);
+        assert_eq!(t.poll().unwrap().records.len(), 1);
+        let meta1 = std::fs::metadata(&p).unwrap();
+        assert!(t.is_unchanged(&meta1));
+        std::fs::write(&p, b"{\"type\":\"a\"}\n{\"type\":\"b\"}\n").unwrap();
+        let meta2 = std::fs::metadata(&p).unwrap();
+        assert!(!t.is_unchanged(&meta2));
+        assert_eq!(t.poll().unwrap().records.len(), 1);
+        let tmp = dir.path().join("tmp.jsonl");
+        std::fs::write(&tmp, b"{\"type\":\"x\"}\n{\"type\":\"y\"}\n").unwrap();
+        std::fs::rename(&tmp, &p).unwrap();
+        let meta3 = std::fs::metadata(&p).unwrap();
+        #[cfg(unix)]
+        assert!(!t.is_unchanged(&meta3));
+        let delta = t.poll().unwrap();
+        assert!(delta.restarted);
+        assert_eq!(delta.records.len(), 2);
     }
 }

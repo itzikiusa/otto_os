@@ -9,7 +9,7 @@ import { buildHtmlPreviewDoc, parseDelimitedTable } from '../src/lib/render/prev
 
 const {
   availablePreviewModes, defaultPreviewMode, effectivePreviewMode, filePreviewKind, headingOrdinalAtLine,
-  htmlSandboxFor, parsePreviewModes, PREVIEW_LARGE_CHARS, previewKindForPath, previewNeedsManualRender,
+  htmlSandboxFor, parsePreviewModes, PREVIEW_LARGE_CHARS, PREVIEW_LARGE_JSON_CHARS, previewKindForPath, previewNeedsManualRender,
   previewTextUpdate, resolvePreviewHref,
 } = kinds;
 
@@ -81,7 +81,8 @@ test('large files render on demand; small ones live', () => {
   assert.equal(previewNeedsManualRender('markdown', PREVIEW_LARGE_CHARS), false);
   assert.equal(previewNeedsManualRender('markdown', PREVIEW_LARGE_CHARS + 1), true);
   assert.equal(previewNeedsManualRender('html', 2_000_000), true);
-  assert.equal(previewNeedsManualRender('json', 5_000_000), false, 'the JSON tree is lazy by itself');
+  assert.equal(previewNeedsManualRender('json', PREVIEW_LARGE_JSON_CHARS), false);
+  assert.equal(previewNeedsManualRender('json', PREVIEW_LARGE_JSON_CHARS + 1), true, 'large JSON gates full parse until requested');
   assert.equal(previewNeedsManualRender('image', 9_000_000), false);
 });
 

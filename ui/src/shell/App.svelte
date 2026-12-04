@@ -25,6 +25,7 @@
     SharePageChunk, HandoverChunk, AttachIssueChunk, AttachProductStoryChunk,
     BroadcastModalChunk, NewSessionChunk, NewWorkspaceChunk, SlackSendChunk,
     PaletteChunk, TriageBarChunk, ShortcutsOverlayChunk, FloatingBarChunk, UpdateHostChunk, FindInPageChunk,
+    SidePaneChunk,
   } from './overlays.svelte';
   import { triage } from './triage.svelte';
   import { loadErrorText } from '../lib/loadError';
@@ -48,7 +49,6 @@
   import { rightPanel } from '../lib/stores/rightPanel.svelte';
   import { startWindowDrag, windowDrag } from '../lib/windowDrag';
   import { isPopout, isEmbedded, popoutTitle, currentRoute, closePopoutWindow } from '../lib/desktop';
-  import SidePane from './SidePane.svelte';
   import {
     pageKeyOf,
     loadedPage,
@@ -156,10 +156,9 @@
     pagePaintMarked = true;
     requestAnimationFrame(() => setTimeout(() => performance.mark('otto:page-painted'), 0));
   });
-  // The Agents loader starts the right panel's chunk without waiting on it;
-  // re-ask while it's on screen so a failed load retries.
+  // Load the Side panel chunk on demand once opened (zero cost while closed).
   $effect(() => {
-    if (showRightPanel && !loadedRightPanel()) void ensureRightPanel();
+    if (showRightPanel && ui.rightOpenNow && !loadedRightPanel()) void ensureRightPanel();
   });
   $effect(() => {
     if (isEmbedded || isPopout) return;
@@ -1062,9 +1061,11 @@
         class="mtop-btn"
         class:active={ui.rightOpenNow}
         onclick={() => ui.toggleRight()}
-        title={SIDE_PANEL}
+        title={ui.rightOpenNow ? `Hide ${SIDE_PANEL} (⌘J)` : `Show ${SIDE_PANEL} (⌘J)`}
         aria-label={SIDE_PANEL}
         aria-expanded={ui.rightOpenNow}
+        aria-keyshortcuts="Meta+J"
+        data-testid="open-side-panel"
       >
         <Icon name="panel" size={20} />
       </button>
@@ -1121,15 +1122,12 @@
             {/if}
           </div>
 
-          <!-- The Side panel (rail + Git/Files/Notes/… content) on every page. In
-               every Agents layout — tabbed, split, AND tiled — it tracks the focused
-               session (`ws.activeSession`); elsewhere a workspace folder. It belongs
-               to the main pane, so a side-by-side split keeps it there. -->
+          <!-- On-demand Side panel (Git/Files/Notes/…): zero edge chrome when
+               closed so page content extends cleanly to the right edge. -->
           {#if showRightPanel}
-            <Drawer bind:open={() => ui.rightOpenNow, (open) => ui.setRight(open, ui.rightTabNow)} inline={!compactShell} side="right" label={SIDE_PANEL} width={viewport.isPhone ? '100vw' : 'min(92vw, 360px)'}>
-              <!-- Its chunk starts with the Agents page, or on first show (pages.svelte.ts). -->
-              {@const RightPanel = loadedRightPanel()}
-              {#if RightPanel}<RightPanel forceOpen={compactShell} />{:else}<div class="rp-loading" class:rail-slot={!compactShell}>{#if compactShell}<Skeleton rows={4} height={28} label="the {SIDE_PANEL}" />{/if}</div>{/if}
+            {@const RightPanel = loadedRightPanel()}
+            <Drawer bind:open={() => ui.rightOpenNow, (open) => ui.setRight(open, ui.rightTabNow)} inline={!compactShell} bare={!!RightPanel} side="right" label={SIDE_PANEL} width={viewport.isPhone ? '100vw' : 'min(92vw, 380px)'}>
+              {#if RightPanel}<RightPanel forceOpen={compactShell} />{:else if ui.rightOpenNow}<div class="rp-loading"><Skeleton rows={4} height={28} label="the {SIDE_PANEL}" /></div>{/if}
             </Drawer>
           {/if}
         </div>
@@ -1138,7 +1136,7 @@
         <SplitDivider label={`${mainMeta.label} and ${sideMeta.label}`} />
       {/if}
       {#if sideMeta && (sidePane.showing || sidePane.retained)}
-        <SidePane label={sideMeta.label} />
+        <LazyMount lazy={SidePaneChunk} what="the side pane" quiet props={{ label: sideMeta.label }} />
       {/if}
     </div>
   </div>
@@ -1192,13 +1190,6 @@
 <style>
   .rp-loading {
     padding: 12px;
-  }
-  /* Desktop: hold the rail's 36px while its chunk lands (no layout jump). Not `.rail`: the module nav owns it. */
-  .rp-loading.rail-slot {
-    width: 36px;
-    padding: 0;
-    flex-shrink: 0;
-    border-inline-start: 1px solid var(--border);
   }
   .shell {
     /* 100% (of #app), NOT 100vh — in the transparent overlay-titlebar

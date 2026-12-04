@@ -70,6 +70,7 @@ pub(in crate::workflow_engine) async fn drive(cx: RunCx<'_>, rs: &mut RunState, 
         return;
     }
     let graph = &cx.workflow.graph;
+    let ancestors = otto_workflows::graph::AncestorIndex::new(graph);
     let has_output: HashSet<String> = rs.outputs.keys().cloned().collect();
     let init = Init {
         states: &rs.states,
@@ -138,6 +139,10 @@ pub(in crate::workflow_engine) async fn drive(cx: RunCx<'_>, rs: &mut RunState, 
                     let input = assemble_input(&sources, &rs.outputs, cx.input);
                     let node = &graph.nodes[idx];
                     let board = &board;
+                    // List only settled ancestors and the loop's own earlier files.
+                    let mut listed = board.step_nos_of(ancestors.of(idx));
+                    listed.insert(step_no);
+                    cx.files.set_listed_steps(step_no as usize, listed);
                     active.push(otto_core::heap(move || async move {
                         cx.env.budget.on_start().await;
                         let run =
@@ -254,14 +259,6 @@ async fn run_node(
             resumed_since = Some(std::time::SystemTime::from(started));
         }
     }
-    // The preamble lists the settled ancestors' step files (and this node's
-    // own, for a loop's earlier iterations), never a sibling's (§5.2).
-    let mut listed = board.step_nos_of(&otto_workflows::graph::ancestors(
-        &cx.workflow.graph,
-        &node.id,
-    ));
-    listed.insert(step_no);
-    cx.files.set_listed_steps(step_no as usize, listed);
     st.status = NodeStatus::Running;
     st.started_at = Some(chrono::Utc::now());
     st.logs = vec![format!("▶ {} started", node.kind)];
@@ -768,6 +765,7 @@ async fn settle(
         ctx,
         workflow,
         run_id,
+        repo,
         input,
         files,
         progress,
@@ -818,6 +816,11 @@ async fn settle(
                 failure.as_deref(),
                 Some(attempt_started),
             );
+            if failure.is_none() && node.kind == "agent_prompt" {
+                repo.record_handoff(run_id, &node.id, step_file_base)
+                    .await
+                    .unwrap_or_else(|e| tracing::warn!(%run_id, node_id = %node.id, "could not record handoff: {e}"));
+            }
             logs.append(&mut flogs);
             merge_published_refs(files, &out);
             // R5.1: the step succeeded — stop the agent session it spawned.

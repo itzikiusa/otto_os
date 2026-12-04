@@ -28,8 +28,10 @@
 //!   POST /api/v1/canvas/scenes/{id}/assist   (ws editor) → AssistResult
 //!   POST /api/v1/canvas/assist/preview       (canvas edit) → AssistResult
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path, State};
 use axum::routing::post;
@@ -131,10 +133,42 @@ pub async fn assist_scene(
         .await
         .map_err(ApiError)?;
 
-    // Resolve the scene's current source + format from its opaque doc.
-    let doc: Value = serde_json::from_str(&scene.doc_json).unwrap_or(Value::Null);
-    let format = doc_format(&doc);
-    let current = current_source(&doc, &format);
+    // One Ask AI turn per scene, held BEFORE parsing/splitting large board JSON
+    // so rejected duplicate turns don't burn CPU or allocations (S4-20).
+    let claim = claim_scene(&scene.id).ok_or_else(|| {
+        ApiError(Error::Conflict(
+            "an Ask AI turn is already running on this canvas".into(),
+        ))
+    })?;
+
+    // Resolve the scene's current source + format from its opaque doc,
+    // offloading large boards from the async runtime.
+    const PREPARE_OFF_RUNTIME_ABOVE: usize = 256 * 1024;
+    let doc_json_raw = scene.doc_json.clone();
+    let prepare = move || {
+        let doc: Value = serde_json::from_str(&doc_json_raw).unwrap_or(Value::Null);
+        let format = doc_format(&doc);
+        let current = current_source(&doc, &format);
+        // On an Excalidraw board the agent only sees (and rewrites) what it can
+        // express — shapes, id-routed arrows, text. Images, freehand, lines, frames
+        // and the base64 `files` map are set aside and merged back into whatever
+        // it writes (C2), so an Ask AI turn can no longer erase them — and the
+        // prompt no longer carries megabytes of inlined image data.
+        let (agent_view, keep) = if format == "excalidraw" {
+            split_excalidraw(&current)
+        } else {
+            (current.clone(), ExcalidrawKeep::default())
+        };
+        (doc, format, current, agent_view, keep)
+    };
+    let (doc, format, current, agent_view, keep) =
+        if scene.doc_json.len() > PREPARE_OFF_RUNTIME_ABOVE {
+            tokio::task::spawn_blocking(prepare)
+                .await
+                .map_err(|e| ApiError(Error::Internal(format!("canvas prepare: {e}"))))?
+        } else {
+            prepare()
+        };
 
     // Materialize the source into the scene's own directory (the agent's cwd, so
     // a resumed session always finds the same file). Scene ids are daemon-minted,
@@ -153,24 +187,6 @@ pub async fn assist_scene(
         ))));
     }
     let file_path = dir.join(file_name(&format));
-    // On an Excalidraw board the agent only sees (and rewrites) what it can
-    // express — shapes, id-routed arrows, text. Images, freehand, lines, frames
-    // and the base64 `files` map are set aside and merged back into whatever
-    // it writes (C2), so an Ask AI turn can no longer erase them — and the
-    // prompt no longer carries megabytes of inlined image data.
-    let (agent_view, keep) = if format == "excalidraw" {
-        split_excalidraw(&current)
-    } else {
-        (current.clone(), ExcalidrawKeep::default())
-    };
-    // One Ask AI turn per scene, held across the file write, the turn and
-    // the commit (S4-20); the shared job runs the turn, the live "draws
-    // itself" poll and Stop (architecture-4-02).
-    let claim = claim_scene(&scene.id).ok_or_else(|| {
-        ApiError(Error::Conflict(
-            "an Ask AI turn is already running on this canvas".into(),
-        ))
-    })?;
     let target = SceneTurn {
         ctx: ctx.as_ref(),
         scene: &scene,
@@ -185,6 +201,7 @@ pub async fn assist_scene(
         current,
         agent_view,
         keep,
+        last_live_emit: Mutex::new(None),
     };
     match run_assist_job(ctx.sessions(), &target, &claim).await {
         AssistOutcome::Applied { applied, .. } => Ok(Json(applied)),
@@ -221,6 +238,8 @@ struct SceneTurn<'a> {
     /// What the agent sees and rewrites (C2: the rest is in `keep`).
     agent_view: String,
     keep: ExcalidrawKeep,
+    /// Coalesce rapid live preview broadcasts (`on_live` hash + min interval).
+    last_live_emit: Mutex<Option<(Instant, u64)>>,
 }
 
 impl AssistTarget for SceneTurn<'_> {
@@ -283,9 +302,26 @@ impl AssistTarget for SceneTurn<'_> {
     }
 
     fn on_live(&self, bytes: &[u8]) {
+        const LIVE_EMIT_MIN_INTERVAL: Duration = Duration::from_millis(350);
         let Ok(content) = std::str::from_utf8(bytes) else {
             return;
         };
+        let mut hasher = DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        let hash = hasher.finish();
+        {
+            let mut guard = self
+                .last_live_emit
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            if let Some((prev_at, prev_hash)) = *guard {
+                if prev_hash == hash || now.duration_since(prev_at) < LIVE_EMIT_MIN_INTERVAL {
+                    return;
+                }
+            }
+            *guard = Some((now, hash));
+        }
         let _ = self.ctx.events().send(Event::CanvasUpdated {
             workspace_id: self.scene.workspace_id.clone(),
             scene_id: self.scene.id.clone(),

@@ -5,9 +5,11 @@
   import { loadErrorText } from '../../lib/loadError';
   import { pollWhileVisible } from '../../lib/poll';
   import type { SessionNetwork } from '../../lib/api/types';
-  import NetworkProfilePicker from './NetworkProfilePicker.svelte';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { copyWithToast } from '../../lib/clipboard';
+  const NetworkProfilePickerLazy = lazyComponent(() => import('./NetworkProfilePicker.svelte'));
   let { sessionId, workspaceId, selectedProfileId = '', editable = false, manageEditable = false, defaultOpen = false, onchange }: {
     sessionId: string; workspaceId: string; selectedProfileId?: string; editable?: boolean; manageEditable?: boolean;
     /** Start expanded (opened on purpose from the session's ⋯ menu). */
@@ -103,14 +105,19 @@
     {/each}
     {#if error}<p class="error">{error}</p>{/if}
     <button type="button" class="btn small" onclick={() => refresh++}>Refresh network status</button>
-    {#if editable && onchange}
-      <NetworkProfilePicker
-        {workspaceId}
-        value={selectedProfileId}
-        onchange={(id) => void choose(id)}
-        onprofilesaved={(p) => { if (p.id === selectedProfileId) refresh++; }}
-        editable={manageEditable}
-        disabled={busy}
+    {#if editable && onchange && open}
+      <LazyMount
+        lazy={NetworkProfilePickerLazy}
+        what="network profile picker"
+        quiet
+        props={{
+          workspaceId,
+          value: selectedProfileId,
+          onchange: (id: string) => void choose(id),
+          onprofilesaved: (p: { id: string }) => { if (p.id === selectedProfileId) refresh++; },
+          editable: manageEditable,
+          disabled: busy,
+        }}
       />
       <p>Profile changes apply on the next restart.</p>
     {/if}

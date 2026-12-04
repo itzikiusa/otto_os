@@ -14,8 +14,14 @@ use std::time::{Duration, Instant};
 /// Frames a viewer may have un-acked at once.
 pub const WINDOW: usize = 2;
 
-/// `(jpeg quality, everyNthFrame)` from best to cheapest.
-pub const LEVELS: [(u8, u32); 5] = [(80, 1), (65, 1), (50, 1), (40, 2), (35, 3)];
+/// `(jpeg quality, everyNthFrame, maximum pixel scale)` from best to cheapest.
+pub const LEVELS: [(u8, u32, f64); 5] = [
+    (80, 1, 2.0),
+    (65, 1, 1.5),
+    (50, 1, 1.0),
+    (40, 2, 1.0),
+    (35, 3, 1.0),
+];
 
 /// Level a new session starts at.
 pub const START_LEVEL: usize = 1;
@@ -54,6 +60,20 @@ impl<T> ViewerFlow<T> {
         self.in_flight.len() < WINDOW
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.in_flight.is_empty()
+    }
+
+    pub fn expects_ack(&self, seq: u64) -> bool {
+        self.in_flight.iter().any(|(sent, _)| *sent == seq)
+    }
+
+    pub fn stalled(&self, now: Instant, limit: Duration) -> bool {
+        self.in_flight
+            .front()
+            .is_some_and(|(_, at)| now.saturating_duration_since(*at) >= limit)
+    }
+
     /// A new frame `seq`. Returns it when it should be sent now; otherwise it
     /// is held (replacing — and counting as dropped — any older held frame).
     pub fn offer(&mut self, seq: u64, item: T, now: Instant) -> Option<T> {
@@ -71,6 +91,9 @@ impl<T> ViewerFlow<T> {
     /// The viewer drew `seq` (acks are cumulative). Returns the held frame
     /// when the window now has room for it.
     pub fn ack(&mut self, seq: u64, now: Instant) -> Option<T> {
+        if !self.expects_ack(seq) {
+            return None;
+        }
         let mut sample = None;
         while let Some(&(s, at)) = self.in_flight.front() {
             if s > seq {
@@ -131,7 +154,7 @@ impl Adaptive {
         }
     }
 
-    pub fn params(&self) -> (u8, u32) {
+    pub fn params(&self) -> (u8, u32, f64) {
         LEVELS[self.level]
     }
 
@@ -153,7 +176,7 @@ impl Adaptive {
     /// Decide at `now`; `Some(new params)` when the level changed (the caller
     /// restarts the screencast with them). Resets the observation window
     /// whenever it evaluates.
-    pub fn decide(&mut self, now: Instant) -> Option<(u8, u32)> {
+    pub fn decide(&mut self, now: Instant) -> Option<(u8, u32, f64)> {
         let since = now.saturating_duration_since(self.last_change);
         if since < MIN_CHANGE_GAP {
             return None;
@@ -226,6 +249,8 @@ mod tests {
         let mut f: ViewerFlow<u64> = ViewerFlow::default();
         f.offer(1, 1, t0);
         f.offer(2, 2, t0);
+        assert_eq!(f.ack(99, t0), None);
+        assert!(!f.has_capacity(), "a future ACK must not open the window");
         // Ack of 2 retires 1 as well.
         assert_eq!(f.ack(2, t0 + Duration::from_millis(100)), None);
         assert!(f.has_capacity());

@@ -59,6 +59,8 @@ class DesignLibrary {
   // Replaced wholesale on every load, never mutated → raw (no deep proxy over
   // up to 500 hits), with id-keyed indexes for the per-card lookups.
   hits: DesignSearchHit[] = $state.raw([]);
+  /** Brand kits fetched directly by `format: 'otto-brand'` so older kits never fall out of the general LIBRARY_LIMIT window. */
+  brandKits: DesignSearchHit[] = $state.raw([]);
   /** The library reads at most LIBRARY_LIMIT designs (newest first); the
    *  grids page their own cards from the server, so only lookups and the
    *  lobby rail's counts see this cap. True when it was hit, so the rail's
@@ -107,18 +109,31 @@ class DesignLibrary {
     return storyKeysFor(this.hitOf(artifactId)?.story_ids ?? [], this.stories);
   }
 
+  private async fetchAllBrandKits(): Promise<DesignSearchHit[]> {
+    const page = 200;
+    const all: DesignSearchHit[] = [];
+    for (let offset = 0; offset < 2000; offset += page) {
+      const batch = await design.search('', { format: 'otto-brand', limit: page, offset });
+      all.push(...batch);
+      if (batch.length < page) break;
+    }
+    return all;
+  }
+
   async load(): Promise<void> {
     const my = ++this.seq;
     this.loading = true;
     try {
-      const [hits, projects] = await Promise.all([
+      const [hits, projects, brandKits] = await Promise.all([
         design.search('', { limit: LIBRARY_LIMIT }),
         design.listProjects(),
+        this.fetchAllBrandKits(),
       ]);
       if (my !== this.seq) return;
       // Keep the arrays when nothing a card shows changed, so the id maps,
       // grids and thumbnails see no change at all (SD-16).
       if (!sameHits(this.hits, hits)) this.hits = hits;
+      if (!sameHits(this.brandKits, brandKits)) this.brandKits = brandKits;
       if (!sameProjects(this.projects, projects)) this.projects = projects;
       this.truncated = hits.length >= LIBRARY_LIMIT;
       this.error = null;

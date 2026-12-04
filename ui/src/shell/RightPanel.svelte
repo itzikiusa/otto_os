@@ -1,9 +1,8 @@
 <script module lang="ts">
-  // Each tab's panel is its own chunk, loaded on demand or warmed on rail hover
+  // Each tab's panel is its own chunk, loaded on demand or warmed on tab hover
   // (perf G1). One promise per panel shared across instances.
   import type { Component } from 'svelte';
   import { toastError } from '../lib/toastError';
-  import { announce } from '../lib/announce.svelte';
   import LoadState from '../lib/components/LoadState.svelte';
   import { SvelteMap } from 'svelte/reactivity';
   import { ui as uiStore, RIGHT_MIN, RIGHT_MAX } from '../lib/stores/ui.svelte';
@@ -60,26 +59,30 @@
 </script>
 
 <script lang="ts">
-  // The Side panel (⌘J), on every page: vibrant macOS chrome header + icon
-  // rail, opaque content body, live rail badges, hover chunk prefetch,
-  // per-tab width memory with snap-to-collapse, and rail customization menu.
+  // On-demand Side panel (⌘J), Threads-style tabbed inspector drawer:
+  // zero edge chrome while closed; when opened, renders a single tabbed
+  // header (open tabs + "+" picker + "⋯" actions + "✕" close), resizable width
+  // with per-tab memory and snap-to-collapse, and lazy-loaded tab bodies.
   import Icon from '../lib/components/Icon.svelte';
   import Skeleton from '../lib/components/Skeleton.svelte';
-  import FolderPicker from '../lib/components/LazyFolderPicker.svelte';
+  import LazyMount from '../lib/components/LazyMount.svelte';
+  import { lazyComponent } from '../lib/lazy-component.svelte';
   import { ui } from '../lib/stores/ui.svelte';
-  import { FULL_PAGE_ROUTES, SIDE_PANEL, railClick } from '../lib/rightTabs';
+  import { FULL_PAGE_ROUTES, SIDE_PANEL } from '../lib/rightTabs';
   import { rightPanel, LS_PICKS, type RailTab } from '../lib/stores/rightPanel.svelte';
-  import { api, getToken } from '../lib/api/client';
-  import type { FsStat } from '../lib/api/types';
+  import { sidePanelBadges } from './sidePanelBadges.svelte';
+  import { getToken } from '../lib/api/client';
   import { startMouseDrag } from '../lib/dragCursor';
+
+  const FolderBarLazy = lazyComponent(() => import('./RightPanelFolderBar.svelte'));
   import { router } from '../lib/router.svelte';
   import { ws } from '../lib/stores/workspace.svelte';
   import { git } from '../lib/stores/git.svelte';
-  import { activity } from '../lib/stores/activity.svelte';
   import { browser } from '../lib/stores/browser.svelte';
-  import { ctxMenu, type MenuItem } from '../lib/contextmenu.svelte';
+  import { ctxMenu } from '../lib/contextmenu.svelte';
   import { loadErrorText } from '../lib/loadError';
-  import { onDestroy, untrack } from 'svelte';
+  import { onTabKey } from '../lib/tabKeys';
+  import { onDestroy, tick, untrack } from 'svelte';
   import { reloadForStaleChunk } from '../lib/staleChunk';
 
   interface Props {
@@ -92,12 +95,20 @@
   const maxWidth = $derived(Math.max(RIGHT_MIN, Math.min(RIGHT_MAX, winWidth - 360)));
 
   const tabs = $derived(rightPanel.tabs);
+  const openTabs = $derived(rightPanel.openTabs);
   const shown = $derived(rightPanel.shown);
   const shownTab = $derived(tabs.find((t) => t.id === shown) ?? null);
   const pageTab = $derived(rightPanel.pageTabs.find((t) => t.id === shown) ?? null);
   const open = $derived((ui.rightOpenNow || forceOpen) && shown !== null);
   const compactHead = $derived(!forceOpen && rightPanel.module === 'agents');
-  const railHidden = $derived(!forceOpen && !open && rightPanel.railAutoHide);
+
+  // Ensure any tab opened programmatically (⌘K, file link, StatusBar) joins openTabs.
+  $effect(() => {
+    if (open && shown) {
+      const id = shown;
+      untrack(() => rightPanel.ensureOpenTab(id));
+    }
+  });
 
   // Per-tab width memory: restore each tab's remembered width on switch.
   let resizing = $state(false);
@@ -155,11 +166,31 @@
     ui.setRightWidth(def);
   }
 
-  function onRail(id: string): void {
-    const next = forceOpen ? { open: true, tab: id } : railClick(ui.rightOpenNow, shown, id);
-    ui.setRight(next.open, next.tab as typeof ui.rightTab);
-    rightPanel.pageTabs.find((t) => t.id === id)?.onshow?.(next.open);
+  function selectTab(id: string): void {
+    rightPanel.ensureOpenTab(id);
+    ui.setRight(true, id as typeof ui.rightTab);
+    rightPanel.pageTabs.find((t) => t.id === id)?.onshow?.(true);
   }
+
+  let tabsEl = $state<HTMLDivElement | null>(null);
+  let addBtnEl = $state<HTMLButtonElement | null>(null);
+
+  function closeTab(id: string): void {
+    const page = rightPanel.pageTabs.find((t) => t.id === id);
+    const next = rightPanel.closeOpenTab(id);
+    page?.onshow?.(false);
+    if (next) {
+      ui.setRight(true, next as typeof ui.rightTab);
+      rightPanel.pageTabs.find((t) => t.id === next)?.onshow?.(true);
+      void tick().then(() => {
+        const btn = tabsEl?.querySelector<HTMLButtonElement>(`.rp-tab-btn[data-tab="${CSS.escape(next)}"]`);
+        (btn ?? addBtnEl)?.focus({ preventScroll: true });
+      });
+    } else {
+      ui.setRight(false, ui.rightTabNow);
+    }
+  }
+
   function collapse(): void {
     const page = rightPanel.pageTabs.find((t) => t.id === shown);
     ui.toggleRight();
@@ -170,6 +201,15 @@
     const k = panelKeyOf(id, ui.browserPanelVersion);
     if (k && !panels.has(k)) void loadPanel(k);
   }
+
+  // Keep the active tab visible in the horizontal strip when switched via ⌘K or "+".
+  $effect(() => {
+    const id = open ? shown : null;
+    if (!id || !tabsEl) return;
+    tabsEl
+      .querySelector(`.rp-tab-btn[data-tab="${CSS.escape(id)}"]`)
+      ?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+  });
 
   // Return focus to main content on Escape inside the panel (when not consumed
   // by an input/menu/dialog).
@@ -186,102 +226,73 @@
     }
   }
 
-  // Closing the panel hands focus back to the rail button that owned it.
+  // Closing the panel hands focus back to the header Side panel toggle.
   let asideEl = $state<HTMLElement | null>(null);
   let wasOpen = false;
-  let lastShown: string | null = null;
   $effect.pre(() => {
     const isOpen = open;
-    const tab = shown;
     if (wasOpen && !isOpen && !forceOpen) {
       const active = document.activeElement;
       const inPanel = !active || active === document.body || !!asideEl?.contains(active);
-      const id = lastShown;
       if (inPanel) {
         queueMicrotask(() => {
-          const btn = railEl?.querySelector<HTMLButtonElement>(`.strip-btn[data-tab="${CSS.escape(id ?? '')}"]`)
-            ?? railEl?.querySelector<HTMLButtonElement>('.strip-btn');
-          btn?.focus();
+          const btn =
+            document.querySelector<HTMLButtonElement>('[data-testid="open-side-panel"]') ??
+            document.querySelector<HTMLButtonElement>('[data-testid="statusbar-side-panel"]');
+          btn?.focus({ preventScroll: true });
         });
       }
     }
     wasOpen = isOpen;
-    if (isOpen) lastShown = tab;
   });
 
-  // Rail keys: ↑/↓/Home/End move focus; Space/Enter open immediately.
-  let railEl = $state<HTMLElement | null>(null);
-  function onRailKey(e: KeyboardEvent): void {
-    const btns = Array.from(railEl?.querySelectorAll<HTMLButtonElement>('.strip-btn') ?? []);
-    const i = btns.indexOf(document.activeElement as HTMLButtonElement);
-    if (e.key === 'Enter' || e.key === ' ') {
-      if (i >= 0 && btns[i]?.dataset.tab) {
-        e.preventDefault();
-        onRail(btns[i].dataset.tab!);
-      }
-      return;
-    }
-    let next = -1;
-    if (e.key === 'ArrowDown') next = (i + 1) % btns.length;
-    else if (e.key === 'ArrowUp') next = (i - 1 + btns.length) % btns.length;
-    else if (e.key === 'Home') next = 0;
-    else if (e.key === 'End') next = btns.length - 1;
-    if (next < 0 || !btns.length) return;
-    e.preventDefault();
-    btns[next].focus();
+  // "+" picker menu: every tab available on this page (page tabs + shell tabs).
+  function openAddMenu(e: MouseEvent): void {
+    const anchor = e.currentTarget as HTMLElement;
+    void import('./rightPanelMenus').then(({ buildAddTabItems }) => {
+      const items = buildAddTabItems(tabs, shown, tabBadge, selectTab);
+      if (items.length > 0) ctxMenu.showAt(anchor, items, { align: 'end' });
+    });
   }
 
-  // Right-click customization menu on the right rail.
-  function railMenu(e: MouseEvent, tab?: RailTab): void {
-    const items: MenuItem[] = [];
-    if (tab && !tab.page) {
-      const fullRoute = FULL_PAGE_ROUTES[tab.id];
-      if (fullRoute) {
-        items.push({ label: `Open ${tab.label} full page`, icon: 'external', action: () => router.go(fullRoute) });
-      }
-      items.push({
-        label: `Hide ${tab.label}`,
-        icon: 'eyeOff',
-        disabled: rightPanel.shellTabs.length <= 1,
-        action: () => rightPanel.hideTab(tab.id),
+  // Tab right-click menu.
+  function tabMenu(e: MouseEvent, tab: RailTab): void {
+    e.preventDefault();
+    const pos = { clientX: e.clientX, clientY: e.clientY } as MouseEvent;
+    void import('./rightPanelMenus').then(({ buildTabMenuItems }) => {
+      const items = buildTabMenuItems(tab, openTabs.length, {
+        openRoute: (r) => router.go(r),
+        closeTab,
+        closeOtherTabs: (id) => {
+          rightPanel.closeOtherTabs(id);
+          selectTab(id);
+        },
       });
-    }
-    if (rightPanel.hiddenTabs.length > 0) {
-      items.push({ label: 'Show all tabs', icon: 'eye', action: () => rightPanel.showAllTabs() });
-    }
-    if (items.length > 0) items.push({ separator: true });
-    if (!forceOpen) {
-      items.push({
-        label: 'Auto-hide rail when collapsed',
-        checked: rightPanel.railAutoHide,
-        action: () => rightPanel.setRailAutoHide(!rightPanel.railAutoHide),
+      ctxMenu.show(pos, items);
+    });
+  }
+
+  // "⋯" panel menu: full-page pop-out, expand/restore width, reset width, close others.
+  function openPanelMenu(e: MouseEvent): void {
+    const anchor = e.currentTarget as HTMLElement;
+    void import('./rightPanelMenus').then(({ buildPanelMenuItems }) => {
+      const items = buildPanelMenuItems(shownTab, {
+        forceOpen,
+        rightWide: ui.rightWide,
+        openTabCount: openTabs.length,
+        openRoute: (r) => router.go(r),
+        toggleWide: () => ui.toggleRightWide(),
+        resetWidth: resetCurrentWidth,
+        closeTab,
+        closeOtherTabs: (id) => rightPanel.closeOtherTabs(id),
       });
-      items.push({
-        label: 'Reset panel width',
-        icon: 'refresh',
-        action: resetCurrentWidth,
-      });
-    }
-    if (items.length > 0) ctxMenu.show(e, items);
+      if (items.length > 0) ctxMenu.showAt(anchor, items, { align: 'end' });
+    });
   }
 
   // ── folder bar (Git) ────────────────────────────────────────────────────
   const folder = $derived(rightPanel.folder);
   const folderName = $derived(folder.split('/').filter(Boolean).at(-1) ?? folder);
-  let pickerOpen = $state(false);
-  let pickMissing = $state(false);
-  $effect(() => {
-    const path = rightPanel.picked ? folder : '';
-    pickMissing = false;
-    if (!path) return;
-    let live = true;
-    api
-      .get<FsStat>(`/fs/stat?path=${encodeURIComponent(path)}`)
-      .then((st) => { if (live) pickMissing = !st.is_dir; })
-      .catch((e: unknown) => { if (live) pickMissing = (e as { status?: number })?.status === 404; })
-      .finally(() => { if (live && pickMissing) announce('The picked folder was not found.'); });
-    return () => { live = false; };
-  });
   $effect(() => {
     const ids = ws.workspaces.map((w) => w.id);
     if (ids.length) untrack(() => rightPanel.prunePicks(ids));
@@ -293,38 +304,8 @@
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
   });
-  function folderMenu(e: MouseEvent): void {
-    const root = ws.current?.root_path ?? '';
-    const items: MenuItem[] = [
-      {
-        label: root ? `Workspace folder · ${root.split('/').filter(Boolean).at(-1) ?? root}` : 'Workspace folder',
-        icon: 'folder',
-        checked: !rightPanel.picked,
-        disabled: !root,
-        title: root || 'This workspace has no folder. Choose one below.',
-        pinned: true,
-        action: () => rightPanel.pickFolder(null),
-      },
-      { label: 'Choose folder…', icon: 'folder', pinned: true, action: () => (pickerOpen = true) },
-    ];
-    const repos = git.repos.filter((r) => r.path && r.path !== root);
-    if (repos.length) {
-      items.push({ separator: true, pinned: true });
-      for (const r of repos) {
-        items.push({ label: r.name, icon: 'branch', hint: 'repository', title: r.path, checked: folder === r.path, action: () => rightPanel.pickFolder(r.path) });
-      }
-    }
-    const others = ws.workspaces.filter((w) => w.id !== ws.currentId && w.root_path);
-    if (others.length) {
-      items.push({ separator: true, pinned: true });
-      for (const w of others) {
-        items.push({ label: w.name, icon: 'folder', hint: 'workspace', title: w.root_path, checked: folder === w.root_path, action: () => rightPanel.pickFolder(w.root_path) });
-      }
-    }
-    ctxMenu.showAt(e.currentTarget as HTMLElement, items, { filter: repos.length + others.length > 8, filterPlaceholder: 'Find a repository or workspace' });
-  }
 
-  // ── context subtitle + live corner badges ───────────────────────────────
+  // ── context subtitle + live badges ──────────────────────────────────────
   const contextSub = $derived.by(() => {
     if (!shown) return '';
     if (shown === 'git') return git.primary?.name ?? folderName;
@@ -335,15 +316,24 @@
     return '';
   });
 
-  const activeSid = $derived(rightPanel.session ? (ws.activeSession?.id ?? null) : null);
-  const gitDirtyCount = $derived(git.primaryStatus?.changes.length ?? 0);
-  const outputsCount = $derived(activeSid ? activity.artifacts(activeSid).length : 0);
   const browserTabCount = $derived(browser.tabs.length);
-  const activityTone = $derived.by((): 'error' | 'working' | null => {
-    if (!activeSid) return null;
-    if (activity.trail(activeSid).some((e) => e.level === 'error')) return 'error';
-    if (ws.statusMap[activeSid] === 'working' || activity.tasks(activeSid).some((t) => t.status === 'in_progress')) return 'working';
-    return null;
+
+  // Edge fade while the tab strip still hides tabs past its end.
+  let tabsFade = $state(false);
+  $effect(() => {
+    const el = tabsEl;
+    void openTabs.length;
+    void contextSub;
+    if (!el) return;
+    const update = () => (tabsFade = el.scrollWidth - el.clientWidth - Math.abs(el.scrollLeft) > 1);
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    el.addEventListener('scroll', update, { passive: true });
+    return () => {
+      ro.disconnect();
+      el.removeEventListener('scroll', update);
+    };
   });
 
   // ── notes ────────────────────────────────────────────────────────────────
@@ -435,10 +425,10 @@
 
   onDestroy(() => void flushNotes());
 
-  function railBadge(id: string): { kind: 'count'; n: number; tone?: 'warn' } | { kind: 'dot'; tone: 'working' | 'error' | 'subtle' } | null {
-    if (id === 'git' && gitDirtyCount > 0) return { kind: 'count', n: gitDirtyCount, tone: 'warn' };
-    if (id === 'activity' && activityTone) return { kind: 'dot', tone: activityTone };
-    if (id === 'outputs' && outputsCount > 0) return { kind: 'count', n: outputsCount };
+  function tabBadge(id: string): { kind: 'count'; n: number; tone?: 'warn' } | { kind: 'dot'; tone: 'working' | 'error' | 'subtle' } | null {
+    if (id === 'git' && sidePanelBadges.gitDirtyCount > 0) return { kind: 'count', n: sidePanelBadges.gitDirtyCount, tone: 'warn' };
+    if (id === 'activity' && sidePanelBadges.activityTone) return { kind: 'dot', tone: sidePanelBadges.activityTone };
+    if (id === 'outputs' && sidePanelBadges.outputsCount > 0) return { kind: 'count', n: sidePanelBadges.outputsCount };
     if (id === 'notes' && hasNotes) return { kind: 'dot', tone: 'subtle' };
     if (id === 'browser' && browserTabCount > 0) return { kind: 'count', n: browserTabCount };
     return null;
@@ -473,233 +463,208 @@
   {/if}
 {/snippet}
 
-{#if pickerOpen}
-  <FolderPicker
-    title="Folder for the {SIDE_PANEL}"
-    start={folder}
-    onpick={(p) => {
-      pickerOpen = false;
-      rightPanel.pickFolder(p);
-    }}
-    onclose={() => (pickerOpen = false)}
-  />
-{/if}
-
-<div class="rside" class:embedded={forceOpen}>
-  {#if open || browserKept}
-    <aside
-      bind:this={asideEl}
-      class="rpanel"
-      id="side-panel-content"
-      class:resizing
-      class:snap-collapse={snapCollapse}
-      class:embedded={forceOpen}
-      hidden={!open}
-      aria-label={shownTab ? `${shownTab.label} · ${SIDE_PANEL}` : SIDE_PANEL}
-      style={forceOpen ? undefined : `width:${panelWidth}px`}
-    >
-      {#if !forceOpen}
-        <div
-          class="resize-handle"
-          role="separator"
-          aria-label="Resize the {SIDE_PANEL}"
-          title={`${RESIZE_TITLE} · drag narrow to collapse`}
-          use:paneResizer={{ value: panelWidth, min: RIGHT_MIN, max: maxWidth, invert: true, onChange: onWidthStep, onReset: resetCurrentWidth, onDragStart: startResize, text: pxWide }}
-        ></div>
-      {/if}
-      <header class="rpanel-head sidebar-material" class:compact-head={compactHead}>
-        <div class="rpanel-heading">
-          <h2 class="rpanel-title">{shownTab?.label ?? SIDE_PANEL}</h2>
-          {#if contextSub}
-            <span class="rpanel-sub" title={contextSub}>· {contextSub}</span>
-          {/if}
-        </div>
-        {#if !forceOpen}
-          <button
-            type="button"
-            class="icon-btn"
-            onclick={() => ui.toggleRightWide()}
-            title={ui.rightWide ? 'Restore panel width' : 'Expand panel'}
-            aria-label={ui.rightWide ? 'Restore panel width' : 'Expand panel'}
-          >
-            <Icon name={ui.rightWide ? 'minimize' : 'maximize'} size={16} />
-          </button>
-          <button
-            type="button"
-            class="icon-btn"
-            onclick={collapse}
-            title="Collapse panel"
-            aria-keyshortcuts="Meta+J"
-            aria-label="Collapse panel"
-          >
-            <Icon name="panel" size={16} />
-          </button>
-        {/if}
-      </header>
-
-      {#if shown && FOLDER_TABS.has(shown) && !rightPanel.session}
-        <div class="rpanel-folder">
-          <button type="button" class="folder-btn" title={folder ? `${folder} · change the folder` : 'Choose a folder'} aria-haspopup="menu" aria-label="Folder: {folderName || 'none'}. Change folder" onclick={folderMenu}>
-            <Icon name="folder" size={12} />
-            <span class="folder-name">{folderName || 'Choose a folder'}</span>
-            {#if folder}<span class="dim folder-kind">{rightPanel.picked ? 'picked' : 'workspace'}</span>{/if}
-            <Icon name="chevronDown" size={12} />
-          </button>
-          {#if pickMissing}
-            <span class="folder-missing">
-              <Icon name="warning" size={12} /> Not found
-              <button type="button" class="btn small" onclick={() => rightPanel.pickFolder(null)}>Use workspace folder</button>
-            </span>
-          {/if}
-        </div>
-      {/if}
-
-      <div class="rpanel-body">
-        {#if pageTab}
-          {@const PagePanel = pageTab.component}
-          <PagePanel {...pageTab.props ?? {}} />
-        {:else if shown === 'git' || shown === 'files' || shown === 'activity' || shown === 'outputs' || shown === 'canvas' || shown === 'info'}
-          {@render lazyPanel(shown as PanelKey)}
-        {/if}
-        {#if browserShown || (browserKept && ui.browserPanelVersion === 'v1')}
-          <div class="browser-host" hidden={!browserShown}>
-            {#if ui.browserPanelVersion === 'v2'}
-              {@render lazyPanel('browserV2')}
-            {:else}
-              {@render lazyPanel('browserV1', { active: browserShown })}
-            {/if}
+{#if open || browserKept}
+  <aside
+    bind:this={asideEl}
+    class="rpanel"
+    id="side-panel-content"
+    class:resizing
+    class:snap-collapse={snapCollapse}
+    class:embedded={forceOpen}
+    hidden={!open}
+    aria-label={shownTab ? `${shownTab.label} · ${SIDE_PANEL}` : SIDE_PANEL}
+    style={forceOpen ? undefined : `width:${panelWidth}px`}
+  >
+    {#if !forceOpen}
+      <div
+        class="resize-handle"
+        role="separator"
+        aria-label="Resize the {SIDE_PANEL}"
+        title={`${RESIZE_TITLE} · drag narrow to collapse`}
+        use:paneResizer={{ value: panelWidth, min: RIGHT_MIN, max: maxWidth, invert: true, onChange: onWidthStep, onReset: resetCurrentWidth, onDragStart: startResize, text: pxWide }}
+      ></div>
+    {/if}
+    <header class="rpanel-head sidebar-material" class:compact-head={compactHead}>
+      <div class="rp-tabs" class:fade={tabsFade} bind:this={tabsEl} role="tablist" aria-label="Open panels" data-testid="rpanel-tabs"><!-- ui-guards: allow — closable side panel tabs with sibling × buttons -->
+        {#each openTabs as t (t.id)}
+          {@const selected = shown === t.id}
+          {@const b = tabBadge(t.id)}
+          <div class="rp-tab" class:selected role="presentation">
+            <button
+              type="button"
+              role="tab"
+              id="rpanel-tab-{t.id}"
+              aria-selected={selected}
+              aria-controls="side-panel-tabpanel"
+              tabindex={selected ? 0 : -1}
+              class="rp-tab-btn"
+              data-tab={t.id}
+              data-testid="rpanel-tab-{t.id}"
+              onclick={() => selectTab(t.id)}
+              onkeydown={onTabKey}
+              onpointerenter={() => prefetchTab(t.id)}
+              oncontextmenu={(e) => tabMenu(e, t)}
+              onauxclick={(e) => { if (e.button === 1) { e.preventDefault(); closeTab(t.id); } }}
+              title={selected && contextSub ? `${t.label} · ${contextSub}` : t.label}
+            >
+              <Icon name={t.icon} size={13} />
+              <span class="ellipsis">{t.label}</span>
+              {#if selected && contextSub}<span class="rp-sub ellipsis">{contextSub}</span>{/if}
+              {#if b?.kind === 'count'}
+                <span class="rp-cnt" class:warn={b.tone === 'warn'} aria-hidden="true">{b.n > 99 ? '99+' : b.n}</span>
+              {:else if b?.kind === 'dot'}
+                <span class="rp-dot tone-{b.tone}" aria-hidden="true"></span>
+              {/if}
+            </button>
+            <button
+              type="button"
+              class="icon-btn rp-tab-x"
+              aria-label="Close {t.label}"
+              title="Close {t.label}"
+              tabindex={selected ? 0 : -1}
+              data-testid="rpanel-tab-close-{t.id}"
+              onclick={() => closeTab(t.id)}
+            >
+              <Icon name="x" size={12} />
+            </button>
           </div>
-        {/if}
-        {#if shown === 'api'}
-          {@render lazyPanel('api')}
-        {:else if shown === 'notes'}
-          <div class="notes-wrap">
-            <textarea dir="auto"
-              class="notes"
-              aria-label="Workspace notes"
-              bind:value={notes}
-              oninput={onNotesInput}
-              readonly={!canEditNotes}
-              title={canEditNotes ? undefined : 'Workspace admins can edit this'}
-              placeholder={canEditNotes ? 'Workspace notes (markdown)…' : 'No workspace notes yet.'}
-              spellcheck="false"
-            ></textarea>
-            <div class="notes-foot">
-              <div class="notes-alert" role="alert">
-                {#if saveState === 'error'}
-                  <div class="notes-error"><span>Notes not saved. {notesError}</span>
-                    <button type="button" class="btn small" onclick={() => void flushNotes()}>Retry</button>
-                  </div>
-                {/if}
-              </div>
-              {#if !canEditNotes}<span class="dim">Workspace admins can edit this.</span>{/if}
-              {#if saveState === 'saving'}<span class="dim">Saving…</span>
-              {:else if saveState === 'saved'}<span class="dim">Saved</span>
-              {:else if saveState !== 'error'}<span class="dim">Saved to this workspace as you type</span>{/if}
-            </div>
-          </div>
-        {/if}
-      </div>
-    </aside>
-  {/if}
-
-  {#if !railHidden}
-    <div
-      class="rstrip sidebar-material"
-      class:compact-head={compactHead}
-      role="toolbar"
-      aria-orientation="vertical"
-      tabindex="-1"
-      aria-label={SIDE_PANEL}
-      bind:this={railEl}
-      onkeydown={onRailKey}
-      oncontextmenu={(e) => railMenu(e)}
-    >
-      {#if !forceOpen}
-        <div class="rstrip-cap" aria-hidden="true"></div>
-      {/if}
-      <div class="rstrip-list">
-        {#each tabs as t, i (t.id)}
-          {@const b = railBadge(t.id)}
-          {#if i > 0 && tabs[i - 1].page && !t.page}<span class="strip-sep" aria-hidden="true"></span>{/if}
-          <button
-            type="button"
-            class="icon-btn strip-btn"
-            data-tab={t.id}
-            class:active={open && shown === t.id}
-            onclick={() => onRail(t.id)}
-            onpointerenter={() => prefetchTab(t.id)}
-            oncontextmenu={(e) => railMenu(e, t)}
-            title={open && shown === t.id && !forceOpen ? `${t.label} · click to collapse` : t.label}
-            aria-label={t.label}
-            aria-pressed={open && shown === t.id}
-            aria-controls={open ? 'side-panel-content' : undefined}
-          >
-            <Icon name={t.icon} size={16} />
-            {#if b?.kind === 'count'}
-              <span class="rp-cnt" class:warn={b.tone === 'warn'} aria-hidden="true">{b.n > 99 ? '99+' : b.n}</span>
-            {:else if b?.kind === 'dot'}
-              <span class="rp-dot tone-{b.tone}" aria-hidden="true"></span>
-            {/if}
-          </button>
         {/each}
       </div>
+      <div class="rp-head-actions">
+        <button
+          bind:this={addBtnEl}
+          type="button"
+          class="icon-btn"
+          aria-haspopup="menu"
+          aria-label="Open another tab"
+          title="Open another tab"
+          data-testid="rpanel-add-tab"
+          onclick={openAddMenu}
+        >
+          <Icon name="plus" size={14} />
+        </button>
+        {#if !forceOpen || (shownTab && !shownTab.page && FULL_PAGE_ROUTES[shownTab.id]) || openTabs.length > 1}
+          <button
+            type="button"
+            class="icon-btn"
+            aria-haspopup="menu"
+            aria-label="{SIDE_PANEL} actions"
+            title="{SIDE_PANEL} actions"
+            data-testid="rpanel-more"
+            onclick={openPanelMenu}
+          >
+            <Icon name="more" size={14} />
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="icon-btn"
+          onclick={collapse}
+          title="Hide {SIDE_PANEL} (⌘J)"
+          aria-keyshortcuts="Meta+J"
+          aria-label="Hide {SIDE_PANEL}"
+          data-testid="rpanel-close"
+        >
+          <Icon name="panel" size={14} />
+        </button>
+      </div>
+    </header>
+
+    {#if shown && FOLDER_TABS.has(shown) && !rightPanel.session}
+      <LazyMount lazy={FolderBarLazy} what="folder bar" quiet />
+    {/if}
+
+    <div class="rpanel-body" id="side-panel-tabpanel" role="tabpanel" aria-labelledby={shown ? `rpanel-tab-${shown}` : undefined}>
+      {#if pageTab}
+        {@const PagePanel = pageTab.component}
+        <PagePanel {...pageTab.props ?? {}} />
+      {:else if shown === 'git' || shown === 'files' || shown === 'activity' || shown === 'outputs' || shown === 'canvas' || shown === 'info'}
+        {@render lazyPanel(shown as PanelKey)}
+      {/if}
+      {#if browserShown || (browserKept && ui.browserPanelVersion === 'v1')}
+        <div class="browser-host" hidden={!browserShown}>
+          {#if ui.browserPanelVersion === 'v2'}
+            {@render lazyPanel('browserV2')}
+          {:else}
+            {@render lazyPanel('browserV1', { active: browserShown })}
+          {/if}
+        </div>
+      {/if}
+      {#if shown === 'api'}
+        {@render lazyPanel('api')}
+      {:else if shown === 'notes'}
+        <div class="notes-wrap">
+          <textarea dir="auto"
+            class="notes"
+            aria-label="Workspace notes"
+            bind:value={notes}
+            oninput={onNotesInput}
+            readonly={!canEditNotes}
+            title={canEditNotes ? undefined : 'Workspace admins can edit this'}
+            placeholder={canEditNotes ? 'Workspace notes (markdown)…' : 'No workspace notes yet.'}
+            spellcheck="false"
+          ></textarea>
+          <div class="notes-foot">
+            <div class="notes-alert" role="alert">
+              {#if saveState === 'error'}
+                <div class="notes-error"><span>Notes not saved. {notesError}</span>
+                  <button type="button" class="btn small" onclick={() => void flushNotes()}>Retry</button>
+                </div>
+              {/if}
+            </div>
+            {#if !canEditNotes}<span class="dim">Workspace admins can edit this.</span>{/if}
+            {#if saveState === 'saving'}<span class="dim">Saving…</span>
+            {:else if saveState === 'saved'}<span class="dim">Saved</span>
+            {:else if saveState !== 'error'}<span class="dim">Saved to this workspace as you type</span>{/if}
+          </div>
+        </div>
+      {/if}
     </div>
-  {/if}
-</div>
+  </aside>
+{/if}
 
 <style>
-  .rside { height: 100%; display: flex; flex-shrink: 0; min-height: 0; }
-  .rside.embedded { flex: 1; inline-size: 100%; min-inline-size: 0; }
   .rp-loading { padding: 12px; }
-  .rpanel { height: 100%; display: flex; flex-direction: column; border-inline-start: 1px solid var(--separator); background: var(--bg); flex-shrink: 0; min-inline-size: 0; position: relative; }
+  .rpanel { block-size: 100%; display: flex; flex-direction: column; border-inline-start: 1px solid var(--separator); background: var(--bg); flex-shrink: 0; min-inline-size: 0; position: relative; --slide-from: 18px; animation: otto-slide-in var(--dur-fast) var(--ease-out); }
+  :global([dir='rtl']) .rpanel { --slide-from: -18px; }
   .rpanel.snap-collapse { opacity: 0.72; }
   .rpanel[hidden], .browser-host[hidden] { display: none; }
-  .rpanel.resizing { user-select: none; }
-  .rpanel.embedded { flex: 1; inline-size: auto; border-inline-start: none; }
+  .rpanel.resizing { user-select: none; animation: none; }
+  .rpanel.embedded { flex: 1; inline-size: 100%; border-inline-start: none; animation: none; }
   .resize-handle { position: absolute; inset-inline-start: -3px; inset-block: 0; inline-size: 7px; cursor: col-resize; z-index: 5; transition: background var(--dur-fast) ease-out; transition-delay: 100ms; }
   .resize-handle:hover, .rpanel.resizing .resize-handle { background: linear-gradient(to right, transparent 0, var(--accent-line) 45%, var(--accent-line) 55%, transparent 100%); }
   .rpanel.resizing .resize-handle { transition-delay: 0ms; }
-  .rpanel-head { flex: none; display: flex; align-items: center; gap: 4px; block-size: 46px; padding-inline: 14px 6px; border-block-end: 1px solid var(--separator); color: var(--text-dim); }
+  .rpanel-head { flex: none; display: flex; align-items: stretch; gap: 4px; block-size: 46px; padding-inline: 8px 6px; border-block-end: 1px solid var(--separator); color: var(--text-dim); }
   .rpanel-head.compact-head { block-size: 38px; }
-  .rpanel-head > :global(.icon-btn) { inline-size: 28px; block-size: 28px; flex-shrink: 0; }
-  .rpanel-heading { flex: 1; min-inline-size: 0; display: flex; align-items: baseline; gap: 6px; }
-  .rpanel-title { margin: 0; flex-shrink: 0; font-size: var(--fs-m); font-weight: 600; color: var(--text); }
-  .rpanel-sub { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-xs); color: var(--text-dim); }
-  .rpanel-folder { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; min-inline-size: 0; padding-block: 4px; padding-inline: 8px; border-block-end: 1px solid var(--separator); }
-  .folder-btn { display: inline-flex; align-items: center; gap: 6px; min-inline-size: 0; max-inline-size: 100%; padding-block: 2px; padding-inline: 6px; border: none; border-radius: var(--radius-s); background: transparent; color: var(--text); font-size: var(--fs-s); text-align: start; cursor: pointer; }
-  .folder-btn:hover { background: var(--hover); }
-  .folder-btn:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
-  .folder-name { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); }
-  .folder-kind { flex-shrink: 0; font-size: var(--fs-xs); }
-  .folder-missing { display: inline-flex; align-items: center; gap: 6px; color: var(--warning); font-size: var(--fs-xs); }
-  .rpanel-body { flex: 1; overflow-y: auto; min-height: 0; background: var(--bg); }
-  .browser-host { height: 100%; min-height: 0; display: flex; flex-direction: column; }
-  .browser-host > :global(*) { flex: 1; min-height: 0; }
-  .rstrip { inline-size: 40px; block-size: 100%; display: flex; flex-direction: column; align-items: center; border-inline-start: 1px solid var(--separator); flex-shrink: 0; overflow-x: hidden; overflow-y: auto; scrollbar-width: none; }
-  .rstrip::-webkit-scrollbar { display: none; }
-  .rstrip-cap { flex-shrink: 0; inline-size: 100%; block-size: 46px; border-block-end: 1px solid var(--separator); }
-  .rstrip.compact-head .rstrip-cap { block-size: 38px; }
-  .rstrip-list { display: flex; flex-direction: column; align-items: center; gap: 4px; padding-block: 8px; inline-size: 100%; }
-  .rside.embedded .rstrip-list { padding-block-start: 44px; }
-  .strip-btn { inline-size: 30px; block-size: 30px; border-radius: var(--radius-m); flex-shrink: 0; position: relative; }
-  .strip-btn.active { background: var(--sel-fill); box-shadow: var(--sel-edge); color: var(--text); }
-  .strip-btn.active::before { content: ''; position: absolute; inset-inline-end: -4px; inset-block: 6px; inline-size: 3px; border-radius: 2px; background: var(--accent); }
-  .strip-btn:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
-  .strip-sep { inline-size: 20px; block-size: 1px; margin-block: 2px; background: var(--separator); flex-shrink: 0; }
-  .rp-cnt { position: absolute; inset-block-start: -2px; inset-inline-end: -2px; min-inline-size: 14px; block-size: 14px; padding-inline: 4px; border-radius: 999px; background: var(--surface-3); color: var(--text); box-shadow: 0 0 0 1.5px var(--bg-sidebar); font-size: var(--fs-xs); font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1; display: grid; place-items: center; }
+  .rp-tabs { display: flex; align-items: stretch; gap: 2px; flex: 1; min-inline-size: 0; overflow-x: auto; scrollbar-width: none; }
+  .rp-tabs::-webkit-scrollbar { display: none; }
+  .rp-tab { display: inline-flex; align-items: center; flex: none; max-inline-size: 156px; border-block-end: 2px solid transparent; border-radius: var(--radius-s) var(--radius-s) 0 0; }
+  .rp-tab.selected { border-block-end-color: var(--accent-text); max-inline-size: 240px; }
+  .rp-sub { min-inline-size: 0; max-inline-size: 96px; color: var(--text-dim); font-size: var(--fs-xs); font-weight: 400; }
+  .rp-tabs.fade { mask-image: linear-gradient(to right, var(--bg) calc(100% - 24px), transparent); }
+  :global([dir='rtl']) .rp-tabs.fade { mask-image: linear-gradient(to left, var(--bg) calc(100% - 24px), transparent); }
+  .rp-tab-btn { display: inline-flex; align-items: center; gap: 4px; min-inline-size: 0; block-size: 100%; padding-block: 0; padding-inline: 8px 2px; border: 0; background: transparent; color: var(--text-dim); font: inherit; font-size: var(--fs-s); font-weight: 500; cursor: pointer; white-space: nowrap; }
+  .rp-tab.selected .rp-tab-btn, .rp-tab-btn:hover { color: var(--text); }
+  .rp-tab-btn:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; border-radius: var(--radius-s); }
+  .rp-tab-x { flex: none; inline-size: 18px; block-size: 18px; margin-inline-end: 2px; color: var(--text-dim); }
+  .rp-tab-x:hover { color: var(--text); }
+  @media (pointer: coarse) { .rp-tab-x { inline-size: var(--hit-min); block-size: var(--hit-min); } }
+  .rp-head-actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+  .rp-head-actions > :global(.icon-btn) { inline-size: 28px; block-size: 28px; flex-shrink: 0; }
+  .rp-cnt { padding-inline: 6px; border-radius: 999px; background: var(--surface-2); color: var(--text-dim); font-size: var(--fs-xs); font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.4; }
   .rp-cnt.warn { background: var(--badge-solid-needs); color: var(--badge-solid-text); }
-  .rp-dot { position: absolute; inset-block-start: 2px; inset-inline-end: 2px; inline-size: 7px; block-size: 7px; border-radius: 50%; box-shadow: 0 0 0 1.5px var(--bg-sidebar); }
+  .rp-dot { inline-size: 6px; block-size: 6px; border-radius: 50%; flex-shrink: 0; }
   .rp-dot.tone-working { background: var(--status-working); }
   .rp-dot.tone-error { background: var(--badge-solid-fail); }
   .rp-dot.tone-subtle { background: var(--accent); }
-  .notes-wrap { display: flex; flex-direction: column; height: 100%; }
+  .rpanel-body { flex: 1; overflow-y: auto; min-block-size: 0; background: var(--bg); }
+  .browser-host { block-size: 100%; min-block-size: 0; display: flex; flex-direction: column; }
+  .browser-host > :global(*) { flex: 1; min-block-size: 0; }
+  .notes-wrap { display: flex; flex-direction: column; block-size: 100%; }
   .notes { flex: 1; border: none; resize: none; background: transparent; padding: 12px; font-family: var(--font-mono); font-size: var(--fs-s); line-height: 1.6; color: var(--text); outline: none; }
   .notes-error { display: flex; align-items: center; gap: 8px; color: var(--danger); overflow-wrap: anywhere; }
   .notes-error span { flex: 1; min-inline-size: 0; }
   .notes:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
   .notes-foot { padding-block: 4px 8px; padding-inline: 12px; font-size: var(--fs-xs); }
-  @media (prefers-reduced-motion: no-preference) {
-    .strip-btn { transition: background var(--dur-fast) ease-out, color var(--dur-fast) ease-out; }
-  }
+  @media (prefers-reduced-motion: reduce) { .rpanel { animation: none; } }
 </style>

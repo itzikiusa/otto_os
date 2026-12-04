@@ -58,6 +58,120 @@ fn file_resumability(path: &Path) -> Resumability {
     }
 }
 
+/// Per-sweep index of Claude transcripts under a `projects/` root so
+/// checking N prunable sessions avoids N × M project-directory walks.
+#[derive(Default)]
+pub struct ClaudeProjectIndex {
+    present_ids: std::collections::HashSet<String>,
+    any_unreadable: bool,
+}
+
+impl ClaudeProjectIndex {
+    #[allow(clippy::disallowed_methods)] // sync helper: blocking by contract — async callers offload it
+    pub fn scan(projects: &Path) -> Self {
+        let mut out = Self::default();
+        let entries = match std::fs::read_dir(projects) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return out,
+            Err(_) => {
+                out.any_unreadable = true;
+                return out;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(_) => {
+                    out.any_unreadable = true;
+                    continue;
+                }
+            };
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() || kind.is_symlink() => {}
+                Ok(_) => continue,
+                Err(_) => {
+                    out.any_unreadable = true;
+                    continue;
+                }
+            }
+            let sub = entry.path();
+            let sub_entries = match std::fs::read_dir(&sub) {
+                Ok(e) => e,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    out.any_unreadable = true;
+                    continue;
+                }
+            };
+            for f in sub_entries {
+                let Ok(f) = f else {
+                    out.any_unreadable = true;
+                    continue;
+                };
+                if let Some(stem) = f
+                    .file_name()
+                    .to_str()
+                    .and_then(|n| n.strip_suffix(".jsonl"))
+                {
+                    out.present_ids.insert(stem.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn check(&self, provider_session_id: &str) -> Resumability {
+        if self.present_ids.contains(provider_session_id) {
+            Resumability::Exists
+        } else if self.any_unreadable {
+            Resumability::Unknown
+        } else {
+            Resumability::Gone
+        }
+    }
+}
+
+/// Check Claude transcript existence using a sweep-wide cached `ClaudeProjectIndex`
+/// per `projects/` directory so pruning `N` sessions walks disk once per root.
+pub async fn check_claude_resumability_cached(
+    cache: &mut std::collections::HashMap<PathBuf, std::sync::Arc<ClaudeProjectIndex>>,
+    home: &Path,
+    psid: &str,
+    claude_dir: Option<PathBuf>,
+) -> Resumability {
+    let mut unknown = false;
+    for root in claude_dir
+        .into_iter()
+        .map(|p| p.join("projects"))
+        .chain(std::iter::once(home.join(".claude").join("projects")))
+    {
+        let idx = if let Some(cached) = cache.get(&root) {
+            std::sync::Arc::clone(cached)
+        } else {
+            let scan_root = root.clone();
+            let Ok(scanned) =
+                tokio::task::spawn_blocking(move || ClaudeProjectIndex::scan(&scan_root)).await
+            else {
+                unknown = true;
+                continue;
+            };
+            let arc = std::sync::Arc::new(scanned);
+            cache.insert(root, std::sync::Arc::clone(&arc));
+            arc
+        };
+        match idx.check(psid) {
+            Resumability::Exists => return Resumability::Exists,
+            Resumability::Unknown => unknown = true,
+            Resumability::Gone => {}
+        }
+    }
+    if unknown {
+        Resumability::Unknown
+    } else {
+        Resumability::Gone
+    }
+}
+
 /// Does a claude transcript for `provider_session_id` exist under `projects`?
 #[allow(clippy::disallowed_methods)] // sync helper: blocking by contract — async callers offload it
 pub fn claude_transcript_exists_under(
@@ -537,5 +651,21 @@ mod tests {
             check_resumability(home.path(), "shell", "/Users/x/proj", "id"),
             Resumability::Unknown
         );
+    }
+
+    #[test]
+    fn claude_project_index_scans_once_and_checks_presence() {
+        let root = tempfile::tempdir().unwrap();
+        let proj = root.path().join("projects");
+        let p1 = proj.join("-Users-a");
+        let p2 = proj.join("-Users-b");
+        std::fs::create_dir_all(&p1).unwrap();
+        std::fs::create_dir_all(&p2).unwrap();
+        std::fs::write(p1.join("sid-1.jsonl"), b"{}").unwrap();
+        std::fs::write(p2.join("sid-2.jsonl"), b"{}").unwrap();
+        let idx = ClaudeProjectIndex::scan(&proj);
+        assert_eq!(idx.check("sid-1"), Resumability::Exists);
+        assert_eq!(idx.check("sid-2"), Resumability::Exists);
+        assert_eq!(idx.check("missing"), Resumability::Gone);
     }
 }

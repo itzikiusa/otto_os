@@ -163,7 +163,7 @@
     if (scrollEl) scrollEl.scrollTop = 0;
     colWidths = {};
     pinnedCols = [];
-    dragName = null;
+    dragCol = null;
     order = untrack(() => result.columns.map((_c, i) => i));
   });
 
@@ -418,8 +418,8 @@
   const MAX_CH = 48;
   const WIDTH_SAMPLE = 200;
 
-  /** Drag-overridden widths, keyed by column name; seeded from auto widths. */
-  let colWidths = $state<Record<string, number>>({});
+  /** Drag-overridden widths, keyed by column index (handles duplicate names cleanly). */
+  let colWidths = $state<Record<number, number>>({});
 
   function autoWidthCh(colIndex: number): number {
     if (!result) return MIN_CH;
@@ -452,8 +452,7 @@
   );
 
   function widthFor(colIndex: number): number {
-    const name = result?.columns[colIndex]?.name ?? '';
-    return colWidths[name] ?? autoWidths[colIndex] ?? MIN_CH;
+    return colWidths[colIndex] ?? autoWidths[colIndex] ?? MIN_CH;
   }
   /** Width (ch) per ORIGINAL column index, and the cell style per DISPLAY
    *  position — built once per width / order change, so a scroll step's new
@@ -467,7 +466,7 @@
   const headCols = $derived(hvirt ? cols.slice(colStart, colEnd) : cols.slice(pinCount));
 
   // Pointer-drag resize on a header's right edge.
-  let dragName = $state<string | null>(null);
+  let dragCol = $state<number | null>(null);
   let dragStartX = 0;
   let dragStartCh = 0;
   const PX_PER_CH = 7.2; // approx for the monospace cell font at 12px
@@ -475,32 +474,30 @@
   function startResize(e: PointerEvent, colIndex: number): void {
     e.preventDefault();
     e.stopPropagation();
-    const name = result?.columns[colIndex]?.name ?? '';
-    dragName = name;
+    dragCol = colIndex;
     dragStartX = e.clientX;
     dragStartCh = widthFor(colIndex);
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
   }
   function onResizeMove(e: PointerEvent): void {
-    if (dragName === null) return;
+    if (dragCol === null) return;
     const deltaCh = (e.clientX - dragStartX) / PX_PER_CH;
     const next = Math.max(MIN_CH, Math.min(80, Math.round(dragStartCh + deltaCh)));
-    colWidths = { ...colWidths, [dragName]: next };
+    colWidths = { ...colWidths, [dragCol]: next };
   }
   function endResize(e: PointerEvent): void {
-    if (dragName === null) return;
+    if (dragCol === null) return;
     try {
       (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
     } catch {
       /* capture may already be gone */
     }
-    dragName = null;
+    dragCol = null;
   }
   /** Double-click the resize handle → back to the auto width. */
   function resetWidth(colIndex: number): void {
-    const name = result?.columns[colIndex]?.name ?? '';
     const next = { ...colWidths };
-    delete next[name];
+    delete next[colIndex];
     colWidths = next;
   }
 
@@ -1040,7 +1037,7 @@
           <span class="th-type">{c.type_hint ?? ' '}{#if zoneOf(c)}<span class="th-zone" data-testid="db-col-zone"> · {zoneOf(c)?.label}</span>{/if}</span>
         </span>
       </button>
-      <span role="presentation" class="th-resize" class:active={dragName === c.name} title="Drag to resize · double-click to fit"
+      <span role="presentation" class="th-resize" class:active={dragCol === ci} title="Drag to resize · double-click to fit"
         onpointerdown={(e) => startResize(e, ci)} onpointermove={onResizeMove} onpointerup={endResize} onpointercancel={endResize} ondblclick={() => resetWidth(ci)}></span>
     {/if}
   </th>

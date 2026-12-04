@@ -50,9 +50,30 @@
     onnavigate?: (url: string) => void;
   } = $props();
 
-  const html = $derived(
-    page ? renderNote(page.markdown, { resolve: () => null, assetUrl: () => null }) : '',
-  );
+  // Rendered HTML per fetched page object — the store's per-tab cache hands
+  // back the same object, so switching back to a tab never re-renders it.
+  const htmlCache = new WeakMap<BrowserPage, string>();
+  function render(p: BrowserPage): string {
+    let h = htmlCache.get(p);
+    if (h === undefined) htmlCache.set(p, (h = renderNote(p.markdown, { resolve: () => null, assetUrl: () => null })));
+    return h;
+  }
+  let html = $state('');
+  /** A long page is parsing after its first paint (a "Rendering…" state, not a frozen window). */
+  let rendering = $state(false);
+  $effect(() => {
+    const p = page;
+    if (!p || htmlCache.has(p) || p.markdown.length < LONG_ARTICLE) {
+      html = p ? render(p) : '';
+      rendering = false;
+      return;
+    }
+    html = '';
+    rendering = true;
+    let timer = 0;
+    const raf = requestAnimationFrame(() => (timer = window.setTimeout(() => { html = render(p); rendering = false; })));
+    return () => { cancelAnimationFrame(raf); clearTimeout(timer); };
+  });
   // A long article (≥ 300 KB of markdown) skips layout/paint of its
   // off-screen blocks (`content-visibility: auto`, perf SB-16): the DOM stays
   // whole — find-in-page, marks and selectors are unaffected — but only what
@@ -255,10 +276,10 @@
 </script>
 
 <div class="reader">
-  {#if loading || error}
+  {#if loading || error || rendering}
     <!-- Loading → skeleton; a failed fetch → inline cause + Retry (never a
          dead end, never a raw toast). -->
-    <LoadState what="this page" variant="page" {loading} {error} empty {onretry} />
+    <LoadState what="this page" variant="page" loading={loading || rendering} {error} empty {onretry} />
   {:else if !page}
     <EmptyState
       variant="page"
@@ -272,7 +293,7 @@
   {:else}
     {#if page.degraded}
       <div class="degraded">
-        Degraded fetch — no JavaScript ran ({page.engine}). Some content may be missing.
+        This page was fetched without running JavaScript, so some content may be missing.
       </div>
     {/if}
 
@@ -314,7 +335,6 @@
           placeholder="Check this price against last week’s"
           aria-label="Note for this mark"
           rows="2"
-          spellcheck="false"
           onkeydown={(e) => {
             if (e.key === 'Escape') { e.preventDefault(); cancelMark(); }
             else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); void saveMark(); }

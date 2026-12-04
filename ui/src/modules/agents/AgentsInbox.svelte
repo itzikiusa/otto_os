@@ -38,7 +38,7 @@
   import { ui } from '../../lib/stores/ui.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { ws, SCRATCH_WORKSPACE_ID } from '../../lib/stores/workspace.svelte';
-  import { lsGet, lsSet } from '../../lib/storage';
+  import { lsGet } from '../../lib/storage';
   import type { Session } from '../../lib/api/types';
   import { ShareModalChunk } from '../../shell/overlays.svelte';
   import { RemovedWorkspacesChunk } from '../../shell/lazyDialogs';
@@ -49,7 +49,7 @@
   import AgentsInboxRow from './AgentsInboxRow.svelte';
   import {
     buildRepoPathMap, byRecent, findRepoByPath, groupAgentSessions, matchesQuery, sessionListStatus,
-    SESSION_GROUPING_LABELS, SESSION_LIST_STATUS_LABELS, type InboxGroup, type SessionGrouping,
+    visibleInboxThreads, SESSION_GROUPING_LABELS, SESSION_LIST_STATUS_LABELS, type InboxGroup, type SessionGrouping,
   } from './agentsInbox';
   import { agentsInboxState } from './agentsInboxState.svelte';
   import { startThreadFeeds } from './threadFeeds.svelte';
@@ -77,12 +77,18 @@
   });
 
   // Structured threads come from the Threads runtime store — its own chunk,
-  // loaded after first paint so the terminal is never behind it.
+  // loaded after first paint so the terminal is never behind it (and skipped
+  // entirely while Hide threads is on, loading on demand if turned back off).
   let rt = $state<RuntimeStore | null>(null);
   let nav = $state<ThreadNav | null>(null);
   let live = $state<InboxLive | null>(null);
   let meterReady = $state(false);
-  onMount(() => {
+  // Grouping, folded workspaces, and Hide threads belong to the signed-in
+  // person across workspace switches, sidebar remounts, and AgentsPage (⌥⌘N).
+  const preferences = $derived(agentsInboxState.preferences);
+  const hideThreads = $derived(preferences.hideThreads);
+  $effect(() => {
+    if (hideThreads || rt) return;
     let gone = false;
     const cancel = whenIdle(() => {
       void startThreadFeeds().then(([m, n, i]) => {
@@ -100,36 +106,11 @@
   // Mount the footer usage meter only after the initial session list settles so
   // an empty workspace (which hides this pane) never fires a throwaway /usage/limits GET.
   $effect(() => {
-    if (meterReady || !ws.listSettled || !rt) return;
+    if (meterReady || !ws.listSettled || (!rt && !hideThreads)) return;
     return whenIdle(() => {
       meterReady = true;
     }, 300);
   });
-
-  // Grouping and folded workspaces belong to the signed-in person, across
-  // workspace switches and sidebar remounts.
-  interface GroupPreferences {
-    groupBy: SessionGrouping;
-    collapsed: string[];
-  }
-  const preferencesKey = $derived(`otto_agents_inbox:${auth.me?.id ?? 'anonymous'}`);
-  let preferencesEdit = $state.raw<{ key: string; value: GroupPreferences } | null>(null);
-  const preferences = $derived.by((): GroupPreferences => {
-    if (preferencesEdit?.key === preferencesKey) return preferencesEdit.value;
-    try {
-      const saved = JSON.parse(lsGet(preferencesKey) ?? 'null') as Partial<GroupPreferences> | null;
-      return {
-        groupBy: saved?.groupBy === 'status' || saved?.groupBy === 'none' ? saved.groupBy : 'workspace',
-        collapsed: Array.isArray(saved?.collapsed) ? saved.collapsed.filter((id) => typeof id === 'string') : [],
-      };
-    } catch {
-      return { groupBy: 'workspace', collapsed: [] };
-    }
-  });
-  function setPreferences(value: GroupPreferences): void {
-    preferencesEdit = { key: preferencesKey, value };
-    lsSet(preferencesKey, JSON.stringify(value));
-  }
   const collapsed = $derived(new Set(preferences.collapsed));
   function isFiltering(): boolean {
     return query.trim() !== '' || ws.needsYouFilter;
@@ -140,7 +121,7 @@
   function toggleWorkspace(id: string): void {
     const next = new Set(collapsed);
     if (!next.delete(id)) next.add(id);
-    setPreferences({ ...preferences, collapsed: [...next] });
+    agentsInboxState.patchPreferences({ collapsed: [...next] });
   }
   const multiWorkspace = $derived(ws.multiWorkspaceScope);
   const grouping = $derived(multiWorkspace ? preferences.groupBy : 'single');
@@ -178,7 +159,9 @@
   ]);
   const scope = (s: Session): boolean =>
     multiWorkspace || s.workspace_id === ws.currentId || s.workspace_id === SCRATCH_WORKSPACE_ID;
-  const threadRows = $derived(rt ? rt.rows().filter((s) => isForeground(s) && scope(s)) : []);
+  const scopedThreadRows = $derived(rt ? rt.rows().filter((s) => isForeground(s) && scope(s)) : []);
+  const threadRows = $derived(visibleInboxThreads(scopedThreadRows, hideThreads));
+  const hiddenThreadCount = $derived(hideThreads ? scopedThreadRows.length : 0);
 
   function stateOf(s: Session, forDisplay = true) {
     return nav && isThread(s)
@@ -218,7 +201,8 @@
   // Short-circuit historyRows while History fold is closed so long archived lists cost zero per delta.
   const allHistoryRows = $derived.by(() => {
     if (!agentsInboxState.historyOpen) return [] as Session[];
-    return [...ws.archivedAgentSessions, ...(rt ? rt.rows(true).filter((s) => isForeground(s) && scope(s)) : [])];
+    const archivedThreads = hideThreads || !rt ? [] : rt.rows(true).filter((s) => isForeground(s) && scope(s));
+    return [...ws.archivedAgentSessions, ...archivedThreads];
   });
   const historyRows = $derived(allHistoryRows.filter(matches));
   const telegram = $derived(ws.telegramSessions.filter(matches));
@@ -405,15 +389,15 @@
     ctxMenu.show(e, items);
   }
 
-  const sortLabel = $derived(grouping === 'single'
+  const sortLabel = $derived((hideThreads ? 'threads hidden · ' : '') + (grouping === 'single'
     ? sessionOrder.mode === 'manual' ? 'Manual order' : sessionOrder.mode === 'tokens' ? 'Sorted by tokens' : 'Recent first'
-    : grouping === 'none' ? 'Recent first' : `Grouped by ${SESSION_GROUPING_LABELS[grouping].toLowerCase()}`);
+    : grouping === 'none' ? 'Recent first' : `Grouped by ${SESSION_GROUPING_LABELS[grouping].toLowerCase()}`));
   function sortMenu(e: MouseEvent): void {
     const order: MenuItem[] = multiWorkspace
       ? (Object.keys(SESSION_GROUPING_LABELS) as SessionGrouping[]).map((groupBy) => ({
           label: `Group by ${SESSION_GROUPING_LABELS[groupBy]}`,
           checked: grouping === groupBy,
-          action: () => setPreferences({ ...preferences, groupBy }),
+          action: () => agentsInboxState.patchPreferences({ groupBy }),
         }))
       : [
           { label: 'Sort: Recent', checked: sessionOrder.mode === 'recent', action: () => sessionOrder.setMode('recent') },
@@ -425,6 +409,7 @@
       { label: 'This workspace', checked: !ws.allWorkspaces, action: () => ws.setAllWorkspaces(false) },
       { label: 'All workspaces', checked: ws.allWorkspaces, action: () => ws.setAllWorkspaces(true) },
       { label: 'Only what needs you', checked: ws.needsYouFilter, action: () => (ws.needsYouFilter = !ws.needsYouFilter) },
+      { label: 'Hide threads', checked: hideThreads, title: 'Show only terminal sessions in Agents', action: () => agentsInboxState.setHideThreads(!hideThreads) },
       { separator: true },
       ...order,
     ]);
@@ -566,7 +551,7 @@
           <Icon name={selectMode ? 'check' : 'square'} size={14} />
         </button>
       {/if}
-      <button type="button" class="icon-btn ai-tool" class:on={ws.allWorkspaces || sessionOrder.mode !== 'recent' || ws.needsYouFilter} aria-haspopup="menu" aria-label="Show and sort sessions" title="Showing {ws.allWorkspaces ? 'all workspaces' : 'this workspace'} · {sortLabel}" data-testid="agents-sort-toggle" onclick={sortMenu}>
+      <button type="button" class="icon-btn ai-tool" class:on={ws.allWorkspaces || sessionOrder.mode !== 'recent' || ws.needsYouFilter || hideThreads} aria-haspopup="menu" aria-label="Show and sort sessions" title="Showing {ws.allWorkspaces ? 'all workspaces' : 'this workspace'} · {sortLabel}" data-testid="agents-sort-toggle" onclick={sortMenu}>
         <Icon name="filter" size={14} />
       </button>
     </div>
@@ -596,6 +581,12 @@
       <div class="ai-filter-note">
         <span>{ws.needsYouFilter ? 'Only what needs you' : 'Filtered'}{query.trim() ? ` · “${query.trim()}”` : ''}</span>
         <button type="button" class="btn small ghost" onclick={clearFilters}>Clear</button>
+      </div>
+    {/if}
+    {#if hideThreads}
+      <div class="ai-filter-note muted" data-testid="agents-hide-threads-note">
+        <span>{hiddenThreadCount > 0 ? `${plural(hiddenThreadCount, 'thread')} hidden` : 'Threads hidden'} · History filtered too</span>
+        <button type="button" class="btn small ghost" data-testid="agents-show-threads" onclick={() => agentsInboxState.setHideThreads(false)}>Show</button>
       </div>
     {/if}
     <div class="ai-list" data-testid="agents-list">
@@ -751,6 +742,7 @@
     gap: var(--sp-4);
   }
   .ai-filter-note { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 8px; border-radius: var(--radius-s); background: var(--accent-soft); color: var(--accent-text); font-size: var(--fs-xs); }
+  .ai-filter-note.muted { background: var(--hover); color: var(--text-dim); }
   .ai-history-scope { margin: 4px 8px 0; font-size: var(--fs-xs); color: var(--text-dim); }
   .ai-ws-group { position: relative; }
   .ai-ws-new { position: absolute; inset-block-start: 2px; inset-inline-end: 24px; z-index: var(--z-sticky); width: 22px; height: 22px; }

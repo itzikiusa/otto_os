@@ -20,6 +20,7 @@
   import { router } from '../../lib/router.svelte';
   import { sessionState } from '../../lib/status';
   import { sessionWord } from '../../lib/statusWords';
+  import StatusDot from '../../lib/components/StatusDot.svelte';
   import { cwdLabel } from '../../lib/paneHeader';
   import { ws, SCRATCH_WORKSPACE_ID } from '../../lib/stores/workspace.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
@@ -129,17 +130,26 @@
    *  Active / History tidy — Agents' History is Close thread's, so "Move to
    *  History" beside it was a near-duplicate that changed nothing here). */
   const THREADS_ONLY = new Set(['Open beside', 'Terminal drawer', 'Pin thread', 'Unpin thread', 'Move to History', 'Move back to Active']);
+  const narrow = $derived(paneW > 0 && paneW < 240);
+  const tight = $derived(paneW > 0 && paneW < 180);
   function openMenu(e: MouseEvent): void {
+    e.preventDefault();
+    e.stopPropagation();
+    const trigger = e.currentTarget instanceof HTMLElement ? e.currentTarget : null;
+    const isContext = e.type === 'contextmenu' && (e.clientX !== 0 || e.clientY !== 0);
     void import('../threads/runtime/runtimeMenu').then((m) => { // ui-guards: allow — a thread's own menu
       const own = m.runtimeThreadMenu(threadId).filter((i) => !THREADS_ONLY.has(i.label ?? ''));
       const sep = { separator: true } as MenuItem;
-      ctxMenu.show(e, [
+      const items: MenuItem[] = [
         { label: 'Open in Threads', icon: 'threads', action: () => router.go(`threads/${threadId}`) },
+        ...(showZoom ? [{ label: maximized ? 'Restore layout' : 'Zoom in on this thread', icon: (maximized ? 'minimize' : 'maximize') as MenuItem['icon'], action: () => ws.toggleMaximize(threadId) }] : []),
         ...own,
         // Always: a lone chat tab has no strip ✕ (only ⌘W).
         sep,
         { label: 'Close pane', icon: 'x', title: 'The thread keeps running', action: onclose } as MenuItem,
-      ]);
+      ];
+      if (!isContext && trigger) ctxMenu.showAt(trigger, items);
+      else ctxMenu.show(e, items);
     });
   }
   function onDragStart(e: DragEvent): void {
@@ -162,7 +172,8 @@
 >
   <header class="tpane-head" class:touch={!viewport.isDesktop} bind:this={headEl}>
     <PanePhoneRow part="lead" />
-    <span class="tpane-word {word.tone}" data-testid="pane-status" data-state={st.key} title={st.hint ?? st.label}>{word.word}</span>
+    {#if !tight}<span class="tpane-word {word.tone}" data-testid="pane-status" data-state={st.key} title={st.hint ?? st.label}>{word.word}</span>
+    {:else}<StatusDot state={st} />{/if}
     {#if renaming}
       <input
         dir="auto"
@@ -196,9 +207,9 @@
         }}
       >{s?.title ?? 'Thread'}</button>
     {/if}
-    {#if where}<button type="button" class="tpane-where mono" dir="ltr" title="Copy {s?.cwd ?? where}" onclick={() => void copyWithToast(s?.cwd ?? where, 'folder path')}>{where}</button>{/if}
+    {#if where && !narrow}<button type="button" class="tpane-where mono" dir="ltr" title="Copy {s?.cwd ?? where}" onclick={() => void copyWithToast(s?.cwd ?? where, 'folder path')}>{where}</button>{/if}
     <span class="grow"></span>
-    {#if showZoom}
+    {#if showZoom && !narrow}
       <button
         type="button"
         class="icon-btn tpane-zoom"
@@ -210,7 +221,7 @@
       ><Icon name={maximized ? 'minimize' : 'maximize'} size={13} /></button>
     {/if}
     <button type="button" class="icon-btn tpane-more" title="More…" aria-label="More… — {s?.title ?? 'thread'}" aria-haspopup="menu" onclick={openMenu}><Icon name="more" size={13} /></button>
-    {#if showClose}<button type="button" class="icon-btn tpane-close" title="Close pane (the thread keeps running)" aria-label="Close pane" onclick={onclose}><Icon name="x" size={12} /></button>{/if}
+    {#if showClose && !narrow}<button type="button" class="icon-btn tpane-close" title="Close pane (the thread keeps running)" aria-label="Close pane" onclick={onclose}><Icon name="x" size={12} /></button>{/if}
     <PanePhoneRow part="trail" head={headEl} />
   </header>
   <PanePhoneRow part="below" head={headEl} />

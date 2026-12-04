@@ -64,7 +64,12 @@ pub(super) fn native_twin_schema(catalog: &Value, native: &Value) -> Value {
         }
     }
     if let Some(req) = obj.get_mut("required").and_then(Value::as_array_mut) {
-        req.retain(|r| !r.as_str().is_some_and(|r| SESSION_SCOPED_ARGS.contains(&r)));
+        req.retain(|r| {
+            !r.as_str().is_some_and(|r| SESSION_SCOPED_ARGS.contains(&r))
+                || native["required"]
+                    .as_array()
+                    .is_some_and(|required| required.contains(r))
+        });
     }
     if obj
         .get("required")
@@ -83,6 +88,7 @@ pub(super) struct NativeTwin {
     /// The session-scoped arguments this surface advertises, `(name,
     /// description)`: defaulted from the calling session, never required.
     pub(super) scoped: &'static [(&'static str, Option<&'static str>)],
+    pub(super) required_scoped: &'static [&'static str],
     /// A sentence appended to the catalog description where this surface's
     /// answer differs from the outward one.
     pub(super) note: Option<&'static str>,
@@ -109,7 +115,8 @@ pub(super) fn generate_twin_entries(
                 }
                 scoped.insert(arg.to_string(), prop);
             }
-            let native = serde_json::json!({ "properties": scoped });
+            let native =
+                serde_json::json!({ "properties": scoped, "required": twin.required_scoped });
             let mut description = stdio_description(spec["description"].as_str().unwrap_or(""));
             if let Some(note) = twin.note {
                 description.push(' ');

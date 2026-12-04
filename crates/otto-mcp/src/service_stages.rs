@@ -162,15 +162,17 @@ impl Stages for ServerStages<'_> {
                 Ok(Approval::Granted)
             }
             None => {
-                // Create a pending approval bound to the EXACT args.
+                // Atomically reuse an existing unexpired pending request (same
+                // workspace, server, tool, args_hash, requester and session) or
+                // create one card bound to the EXACT args.
                 let risk_label = self.risk_label;
                 let redacted = redact_json(self.args).value.to_string();
                 let expires =
                     (Utc::now() + ChronoDuration::minutes(APPROVAL_TTL_MINS)).to_rfc3339();
-                let appr = self
+                let (appr, created_new) = self
                     .svc
                     .approvals()
-                    .create(NewApproval {
+                    .create_or_reuse_pending(NewApproval {
                         workspace_id: ctx.workspace_id.clone(),
                         kind: "tool_call".into(),
                         server_id: Some(server.id.clone()),
@@ -190,6 +192,11 @@ impl Stages for ServerStages<'_> {
                         expires_at: Some(expires),
                     })
                     .await?;
+                let detail = if created_new {
+                    format!("awaiting approval for {risk_label} tool")
+                } else {
+                    format!("reusing pending approval for {risk_label} tool")
+                };
                 self.svc
                     .audit_terminal(
                         server,
@@ -199,7 +206,7 @@ impl Stages for ServerStages<'_> {
                         self.injection_risk,
                         ctx,
                         "pending_approval",
-                        Some(&format!("awaiting approval for {risk_label} tool")),
+                        Some(&detail),
                         Some(&appr.id),
                     )
                     .await?;

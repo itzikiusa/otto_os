@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::{Duration, SystemTime};
 
 use dashmap::DashMap;
 use otto_core::{Error, Result};
@@ -19,7 +19,7 @@ use super::wire::{DapEvent, DapMessage, DapReadItem, DapReader, DapResponse, Dap
 use super::BridgeGuard;
 use crate::types::{
     IdeDebugOutputEntry, IdeDebugSessionSnapshot, IdeDebugState, IdeDebugStepState,
-    IdeStartDebugReq,
+    IdeStartDebugReq, IdeTargetKind,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -27,15 +27,121 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// snapshot carries the whole output ring (up to 256 KiB), so one per line
 /// cost a full clone + JSON encode per line per watcher.
 pub(super) const OUTPUT_COALESCE: Duration = Duration::from_millis(100);
+pub(super) const MAX_OUTPUT_INGRESS_BYTES: usize = 512 * 1024;
+pub(super) const MAX_SOURCE_CACHE_FILES: usize = 16;
+pub(super) const MAX_SOURCE_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
 pub(super) type BoxRead = Box<dyn AsyncRead + Send + Unpin>;
 pub(super) type BoxWrite = Box<dyn AsyncWrite + Send + Unpin>;
+pub(super) type LocalSourceStamp = (Option<SystemTime>, u64);
+
+#[derive(Default)]
+struct OutputIngressBuf {
+    entries: VecDeque<(String, String)>,
+    total_bytes: usize,
+    truncated: bool,
+}
+
+/// Byte-bounded coalescing ingress queue for lossy adapter `"output"` events,
+/// separating high-volume stdout/stderr bursts from ordered DAP events/replies.
+pub(super) struct OutputIngress {
+    buf: Mutex<OutputIngressBuf>,
+    notify: Notify,
+    closed: AtomicBool,
+}
+
+impl OutputIngress {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            buf: Mutex::new(OutputIngressBuf::default()),
+            notify: Notify::new(),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    pub(super) fn push(&self, category: &str, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let (chunk, clipped_single) = if text.len() > MAX_OUTPUT_INGRESS_BYTES {
+            let mut end = MAX_OUTPUT_INGRESS_BYTES;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            (&text[..end], true)
+        } else {
+            (text, false)
+        };
+        {
+            let mut buf = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+            if clipped_single {
+                buf.truncated = true;
+            }
+            while buf.total_bytes.saturating_add(chunk.len()) > MAX_OUTPUT_INGRESS_BYTES {
+                let Some((_, removed)) = buf.entries.pop_front() else {
+                    break;
+                };
+                buf.total_bytes = buf.total_bytes.saturating_sub(removed.len());
+                buf.truncated = true;
+            }
+            if let Some((last_cat, last_text)) = buf.entries.back_mut() {
+                if last_cat == category && last_text.len().saturating_add(chunk.len()) <= 16_384 {
+                    last_text.push_str(chunk);
+                    buf.total_bytes = buf.total_bytes.saturating_add(chunk.len());
+                } else {
+                    buf.total_bytes = buf.total_bytes.saturating_add(chunk.len());
+                    buf.entries
+                        .push_back((category.to_string(), chunk.to_string()));
+                }
+            } else {
+                buf.total_bytes = buf.total_bytes.saturating_add(chunk.len());
+                buf.entries
+                    .push_back((category.to_string(), chunk.to_string()));
+            }
+        }
+        self.notify.notify_one();
+    }
+
+    pub(super) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub(super) fn notified(&self) -> impl std::future::Future<Output = ()> + Send + '_ {
+        self.notify.notified()
+    }
+
+    pub(super) fn drain_into(&self, entry: &Arc<SessionEntry>) {
+        let (entries, truncated) = {
+            let mut buf = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+            if buf.entries.is_empty() && !buf.truncated {
+                return;
+            }
+            buf.total_bytes = 0;
+            let truncated = std::mem::take(&mut buf.truncated);
+            let entries = std::mem::take(&mut buf.entries);
+            (entries, truncated)
+        };
+        if truncated {
+            entry.append_output("console", "[output truncated]\n".to_string());
+        }
+        for (cat, text) in entries {
+            entry.append_output(&cat, text);
+        }
+    }
+}
 
 /// Multiplexed async DAP request/response client decoupled from event streaming.
 pub(super) struct DapWireClient {
     writer: tokio::sync::Mutex<DapWriter<BoxWrite>>,
     pending: Mutex<HashMap<i64, oneshot::Sender<DapResponse>>>,
     retired: AtomicBool,
+    supports_variable_paging: AtomicBool,
+    output_ingress: Option<Arc<OutputIngress>>,
     /// This connection's adapter `breakpoint.id` -> `(display_path, current_1based_line)`,
     /// so asynchronous `breakpoint` changed events that relocate an initially unbound
     /// breakpoint update the matching entry in `snapshot.breakpoints` (BUG3-10). Ids
@@ -52,10 +158,21 @@ impl DapWireClient {
         writer_io: BoxWrite,
         event_tx: mpsc::UnboundedSender<DapEvent>,
     ) -> Arc<Self> {
+        Self::spawn_with_output(reader_io, writer_io, event_tx, None)
+    }
+
+    pub(super) fn spawn_with_output(
+        reader_io: BoxRead,
+        writer_io: BoxWrite,
+        event_tx: mpsc::UnboundedSender<DapEvent>,
+        output_ingress: Option<Arc<OutputIngress>>,
+    ) -> Arc<Self> {
         let client = Arc::new(Self {
             writer: tokio::sync::Mutex::new(DapWriter::new(writer_io)),
             pending: Mutex::new(HashMap::new()),
             retired: AtomicBool::new(false),
+            supports_variable_paging: AtomicBool::new(false),
+            output_ingress,
             bp_ids: Mutex::new(HashMap::new()),
             bp_files: Mutex::new(BTreeSet::new()),
         });
@@ -110,6 +227,24 @@ impl DapWireClient {
                     }
                     DapMessage::Event(ev) => {
                         if !client_ref.retired.load(Ordering::SeqCst) {
+                            if ev.event == "output" {
+                                if let Some(ref ingress) = client_ref.output_ingress {
+                                    if let Some(body) = ev.body.as_ref() {
+                                        let cat = body
+                                            .get("category")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("stdout");
+                                        if cat != "telemetry" {
+                                            if let Some(txt) =
+                                                body.get("output").and_then(Value::as_str)
+                                            {
+                                                ingress.push(cat, txt);
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
                             let _ = event_tx.send(ev);
                         }
                     }
@@ -135,6 +270,9 @@ impl DapWireClient {
             if let Ok(mut map) = client_ref.pending.lock() {
                 map.clear();
             }
+            if let Some(ref ingress) = client_ref.output_ingress {
+                ingress.close();
+            }
             if !client_ref.retired.load(Ordering::SeqCst) {
                 let _ = event_tx.send(DapEvent::new(0, "__eof__", None));
             }
@@ -142,8 +280,20 @@ impl DapWireClient {
         client
     }
 
+    pub(super) fn set_supports_variable_paging(&self, supported: bool) {
+        self.supports_variable_paging
+            .store(supported, Ordering::Release);
+    }
+
+    pub(super) fn supports_variable_paging(&self) -> bool {
+        self.supports_variable_paging.load(Ordering::Acquire)
+    }
+
     pub(super) fn retire(&self) {
         self.retired.store(true, Ordering::SeqCst);
+        if let Some(ref ingress) = self.output_ingress {
+            ingress.close();
+        }
     }
 
     /// Answer a reverse (adapter-to-client) request.
@@ -260,9 +410,25 @@ fn skip_unfinished_steps(snap: &mut IdeDebugSessionSnapshot) {
 pub(super) struct OutputBuffer {
     entries: VecDeque<IdeDebugOutputEntry>,
     total_bytes: usize,
+    last_flushed_seq: u64,
+}
+
+struct CachedSourceEntry {
+    source_revision: u64,
+    local_stamp: Option<LocalSourceStamp>,
+    text: Arc<String>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+pub(super) struct SourceCache {
+    entries: HashMap<String, CachedSourceEntry>,
+    total_bytes: usize,
+    use_tick: u64,
 }
 
 pub(super) struct SessionEntry {
+    self_weak: Weak<Self>,
     pub(super) created_seq: u64,
     pub(super) owner_user_id: String,
     pub(super) orig_req: RwLock<IdeStartDebugReq>,
@@ -276,6 +442,7 @@ pub(super) struct SessionEntry {
     pub(super) break_on_exceptions: Mutex<bool>,
     pub(super) conn: RwLock<Option<Arc<ActiveConnection>>>,
     pub(super) events_tx: broadcast::Sender<IdeDebugSessionSnapshot>,
+    pub(super) delta_events_tx: broadcast::Sender<Arc<IdeDebugSessionSnapshot>>,
     /// The latest stop / end, apart from `events_tx`: a `watch` never lags
     /// behind output chunks and coalesces rapid stops (the DB Watch engine).
     pub(super) stops_tx: watch::Sender<super::session::DapStopSignal>,
@@ -290,8 +457,14 @@ pub(super) struct SessionEntry {
     pub(super) lifecycle_lock: tokio::sync::Mutex<()>,
     /// A coalesced output snapshot is scheduled for watchers.
     output_flush_pending: AtomicBool,
+    /// Bumped ONLY on debugger state changes (`mutate_and_broadcast`), never on output-only appends.
+    state_version: AtomicU64,
     /// Last `seq` handed to an output entry (monotonic for the session's life).
     output_seq: AtomicU64,
+    /// Revision of debuggee source files (bumped on `Restart` / `HotSwap`).
+    source_revision: AtomicU64,
+    /// Per-session bounded cache of source bodies for inline ghost values.
+    source_cache: Mutex<SourceCache>,
     /// A Debug All run's remaining plan and live step (`None` for one process).
     pub(super) steps: Mutex<Option<super::session_steps::StepRun>>,
     /// js-debug's child targets (one per debugged process) and which is in focus.
@@ -308,6 +481,7 @@ impl SessionEntry {
     ) -> Arc<Self> {
         let owner_user_id = ctx.owner_user_id.clone();
         let (events_tx, _) = broadcast::channel(128);
+        let (delta_events_tx, _) = broadcast::channel(128);
         let mut entries: VecDeque<IdeDebugOutputEntry> =
             VecDeque::with_capacity(initial_output.len().min(MAX_DEBUG_OUTPUT));
         let mut total_bytes = 0usize;
@@ -326,10 +500,15 @@ impl SessionEntry {
         let output_buf = OutputBuffer {
             entries,
             total_bytes,
+            last_flushed_seq: last_seq,
         };
         let initial_snap = IdeDebugSessionSnapshot {
             id,
             revision: 1,
+            state_version: 1,
+            output_seq: last_seq,
+            output_delta: false,
+            output_omitted: false,
             title,
             language,
             adapter,
@@ -363,7 +542,8 @@ impl SessionEntry {
             targets: Vec::new(),
         };
         let initial_break_exc = req.break_on_exceptions;
-        Arc::new(Self {
+        Arc::new_cyclic(|weak| Self {
+            self_weak: weak.clone(),
             created_seq,
             owner_user_id,
             orig_req: RwLock::new(req),
@@ -375,6 +555,7 @@ impl SessionEntry {
             break_on_exceptions: Mutex::new(initial_break_exc),
             conn: RwLock::new(None),
             events_tx,
+            delta_events_tx,
             stops_tx: watch::channel(super::session::DapStopSignal::default()).0,
             initialized_notify: Arc::new(Notify::new()),
             halted_notify: Arc::new(Notify::new()),
@@ -384,10 +565,115 @@ impl SessionEntry {
             boot_gen_tx: watch::channel(1).0,
             lifecycle_lock: tokio::sync::Mutex::new(()),
             output_flush_pending: AtomicBool::new(false),
+            state_version: AtomicU64::new(1),
             output_seq: AtomicU64::new(last_seq),
+            source_revision: AtomicU64::new(1),
+            source_cache: Mutex::new(SourceCache::default()),
             steps: Mutex::new(None),
             targets: Default::default(),
         })
+    }
+
+    pub(super) fn upgrade(&self) -> Option<Arc<Self>> {
+        self.self_weak.upgrade()
+    }
+
+    pub(super) fn is_ssh_target(&self) -> bool {
+        let is_ssh_kind = self
+            .orig_req
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .target
+            .kind
+            == IdeTargetKind::Ssh;
+        if is_ssh_kind {
+            return true;
+        }
+        self.orig_ctx
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .ssh
+            .is_some()
+    }
+
+    pub(super) fn source_revision(&self) -> u64 {
+        self.source_revision.load(Ordering::Acquire)
+    }
+
+    pub(super) fn bump_source_revision(&self) -> u64 {
+        let rev = self.source_revision.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut cache) = self.source_cache.lock() {
+            cache.entries.clear();
+            cache.total_bytes = 0;
+        }
+        rev
+    }
+
+    pub(super) fn get_cached_source(
+        &self,
+        path: &str,
+        expected_local_stamp: Option<LocalSourceStamp>,
+    ) -> Option<Arc<String>> {
+        let rev = self.source_revision.load(Ordering::Acquire);
+        let mut cache = self.source_cache.lock().ok()?;
+        let next_tick = cache.use_tick.wrapping_add(1);
+        cache.use_tick = next_tick;
+        let hit = cache.entries.get_mut(path)?;
+        if hit.source_revision != rev || hit.local_stamp != expected_local_stamp {
+            return None;
+        }
+        hit.last_used = next_tick;
+        Some(Arc::clone(&hit.text))
+    }
+
+    pub(super) fn insert_cached_source(
+        &self,
+        path: String,
+        expected_rev: u64,
+        local_stamp: Option<LocalSourceStamp>,
+        text: Arc<String>,
+    ) {
+        if self.source_revision.load(Ordering::Acquire) != expected_rev
+            || text.len() > MAX_SOURCE_CACHE_BYTES
+        {
+            return;
+        }
+        let Ok(mut cache) = self.source_cache.lock() else {
+            return;
+        };
+        if self.source_revision.load(Ordering::Acquire) != expected_rev {
+            return;
+        }
+        if let Some(old) = cache.entries.remove(&path) {
+            cache.total_bytes = cache.total_bytes.saturating_sub(old.text.len());
+        }
+        while cache.entries.len() >= MAX_SOURCE_CACHE_FILES
+            || cache.total_bytes.saturating_add(text.len()) > MAX_SOURCE_CACHE_BYTES
+        {
+            let Some(evict_key) = cache
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = cache.entries.remove(&evict_key) {
+                cache.total_bytes = cache.total_bytes.saturating_sub(removed.text.len());
+            }
+        }
+        let tick = cache.use_tick.wrapping_add(1);
+        cache.use_tick = tick;
+        cache.total_bytes = cache.total_bytes.saturating_add(text.len());
+        cache.entries.insert(
+            path,
+            CachedSourceEntry {
+                source_revision: expected_rev,
+                local_stamp,
+                text,
+                last_used: tick,
+            },
+        );
     }
 
     fn snapshot_output(&self) -> Vec<IdeDebugOutputEntry> {
@@ -549,6 +835,10 @@ impl SessionEntry {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         snap.output = self.snapshot_output();
+        snap.state_version = self.state_version.load(Ordering::Acquire);
+        snap.output_seq = snap.output.last().map_or(0, |entry| entry.seq);
+        snap.output_delta = false;
+        snap.output_omitted = false;
         snap
     }
 
@@ -556,24 +846,53 @@ impl SessionEntry {
         &self,
         f: impl FnOnce(&mut IdeDebugSessionSnapshot),
     ) -> IdeDebugSessionSnapshot {
-        let mut updated = {
+        self.mutate_and_broadcast_if(|snap| {
+            f(snap);
+            true
+        })
+        .expect("unconditional mutation always applies")
+    }
+
+    pub(super) fn mutate_and_broadcast_if(
+        &self,
+        f: impl FnOnce(&mut IdeDebugSessionSnapshot) -> bool,
+    ) -> Option<IdeDebugSessionSnapshot> {
+        let base = {
             let mut snap = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
-            f(&mut snap);
+            if !f(&mut snap) {
+                return None;
+            }
             snap.revision = snap.revision.saturating_add(1);
+            let new_sv = self.state_version.fetch_add(1, Ordering::SeqCst) + 1;
+            snap.state_version = new_sv;
+            snap.output_seq = self.output_seq.load(Ordering::Acquire);
+            snap.output_delta = false;
+            snap.output_omitted = false;
             snap.clone()
         };
-        updated.output = self.snapshot_output();
         let signal = super::session::DapStopSignal {
-            stop_seq: updated.stop_seq,
-            ended: matches!(
-                updated.state,
-                IdeDebugState::Terminated | IdeDebugState::Error
-            ),
+            stop_seq: base.stop_seq,
+            ended: matches!(base.state, IdeDebugState::Terminated | IdeDebugState::Error),
         };
         self.stops_tx
             .send_if_modified(|s| std::mem::replace(s, signal) != signal);
-        let _ = self.events_tx.send(updated.clone());
-        updated
+        let mut updated = base;
+        updated.output = self.snapshot_output();
+        updated.output_seq = updated.output.last().map_or(0, |entry| entry.seq);
+        if self.delta_events_tx.receiver_count() > 0 {
+            let mut delta = updated.clone();
+            // The SSE stream closes on this frame. Include the final output
+            // even if a coalesced delta is still waiting to flush.
+            if !signal.ended {
+                delta.output.clear();
+                delta.output_omitted = true;
+            }
+            let _ = self.delta_events_tx.send(Arc::new(delta));
+        }
+        if self.events_tx.receiver_count() > 0 {
+            let _ = self.events_tx.send(updated.clone());
+        }
+        Some(updated)
     }
 
     pub(super) fn append_output(self: &Arc<Self>, category: &str, text: String) {
@@ -597,7 +916,7 @@ impl SessionEntry {
         {
             super::session_steps::capture_step_output(run, &clipped);
         }
-        {
+        let seq = {
             let mut buf = self.output_buf.lock().unwrap_or_else(|e| e.into_inner());
             if buf.entries.len() >= MAX_DEBUG_OUTPUT {
                 if let Some(removed) = buf.entries.pop_front() {
@@ -617,25 +936,70 @@ impl SessionEntry {
                     buf.total_bytes = buf.total_bytes.saturating_sub(removed.text.len());
                 }
             }
-        }
+            if self.delta_events_tx.receiver_count() == 0
+                && !self.output_flush_pending.load(Ordering::Acquire)
+            {
+                buf.last_flushed_seq = seq;
+            }
+            seq
+        };
         {
             let mut snap = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
             snap.revision = snap.revision.saturating_add(1);
+            snap.output_seq = seq;
         }
         self.schedule_output_flush();
+    }
+
+    fn take_output_delta(&self) -> (Vec<IdeDebugOutputEntry>, u64) {
+        let mut buf = self.output_buf.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = buf.last_flushed_seq;
+        let tail: Vec<IdeDebugOutputEntry> = buf
+            .entries
+            .iter()
+            .filter(|e| e.seq > prev)
+            .cloned()
+            .collect();
+        let max_seq = tail.last().map_or(prev, |e| e.seq);
+        if max_seq > prev {
+            buf.last_flushed_seq = max_seq;
+        }
+        (tail, max_seq)
+    }
+
+    fn flush_output_to_watchers(&self) {
+        if self.events_tx.receiver_count() > 0 {
+            let _ = self.events_tx.send(self.read_snapshot());
+        }
+        if self.delta_events_tx.receiver_count() > 0 {
+            let (tail, max_seq) = self.take_output_delta();
+            if !tail.is_empty() {
+                let mut delta = self
+                    .snapshot
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                delta.output = tail;
+                delta.state_version = self.state_version.load(Ordering::Acquire);
+                delta.output_seq = max_seq;
+                delta.output_delta = true;
+                delta.output_omitted = false;
+                let _ = self.delta_events_tx.send(Arc::new(delta));
+            }
+        }
     }
 
     /// Broadcast at most one snapshot per [`OUTPUT_COALESCE`] for a burst of
     /// output lines, and nothing at all while no one is watching.
     fn schedule_output_flush(self: &Arc<Self>) {
-        if self.events_tx.receiver_count() == 0
+        if (self.events_tx.receiver_count() == 0 && self.delta_events_tx.receiver_count() == 0)
             || self.output_flush_pending.swap(true, Ordering::AcqRel)
         {
             return;
         }
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             self.output_flush_pending.store(false, Ordering::Release);
-            let _ = self.events_tx.send(self.read_snapshot());
+            self.flush_output_to_watchers();
             return;
         };
         let me = Arc::clone(self);
@@ -643,7 +1007,7 @@ impl SessionEntry {
             tokio::time::sleep(OUTPUT_COALESCE).await;
             // Clear first: a line appended after this schedules the next flush.
             me.output_flush_pending.store(false, Ordering::Release);
-            let _ = me.events_tx.send(me.read_snapshot());
+            me.flush_output_to_watchers();
         });
     }
 
@@ -663,5 +1027,204 @@ impl SessionEntry {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or_else(|| Error::Conflict("debug session is no longer connected".into()))
+    }
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+    use crate::dap::session::DapManager;
+    use crate::dap::wire::{DapMessage, DapReader, DapWriter};
+    use crate::types::{IdeDebugLaunchSpec, IdeTargetSpec};
+    use serde_json::json;
+
+    fn test_entry(id: &str) -> Arc<SessionEntry> {
+        let req = IdeStartDebugReq {
+            target: IdeTargetSpec::local("/tmp"),
+            language: "go".into(),
+            launch: IdeDebugLaunchSpec {
+                program: "/tmp/main.go".into(),
+                ..IdeDebugLaunchSpec::default()
+            },
+            ..IdeStartDebugReq::default()
+        };
+        let meta = (id.to_string(), "T".into(), "go".into(), "dlv".into());
+        SessionEntry::new(1, meta, Vec::new(), req, DapStartContext::new())
+    }
+
+    #[test]
+    fn output_ingress_bounds_bytes_and_emits_single_truncation_line() {
+        let entry = test_entry("dbg_ingress_cap");
+        let ingress = OutputIngress::new();
+        let make_chunk = |prefix: &str, fill: char| {
+            let mut s = String::with_capacity(250 * 1024);
+            s.push_str(prefix);
+            while s.len() < 250 * 1024 {
+                s.push(fill);
+            }
+            s
+        };
+        ingress.push("stdout", &make_chunk("chunk-1-", 'a'));
+        ingress.push("stdout", &make_chunk("chunk-2-", 'b'));
+        ingress.push("stdout", &make_chunk("chunk-3-", 'c'));
+        {
+            let buf = ingress.buf.lock().unwrap();
+            assert!(buf.total_bytes <= MAX_OUTPUT_INGRESS_BYTES);
+            assert!(buf.truncated);
+        }
+        ingress.drain_into(&entry);
+        let snap = entry.read_snapshot();
+        let trunc_count = snap
+            .output
+            .iter()
+            .filter(|o| o.category == "console" && o.text == "[output truncated]\n")
+            .count();
+        assert_eq!(trunc_count, 1);
+        assert!(!snap.output.iter().any(|o| o.text.starts_with("chunk-1-")));
+        assert!(snap.output.iter().any(|o| o.text.starts_with("chunk-2-")));
+        assert!(snap.output.iter().any(|o| o.text.starts_with("chunk-3-")));
+    }
+
+    #[tokio::test]
+    async fn wire_routes_output_to_ingress_without_blocking_ordered_events_or_replies() {
+        let entry = test_entry("dbg_wire_split");
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (cr, cw) = tokio::io::split(client_io);
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let ingress = OutputIngress::new();
+        let wire = DapWireClient::spawn_with_output(
+            Box::new(cr),
+            Box::new(cw),
+            ev_tx,
+            Some(Arc::clone(&ingress)),
+        );
+
+        let srv = tokio::spawn(async move {
+            let (sr, sw) = tokio::io::split(server_io);
+            let mut r = DapReader::new(sr);
+            let mut w = DapWriter::new(sw);
+            w.send_event(
+                "output",
+                Some(json!({ "category": "telemetry", "output": "ignore-me\n" })),
+            )
+            .await
+            .unwrap();
+            w.send_event(
+                "output",
+                Some(json!({ "category": "stdout", "output": "hello-stdout\n" })),
+            )
+            .await
+            .unwrap();
+            w.send_event("stopped", Some(json!({ "reason": "step", "threadId": 1 })))
+                .await
+                .unwrap();
+            if let Some(DapMessage::Request(req)) = r.next_message().await.unwrap() {
+                w.send_response(
+                    req.seq,
+                    &req.command,
+                    Ok(Some(json!({ "threads": [{ "id": 1, "name": "main" }] }))),
+                )
+                .await
+                .unwrap();
+            }
+        });
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev.event, "stopped");
+        let resp = wire.request("threads", Some(json!({}))).await.unwrap();
+        assert!(resp.success);
+        ingress.drain_into(&entry);
+        let snap = entry.read_snapshot();
+        assert!(snap
+            .output
+            .iter()
+            .any(|o| o.category == "stdout" && o.text == "hello-stdout\n"));
+        assert!(!snap.output.iter().any(|o| o.text.contains("ignore-me")));
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn state_version_and_delta_output_tails_and_omitted_state_deltas() {
+        let mgr = DapManager::new(std::env::temp_dir().join("otto-dap-delta-test"));
+        let entry = test_entry("dbg_deltas");
+        mgr.sessions.insert("dbg_deltas".into(), Arc::clone(&entry));
+
+        let snap0 = entry.read_snapshot();
+        assert_eq!(snap0.state_version, 1);
+        assert_eq!(snap0.output_seq, 0);
+
+        entry.append_output("stdout", "line-1\n".into());
+        let snap1 = entry.read_snapshot();
+        assert_eq!(snap1.state_version, 1);
+        assert_eq!(snap1.output_seq, 1);
+
+        let (initial, mut delta_rx) = mgr.subscribe_deltas("dbg_deltas").unwrap();
+        assert_eq!(initial.output.len(), 1);
+        assert_eq!(initial.output[0].text, "line-1\n");
+        assert!(!initial.output_delta);
+        assert!(!initial.output_omitted);
+
+        entry.append_output("stdout", "line-2\n".into());
+        entry.append_output("stdout", "line-3\n".into());
+
+        let out_delta = tokio::time::timeout(Duration::from_secs(2), delta_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(out_delta.output_delta);
+        assert!(!out_delta.output_omitted);
+        assert_eq!(out_delta.state_version, 1);
+        assert_eq!(out_delta.output_seq, 3);
+        let texts: Vec<&str> = out_delta.output.iter().map(|o| o.text.as_str()).collect();
+        assert_eq!(texts, vec!["line-2\n", "line-3\n"]);
+
+        entry.mutate_and_broadcast(|s| s.state = IdeDebugState::Paused);
+        let state_delta = tokio::time::timeout(Duration::from_secs(2), delta_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state_delta.state, IdeDebugState::Paused);
+        assert_eq!(state_delta.state_version, 2);
+        assert_eq!(state_delta.output_seq, 3);
+        assert!(state_delta.output.is_empty());
+        assert!(state_delta.output_omitted);
+        assert!(!state_delta.output_delta);
+    }
+
+    #[test]
+    fn source_cache_caps_at_16_files_and_4_mib_and_invalidates_on_revision_bump() {
+        let entry = test_entry("dbg_src_cache");
+        for i in 0..18 {
+            entry.insert_cached_source(format!("/f{i}.go"), 1, None, Arc::new(format!("file {i}")));
+        }
+        {
+            let guard = entry.source_cache.lock().unwrap();
+            assert_eq!(guard.entries.len(), MAX_SOURCE_CACHE_FILES);
+        }
+        assert!(entry.get_cached_source("/f0.go", None).is_none());
+        assert!(entry.get_cached_source("/f17.go", None).is_some());
+
+        let big_entry = test_entry("dbg_src_bytes");
+        let big = Arc::new("x".repeat(1_800_000));
+        big_entry.insert_cached_source("/a.go".into(), 1, None, Arc::clone(&big));
+        big_entry.insert_cached_source("/b.go".into(), 1, None, Arc::clone(&big));
+        big_entry.insert_cached_source("/c.go".into(), 1, None, Arc::clone(&big));
+        {
+            let guard = big_entry.source_cache.lock().unwrap();
+            assert!(guard.total_bytes <= MAX_SOURCE_CACHE_BYTES);
+            assert_eq!(guard.entries.len(), 2);
+        }
+        assert!(big_entry.get_cached_source("/a.go", None).is_none());
+        assert!(big_entry.get_cached_source("/b.go", None).is_some());
+        assert!(big_entry.get_cached_source("/c.go", None).is_some());
+
+        let new_rev = big_entry.bump_source_revision();
+        assert_eq!(new_rev, 2);
+        assert!(big_entry.get_cached_source("/b.go", None).is_none());
+        big_entry.insert_cached_source("/stale.go".into(), 1, None, Arc::new("stale".into()));
+        assert!(big_entry.get_cached_source("/stale.go", None).is_none());
     }
 }

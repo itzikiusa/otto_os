@@ -142,18 +142,12 @@ fn main() {
                     tray::MENU_RESTART_DAEMON => {
                         let handle = app.clone();
                         tauri::async_runtime::spawn(async move {
-                            match supervisor::daemon_restart().await {
-                                Ok(_) => {
-                                    let report = supervisor::daemon_status().await;
-                                    supervisor::publish(&handle, &report);
-                                }
-                                Err(e) => {
-                                    lifecycle::durable(&format!("tray restart daemon failed: {e}"));
-                                    let mut report = supervisor::daemon_status().await;
-                                    report.healthy = false;
-                                    report.detail = format!("restart failed: {e}");
-                                    supervisor::publish(&handle, &report);
-                                }
+                            if let Err(e) = supervisor::daemon_restart(handle.clone()).await {
+                                lifecycle::durable(&format!("tray restart daemon failed: {e}"));
+                                let mut report = supervisor::daemon_status().await;
+                                report.healthy = false;
+                                report.detail = format!("restart failed: {e}");
+                                supervisor::publish(&handle, &report);
                             }
                         });
                     }

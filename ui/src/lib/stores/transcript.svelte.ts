@@ -45,15 +45,8 @@ function qs(page: TranscriptPage): string {
   return s ? `?${s}` : '';
 }
 
-export function fetchTranscript(
-  src: TranscriptSource,
-  page: TranscriptPage = {},
-  signal?: AbortSignal,
-): Promise<Transcript> {
-  return api.get<Transcript>(
-    `/sessions/${encodeURIComponent(src.sessionId)}/transcript${qs(page)}`,
-    signal,
-  );
+export function fetchTranscript(src: TranscriptSource, page: TranscriptPage = {}, signal?: AbortSignal): Promise<Transcript> {
+  return api.get<Transcript>(`/sessions/${encodeURIComponent(src.sessionId)}/transcript${qs(page)}`, signal);
 }
 
 /** How long a released conversation stays current without a re-read. The
@@ -207,25 +200,13 @@ export class Conversation {
     });
   }
 
-  get key(): string {
-    return sourceKey(this.src);
-  }
-
-  get sessionId(): string {
-    return this.src.sessionId;
-  }
-
+  get key(): string { return sourceKey(this.src); }
+  get sessionId(): string { return this.src.sessionId; }
   /** True when the server resolved no transcript (chat shows the empty state). */
-  get unavailable(): string | null {
-    return this.transcript?.unavailable_reason ?? null;
-  }
-
+  get unavailable(): string | null { return this.transcript?.unavailable_reason ?? null; }
   requestRefresh(): void { this.requestRead(); }
-
   /** Explicit retry; ordinary mounted/reconnect reads use the lease scheduler. */
-  async load(): Promise<void> {
-    await this.readTail(undefined, true);
-  }
+  async load(): Promise<void> { await this.readTail(undefined, true); }
 
   private async readTail(signal?: AbortSignal, replace = false): Promise<boolean> {
     if (!this.isActive() || signal?.aborted) return false;
@@ -290,23 +271,29 @@ export class Conversation {
     }
   }
 
-  /** Release historical pages when the reader explicitly returns to live. */
+  private applyTrimmedHead(prev: Turn[], trimmed: { turns: Turn[]; cursor: string; dropped: number }): void {
+    for (let i = 0; i < trimmed.dropped; i++) {
+      const id = prev[i].id;
+      this.turnsBytes -= this.turnChargesById.get(id) ?? 0;
+      this.turnChargesById.delete(id);
+    }
+    this.turnsBytes = Math.max(0, this.turnsBytes);
+    this.turns = trimmed.turns;
+    this.turnIndexById.clear();
+    for (let i = 0; i < trimmed.turns.length; i++) this.turnIndexById.set(trimmed.turns[i].id, i);
+    this.syncParentBytes();
+  }
   followLive(): void {
     this.holdCap = false;
+    if (this.turns.length <= TURN_CAP && this.turnsBytes <= 8 * 1024 * 1024) return;
     const trimmed = trimTurnHead(this.turns, this.headBounds);
     if (trimmed && this.transcript) {
-      this.setTurns(trimmed.turns);
+      this.applyTrimmedHead(this.turns, trimmed);
       this.transcript = {...this.transcript, turns: [], cursor: trimmed.cursor, has_earlier: true};
       this.headDropped += trimmed.dropped;
     }
   }
-
-  /** On screen: re-read the tail now. Warm in the background: remember the
-   *  gap so the next open re-reads instead of trusting the cached turns. */
-  private needRead(): void {
-    if (this.isActive()) this.requestRead();
-    else this.missed = true;
-  }
+  private needRead(): void { if (this.isActive()) this.requestRead(); else this.missed = true; }
 
   /** Apply a `transcript_appended` delta. A turn whose id we already hold is
    *  REPLACED (the agent's response grew); new ids are appended. Frames the
@@ -344,12 +331,13 @@ export class Conversation {
     const added = next.length - this.turns.length;
     this.syncParentBytes();
     let transcript = this.transcript;
-    const trimmed = this.holdCap ? null : trimTurnHead(next, this.headBounds);
+    const cap = this.holdCap ? TURN_CAP * 3 : TURN_CAP, keep = this.holdCap ? TURN_CAP * 2 : TURN_KEEP;
+    const byteCap = this.holdCap ? 16 * 1024 * 1024 : 8 * 1024 * 1024;
+    const trimmed = next.length > cap || this.turnsBytes > byteCap ? trimTurnHead(next, this.headBounds, cap, keep) : null;
     if (trimmed) {
-      next = trimmed.turns;
       transcript = { ...transcript, cursor: trimmed.cursor, has_earlier: true };
       this.headDropped += trimmed.dropped;
-      this.setTurns(next);
+      this.applyTrimmedHead(next, trimmed);
     } else {
       this.turns = next;
     }
@@ -620,18 +608,16 @@ class TranscriptStore {
   setVisible(visible: boolean): void {
     if (visible) for (const c of this.convs.values()) c.activate();
     else {
-      for (const c of this.convs.values()) {
-        c.dispose();
-        c.missed = true;
-      }
+      this.flushDrafts();
+      for (const c of this.convs.values()) { c.dispose(); c.missed = true; }
       for (const retry of this.retries.values()) clearTimeout(retry);
       this.retries.clear(); this.retryAttempts.clear();
     }
     this.lifecycle.setVisible(visible);
   }
-
   setIdentity(identity: string): void {
     if (this.identity === identity) return;
+    this.flushDrafts();
     const previous = this.identity;
     this.identity = identity;
     if (previous) this.reset();
@@ -647,36 +633,23 @@ class TranscriptStore {
   }
 
   reset(): void {
+    this.flushDrafts();
     this.identityEpoch++;
     for (const retry of this.retries.values()) clearTimeout(retry);
     this.retries.clear(); this.retryAttempts.clear();
     this.lifecycle.clear();
     for (const c of this.convs.values()) c.dispose();
-    this.convs.clear();
-    this.inactive.clear();
+    this.convs.clear(); this.inactive.clear();
     for (const imgs of Object.values(this.draftImages)) this.revokeUrls(imgs);
     this.draftImages = {};
   }
-
-  peek(sessionId: string): Conversation | null {
-    return this.convs.get(`s:${sessionId}`) ?? null;
-  }
-
+  peek(sessionId: string): Conversation | null { return this.convs.get(`s:${sessionId}`) ?? null; }
   forget(src: TranscriptSource): void {
     const k = sourceKey(src);
-    this.convs.get(k)?.dispose();
-    this.convs.delete(k);
-    this.inactive.delete(k);
-    if (src.sessionId in this.draftImages) {
-      this.revokeUrls(this.draftImages[src.sessionId]);
-      delete this.draftImages[src.sessionId];
-    }
+    this.convs.get(k)?.dispose(); this.convs.delete(k); this.inactive.delete(k);
+    if (src.sessionId in this.draftImages) { this.revokeUrls(this.draftImages[src.sessionId]); delete this.draftImages[src.sessionId]; }
   }
-
-  setShowSystem(on: boolean): void {
-    this.showSystem = on;
-    lsSet(LS_SHOW_SYSTEM, on ? '1' : '0');
-  }
+  setShowSystem(on: boolean): void { this.showSystem = on; lsSet(LS_SHOW_SYSTEM, on ? '1' : '0'); }
 
   /** Drop the retired per-session Terminal · Chat / Split choices (every
    *  window's namespace). A session pane is always its terminal now, so a
@@ -738,19 +711,9 @@ class TranscriptStore {
     return true;
   }
   finishSend(sessionId: string): void { delete this.pendingSends[sessionId]; }
-  recordOptimisticPrompt(sessionId: string, text: string): void {
-    const trimmed = text.trim();
-    if (!trimmed) return;
-    this.optimisticPrompts[sessionId] = { text: trimmed, ts: new Date().toISOString() };
-  }
-  optimisticPrompt(sessionId: string): { text: string; ts: string } | null {
-    return this.optimisticPrompts[sessionId] ?? null;
-  }
-  clearOptimisticPrompt(sessionId: string): void {
-    if (sessionId in this.optimisticPrompts) {
-      delete this.optimisticPrompts[sessionId];
-    }
-  }
+  recordOptimisticPrompt(sessionId: string, text: string): void { const t = text.trim(); if (t) this.optimisticPrompts[sessionId] = { text: t, ts: new Date().toISOString() }; }
+  optimisticPrompt(sessionId: string): { text: string; ts: string } | null { return this.optimisticPrompts[sessionId] ?? null; }
+  clearOptimisticPrompt(sessionId: string): void { if (sessionId in this.optimisticPrompts) delete this.optimisticPrompts[sessionId]; }
   /** Uploaded inbox files stay with their session across composer remounts.
    *  Object URLs are browser-local and are released on explicit remove/send. */
   private draftImages: Record<string, { path: string; name: string; url: string }[]> = $state({});
@@ -795,13 +758,31 @@ class TranscriptStore {
     } catch {return '';}
 
   }
+  private pendingDrafts = new Map<string, string>();
+  private draftTimer: ReturnType<typeof setTimeout> | null = null;
+  private draftFlushBound = false;
+  flushDrafts(): void {
+    if (this.draftTimer !== null) { clearTimeout(this.draftTimer); this.draftTimer = null; }
+    if (this.pendingDrafts.size === 0) return;
+    for (const [k, v] of this.pendingDrafts) {
+      try { if (v) sessionStorage.setItem(k, v); else sessionStorage.removeItem(k); } catch { /* in-memory stays */ }
+    }
+    this.pendingDrafts.clear();
+  }
   setDraft(sessionId: string, text: string): void {
     const key = this.draftKey(sessionId);
     this.drafts[key] = text;
-    try {
-      if (text) sessionStorage.setItem(key,text);
-      else sessionStorage.removeItem(key);
-    } catch { /* In-memory drafts remain available. */ }
+    this.pendingDrafts.set(key, text);
+    if (!this.draftFlushBound && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      this.draftFlushBound = true;
+      window.addEventListener('pagehide', () => this.flushDrafts());
+      if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+        document.addEventListener('visibilitychange', () => { if (document.hidden) this.flushDrafts(); });
+      }
+    }
+    if (!text) { this.flushDrafts(); return; }
+    if (this.draftTimer !== null) clearTimeout(this.draftTimer);
+    this.draftTimer = setTimeout(() => this.flushDrafts(), 250);
   }
 }
 

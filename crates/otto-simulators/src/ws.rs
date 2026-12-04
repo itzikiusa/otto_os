@@ -6,24 +6,33 @@
 //! tasks off the socket `select!` loop so slow captures never stall token
 //! revocation or client control messages.
 
+use std::collections::{hash_map::DefaultHasher, HashMap, VecDeque};
+use std::hash::Hasher;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
+use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, watch, RwLock};
+use tokio::sync::{broadcast, mpsc, watch, Notify, RwLock};
 
 use crate::service::{BootedTarget, SimulatorsService};
 use crate::types::{
-    encode_frame, Appearance, InputAction, Orientation, ScreenshotData, ScreenshotFormat,
-    SimDevice, SimFrameHeader, MAX_CLIENT_FRAME_BYTES,
+    encode_frame_bytes, Appearance, InputAction, Orientation, ScreenshotData, ScreenshotFormat,
+    SimDevice, SimFrameHeader, MAX_CLIENT_FRAME_BYTES, MAX_LOG_LINE_BYTES,
 };
 
 /// Maximum unacknowledged screencast frames allowed in flight before capture
 /// pauses to avoid hammering `simctl`/`adb` for a stalled viewer.
 const MAX_IN_FLIGHT_FRAMES: u64 = 4;
+
+/// Maximum unacknowledged screencast bytes allowed in flight per viewer.
+const MAX_IN_FLIGHT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum backoff interval (ms) when the simulated screen is static.
+const IDLE_BACKOFF_MAX_MS: u64 = 2000;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -92,6 +101,10 @@ pub enum ServerStreamMsg {
         device: SimDevice,
     },
     Error {
+        code: String,
+        message: String,
+    },
+    Warning {
         code: String,
         message: String,
     },
@@ -215,27 +228,49 @@ pub struct RecentLogsResp {
     pub truncated: bool,
 }
 
-/// Parse raw stdout from `adb logcat -d -v time` or `simctl spawn log show`,
-/// apply optional level/substring filters, and keep the newest `max_lines`.
-pub fn parse_and_filter_logs(
-    raw: &str,
-    filter: Option<&str>,
+fn truncate_str(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Bounded ring collecting the newest log entries matching optional filters.
+pub struct LogRing {
+    filter_lc: Option<String>,
     min_level: Option<LogLevel>,
     max_lines: usize,
-) -> (Vec<RecentLogEntry>, bool) {
-    let filter_lc = filter
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-    let mut out = Vec::new();
-    for line in raw.lines() {
+    buf: VecDeque<RecentLogEntry>,
+    truncated: bool,
+}
+
+impl LogRing {
+    pub fn new(filter: Option<&str>, min_level: Option<LogLevel>, max_lines: usize) -> Self {
+        Self {
+            filter_lc: filter
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty()),
+            min_level,
+            max_lines,
+            buf: VecDeque::with_capacity(max_lines.min(1024)),
+            truncated: false,
+        }
+    }
+
+    pub fn push_line(&mut self, raw: &str) {
+        let line = truncate_str(raw, MAX_LOG_LINE_BYTES);
         // Blank lines, logcat's `--------- beginning of main`, log show's column header.
         if line.trim().is_empty() || line.starts_with("---------") || line.starts_with("Timestamp ")
         {
-            continue;
+            return;
         }
         let entry = parse_log_line(line);
-        if !keep_log(&entry, min_level, filter_lc.as_deref()) {
-            continue;
+        if !keep_log(&entry, self.min_level, self.filter_lc.as_deref()) {
+            return;
         }
         if let LogServerMsg::Log {
             ts,
@@ -245,7 +280,15 @@ pub fn parse_and_filter_logs(
             message,
         } = entry
         {
-            out.push(RecentLogEntry {
+            if self.max_lines == 0 {
+                self.truncated = true;
+                return;
+            }
+            if self.buf.len() >= self.max_lines {
+                self.buf.pop_front();
+                self.truncated = true;
+            }
+            self.buf.push_back(RecentLogEntry {
                 ts,
                 level,
                 tag,
@@ -254,9 +297,25 @@ pub fn parse_and_filter_logs(
             });
         }
     }
-    let truncated = out.len() > max_lines;
-    out.drain(..out.len().saturating_sub(max_lines));
-    (out, truncated)
+
+    pub fn finish(self) -> (Vec<RecentLogEntry>, bool) {
+        (self.buf.into_iter().collect(), self.truncated)
+    }
+}
+
+/// Parse raw stdout from `adb logcat -d -v time` or `simctl spawn log show`,
+/// apply optional level/substring filters, and keep the newest `max_lines`.
+pub fn parse_and_filter_logs(
+    raw: &str,
+    filter: Option<&str>,
+    min_level: Option<LogLevel>,
+    max_lines: usize,
+) -> (Vec<RecentLogEntry>, bool) {
+    let mut ring = LogRing::new(filter, min_level, max_lines);
+    for line in raw.lines() {
+        ring.push_line(line);
+    }
+    ring.finish()
 }
 
 /// Zero-allocation case-insensitive ASCII substring check (`needle_lc` is already
@@ -352,12 +411,42 @@ struct CaptureConfig {
     paused: bool,
 }
 
-fn encode_screenshot_frame(
-    seq: &AtomicU64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FrameFingerprint {
+    hash: u64,
+    len: usize,
+    width: u32,
+    height: u32,
+}
+
+fn frame_fingerprint(shot: &ScreenshotData) -> FrameFingerprint {
+    let mut hasher = DefaultHasher::new();
+    hasher.write(&shot.bytes);
+    FrameFingerprint {
+        hash: hasher.finish(),
+        len: shot.bytes.len(),
+        width: shot.width,
+        height: shot.height,
+    }
+}
+
+fn effective_interval_ms(fps: u8, unchanged_streak: u32) -> u64 {
+    let base_ms = 1000 / u64::from(fps.max(1));
+    if unchanged_streak < 2 {
+        return base_ms;
+    }
+    let shift = (unchanged_streak - 1).min(4);
+    base_ms
+        .saturating_mul(1u64 << shift)
+        .min(IDLE_BACKOFF_MAX_MS)
+        .max(base_ms)
+}
+
+fn encode_screenshot_bytes(
+    seq: u64,
     shot: &ScreenshotData,
     last_orientation: &mut Orientation,
-) -> Message {
-    let next_seq = seq.fetch_add(1, Ordering::Relaxed) + 1;
+) -> Bytes {
     if shot.width > 0 && shot.height > 0 {
         *last_orientation = if shot.width > shot.height {
             Orientation::Landscape
@@ -366,14 +455,305 @@ fn encode_screenshot_frame(
         };
     }
     let hdr = SimFrameHeader {
-        seq: next_seq,
+        seq,
         mime: shot.mime.clone(),
         width: shot.width,
         height: shot.height,
         orientation: *last_orientation,
         timestamp_ms: chrono::Utc::now().timestamp_millis(),
     };
-    Message::Binary(encode_frame(&hdr, &shot.bytes).into())
+    encode_frame_bytes(&hdr, &shot.bytes)
+}
+
+#[derive(Clone)]
+struct ProducedFrame {
+    seq: u64,
+    snapshot_request: u64,
+    encoded: Bytes,
+    byte_len: usize,
+}
+
+#[derive(Clone, Copy)]
+struct ViewerDemand {
+    fps: u8,
+    paused: bool,
+    credits_available: bool,
+}
+
+pub(crate) struct SharedProducer {
+    viewers: StdMutex<HashMap<u64, ViewerDemand>>,
+    next_viewer_id: AtomicU64,
+    frame_tx: watch::Sender<Option<Arc<ProducedFrame>>>,
+    error_tx: broadcast::Sender<String>,
+    wake: Arc<Notify>,
+    snapshot_request: AtomicU64,
+    task: StdMutex<Option<tokio::task::AbortHandle>>,
+}
+
+impl Drop for SharedProducer {
+    fn drop(&mut self) {
+        if let Some(abort) = self.task.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            abort.abort();
+        }
+    }
+}
+
+impl SharedProducer {
+    fn effective_demand(&self) -> (u8, bool) {
+        let guard = self.viewers.lock().unwrap_or_else(|e| e.into_inner());
+        Self::aggregate_demand(&guard)
+    }
+
+    fn aggregate_demand(viewers: &HashMap<u64, ViewerDemand>) -> (u8, bool) {
+        let mut max_fps = 0u8;
+        let mut any_ready = false;
+        for v in viewers.values() {
+            if !v.paused && v.credits_available {
+                any_ready = true;
+                max_fps = max_fps.max(v.fps);
+            }
+        }
+        (max_fps.max(1), any_ready)
+    }
+
+    fn register_viewer(&self, fps: u8) -> u64 {
+        let id = self.next_viewer_id.fetch_add(1, Ordering::Relaxed) + 1;
+        self.set_viewer(
+            id,
+            Some(ViewerDemand {
+                fps: fps.clamp(1, 10),
+                paused: false,
+                credits_available: true,
+            }),
+        );
+        id
+    }
+
+    fn update_viewer(&self, id: u64, fps: u8, paused: bool, credits_available: bool) {
+        self.set_viewer(
+            id,
+            Some(ViewerDemand {
+                fps: fps.clamp(1, 10),
+                paused,
+                credits_available,
+            }),
+        );
+    }
+
+    fn unregister_viewer(&self, id: u64) {
+        self.set_viewer(id, None);
+    }
+
+    fn set_viewer(&self, id: u64, demand: Option<ViewerDemand>) {
+        let changed = {
+            let mut viewers = self.viewers.lock().unwrap_or_else(|e| e.into_inner());
+            let before = Self::aggregate_demand(&viewers);
+            if let Some(demand) = demand {
+                viewers.insert(id, demand);
+            } else {
+                viewers.remove(&id);
+            }
+            before != Self::aggregate_demand(&viewers)
+        };
+        if changed {
+            self.wake.notify_one();
+        }
+    }
+
+    fn request_snapshot(&self) -> u64 {
+        let request = self.snapshot_request.fetch_add(1, Ordering::AcqRel) + 1;
+        self.wake.notify_one();
+        request
+    }
+}
+
+pub(crate) struct ViewerTicket {
+    viewer_id: u64,
+    producer: Arc<SharedProducer>,
+    frame_rx: watch::Receiver<Option<Arc<ProducedFrame>>>,
+    error_rx: broadcast::Receiver<String>,
+}
+
+impl ViewerTicket {
+    fn update(&self, fps: u8, paused: bool, credits_available: bool) {
+        self.producer
+            .update_viewer(self.viewer_id, fps, paused, credits_available);
+    }
+}
+
+impl Drop for ViewerTicket {
+    fn drop(&mut self) {
+        self.producer.unregister_viewer(self.viewer_id);
+    }
+}
+
+/// Coordinates one shared capture producer per `(device_id, format)` across
+/// all connected stream sockets so Browser and IDE views never contend on
+/// duplicate screenshot subprocesses.
+#[derive(Default)]
+pub(crate) struct StreamHub {
+    producers: tokio::sync::Mutex<HashMap<(String, ScreenshotFormat), Weak<SharedProducer>>>,
+}
+
+impl StreamHub {
+    pub(crate) async fn subscribe(
+        &self,
+        service: Arc<SimulatorsService>,
+        device_id: String,
+        cached_target: Arc<RwLock<Option<BootedTarget>>>,
+        format: ScreenshotFormat,
+        initial_orientation: Orientation,
+        fps: u8,
+    ) -> ViewerTicket {
+        let mut map = self.producers.lock().await;
+        map.retain(|_, weak| weak.strong_count() > 0);
+        let key = (device_id.clone(), format);
+        let producer = if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+            existing
+        } else {
+            let (frame_tx, _) = watch::channel(None);
+            let (error_tx, _) = broadcast::channel(8);
+            let prod = Arc::new(SharedProducer {
+                viewers: StdMutex::new(HashMap::new()),
+                next_viewer_id: AtomicU64::new(0),
+                frame_tx,
+                error_tx,
+                wake: Arc::new(Notify::new()),
+                snapshot_request: AtomicU64::new(0),
+                task: StdMutex::new(None),
+            });
+            let abort = spawn_shared_producer(
+                Arc::downgrade(&prod),
+                service,
+                device_id,
+                cached_target,
+                format,
+                initial_orientation,
+            );
+            *prod.task.lock().unwrap_or_else(|e| e.into_inner()) = Some(abort);
+            map.insert(key, Arc::downgrade(&prod));
+            prod
+        };
+        let viewer_id = producer.register_viewer(fps);
+        let frame_rx = producer.frame_tx.subscribe();
+        let error_rx = producer.error_tx.subscribe();
+        ViewerTicket {
+            viewer_id,
+            producer,
+            frame_rx,
+            error_rx,
+        }
+    }
+}
+
+fn spawn_shared_producer(
+    weak_prod: Weak<SharedProducer>,
+    service: Arc<SimulatorsService>,
+    device_id: String,
+    cached_target: Arc<RwLock<Option<BootedTarget>>>,
+    format: ScreenshotFormat,
+    initial_orientation: Orientation,
+) -> tokio::task::AbortHandle {
+    let task = tokio::spawn(async move {
+        let mut seq = 0u64;
+        let mut attempted_snapshot = 0u64;
+        let mut completed_snapshot = 0u64;
+        let mut last_orientation = initial_orientation;
+        let mut last_fp: Option<FrameFingerprint> = None;
+        let mut unchanged_streak = 0u32;
+        let activity = service.activity_notifier(&device_id).await;
+        let Some(wake) = weak_prod.upgrade().map(|p| p.wake.clone()) else {
+            return;
+        };
+        let mut next_tick = tokio::time::Instant::now();
+
+        loop {
+            let Some(prod) = weak_prod.upgrade() else {
+                break;
+            };
+            let snap_due = prod.snapshot_request.load(Ordering::Acquire) > attempted_snapshot;
+            let (_eff_fps, any_ready) = prod.effective_demand();
+
+            if !snap_due && !any_ready {
+                drop(prod);
+                tokio::select! {
+                    _ = wake.notified() => {
+                        unchanged_streak = 0;
+                        next_tick = tokio::time::Instant::now();
+                    }
+                    _ = activity.notified() => {
+                        unchanged_streak = 0;
+                        next_tick = tokio::time::Instant::now();
+                    }
+                }
+                continue;
+            }
+
+            if !snap_due {
+                let now = tokio::time::Instant::now();
+                if now < next_tick {
+                    drop(prod);
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(next_tick) => {}
+                        _ = wake.notified() => continue,
+                        _ = activity.notified() => {
+                            unchanged_streak = 0;
+                            next_tick = tokio::time::Instant::now();
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            let Some(prod) = weak_prod.upgrade() else {
+                break;
+            };
+            let requested = prod.snapshot_request.load(Ordering::Acquire);
+            let force_emit = requested > attempted_snapshot;
+            attempted_snapshot = requested;
+            let (eff_fps, any_ready) = prod.effective_demand();
+            if !force_emit && !any_ready {
+                continue;
+            }
+            drop(prod);
+
+            match capture_with_cached_target(&service, &device_id, &cached_target, format).await {
+                Ok(shot) => {
+                    let Some(prod) = weak_prod.upgrade() else {
+                        break;
+                    };
+                    if force_emit {
+                        completed_snapshot = attempted_snapshot;
+                    }
+                    let fp = frame_fingerprint(&shot);
+                    if !force_emit && last_fp == Some(fp) {
+                        unchanged_streak = unchanged_streak.saturating_add(1);
+                    } else {
+                        unchanged_streak = 0;
+                        last_fp = Some(fp);
+                        seq += 1;
+                        let encoded = encode_screenshot_bytes(seq, &shot, &mut last_orientation);
+                        let byte_len = encoded.len();
+                        let _ = prod.frame_tx.send(Some(Arc::new(ProducedFrame {
+                            seq,
+                            snapshot_request: completed_snapshot,
+                            encoded,
+                            byte_len,
+                        })));
+                    }
+                }
+                Err(e) => {
+                    unchanged_streak = unchanged_streak.saturating_add(1);
+                    if let Some(prod) = weak_prod.upgrade() {
+                        let _ = prod.error_tx.send(e.to_string());
+                    }
+                }
+            }
+            let wait_ms = effective_interval_ms(eff_fps, unchanged_streak);
+            next_tick = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+        }
+    });
+    task.abort_handle()
 }
 
 fn spawn_recheck_task(
@@ -450,6 +830,7 @@ async fn send_input_with_cached_target(
     }
 }
 
+#[cfg(test)]
 struct CaptureTaskArgs {
     service: Arc<SimulatorsService>,
     device_id: String,
@@ -462,6 +843,7 @@ struct CaptureTaskArgs {
     out_tx: mpsc::Sender<Message>,
 }
 
+#[cfg(test)]
 fn spawn_capture_task(args: CaptureTaskArgs) -> tokio::task::AbortHandle {
     let CaptureTaskArgs {
         service,
@@ -477,65 +859,98 @@ fn spawn_capture_task(args: CaptureTaskArgs) -> tokio::task::AbortHandle {
     let task = tokio::spawn(async move {
         let frame_seq = AtomicU64::new(0);
         let mut last_orientation = initial_orientation;
-        let mut last_frame_bytes: Vec<u8> = Vec::new();
+        let mut last_fp: Option<FrameFingerprint> = None;
+        let mut unchanged_streak = 0u32;
+        let mut in_flight: VecDeque<(u64, usize)> = VecDeque::new();
+        let mut in_flight_bytes = 0usize;
+        let activity = service.activity_notifier(&device_id).await;
         let mut cfg = *cfg_rx.borrow();
-        let mut tick = tokio::time::interval(Duration::from_millis(1000 / u64::from(cfg.fps)));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut next_tick = tokio::time::Instant::now();
 
         loop {
+            let sleep_fut = tokio::time::sleep_until(next_tick);
             tokio::select! {
                 changed = cfg_rx.changed() => {
                     if changed.is_err() {
                         break;
                     }
                     let next = *cfg_rx.borrow();
-                    if next.fps != cfg.fps {
-                        tick = tokio::time::interval(Duration::from_millis(1000 / u64::from(next.fps)));
-                        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    if !next.paused && (cfg.paused || next.fps > cfg.fps) {
+                        unchanged_streak = 0;
+                        next_tick = tokio::time::Instant::now();
                     }
                     cfg = next;
+                }
+                _ = activity.notified() => {
+                    unchanged_streak = 0;
+                    next_tick = tokio::time::Instant::now();
                 }
                 snap = snap_rx.recv() => {
                     if snap.is_none() {
                         break;
                     }
+                    unchanged_streak = 0;
                     if let Ok(shot) = capture_with_cached_target(&service, &device_id, &cached_target, format).await {
                         let Ok(permit) = out_tx.reserve().await else {
                             break;
                         };
-                        let msg = encode_screenshot_frame(&frame_seq, &shot, &mut last_orientation);
-                        last_frame_bytes = shot.bytes;
-                        permit.send(msg);
+                        let seq = frame_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                        last_fp = Some(frame_fingerprint(&shot));
+                        let encoded = encode_screenshot_bytes(seq, &shot, &mut last_orientation);
+                        let byte_len = encoded.len();
+                        in_flight.push_back((seq, byte_len));
+                        in_flight_bytes = in_flight_bytes.saturating_add(byte_len);
+                        permit.send(Message::Binary(encoded));
                     }
+                    next_tick = tokio::time::Instant::now() + Duration::from_millis(effective_interval_ms(cfg.fps, 0));
                 }
-                _ = tick.tick() => {
+                _ = sleep_fut => {
+                    let interval_ms = effective_interval_ms(cfg.fps, unchanged_streak);
+                    next_tick = tokio::time::Instant::now() + Duration::from_millis(interval_ms);
                     if cfg.paused {
                         continue;
                     }
-                    // Gate periodic capture on client ACK credit budget so stalled
-                    // viewers do not keep spawning screenshot subprocesses.
-                    let sent = frame_seq.load(Ordering::Relaxed);
                     let acked = acked_seq.load(Ordering::Acquire);
-                    if sent.saturating_sub(acked) >= MAX_IN_FLIGHT_FRAMES {
+                    while let Some(&(s, sz)) = in_flight.front() {
+                        if s <= acked {
+                            in_flight.pop_front();
+                            in_flight_bytes = in_flight_bytes.saturating_sub(sz);
+                        } else {
+                            break;
+                        }
+                    }
+                    // Gate periodic capture on both ACK frame count and byte budget.
+                    let sent = frame_seq.load(Ordering::Relaxed);
+                    if sent.saturating_sub(acked) >= MAX_IN_FLIGHT_FRAMES
+                        || in_flight_bytes >= MAX_IN_FLIGHT_BYTES
+                    {
                         continue;
                     }
-                    // Reserve channel capacity BEFORE advancing `frame_seq` so a
-                    // full outbound queue never increments `frame_seq` for a dropped
-                    // frame and permanently stalls the in-flight credit window.
                     if out_tx.capacity() == 0 {
                         continue;
                     }
                     match capture_with_cached_target(&service, &device_id, &cached_target, format).await {
                         Ok(shot) => {
-                            if !last_frame_bytes.is_empty() && shot.bytes == last_frame_bytes {
+                            let fp = frame_fingerprint(&shot);
+                            if last_fp == Some(fp) {
+                                unchanged_streak = unchanged_streak.saturating_add(1);
+                                let wait_ms = effective_interval_ms(cfg.fps, unchanged_streak);
+                                next_tick = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
                                 continue;
                             }
+                            unchanged_streak = 0;
                             let Ok(permit) = out_tx.try_reserve() else {
                                 continue;
                             };
-                            let msg = encode_screenshot_frame(&frame_seq, &shot, &mut last_orientation);
-                            last_frame_bytes = shot.bytes;
-                            permit.send(msg);
+                            let seq = frame_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                            last_fp = Some(fp);
+                            let encoded = encode_screenshot_bytes(seq, &shot, &mut last_orientation);
+                            let byte_len = encoded.len();
+                            in_flight.push_back((seq, byte_len));
+                            in_flight_bytes = in_flight_bytes.saturating_add(byte_len);
+                            permit.send(Message::Binary(encoded));
+                            let wait_ms = effective_interval_ms(cfg.fps, 0);
+                            next_tick = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
                         }
                         Err(e) => {
                             let _ = out_tx.try_send(Message::Text(
@@ -544,6 +959,126 @@ fn spawn_capture_task(args: CaptureTaskArgs) -> tokio::task::AbortHandle {
                         }
                     }
                 }
+            }
+        }
+    });
+    task.abort_handle()
+}
+
+fn spawn_viewer_delivery_task(
+    mut ticket: ViewerTicket,
+    mut cfg_rx: watch::Receiver<CaptureConfig>,
+    acked_seq: Arc<AtomicU64>,
+    ack_notify: Arc<Notify>,
+    mut snap_rx: watch::Receiver<u64>,
+    out_tx: mpsc::Sender<Message>,
+) -> tokio::task::AbortHandle {
+    let task = tokio::spawn(async move {
+        let mut cfg = *cfg_rx.borrow();
+        let mut last_sent_seq = 0u64;
+        let mut last_sent_at: Option<tokio::time::Instant> = None;
+        let mut in_flight: VecDeque<(u64, usize)> = VecDeque::new();
+        let mut in_flight_bytes = 0usize;
+        let mut last_snapshot = 0u64;
+
+        loop {
+            // Reap acked frames from the viewer's credit window.
+            let acked = acked_seq.load(Ordering::Acquire);
+            while let Some(&(s, sz)) = in_flight.front() {
+                if s <= acked {
+                    in_flight.pop_front();
+                    in_flight_bytes = in_flight_bytes.saturating_sub(sz);
+                } else {
+                    break;
+                }
+            }
+            let has_credits = (in_flight.len() as u64) < MAX_IN_FLIGHT_FRAMES
+                && in_flight_bytes < MAX_IN_FLIGHT_BYTES;
+            ticket.update(cfg.fps, cfg.paused, has_credits);
+
+            let requested = *snap_rx.borrow_and_update();
+            let waiting_for_snapshot = requested > last_snapshot;
+            let pending_frame = ticket.frame_rx.borrow_and_update().clone();
+            let force_snapshot = waiting_for_snapshot
+                && pending_frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.snapshot_request >= requested);
+            let pacing_wait = if force_snapshot {
+                None
+            } else if let Some(at) = last_sent_at {
+                let min_gap = Duration::from_millis(1000 / u64::from(cfg.fps.max(1)));
+                let elapsed = at.elapsed();
+                if elapsed < min_gap {
+                    Some(tokio::time::Instant::now() + (min_gap - elapsed))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let mut waiting_for_writer = false;
+            if let Some(frame) = pending_frame {
+                let is_fresh = frame.seq > last_sent_seq;
+                if is_fresh
+                    && (!cfg.paused || force_snapshot)
+                    && has_credits
+                    && pacing_wait.is_none()
+                {
+                    if let Ok(permit) = out_tx.try_reserve() {
+                        last_sent_seq = frame.seq;
+                        last_sent_at = Some(tokio::time::Instant::now());
+                        if force_snapshot {
+                            last_snapshot = requested;
+                        }
+                        in_flight.push_back((frame.seq, frame.byte_len));
+                        in_flight_bytes = in_flight_bytes.saturating_add(frame.byte_len);
+                        permit.send(Message::Binary(frame.encoded.clone()));
+                        continue;
+                    }
+                    waiting_for_writer = true;
+                }
+            }
+
+            tokio::select! {
+                changed = cfg_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let next = *cfg_rx.borrow();
+                    if next.paused != cfg.paused || next.fps != cfg.fps {
+                        cfg = next;
+                    }
+                }
+                _ = ack_notify.notified() => {}
+                changed = snap_rx.changed() => {
+                    if changed.is_err() { break; }
+                }
+                ready = async { out_tx.reserve().await.is_ok() }, if waiting_for_writer => {
+                    if !ready { break; }
+                }
+                res = ticket.frame_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                }
+                err_res = ticket.error_rx.recv() => {
+                    match err_res {
+                        Ok(msg) => {
+                            let _ = out_tx.try_send(Message::Text(
+                                ServerStreamMsg::error("capture_failed", msg).to_json().into()
+                            ));
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                _ = async {
+                    match pacing_wait {
+                        Some(until) => tokio::time::sleep_until(until).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
             }
         }
     });
@@ -650,7 +1185,7 @@ pub async fn serve_stream_socket(
         return;
     }
 
-    let (out_tx, mut out_rx) = mpsc::channel::<Message>(16);
+    let (out_tx, mut out_rx) = mpsc::channel::<Message>(8);
     let writer = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
             if sink.send(msg).await.is_err() {
@@ -663,6 +1198,8 @@ pub async fn serve_stream_socket(
     let cached_target = Arc::new(RwLock::new(initial_target));
     let can_drive_flag = Arc::new(AtomicBool::new(can_drive));
     let acked_seq = Arc::new(AtomicU64::new(0));
+    let ack_notify = Arc::new(Notify::new());
+    let (snap_tx, snap_rx) = watch::channel(0);
 
     let (in_tx, input_abort) = spawn_input_task(
         service.clone(),
@@ -672,18 +1209,26 @@ pub async fn serve_stream_socket(
         out_tx.clone(),
     );
     let (cfg_tx, cfg_rx) = watch::channel(CaptureConfig { fps, paused: false });
-    let (snap_tx, snap_rx) = mpsc::channel::<()>(4);
-    let capture_abort = spawn_capture_task(CaptureTaskArgs {
-        service,
-        device_id,
-        cached_target,
-        format,
-        initial_orientation: initial_dev.orientation,
+    let ticket = service
+        .stream_hub()
+        .subscribe(
+            service.clone(),
+            device_id,
+            cached_target,
+            format,
+            initial_dev.orientation,
+            fps,
+        )
+        .await;
+    let snap_prod = ticket.producer.clone();
+    let capture_abort = spawn_viewer_delivery_task(
+        ticket,
         cfg_rx,
+        acked_seq.clone(),
+        ack_notify.clone(),
         snap_rx,
-        acked_seq: acked_seq.clone(),
-        out_tx: out_tx.clone(),
-    });
+        out_tx.clone(),
+    );
     let (mut recheck_rx, recheck_abort) = spawn_recheck_task(recheck);
 
     let now = tokio::time::Instant::now();
@@ -723,8 +1268,10 @@ pub async fn serve_stream_socket(
                             &txt,
                             can_drive,
                             &acked_seq,
-                            &cfg_tx,
+                            &ack_notify,
                             &snap_tx,
+                            &cfg_tx,
+                            &snap_prod,
                             &in_tx,
                             &out_tx,
                         )
@@ -745,18 +1292,22 @@ pub async fn serve_stream_socket(
     let _ = writer.await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_client_text(
     txt: &str,
     can_drive: bool,
     acked_seq: &AtomicU64,
+    ack_notify: &Notify,
+    snap_tx: &watch::Sender<u64>,
     cfg_tx: &watch::Sender<CaptureConfig>,
-    snap_tx: &mpsc::Sender<()>,
+    snap_prod: &SharedProducer,
     in_tx: &mpsc::Sender<ClientStreamMsg>,
     out_tx: &mpsc::Sender<Message>,
 ) {
     match ClientStreamMsg::parse(txt) {
         Ok(ClientStreamMsg::Control(StreamControlMsg::Ack { seq })) => {
             acked_seq.fetch_max(seq, Ordering::Release);
+            ack_notify.notify_one();
         }
         Ok(ClientStreamMsg::Control(StreamControlMsg::Pause)) => {
             cfg_tx.send_modify(|c| c.paused = true);
@@ -769,7 +1320,7 @@ async fn handle_client_text(
             cfg_tx.send_modify(|c| c.fps = clamped);
         }
         Ok(ClientStreamMsg::Control(StreamControlMsg::Snapshot)) => {
-            let _ = snap_tx.try_send(());
+            snap_tx.send_replace(snap_prod.request_snapshot());
         }
         Ok(drive_msg) if drive_msg.is_drive() => {
             if !can_drive {
@@ -780,8 +1331,15 @@ async fn handle_client_text(
                             .into(),
                     ))
                     .await;
-            } else {
-                let _ = in_tx.try_send(drive_msg);
+            } else if let Err(mpsc::error::TrySendError::Full(_)) = in_tx.try_send(drive_msg) {
+                let _ = out_tx.try_send(Message::Text(
+                    ServerStreamMsg::Warning {
+                        code: "busy".into(),
+                        message: "Input queue is full. Try the action again.".into(),
+                    }
+                    .to_json()
+                    .into(),
+                ));
             }
         }
         Ok(_) => {}
@@ -1248,5 +1806,111 @@ mod tests {
             .filter(|(_, args)| args.get(1).map(String::as_str) == Some("list"))
             .count();
         assert_eq!(list_calls, 0, "capture task must not re-enumerate devices");
+    }
+
+    #[tokio::test]
+    async fn stream_hub_shares_one_capture_producer_across_viewers() {
+        let (runner, svc) = setup_ws_ios_service();
+        let target = svc.resolve_booted_target("ios:IOS-WS-1").await.unwrap();
+        let cached = Arc::new(RwLock::new(Some(target)));
+        runner.clear_recorded();
+
+        let t1 = svc
+            .stream_hub()
+            .subscribe(
+                svc.clone(),
+                "ios:IOS-WS-1".into(),
+                cached.clone(),
+                ScreenshotFormat::Png,
+                Orientation::Portrait,
+                5,
+            )
+            .await;
+        let t2 = svc
+            .stream_hub()
+            .subscribe(
+                svc.clone(),
+                "ios:IOS-WS-1".into(),
+                cached,
+                ScreenshotFormat::Png,
+                Orientation::Portrait,
+                5,
+            )
+            .await;
+
+        assert!(Arc::ptr_eq(&t1.producer, &t2.producer));
+        let mut rx1 = t1.frame_rx.clone();
+        let mut rx2 = t2.frame_rx.clone();
+        tokio::time::timeout(Duration::from_secs(2), rx1.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), rx2.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let f1 = rx1.borrow().clone().unwrap();
+        let f2 = rx2.borrow().clone().unwrap();
+        assert_eq!(f1.seq, f2.seq);
+        assert_eq!(f1.encoded.len(), f2.encoded.len());
+        drop(t1);
+        drop(t2);
+    }
+
+    #[tokio::test]
+    async fn saturating_input_queue_emits_transient_busy_warning() {
+        let (_runner, svc) = setup_ws_ios_service();
+        let target = svc.resolve_booted_target("ios:IOS-WS-1").await.unwrap();
+        let cached = Arc::new(RwLock::new(Some(target)));
+        let (_cfg_tx, cfg_rx) = watch::channel(CaptureConfig {
+            fps: 2,
+            paused: true,
+        });
+        let ticket = svc
+            .stream_hub()
+            .subscribe(
+                svc.clone(),
+                "ios:IOS-WS-1".into(),
+                cached,
+                ScreenshotFormat::Png,
+                Orientation::Portrait,
+                2,
+            )
+            .await;
+        let (in_tx, _in_rx) = mpsc::channel::<ClientStreamMsg>(1);
+        in_tx
+            .try_send(ClientStreamMsg::Input(InputAction::Tap {
+                x: 0.5,
+                y: 0.5,
+                normalized: true,
+            }))
+            .unwrap();
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        let acked_seq = AtomicU64::new(0);
+        let ack_notify = Notify::new();
+        let (snap_tx, _snap_rx) = watch::channel(0);
+        drop(cfg_rx);
+
+        handle_client_text(
+            r#"{"type":"tap","x":0.5,"y":0.5,"normalized":true}"#,
+            true,
+            &acked_seq,
+            &ack_notify,
+            &snap_tx,
+            &_cfg_tx,
+            &ticket.producer,
+            &in_tx,
+            &out_tx,
+        )
+        .await;
+
+        let msg = out_rx.recv().await.unwrap();
+        let Message::Text(txt) = msg else {
+            panic!("expected text busy warning");
+        };
+        assert!(
+            txt.contains("\"code\":\"busy\"") && txt.contains("\"type\":\"warning\""),
+            "{txt}"
+        );
     }
 }

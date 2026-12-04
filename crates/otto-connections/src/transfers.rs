@@ -4,7 +4,7 @@ use crate::http::{
     check_conn_role, expand_home, open_sftp_with_connection, ApiErr, ConnectionsCtx,
 };
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     Extension, Json,
 };
@@ -164,11 +164,38 @@ pub(crate) async fn cancel(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+pub(crate) struct SftpTransferQuery {
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+pub(crate) async fn start_route(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(id): Path<Id>,
+    Query(q): Query<SftpTransferQuery>,
+    Json(req): Json<SftpTransferReq>,
+) -> Result<(StatusCode, Json<SftpTransfer>), ApiErr> {
+    start_with_overwrite(ctx, user, id, req, q.overwrite).await
+}
+
+#[cfg(test)]
 pub(crate) async fn start(
     State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<SftpTransferReq>,
+) -> Result<(StatusCode, Json<SftpTransfer>), ApiErr> {
+    start_with_overwrite(ctx, user, id, req, false).await
+}
+
+async fn start_with_overwrite(
+    ctx: Arc<dyn ConnectionsCtx>,
+    user: otto_core::domain::User,
+    id: Id,
+    req: SftpTransferReq,
+    overwrite: bool,
 ) -> Result<(StatusCode, Json<SftpTransfer>), ApiErr> {
     let upload = match req.direction.as_str() {
         "upload" => true,
@@ -207,6 +234,12 @@ pub(crate) async fn start(
         if !metadata.is_file() {
             return Err(Error::Invalid("upload source must be a file".into()).into());
         }
+        if !overwrite && sftp.exists(&req.remote_path).await.map_err(ApiErr)? {
+            return Err(Error::Conflict(
+                "upload destination already exists; confirm overwrite to replace it".into(),
+            )
+            .into());
+        }
         Some(metadata.len())
     } else {
         if tokio::fs::try_exists(&local).await.unwrap_or(false) {
@@ -219,12 +252,7 @@ pub(crate) async fn start(
     };
     let transfer_id = otto_core::new_id();
     let stage_local = local.with_file_name(format!(".otto-transfer-{transfer_id}.part"));
-    let remote_parent = req
-        .remote_path
-        .rsplit_once('/')
-        .map(|(p, _)| if p.is_empty() { "/" } else { p })
-        .unwrap_or(".");
-    let stage_remote = format!("{remote_parent}/.otto-transfer-{transfer_id}.part");
+    let stage_remote = staging_path(&req.remote_path, &transfer_id);
     let snapshot = SftpTransfer {
         id: transfer_id,
         direction: req.direction,
@@ -301,7 +329,18 @@ pub(crate) async fn start(
                 snapshot.status = "finalizing".into();
                 ctx.connections().transfers.update(&snapshot);
                 if upload {
-                    if let Err(error) = sftp.rename(&stage_remote, &snapshot.remote_path).await {
+                    if !overwrite && sftp.exists(&snapshot.remote_path).await? {
+                        return Err(Error::Conflict(
+                            "upload destination already exists; confirm overwrite to replace it"
+                                .into(),
+                        ));
+                    }
+                    let published = if overwrite {
+                        sftp.rename(&stage_remote, &snapshot.remote_path).await
+                    } else {
+                        sftp.publish_no_replace(&stage_remote, &snapshot.remote_path).await
+                    };
+                    if let Err(error) = published {
                         outcome_unknown = true;
                         return Err(Error::Upstream(format!("could not confirm remote publication; inspect the destination before retrying: {error}")));
                     }
@@ -325,7 +364,7 @@ pub(crate) async fn start(
         .into();
         snapshot.error = result.err().map(|e| e.to_string());
         ctx.connections().transfers.update(&snapshot);
-        if upload && snapshot.status != "completed" {
+        if upload && (!overwrite || snapshot.status != "completed") {
             let _ = tokio::time::timeout(Duration::from_secs(5), sftp.remove(&stage_remote)).await;
         }
         if !upload {
@@ -333,6 +372,11 @@ pub(crate) async fn start(
         }
     });
     Ok((StatusCode::ACCEPTED, Json(initial)))
+}
+
+pub(crate) fn staging_path(remote_path: &str, id: &str) -> String {
+    let parent = remote_path.rsplit_once('/').map_or(".", |(p, _)| p);
+    format!("{parent}/.otto-transfer-{id}.part")
 }
 
 /// Metadata probes may back off; authorization continues on its independent1s tick.
@@ -514,13 +558,20 @@ for line in sys.stdin:
     elif cmd == 'ls':
         target=pathlib.Path(args[-1]) if len(args) > 2 else pathlib.Path('.')
         with pathlib.Path(__file__).with_name('ls-probes').open('a') as log: log.write(str(target)+'\n')
+        if not target.exists():
+            sys.stderr.write(f'Can\'t ls: "{target}" not found\n')
+            sys.exit(1)
         entries=list(target.iterdir()) if target.is_dir() else [target]
         for entry in entries:
             print('-rw-r--r-- 1 1000 1000 %d Sep 13 12:00 %s' % (entry.stat().st_size, str(entry)), flush=True)
-    elif cmd == 'rename':
+    elif cmd in ('rename', 'ln'):
         src, dst = map(pathlib.Path, args[-2:])
-        if dst.exists(): raise RuntimeError('destination exists')
-        src.rename(dst)
+        if cmd == 'ln':
+            if dst.name == "racepublish":
+                dst.write_bytes(b"concurrent writer")
+            os.link(src, dst)
+        else:
+            src.replace(dst)
         if dst.name == "slowpublish": time.sleep(1)
     elif cmd == 'rm': pathlib.Path(args[-1]).unlink(missing_ok=True)
     elif cmd == 'pwd': print('Remote working directory: /fixture')
@@ -804,15 +855,87 @@ for line in sys.stdin:
             .wait(&job.id, |j| j.status == "running" && j.bytes > 0)
             .await;
         let probes = std::fs::read_to_string(fixture.root.join("ls-probes")).unwrap();
+        let probe_names: Vec<_> = probes
+            .lines()
+            .map(|p| {
+                std::path::Path::new(p)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
         assert!(
-            probes.lines().all(|path| std::path::Path::new(path)
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with(".otto-transfer-")),
+            probes
+                .lines()
+                .all(|p| std::path::Path::new(p) != fixture.root),
             "parent directory was enumerated: {probes}"
         );
+        let staging_probes: Vec<_> = probe_names
+            .iter()
+            .filter(|name| name.starts_with(".otto-transfer-"))
+            .collect();
+        assert!(
+            !staging_probes.is_empty(),
+            "expected staging file probes: {probes}"
+        );
+        assert!(
+            probe_names
+                .iter()
+                .all(|name| name == "uploaded" || name.starts_with(".otto-transfer-")),
+            "unexpected ls probe: {probes}"
+        );
         fixture.wait(&job.id, |j| j.status == "completed").await;
+    }
+
+    #[tokio::test]
+    async fn upload_refuses_existing_destination_unless_overwrite_is_true() {
+        let fixture = Fixture::new().await;
+        std::fs::write(fixture.root.join("source"), b"new-content").unwrap();
+        std::fs::write(fixture.root.join("existing"), b"old-content").unwrap();
+        let req = SftpTransferReq {
+            direction: "upload".into(),
+            local_path: fixture.root.join("source").to_string_lossy().into_owned(),
+            remote_path: fixture.root.join("existing").to_string_lossy().into_owned(),
+            timeout_secs: Some(15),
+        };
+        let err = start_with_overwrite(
+            Arc::new(fixture.ctx.clone()),
+            fixture.user.clone(),
+            fixture.connection.id.clone(),
+            req.clone(),
+            false,
+        )
+        .await
+        .unwrap_err()
+        .0;
+        assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+        assert_eq!(
+            std::fs::read(fixture.root.join("existing")).unwrap(),
+            b"old-content"
+        );
+
+        let (status, Json(job)) = start_with_overwrite(
+            Arc::new(fixture.ctx.clone()),
+            fixture.user.clone(),
+            fixture.connection.id.clone(),
+            req,
+            true,
+        )
+        .await
+        .map_err(|e| e.0)
+        .unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let done = fixture
+            .wait(&job.id, |j| {
+                !matches!(j.status.as_str(), "running" | "finalizing")
+            })
+            .await;
+        assert_eq!(done.status, "completed", "{:?}", done.error);
+        assert_eq!(
+            std::fs::read(fixture.root.join("existing")).unwrap(),
+            b"new-content"
+        );
     }
     #[tokio::test]
     async fn download_and_upload_report_actual_progress_then_publish_exact_content() {
@@ -842,6 +965,23 @@ for line in sys.stdin:
             );
         }
     }
+    #[tokio::test]
+    async fn no_overwrite_preserves_a_destination_created_at_publication() {
+        let fixture = Fixture::new().await;
+        std::fs::write(fixture.root.join("source"), b"requested upload").unwrap();
+        let job = fixture.start("upload", "source", "racepublish", 15).await;
+        let terminal = fixture
+            .wait(&job.id, |j| {
+                !matches!(j.status.as_str(), "running" | "finalizing")
+            })
+            .await;
+        assert_ne!(terminal.status, "completed");
+        assert_eq!(
+            std::fs::read(fixture.root.join("racepublish")).unwrap(),
+            b"concurrent writer"
+        );
+    }
+
     #[tokio::test]
     async fn cancellation_during_publication_does_not_misreport_a_completed_remote_file() {
         let fixture = Fixture::new().await;

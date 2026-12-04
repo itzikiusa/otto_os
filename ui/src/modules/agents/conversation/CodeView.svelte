@@ -6,7 +6,7 @@
   // no wrapping) so a 10k-line file mounts a screenful, not 10k nodes.
   import { tick } from 'svelte';
   import VirtualList from '../../../lib/components/VirtualList.svelte';
-  import { ensureHljs, highlightLines } from '../../../lib/hl';
+  import { ensureHljs, highlightLine, highlightLines } from '../../../lib/hl';
 
   interface Props {
     text: string;
@@ -19,32 +19,35 @@
   }
   let { text, lang, line = null, wrap = false, start = 1 }: Props = $props();
 
-  const WINDOW_AT = 3000;
+  const WINDOW_AT = 1000;
   const ROW_H = 19;
   let hlReady = $state(false);
   $effect(() => {
     void ensureHljs().then(() => (hlReady = true));
   });
-  const lines = $derived(highlightLines(text.replace(/\n$/, ''), hlReady ? lang : null));
-  const windowed = $derived(lines.length > WINDOW_AT);
-  const plain = $derived(windowed ? text.split('\n') : []);
-  const gut = $derived(`${String(lines.length + start - 1).length + 1}ch`);
-  const rows = $derived(lines.map((html, i) => ({ html, n: i + start })));
+  const activeLang = $derived(hlReady ? lang : null);
+  const plain = $derived(text.replace(/\n$/, '').split('\n'));
+  const windowed = $derived(plain.length > WINDOW_AT);
+  const lines = $derived(windowed ? [] : highlightLines(text.replace(/\n$/, ''), activeLang));
+  const gut = $derived(`${String(plain.length + start - 1).length + 1}ch`);
+  const rows = $derived(windowed ? [] : lines.map((html, i) => ({ html, n: i + start })));
 
   let rootEl = $state<HTMLDivElement | null>(null);
   $effect(() => {
     const target = line;
-    void lines.length;
+    void plain.length;
     if (!target || windowed) return;
     void tick().then(() => rootEl?.querySelector(`[data-ln="${target}"]`)?.scrollIntoView({ block: 'center' }));
   });
 </script>
 
 {#if windowed}
-  <VirtualList items={rows} estimateHeight={ROW_H} class="cv-vlist" scrollIndex={line ? line - start : -1} findText={(r: { html: string; n: number }) => plain[r.n - start] ?? ''}>
-    {#snippet row(r)}
-      <div class="cv-row" class:target={r.n === line} style:--gut={gut}>
-        <span class="cv-no mono" aria-hidden="true">{r.n}</span><span class="cv-code mono hljs">{@html r.html || ' '}</span>
+  <VirtualList items={plain} estimateHeight={ROW_H} class="cv-vlist" scrollIndex={line ? line - start : -1} findText={(s: string) => s}>
+    {#snippet row(lineText, idx)}
+      {@const n = idx + start}
+      {@const html = highlightLine(lineText, activeLang)}
+      <div class="cv-row" class:target={n === line} style:--gut={gut}>
+        <span class="cv-no mono" aria-hidden="true">{n}</span><span class="cv-code mono hljs">{@html html || ' '}</span>
       </div>
     {/snippet}
   </VirtualList>

@@ -200,6 +200,7 @@
       cameraButton={false}
       onchange={() => {}}
       resolveAttachment={scope.resolve}
+      releaseAttachment={scope.releaseRef}
       pickMode={pickable}
       pickKind="point"
       pin3dInputs={pins}

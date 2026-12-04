@@ -31,7 +31,7 @@ use std::sync::{Mutex, OnceLock};
 use tauri::webview::{NewWindowFeatures, NewWindowResponse};
 use tauri::{Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl};
 
-/// Label prefix for every browser-tab webview (`otto-browser-<tabId>`).
+/// Label prefix for every browser-tab webview (`otto-browser-<window>-<tabId>`).
 const PREFIX: &str = "otto-browser-";
 
 /// Emitted (payload = requested URL) when a tab asks to open a new window.
@@ -39,8 +39,8 @@ const NEW_TAB_EVENT: &str = "otto://browser-new-tab";
 /// Emitted (payload = `[tabId, url]`) on every committed navigation in a tab.
 const URL_EVENT: &str = "otto://browser-url";
 
-fn label(id: &str) -> String {
-    format!("{PREFIX}{id}")
+fn label(window: &str, id: &str) -> String {
+    format!("{PREFIX}{}-{window}-{id}", window.len())
 }
 
 /// The in-app browser's OWN WebKit data store (cookies, cache, site storage),
@@ -148,7 +148,7 @@ pub fn browser_open(
     height: f64,
 ) -> Result<(), String> {
     let parsed = parse_url(&url)?;
-    let lbl = label(&id);
+    let lbl = label(window.label(), &id);
     // Existing tab → reposition, navigate, show. Guard against any wry panic so a
     // transient failure degrades to a no-op rather than aborting the whole app.
     if let Some(wv) = app.get_webview(&lbl) {
@@ -180,14 +180,14 @@ pub fn browser_open(
     let builder = with_browser_store(builder)
         .transparent(false)
         // Track in-page navigation for the address bar (never calls url()).
-        .on_navigation(move |u: &tauri::Url| {
-            // A page can't navigate the tab off the web (file:, app schemes…).
-            if !allowed_tab_url(u) {
-                return false;
+        .on_navigation(allowed_tab_url)
+        .on_page_load(move |_, payload| {
+            if payload.event() == tauri::webview::PageLoadEvent::Finished {
+                let u = payload.url();
+                set_shown(&lbl_seen, Some(u));
+                let _ =
+                    app_nav.emit_to(lbl_nav.as_str(), URL_EVENT, (id_nav.clone(), u.to_string()));
             }
-            set_shown(&lbl_seen, Some(u));
-            let _ = app_nav.emit_to(lbl_nav.as_str(), URL_EVENT, (id_nav.clone(), u.to_string()));
-            true
         })
         // Deny OS popups; ask the SPA to open a real in-app tab instead.
         .on_new_window(move |u: tauri::Url, _features: NewWindowFeatures| {
@@ -211,8 +211,16 @@ pub fn browser_open(
 
 /// Reposition/resize tab `id`'s webview to track the panel.
 #[tauri::command]
-pub fn browser_bounds(app: tauri::AppHandle, id: String, x: f64, y: f64, width: f64, height: f64) {
-    if let Some(wv) = app.get_webview(&label(&id)) {
+pub fn browser_bounds(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+    id: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) {
+    if let Some(wv) = app.get_webview(&label(window.label(), &id)) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let _ = wv.set_position(LogicalPosition::new(x, y));
             let _ = wv.set_size(LogicalSize::new(width.max(1.0), height.max(1.0)));
@@ -226,8 +234,13 @@ pub fn browser_bounds(app: tauri::AppHandle, id: String, x: f64, y: f64, width: 
 /// resolves once WebKit's `evaluateJavaScript` completion handler fires, so a
 /// caller can `await` a value straight out of the page.
 #[tauri::command]
-pub async fn browser_eval(app: tauri::AppHandle, id: String, js: String) -> Result<String, String> {
-    let Some(wv) = app.get_webview(&label(&id)) else {
+pub async fn browser_eval(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+    id: String,
+    js: String,
+) -> Result<String, String> {
+    let Some(wv) = app.get_webview(&label(window.label(), &id)) else {
         return Err(format!("no live webview for tab {id}"));
     };
     let (tx, rx) = tokio::sync::oneshot::channel::<String>();
@@ -266,22 +279,27 @@ async fn await_eval_result(
 
 /// Navigate tab `id`'s webview to a new URL.
 #[tauri::command]
-pub fn browser_navigate(app: tauri::AppHandle, id: String, url: String) -> Result<(), String> {
-    if let Some(wv) = app.get_webview(&label(&id)) {
+pub fn browser_navigate(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+    id: String,
+    url: String,
+) -> Result<(), String> {
+    let lbl = label(window.label(), &id);
+    if let Some(wv) = app.get_webview(&lbl) {
         let parsed = parse_url(&url)?;
-        set_shown(&label(&id), Some(&parsed));
-        return catch_unwind(AssertUnwindSafe(move || {
-            wv.navigate(parsed).map_err(|e| e.to_string())
-        }))
-        .unwrap_or_else(|_| Err("browser webview panicked while navigating".into()));
+        catch_unwind(AssertUnwindSafe(|| wv.navigate(parsed.clone())))
+            .map_err(|_| "browser webview panicked while navigating".to_string())?
+            .map_err(|e| e.to_string())?;
+        set_shown(&lbl, Some(&parsed));
     }
     Ok(())
 }
 
 /// Reload tab `id`'s current page.
 #[tauri::command]
-pub fn browser_reload(app: tauri::AppHandle, id: String) {
-    if let Some(wv) = app.get_webview(&label(&id)) {
+pub fn browser_reload(app: tauri::AppHandle, window: tauri::Window, id: String) {
+    if let Some(wv) = app.get_webview(&label(window.label(), &id)) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let _ = wv.eval("location.reload()");
         }));
@@ -289,8 +307,8 @@ pub fn browser_reload(app: tauri::AppHandle, id: String) {
 }
 
 #[tauri::command]
-pub fn browser_show(app: tauri::AppHandle, id: String) {
-    if let Some(wv) = app.get_webview(&label(&id)) {
+pub fn browser_show(app: tauri::AppHandle, window: tauri::Window, id: String) {
+    if let Some(wv) = app.get_webview(&label(window.label(), &id)) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let _ = wv.show();
         }));
@@ -298,8 +316,8 @@ pub fn browser_show(app: tauri::AppHandle, id: String) {
 }
 
 #[tauri::command]
-pub fn browser_hide(app: tauri::AppHandle, id: String) {
-    if let Some(wv) = app.get_webview(&label(&id)) {
+pub fn browser_hide(app: tauri::AppHandle, window: tauri::Window, id: String) {
+    if let Some(wv) = app.get_webview(&label(window.label(), &id)) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let _ = wv.hide();
         }));
@@ -322,9 +340,9 @@ pub fn browser_hide_all(app: tauri::AppHandle, window: tauri::Window) {
 }
 
 #[tauri::command]
-pub fn browser_close(app: tauri::AppHandle, id: String) {
-    set_shown(&label(&id), None);
-    if let Some(wv) = app.get_webview(&label(&id)) {
+pub fn browser_close(app: tauri::AppHandle, window: tauri::Window, id: String) {
+    set_shown(&label(window.label(), &id), None);
+    if let Some(wv) = app.get_webview(&label(window.label(), &id)) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let _ = wv.close();
         }));
@@ -338,8 +356,8 @@ pub fn browser_close(app: tauri::AppHandle, id: String) {
 /// session. Detaching pops the inspector into a separate window, so the panel
 /// webview is never touched. Enabled in release via the tauri `devtools` feature.
 #[tauri::command]
-pub fn browser_devtools(app: tauri::AppHandle, id: String) {
-    let Some(wv) = app.get_webview(&label(&id)) else {
+pub fn browser_devtools(app: tauri::AppHandle, window: tauri::Window, id: String) {
+    let Some(wv) = app.get_webview(&label(window.label(), &id)) else {
         return;
     };
     let close = wv.is_devtools_open();
@@ -479,7 +497,7 @@ mod tests {
 
     #[test]
     fn open_navigates_only_to_a_url_the_webview_does_not_show() {
-        let lbl = label("test-needs-navigation");
+        let lbl = label("main", "test-needs-navigation");
         let url = |u: &str| parse_url(u).unwrap();
         assert!(needs_navigation(&lbl, &url("https://a.example")));
         set_shown(&lbl, Some(&url("https://a.example")));

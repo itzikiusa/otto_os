@@ -77,6 +77,17 @@ pub trait Driver: Send + Sync {
         self.schema_children(cfg, parent, filter).await
     }
 
+    /// Fetch cached/bounded document count estimates for a specific slice of
+    /// visible child labels (used by MongoDB lazy tree hydration).
+    async fn schema_node_counts(
+        &self,
+        _cfg: &ResolvedConfig,
+        _parent: &NodePath,
+        _labels: &[String],
+    ) -> Result<Vec<(String, String)>> {
+        Ok(Vec::new())
+    }
+
     /// Find objects by NAME across a schema (or every schema) without expanding
     /// the tree. Default: the engine has no object namespace to search, so the
     /// caller is told `supported: false` rather than handed an error.
@@ -312,8 +323,10 @@ pub trait Driver: Send + Sync {
                  rows) — it has no streaming export path; narrow the query or add an explicit LIMIT"
             )));
         }
-        let counts = crate::export::write_buffered_result_to(&mut w, format, &result)
-            .map_err(|e| otto_core::Error::Internal(format!("write export file: {e}")))?;
+        let masked = w.is_masked();
+        let counts =
+            crate::export::write_buffered_result_to_masked(&mut w, format, &result, masked)
+                .map_err(|e| otto_core::Error::Internal(format!("write export file: {e}")))?;
         w.close()
             .await
             .map_err(|e| otto_core::Error::Internal(format!("write export file: {e}")))?;

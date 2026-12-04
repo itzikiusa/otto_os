@@ -1,4 +1,12 @@
-import type { McpServerDetail } from '../../lib/api/types';
+import type { McpInvokeResp, McpServerDetail } from '../../lib/api/types';
+
+export interface SavedTesterInvocation {
+  toolName: string;
+  argsText: string;
+  dryRun: boolean;
+  testerOpen: boolean;
+  result: McpInvokeResp | null;
+}
 
 class McpUiState {
   wsId = $state<string | null>(null);
@@ -6,6 +14,7 @@ class McpUiState {
   loaded = $state(false);
   selectedServerId = $state<string | null>(null);
   expandedServerId = $state<string | null>(null);
+  testerDrafts = $state<Record<string, SavedTesterInvocation>>({});
 
   /** Returns `true` when the workspace changed (clearing workspace-scoped state). */
   syncWorkspace(nextWsId: string | null): boolean {
@@ -15,7 +24,16 @@ class McpUiState {
     this.loaded = false;
     this.selectedServerId = null;
     this.expandedServerId = null;
+    this.testerDrafts = {};
     return true;
+  }
+
+  getTesterDraft(wsId: string, serverId: string): SavedTesterInvocation | null {
+    return this.testerDrafts[`${wsId}:${serverId}`] ?? null;
+  }
+
+  setTesterDraft(wsId: string, serverId: string, draft: SavedTesterInvocation): void {
+    this.testerDrafts = { ...this.testerDrafts, [`${wsId}:${serverId}`]: draft };
   }
 
   selectServer(id: string | null): void {
@@ -49,6 +67,7 @@ class McpUiState {
     this.loaded = false;
     this.selectedServerId = null;
     this.expandedServerId = null;
+    this.testerDrafts = {};
   }
 }
 

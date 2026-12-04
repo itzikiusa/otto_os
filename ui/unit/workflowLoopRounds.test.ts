@@ -210,3 +210,25 @@ test('BUG-20: two loop steps sharing the same name each keep their own thread vi
   assert.equal(step0.childId, 'c-a');
   assert.equal(step2.childId, 'c-b');
 });
+
+
+test('compact check output without all_met/met/total derives them from criteria (never "not met" when passed)', () => {
+  const graphNode: Pick<WorkflowNode, 'id' | 'kind' | 'params'> = {
+    id: 'lp', kind: 'loop', params: { max_iterations: 3, steps: [{ kind: 'check', name: 'check' }] },
+  };
+  const node: NodeRunState = { node_id: 'lp', status: 'running', logs: ['🔁 iteration 2/3'] };
+  const view = groupLoopRounds({ id: 'lp', kind: 'loop', node }, {
+    graphNode,
+    checkpoints: [
+      // Compact checkpoint page shape: verdict + criteria only.
+      cp({ node_id: 'lp#1.0', loop_id: 'lp', iteration: 1, step_index: 0, kind: 'check', name: 'check', output: { verdict: 'achieved', criteria: [{ id: 'a', met: true }, { id: 'b', met: true }] } }),
+      cp({ node_id: 'lp#2.0', loop_id: 'lp', iteration: 2, step_index: 0, kind: 'check', name: 'check', output: { verdict: 'continue', criteria: [{ id: 'a', met: true }, { id: 'b', met: false }] } }),
+    ],
+  });
+  assert.ok(view);
+  const [r1, r2] = view.rounds;
+  assert.equal(r1.steps[0].summary, 'met');
+  assert.match(r1.summary, /passed/);
+  assert.equal(r2.steps[0].summary, '1 of 2 met');
+  assert.doesNotMatch(r2.summary, /passed/);
+});

@@ -24,6 +24,7 @@
     error: string | null;
     revealingSecret: boolean;
     revealedKeys: ReadonlySet<string>;
+    revealedValues?: ReadonlyMap<string, string>;
     onretry: () => void;
     ontogglesecret: (key: string) => void;
     onhideallsecrets: () => void;
@@ -36,6 +37,7 @@
     error,
     revealingSecret,
     revealedKeys,
+    revealedValues,
     onretry,
     ontogglesecret,
     onhideallsecrets,
@@ -62,7 +64,7 @@
     if (!q) return entries;
     return entries.filter((entry) => {
       if (entry.key.toLowerCase().includes(q)) return true;
-      const view = displayEnvEntry(entry, revealedKeys);
+      const view = displayEnvEntry(entry, revealedKeys, revealedValues);
       return !view.isMasked && view.text.toLowerCase().includes(q);
     });
   });
@@ -222,7 +224,7 @@
               </thead>
               <tbody>
                 {#each filteredEnv as entry (entry.key)}
-                  {@const view = displayEnvEntry(entry, revealedKeys)}
+                  {@const view = displayEnvEntry(entry, revealedKeys, revealedValues)}
                   <tr>
                     <td class="ct-mono ct-env-key" dir="ltr" title={entry.key}>
                       {entry.key}

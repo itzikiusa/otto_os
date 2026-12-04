@@ -81,6 +81,51 @@ export function beautifyXml(xml: string): string {
   return lines.join('\n');
 }
 
+/** Per-file and aggregate raw byte limits for base64-encoded multipart drafts
+ *  so selecting a huge file fails before FileReader allocates a multi-hundred-MB
+ *  data URL in the webview. */
+export const MULTIPART_FILE_MAX_BYTES = 15 * 1024 * 1024; // 15 MiB raw (~20 MiB base64)
+export const MULTIPART_TOTAL_MAX_BYTES = 20 * 1024 * 1024; // 20 MiB aggregate raw
+
+/** Estimate decoded byte count of a base64 string without decoding it. */
+export function estimateBase64Bytes(b64: string): number {
+  const len = b64.length;
+  if (len === 0) return 0;
+  let pad = 0;
+  if (b64.endsWith('==')) pad = 2;
+  else if (b64.endsWith('=')) pad = 1;
+  return Math.max(0, Math.floor((len * 3) / 4) - pad);
+}
+
+/** Validate a newly chosen multipart file against single-file and aggregate
+ *  encoded-size budgets BEFORE reading the file into webview memory. Returns
+ *  an error message if rejected, or `null` when within budget. */
+export function validateMultipartFile(
+  fileSizeBytes: number,
+  existingRows: readonly { type: string; value: string }[],
+  replaceIndex: number,
+  maxFileBytes = MULTIPART_FILE_MAX_BYTES,
+  maxTotalBytes = MULTIPART_TOTAL_MAX_BYTES,
+): string | null {
+  if (fileSizeBytes > maxFileBytes) {
+    const mb = (fileSizeBytes / (1024 * 1024)).toFixed(1);
+    const capMb = Math.round(maxFileBytes / (1024 * 1024));
+    return `File is ${mb} MB (limit is ${capMb} MB per multipart attachment).`;
+  }
+  let otherBytes = 0;
+  for (let i = 0; i < existingRows.length; i++) {
+    if (i === replaceIndex) continue;
+    const r = existingRows[i];
+    if (r.type === 'file' && r.value) otherBytes += estimateBase64Bytes(r.value);
+  }
+  if (otherBytes + fileSizeBytes > maxTotalBytes) {
+    const totalMb = ((otherBytes + fileSizeBytes) / (1024 * 1024)).toFixed(1);
+    const capMb = Math.round(maxTotalBytes / (1024 * 1024));
+    return `Total multipart attachments would be ${totalMb} MB (limit is ${capMb} MB).`;
+  }
+  return null;
+}
+
 export function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();

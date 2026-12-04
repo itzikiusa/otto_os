@@ -2,6 +2,9 @@
 // Projects cap-exhaustion cadence from the scope's recent 7-day daily pace
 // (when matching daily telemetry is available) or the budget window pace.
 import { formatUsd } from '../../lib/metric-format.ts';
+import { formatUtcDay, parseUtcDay } from './calendarDays.ts';
+
+const DAY_MS = 86_400_000;
 
 export interface BudgetRowLike {
   scope: string;
@@ -53,10 +56,88 @@ export function recentDailyPace(
   return { paceUsd: sum / Math.max(1, denom), spanDays: denom };
 }
 
+/** Simulate a rolling `windowDays` budget day-by-day, subtracting spend that
+ *  ages out of the trailing window as each new day adds `dailyPaceUsd`.
+ *  Returns fractional days until the rolling total reaches `limitUsd`, or
+ *  `null` if the cap is not reached within the rolling horizon. */
+function projectRollingDaysUntilCap(
+  spentUsd: number,
+  limitUsd: number,
+  dailyPaceUsd: number,
+  windowDays: number,
+  scopedDaily: readonly DailySpendPoint[] | null,
+  summaryDays?: number,
+): number | null {
+  const spent = Math.max(0, spentUsd);
+  if (spent >= limitUsd) return 0;
+  if (dailyPaceUsd <= 0) return null;
+
+  // Without scoped daily history, `dailyPaceUsd` equals `spent / windowDays`,
+  // so an equal amount ages out each day and rolling spend stays flat at `spent`.
+  if (!scopedDaily || scopedDaily.length === 0) {
+    return null;
+  }
+
+  const byDay = new Map<string, number>();
+  let latestMs: number | null = null;
+  for (const p of scopedDaily) {
+    if (!p.day || !Number.isFinite(p.cost_usd)) continue;
+    const ms = parseUtcDay(p.day);
+    if (ms === null) continue;
+    byDay.set(p.day, (byDay.get(p.day) ?? 0) + Math.max(0, p.cost_usd));
+    if (latestMs === null || ms > latestMs) latestMs = ms;
+  }
+  if (latestMs === null) return null;
+
+  const startMs = latestMs - (windowDays - 1) * DAY_MS;
+  const expiring = new Array<number>(windowDays).fill(0);
+  let knownSum = 0;
+  for (let i = 0; i < windowDays; i++) {
+    const cost = byDay.get(formatUtcDay(startMs + i * DAY_MS)) ?? 0;
+    expiring[i] = cost;
+    knownSum += cost;
+  }
+
+  // If the loaded summary covers fewer days than the budget window (e.g. a 7d
+  // summary while the budget tracks 30d), spread any older spend in `spent`
+  // evenly across the unobserved leading days that are about to age out.
+  const observedWindow = summaryDays != null && summaryDays > 0 ? Math.min(windowDays, Math.round(summaryDays)) : windowDays;
+  const olderDays = windowDays - observedWindow;
+  const unattributed = Math.max(0, spent - knownSum);
+  if (unattributed > 0 && olderDays > 0) {
+    const perOlderDay = unattributed / olderDays;
+    for (let i = 0; i < olderDays; i++) {
+      expiring[i] += perOlderDay;
+    }
+  } else if (unattributed > 0 && byDay.size < windowDays) {
+    // Even without an explicit `summaryDays`, if `spent` exceeds the observed
+    // trailing slice, attribute the remainder across leading empty days.
+    let leadingEmpty = 0;
+    while (leadingEmpty < windowDays && expiring[leadingEmpty] === 0) leadingEmpty++;
+    if (leadingEmpty > 0) {
+      const perOlderDay = unattributed / leadingEmpty;
+      for (let i = 0; i < leadingEmpty; i++) expiring[i] += perOlderDay;
+    }
+  }
+
+  let projected = spent;
+  for (let k = 0; k < windowDays; k++) {
+    const netDelta = dailyPaceUsd - expiring[k];
+    const next = projected + netDelta;
+    if (next >= limitUsd - 1e-9 && netDelta > 0) {
+      const frac = Math.max(0, Math.min(1, (limitUsd - projected) / netDelta));
+      return k + frac;
+    }
+    projected = Math.max(0, next);
+  }
+  return null;
+}
+
 export function computeBudgetForecast(
   row: BudgetRowLike,
   opts: {
     windowDays: number;
+    summaryDays?: number;
     summaryWorkspaceId?: string | null;
     daily?: readonly DailySpendPoint[];
     dailyModels?: readonly ModelDailySpendPoint[];
@@ -67,6 +148,7 @@ export function computeBudgetForecast(
 
   let dailyPaceUsd = 0;
   let paceLabel = `${windowDays}d`;
+  let scopedDaily: readonly DailySpendPoint[] | null = null;
 
   if (row.scope === 'provider' && opts.dailyModels?.length) {
     const filtered = opts.dailyModels
@@ -76,6 +158,7 @@ export function computeBudgetForecast(
     if (recent) {
       dailyPaceUsd = recent.paceUsd;
       paceLabel = `${recent.spanDays}d`;
+      scopedDaily = filtered;
     } else {
       dailyPaceUsd = Math.max(0, row.spent_usd) / windowDays;
     }
@@ -84,6 +167,7 @@ export function computeBudgetForecast(
     if (recent) {
       dailyPaceUsd = recent.paceUsd;
       paceLabel = `${recent.spanDays}d`;
+      scopedDaily = opts.daily;
     } else {
       dailyPaceUsd = Math.max(0, row.spent_usd) / windowDays;
     }
@@ -109,10 +193,24 @@ export function computeBudgetForecast(
     };
   }
 
-  const remaining = row.limit_usd - Math.max(0, row.spent_usd);
-  const daysUntilCap = remaining / dailyPaceUsd;
+  const daysUntilCap = projectRollingDaysUntilCap(
+    row.spent_usd,
+    row.limit_usd,
+    dailyPaceUsd,
+    windowDays,
+    scopedDaily,
+    opts.summaryDays,
+  );
   const paceStr = `${formatUsd(dailyPaceUsd)}/day`;
 
+  if (daysUntilCap === null) {
+    return {
+      label: `On track at ${paceLabel} pace (${paceStr})`,
+      tone: 'ok',
+      dailyPaceUsd,
+      daysUntilCap: null,
+    };
+  }
   if (daysUntilCap < 1) {
     return {
       label: `At ${paceLabel} pace (${paceStr}), reaches cap in <1 day`,

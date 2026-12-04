@@ -138,6 +138,21 @@ pub async fn run_raw(
     otto_telemetry::context::measure_result("k8s.cli.exec", run).await
 }
 
+async fn acquire_lane_until(
+    program: &str,
+    lane: Lane,
+    timeout: Duration,
+    deadline: tokio::time::Instant,
+) -> Result<Option<SemaphorePermit<'static>>> {
+    match tokio::time::timeout_at(deadline, acquire_lane(lane)).await {
+        Ok(res) => res,
+        Err(_) => Err(Error::Upstream(format!(
+            "{program} busy: queued for {}s waiting for a kubectl slot",
+            timeout.as_secs()
+        ))),
+    }
+}
+
 async fn run_raw_untraced(
     program: &str,
     args: &[String],
@@ -145,8 +160,15 @@ async fn run_raw_untraced(
     timeout: Duration,
     stdin: Option<&[u8]>,
 ) -> Result<CliOutput> {
-    let _permit = acquire_lane(current_lane()).await?;
     let started = Instant::now();
+    let deadline = tokio::time::Instant::now() + timeout;
+    let _permit = acquire_lane_until(program, current_lane(), timeout, deadline).await?;
+    if tokio::time::Instant::now() >= deadline {
+        return Err(Error::Upstream(format!(
+            "{program} busy: queued for {}s waiting for a kubectl slot",
+            timeout.as_secs()
+        )));
+    }
     let mut cmd = Command::new(program);
     otto_core::aws_env::apply_aws_env(
         cmd.args(args),
@@ -172,8 +194,8 @@ async fn run_raw_untraced(
             });
         }
     }
-    let (status, stdout, stderr) = match tokio::time::timeout(
-        timeout,
+    let (status, stdout, stderr) = match tokio::time::timeout_at(
+        deadline,
         read_raw_bounded(program, &mut child, MAX_RAW_STDOUT, MAX_RAW_STDERR),
     )
     .await
@@ -271,8 +293,15 @@ pub async fn run_raw_capped(
     cap: usize,
 ) -> Result<CliOutput> {
     use tokio::io::AsyncReadExt;
-    let _permit = acquire_lane(current_lane()).await?;
     let started = Instant::now();
+    let deadline = tokio::time::Instant::now() + timeout;
+    let _permit = acquire_lane_until(program, current_lane(), timeout, deadline).await?;
+    if tokio::time::Instant::now() >= deadline {
+        return Err(Error::Upstream(format!(
+            "{program} busy: queued for {}s waiting for a kubectl slot",
+            timeout.as_secs()
+        )));
+    }
     let mut cmd = Command::new(program);
     otto_core::aws_env::apply_aws_env(
         cmd.args(args),
@@ -329,7 +358,7 @@ pub async fn run_raw_capped(
     };
     // On timeout `read` (and its borrow of `child`) is dropped; `child` drops
     // at return and `kill_on_drop` ends the process.
-    let (status, stdout, stderr) = match tokio::time::timeout(timeout, read).await {
+    let (status, stdout, stderr) = match tokio::time::timeout_at(deadline, read).await {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => return Err(Error::Internal(format!("{program}: {e}"))),
         Err(_) => {
@@ -550,6 +579,12 @@ impl Kubectl {
     pub fn with_reauth(mut self, reauth: Reauth) -> Self {
         self.reauth = Some(reauth);
         self
+    }
+
+    /// Stable identity key for this handle's target cluster (kubeconfig + context),
+    /// used for per-cluster admission limits and short-lived caches.
+    pub(crate) fn cluster_key(&self) -> String {
+        self.base_stream.join("\u{1f}")
     }
 
     /// Full argv for a non-streaming call: base flags + `args`.

@@ -253,9 +253,11 @@ async fn save_grant(
         }
     }
     let repo = otto_state::PersonalAgentsRepo::new(s.integrations().pool());
-    let mut cfg = repo.autonomy(&agent.id).await?;
+    let current = repo.autonomy(&agent.id).await?;
+    let mut cfg = current.clone();
     cfg.slack_as_me_teams = teams;
-    repo.save_autonomy(&agent.id, &cfg).await?;
+    repo.save_autonomy_if_unchanged(&agent.id, Some(&current), &cfg)
+        .await?;
     Ok(Json(view(&s, &user, &agent).await?))
 }
 

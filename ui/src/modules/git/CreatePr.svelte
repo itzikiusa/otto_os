@@ -104,7 +104,10 @@
   function queryCollaborators(q: string): void {
     clearTimeout(revTimer);
     const seq = ++revSeq;
-    if (revLookupFailed) return; // degraded to free text — stop hitting the API
+    // Clear stale suggestions from earlier text immediately so Enter never picks an outdated match.
+    revSuggestions = [];
+    revActive = 0;
+    if (revLookupFailed || q.trim() === '') return;
     revTimer = setTimeout(() => {
       void api
         .get<Collaborator[]>(`/repos/${repoId}/collaborators?q=${encodeURIComponent(q)}`)
@@ -386,12 +389,13 @@
       {#each reviewers as r (r)}
         <span class="rev-chip chip">
           {r}
-          <button class="rev-chip-x" title="Remove {r}" aria-label="Remove reviewer {r}" onclick={() => removeReviewer(r)}><Icon name="x" size={12} /></button>
+          <button class="rev-chip-x" disabled={busy} title="Remove {r}" aria-label="Remove reviewer {r}" onclick={() => removeReviewer(r)}><Icon name="x" size={12} /></button>
         </span>
       {/each}
       <input dir="auto"
         id="pr-reviewers"
         class="chips-text"
+        disabled={busy}
         placeholder={reviewers.length === 0 ? (revLookupFailed ? 'username, Enter to add' : 'Type to search…') : ''}
         bind:value={revQuery}
         role="combobox"
@@ -401,7 +405,7 @@
         aria-activedescendant={revOpen ? `pr-rev-opt-${revActive}` : undefined}
         oninput={() => queryCollaborators(revQuery)}
         onkeydown={onReviewerKey}
-        onblur={() => { if (!revOpen && revQuery.trim() !== '') addReviewer(revQuery); }}
+        onblur={() => { if (!busy && !revOpen && revQuery.trim() !== '') addReviewer(revQuery); }}
         autocomplete="off"
         spellcheck="false"
       />
@@ -416,7 +420,8 @@
             role="option"
             aria-selected={i === revActive}
             tabindex="-1"
-            onclick={() => addReviewer(c.name)}
+            onmousedown={(e) => e.preventDefault()}
+            onclick={() => { if (!busy) addReviewer(c.name); }}
           >
             <span class="mono">{c.name}</span>
             {#if c.display_name && c.display_name !== c.name}<span class="dim">{c.display_name}</span>{/if}
@@ -448,12 +453,12 @@
 
   <div class="field">
     <label for="pr-title">Title</label>
-    <input dir="auto" id="pr-title" class="input" bind:value={title} onkeydown={onSubmitKey} />
+    <input dir="auto" id="pr-title" class="input" bind:value={title} disabled={busy} onkeydown={onSubmitKey} />
   </div>
 
   <div class="field">
     <label for="pr-desc">Description <span class="dim">(markdown)</span></label>
-    <textarea dir="auto" id="pr-desc" class="input" rows="6" bind:value={description} onkeydown={onSubmitKey}></textarea>
+    <textarea dir="auto" id="pr-desc" class="input" rows="6" bind:value={description} disabled={busy} onkeydown={onSubmitKey}></textarea>
   </div>
   <!-- Outward: say where it goes and who sees it before the button does it. -->
   <p class="cp-where dim">
@@ -468,7 +473,7 @@
 
   {#snippet footer()}
     <label class="draft-toggle" title="GitHub: draft PR · GitLab: 'Draft:' title prefix · Bitbucket: draft flag">
-      <input type="checkbox" checked={openAsDraft} onchange={toggleDraft} />
+      <input type="checkbox" checked={openAsDraft} disabled={busy} onchange={toggleDraft} />
       Open as draft
     </label>
     <button class="btn" disabled={busy} onclick={requestClose}>Cancel</button>

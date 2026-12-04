@@ -4,6 +4,7 @@
   // working / needs-you / idle counts and a click-to-open row per session.
   // Threads-scope sessions are listed too (the Agents list leaves them out),
   // tagged "Thread" and opening `#/threads/<id>` (../homeThreads.ts).
+  import { untrack } from 'svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import Badge from '../../../lib/components/Badge.svelte';
   import StatusDot from '../../../lib/components/StatusDot.svelte';
@@ -26,7 +27,14 @@
     zoomed: boolean;
     tick: number;
   }
-  let { box: _box, zoomed: _zoomed, tick: _tick }: Props = $props();
+  let { box: _box, zoomed: _zoomed, tick }: Props = $props();
+  let seenTick = untrack(() => tick);
+  $effect(() => {
+    const t = tick;
+    if (t === seenTick) return;
+    seenTick = t;
+    untrack(() => void ws.refreshSessions().catch(() => {}));
+  });
 
   // The one session state (lib/status.ts) — the same dot/label the sidebar,
   // tabs and tiles show, incl. suspended (resumable) and stale (socket down).

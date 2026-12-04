@@ -10,6 +10,7 @@
   import { guardUnsaved } from '../../lib/leaveGuard';
   import { toasts } from '../../lib/toast.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { plural } from '../../lib/plural';
   import { router } from '../../lib/router.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
 
@@ -97,7 +98,7 @@
   </p>
   <LoadState what="the Slack permission" {loading} error={loadError} variant="compact" rows={1} onretry={() => void load()}>
     {#if grant && !grant.is_owner}
-      <p class="hint">Only this agent’s owner can change it. {grant.teams.length ? `Allowed in ${grant.teams.length} Slack workspace(s).` : 'Not allowed.'}</p>
+      <p class="hint">Only this agent’s owner can change it. {grant.teams.length ? `Allowed in ${plural(grant.teams.length, 'Slack workspace')}.` : 'Not allowed.'}</p>
     {:else if grant && grant.available.length === 0}
       <p class="hint">
         Connect a Slack workspace first:
@@ -116,6 +117,7 @@
         {/each}
       </ul>
       <div class="actions">
+        {#if dirty && !saving}<span class="meta">Unsaved</span>{/if}
         <button class="btn primary small" disabled={!dirty || saving} onclick={() => void save()}>{saving ? 'Saving…' : 'Save Slack permission'}</button>
       </div>
     {/if}
@@ -129,7 +131,7 @@
   .teams { list-style: none; margin: 0 0 8px; padding: 0; display: flex; flex-direction: column; gap: 4px; }
   .chk { display: flex; align-items: center; gap: 6px; font-size: var(--fs-m); }
   .meta { color: var(--text-dim); font-size: var(--fs-s); }
-  .actions { display: flex; justify-content: flex-end; }
+  .actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; flex-wrap: wrap; }
   .link { border: 0; background: none; padding: 0; font: inherit; font-size: var(--fs-s); color: var(--accent-text); cursor: pointer; }
   .link:hover { text-decoration: underline; }
 </style>

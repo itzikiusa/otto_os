@@ -808,28 +808,38 @@ async fn live_status_and_engine_gating() {
     let (status, body) = post_json(
         &app,
         "/workspaces/ws1/browser/tabs",
-        serde_json::json!({"url": "https://example.com/"}),
+        serde_json::json!({"url": "https://8.8.8.8/"}),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     let tab_id = json(&body)["id"].as_str().unwrap().to_string();
 
-    // No Chromium installed → 409 engine_not_installed (or 400 off mac-arm64).
-    let (status, body) = post_json(
-        &app,
-        &format!("/browser/tabs/{tab_id}/live"),
-        serde_json::json!({"engine": "remote"}),
-    )
-    .await;
-    assert!(
-        status == StatusCode::CONFLICT || status == StatusCode::BAD_REQUEST,
-        "{status}"
-    );
-    let code = json(&body)["code"].as_str().unwrap_or("").to_string();
-    assert!(
-        code == "engine_not_installed" || code == "unsupported_platform",
-        "{code}"
-    );
+    if st["ready"] == false {
+        // Offline fixture: the literal needs no DNS and can't be contacted
+        // because the daemon has no executable to launch.
+        let (status, body) = post_json(
+            &app,
+            &format!("/browser/tabs/{tab_id}/live"),
+            serde_json::json!({"engine": "remote"}),
+        )
+        .await;
+        assert!(
+            status == StatusCode::CONFLICT || status == StatusCode::BAD_REQUEST,
+            "{status}"
+        );
+        let code = json(&body)["code"].as_str().unwrap_or("").to_string();
+        assert!(
+            code == "engine_not_installed" || code == "unsupported_platform",
+            "{code}"
+        );
+    } else {
+        assert!(st["selected_build"].is_string());
+        assert!(st["builds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["installed"] == true));
+    }
 
     // A native tab needs no daemon session.
     let (status, _) = post_json(
@@ -874,6 +884,11 @@ async fn live_status_and_engine_gating() {
         let exe = managed_exe(tmp.path(), pin);
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         std::fs::write(&exe, b"test fixture; never executed").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         std::fs::write(
             build_dir(tmp.path(), pin).join(INSTALLED_MARKER),
             pin.sha256,
@@ -889,6 +904,44 @@ async fn live_status_and_engine_gating() {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(json(&body)["code"], "unsupported_platform");
     }
+}
+
+#[tokio::test]
+async fn rejected_credential_patch_keeps_the_existing_password() {
+    let (_tmp, app) = test_app().await;
+    let path = "/workspaces/ws1/browser/credentials";
+    let (code, body) = post_json(
+        &app,
+        path,
+        serde_json::json!({"domain": "example.com", "username": "alice", "password": "original"}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let account = json(&body);
+    let id = account["id"].as_str().unwrap();
+    let (code, _) = post_json(
+        &app,
+        path,
+        serde_json::json!({"domain": "example.com", "username": "bob", "password": "another"}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let (code, _) = send(
+        &app,
+        Method::PATCH,
+        &format!("/browser/credentials/{id}"),
+        Some(serde_json::json!({"username": "bob", "password": "replacement"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    let (code, body) = post_json(
+        &app,
+        &format!("/browser/credentials/{id}/reveal"),
+        serde_json::json!({"confirm": true}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(json(&body)["password"], "original");
 }
 
 #[tokio::test]

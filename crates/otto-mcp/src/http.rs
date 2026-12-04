@@ -1509,35 +1509,104 @@ fn validate_effect(effect: &str) -> Result<(), ApiErr> {
 #[derive(Deserialize)]
 struct ApprovalQuery {
     status: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+    before_created_at: Option<String>,
+    before_id: Option<String>,
+    #[serde(default)]
+    paged: bool,
+}
+
+#[derive(serde::Serialize)]
+struct ApprovalPage {
+    rows: Vec<otto_state::McpApproval>,
+    next_offset: i64,
+    has_more: bool,
+    next_cursor: Option<ApprovalCursor>,
+}
+
+#[derive(serde::Serialize)]
+struct ApprovalCursor {
+    before_created_at: String,
+    before_id: String,
 }
 
 async fn list_approvals(
     State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<ApprovalQuery>,
-) -> ApiResult<Json<Vec<otto_state::McpApproval>>> {
+) -> ApiResult<Response> {
     let ws = accessible_ws(&ctx, &user).await?;
+    let limit = q.limit.unwrap_or(200).clamp(1, 500);
+    let mut cur_offset = q.offset.unwrap_or(0).max(0);
+    let mut cursor = match (q.before_created_at, q.before_id) {
+        (Some(before_created_at), Some(before_id)) => Some(ApprovalCursor {
+            before_created_at,
+            before_id,
+        }),
+        (None, None) => None,
+        _ => {
+            return Err(ApiErr(Error::Invalid(
+                "both approval cursor fields are required".into(),
+            )))
+        }
+    };
     let mut visible = Vec::new();
     let mut memo = VisibilityMemo::default();
-    for row in ctx
-        .mcp()
-        .approvals()
-        .list(ws.as_deref(), q.status.as_deref(), 200)
-        .await?
-    {
-        if visible_record_memo(
-            &ctx,
-            &user,
-            &mut memo,
-            row.server_id.as_ref(),
-            row.tool.as_deref(),
-        )
-        .await?
-        {
-            visible.push(row);
+    let mut has_more = false;
+    const MAX_SCAN_BATCHES: usize = 10;
+    for _ in 0..MAX_SCAN_BATCHES {
+        let batch = ctx
+            .mcp()
+            .approvals()
+            .list_page(
+                ws.as_deref(),
+                q.status.as_deref(),
+                limit,
+                cur_offset,
+                cursor
+                    .as_ref()
+                    .map(|c| (c.before_created_at.as_str(), c.before_id.as_str())),
+            )
+            .await?;
+        let batch_len = batch.len() as i64;
+        has_more = batch_len >= limit;
+        for (index, row) in batch.into_iter().enumerate() {
+            cur_offset += 1;
+            cursor = Some(ApprovalCursor {
+                before_created_at: row.created_at.clone(),
+                before_id: row.id.to_string(),
+            });
+            if visible_record_memo(
+                &ctx,
+                &user,
+                &mut memo,
+                row.server_id.as_ref(),
+                row.tool.as_deref(),
+            )
+            .await?
+            {
+                visible.push(row);
+                if visible.len() == limit as usize {
+                    has_more |= index + 1 < batch_len as usize;
+                    break;
+                }
+            }
+        }
+        if !has_more || visible.len() >= limit as usize {
+            break;
         }
     }
-    Ok(Json(visible))
+    if q.paged {
+        return Ok(Json(ApprovalPage {
+            rows: visible,
+            next_offset: cur_offset,
+            has_more,
+            next_cursor: if has_more { cursor } else { None },
+        })
+        .into_response());
+    }
+    Ok(Json(visible).into_response())
 }
 
 /// `GET /mcp/approvals/count?status=pending` → `{count}`: the badge number,
@@ -1684,29 +1753,41 @@ async fn list_audit(
     } else {
         query.limit.min(1000)
     };
-    let offset = query.offset.max(0);
+    let mut cur_offset = query.offset.max(0);
     let mut visible = Vec::new();
     let mut memo = VisibilityMemo::default();
-    let raw = ctx.mcp().call_log().list(&query).await?;
-    let raw_len = raw.len() as i64;
-    for row in raw {
-        if visible_record_memo(
-            &ctx,
-            &user,
-            &mut memo,
-            row.server_id.as_ref(),
-            Some(&row.tool),
-        )
-        .await?
-        {
-            visible.push(row);
+    let mut has_more = false;
+    let max_batches = if q.paged { 10 } else { 1 };
+    for _ in 0..max_batches {
+        let mut page_query = query.clone();
+        page_query.offset = cur_offset;
+        let raw = ctx.mcp().call_log().list(&page_query).await?;
+        let raw_len = raw.len() as i64;
+        cur_offset += raw_len;
+        let more_in_db = raw_len >= limit;
+        for row in raw {
+            if visible_record_memo(
+                &ctx,
+                &user,
+                &mut memo,
+                row.server_id.as_ref(),
+                Some(&row.tool),
+            )
+            .await?
+            {
+                visible.push(row);
+            }
+        }
+        has_more = more_in_db;
+        if !more_in_db || !visible.is_empty() {
+            break;
         }
     }
     if q.paged {
         return Ok(Json(AuditPage {
             rows: visible,
-            next_offset: offset + raw_len,
-            has_more: raw_len >= limit,
+            next_offset: cur_offset,
+            has_more,
         })
         .into_response());
     }

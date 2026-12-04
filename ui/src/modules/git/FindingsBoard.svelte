@@ -39,8 +39,9 @@
   interface Props {
     reviewId: string;
     workspaceId: string;
+    readOnly?: boolean;
   }
-  let { reviewId, workspaceId }: Props = $props();
+  let { reviewId, workspaceId, readOnly = false }: Props = $props();
 
   let findings: Finding[] = $state([]);
   let loading = $state(true);
@@ -178,17 +179,29 @@
   /** The cards in on-screen order (what j / k walk). */
   const ordered = $derived(groups.flatMap((g) => g.items));
   let selected: Record<string, boolean> = $state({});
-  const selectedList = $derived(findings.filter((f) => selected[f.id]));
+  const visibleIds = $derived(new Set(filtered.map((f) => f.id)));
+  const selectedList = $derived(filtered.filter((f) => selected[f.id]));
+  const hiddenSelectedCount = $derived(findings.filter((f) => selected[f.id] && !visibleIds.has(f.id)).length);
   let focusIdx = $state(-1);
   let showKeys = $state(false);
   let listEl: HTMLElement | null = $state(null);
 
   function toggleSelect(id: string): void {
+    if (readOnly) return;
     selected = { ...selected, [id]: !selected[id] };
+  }
+  function clearSelection(keepIds?: string[]): void {
+    if (!keepIds || keepIds.length === 0) {
+      selected = {};
+      return;
+    }
+    const next: Record<string, boolean> = {};
+    for (const id of keepIds) next[id] = true;
+    selected = next;
   }
   /** One-key triage on the focused card: a = accept, d = not a problem. */
   async function quick(f: Finding, action: 'accept' | 'false_positive'): Promise<void> {
-    if (!canBulk(f, action)) return;
+    if (readOnly || !canBulk(f, action)) return;
     const title = f.title || f.body.split('\n')[0];
     if (action === 'false_positive' && !(await confirmer.ask(`Mark “${title}” not a problem? Its draft comment is declined.`, { title: 'Not a problem', confirmLabel: 'Not a problem', danger: false }))) return;
     try {
@@ -225,9 +238,9 @@
       toggle(f.id);
     } else if (e.key === 'o' && f) {
       openFindingLocation(f);
-    } else if (e.key === 'x' && f) toggleSelect(f.id);
-    else if (e.key === 'a' && f) void quick(f, 'accept');
-    else if (e.key === 'd' && f) void quick(f, 'false_positive');
+    } else if (!readOnly && e.key === 'x' && f) toggleSelect(f.id);
+    else if (!readOnly && e.key === 'a' && f) void quick(f, 'accept');
+    else if (!readOnly && e.key === 'd' && f) void quick(f, 'false_positive');
     else if (e.key === '?') showKeys = !showKeys;
     else return;
     e.preventDefault();
@@ -333,11 +346,13 @@
         <button class="icon-btn fb-keys-btn" aria-label="Keyboard shortcuts" title="Keyboard shortcuts" aria-expanded={showKeys} onclick={() => (showKeys = !showKeys)}>?</button>
       </div>
       {#if showKeys}
-        <p class="dim fb-keys" data-testid="findings-keys">Focus a finding, then: <kbd>j</kbd>/<kbd>k</kbd> move · <kbd>Enter</kbd>/<kbd>Space</kbd> expand · <kbd>o</kbd> open · <kbd>x</kbd> select · <kbd>a</kbd> accept · <kbd>d</kbd> not a problem · <kbd>?</kbd> this hint</p>
+        <p class="dim fb-keys" data-testid="findings-keys">Focus a finding, then: <kbd>j</kbd>/<kbd>k</kbd> move · <kbd>Enter</kbd>/<kbd>Space</kbd> expand · <kbd>o</kbd> open{#if !readOnly} · <kbd>x</kbd> select · <kbd>a</kbd> accept · <kbd>d</kbd> not a problem{/if} · <kbd>?</kbd> this hint</p>
       {/if}
     </div>
 
-    <FindingsBulkBar selected={selectedList} onupdated={patchFinding} onclear={() => (selected = {})} />
+    {#if !readOnly}
+      <FindingsBulkBar selected={selectedList} hiddenCount={hiddenSelectedCount} onupdated={patchFinding} onclear={clearSelection} />
+    {/if}
     <!-- Finding cards, grouped; j/k/x/a/d triage the focused card. -->
     <div class="fb-list" bind:this={listEl}>
       {#each groups as g (g.key)}
@@ -347,8 +362,10 @@
         {@const detail = details[f.id]}
         <div class="fb-card card" class:fb-regressed={f.regressed} class:fb-focused={ordered[focusIdx]?.id === f.id} data-finding-id={f.id}>
           <div class="fb-card-top">
-          <input type="checkbox" class="fb-select" checked={!!selected[f.id]} onchange={() => toggleSelect(f.id)}
-            aria-label={`Select “${f.title || f.body.split('\n')[0]}”`} />
+          {#if !readOnly}
+            <input type="checkbox" class="fb-select" checked={!!selected[f.id]} onchange={() => toggleSelect(f.id)}
+              aria-label={`Select “${f.title || f.body.split('\n')[0]}”`} />
+          {/if}
           <button
             class="fb-card-head"
             onclick={() => toggle(f.id)}
@@ -470,7 +487,7 @@
               </div>
 
               <!-- Action bar -->
-              <FindingActions finding={f} onupdated={patchFinding} />
+              {#if !readOnly}<FindingActions finding={f} onupdated={patchFinding} />{/if}
             </div>
           {/if}
         </div>

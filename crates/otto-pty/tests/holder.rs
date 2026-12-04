@@ -588,6 +588,29 @@ fn a_newer_adoption_supersedes_the_old_client_without_ending_the_session() {
     wait_until("child gone", Duration::from_secs(10), || !pid_alive(child));
 }
 
+#[test]
+fn closed_holder_keeps_deep_history_in_daemon_mirror() {
+    let dir = short_tempdir();
+    let cfg = config(dir.path());
+    let spec = sh(
+        "echo FIRST_HISTORY; i=1; while [ $i -le 300 ]; do echo row-$i; i=$((i+1)); done; echo READY; read x; echo FINAL_OUTPUT",
+    );
+    let handle = PtyHandle::spawn_held(&cfg, &spec, 80, 24, serde_json::json!({})).unwrap();
+    let holder_pid = handle.holder().unwrap().holder_pid;
+    wait_until("ready", Duration::from_secs(10), || {
+        screen_text(&handle).contains("READY")
+    });
+    handle.write(b"exit now\n").unwrap();
+    wait_until("holder released", Duration::from_secs(10), || {
+        !pid_alive(holder_pid)
+    });
+    assert!(handle.has_exited());
+    let data = handle.snapshot_with_history(400);
+    let text = String::from_utf8_lossy(&data);
+    assert!(text.contains("FIRST_HISTORY"), "deep scrollback lost");
+    assert!(text.contains("FINAL_OUTPUT"), "final screen lost");
+}
+
 /// Perf 01 N1: the daemon's unviewed-history cap reaches the HOLDER's
 /// emulator — the copy a future adoption is rebuilt from — and restoring the
 /// cap lets the holder's history grow back.

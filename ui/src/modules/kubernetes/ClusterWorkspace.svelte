@@ -35,7 +35,7 @@
   import ResourceTable from './ResourceTable.svelte';
   import ResourceDrawer from './ResourceDrawer.svelte';
   import type { ActionDef } from './actions';
-  import { actionsFor, runAction } from './actions';
+  import { actionsFor, isActionPending, runAction } from './actions';
   import { chooseK9sMode, type K9sMode } from './k9sLaunch';
   import { formatAge, kindDef, visibleKinds, type KindDef } from './k8s-util';
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
@@ -161,17 +161,13 @@
     k8s.saveMonitorUi(cluster.id, { expanded: `${wlNs}/${workload}`, filter: workload });
     router.go(monitorPath(cluster.id));
   }
-  // KS-4: after an action the drawer re-reads its detail once the change
-  // has had a moment to land (a restart / scale shows in the next read).
+  // KS-4: re-read drawer detail shortly after an action lands.
   let drawerNonce = $state(0);
   let drawerTimer: ReturnType<typeof setTimeout> | null = null;
   function afterAction(): void {
     void k8s.loadResources(true);
     if (drawerTimer) clearTimeout(drawerTimer);
-    drawerTimer = setTimeout(() => {
-      drawerTimer = null;
-      drawerNonce += 1;
-    }, 1500);
+    drawerTimer = setTimeout(() => { drawerTimer = null; drawerNonce += 1; }, 1500);
   }
   $effect(() => () => {
     if (drawerTimer) clearTimeout(drawerTimer);
@@ -244,7 +240,10 @@
     const acts = actionsFor(kind, r).filter(a => canAction(a, r));
     if (acts.length) {
       items.push({ separator: true });
-      for (const a of acts) items.push({ label: a.label, icon: a.icon, danger: a.danger, action: () => void doAction(a, r) });
+      for (const a of acts) {
+        const busy = isActionPending(cluster.id, kind, r.namespace, r.name, a.id);
+        items.push({ label: busy ? `${a.label.replace(/…$/, '')}…` : a.label, icon: a.icon, danger: a.danger, disabled: busy, action: () => void doAction(a, r) });
+      }
     }
     ctxMenu.show(e, items);
   }

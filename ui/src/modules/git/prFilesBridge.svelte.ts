@@ -19,7 +19,10 @@ export interface PrFilesFeed {
   commentCounts: ReadonlyMap<string, number>;
   /** The file at the top of the diff's viewport (null = unknown). */
   current: string | null;
-  jump: (path: string) => Promise<void>;
+  loading?: boolean;
+  error?: string | null;
+  onretry?: () => void;
+  jump: (path: string, line?: number | null, side?: 'old' | 'new' | null) => Promise<void>;
   toggleViewed: (path: string) => void;
   setAllViewed?: (viewed: boolean) => void;
 }
@@ -37,10 +40,18 @@ class PrFilesBridge {
   feed = $state.raw<PrFilesFeed | null>(null);
   #owner: object | null = null;
   #reveal = new Map<string, () => void>();
+  #pendingJump: { key: string; path: string; line?: number | null; side?: 'old' | 'new' | null } | null = null;
 
   publish(owner: object, feed: PrFilesFeed): void {
     this.#owner = owner;
     this.feed = feed;
+    const pj = this.#pendingJump;
+    if (pj && pj.key === feed.key && feed.files.length > 0) {
+      this.#pendingJump = null;
+      queueMicrotask(() => {
+        if (this.feed?.key === pj.key) void this.feed.jump(pj.path, pj.line, pj.side);
+      });
+    }
   }
 
   clear(owner: object): void {
@@ -57,13 +68,17 @@ class PrFilesBridge {
     };
   }
 
-  /** Show the Code tab, then jump to `path` once the diff is laid out. */
-  async open(key: string, path: string): Promise<void> {
+  /** Show the Code tab, then jump to `path` (+ optional `line`/`side`) once the diff is laid out. */
+  async open(key: string, path: string, line?: number | null, side?: 'old' | 'new' | null): Promise<void> {
+    this.#pendingJump = { key, path, line, side };
     this.#reveal.get(key)?.();
     await tick();
     await new Promise<void>((r) => requestAnimationFrame(() => r()));
     const f = this.feed;
-    if (f?.key === key) await f.jump(path);
+    if (f?.key === key && f.files.length > 0 && this.#pendingJump?.key === key && this.#pendingJump.path === path) {
+      this.#pendingJump = null;
+      await f.jump(path, line, side);
+    }
   }
 }
 

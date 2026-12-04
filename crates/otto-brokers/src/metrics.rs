@@ -16,6 +16,52 @@ const MAX_POINTS: usize = 120;
 /// slow (big cluster / tunnel), so the brokers are never swept back-to-back.
 const WATERMARK_TTL_MS: i64 = 8_000;
 const SWEEP_TTL_FACTOR: i64 = 3;
+/// Minimum interval between Prometheus scrapes per cluster. Shared across all
+/// concurrent Overview readers so multiple windows don't multiply 8 MiB scrapes.
+const PROM_TTL: Duration = Duration::from_millis(3_500);
+
+/// Pre-parsed and pre-aggregated Prometheus sample ready to fold into
+/// [`ClusterMetricState`] without parsing inside its mutex.
+#[derive(Debug, Default)]
+pub struct AggregatedPrometheus {
+    instances: BTreeMap<String, ()>,
+    cpu_counter: HashMap<String, f64>,
+    mem_used: HashMap<String, f64>,
+    mem_free: HashMap<String, f64>,
+    mem_total: HashMap<String, f64>,
+    extra: HashMap<String, Vec<NamedMetric>>,
+}
+
+/// Parse curated Prometheus lines and aggregate per broker instance. Runs
+/// purely on `&str` with no locks so callers can run it on a blocking worker.
+pub fn aggregate_prometheus(text: &str) -> AggregatedPrometheus {
+    let samples = parse_prometheus_curated(text);
+    let mut agg = AggregatedPrometheus::default();
+    for s in &samples {
+        let inst = instance_of(s);
+        agg.instances.insert(inst.clone(), ());
+        if matches_any(&s.name, CPU_COUNTERS) {
+            *agg.cpu_counter.entry(inst).or_default() += s.value;
+        } else if matches_any(&s.name, MEM_USED) {
+            *agg.mem_used.entry(inst).or_default() += s.value;
+        } else if matches_any(&s.name, MEM_FREE) {
+            *agg.mem_free.entry(inst).or_default() += s.value;
+        } else if matches_any(&s.name, MEM_TOTAL) {
+            let e = agg.mem_total.entry(inst).or_default();
+            *e = e.max(s.value);
+        }
+    }
+    for s in &samples {
+        if matches_any(&s.name, EXTRA_GAUGES) {
+            let inst = instance_of(s);
+            agg.extra.entry(inst).or_default().push(NamedMetric {
+                name: s.name.clone(),
+                value: s.value,
+            });
+        }
+    }
+    agg
+}
 
 /// One parsed Prometheus line: `name{labels} value`.
 #[derive(Debug, Clone)]
@@ -176,6 +222,9 @@ pub struct ClusterMetricState {
     /// topic → (ts_ms, high-watermark message count) from the previous
     /// `topics/stats` call, used to derive a per-topic msg/s production rate.
     topic_watermarks: HashMap<String, (i64, i64)>,
+    /// Last Prometheus scrape time and aggregated result (shared across readers).
+    last_prom_at: Option<std::time::Instant>,
+    cached_prom_brokers: Option<(bool, Vec<BrokerResourceMetrics>)>,
 }
 
 impl ClusterMetricState {
@@ -218,6 +267,48 @@ impl ClusterMetricState {
     /// Return the cached total without fetching.
     pub fn cached_total(&self) -> Option<i64> {
         self.cached_watermark.map(|(_, t)| t)
+    }
+
+    /// True if no Prometheus sample has been cached yet or `PROM_TTL` has elapsed.
+    pub fn needs_prom_scrape(&self) -> bool {
+        match self.last_prom_at {
+            None => true,
+            Some(at) => at.elapsed() >= PROM_TTL,
+        }
+    }
+
+    /// True once at least one Prometheus scrape attempt has completed.
+    pub fn has_prom_sample(&self) -> bool {
+        self.last_prom_at.is_some()
+    }
+
+    /// Store a pre-parsed Prometheus sample (parsed outside the mutex).
+    pub fn store_prom_sample(&mut self, agg: Option<AggregatedPrometheus>) {
+        let now_ms = Utc::now().timestamp_millis();
+        self.last_prom_at = Some(std::time::Instant::now());
+        self.cached_prom_brokers = Some(match agg {
+            Some(a) => (true, self.apply_aggregated_prometheus(now_ms, a)),
+            None => (false, Vec::new()),
+        });
+    }
+
+    /// Assemble the metrics response from the cached watermark sweep AND the
+    /// shared cached Prometheus sample (no parsing under the lock).
+    pub fn build_cached_shared(&mut self) -> ClusterMetrics {
+        let now = Utc::now();
+        let (total_messages, rate) = self.cached_throughput();
+        let (brokers, prometheus_available) = match &self.cached_prom_brokers {
+            Some((avail, b)) => (b.clone(), *avail),
+            None => (Vec::new(), false),
+        };
+        ClusterMetrics {
+            throughput: self.throughput.iter().cloned().collect(),
+            messages_per_sec: rate,
+            total_messages,
+            brokers,
+            prometheus_available,
+            sampled_at: now,
+        }
     }
 
     /// Record the current high-watermark `count` for topic `name` and return its
@@ -280,14 +371,8 @@ impl ClusterMetricState {
         Some(rate)
     }
 
-    /// Assemble the metrics response from the CACHED sweep total. A throughput
-    /// point is recorded only when the sweep is new (timestamped at the sweep,
-    /// not the request), so polls served from the cache between sweeps don't
-    /// append flat `0 msg/s` points to the sparkline.
-    pub fn build_cached(&mut self, prometheus: Option<&str>) -> ClusterMetrics {
-        let now = Utc::now();
-        let now_ms = now.timestamp_millis();
-        let (total_messages, rate) = match self.cached_watermark {
+    fn cached_throughput(&mut self) -> (Option<i64>, Option<f64>) {
+        match self.cached_watermark {
             Some((ts, total)) if self.last_total.map(|(t, _)| t) != Some(ts) => {
                 (Some(total), self.record_throughput(ts, total))
             }
@@ -297,7 +382,17 @@ impl ClusterMetricState {
             ),
             // No sweep has landed yet: unknown, never a measured 0.
             None => (None, None),
-        };
+        }
+    }
+
+    /// Assemble the metrics response from the CACHED sweep total. A throughput
+    /// point is recorded only when the sweep is new (timestamped at the sweep,
+    /// not the request), so polls served from the cache between sweeps don't
+    /// append flat `0 msg/s` points to the sparkline.
+    pub fn build_cached(&mut self, prometheus: Option<&str>) -> ClusterMetrics {
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis();
+        let (total_messages, rate) = self.cached_throughput();
         self.assemble(now, now_ms, total_messages, rate, prometheus)
     }
 
@@ -333,52 +428,19 @@ impl ClusterMetricState {
     }
 
     fn brokers_from_prometheus(&mut self, now_ms: i64, text: &str) -> Vec<BrokerResourceMetrics> {
-        let samples = parse_prometheus_curated(text);
+        let agg = aggregate_prometheus(text);
+        self.apply_aggregated_prometheus(now_ms, agg)
+    }
 
-        // Aggregate per instance.
-        let mut cpu_counter: HashMap<String, f64> = HashMap::new();
-        let mut mem_used: HashMap<String, f64> = HashMap::new();
-        let mut mem_free: HashMap<String, f64> = HashMap::new();
-        let mut mem_total: HashMap<String, f64> = HashMap::new();
-        let mut instances: BTreeMap<String, ()> = BTreeMap::new();
-        let mut extra: HashMap<String, Vec<NamedMetric>> = HashMap::new();
-
-        for s in &samples {
-            let inst = instance_of(s);
-            instances.insert(inst.clone(), ());
-            if matches_any(&s.name, CPU_COUNTERS) {
-                *cpu_counter.entry(inst).or_default() += s.value;
-            } else if matches_any(&s.name, MEM_USED) {
-                *mem_used.entry(inst).or_default() += s.value;
-            } else if matches_any(&s.name, MEM_FREE) {
-                *mem_free.entry(inst).or_default() += s.value;
-            } else if matches_any(&s.name, MEM_TOTAL) {
-                let e = mem_total.entry(inst).or_default();
-                *e = e.max(s.value);
-            }
-        }
-
-        // A few notable extra gauges for display (connection/partition counts).
-        for s in &samples {
-            if matches!(
-                s.name.as_str(),
-                "redpanda_kafka_partitions"
-                    | "redpanda_storage_disk_free_bytes"
-                    | "redpanda_storage_disk_total_bytes"
-                    | "kafka_server_replicamanager_partitioncount"
-            ) {
-                let inst = instance_of(s);
-                extra.entry(inst).or_default().push(NamedMetric {
-                    name: s.name.clone(),
-                    value: s.value,
-                });
-            }
-        }
-
+    fn apply_aggregated_prometheus(
+        &mut self,
+        now_ms: i64,
+        mut agg: AggregatedPrometheus,
+    ) -> Vec<BrokerResourceMetrics> {
         let mut out = Vec::new();
-        for (inst, _) in instances {
+        for (inst, _) in agg.instances {
             // CPU percent from the counter delta since the last scrape.
-            let cpu_percent = cpu_counter.get(&inst).and_then(|&now_val| {
+            let cpu_percent = agg.cpu_counter.get(&inst).and_then(|&now_val| {
                 let prev = self.last_cpu.insert(inst.clone(), (now_ms, now_val));
                 match prev {
                     Some((prev_ts, prev_val)) if now_ms > prev_ts => {
@@ -388,9 +450,9 @@ impl ClusterMetricState {
                     _ => None,
                 }
             });
-            let used = mem_used.get(&inst).copied();
-            let total = mem_total.get(&inst).copied().or_else(|| {
-                match (used, mem_free.get(&inst).copied()) {
+            let used = agg.mem_used.get(&inst).copied();
+            let total = agg.mem_total.get(&inst).copied().or_else(|| {
+                match (used, agg.mem_free.get(&inst).copied()) {
                     (Some(u), Some(f)) => Some(u + f),
                     _ => None,
                 }
@@ -400,7 +462,7 @@ impl ClusterMetricState {
                 cpu_percent,
                 memory_used_bytes: used,
                 memory_total_bytes: total,
-                extra: extra.remove(&inst).unwrap_or_default(),
+                extra: agg.extra.remove(&inst).unwrap_or_default(),
             });
         }
         out

@@ -19,6 +19,7 @@
 //! source advancement until retry succeeds; corrupt journals stop ingestion.
 
 mod native;
+mod oversized;
 mod owner;
 
 use std::collections::{HashMap, HashSet};
@@ -330,7 +331,7 @@ impl UsageTailer {
                     return;
                 }
                 // Adopt legacy source checkpoints without rewriting historical rows.
-                let failure = match self.usage.ingestion_checkpoint().await {
+                let failure = match self.read_tailer_checkpoint().await {
                     Ok(Some(state)) => {
                         if let Err(e) = self.restore_checkpoint(state) {
                             tracing::error!(
@@ -458,12 +459,15 @@ impl UsageTailer {
             if self.cursors.contains(&f) {
                 continue;
             }
-            // Preserve legacy default-root history; newly supported account
-            // roots were never ingested and can safely backfill at true time.
-            let legacy = self
-                .roots
-                .claude_root_of(&f)
-                .is_some_and(|root| root.kind == RootKind::Default);
+            // Preserve legacy default-root history on initial startup/migration
+            // only. After a checkpoint has been restored (ordinary restart),
+            // any untracked Claude transcript was created while Otto was down
+            // and must backfill from byte 0 using its original event times.
+            let legacy = !self.checkpoint_initialized
+                && self
+                    .roots
+                    .claude_root_of(&f)
+                    .is_some_and(|root| root.kind == RootKind::Default);
             let offset = if legacy { size } else { 0 };
             self.cursors.set(&f, offset);
             seeded += 1;
@@ -653,11 +657,8 @@ impl UsageTailer {
     /// responses and correction baselines, so cursors can safely point past a
     /// held response and late corrections remain exact after restart.
     ///
-    /// Once a full state is stored, the four big parts go in only when their
-    /// dirty flag says they changed; the journal keeps the stored rows of the
-    /// parts left out. `native` alone is ~95% of a real journal's rows, and a
-    /// Claude-only pass never touches it. The small parts have no flags and
-    /// always go in (the journal still writes only their changed rows).
+    /// Once initialized, native records go in by dirty key, while other
+    /// changed parts are diffed by the journal.
     fn checkpoint(&self) -> serde_json::Value {
         let all = !self.checkpoint_initialized;
         let mut state = serde_json::json!({
@@ -673,10 +674,17 @@ impl UsageTailer {
         if all || self.codex_counters_dirty {
             state["codex"] = self.codex_counters.checkpoint();
         }
-        if all || self.native.dirty {
-            state["native"] = serde_json::json!(self.native);
-        }
         state
+    }
+
+    async fn read_tailer_checkpoint(&self) -> Result<Option<serde_json::Value>, String> {
+        self.usage
+            .ingestion()
+            .await
+            .map_err(|e| e.to_string())?
+            .tailer_checkpoint()
+            .await
+            .map_err(|e| e.to_string())
     }
 
     fn restore_checkpoint(&mut self, mut state: serde_json::Value) -> Result<(), String> {
@@ -727,17 +735,26 @@ impl UsageTailer {
             return Ok(());
         }
         // Serialization of the bounded state runs off the runtime worker too.
-        let checkpoint = blocking_io(|| self.checkpoint());
+        let (checkpoint, edits) = blocking_io(|| {
+            let edits = if self.native.dirty || !self.checkpoint_initialized {
+                self.native.checkpoint_edits()
+            } else {
+                Default::default()
+            };
+            (self.checkpoint(), edits)
+        });
         self.commit_failed = true;
         self.usage
-            .commit_ingestion(checkpoint, &self.pending_events)
+            .commit_ingestion_with_edits(checkpoint, edits, &self.pending_events)
             .await
             .map_err(|e| e.to_string())?;
         self.pending_events.clear();
         self.cursors.checkpoint_committed();
         self.seen.checkpoint_committed();
         self.codex_counters_dirty = false;
-        self.native.dirty = false;
+        if self.native.dirty || !self.checkpoint_initialized {
+            self.native.checkpoint_committed();
+        }
         self.commit_failed = false;
         self.checkpoint_initialized = true;
         Ok(())
@@ -772,7 +789,10 @@ impl UsageTailer {
                 tracing::debug!("usage tailer: evicted {removed} cursor(s) of deleted transcripts");
                 // A deleted Grok `updates.jsonl` takes its per-turn
                 // baselines with it (other providers' keys never match).
-                self.native.forget_grok_files(&dead);
+                let grok_root = self.grok_sessions_root();
+                self.native.forget_grok_files(
+                    dead.iter().filter(|f| Path::new(f).starts_with(&grok_root)),
+                );
             }
         }
         if self.codex_meta.len() > codex.len() {
@@ -950,8 +970,14 @@ impl UsageTailer {
     async fn tail_claude_file(&mut self, file: &Path, size: u64) -> Result<bool, String> {
         let mut any = false;
         loop {
-            let Some((lines, new_offset, more)) =
-                self.read_new_lines(file, size, parse_claude_line).await?
+            let Some((lines, new_offset, more)) = self
+                .read_new_lines(
+                    file,
+                    size,
+                    parse_claude_line,
+                    Some(oversized::parse_claude_oversized),
+                )
+                .await?
             else {
                 return Ok(any);
             };
@@ -1086,8 +1112,9 @@ impl UsageTailer {
 
         let mut consumed = false;
         loop {
-            let Some((totals, new_offset, more)) =
-                self.read_new_lines(file, size, parse_codex_record).await?
+            let Some((totals, new_offset, more)) = self
+                .read_new_lines(file, size, parse_codex_record, None)
+                .await?
             else {
                 return Ok(());
             };
@@ -1163,6 +1190,7 @@ impl UsageTailer {
         file: &Path,
         size: u64,
         parse: impl Fn(&str) -> Option<T> + Send + 'static,
+        oversized: Option<OversizedParse<T>>,
     ) -> Result<Option<(Vec<(u64, T)>, u64, bool)>, String> {
         let mut cursor = self.cursors.get(file).unwrap_or(0);
         if cursor > size {
@@ -1175,7 +1203,7 @@ impl UsageTailer {
         self.stats.range_reads += 1;
         let path = file.to_path_buf();
         tokio::task::spawn_blocking(move || {
-            read_lines_window(&path, cursor, size, READ_WINDOW, parse)
+            read_lines_window(&path, cursor, size, READ_WINDOW, parse, oversized)
         })
         .await
         .map_err(|e| format!("join: {e}"))?
@@ -1330,20 +1358,57 @@ fn is_codex_rollout(root: &Path, p: &Path) -> bool {
             .is_some_and(|n| n.starts_with("rollout-"))
 }
 
+/// Hard ceiling on buffering a single transcript line in memory before
+/// falling back to bounded streaming skip-to-newline. Normal usage lines are
+/// a few KB; giant tool-result lines (e.g. screenshots or raw dumps) carry no
+/// token usage and must never balloon daemon RAM.
+const MAX_LINE_BYTES: u64 = READ_WINDOW;
+
+/// Streaming scan chunk size when skipping an oversized single line.
+const OVERSIZED_SCAN_CHUNK: usize = 64 * 1024;
+
+/// Streams a line longer than `MAX_LINE_BYTES` (the line's bytes only) into a
+/// `T`, so its fields are not lost to the oversized-line skip.
+type OversizedParse<T> = fn(&mut dyn std::io::Read) -> Option<T>;
+
 /// One bounded window of `file[cursor..size]`: complete lines only, parsed.
-/// A single line longer than the window widens the read to the next newline
-/// (or EOF), so a giant tool result can't wedge the cursor. Blocking.
+/// Widens up to `MAX_LINE_BYTES` when a line exceeds `window`; a single line
+/// longer than `MAX_LINE_BYTES` drops its buffer and streams forward in fixed
+/// 64 KiB chunks to the next newline (advancing only once complete). Blocking.
 #[allow(clippy::type_complexity)]
 fn read_lines_window<T>(
     path: &Path,
     cursor: u64,
     size: u64,
-    mut window: u64,
+    window: u64,
     parse: impl Fn(&str) -> Option<T>,
+    oversized: Option<OversizedParse<T>>,
+) -> Result<Option<(Vec<(u64, T)>, u64, bool)>, String> {
+    read_lines_window_with_cap(
+        path,
+        cursor,
+        size,
+        window,
+        MAX_LINE_BYTES.max(window),
+        parse,
+        oversized,
+    )
+}
+
+#[allow(clippy::type_complexity)]
+fn read_lines_window_with_cap<T>(
+    path: &Path,
+    cursor: u64,
+    size: u64,
+    mut window: u64,
+    max_line: u64,
+    parse: impl Fn(&str) -> Option<T>,
+    oversized: Option<OversizedParse<T>>,
 ) -> Result<Option<(Vec<(u64, T)>, u64, bool)>, String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
     f.seek(SeekFrom::Start(cursor)).map_err(|e| e.to_string())?;
+    let cap = max_line.max(window).max(1);
     let mut buf: Vec<u8> = Vec::new();
     let (last_nl, end) = loop {
         let end = size.min(cursor.saturating_add(window));
@@ -1357,7 +1422,44 @@ fn read_lines_window<T>(
         if end >= size {
             return Ok(None); // no complete line yet
         }
-        window = window.saturating_mul(2);
+        if window >= cap {
+            // Single line exceeds `cap`: drop the large buffer immediately and
+            // stream forward in bounded chunks until the terminating newline.
+            drop(buf);
+            let mut pos = end;
+            let mut chunk = vec![0u8; OVERSIZED_SCAN_CHUNK];
+            while pos < size {
+                let to_read = ((size - pos) as usize).min(chunk.len());
+                f.read_exact(&mut chunk[..to_read])
+                    .map_err(|e| e.to_string())?;
+                if let Some(rel) = chunk[..to_read].iter().position(|&b| b == b'\n') {
+                    let consumed = pos + rel as u64 + 1;
+                    let more = consumed < size;
+                    // The line is complete: stream-parse just the usage fields
+                    // (bounded memory) instead of dropping the response.
+                    let parsed = oversized.and_then(|p| {
+                        let mut f = std::fs::File::open(path).ok()?;
+                        f.seek(SeekFrom::Start(cursor)).ok()?;
+                        let mut r = std::io::BufReader::with_capacity(
+                            OVERSIZED_SCAN_CHUNK,
+                            f.take(consumed - cursor),
+                        );
+                        p(&mut r)
+                    });
+                    tracing::debug!(
+                        path = %path.display(),
+                        bytes = consumed - cursor,
+                        parsed = parsed.is_some(),
+                        "usage tailer: oversized transcript line"
+                    );
+                    let lines = parsed.map(|t| vec![(cursor, t)]).unwrap_or_default();
+                    return Ok(Some((lines, consumed, more)));
+                }
+                pos += to_read as u64;
+            }
+            return Ok(None); // oversized line still incomplete (no newline yet)
+        }
+        window = window.saturating_mul(2).min(cap);
     };
     buf.truncate(last_nl + 1);
     let consumed = cursor + buf.len() as u64;
@@ -1844,19 +1946,92 @@ mod tests {
         let size = std::fs::metadata(&f).unwrap().len();
         let parse = |l: &str| Some(l.trim_end().len());
         // Window 4: "a\nbb" → only "a\n" is complete; more remains.
-        let (lines, off, more) = read_lines_window(&f, 0, size, 4, parse).unwrap().unwrap();
+        let (lines, off, more) = read_lines_window(&f, 0, size, 4, parse, None)
+            .unwrap()
+            .unwrap();
         assert_eq!((lines, off, more), (vec![(0, 1)], 2, true));
         // From 2 the window holds "bb\n" then the giant line forces widening.
-        let (lines, off, more) = read_lines_window(&f, off, size, 4, parse).unwrap().unwrap();
+        let (lines, off, more) = read_lines_window(&f, off, size, 4, parse, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(lines, vec![(2, 2)]);
-        let (lines, off2, _) = read_lines_window(&f, off, size, 4, parse).unwrap().unwrap();
+        let (lines, off2, _) = read_lines_window(&f, off, size, 4, parse, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(lines, vec![(5, 50)]);
         assert_eq!(off2, 56);
         assert!(more);
         // Only a partial trailing line left → nothing to consume.
-        assert!(read_lines_window(&f, off2, size, 4, parse)
+        assert!(read_lines_window(&f, off2, size, 4, parse, None)
             .unwrap()
             .is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn read_lines_window_skips_oversized_line_with_bounded_memory() {
+        let root = tmp_root("oversized");
+        let f = root.join("t.jsonl");
+        let oversized = "z".repeat(120);
+        // Incomplete oversized line (no newline yet): must NOT advance cursor.
+        std::fs::write(&f, &oversized).unwrap();
+        let size_partial = std::fs::metadata(&f).unwrap().len();
+        let parse = |l: &str| Some(l.trim_end().to_string());
+        assert!(
+            read_lines_window_with_cap(&f, 0, size_partial, 8, 16, parse, None)
+                .unwrap()
+                .is_none(),
+            "incomplete oversized line must wait for terminating newline"
+        );
+
+        // Once complete with a trailing normal line: skips oversized line and
+        // yields the next normal line on the following step.
+        std::fs::write(&f, format!("{oversized}\nok\n")).unwrap();
+        let size_full = std::fs::metadata(&f).unwrap().len();
+        let (lines, off, more) = read_lines_window_with_cap(&f, 0, size_full, 8, 16, parse, None)
+            .unwrap()
+            .unwrap();
+        assert!(lines.is_empty(), "oversized line skipped without parsing");
+        assert_eq!(off, 121);
+        assert!(more);
+        let (lines2, off2, more2) =
+            read_lines_window_with_cap(&f, off, size_full, 8, 16, parse, None)
+                .unwrap()
+                .unwrap();
+        assert_eq!(lines2, vec![(121, "ok".to_string())]);
+        assert_eq!(off2, size_full);
+        assert!(!more2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn oversized_claude_line_keeps_its_final_usage() {
+        let root = tmp_root("oversized-claude");
+        let f = root.join("t.jsonl");
+        let big = "y".repeat(4096);
+        let line = format!(
+            r#"{{"type":"assistant","requestId":"r","message":{{"id":"m","content":"{big}","stop_reason":"end_turn","usage":{{"output_tokens":42}}}}}}"#
+        );
+        std::fs::write(&f, format!("{line}\n")).unwrap();
+        let size = std::fs::metadata(&f).unwrap().len();
+        // Cap far below the line length: the streaming path must run.
+        let (lines, off, more) = read_lines_window_with_cap(
+            &f,
+            0,
+            size,
+            8,
+            16,
+            parse_claude_line,
+            Some(oversized::parse_claude_oversized),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(off, size);
+        assert!(!more);
+        assert_eq!(lines.len(), 1, "oversized response must not be dropped");
+        assert_eq!(lines[0].0, 0);
+        assert_eq!(lines[0].1.usage.output, 42);
+        assert!(lines[0].1.complete);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2515,6 +2690,88 @@ mod accounting_tests {
     }
 
     #[tokio::test]
+    async fn default_claude_session_created_during_downtime_backfills_on_restart() {
+        let root =
+            std::env::temp_dir().join(format!("otto-downtime-claude-{}", otto_core::new_id()));
+        let home = root.join("home");
+        let projects = home.join(".claude/projects/repo");
+        std::fs::create_dir_all(&projects).unwrap();
+        let legacy = projects.join("pre-existing.jsonl");
+        let legacy_body = serde_json::json!({
+            "type": "assistant",
+            "timestamp": "2026-07-01T10:00:00Z",
+            "message": {
+                "id": "resp-legacy",
+                "model": "claude-sonnet-4",
+                "stop_reason": "end_turn",
+                "usage": { "input_tokens": 50, "output_tokens": 10 }
+            }
+        })
+        .to_string()
+            + "\n";
+        std::fs::write(&legacy, &legacy_body).unwrap();
+
+        let pool = otto_state::open(&root.join("state.db")).await.unwrap();
+        let usage = UsageEngine::start(
+            crate::UsageConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            root.join("usage"),
+        )
+        .await;
+
+        // Initial boot: seeds pre-existing default-root transcript to EOF.
+        let mut tailer =
+            UsageTailer::new(usage.clone(), pool.clone(), root.join("data"), home.clone());
+        tailer.seed_existing_files().await;
+        tailer.persist().await.unwrap();
+
+        // While Otto is closed, a brand-new Claude session runs under the
+        // default root.
+        let downtime_file = projects.join("during-downtime.jsonl");
+        let downtime_body = serde_json::json!({
+            "type": "assistant",
+            "timestamp": "2026-08-15T14:30:00Z",
+            "message": {
+                "id": "resp-downtime",
+                "model": "claude-sonnet-4",
+                "stop_reason": "end_turn",
+                "usage": { "input_tokens": 250, "output_tokens": 40 }
+            }
+        })
+        .to_string()
+            + "\n";
+        std::fs::write(&downtime_file, &downtime_body).unwrap();
+
+        // Ordinary restart: restores checkpoint, then seeds newly discovered
+        // default-root transcript at byte 0 so downtime usage is preserved.
+        let mut restarted = UsageTailer::new(usage.clone(), pool.clone(), root.join("data"), home);
+        restarted
+            .restore_checkpoint(usage.ingestion_checkpoint().await.unwrap().unwrap())
+            .unwrap();
+        restarted.seed_existing_files().await;
+        assert_eq!(restarted.cursors.get(&downtime_file), Some(0));
+        let (files, _) = restarted.list_files().await;
+        restarted.tail_listed(&files, &[]).await;
+        assert_eq!(
+            restarted.pending_events.len(),
+            1,
+            "new Claude session created while Otto was closed must backfill"
+        );
+        assert_eq!(restarted.pending_events[0].input_tokens, 250);
+        assert_eq!(restarted.pending_events[0].output_tokens, 40);
+        assert_eq!(
+            restarted.pending_events[0].ts.as_deref(),
+            Some("2026-08-15T14:30:00Z")
+        );
+
+        usage.shutdown().await;
+        pool.close().await;
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
+    #[tokio::test]
     async fn codex_exact_identity_timestamp_model_and_restart_delta() {
         let root = std::env::temp_dir().join(format!("otto-accounting-{}", otto_core::new_id()));
         std::fs::create_dir_all(&root).unwrap();
@@ -2635,6 +2892,25 @@ mod accounting_tests {
         }
     }
 
+    #[tokio::test]
+    async fn native_zero_usage_still_commits_the_new_baseline() {
+        let (root, pool, usage, mut tailer) = owner_fixture("native-zero").await;
+        tailer.persist().await.unwrap();
+        let zero = crate::ParsedUsage::default();
+        assert!(tailer
+            .native
+            .delta(usage.ingestion().await.unwrap(), "grok:zero", &zero, None)
+            .await
+            .unwrap()
+            .is_none());
+        tailer.persist().await.unwrap();
+        let stored = usage.ingestion_checkpoint().await.unwrap().unwrap();
+        assert!(stored["native"]["totals"]["grok:zero"].is_object());
+        usage.shutdown().await;
+        pool.close().await;
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
     /// A pass that changed only Claude/Codex state must not rebuild the
     /// native baselines (~95% of a real journal): the stored native rows stay
     /// as they were. Before, every commit serialized, cloned and flattened
@@ -2645,16 +2921,16 @@ mod accounting_tests {
         tailer.persist().await.unwrap();
         assert!(tailer
             .native
-            .delta("grok:k", &native_usage(5), None)
+            .delta(
+                usage.ingestion().await.unwrap(),
+                "grok:k",
+                &native_usage(5),
+                None
+            )
+            .await
+            .unwrap()
             .is_some());
         tailer.persist().await.unwrap();
-        // An unflagged in-memory change: a pass that commits only a cursor
-        // must not carry it (proof that `native` was left out).
-        assert!(tailer
-            .native
-            .delta("grok:k", &native_usage(9), None)
-            .is_some());
-        tailer.native.dirty = false;
         tailer.cursors.set(Path::new("/elsewhere.jsonl"), 7);
         tailer.persist().await.unwrap();
         let stored = usage.ingestion_checkpoint().await.unwrap().unwrap();
@@ -2674,7 +2950,14 @@ mod accounting_tests {
         assert!(!tailer.native.dirty);
         let (delta, _) = tailer
             .native
-            .delta("grok:turn", &native_usage(40), None)
+            .delta(
+                usage.ingestion().await.unwrap(),
+                "grok:turn",
+                &native_usage(40),
+                None,
+            )
+            .await
+            .unwrap()
             .unwrap();
         tailer.pending_events.push(UsageEvent {
             provider: "grok".into(),
@@ -2689,12 +2972,19 @@ mod accounting_tests {
             root.join("home"),
         );
         restarted
-            .restore_checkpoint(usage.ingestion_checkpoint().await.unwrap().unwrap())
+            .restore_checkpoint(restarted.read_tailer_checkpoint().await.unwrap().unwrap())
             .unwrap();
         assert!(
             restarted
                 .native
-                .delta("grok:turn", &native_usage(40), None)
+                .delta(
+                    usage.ingestion().await.unwrap(),
+                    "grok:turn",
+                    &native_usage(40),
+                    None
+                )
+                .await
+                .unwrap()
                 .is_none(),
             "the same record must not be billed twice"
         );

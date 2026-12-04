@@ -8,12 +8,13 @@
   import LoadState from '../../../lib/components/LoadState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { copyWithToast } from '../../../lib/clipboard';
-  import { jenkinsApi } from '../../../lib/api/jenkins';
+  import { isAbortError } from '../../../lib/api/client';
   import { loadErrorText } from '../../../lib/loadError';
   import { openExternal } from '../../../lib/external';
   import type { JenkinsStage } from '../../../lib/api/types';
   import { acquireFeed, releaseFeed, type BuildFeed } from './buildFeed.svelte';
-  import { logRows, stageStatus, stripAnsi } from './jenkinsModel';
+  import { jenkinsExtApi } from './jenkinsExtApi';
+  import { appendLog, emptyLog, logRows, stageStatus, stripAnsi, type LogBuf } from './jenkinsModel';
 
   interface Props {
     controller: string;
@@ -41,30 +42,60 @@
     };
   });
 
-  let stageText = $state<string[]>([]);
-  let stageDropped = $state(0);
+  let stageBuf: LogBuf = emptyLog();
+  let stageVersion = $state(0);
+  let stageOffset = 0;
+  let stageTruncated = $state(false);
   let stageLoading = $state(false);
   let stageError = $state('');
+  let stageAbort: AbortController | null = null;
   let seq = 0;
-  async function loadStage(s: JenkinsStage): Promise<void> {
+
+  function resetStageBuf(): void {
+    stageBuf = emptyLog();
+    stageOffset = 0;
+    stageTruncated = false;
+    stageError = '';
+    stageVersion++;
+  }
+
+  async function loadStage(s: JenkinsStage, reset = false): Promise<void> {
+    stageAbort?.abort();
+    const ac = new AbortController();
+    stageAbort = ac;
     const my = ++seq;
-    stageLoading = stageText.length === 0;
+    const startOffset = reset ? 0 : stageOffset;
+    stageLoading = stageBuf.lines.length === 0 && !stageBuf.partial;
     try {
-      const r = await jenkinsApi.stageLog(controller, job, number, s.id);
-      if (my !== seq) return;
-      // Strip ANSI once on load instead of per render frame.
-      stageText = r.text ? r.text.replace(/\n$/, '').split('\n').map(stripAnsi) : [];
-      stageDropped = r.dropped_lines;
+      const r = await jenkinsExtApi.stageLog(controller, job, number, s.id, startOffset > 0 ? startOffset : undefined, ac.signal);
+      if (my !== seq || ac.signal.aborted) return;
+      if (r.incremental && startOffset > 0) {
+        if (r.dropped_lines > 0) stageBuf.dropped += r.dropped_lines;
+        if (r.omitted_bytes && r.omitted_bytes > 0) stageBuf.omittedBytes += r.omitted_bytes;
+        if (r.text.length > 0) appendLog(stageBuf, stripAnsi(r.text));
+      } else {
+        stageBuf = emptyLog();
+        if (r.dropped_lines > 0) stageBuf.dropped = r.dropped_lines;
+        if (r.omitted_bytes && r.omitted_bytes > 0) stageBuf.omittedBytes = r.omitted_bytes;
+        if (r.text.length > 0) appendLog(stageBuf, stripAnsi(r.text));
+      }
+      if (r.next_offset !== undefined) stageOffset = r.next_offset;
+      if (r.truncated) stageTruncated = true;
       stageError = '';
+      stageVersion++;
     } catch (e) {
-      if (my === seq) stageError = loadErrorText(e);
+      if (my === seq && !ac.signal.aborted && !isAbortError(e)) stageError = loadErrorText(e);
     } finally {
       if (my === seq) stageLoading = false;
     }
   }
+  $effect(() => () => {
+    stageAbort?.abort();
+    stageAbort = null;
+  });
   // (Re)read the stage's log when the stage changes, and on each tick of the
   // build while that stage still runs; untracked: loadStage reads and writes
-  // stageText.
+  // stageBuf.
   // (and once more on the tick it ends, for its last lines)
   let shownStage = '';
   let wasLive = false;
@@ -74,28 +105,33 @@
     untrack(() => {
       const changed = s?.id !== shownStage;
       const live = !!s && !!stageStatus(s.status).live;
-      if (changed) stageText = [];
+      if (changed) {
+        stageAbort?.abort();
+        resetStageBuf();
+      }
       shownStage = s?.id ?? '';
-      if (s && (changed || live || wasLive)) void loadStage(s);
+      if (s && (changed || live || wasLive)) void loadStage(s, changed);
       wasLive = live;
     });
   });
 
-  const rows = $derived(stage ? stageText : feed ? (void feed.version, logRows(feed.buf)) : []);
+  const rows = $derived(stage ? (void stageVersion, logRows(stageBuf)) : feed ? (void feed.version, logRows(feed.buf)) : []);
   let search = $state('');
   const searchLower = $derived(search.trim().toLowerCase());
   const shownRows = $derived(searchLower ? rows.filter((l) => l.toLowerCase().includes(searchLower)) : rows);
-  const dropped = $derived(stage ? stageDropped : (feed ? (void feed.version, feed.buf.dropped) : 0));
-  const headCut = $derived(!stage && !!feed?.truncated);
+  const dropped = $derived(stage ? (void stageVersion, stageBuf.dropped) : (feed ? (void feed.version, feed.buf.dropped) : 0));
+  const omittedBytes = $derived(stage ? (void stageVersion, stageBuf.omittedBytes) : (feed ? (void feed.version, feed.buf.omittedBytes) : 0));
+  const headCut = $derived(stage ? stageTruncated : !!feed?.truncated);
   const loading = $derived(stage ? stageLoading : !feed?.loaded);
   const error = $derived(stage ? stageError : (feed?.error ?? ''));
+  const listVersion = $derived(stage ? stageVersion : (feed?.version ?? 0));
 
   // Follow the end while the reader is at the bottom.
   let follow = $state(true);
   let scrollVersion = $state(0);
   $effect(() => {
     void shownRows.length;
-    void feed?.version;
+    void listVersion;
     if (follow) untrack(() => scrollVersion++);
   });
   function jumpToBottom(): void {
@@ -121,7 +157,7 @@
   }
   $effect(() => {
     void shownRows.length;
-    void feed?.version;
+    void listVersion;
     const el = scroller?.querySelector('.vlist');
     if (el) untrack(() => edges(el));
   });
@@ -143,9 +179,16 @@
       <button type="button" class="icon-btn" onclick={() => void copyWithToast(shownRows.join('\n'), 'build log')} aria-label="Copy build log" title="Copy log" disabled={!shownRows.length}><Icon name="copy" size={13} /></button>
     </div>
   {/if}
-  {#if dropped > 0 || headCut}
+  {#if dropped > 0 || headCut || omittedBytes > 0}
     <p class="kept" data-testid="jk-log-kept">
-      {headCut ? 'Earlier lines are not kept here.' : `${dropped.toLocaleString()} earlier lines are not kept here.`}
+      {#if dropped > 0}
+        {dropped.toLocaleString()} earlier lines are not kept here.
+      {:else if headCut}
+        Earlier lines are not kept here.
+      {/if}
+      {#if omittedBytes > 0}
+        Some oversized lines were truncated ({omittedBytes.toLocaleString()} bytes omitted).
+      {/if}
       <button type="button" class="btn link small" onclick={() => void openExternal(consoleUrl)}>Open the full log in Jenkins</button>
     </p>
   {/if}
@@ -168,7 +211,7 @@
         items={shownRows}
         estimateHeight={LINE_H}
         class="lines"
-        version={feed?.version ?? 0}
+        version={listVersion}
         scrollIndex={shownRows.length - 1}
         {scrollVersion}
         findText={(l) => l}

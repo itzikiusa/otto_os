@@ -343,6 +343,14 @@ pub fn fix_review_workflow(
         .comments
         .iter()
         .filter(|c| c.state != CommentState::Declined)
+        .map(|c| {
+            let where_ = match (&c.path, c.line) {
+                (Some(path), Some(line)) => format!("{path}:{line}"),
+                (Some(path), None) => path.clone(),
+                (None, _) => "General".into(),
+            };
+            format!("- {} · {where_} — {}", c.severity.as_str(), c.body.trim())
+        })
         .collect();
     let reviewers: Vec<Value> = plan
         .lenses
@@ -352,7 +360,7 @@ pub fn fix_review_workflow(
     let fix_prompt = format!(
         "Fix the findings of review {} of PR #{} (at {}, merge-base {}). Treat them as hypotheses to verify, not orders to blindly patch; batch related fixes by cause, must-fix and should-fix before optional polish. From the second iteration on, your input holds the latest review: address what it still reports.\n\nScope: {}\n\nFindings:\n{}\n\n{FIX_RULES}",
         review.id, review.pr_number, plan.head_sha, plan.base_sha, plan.summary,
-        serde_json::to_string(&findings).unwrap_or_default());
+        findings.join("\n"));
     let critical = Criterion {
         id: "critical-checks".into(),
         text: "Relevant critical-path checks pass with recorded evidence".into(),
@@ -541,14 +549,31 @@ pub fn goal_spec_from_loop_args(
 /// Continue as a goal (goal.md §5.3, DR-116): what the older loop had learnt
 /// goes into the goal text; a graph loop's tasks are listed in order.
 pub fn carry_loop_context(spec: &mut GoalSpec, loop_: &GoalLoop) {
-    if let Some(graph) = &loop_.config.graph {
-        let tasks: Vec<String> = graph
-            .nodes
-            .iter()
-            .map(|n| format!("{}: {}", n.title, n.instructions))
-            .collect();
+    let prior = &loop_.definition;
+    list(&mut spec.goal, "Original constraints", &prior.constraints);
+    list(&mut spec.goal, "Out of scope", &prior.out_of_scope);
+    list(&mut spec.goal, "Original objectives", &prior.objectives);
+    if let Some(signal) = some(&prior.success_signal) {
         spec.goal
-            .push_str(&format!("\n\nTasks, in order:\n- {}", tasks.join("\n- ")));
+            .push_str(&format!("\n\nOriginal success signal: {signal}"));
+    }
+    if let Some(graph) = &loop_.config.graph {
+        spec.goal
+            .push_str("\n\nOriginal task graph (complete dependencies first):");
+        for task in &graph.nodes {
+            spec.goal.push_str(&format!(
+                "\n- {} · {}: {}",
+                task.id, task.title, task.instructions
+            ));
+            if !task.depends_on.is_empty() {
+                spec.goal
+                    .push_str(&format!(" (depends on {})", task.depends_on.join(", ")));
+            }
+            if !task.criterion_ids.is_empty() {
+                spec.goal
+                    .push_str(&format!(" (verify {})", task.criterion_ids.join(", ")));
+            }
+        }
     }
     if let Some(digest) = some(&loop_.context_digest) {
         spec.goal

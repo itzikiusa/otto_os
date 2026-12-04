@@ -265,15 +265,30 @@ async fn list_scenes_global(
     State(ctx): State<Arc<dyn CanvasAssistCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Response> {
+    let workspaces = ctx.canvas_repo().scene_workspaces().await?;
+    let mut checks = tokio::task::JoinSet::new();
+    for ws in workspaces {
+        let ctx = Arc::clone(&ctx);
+        let user = user.clone();
+        checks.spawn(async move {
+            if ctx
+                .roles()
+                .check(&user, &ws, WorkspaceRole::Viewer)
+                .await
+                .is_ok()
+            {
+                Some(ws)
+            } else {
+                None
+            }
+        });
+    }
     let mut visible = Vec::new();
-    for ws in ctx.canvas_repo().scene_workspaces().await? {
-        if ctx
-            .roles()
-            .check(&user, &ws, WorkspaceRole::Viewer)
-            .await
-            .is_ok()
-        {
-            visible.push(ws);
+    while let Some(res) = checks.join_next().await {
+        match res {
+            Ok(Some(ws)) => visible.push(ws),
+            Ok(None) => {}
+            Err(e) => return Err(Error::Internal(format!("workspace role check: {e}")).into()),
         }
     }
     let scenes = ctx.canvas_repo().list_for_workspaces(&visible).await?;

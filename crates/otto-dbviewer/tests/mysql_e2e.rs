@@ -1021,6 +1021,42 @@ async fn mysql_streaming_export_preserves_empty_schema_and_native_values() {
     assert!(error.to_string().contains("one row-returning statement"));
 }
 
+/// Streaming exports must carry a 2 MiB cell whole (the interactive grid clips
+/// at `MAX_CELL_CHARS`; an export that did the same reported success on
+/// truncated data).
+#[tokio::test]
+#[ignore = "requires an isolated SQL fixture (OTTO_DBV_E2E)"]
+async fn mysql_streaming_export_does_not_truncate_2_mib_cells() {
+    if std::env::var("OTTO_DBV_E2E").is_err() {
+        return;
+    }
+    use otto_dbviewer::export::ExportFormat;
+    let driver = MysqlDriver::default();
+    let buffer = ExportBuffer::default();
+    driver
+        .export_to_writer(
+            &cfg(),
+            "SELECT REPEAT('a', 2097152) AS big_text, REPEAT(UNHEX('AB'), 2097152) AS big_blob",
+            None,
+            ExportFormat::CsvWithNames,
+            None,
+            otto_dbviewer::export::ExportWriter::Direct(Box::new(buffer.clone())),
+        )
+        .await
+        .unwrap();
+    let out = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    let body = out.lines().nth(1).expect("CSV data row");
+    let (text, blob) = body.split_once(',').expect("two CSV columns");
+    assert_eq!(text, "a".repeat(2_097_152));
+    use base64::Engine as _;
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(blob)
+            .unwrap(),
+        vec![0xab; 2_097_152],
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires an isolated SQL fixture (OTTO_DBV_E2E)"]
 async fn mysql_batch_transaction_rolls_back_and_session_variables_do_not_leak() {

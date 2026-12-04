@@ -1,5 +1,5 @@
 // Pure diff-row & review-note indexing helpers for ThreadChangesTab.svelte.
-import type { DiffLine } from '../../lib/api/types';
+import type { DiffLine, Hunk } from '../../lib/api/types';
 import type { ReviewNote } from './runtime/reviewNotes';
 
 export interface SplitRow {
@@ -43,6 +43,30 @@ export function buildSplitRows(lines: DiffLine[]): SplitRow[] {
     }
   }
   return out;
+}
+
+export interface ShownHunk {
+  hunk: Hunk;
+  hIdx: number;
+  /** A prefix of `hunk.lines` (indexes match the full hunk). */
+  lines: DiffLine[];
+  split: SplitRow[] | null;
+}
+
+/** The first `budget` diff lines across `hunks` (a long file renders and
+ *  highlights a bounded prefix; "Show more" raises the budget). */
+export function windowHunks(hunks: readonly Hunk[], budget: number, split: boolean): { shown: ShownHunk[]; hidden: number } {
+  const shown: ShownHunk[] = [];
+  let left = budget;
+  let hidden = 0;
+  hunks.forEach((hunk, hIdx) => {
+    if (left <= 0) { hidden += hunk.lines.length; return; }
+    const lines = hunk.lines.length > left ? hunk.lines.slice(0, left) : hunk.lines;
+    hidden += hunk.lines.length - lines.length;
+    left -= lines.length;
+    shown.push({ hunk, hIdx, lines, split: split ? buildSplitRows(lines) : null });
+  });
+  return { shown, hidden };
 }
 
 /** O(1) lookup index mirroring `endsAt(note, line)` so diff rows don't filter per line. */

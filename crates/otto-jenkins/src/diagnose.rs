@@ -172,6 +172,57 @@ fn redacted(mut ctx: DiagnoseContext) -> DiagnoseContext {
     ctx
 }
 
+/// Most continuation calls Diagnose spends hunting failures past the first
+/// call's suite-page budget (each call is itself bounded by page + deadline caps).
+const DIAGNOSE_TEST_ROUNDS: usize = 6;
+
+/// The JUnit summary with up to [`DIAGNOSE_TESTS`] failing cases. The first
+/// call scans a bounded number of suite pages; when it ends without enough
+/// failures and reports a continuation, keep paging from there so failures
+/// beyond the first pages are not silently missed.
+async fn failing_tests(
+    c: &JenkinsClient,
+    job: &str,
+    number: u64,
+) -> crate::client::JResult<Option<builds::TestSummary>> {
+    let Some(mut sum) = builds::test_failures_page(
+        c,
+        job,
+        number,
+        0,
+        DIAGNOSE_TESTS,
+        builds::TEST_DISCOVERY_DEADLINE,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    for _ in 0..DIAGNOSE_TEST_ROUNDS {
+        let Some(offset) = sum.next_suite_offset else {
+            break;
+        };
+        if sum.failures.len() >= DIAGNOSE_TESTS {
+            break;
+        }
+        let Some(more) = builds::test_failures_page(
+            c,
+            job,
+            number,
+            offset,
+            DIAGNOSE_TESTS - sum.failures.len(),
+            builds::TEST_DISCOVERY_DEADLINE,
+        )
+        .await?
+        else {
+            break;
+        };
+        sum.failures.extend(more.failures);
+        sum.next_suite_offset = more.next_suite_offset;
+        sum.truncated = more.truncated;
+    }
+    Ok(Some(sum))
+}
+
 pub async fn diagnose_context(
     c: &JenkinsClient,
     job: &str,
@@ -180,7 +231,7 @@ pub async fn diagnose_context(
     let (detail_and_remotes, stages, tests) = tokio::join!(
         builds::build_detail_with_remotes(c, job, number),
         builds::stages(c, job, number),
-        builds::test_summary(c, job, number),
+        failing_tests(c, job, number),
     );
     let ((detail, raw_remotes), stages, tests) = (detail_and_remotes?, stages?, tests?);
     let remotes: Vec<String> = raw_remotes.iter().map(|u| without_userinfo(u)).collect();
@@ -333,5 +384,65 @@ mod tests {
         assert_eq!(tail_bytes(text, 100), text);
         assert_eq!(tail_bytes(text, 7), "cccc\n");
         assert_eq!(tail_bytes("é\nb\n", 3), "b\n");
+    }
+
+    /// 700 suites, the only failure in suite 520 (past the first call's 10-page
+    /// budget): Diagnose must follow the continuation instead of reporting none.
+    #[tokio::test]
+    async fn failing_tests_follow_the_continuation_past_the_first_pages() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = req.lines().next().unwrap_or("").to_string();
+                    let body = if line.contains("tree=failCount") {
+                        r#"{"passCount":699,"failCount":1,"skipCount":0}"#.to_string()
+                    } else {
+                        let after = line
+                            .split(['{'])
+                            .nth(1)
+                            .or_else(|| line.split("%7B").nth(1));
+                        let start: usize = after
+                            .and_then(|r| r.split([',', '%']).next())
+                            .and_then(|d| d.parse().ok())
+                            .unwrap_or(0);
+                        let suites: Vec<Value> = (start..(start + 50).min(700))
+                            .map(|i| {
+                                let status = if i == 520 { "FAILED" } else { "PASSED" };
+                                serde_json::json!({"cases":[{"className":format!("S{i}"),"name":"t","status":status,"errorDetails":"boom"}]})
+                            })
+                            .collect();
+                        serde_json::json!({ "suites": suites }).to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let c = JenkinsClient::new(&crate::client::Target {
+            url: format!("http://127.0.0.1:{port}/"),
+            username: "u".into(),
+            token: "t".into(),
+            allow_private: true,
+        })
+        .unwrap();
+        let first = builds::test_summary(&c, "app", 3).await.unwrap().unwrap();
+        assert!(
+            first.failures.is_empty(),
+            "first call stops at its page budget"
+        );
+        assert_eq!(first.next_suite_offset, Some(500));
+        let sum = failing_tests(&c, "app", 3).await.unwrap().unwrap();
+        assert_eq!(sum.failures.len(), 1);
+        assert_eq!(sum.failures[0].class_name, "S520");
+        srv.abort();
     }
 }

@@ -253,10 +253,15 @@ function plain(line: string): string {
     .trim();
 }
 
-/** A short snippet of the body line holding `q` (centred on the hit). */
-function snippet(body: string, q: string): string | undefined {
-  const line = body.split('\n').find((l) => l.toLowerCase().includes(q));
-  if (!line) return undefined;
+/** A short snippet of the body line holding `q` (centred on the hit), without
+ *  splitting the entire document into an array of lines. */
+function snippet(body: string, bodyLower: string, q: string): string | undefined {
+  const atLower = bodyLower.indexOf(q);
+  if (atLower < 0) return undefined;
+  const lineStart = body.lastIndexOf('\n', atLower) + 1;
+  const rawEnd = body.indexOf('\n', atLower);
+  const lineEnd = rawEnd < 0 ? body.length : rawEnd;
+  const line = body.slice(lineStart, lineEnd);
   const text = plain(line);
   const at = text.toLowerCase().indexOf(q);
   if (text.length <= 90 || at < 0) return text.slice(0, 90) + (text.length > 90 ? '…' : '');
@@ -264,15 +269,36 @@ function snippet(body: string, q: string): string | undefined {
   return (start > 0 ? '…' : '') + text.slice(start, start + 90).trim() + (start + 90 < text.length ? '…' : '');
 }
 
+function countOccurrencesCapped(haystack: string, needle: string, cap: number): number {
+  if (!needle) return 0;
+  let count = 0;
+  let idx = 0;
+  while (count < cap) {
+    const found = haystack.indexOf(needle, idx);
+    if (found < 0) break;
+    count++;
+    idx = found + needle.length;
+  }
+  return count;
+}
+
 /** Score one guide for a lower-cased, trimmed query (0 = no match). */
 function scoreOne(s: GuideSection, q: string, qNoSpace: string, isKeys: boolean, normKeys: string, words: string[]): SearchHit | null {
   const ix = indexOf(s);
   const title = ix.titleLower;
   const id = ix.idSpaced;
-  // Title / id.
-  let best: SearchHit | null = null;
-  const take = (score: number, match?: SearchHit['match']) => {
-    if (!best || score > best.score) best = { section: s, score, match };
+  let bestScore = 0;
+  let bestKind: MatchKind | null = null;
+  let shortcutText: string | undefined;
+  let snippetQuery: string | undefined;
+
+  const take = (score: number, kind?: MatchKind, text?: string) => {
+    if (score > bestScore) {
+      bestScore = score;
+      bestKind = kind ?? null;
+      shortcutText = kind === 'shortcut' ? text : undefined;
+      snippetQuery = kind === 'body' ? text : undefined;
+    }
   };
   if (title === q || id === q) take(100);
   else if (title.startsWith(q) || id.startsWith(q)) take(85);
@@ -282,23 +308,25 @@ function scoreOne(s: GuideSection, q: string, qNoSpace: string, isKeys: boolean,
   if (isKeys) {
     const exact = ix.shortcuts.find((k) => k.norm === normKeys)?.raw;
     const part = exact ?? ix.shortcuts.find((k) => k.norm.includes(normKeys))?.raw;
-    if (exact) take(90, { kind: 'shortcut', text: exact });
-    else if (part) take(55, { kind: 'shortcut', text: part });
+    if (exact) take(90, 'shortcut', exact);
+    else if (part) take(55, 'shortcut', part);
   }
-  if (ix.summaryLower.includes(q)) take(45, { kind: 'summary', text: s.summary });
+  if (bestScore < 45 && ix.summaryLower.includes(q)) take(45, 'summary');
+  if (bestScore < 30 && q.length >= 3 && subsequence(qNoSpace, ix.titleNoSpace)) take(30);
   const body = ix.bodyLower;
-  if (body.includes(q)) {
-    // More mentions rank a little higher (capped), never above a summary hit.
-    const count = Math.min(body.split(q).length - 1, 10);
-    take(20 + count, { kind: 'body', text: snippet(s.body, q) ?? s.summary });
+  if (bestScore < 30 && body.includes(q)) {
+    const count = countOccurrencesCapped(body, q, 10);
+    take(20 + count, 'body', q);
   }
   // Every word somewhere (multi-word queries: "resume session").
-  if (words.length > 1) {
-    if (words.every((w) => ix.haystack.includes(w))) take(12, { kind: 'body', text: snippet(s.body, words[0]) ?? s.summary });
+  if (bestScore < 12 && words.length > 1) {
+    if (words.every((w) => ix.haystack.includes(w))) take(12, 'body', words[0]);
   }
-  // Fuzzy title (typos of omission: "mssn ctrl").
-  if (q.length >= 3 && subsequence(qNoSpace, ix.titleNoSpace)) take(30);
-  return best;
+  if (bestScore === 0) return null;
+  if (!bestKind) return { section: s, score: bestScore };
+  if (bestKind === 'shortcut') return { section: s, score: bestScore, match: { kind: 'shortcut', text: shortcutText! } };
+  if (bestKind === 'summary') return { section: s, score: bestScore, match: { kind: 'summary', text: s.summary } };
+  return { section: s, score: bestScore, match: { kind: 'body', text: snippet(s.body, body, snippetQuery!) ?? s.summary } };
 }
 
 /**

@@ -209,7 +209,15 @@ impl RingBuffer {
         let slices: Vec<&[u8]> = (0..self.chunks.len())
             .map(|idx| self.chunk_slice(idx))
             .collect();
-        search_chunk_slices(&slices, self.bytes, self.max_lines, query, limit, opts)
+        search_chunk_slices(
+            &slices,
+            self.bytes,
+            self.max_lines,
+            query,
+            limit,
+            opts,
+            None,
+        )
     }
 
     /// Capture immutable chunk handles in O(chunks) with zero byte copies.
@@ -300,7 +308,43 @@ impl RingSnapshot {
             return Vec::new();
         }
         let slices: Vec<&[u8]> = self.chunks.iter().map(Bytes::as_ref).collect();
-        search_chunk_slices(&slices, self.bytes, self.max_lines, query, limit, opts)
+        search_chunk_slices(
+            &slices,
+            self.bytes,
+            self.max_lines,
+            query,
+            limit,
+            opts,
+            None,
+        )
+    }
+
+    /// Like [`Self::search_opts`], returning early if `cancel` flips to `true`.
+    pub fn search_opts_cancellable(
+        &self,
+        query: &str,
+        limit: usize,
+        opts: SearchOptions,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Vec<(usize, String)> {
+        if query.is_empty()
+            || limit == 0
+            || self.bytes == 0
+            || self.max_lines == 0
+            || cancel.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Vec::new();
+        }
+        let slices: Vec<&[u8]> = self.chunks.iter().map(Bytes::as_ref).collect();
+        search_chunk_slices(
+            &slices,
+            self.bytes,
+            self.max_lines,
+            query,
+            limit,
+            opts,
+            Some(cancel),
+        )
     }
 }
 
@@ -373,6 +417,7 @@ fn search_chunk_slices(
     query: &str,
     limit: usize,
     opts: SearchOptions,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Vec<(usize, String)> {
     if query.is_empty() || limit == 0 || total_bytes == 0 || max_lines == 0 {
         return Vec::new();
@@ -415,6 +460,9 @@ fn search_chunk_slices(
 
     let mut hit_limit = false;
     'outer: for &chunk in active.iter().rev() {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Vec::new();
+        }
         let mut end = chunk.len();
         for pos in (0..chunk.len()).rev() {
             if chunk[pos] == b'\n' {

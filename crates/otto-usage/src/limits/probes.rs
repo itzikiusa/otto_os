@@ -118,10 +118,28 @@ pub async fn refresh(home: &std::path::Path, program: impl Fn(&str) -> Option<St
             }
         }
     }
-    if !handles.is_empty() {
-        let _ =
-            tokio::time::timeout(COLD_INLINE_BUDGET, futures_util::future::join_all(handles)).await;
-    }
+    let codex_handle = if let Some(codex_program) = program("codex") {
+        super::codex::remember_program(&codex_program);
+        super::codex::default_codex_home_for_probe(home).and_then(|codex_home| {
+            let force = super::codex::take_force_refresh();
+            super::codex::schedule_refresh(codex_program, codex_home, force)
+        })
+    } else {
+        None
+    };
+    let cli_fut = async {
+        if !handles.is_empty() {
+            let _ =
+                tokio::time::timeout(COLD_INLINE_BUDGET, futures_util::future::join_all(handles))
+                    .await;
+        }
+    };
+    let codex_fut = async {
+        if let Some((rx, budget)) = codex_handle {
+            let _ = tokio::time::timeout(budget, rx).await;
+        }
+    };
+    tokio::join!(cli_fut, codex_fut);
 }
 
 async fn probe(cli: ProbedCli, program: String) {
@@ -238,8 +256,16 @@ pub(crate) async fn query_grok(program: &str, timeout: Duration) -> Result<Value
     let exchange = async {
         let mut lines = BufReader::new(stdout).lines();
         let init = json!({"protocolVersion": 1, "clientCapabilities": {}});
-        rpc(&mut stdin, &mut lines, 1, "initialize", init).await?;
-        rpc(&mut stdin, &mut lines, 2, "_x.ai/billing", json!({})).await
+        rpc("grok", &mut stdin, &mut lines, 1, "initialize", init).await?;
+        rpc(
+            "grok",
+            &mut stdin,
+            &mut lines,
+            2,
+            "_x.ai/billing",
+            json!({}),
+        )
+        .await
     };
     let out = tokio::time::timeout(timeout, exchange).await;
     let _ = child.start_kill();
@@ -252,7 +278,8 @@ pub(crate) async fn query_grok(program: &str, timeout: Duration) -> Result<Value
     })
 }
 
-async fn rpc(
+pub(super) async fn rpc(
+    cli_name: &str,
     stdin: &mut tokio::process::ChildStdin,
     lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     id: u64,
@@ -260,7 +287,7 @@ async fn rpc(
     params: Value,
 ) -> Result<Value, String> {
     let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-    let gone = |_| "grok exited before answering.".to_string();
+    let gone = |_| format!("{cli_name} exited before answering.");
     stdin
         .write_all(format!("{req}\n").as_bytes())
         .await
@@ -269,7 +296,9 @@ async fn rpc(
     // Notifications (MCP server lists, …) arrive in between: skip them.
     for _ in 0..10_000 {
         let Ok(Some(line)) = lines.next_line().await else {
-            return Err("grok exited before answering (is it signed in?).".into());
+            return Err(format!(
+                "{cli_name} exited before answering (is it signed in?)."
+            ));
         };
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
@@ -277,15 +306,15 @@ async fn rpc(
         if v["id"] != id {
             continue;
         }
-        if let Some(err) = v.get("error") {
+        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
             return Err(format!(
-                "grok refused {method}: {}",
+                "{cli_name} refused {method}: {}",
                 short(err["message"].as_str().unwrap_or("unknown error"))
             ));
         }
         return Ok(v["result"].clone());
     }
-    Err(format!("grok never answered {method}."))
+    Err(format!("{cli_name} never answered {method}."))
 }
 
 fn at(v: &Value) -> Option<DateTime<Utc>> {
