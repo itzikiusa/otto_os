@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, oneshot, Notify};
 
 /// One stdout line larger than this is discarded (reported as
 /// [`ChildMsg::Overlong`]) instead of buffering without bound.
@@ -59,11 +59,57 @@ pub enum ChildControl {
 
 /// The live child. Dropping the stdin sender closes the child's stdin (EOF),
 /// which every supported CLI treats as "exit".
-pub struct ChildHandle {
+pub struct ChildHandle<S = mpsc::UnboundedSender<String>> {
     pub pid: u32,
-    pub stdin: mpsc::UnboundedSender<String>,
+    pub stdin: S,
     pub control: mpsc::UnboundedSender<ChildControl>,
     pub messages: mpsc::Receiver<ChildMsg>,
+}
+
+impl<S> ChildHandle<S> {
+    pub(crate) fn map_stdin<T>(self, f: impl FnOnce(S) -> T) -> ChildHandle<T> {
+        ChildHandle {
+            pid: self.pid,
+            stdin: f(self.stdin),
+            control: self.control,
+            messages: self.messages,
+        }
+    }
+}
+
+pub(crate) enum ProcessStdin {
+    Pipe(mpsc::UnboundedSender<StdinWrite>),
+    Virtual(mpsc::UnboundedSender<String>),
+}
+
+impl ProcessStdin {
+    pub(crate) fn send(&self, line: String) -> bool {
+        match self {
+            Self::Pipe(tx) => tx.send(StdinWrite::new(line, None)).is_ok(),
+            Self::Virtual(tx) => tx.send(line).is_ok(),
+        }
+    }
+}
+
+pub(crate) struct StdinWrite {
+    line: String,
+    reply: Option<oneshot::Sender<bool>>,
+}
+
+impl StdinWrite {
+    pub(crate) fn new(line: String, reply: Option<oneshot::Sender<bool>>) -> Self {
+        Self { line, reply }
+    }
+
+    pub(crate) async fn write(self, stdin: &mut (impl tokio::io::AsyncWrite + Unpin)) -> bool {
+        let mut bytes = self.line.into_bytes();
+        bytes.push(b'\n');
+        let written = stdin.write_all(&bytes).await.is_ok() && stdin.flush().await.is_ok();
+        if let Some(reply) = self.reply {
+            let _ = reply.send(written);
+        }
+        written
+    }
 }
 
 /// Signal the child's whole process group (its tools included).
@@ -96,6 +142,22 @@ impl std::fmt::Debug for dyn ChildTransport {
 }
 
 pub fn spawn_child(cmd: &ChildCommand) -> std::io::Result<ChildHandle> {
+    Ok(spawn_confirmable_child(cmd)?.map_stdin(|pipe| {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(line) = rx.recv().await {
+                if pipe.send(StdinWrite::new(line, None)).is_err() {
+                    break;
+                }
+            }
+        });
+        tx
+    }))
+}
+
+pub(crate) fn spawn_confirmable_child(
+    cmd: &ChildCommand,
+) -> std::io::Result<ChildHandle<mpsc::UnboundedSender<StdinWrite>>> {
     let mut command = Command::new(&cmd.program);
     command
         .args(&cmd.args)
@@ -112,16 +174,13 @@ pub fn spawn_child(cmd: &ChildCommand) -> std::io::Result<ChildHandle> {
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
 
-    let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
+    let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<StdinWrite>();
     tokio::spawn(async move {
-        while let Some(line) = stdin_rx.recv().await {
-            let mut buf = line.into_bytes();
-            buf.push(b'\n');
-            if stdin.write_all(&buf).await.is_err() || stdin.flush().await.is_err() {
+        while let Some(write) = stdin_rx.recv().await {
+            if !write.write(&mut stdin).await {
                 break;
             }
         }
-        // Sender dropped (close) or the pipe broke: EOF for the child.
     });
 
     let tail = Arc::new(Mutex::new(Vec::<u8>::new()));

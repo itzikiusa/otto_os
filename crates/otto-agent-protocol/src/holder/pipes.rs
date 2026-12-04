@@ -3,13 +3,13 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::holder::protocol::LineStream;
-use crate::process::{signal_group, MAX_LINE_BYTES};
+use crate::process::{signal_group, StdinWrite, MAX_LINE_BYTES};
 
 const STDERR_TAIL_BYTES: usize = 4096;
 const PIPE_CHANNEL_DEPTH: usize = 512;
@@ -21,7 +21,7 @@ pub(super) enum ChildPipeEvent {
 }
 
 pub(super) enum StdinCmd {
-    Line(String),
+    Write(StdinWrite),
     Close,
 }
 
@@ -41,12 +41,8 @@ pub(super) fn spawn_child_pipes(
     tokio::spawn(async move {
         while let Some(cmd) = stdin_rx.recv().await {
             match cmd {
-                StdinCmd::Line(line) => {
-                    let mut bytes = line.into_bytes();
-                    bytes.push(b'\n');
-                    if child_stdin.write_all(&bytes).await.is_err()
-                        || child_stdin.flush().await.is_err()
-                    {
+                StdinCmd::Write(write) => {
+                    if !write.write(&mut child_stdin).await {
                         break;
                     }
                 }

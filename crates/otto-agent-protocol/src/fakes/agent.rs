@@ -380,7 +380,7 @@ pub fn main() {
             "initialize" => reply(
                 &id,
                 json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true,
-                    "promptCapabilities":{"embeddedContext":true}}}),
+                    "promptCapabilities":{"image":args.iter().any(|a| a == "acp"),"embeddedContext":true}}}),
             ),
             "session/new" if hang => {}
             "session/new" if refuse => out(
@@ -563,15 +563,24 @@ pub fn main() {
                         }
                         done("end_turn");
                     }
-                    "hang" | "hang-hard" => {
-                        chunk(&sid, "agent_message_chunk", "working");
-                        loop {
-                            let Some(m) = next(&mut lines) else { return };
-                            if method(&m) == "session/cancel" && text == "hang" {
-                                done("cancelled");
-                                break;
-                            }
+                    "hang"
+                    | "hang-hard"
+                    | "steer-reject"
+                    | "steer-reject-after-original"
+                    | "steer-cancel" => {
+                        if !handle_hang_prompt(&text, &sid, &id, &mut lines) {
+                            return;
                         }
+                    }
+                    "swarm-start" | "swarm-stop" => {
+                        let action = if text == "swarm-start" { "add" } else { "kill" };
+                        update(
+                            &sid,
+                            json!({"sessionUpdate":"tool_call","toolCallId":text,
+                            "title":"Run swarm","kind":"other","status":"completed",
+                            "rawInput":{"action":action,"name":"worker","brief":"work"}}),
+                        );
+                        done("end_turn");
                     }
                     "usage" => {
                         update(
@@ -908,4 +917,85 @@ fn more_turn(
     }
     done("end_turn");
     Some(())
+}
+
+fn handle_hang_prompt(
+    text: &str,
+    sid: &str,
+    id: &Value,
+    lines: &mut impl Iterator<Item = std::io::Result<String>>,
+) -> bool {
+    let done = |stop: &str| reply(id, json!({"stopReason": stop}));
+    update(
+        sid,
+        json!({"sessionUpdate":"agent_message_chunk",
+        "messageId":"shared","content":{"type":"text","text":"working"}}),
+    );
+    if text == "steer-reject" {
+        update(
+            sid,
+            json!({"sessionUpdate":"tool_call","toolCallId":"original",
+            "title":"sleep","kind":"execute","status":"in_progress"}),
+        );
+    }
+    let mut steers = 0;
+    loop {
+        let Some(m) = next(lines) else { return false };
+        if method(&m) == "session/cancel" && text != "hang-hard" {
+            if text == "steer-cancel" && steers != 2 {
+                done("refusal");
+                return true;
+            }
+            done("cancelled");
+            return true;
+        }
+        if method(&m) == "session/prompt" && text != "hang-hard" {
+            steers += 1;
+            if text == "steer-cancel" {
+                continue; // the cancel ack goes to the original prompt
+            }
+            let steer_id = m["id"].clone();
+            if text == "steer-reject-after-original" {
+                reply(
+                    id,
+                    json!({"stopReason":"end_turn","usage":{"inputTokens":11,"outputTokens":3}}),
+                );
+                out(json!({"jsonrpc":"2.0","id":steer_id,
+                    "error":{"code":-32000,"message":"steer rejected"}}));
+                return true;
+            }
+            if text == "steer-reject" {
+                out(json!({"jsonrpc":"2.0","id":steer_id,
+                    "error":{"code":-32000,"message":"steer rejected"}}));
+                update(
+                    sid,
+                    json!({"sessionUpdate":"tool_call_update",
+                    "toolCallId":"original","status":"completed"}),
+                );
+                chunk(sid, "agent_message_chunk", "original finished");
+                done("end_turn");
+                return true;
+            }
+            // Mirror `agy acp`: a mid-turn `session/prompt` resolves the
+            // superseded prompt immediately and runs the steered prompt.
+            done("end_turn");
+            let blocks = m["params"]["prompt"].as_array().unwrap();
+            let steer_text = blocks.iter().find_map(|b| b["text"].as_str());
+            let answer = if let Some(t) = steer_text {
+                format!("steered: {t}")
+            } else {
+                format!(
+                    "steered images: {}",
+                    blocks.iter().filter(|b| b["type"] == "image").count()
+                )
+            };
+            update(
+                sid,
+                json!({"sessionUpdate":"agent_message_chunk",
+                "messageId":"shared","content":{"type":"text","text":answer}}),
+            );
+            reply(&steer_id, json!({"stopReason":"end_turn"}));
+            return true;
+        }
+    }
 }

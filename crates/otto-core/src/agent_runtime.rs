@@ -1179,10 +1179,10 @@ impl RuntimeCapabilities {
                 efforts: levels(&["minimal", "low", "medium", "high", "xhigh"]),
                 plan: false,
             },
-            // ACP v1 has no way into a running prompt. Plan mode is a
-            // session mode the agent advertises (agy's `plan`).
+            // `agy acp` steers a running turn by accepting another
+            // `session/prompt`. Plan mode is a session mode (`plan`).
             RuntimeProvider::Agy => Self {
-                steer: false,
+                steer: true,
                 images: true,
                 files: true,
                 efforts: levels(&["low", "medium", "high"]),

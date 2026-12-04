@@ -43,6 +43,8 @@ mod peers;
 mod persister;
 mod projection;
 mod provider_lists;
+mod steer;
+use steer::steer_turn;
 mod reopen;
 mod request_ids;
 mod retention;
@@ -91,7 +93,9 @@ use crate::driver::{
     item, ChildSignal, DriverEvent, DriverFactory, DriverStep, LaunchContext, StructuredDriver,
 };
 use crate::host::RuntimeHost;
-use crate::process::{map_spawn_error, spawn_child, ChildCommand, ChildControl, ChildMsg};
+use crate::process::{
+    map_spawn_error, spawn_confirmable_child, ChildCommand, ChildControl, ChildMsg, ProcessStdin,
+};
 use crate::ring::{EventRing, RingLimits};
 
 /// T3 Code `THREAD_RESUME_MAX_REPLAY_EVENTS` / `…_ENCODED_BYTES`.
@@ -212,7 +216,7 @@ pub(crate) use projection::Projection;
 
 pub(super) enum ProcTransport {
     Direct {
-        stdin: mpsc::UnboundedSender<String>,
+        stdin: ProcessStdin,
         control: mpsc::UnboundedSender<ChildControl>,
     },
     Held {
@@ -235,14 +239,10 @@ pub(super) struct Proc {
 }
 
 impl Proc {
-    fn send_stdin(&self, line: String) {
+    fn send_stdin(&self, line: String) -> bool {
         match &self.transport {
-            ProcTransport::Direct { stdin, .. } => {
-                let _ = stdin.send(line);
-            }
-            ProcTransport::Held { client, .. } => {
-                let _ = client.send_stdin(line);
-            }
+            ProcTransport::Direct { stdin, .. } => stdin.send(line),
+            ProcTransport::Held { client, .. } => client.send_stdin(line),
         }
     }
 
@@ -304,8 +304,11 @@ pub(super) struct State {
     stream_emitted: HashMap<Id, Instant>,
     /// When each command item last emitted a `CommandOutputDelta`.
     cmd_stream_emitted: HashMap<Id, Instant>,
-    /// When the session last emitted anything (the stall watchdog's clock).
+    /// Provider progress and the start of a new work interval after input.
     last_activity: Instant,
+    /// Timeline activity, including daemon notices, for idle eviction.
+    last_runtime_activity: Instant,
+    swarm_resume_key: Option<(u64, String)>,
     /// Prompts between admission and their turn's start (spawn, resume,
     /// attachments), and a Stop that landed meanwhile: it stops the turn
     /// once it runs (T3 Code #34912) instead of finding nothing to stop.
@@ -346,6 +349,7 @@ impl State {
 pub(super) struct Live {
     /// Serializes prompt admission, queue delivery and fresh provider replacement.
     prompt_lock: tokio::sync::Mutex<()>,
+    steer_lock: Arc<tokio::sync::Mutex<()>>,
     spawn_lock: tokio::sync::Mutex<()>,
     /// One queue drain at a time (a queued message is sent exactly once).
     drain_lock: tokio::sync::Mutex<()>,
@@ -377,6 +381,7 @@ pub(super) struct Inner {
     /// This runtime, for work a sync path hands off (draining the queue).
     me: Weak<Inner>,
     repo: AgentRuntimeRepo,
+    mcp_approvals: std::sync::OnceLock<otto_state::McpApprovalRepo>,
     host: Arc<dyn RuntimeHost>,
     drivers: Arc<dyn DriverFactory>,
     config: RuntimeConfig,
@@ -408,6 +413,7 @@ impl AgentRuntime {
             inner: Arc::new_cyclic(|me| Inner {
                 me: me.clone(),
                 repo,
+                mcp_approvals: Default::default(),
                 host,
                 drivers,
                 config,
@@ -991,6 +997,7 @@ impl AgentRuntime {
             let next_seq = rec.seq_reserved.max(rec.session.last_sequence) + 1;
             let live = Arc::new(Live {
                 prompt_lock: tokio::sync::Mutex::new(()),
+                steer_lock: Arc::default(),
                 spawn_lock: tokio::sync::Mutex::new(()),
                 drain_lock: tokio::sync::Mutex::new(()),
                 deadline_changed: tokio::sync::Notify::new(),
@@ -1013,6 +1020,8 @@ impl AgentRuntime {
                     stream_emitted: HashMap::new(),
                     cmd_stream_emitted: HashMap::new(),
                     last_activity: Instant::now(),
+                    last_runtime_activity: Instant::now(),
+                    swarm_resume_key: None,
                     starting: 0,
                     stop_requested: false,
                     secrets: Vec::new(),
@@ -1095,6 +1104,7 @@ impl AgentRuntime {
         .map_err(|e| Error::Internal(format!("spawn preparation failed: {e}")))?;
         crate::acp_sideband::io::seed_resume(&mut *driver, ctx.resume.as_deref(), &session.cwd)
             .await;
+        swarm_resume::seed_cards(live, &ctx, &mut *driver)?;
         // A host that left the tail in place (tests) still gets it last.
         let mut args = spec.args;
         args.append(&mut spec.tail_args);
@@ -1155,7 +1165,13 @@ impl AgentRuntime {
             }
         }
         let child = transport
-            .map_or_else(|| spawn_child(&cmd), |t| t.spawn(&cmd))
+            .map_or_else(
+                || spawn_confirmable_child(&cmd).map(|child| child.map_stdin(ProcessStdin::Pipe)),
+                |t| {
+                    t.spawn(&cmd)
+                        .map(|child| child.map_stdin(ProcessStdin::Virtual))
+                },
+            )
             .map_err(|e| map_spawn_error(session.provider.as_str(), &spec.program, e))?;
         let cli_pid = child.pid;
         let (epoch, flushed) = {
@@ -1488,12 +1504,17 @@ impl AgentRuntime {
             let attachments = self.store_attachments_from(id, req, predecoded).await?;
             let for_driver = selection::for_driver(req);
             let stored = self.with_paths(id, &for_driver, &attachments);
-            if let Some(resp) = steer_turn(&self.inner, live, stored.as_ref(), attachments.clone())
-            {
-                return Ok(resp);
-            }
+            let send_error =
+                match steer_turn(&self.inner, id, live, stored.as_ref(), attachments.clone()).await
+                {
+                    Ok(Some(resp)) => return Ok(resp),
+                    fallback => fallback.err(),
+                };
             for a in &attachments {
                 let _ = tokio::fs::remove_file(self.attachments(id).join(&a.id)).await;
+            }
+            if let Some(err) = send_error {
+                return Err(err);
             }
         }
         let front = delivery == PromptDelivery::Interrupt;
@@ -1878,6 +1899,7 @@ impl AgentRuntime {
     /// way and the chat was dead for good.
     async fn spawn_resuming(&self, id: &Id, live: &Arc<Live>) -> Result<()> {
         if live.lock().proc.is_some() {
+            self.card_swarm_members(live).await;
             return Ok(());
         }
         otto_core::heap(|| self.ensure_process(live)).await?;
@@ -1895,6 +1917,7 @@ impl AgentRuntime {
         if !resume_refused_for_good(&live.lock()) {
             otto_core::heap(|| self.ensure_process(live)).await?;
             if self.wait_started(live).await {
+                self.card_swarm_members(live).await;
                 return Ok(());
             }
         }
@@ -2226,63 +2249,6 @@ impl Drop for Starting {
             st.stop_requested = false;
         }
     }
-}
-
-/// Steer `req` into the running turn when its driver takes it (and can honor
-/// any requested mid-turn model or access-mode switch).
-fn steer_turn(
-    inner: &Inner,
-    live: &Live,
-    req: &RuntimePromptReq,
-    attachments: Vec<Attachment>,
-) -> Option<RuntimePromptResp> {
-    let mut st = live.lock();
-    let turn_id = st.turn.as_ref()?.id.clone();
-    let model_change = req
-        .model
-        .as_ref()
-        .filter(|m| st.session.model.as_ref() != Some(*m))
-        .cloned();
-    let mode_change = req.access_mode.filter(|m| *m != st.session.access_mode);
-    {
-        let proc = st.proc.as_ref()?;
-        if model_change.is_some() && !proc.driver.steers_model_live() {
-            return None;
-        }
-        if let Some(m) = mode_change {
-            if !proc.driver.steers_access_live(m) {
-                return None;
-            }
-        }
-    }
-    let step = st.proc.as_mut()?.driver.steer(req).ok()?;
-    if let Some(m) = model_change {
-        selection::set_model(inner, live, &mut st, Some(m), true);
-    }
-    if let Some(m) = mode_change {
-        selection::set_access(inner, live, &mut st, m);
-    }
-    selection::accept_effort(inner, live, &mut st, req);
-    let mut user = item(
-        format!("{turn_id}:steer:{}", new_id()),
-        TurnItemStatus::Completed,
-        None,
-        TurnItemKind::UserMessage {
-            text: req.text.clone(),
-            attachments,
-        },
-    );
-    user.turn_id = Some(turn_id.clone());
-    upsert_item(inner, live, &mut st, user);
-    let sequence = st.session.last_sequence;
-    st.session.last_active_at = Utc::now();
-    apply_step_opts(inner, live, &mut st, step, true, true);
-    Some(RuntimePromptResp {
-        turn_id,
-        sequence,
-        queued_id: None,
-        steered: true,
-    })
 }
 
 /// Spawn a drain of `id`'s queue (no-op when the runtime is gone).
@@ -2669,13 +2635,7 @@ fn emit_inner(
         st.proj.apply(&body, seq)
     };
     outcome::on_event(&mut st.session, &st.proj, &body);
-    // A provider retry is not progress (`RETRY_NOTICE_SUFFIX`).
-    let retry = matches!(&body, RuntimeEventBody::TurnItemUpdated { turn_item }
-        if turn_item.id.ends_with(crate::driver::RETRY_NOTICE_SUFFIX));
-    if !retry {
-        st.last_activity = Instant::now();
-    }
-    // Prompt admission and request responses need not produce child stdout.
+    st.last_runtime_activity = Instant::now();
     // Broadcast: a superseded process pump must not consume the new one's wake.
     live.deadline_changed.notify_waiters();
     let ev = Arc::new(RuntimeEvent {
@@ -2789,7 +2749,6 @@ fn apply_text_delta(
                 held.status = TurnItemStatus::Running;
                 held.completed_at = None;
                 held.updated_at = now_utc;
-                live.deadline_changed.notify_waiters();
                 return;
             }
             _ => {}
@@ -2812,7 +2771,6 @@ fn apply_text_delta(
                 if !st.held_delta_ids.iter().any(|id| id == &item_id) {
                     st.held_delta_ids.push(item_id);
                 }
-                live.deadline_changed.notify_waiters();
                 return;
             }
         }
@@ -2989,6 +2947,8 @@ fn upsert_item(inner: &Inner, live: &Live, st: &mut State, mut item: TurnItem) {
     }
     item.ordinal = match st.proj.items.get(&item.id) {
         Some(existing) => existing.ordinal,
+        // A confirmed steer reserves its slot before releasing the lock.
+        None if item.ordinal != 0 => item.ordinal,
         None => {
             st.proj.next_item_ordinal += 1;
             st.proj.next_item_ordinal
@@ -3279,8 +3239,6 @@ fn coalesce_command_output(inner: &Inner, live: &Live, st: &mut State, item_id: 
         buf.push_str(&chunk);
         if buf.len() >= CMD_COALESCE_MAX_BYTES {
             flush_held(inner, live, st);
-        } else {
-            live.deadline_changed.notify_waiters();
         }
     } else {
         let now = Instant::now();
@@ -3290,7 +3248,6 @@ fn coalesce_command_output(inner: &Inner, live: &Live, st: &mut State, item_id: 
             .is_some_and(|t| now.duration_since(*t) < window);
         if recent && chunk.len() < CMD_COALESCE_MAX_BYTES {
             st.held_cmd_output.push((item_id, chunk, now));
-            live.deadline_changed.notify_waiters();
         } else {
             st.cmd_stream_emitted.insert(item_id.clone(), now);
             emit(
@@ -3332,7 +3289,38 @@ pub(super) fn apply_step_opts(
     force_checkpoint: bool,
     sync_checkpoint: bool,
 ) {
+    let advances_provider_clock = force_checkpoint
+        || step.events.iter().any(|ev| {
+            !matches!(ev, DriverEvent::TurnItem(i)
+            if i.id.ends_with(crate::driver::RETRY_NOTICE_SUFFIX))
+        });
+    apply_step_with_activity(
+        inner,
+        live,
+        st,
+        step,
+        force_checkpoint,
+        sync_checkpoint,
+        advances_provider_clock,
+    );
+}
+
+fn apply_step_with_activity(
+    inner: &Inner,
+    live: &Live,
+    st: &mut State,
+    step: DriverStep,
+    force_checkpoint: bool,
+    sync_checkpoint: bool,
+    advances_provider_clock: bool,
+) {
     let force = force_checkpoint || step_forces_checkpoint(&step);
+    // Input admission and provider events start work intervals. Synthetic
+    // projection updates and retry notices leave the provider clock alone.
+    if advances_provider_clock {
+        st.last_activity = Instant::now();
+        live.deadline_changed.notify_waiters();
+    }
     for ev in step.events {
         match ev {
             DriverEvent::Ready {
@@ -3785,7 +3773,7 @@ fn evictable(st: &State, quiet: Option<Duration>) -> bool {
     }
     st.proj.queue.is_empty()
         && (st.released
-            || quiet.is_some_and(|q| st.last_activity.elapsed() >= q)
+            || quiet.is_some_and(|q| st.last_runtime_activity.elapsed() >= q)
             || st.proj.session.as_ref().is_some_and(|p| {
                 p.status == ProviderSessionStatus::Error
                     || (p.status == ProviderSessionStatus::Stopped && p.last_error.is_some())
@@ -3978,5 +3966,19 @@ fn scope_request_id(st: &State, native: &str) -> String {
 }
 
 #[cfg(test)]
-#[path = "runtime_tests.rs"]
-mod tests;
+mod tests {
+    include!("runtime_tests.rs");
+
+    #[tokio::test]
+    async fn synthetic_board_reconciliation_keeps_provider_activity() {
+        let (_dir, _host, rt, session) = dormant_thread().await;
+        let live = rt.live(&session.id).await.unwrap();
+        let mut st = live.lock();
+        let before = std::time::Instant::now() - Duration::from_secs(30);
+        st.last_activity = before;
+        let mut step = DriverStep::default();
+        step.push(DriverEvent::BackgroundTasks(Vec::new()));
+        super::swarm_resume::apply_board_update(&rt.inner, &live, &mut st, Vec::new(), step);
+        assert_eq!(st.last_activity, before);
+    }
+}
