@@ -639,7 +639,7 @@ lock_release() {
 # `held: false` dies too ("unheld"); a daemon too old to send `held` is
 # counted as surviving, as before.
 # Prints "<total> <held> <connections> <background> <unheld>".
-BACKGROUND_SOURCES="channel review review_summarizer skilleval skillreview product-analysis product_refine swarm canvas_assist canvas_assist_preview mockup_assist db_assist workflow vault-docs vault-docs-review pr-draft commit-draft insights run_with_otto goal_loop discovery_chat scheduled_task finding assistant design_assist browser_summarize production_plan"
+BACKGROUND_SOURCES="channel review review_summarizer skilleval skillreview product-analysis product_refine swarm canvas_assist canvas_assist_preview mockup_assist db_assist workflow vault-docs vault-docs-review pr-draft commit-draft insights run_with_otto goal_loop discovery_chat scheduled_task finding assistant design_assist browser_summarize production_plan thread_flow"
 classify_live_sessions() {
     BACKGROUND_SOURCES="$BACKGROUND_SOURCES" /usr/bin/python3 -c '
 import json, os, sys
