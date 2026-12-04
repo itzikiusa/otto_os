@@ -367,47 +367,176 @@ pub struct WorkloadSelector {
 }
 
 impl WorkloadSelector {
-    /// Parse `spec.selector` from a workload manifest (`matchLabels` and/or
-    /// `matchExpressions`). Returns `None` when no selector requirements exist
-    /// or when an expression has an invalid/unrecognized operator (fail closed
-    /// rather than widening to unrelated pods).
+    /// Parse `spec.selector` (`matchLabels` and/or `matchExpressions`) from a
+    /// workload manifest, falling back to `status.selector` (used by Argo
+    /// Rollouts with `spec.workloadRef` when `spec.selector` is omitted).
+    /// Returns `None` when no selector requirements exist or when an
+    /// expression has an invalid/unrecognized operator (fail closed rather
+    /// than widening to unrelated pods).
     pub fn from_item(item: &Value) -> Option<Self> {
-        let sel = item.pointer("/spec/selector").and_then(Value::as_object)?;
-        let mut match_labels = BTreeMap::new();
-        if let Some(ml) = sel.get("matchLabels").and_then(Value::as_object) {
-            for (k, v) in ml {
-                if let Some(val) = v.as_str() {
-                    match_labels.insert(k.clone(), val.to_string());
+        if let Some(sel) = item.pointer("/spec/selector").and_then(Value::as_object) {
+            let mut match_labels = BTreeMap::new();
+            if let Some(ml) = sel.get("matchLabels").and_then(Value::as_object) {
+                for (k, v) in ml {
+                    if let Some(val) = v.as_str() {
+                        match_labels.insert(k.clone(), val.to_string());
+                    }
                 }
             }
+            let mut match_expressions = Vec::new();
+            if let Some(exprs) = sel.get("matchExpressions").and_then(Value::as_array) {
+                for expr in exprs {
+                    let key = expr
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|k| !k.is_empty())?;
+                    let operator = expr.get("operator").and_then(Value::as_str)?;
+                    let values: Vec<String> = expr
+                        .get("values")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect();
+                    let op = match operator {
+                        "In" if !values.is_empty() => SelectorOp::In(values),
+                        "NotIn" if !values.is_empty() => SelectorOp::NotIn(values),
+                        "Exists" => SelectorOp::Exists,
+                        "DoesNotExist" => SelectorOp::DoesNotExist,
+                        _ => return None,
+                    };
+                    match_expressions.push(SelectorExpression {
+                        key: key.to_string(),
+                        op,
+                    });
+                }
+            }
+            if !match_labels.is_empty() || !match_expressions.is_empty() {
+                return Some(Self {
+                    match_labels,
+                    match_expressions,
+                });
+            }
         }
+        item.pointer("/status/selector")
+            .and_then(Value::as_str)
+            .and_then(Self::parse_selector_string)
+    }
+
+    /// Parse a Kubernetes string label selector (`a=b,c!=d,tier in (x,y),!k`)
+    /// such as `status.selector` on Argo Rollouts / HPAs. Fails closed on
+    /// unrecognized syntax.
+    pub fn parse_selector_string(raw: &str) -> Option<Self> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let mut parts: Vec<&str> = Vec::new();
+        let mut depth = 0usize;
+        let mut start = 0usize;
+        for (idx, ch) in raw.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    if depth == 0 {
+                        return None;
+                    }
+                    depth -= 1;
+                }
+                ',' if depth == 0 => {
+                    let part = raw[start..idx].trim();
+                    if !part.is_empty() {
+                        parts.push(part);
+                    }
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+        let tail = raw[start..].trim();
+        if !tail.is_empty() {
+            parts.push(tail);
+        }
+        let mut match_labels = BTreeMap::new();
         let mut match_expressions = Vec::new();
-        if let Some(exprs) = sel.get("matchExpressions").and_then(Value::as_array) {
-            for expr in exprs {
-                let key = expr
-                    .get("key")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|k| !k.is_empty())?;
-                let operator = expr.get("operator").and_then(Value::as_str)?;
-                let values: Vec<String> = expr
-                    .get("values")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect();
-                let op = match operator {
-                    "In" if !values.is_empty() => SelectorOp::In(values),
-                    "NotIn" if !values.is_empty() => SelectorOp::NotIn(values),
-                    "Exists" => SelectorOp::Exists,
-                    "DoesNotExist" => SelectorOp::DoesNotExist,
-                    _ => return None,
-                };
+        for part in parts {
+            if let Some((k, v)) = part.split_once("!=") {
+                let key = k.trim();
+                let val = v.trim();
+                if key.is_empty() || val.is_empty() {
+                    return None;
+                }
                 match_expressions.push(SelectorExpression {
                     key: key.to_string(),
-                    op,
+                    op: SelectorOp::NotIn(vec![val.to_string()]),
+                });
+            } else if let Some((k, v)) = part.split_once("==") {
+                let key = k.trim();
+                let val = v.trim();
+                if key.is_empty() || val.is_empty() {
+                    return None;
+                }
+                match_labels.insert(key.to_string(), val.to_string());
+            } else if let Some((k, v)) = part.split_once('=') {
+                let key = k.trim();
+                let val = v.trim();
+                if key.is_empty() || val.is_empty() {
+                    return None;
+                }
+                match_labels.insert(key.to_string(), val.to_string());
+            } else if let Some((k, rest)) = part.split_once(" notin ") {
+                let key = k.trim();
+                let inner = rest.trim().strip_prefix('(')?.strip_suffix(')')?;
+                let vals: Vec<String> = inner
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if key.is_empty() || vals.is_empty() {
+                    return None;
+                }
+                match_expressions.push(SelectorExpression {
+                    key: key.to_string(),
+                    op: SelectorOp::NotIn(vals),
+                });
+            } else if let Some((k, rest)) = part.split_once(" in ") {
+                let key = k.trim();
+                let inner = rest.trim().strip_prefix('(')?.strip_suffix(')')?;
+                let vals: Vec<String> = inner
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if key.is_empty() || vals.is_empty() {
+                    return None;
+                }
+                match_expressions.push(SelectorExpression {
+                    key: key.to_string(),
+                    op: SelectorOp::In(vals),
+                });
+            } else if let Some(key) = part.strip_prefix('!') {
+                let key = key.trim();
+                if key.is_empty() || key.contains(char::is_whitespace) {
+                    return None;
+                }
+                match_expressions.push(SelectorExpression {
+                    key: key.to_string(),
+                    op: SelectorOp::DoesNotExist,
+                });
+            } else {
+                if part.contains(char::is_whitespace) {
+                    return None;
+                }
+                match_expressions.push(SelectorExpression {
+                    key: part.to_string(),
+                    op: SelectorOp::Exists,
                 });
             }
         }
@@ -602,7 +731,18 @@ pub fn normalize(kind: Kind, item: &Value, now: DateTime<Utc>) -> K8sRow {
         Kind::Hpas => hpa(&mut row, item),
         Kind::Rollouts => {
             rollout(&mut row, item);
-            put_selector(&mut row, item);
+            if let Some(mut sel) = WorkloadSelector::from_item(item) {
+                // For workloadRef Rollouts falling back to `status.selector`,
+                // Argo may include the active ReplicaSet's hash (which would
+                // hide blue/green preview pods in Pods, Logs, and Show in Pods).
+                if item.pointer("/spec/selector").is_none() {
+                    sel.match_labels.remove("rollouts-pod-template-hash");
+                }
+                let s = sel.to_selector_string();
+                if !s.is_empty() {
+                    row.extra.insert("selector".into(), s);
+                }
+            }
         }
         Kind::Applications => application(&mut row, item),
         Kind::Events => event(&mut row, item, now),
@@ -1154,7 +1294,9 @@ fn rollout(row: &mut K8sRow, item: &Value) {
     let steps = arr(item, "/spec/strategy/canary/steps").len();
     row.ready = Some(format!("{ready}/{desired}"));
     row.status = if phase.is_empty() {
-        if paused {
+        if desired == 0 {
+            "ScaledDown".into()
+        } else if paused {
             "Paused".into()
         } else {
             "Unknown".into()
@@ -1165,10 +1307,20 @@ fn rollout(row: &mut K8sRow, item: &Value) {
     row.health = Some(match row.status.as_str() {
         "Healthy" => Health::Ok,
         "Degraded" => Health::Bad,
-        "Paused" => Health::Warn,
+        "Paused" | "ScaledDown" => Health::Warn,
         "Progressing" => Health::Progressing,
         _ => Health::Warn,
     });
+    if let (Some(ref_kind), Some(ref_name)) = (
+        s(item, "/spec/workloadRef/kind").filter(|v| !v.is_empty()),
+        s(item, "/spec/workloadRef/name").filter(|v| !v.is_empty()),
+    ) {
+        put(
+            &mut row.extra,
+            "workload_ref",
+            format!("{ref_kind}/{ref_name}"),
+        );
+    }
     put(&mut row.extra, "strategy", strategy);
     put(&mut row.extra, "phase", phase);
     if strategy == "canary" {
@@ -1473,17 +1625,24 @@ pub fn sanitize_manifest(mut manifest: Value) -> Value {
     manifest
 }
 
-/// Events for one object, newest first.
+/// Events for one object, newest first (by parsed RFC 3339 timestamp when
+/// available, preferring `series.lastObservedTime` over the initial `eventTime`).
 pub fn parse_events(list: &Value) -> Vec<EventRow> {
-    let mut evs: Vec<(String, EventRow)> = arr(list, "/items")
+    let mut evs: Vec<(i64, String, EventRow)> = arr(list, "/items")
         .iter()
         .map(|e| {
             let last = s(e, "/lastTimestamp")
-                .or_else(|| s(e, "/eventTime"))
                 .or_else(|| s(e, "/series/lastObservedTime"))
+                .or_else(|| s(e, "/eventTime"))
                 .or_else(|| s(e, "/metadata/creationTimestamp"))
                 .map(str::to_string);
+            let ts = last
+                .as_deref()
+                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                .map(|t| t.timestamp_millis())
+                .unwrap_or(i64::MIN);
             (
+                ts,
                 last.clone().unwrap_or_default(),
                 EventRow {
                     kind: s(e, "/type").unwrap_or("Normal").to_string(),
@@ -1497,8 +1656,8 @@ pub fn parse_events(list: &Value) -> Vec<EventRow> {
             )
         })
         .collect();
-    evs.sort_by(|a, b| b.0.cmp(&a.0));
-    evs.into_iter().map(|(_, e)| e).collect()
+    evs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    evs.into_iter().map(|(_, _, e)| e).collect()
 }
 
 /// Zero-allocation ASCII case-insensitive substring check (`needle` is ASCII
@@ -1980,6 +2139,52 @@ pub async fn list_page(
     })
 }
 
+/// Enrich Deployment rows whose `spec.replicas` is 0 because an Argo Rollout
+/// owns them via `spec.workloadRef` (`Deployment/<name>`). Standalone
+/// Deployments — and clusters without Argo Rollouts — are left untouched.
+pub fn enrich_deployments_with_rollouts(deployments: &mut [K8sRow], rollouts: &[K8sRow]) {
+    if deployments.is_empty() || rollouts.is_empty() {
+        return;
+    }
+    let mut by_target: HashMap<(&str, &str), &K8sRow> = HashMap::with_capacity(rollouts.len());
+    for r in rollouts {
+        if let Some(wref) = r.extra.get("workload_ref") {
+            if let Some((k, name)) = wref.split_once('/') {
+                if k.eq_ignore_ascii_case("Deployment") && !name.is_empty() {
+                    by_target.insert((r.namespace.as_str(), name), r);
+                }
+            }
+        }
+    }
+    if by_target.is_empty() {
+        return;
+    }
+    for d in deployments.iter_mut() {
+        let Some(ro) = by_target.get(&(d.namespace.as_str(), d.name.as_str())) else {
+            continue;
+        };
+        d.extra
+            .insert("managed_by_rollout".to_string(), ro.name.clone());
+        if !d.extra.contains_key("selector") {
+            if let Some(sel) = ro.extra.get("selector") {
+                d.extra.insert("selector".to_string(), sel.clone());
+            }
+        }
+        let scaled_down =
+            d.extra.get("desired").map(String::as_str) == Some("0") || d.status == "ScaledDown";
+        if scaled_down {
+            d.ready = ro.ready.clone();
+            d.status = format!("Rollout ({})", ro.status);
+            d.health = ro.health;
+            for key in ["desired", "updated", "ready", "available"] {
+                if let Some(v) = ro.extra.get(key) {
+                    d.extra.insert(key.to_string(), v.clone());
+                }
+            }
+        }
+    }
+}
+
 /// Compatibility wrapper returning `(items, has_metrics)` for callers that
 /// don't inspect pagination metadata.
 pub async fn list(
@@ -2055,7 +2260,10 @@ async fn pod_metrics_timeout(
         Some(n) => format!("/apis/metrics.k8s.io/v1beta1/namespaces/{n}/pods"),
         None => "/apis/metrics.k8s.io/v1beta1/pods".to_string(),
     };
-    let out = k.run_timeout(["get", "--raw", &path], timeout).await?;
+    let raw_path = k.raw_path(&path);
+    let out = k
+        .run_timeout(["get", "--raw", raw_path.as_str()], timeout)
+        .await?;
     tokio::task::spawn_blocking(move || {
         crate::cli::parse_json(&out.stdout).map(|v| parse_pod_metrics(&v))
     })
@@ -2100,8 +2308,10 @@ pub async fn one_pod_metrics(k: &Kubectl, ns: &str, pod: &str) -> Result<Option<
     if !is_dns_name(ns) || !is_dns_name(pod) {
         return Err(Error::Invalid("invalid namespace or pod name".into()));
     }
-    let path = format!("/apis/metrics.k8s.io/v1beta1/namespaces/{ns}/pods/{pod}");
-    match k.json(["get", "--raw", &path]).await {
+    let path = k.raw_path(&format!(
+        "/apis/metrics.k8s.io/v1beta1/namespaces/{ns}/pods/{pod}"
+    ));
+    match k.json(["get", "--raw", path.as_str()]).await {
         Ok(v) => Ok(parse_pod_metrics(&serde_json::json!({ "items": [v] }))
             .into_iter()
             .next()),
@@ -2194,7 +2404,8 @@ pub async fn nodes(
                 return Some(v);
             }
         }
-        k.json(["get", "--raw", "/apis/metrics.k8s.io/v1beta1/nodes"])
+        let node_metrics_path = k.raw_path("/apis/metrics.k8s.io/v1beta1/nodes");
+        k.json(["get", "--raw", node_metrics_path.as_str()])
             .await
             .ok()
     };
@@ -3093,5 +3304,89 @@ mod tests {
             }
         });
         assert!(label_selector(&bad).is_none());
+    }
+
+    #[test]
+    fn workload_selector_falls_back_to_status_selector_and_parses_expressions() {
+        let rollout = json!({
+            "spec": {
+                "workloadRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "alea"}
+            },
+            "status": {
+                "selector": "app=alea,tier in (web,api),!canary"
+            }
+        });
+        let ws = WorkloadSelector::from_item(&rollout).expect("status.selector fallback");
+        assert_eq!(ws.match_labels.get("app").map(String::as_str), Some("alea"));
+        let labels = BTreeMap::from([("app".into(), "alea".into()), ("tier".into(), "api".into())]);
+        assert!(ws.matches_labels(&labels));
+        let bad = BTreeMap::from([
+            ("app".into(), "alea".into()),
+            ("tier".into(), "api".into()),
+            ("canary".into(), "true".into()),
+        ]);
+        assert!(!ws.matches_labels(&bad));
+    }
+
+    #[test]
+    fn rollout_extracts_workload_ref_and_enriches_scaled_down_deployments_only() {
+        let now = Utc::now();
+        let ro_item = json!({
+            "metadata": {"name": "alea", "namespace": "prod"},
+            "spec": {
+                "replicas": 4,
+                "workloadRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "alea"},
+                "strategy": {"canary": {"steps": []}}
+            },
+            "status": {
+                "phase": "Healthy",
+                "readyReplicas": 4,
+                "updatedReplicas": 4,
+                "availableReplicas": 4,
+                "selector": "app=alea"
+            }
+        });
+        let dep_managed = json!({
+            "metadata": {"name": "alea", "namespace": "prod"},
+            "spec": {"replicas": 0},
+            "status": {}
+        });
+        let dep_standalone = json!({
+            "metadata": {"name": "standalone", "namespace": "prod"},
+            "spec": {"replicas": 2, "selector": {"matchLabels": {"app": "standalone"}}},
+            "status": {"readyReplicas": 2, "updatedReplicas": 2, "availableReplicas": 2}
+        });
+        let ro_row = normalize(Kind::Rollouts, &ro_item, now);
+        assert_eq!(
+            ro_row.extra.get("workload_ref").map(String::as_str),
+            Some("Deployment/alea")
+        );
+        assert_eq!(
+            ro_row.extra.get("selector").map(String::as_str),
+            Some("app=alea")
+        );
+
+        let mut deps = vec![
+            normalize(Kind::Deployments, &dep_managed, now),
+            normalize(Kind::Deployments, &dep_standalone, now),
+        ];
+        enrich_deployments_with_rollouts(&mut deps, &[ro_row]);
+
+        assert_eq!(deps[0].status, "Rollout (Healthy)");
+        assert_eq!(deps[0].ready.as_deref(), Some("4/4"));
+        assert_eq!(deps[0].health, Some(Health::Ok));
+        assert_eq!(
+            deps[0].extra.get("managed_by_rollout").map(String::as_str),
+            Some("alea")
+        );
+        assert_eq!(
+            deps[0].extra.get("selector").map(String::as_str),
+            Some("app=alea")
+        );
+
+        // Standalone Deployment is untouched.
+        assert_eq!(deps[1].status, "Available");
+        assert_eq!(deps[1].ready.as_deref(), Some("2/2"));
+        assert!(!deps[1].extra.contains_key("managed_by_rollout"));
     }
 }

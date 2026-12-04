@@ -839,10 +839,11 @@ impl<'a> Clusters<'a> {
 
 /// Run the three capability probes concurrently (contract §1).
 pub async fn probe_capabilities(k: &Kubectl) -> Result<K8sCapabilities> {
+    let metrics_path = k.raw_path("/apis/metrics.k8s.io/v1beta1");
     let (version, metrics, argo) = tokio::join!(
         k.run_timeout(["version", "-o", "json"], Duration::from_secs(15)),
         k.run_timeout(
-            ["get", "--raw", "/apis/metrics.k8s.io/v1beta1"],
+            ["get", "--raw", metrics_path.as_str()],
             Duration::from_secs(15)
         ),
         k.run_timeout(

@@ -1,7 +1,6 @@
 <script lang="ts">
   import { rel } from '../../../lib/stores/now.svelte';
   import { rowMenu as rowMenuKeys } from '../../../lib/rowMenu';
-  import { plural } from '../../../lib/plural';
   import { loadErrorText } from '../../../lib/loadError';
   import { radioKey } from '../../../lib/radioKey';
   // Per-cluster Monitor view — the Monitor half of the cluster workspace
@@ -35,6 +34,7 @@
   import { envTone } from '../../../lib/status';
   import Sparkline from './Sparkline.svelte';
   import MonitorSettings from './MonitorSettings.svelte';
+  import MonitorEventsList from './MonitorEventsList.svelte';
   import LazyMount from '../../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
   import { tableWindow, WINDOW_MIN_ROWS } from './tableWindow';
@@ -106,11 +106,34 @@
     k8s.presetFilter(cluster.id, 'pods', r.workload);
     router.go(resourcesPath(cluster.id, 'pods'));
   }
-  /** Monitor → a pod's drawer on the given tab. */
-  function openPod(podNs: string, pod: string, tab: K8sDrawerTab): void {
-    k8s.drawerTab = tab;
+  /** Monitor → a pod's drawer on a one-shot tab (without overwriting the user's remembered tab). */
+  function openPod(
+    podNs: string,
+    pod: string,
+    tab: K8sDrawerTab,
+    logs?: { container?: string; previous?: boolean; expectedPodUid?: string; expectedFinishedAt?: string },
+  ): void {
+    k8s.setTransientTab(
+      tab,
+      { ns: podNs, name: pod },
+      logs
+        ? {
+            ns: podNs,
+            pod,
+            container: logs.container,
+            previous: logs.previous,
+            expectedPodUid: logs.expectedPodUid,
+            expectedFinishedAt: logs.expectedFinishedAt,
+          }
+        : null,
+    );
     if (podNs && k8s.clusterId === cluster.id && k8s.namespace !== '' && k8s.namespace !== podNs) k8s.setNamespace(podNs);
     router.go(resourcesPath(cluster.id, 'pods', podNs, pod));
+  }
+  function openWorkloadPods(wlNs: string, workload: string): void {
+    if (wlNs && k8s.clusterId === cluster.id && k8s.namespace !== '') k8s.setNamespace(wlNs);
+    k8s.presetFilter(cluster.id, 'pods', workload);
+    router.go(resourcesPath(cluster.id, 'pods'));
   }
   function rowMenu(e: MouseEvent, r: K8sMonitorWorkloadRow): void {
     e.preventDefault();
@@ -396,28 +419,6 @@
     void seriesLoading;
     if (untrack(() => win)) void tick().then(() => untrack(measure));
   });
-
-  function fmtTs(ts: string): string {
-    const d = new Date(ts.replace(' ', 'T') + (ts.endsWith('Z') ? '' : 'Z'));
-    return Number.isNaN(d.getTime()) ? ts : d.toLocaleString();
-  }
-  function plannedBy(e: K8sMonitorEvent): string {
-    const by = (e.detail?.planned_by as string | undefined) ?? '';
-    return by ? ` · ${by}` : '';
-  }
-  function eventMsg(e: K8sMonitorEvent): string {
-    if (e.kind === 'k8s_event') return (e.detail?.message as string | undefined) ?? '';
-    if (e.kind === 'version') {
-      const pods = e.detail?.next_restarts as number | undefined;
-      return `new version ${e.reason}${pods ? ` · ${plural(pods, 'pod')} on it` : ''}`;
-    }
-    if (e.kind === 'restart') {
-      const p = e.detail?.prev_restarts as number | undefined;
-      const n = e.detail?.next_restarts as number | undefined;
-      return `${e.container ? e.container + ' ' : ''}restart ${p ?? '?'}→${n ?? '?'}${e.reason ? ` · ${e.reason}` : ''}${e.exit_code ? ` · exit ${e.exit_code}` : ''}`;
-    }
-    return `pod replaced${plannedBy(e)}${e.reason ? ` · ${e.reason}` : ''}`;
-  }
 </script>
 
 <div class="mon-page" data-testid="k8s-monitor-cluster">
@@ -476,17 +477,7 @@
     {:else if !events.length}
       <EmptyState icon="check" title="Nothing in this window" body={enabled ? 'No restarts or pod replacements were recorded. Widen the window or check the raw cluster events.' : 'Monitoring is off for this cluster.'} />
     {:else}
-      <ol class="timeline" data-testid="k8s-monitor-events">
-        {#each events as e, i (i)}
-          <li>
-            <span class="tdot" style="background: {classColor(e.class)}"></span>
-            <span class="tts mono">{fmtTs(e.ts)}</span>
-            <span class="tclass" style="color: {e.kind === 'version' ? 'var(--status-working)' : classColor(e.class)}">{e.kind === 'k8s_event' ? e.reason : e.kind === 'version' ? 'New version' : classLabel(e.class)}</span>
-            <span class="twl"><span class="dim">{e.namespace}/</span><b>{e.workload || e.pod}</b>{#if e.pod && e.pod !== e.workload}<span class="dim"> · </span><button class="linkish mono" onclick={() => openPod(e.namespace, e.pod, 'events')} title="Open this pod’s Events in Resources">{e.pod}</button>{/if}</span>
-            <span class="tmsg dim">{eventMsg(e)}</span>
-          </li>
-        {/each}
-      </ol>
+      <MonitorEventsList {events} onopenworkload={openWorkloadPods} onopenpod={openPod} />
     {/if}
   {:else}
     <div class="toolbar">
@@ -515,6 +506,8 @@
       <LoadState what="workloads" {error} empty onretry={() => void loadWorkloads()} />
     {:else if !rows.length}
       <EmptyState icon="clock" title="No data yet" body="The first cycle runs within the configured interval. Use “Run once” in Settings to collect immediately." />
+    {:else if !visible.length}
+      <EmptyState icon="search" title="No workloads match “{filter.trim()}”" body="{rows.length} {rows.length === 1 ? 'workload' : 'workloads'} hidden by the filter." actionLabel="Clear filter" actionKind="secondary" onaction={() => (filter = '')} />
     {:else}
       <div class="tablewrap card">
         <table class="wl" data-testid="k8s-monitor-workloads" aria-rowcount={win ? visible.length + 1 : undefined}>
@@ -589,8 +582,14 @@
                       <tbody>
                         {#each r.pods_detail as p (p.pod)}
                           {@const pr = p.restarts.oom + p.restarts.crash + p.restarts.probe + p.restarts.unknown}
+                          {@const unhealthy = p.crashloop || pr > 0 || !p.ready}
                           <tr class="pod-row" class:bad={p.crashloop || pr > 0 || (p.mem_pct >= 85)}>
-                            <td class="mono"><button class="linkish mono" onclick={() => openPod(r.namespace, p.pod, 'metrics')} title="Open this pod (Metrics) in Resources">{p.pod}</button></td>
+                            <td class="mono">
+                              <button class="linkish mono" onclick={() => openPod(r.namespace, p.pod, unhealthy ? 'overview' : 'metrics')} title={unhealthy ? 'Open this pod’s crash overview in Resources' : 'Open this pod (Metrics) in Resources'}>{p.pod}</button>
+                              {#if p.crashloop || pr > 0 || p.restarts_lifetime > 0}
+                                <button class="linkish small prev-link" onclick={() => openPod(r.namespace, p.pod, 'logs', { previous: true })} title="Open previous (crashed) container logs">Prev logs</button>
+                              {/if}
+                            </td>
                             <td class="mono dim">{p.node || '—'}</td>
                             <td>{#if p.crashloop}<span class="chip bad">CrashLoopBackOff</span>{:else}<span class="chip" class:ok={p.ready}>{p.ready ? 'Ready' : p.phase}</span>{/if}</td>
                             <td class="num mono">
@@ -856,45 +855,8 @@
     font-size: var(--fs-xs);
     font-weight: 600;
   }
-  .timeline {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .timeline li {
-    display: grid;
-    grid-template-columns: 10px 150px 80px minmax(120px, 1fr) 2fr;
-    gap: 8px;
-    align-items: baseline;
-    padding: 4px 8px;
-    border-radius: var(--radius-s);
-    font-size: var(--fs-s);
-  }
-  .timeline li:hover {
-    background: var(--hover);
-  }
-  .tdot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    align-self: center;
-  }
-  .tts {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    white-space: nowrap;
-  }
-  .tclass {
-    font-weight: 600;
-    font-size: var(--fs-xs);
-  }
-  .twl,
-  .tmsg {
-    min-width: 0;
-    overflow-wrap: anywhere;
+  .prev-link {
+    margin-inline-start: 8px;
   }
   .dim {
     color: var(--text-dim);
@@ -904,16 +866,5 @@
   }
   .mono {
     font-family: var(--font-mono);
-  }
-  @container (max-width: 640px) {
-    .timeline li {
-      grid-template-columns: 10px minmax(0, 1fr);
-    }
-    .tts,
-    .tclass,
-    .twl,
-    .tmsg {
-      grid-column: 2;
-    }
   }
 </style>

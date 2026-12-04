@@ -1270,30 +1270,73 @@ button.chip:focus-visible {
   color: var(--code-find-text);
 }
 
-/* ---------- highlight.js token colors (minimal, scheme-aware) ---------- */
+/* ---------- highlight.js token colors (full editor palette, scheme-aware) ---------- */
 .hljs-keyword,
-.hljs-selector-tag {
+.hljs-selector-tag,
+.hljs-doctag {
   color: var(--code-keyword);
 }
 .hljs-string,
-.hljs-attr {
+.hljs-regexp,
+.hljs-template-tag {
   color: var(--code-string);
 }
 .hljs-number,
-.hljs-literal {
+.hljs-literal,
+.hljs-symbol,
+.hljs-bullet {
   color: var(--code-number);
 }
-.hljs-comment {
+.hljs-attr,
+.hljs-attribute,
+.hljs-property,
+.hljs-selector-id {
+  color: var(--code-attr);
+}
+.hljs-title,
+.hljs-title.function_,
+.hljs-function,
+.hljs-section {
+  color: var(--code-fn);
+}
+.hljs-section {
+  font-weight: 600;
+}
+.hljs-built_in,
+.hljs-type,
+.hljs-title.class_,
+.hljs-selector-class,
+.hljs-code {
+  color: var(--code-builtin);
+}
+.hljs-name,
+.hljs-tag,
+.hljs-variable,
+.hljs-template-variable,
+.hljs-params,
+.hljs-selector-attr,
+.hljs-selector-pseudo {
+  color: var(--code-var);
+}
+.hljs-comment,
+.hljs-quote {
   color: var(--text-dim);
   font-style: italic;
 }
-.hljs-title,
-.hljs-function {
-  color: var(--accent-text);
+.hljs-meta,
+.hljs-subst,
+.hljs-punctuation {
+  color: var(--code-meta);
 }
-.hljs-built_in,
-.hljs-type {
-  color: var(--code-builtin);
+.hljs-link {
+  color: var(--accent-text);
+  text-decoration: underline;
+}
+.hljs-emphasis {
+  font-style: italic;
+}
+.hljs-strong {
+  font-weight: 600;
 }
 /* A fenced ```diff: added / removed lines read red and green like the work
    rows' file diff (semantic tokens, so light and dark both hold). */

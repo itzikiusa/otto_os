@@ -215,9 +215,13 @@
      colour is >= 4.5:1 on --surface, --surface-2 and --surface-3 in its scheme
      (docs/design/guidelines/foundations.md §1.4). Light values below. */
   --code-keyword: #d08bf7;
-  --code-string: #5fd97a;
-  --code-number: #f0904a;
+  --code-string: #6ee787;
+  --code-number: #f4a261;
   --code-builtin: #56c8d8;
+  --code-attr: #7dc4ff;
+  --code-fn: #ffd166;
+  --code-var: #ff8fa3;
+  --code-meta: #a8b3cf;
   --code-find: #ffd54a;
   --code-find-current: #ff9800;
   --code-find-text: #1a1a1a;
@@ -270,6 +274,10 @@ html[data-scheme='light']:not([data-theme='pro-dark']) {
   --code-string: #166b2c;
   --code-number: #a8470c;
   --code-builtin: #0b6e6e;
+  --code-attr: #0a58b8;
+  --code-fn: #7c4d00;
+  --code-var: #b4234a;
+  --code-meta: #525d73;
 }
 
 /* ---------- Native theme (default) ---------- */

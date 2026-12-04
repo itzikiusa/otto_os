@@ -30,6 +30,12 @@ pub struct K8sMonitorConfigRow {
     pub metrics_server: bool,
     /// Keep per-request `path`/`method` labels on request + latency counters.
     pub request_labels: bool,
+    /// Probes stashed while `transport = 'none'` so `probes_json` stays `'[]'`
+    /// for rollback safety (older daemons that parse `'none'` as `'auto'` will
+    /// not re-enable HTTP pod probes), while switching back preserves the
+    /// operator's configured probes.
+    #[serde(skip_serializing, default)]
+    pub saved_probes: Value,
     pub updated_at: String,
 }
 
@@ -49,6 +55,7 @@ impl K8sMonitorConfigRow {
             series_cap: 1500,
             metrics_server: true,
             request_labels: false,
+            saved_probes: Value::Array(vec![]),
             updated_at: fmt(Utc::now()),
         }
     }
@@ -109,6 +116,11 @@ fn row_to_config(r: &sqlx::sqlite::SqliteRow) -> K8sMonitorConfigRow {
         series_cap: r.try_get("series_cap").unwrap_or(1500),
         metrics_server: r.try_get::<i64, _>("metrics_server").unwrap_or(1) != 0,
         request_labels: r.try_get::<i64, _>("request_labels").unwrap_or(0) != 0,
+        saved_probes: json_or(
+            &r.try_get::<String, _>("saved_probes_json")
+                .unwrap_or_else(|_| "[]".into()),
+            Value::Array(vec![]),
+        ),
         updated_at: r.get("updated_at"),
     }
 }
@@ -158,15 +170,17 @@ impl K8sMonitorRepo {
         sqlx::query(
             "INSERT INTO k8s_monitor_configs (cluster_id, enabled, interval_secs, namespaces_json,
                                               probes_json, exclusions_json, transport, concurrency,
-                                              retention_days, series_cap, metrics_server, request_labels, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                              retention_days, series_cap, metrics_server, request_labels,
+                                              saved_probes_json, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(cluster_id) DO UPDATE SET
                 enabled = excluded.enabled, interval_secs = excluded.interval_secs,
                 namespaces_json = excluded.namespaces_json, probes_json = excluded.probes_json,
                 exclusions_json = excluded.exclusions_json, transport = excluded.transport,
                 concurrency = excluded.concurrency, retention_days = excluded.retention_days,
                 series_cap = excluded.series_cap, metrics_server = excluded.metrics_server,
-                request_labels = excluded.request_labels, updated_at = excluded.updated_at",
+                request_labels = excluded.request_labels,
+                saved_probes_json = excluded.saved_probes_json, updated_at = excluded.updated_at",
         )
         .bind(&row.cluster_id)
         .bind(row.enabled as i64)
@@ -180,6 +194,11 @@ impl K8sMonitorRepo {
         .bind(row.series_cap)
         .bind(row.metrics_server as i64)
         .bind(row.request_labels as i64)
+        .bind(if row.saved_probes.is_null() {
+            "[]".to_string()
+        } else {
+            row.saved_probes.to_string()
+        })
         .bind(&now)
         .execute(&self.pool)
         .await

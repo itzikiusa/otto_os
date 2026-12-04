@@ -5,6 +5,20 @@ What changed in each Otto release, newest first. A release candidate
 release's notes are the whole section. The release workflow reads its notes
 from this file (`packaging/release-manifest.py notes`).
 
+### What's new in 0.7.8
+
+- **Kubernetes — Argo Rollouts, Deployment pod discovery, Rancher URL prefixes & Monitoring without proxy/port-forward.**
+  - *Argo Rollouts & Deployments pod visibility:* resolved pods for both standalone Deployments and Argo Rollout-managed workloads (including `workloadRef` and blue/green active + preview ReplicaSets) using strict controller-UID ownership (`Pod → ReplicaSet → Deployment/Rollout`), selector fallback via `status.selector` with active-only `rollouts-pod-template-hash` stripping, Rollout enrichment cache, and working **Show in Pods** label-selector filtering plus Rollout targets in Pod HTTP.
+  - *Monitoring on RBAC-restricted clusters (`transport: "none"`):* clusters where `pods/proxy` and `pods/portforward` are forbidden now monitor workloads cleanly via the Kubernetes API + `metrics-server` without failing or entering port-forward retry loops, preserving saved probes across rollback-safe migration `0259` and surfacing partial per-namespace RBAC notes while keeping expired auth tokens retryable.
+  - *Rancher path-prefixed kubeconfigs & drawer layout:* preserved kubeconfig server URL path prefixes (e.g. `/k8s/clusters/c-xxxxx`) across multi-file `KUBECONFIG` merges for `--raw` and proxy calls, fixed the Svelte 5 `effect_update_depth_exceeded` loop in `WorkloadPods` / `pollWhileVisible` when inspecting Deployment pods, prevented accidentally scaling Rollout-managed Deployments, and fixed flex height collapse in the drawer Pods, Logs, and Exec views.
+  - *Readable Events & end-to-end crash diagnostics ("why crashed?"):* replaced the cramped 5-column drawer Events table with a full-width stacked timeline sorted Warnings-first with relative timestamps and copy buttons; surfaced `lastState.terminated` (reason, exit code, signal, message, exit-code hint), `waiting` reasons, per-container statuses, and unhealthy conditions directly in Pod Overview with 1-click **Previous logs** deep links from Pod Overview, Events, WorkloadPods, and Monitor Events/Workloads.
+- **Global code-block syntax highlighting across all languages & themes.**
+  - Highlighted JSON (including long summary lines), YAML, Markdown, HTML/Svelte, Dockerfile, Protobuf, Groovy/Jenkinsfile, Bash, PowerShell, SQL, and 16 on-demand extended grammars across Threads, Markdown, CodeView, FileViewer, and DiffViewers with contrast-verified tokens (≥ 4.5:1 across all themes), lazy grammar engine loading within bundle budgets, and bounded fallback performance.
+- **Thread Flows — reliability, recovery, main Threads grouping & simplified starter UI.**
+  - *Reliable execution & recovery:* gave non-security `Scan` planners and before/after `FinalSummary` steps isolated ephemeral Git worktrees with shell access (preserving subdirectory `cwd`), fixed false stalls in the watchdog (tool/command-aware activity checks, bounded extensions, 60 s nudge grace), and added full `Failed`-flow recovery (**Continue flow**, explicit **Use reply** from the root thread, **Skip step**, and **Discard** with worktree cleanup).
+  - *Main Threads visibility & simpler starter:* kept main Flow threads in the main Threads list (instead of burying them under Helpers), replaced the crowded preset chip wall on New Thread with a single compact **Run a flow ▾** menu and progressive-disclosure **Options ▾** bar, and fixed Flow Monitor initial tab landing on open Questions.
+  - *Startup & archive restore stability:* separated fast preset seeding from post-adoption stale-run recovery on daemon boot and fixed archive restores against seeded built-in flow presets without clobbering workspace overrides.
+
 ### What's new in 0.7.7
 
 - **Thread Flows — native multi-agent orchestrator inside Threads.**

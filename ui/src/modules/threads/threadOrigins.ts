@@ -21,6 +21,7 @@ const HELPER_LABELS: Readonly<Record<string, string>> = {
   'pr-draft': 'Pull requests',
   'connection-diagnose': 'Connections',
   db_assist: 'Connections',
+  thread_flow: 'Flow workers',
 };
 
 export type ThreadOrigin = 'main' | 'run' | 'helper';
@@ -32,6 +33,17 @@ const sourceOf = (s: Session): string | null => {
 
 export function threadOrigin(s: Session): ThreadOrigin {
   const src = sourceOf(s);
+  // A Thread Flow's main root thread belongs in the main Threads list (both
+  // new roots stamped with `flow_root: true` and legacy roots that carried
+  // `source: "thread_flow"` with no distinct `root_session_id`). Its child
+  // stage workers stay grouped under "Flow workers".
+  const rootSid = typeof s.meta?.root_session_id === 'string' ? s.meta.root_session_id : null;
+  if (
+    s.meta?.flow_root === true ||
+    (src === 'thread_flow' && s.meta?.flow_root !== false && (rootSid === null || rootSid === s.id))
+  ) {
+    return 'main';
+  }
   if (src && (EMBEDDED_THREAD_SOURCES.has(src) || BACKGROUND_SOURCES.has(src))) return 'helper';
   // A personal agent's thread that is not its chat: a routine / manual /
   // proactive run, or work another agent delegated to it.

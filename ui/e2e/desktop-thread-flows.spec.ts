@@ -140,10 +140,10 @@ test('presets & shortcuts: create + edit a custom preset, launch it by shortcut,
   await page.goto('/#/threads');
   const bar = page.getByTestId('flow-preset-bar');
   await expect(bar).toBeVisible({ timeout: 45_000 });
-  for (const id of ['feature-implementation', 'performance-optimization', 'pr-review-readonly']) {
-    await expect(bar.getByTestId(`flow-preset-${id}`)).toBeVisible();
-  }
-  await expect(bar.getByTestId('flow-preset-feature-implementation')).toContainText('/feat');
+  await expect(bar.getByTestId('flow-picker')).toBeVisible();
+  await bar.getByTestId('flow-picker').click();
+  await expect(page.getByRole('menuitem', { name: /Feature Implementation/ })).toContainText('/feat');
+  await page.keyboard.press('Escape');
 
   // All 10 presets & shortcuts.
   await bar.getByTestId('flow-presets-all').click();
@@ -250,18 +250,20 @@ test('/review via the slash popup, a key-combo preset, all four Flow Monitor tab
   await input.click();
   await page.keyboard.press('Alt+Shift+KeyT');
   await expect(quick).toContainText('Test Coverage');
+  await page.getByTestId('flow-quick-options-toggle').click();
   await expect(page.getByTestId('flow-quick-models')).toContainText('(default)');
   await page.keyboard.press('Alt+Shift+KeyT');
   await expect(quick).toBeHidden();
 
-  // Phone width: the strip + quick config wrap, nothing runs off the edge.
+  // Phone width: the picker + quick config wrap, nothing runs off the edge.
   await page.setViewportSize({ width: 390, height: 844 });
-  await bar.getByTestId('flow-preset-performance-optimization').click();
+  await bar.getByTestId('flow-picker').click();
+  await page.getByRole('menuitem', { name: /Performance Optimization/ }).click();
   await expect(quick).toBeVisible();
   await expectNoHorizontalOverflow(page);
   await expectNoInnerOverflow(page, 'flow-preset-bar');
   await shoot(page, 'thread-flows-narrow-stage');
-  await bar.getByTestId('flow-preset-performance-optimization').click();
+  await quick.getByRole('button', { name: 'Clear flow preset' }).click();
   await page.setViewportSize({ width: 1280, height: 800 });
 
   // /review: the flow leads the popup (the built-in "review changes" drops out), and Enter picks the preset — it never starts a plain review thread.
@@ -433,7 +435,9 @@ test('real daemon: 10 built-in presets, a custom preset + shortcut and a built-i
   expect((await firstLoad).status()).toBe(200);
   await expect(page.getByTestId('new-thread-stage')).toBeVisible({ timeout: 45_000 });
   await expect(page.getByText('IDE (Beta)')).toHaveCount(0);
-  await expect(bar.getByTestId('flow-preset-feature-implementation')).toContainText(factory.find((p) => p.id === 'feature-implementation')!.shortcut);
+  await bar.getByTestId('flow-picker').click();
+  await expect(page.getByRole('menuitem', { name: /Feature Implementation/ })).toContainText(factory.find((p) => p.id === 'feature-implementation')!.shortcut);
+  await page.keyboard.press('Escape');
   await openModal();
   for (const p of factory) {
     const row = modal.getByTestId(`flow-preset-row-${p.id}`);

@@ -72,11 +72,11 @@ const STATUS_LABEL: Partial<Record<K8sResourceKind, string>> = {
  *  drawer) — never auto-appended as a generic column. */
 const HIDDEN_EXTRA: Partial<Record<K8sResourceKind, string[]>> = {
   pods: ['phase', 'message', 'containers', 'qos'],
-  deployments: ['ready', 'reason', 'paused', 'selector'],
+  deployments: ['ready', 'reason', 'paused', 'selector', 'managed_by_rollout'],
   statefulsets: ['ready', 'reason', 'selector'],
   daemonsets: ['ready', 'reason', 'selector'],
   replicasets: ['ready', 'reason', 'selector'],
-  rollouts: ['ready', 'message', 'selector'],
+  rollouts: ['ready', 'message', 'selector', 'workload_ref'],
   secrets: ['type'],
   configmaps: ['key_count'],
   services: ['selector', 'type'],

@@ -24,6 +24,7 @@
 // start a second tick (both would reschedule on settle) — it queues one rerun
 // that replaces the scheduled tick when the current run settles.
 
+import { untrack } from 'svelte';
 import { inLane, tagSignal, type Lane } from './api/lane';
 
 export interface Poller {
@@ -121,9 +122,11 @@ export function pollWhileVisible(run: PollRun, opts: PollOptions): Poller {
 
   const delay = (): number => {
     // `ms` / a numeric `hidden` are re-read per schedule: liveQuery (lib/live.ts)
-    // passes getters so the cadence follows the event socket's state.
-    const base = Math.max(opts.ms, floor);
-    const hiddenNow = opts.hidden ?? 'pause';
+    // passes getters so the cadence follows the event socket's state. Read them
+    // untracked so creating a poller inside a Svelte $effect never subscribes
+    // the effect to reactive state read by a dynamic cadence getter.
+    const base = Math.max(untrack(() => opts.ms), floor);
+    const hiddenNow = untrack(() => opts.hidden) ?? 'pause';
     const hidden = docHidden();
     const hiddenBase = typeof hiddenNow === 'number' && hidden ? Math.max(hiddenNow, floor) : base;
     const focusMult = !hidden && isUnfocusedSlow() ? UNFOCUSED_MULT : 1;

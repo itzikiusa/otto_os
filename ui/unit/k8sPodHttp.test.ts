@@ -5,6 +5,7 @@ import {
   buildK8sLogsPacket,
   defaultPort,
   fillTemplate,
+  isSensitivePodHttpPath,
   parseHeaderLines,
   pathProblem,
   podHttpToApiDraft,
@@ -35,6 +36,7 @@ test('path rule mirrors the daemon', () => {
 
 test('workload kinds and default port', () => {
   assert.equal(workloadKindFor('deployments'), 'deployment');
+  assert.equal(workloadKindFor('rollouts'), 'rollout');
   assert.equal(workloadKindFor('services'), null);
   assert.equal(defaultPort({ spec: { containers: [{ ports: [{ name: 'grpc', containerPort: 9090 }, { name: 'management', containerPort: 8081 }] }] } }), 8081);
   assert.equal(defaultPort({ spec: { template: { spec: { containers: [{ ports: [{ name: 'http', containerPort: 8000 }] }] } } } }), 8000);
@@ -130,4 +132,13 @@ test('parseHeaderLines flags malformed header lines instead of omitting them', (
   const badName = parseHeaderLines('Bad Header: 1');
   assert.equal(badName.invalidLine, 1);
   assert.match(badName.error ?? '', /invalid header name/i);
+});
+
+test('isSensitivePodHttpPath mirrors daemon segment rule exactly', () => {
+  for (const p of ['/actuator/env', '/manage/env', '/env', '/actuator/configprops.json', '/management/heapdump?live=1', '/actuator/%65nv;x=1', '/jolokia/read']) {
+    assert.equal(isSensitivePodHttpPath(p), true, `expected sensitive: ${p}`);
+  }
+  for (const p of ['/actuator/health', '/actuator/beans', '/actuator/mappings', '/actuator/loggers', '/actuator/info', '/api/environment']) {
+    assert.equal(isSensitivePodHttpPath(p), false, `expected view-only: ${p}`);
+  }
 });

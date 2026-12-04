@@ -18,6 +18,7 @@ import { k8sApi } from '../api/k8s';
 import { resourcesPollMs, resourcesValidator } from '../k8s/resourcePoll';
 import { TickCoalescer, browserTickEnv } from '../k8s/monitor/tickCoalescer';
 import { parseClusterUi, type K8sClusterUi, type K8sDrawerTab, type K8sMonitorUi } from '../k8s/viewState';
+import { matchesLabelSelector } from '../k8s/labelSelector';
 import type {
   ImportK8sClusterReq,
   K8sCapabilities,
@@ -39,11 +40,16 @@ export type { K8sDrawerTab, K8sMonitorUi, K8sClusterUi } from '../k8s/viewState'
  *  (another kind, the Monitor, another module) paints at once (K-2). */
 const ROWS_CACHE_MAX = 4;
 
-/** A row identity inside the current cluster+kind (the route's `<ns>/<name>`). */
-export interface K8sSelection {
+export interface K8sSelection { ns: string; name: string }
+export interface K8sLogsIntent {
   ns: string;
-  name: string;
+  pod: string;
+  container?: string;
+  previous?: boolean;
+  expectedPodUid?: string;
+  expectedFinishedAt?: string;
 }
+export interface K8sTransientTab { ns: string; name: string; tab: K8sDrawerTab }
 
 /** An active k9s terminal session tagged with its owning cluster + namespace (UX #89). */
 export interface K8sK9sSession {
@@ -216,6 +222,9 @@ class K8sStore {
   filter = $state('');
   selected: K8sSelection | null = $state(null);
   drawerTab: K8sDrawerTab = $state('overview');
+  /** Target-scoped one-shot drawer tab override from cross-links (so browser Back never leaks it). */
+  transientDrawerTab: K8sTransientTab | null = $state(null);
+  logsIntent: K8sLogsIntent | null = $state(null);
   autoRefresh = $state(lsGet(AUTO_KEY) !== '0');
 
   // --- resource cache -----------------------------------------------------------
@@ -262,8 +271,14 @@ class K8sStore {
   private readonly hay = $derived(this.rows.map(rowHaystack));
   readonly filteredRows = $derived.by(() => {
     if (this.rowsKey !== this.currentKey) return [];
-    const q = this.filter.trim().toLowerCase();
-    if (!q) return this.rows;
+    const raw = this.filter.trim();
+    if (!raw) return this.rows;
+    if (raw.toLowerCase().startsWith('label:')) {
+      const sel = raw.slice(6).trim();
+      if (!sel) return this.rows;
+      return this.rows.filter((r) => matchesLabelSelector(r.labels, sel));
+    }
+    const q = raw.toLowerCase();
     const hay = this.hay;
     return this.rows.filter((_, i) => hay[i].includes(q));
   });
@@ -406,11 +421,11 @@ class K8sStore {
     this.paintCached();
   }
 
-  setNamespace(ns: string): void {
+  setNamespace(ns: string, keepSelection = false): void {
     ns = ns.trim().toLowerCase();
     if (ns === this.namespace) return;
     this.namespace = ns;
-    this.selected = null;
+    if (!keepSelection) this.selected = null;
     if (this.clusterId) lsSet(NS_KEY(this.clusterId), ns);
     this.paintCached();
   }
@@ -533,7 +548,23 @@ class K8sStore {
 
   select(sel: K8sSelection | null, tab?: K8sDrawerTab): void {
     this.selected = sel;
+    if (!sel) this.transientDrawerTab = null;
     if (tab) this.drawerTab = tab;
+  }
+
+  setTransientTab(tab: K8sDrawerTab, target: K8sSelection, logsIntent?: K8sLogsIntent | null): void {
+    this.transientDrawerTab = { ns: target.ns, name: target.name, tab };
+    if (logsIntent !== undefined) this.logsIntent = logsIntent;
+  }
+  drawerTabFor(sel: K8sSelection | null): K8sDrawerTab {
+    const tr = this.transientDrawerTab;
+    return sel && tr && tr.ns === sel.ns && tr.name === sel.name ? tr.tab : this.drawerTab;
+  }
+  consumeLogsIntent(ns: string, pod: string): K8sLogsIntent | null {
+    const intent = this.logsIntent;
+    if (!intent || intent.ns !== ns || intent.pod !== pod) return null;
+    this.logsIntent = null;
+    return intent;
   }
 
   async loadNamespaces(): Promise<void> {

@@ -28,6 +28,7 @@
     lineText,
     type LogLine,
   } from './logRing';
+  import { friendlyLogsError } from './podDiagnostics';
 
   interface Props {
     clusterId: string;
@@ -40,10 +41,15 @@
     /** Display name for downloads in workload mode. */
     title?: string;
     containers: K8sContainer[];
+    /** One-shot initial container + previous-instance seed (e.g. from a crash callout). */
+    initialContainer?: string;
+    initialPrevious?: boolean;
+    /** Optional warning shown when a historical Monitor link points at a newer pod/restart instance. */
+    instanceNote?: string;
     /** Workload mode: jump to one pod's own drawer (Logs tab). */
     onopenpod?: (pod: string) => void;
   }
-  let { clusterId, ns, pod = '', selector = '', title = '', containers, onopenpod }: Props = $props();
+  let { clusterId, ns, pod = '', selector = '', title = '', containers, initialContainer = '', initialPrevious = false, instanceNote = '', onopenpod }: Props = $props();
 
   const multi = $derived(!pod && !!selector);
   /** Stable color per pod so interleaved lines are scannable. */
@@ -71,10 +77,12 @@
     { v: '24h', l: '24h' },
   ];
 
-  let container = $state('');
+  // svelte-ignore state_referenced_locally
+  let container = $state(initialContainer);
   let tail = $state(500);
   let since = $state('');
-  let previous = $state(false);
+  // svelte-ignore state_referenced_locally
+  let previous = $state(initialPrevious);
   let follow = $state(false);
   let timestamps = $state(false);
   let wrapLines = $state(false);
@@ -137,8 +145,8 @@
   function ingest(text: string): void {
     const streamErr = ring.ingest(text, multi);
     if (streamErr) {
-      error = streamErr.message;
-      announce(`Log stream failed: ${streamErr.message}`, { assertive: true });
+      error = friendlyLogsError(streamErr.message, previous);
+      announce(`Log stream failed: ${error}`, { assertive: true });
     }
     scheduleFlush();
   }
@@ -186,8 +194,8 @@
       if (ac.signal.aborted) return;
       const tailErr = ring.finish(multi);
       if (tailErr) {
-        error = tailErr.message;
-        announce(`Log stream failed: ${tailErr.message}`, { assertive: true });
+        error = friendlyLogsError(tailErr.message, previous);
+        announce(`Log stream failed: ${error}`, { assertive: true });
       }
       flush();
       if (wasFollow && !error) {
@@ -195,18 +203,21 @@
         announce('Log stream disconnected. Select Reconnect to resume.');
       }
     } catch (e) {
-      if (!ac.signal.aborted) error = providerErrorText(e);
+      if (!ac.signal.aborted) error = friendlyLogsError(providerErrorText(e), previous);
     } finally {
       if (abort === ac) streaming = false;
     }
   }
 
   // Default container once the list arrives (first non-init). Workload mode
-  // defaults to ALL containers (kubectl --all-containers).
+  // defaults to ALL containers (kubectl --all-containers). Preserve a seeded
+  // `initialContainer` until the manifest's container list has loaded.
   $effect(() => {
-    const first = multi ? '' : (containers.find((c) => !c.init)?.name ?? '');
+    const list = containers;
+    const first = multi ? '' : (list.find((c) => !c.init)?.name ?? '');
     untrack(() => {
-      if (!container || !containers.some((c) => c.name === container)) container = first;
+      if (!list.length) return;
+      if (!container || !list.some((c) => c.name === container)) container = first;
     });
   });
 
@@ -392,6 +403,9 @@
     <button class="icon-btn" onclick={download} title="Download" aria-label="Download logs" disabled={!lineCount}><Icon name="arrowDown" size={13} /></button>
   </div>
 
+  {#if instanceNote}
+    <div class="omit-bar" data-testid="k8s-logs-instance-note">{instanceNote}</div>
+  {/if}
   {#if error}
     <div class="err-wrap"><LoadState variant="compact" what="logs" {error} empty={false} onretry={() => void start()} /></div>
   {/if}
@@ -452,8 +466,10 @@
   .logs {
     display: flex;
     flex-direction: column;
+    flex: 1;
     height: 100%;
     min-height: 0;
+    overflow: hidden;
   }
   .logs-bar {
     display: flex;
@@ -462,6 +478,7 @@
     padding: 6px 10px;
     border-bottom: 1px solid var(--border);
     flex-wrap: wrap;
+    flex-shrink: 0;
   }
   .input.sm {
     height: 24px;

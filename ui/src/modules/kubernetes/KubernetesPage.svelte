@@ -84,7 +84,9 @@
       k8s.selectCluster(id);
       if (isKind(kind)) k8s.setKind(kind);
       if (name !== undefined && ns !== undefined) {
-        const sel = { ns: ns === '-' ? '' : ns, name };
+        const targetNs = ns === '-' ? '' : ns;
+        if (targetNs && k8s.namespace !== '' && k8s.namespace !== targetNs) k8s.setNamespace(targetNs);
+        const sel = { ns: targetNs, name };
         if (k8s.selected?.ns !== sel.ns || k8s.selected?.name !== sel.name) k8s.select(sel);
       } else if (k8s.selected) {
         k8s.select(null);

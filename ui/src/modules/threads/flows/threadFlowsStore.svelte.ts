@@ -18,6 +18,8 @@ class ThreadFlowsStore {
   snapshots = $state.raw<Record<string, FlowRunSnapshot>>({});
   /** root session id → its latest run id. */
   bySession = $state.raw<Record<string, string>>({});
+  /** sessionId → lookup status ('loading' | 'error:…') for Flow Monitor feedback. */
+  sessionLookup = $state.raw<Record<string, { loading: boolean; error: string | null }>>({});
   /** The Flow Monitor's open view (the banner's badges jump to one). */
   monitorTab = $state<'tasks' | 'questions' | 'review' | 'summary'>('tasks');
   /** runId → how many findings the Review tab showed last (its "new" count). */
@@ -25,6 +27,10 @@ class ThreadFlowsStore {
   private presetsFor: string | null | undefined = undefined;
   /** Sessions whose runs were looked up (sessionId → workspaceId). */
   private watched = new Map<string, string>();
+  /** Plain non-reactive in-flight & failed lookup sets so reading them never
+   *  subscribes a caller's $effect to `sessionLookup` (prevents auto-retry loops). */
+  private lookupsInFlight = new Set<string>();
+  private failedLookups = new Map<string, string>();
   private loading = new Map<string, Promise<FlowRunSnapshot | null>>();
   /** Events that arrived while their run was being (re)fetched: replayed in
    *  order onto the fetched snapshot, which may predate them. */
@@ -97,21 +103,35 @@ class ThreadFlowsStore {
   /** Find a thread's latest run (once per thread; events keep it fresh after). */
   async ensureForSession(workspaceId: string, sessionId: string, force = false): Promise<void> {
     this.live();
-    if (this.watched.has(sessionId) && !force) return;
-    this.watched.set(sessionId, workspaceId);
+    if (!force && (this.watched.has(sessionId) || this.failedLookups.has(sessionId) || this.lookupsInFlight.has(sessionId))) return;
+    if (this.lookupsInFlight.has(sessionId)) return;
+    this.lookupsInFlight.add(sessionId);
+    this.failedLookups.delete(sessionId);
+    this.sessionLookup = { ...this.sessionLookup, [sessionId]: { loading: true, error: null } };
     try {
       const { runs } = await flowsApi.listFlowRuns(workspaceId, { session_id: sessionId, limit: 1 });
       const run = runs[0];
-      if (run) await this.loadRun(run.id);
-    } catch {
-      // No flow API (an older daemon) or offline: the thread simply has no banner.
+      if (run) {
+        const snap = await this.loadRun(run.id);
+        if (!snap) throw new Error('Couldn’t load the flow snapshot');
+      }
+      this.watched.set(sessionId, workspaceId);
+      this.sessionLookup = { ...this.sessionLookup, [sessionId]: { loading: false, error: null } };
+    } catch (e) {
+      // Track failed sessions separately: normal renders stay on a stable Retry
+      // state without re-requesting, while reconnect (`resync`) retries them.
+      this.failedLookups.set(sessionId, workspaceId);
+      this.sessionLookup = { ...this.sessionLookup, [sessionId]: { loading: false, error: loadErrorText(e) } };
+    } finally {
+      this.lookupsInFlight.delete(sessionId);
     }
   }
 
-  /** Events may have been lost: refetch every held run and re-check watched threads without one. */
+  /** Events may have been lost: refetch every held run and re-check watched/failed threads. */
   resync(): void {
     for (const id of Object.keys(this.snapshots)) void this.loadRun(id);
     for (const [sid, wid] of this.watched) if (!this.bySession[sid]) void this.ensureForSession(wid, sid, true);
+    for (const [sid, wid] of [...this.failedLookups]) void this.ensureForSession(wid, sid, true);
   }
 
   async loadPresets(workspaceId: string | null, force = false): Promise<void> {
@@ -174,8 +194,14 @@ class ThreadFlowsStore {
     return snap;
   }
 
-  async control(runId: string, action: FlowControlAction, stepKey?: string): Promise<void> {
-    this.put(await flowsApi.controlFlowRun(runId, { action, ...(stepKey ? { step_key: stepKey } : {}) }));
+  async control(runId: string, action: FlowControlAction, stepKey?: string, adoptReply?: boolean): Promise<void> {
+    this.put(
+      await flowsApi.controlFlowRun(runId, {
+        action,
+        ...(stepKey ? { step_key: stepKey } : {}),
+        ...(adoptReply ? { adopt_reply: true } : {}),
+      }),
+    );
   }
 
   async answer(runId: string, questionId: string, answer: string, dismiss = false): Promise<void> {

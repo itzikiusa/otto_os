@@ -28,7 +28,7 @@
   import type { K8sPodAction, K8sPodHttpMethod, K8sPodHttpReq, K8sPodHttpResp, K8sPodHttpResult } from '../../lib/api/types';
   import { confirmProd, isProdEnv } from '../../lib/confirmProd';
   import { clusterLabel } from './k8s-util';
-  import { ACTUATOR_PRESETS, LOG_LEVELS, defaultPort, fillTemplate, parseHeaderLines, pathProblem, podHttpToApiDraft, prettyBody, templateVars } from './podHttp';
+  import { ACTUATOR_PRESETS, LOG_LEVELS, defaultPort, fillTemplate, isSensitivePodHttpPath, parseHeaderLines, pathProblem, podHttpToApiDraft, prettyBody, templateVars } from './podHttp';
 
   interface Props {
     clusterId: string;
@@ -145,8 +145,9 @@
       headerError ??
       (varNames.some((v) => !(vars[v] ?? '').trim()) ? 'Fill in every {{variable}}' : null),
   );
+  const sensitiveRead = $derived(method === 'GET' && isSensitivePodHttpPath(filledPath));
   const mutating = $derived(method !== 'GET');
-  const blockedByRole = $derived(mutating && !canMutate);
+  const blockedByRole = $derived((mutating || sensitiveRead) && !canMutate);
   const targetName = $derived(target === 'pod' && pod ? pod : (workload?.name ?? pod ?? ''));
 
   function headersToText(h: Record<string, string> | undefined): string {

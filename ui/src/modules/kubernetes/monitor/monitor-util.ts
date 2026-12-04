@@ -112,9 +112,23 @@ export function collectorLine(
   if (!status) return 'Waiting for the first cycle…';
   if (!status.last_ok_at && status.last_error) return `Error: ${status.last_error}`;
   const parts = [`last cycle ${status.last_cycle_at ? ago(status.last_cycle_at) || 'never' : 'never'}`];
-  if (status.pods_seen) parts.push(`${status.pods_scraped}/${status.pods_seen} pods scraped`);
+  if (status.pods_seen) {
+    parts.push(
+      status.transport_used === 'none'
+        ? `${status.pods_seen} pods observed`
+        : `${status.pods_scraped}/${status.pods_seen} pods scraped`,
+    );
+  }
   if (status.cycle_ms) parts.push(`${(status.cycle_ms / 1000).toFixed(1)}s`);
-  if (status.transport_used) parts.push(status.transport_used === 'proxy' ? 'via proxy' : 'via port-forward');
+  if (status.transport_used) {
+    parts.push(
+      status.transport_used === 'proxy'
+        ? 'via proxy'
+        : status.transport_used === 'none'
+          ? 'API + metrics-server'
+          : 'via port-forward',
+    );
+  }
   if (status.last_error) parts.push(status.last_error);
   return parts.join(' · ');
 }

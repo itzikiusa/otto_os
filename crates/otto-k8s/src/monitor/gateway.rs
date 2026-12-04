@@ -71,6 +71,7 @@ pub struct KubeProxy {
     child: Mutex<Child>,
     dir: PathBuf,
     sock: PathBuf,
+    api_prefix: String,
     fingerprint: String,
     idle: Mutex<Vec<SendRequest<Full<Bytes>>>>,
 }
@@ -118,7 +119,8 @@ impl KubeProxy {
         let dir = private_dir()?;
         let sock = dir.join("s");
         let sock_arg = format!("--unix-socket={}", sock.display());
-        let accept = format!("--accept-paths={accept_paths}");
+        let accept_effective = prefix_accept_paths(accept_paths, k.api_prefix());
+        let accept = format!("--accept-paths={accept_effective}");
         let reject = format!("--reject-methods={reject_methods}");
         let argv = k.argv_stream(["proxy", sock_arg.as_str(), accept.as_str(), reject.as_str()]);
         let mut cmd = Command::new(&k.program);
@@ -146,6 +148,7 @@ impl KubeProxy {
             child: Mutex::new(child),
             dir,
             sock,
+            api_prefix: k.api_prefix().to_string(),
             fingerprint,
             idle: Mutex::new(Vec::new()),
         };
@@ -258,9 +261,10 @@ impl KubeProxy {
         max_body: usize,
     ) -> Result<RawResponse> {
         let mut sender = self.connection().await?;
+        let full_path = crate::cli::apply_api_prefix(&self.api_prefix, path);
         let mut req = hyper::Request::builder()
             .method(method)
-            .uri(path)
+            .uri(full_path.as_str())
             // kubectl proxy's default --accept-hosts only admits localhost.
             .header(hyper::header::HOST, "localhost");
         for (k, v) in headers {
@@ -413,11 +417,44 @@ fn private_dir() -> Result<PathBuf> {
     Err(Error::Internal("kubectl proxy dir: no free name".into()))
 }
 
+/// Prefix every `^/` entry in a comma-separated `--accept-paths` regex list
+/// with the regex-escaped `api_prefix` (for Rancher / path-proxied clusters).
+pub(crate) fn prefix_accept_paths(accept_paths: &str, api_prefix: &str) -> String {
+    if api_prefix.is_empty() {
+        return accept_paths.to_string();
+    }
+    let mut escaped = String::with_capacity(api_prefix.len());
+    for ch in api_prefix.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+        ) {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    accept_paths
+        .split(',')
+        .map(|entry| {
+            if let Some(rest) = entry.strip_prefix("^/") {
+                format!("^{escaped}/{rest}")
+            } else {
+                entry.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// Program + argv + env + the mtimes of the kubeconfig files kubectl reads.
 /// Kept in memory only (the env may carry AWS credentials).
 fn fingerprint(k: &Kubectl) -> String {
     let mut s = String::new();
     s.push_str(&k.program);
+    if !k.api_prefix.is_empty() {
+        s.push('\u{4}');
+        s.push_str(&k.api_prefix);
+    }
     for a in &k.base_stream {
         s.push('\u{1}');
         s.push_str(a);
@@ -491,8 +528,25 @@ mod tests {
             base: base_stream.clone(),
             base_stream,
             env: vec![],
+            api_prefix: String::new(),
             reauth: None,
         }
+    }
+
+    #[test]
+    fn accept_paths_prefix_escapes_and_anchors_every_entry() {
+        assert_eq!(prefix_accept_paths(ACCEPT_PATHS, ""), ACCEPT_PATHS);
+        assert_eq!(
+            prefix_accept_paths(
+                r"^/api/v1/pods$,^/apis/metrics\.k8s\.io/v1beta1/pods$",
+                "/k8s/clusters/c-k6cbk"
+            ),
+            r"^/k8s/clusters/c-k6cbk/api/v1/pods$,^/k8s/clusters/c-k6cbk/apis/metrics\.k8s\.io/v1beta1/pods$"
+        );
+        assert_eq!(
+            prefix_accept_paths("^/api/v1/pods$", "/p.1/a+b"),
+            r"^/p\.1/a\+b/api/v1/pods$"
+        );
     }
 
     #[test]

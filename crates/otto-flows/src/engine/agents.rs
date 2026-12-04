@@ -75,6 +75,12 @@ impl<'a> Call<'a> {
         self
     }
 
+    pub(super) fn isolated(mut self, cwd: Option<&'a Path>) -> Self {
+        self.cwd = cwd;
+        self.detached = cwd.is_some();
+        self
+    }
+
     pub(super) fn delta(mut self, delta_only: bool) -> Self {
         self.delta_only = delta_only;
         self
@@ -89,7 +95,9 @@ impl<'a> Call<'a> {
 impl Stage<'_> {
     pub(super) async fn call(&self, job: Call<'_>) -> Result<Option<Receipt>> {
         let key = self.key(job.key);
-        if let Some(value) = self.service.store.checkpoint(&self.run.id, &key).await? {
+        if let Some(value) = self.service.store.checkpoint(&self.run.id, &key).await?
+            && !value.is_null()
+        {
             return Ok(Some(serde_json::from_value(value)?));
         }
         for _ in 0..5 {
@@ -523,6 +531,7 @@ impl Stage<'_> {
         let mut session = agent.session_id.clone();
         let mut heartbeat = Instant::now();
         let mut nudge = None;
+        let mut stall_extensions: u8 = 0;
         let mut exit_error = None;
         let mut last_resource = Instant::now();
         let mut last_progress = Instant::now();
@@ -570,6 +579,7 @@ impl Stage<'_> {
                     };
                     heartbeat = Instant::now();
                     nudge = None;
+                    stall_extensions = 0;
                     if state_change || last_progress.elapsed() >= Duration::from_millis(250) {
                         self.progress(&agent.id, &session, Some(text), status, true, elapsed()).await?;
                         last_progress = Instant::now();
@@ -594,8 +604,13 @@ impl Stage<'_> {
                     } else if current.status == AgentStatus::WaitingLock {
                         heartbeat = Instant::now();
                         nudge = None;
+                        stall_extensions = 0;
                     } else if current.status != AgentStatus::WaitingInput && heartbeat.elapsed() > watchdog::stall_after(agent.budget_secs) {
-                        if let Some(thread) = &session && self.service.executor.command_running(thread).await {
+                        if stall_extensions < 2
+                            && let Some(thread) = &session
+                            && self.service.executor.command_running(thread).await
+                        {
+                            stall_extensions += 1;
                             heartbeat = Instant::now();
                             nudge = None;
                             self.progress(&agent.id, &session, Some("Command running".into()), current.status, true, elapsed).await?;
@@ -606,7 +621,17 @@ impl Stage<'_> {
                                 if let Some(thread) = &session { let _ = self.service.executor.nudge(thread).await; }
                                 nudge = Some(Instant::now());
                             }
-                            Some(at) if at.elapsed() > Duration::from_secs(15) => {
+                            Some(at) if at.elapsed() > Duration::from_secs(60) => {
+                                if stall_extensions < 2
+                                    && let Some(thread) = &session
+                                    && self.service.executor.command_running(thread).await
+                                {
+                                    stall_extensions += 1;
+                                    heartbeat = Instant::now();
+                                    nudge = None;
+                                    self.progress(&agent.id, &session, Some("Working".into()), current.status, true, elapsed).await?;
+                                    continue;
+                                }
                                 exit_error = Some("agent stalled after a progress check".into());
                                 stop_deadline.get_or_insert(tokio::time::Instant::now() + Duration::from_secs(15));
                                 child_cancel.cancel();

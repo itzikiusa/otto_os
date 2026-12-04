@@ -507,6 +507,11 @@ pub struct Kubectl {
     /// Same flags without `--request-timeout`, for exec/logs -f/k9s streams.
     pub base_stream: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// URL path prefix from the active context's `cluster.server` (e.g.
+    /// `"/k8s/clusters/c-k6cbk"` for Rancher proxies; `""` for root API servers).
+    /// `kubectl get --raw` and `kubectl proxy` strip the server path when a
+    /// request starts with `/`, so callers prepend this via [`Self::raw_path`].
+    pub api_prefix: String,
     /// KS-2: set when this handle uses a CACHED exec-token overlay. On a
     /// credentials-rejected failure the runner calls it once — it drops the
     /// cached token and builds a fresh handle — and retries the call.
@@ -566,13 +571,31 @@ impl Kubectl {
         cluster: &K8sCluster,
         env: Vec<(String, String)>,
     ) -> Self {
+        let api_prefix = kubeconfig_api_prefix(
+            cluster.kubeconfig_path.as_deref(),
+            &cluster.context_name,
+            &env,
+        );
         Self {
             program: program.into(),
             base: base_args(cluster),
             base_stream: base_args_stream(cluster),
             env,
+            api_prefix,
             reauth: None,
         }
+    }
+
+    /// The kubeconfig server's base path prefix (e.g. `"/k8s/clusters/c-abc"`),
+    /// or `""` when the API server is mounted at `/`.
+    pub fn api_prefix(&self) -> &str {
+        &self.api_prefix
+    }
+
+    /// Prefix a root-relative Kubernetes API path (e.g. `"/api/v1/..."`) with
+    /// [`Self::api_prefix`] for `kubectl get --raw` and `kubectl proxy`.
+    pub fn raw_path(&self, path: &str) -> String {
+        apply_api_prefix(&self.api_prefix, path)
     }
 
     /// Attach the KS-2 re-auth hook (cached-overlay handles only).
@@ -724,6 +747,198 @@ impl Kubectl {
     }
 }
 
+/// Prefix a root-relative Kubernetes API path with a server base path (e.g.
+/// Rancher's `/k8s/clusters/c-abc`), avoiding double-prefixing.
+pub fn apply_api_prefix(api_prefix: &str, path: &str) -> String {
+    if api_prefix.is_empty() {
+        return path.to_string();
+    }
+    if path == api_prefix
+        || path
+            .strip_prefix(api_prefix)
+            .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('?'))
+    {
+        return path.to_string();
+    }
+    if path.starts_with('/') {
+        format!("{api_prefix}{path}")
+    } else {
+        format!("{api_prefix}/{path}")
+    }
+}
+
+/// Extract a normalised path prefix from a kubeconfig `cluster.server` URL
+/// (`https://rancher.example/k8s/clusters/c-abc/` → `"/k8s/clusters/c-abc"`,
+/// `https://k8s.example:6443` → `""`).
+pub fn extract_server_path_prefix(server: &str) -> String {
+    let s = server.trim();
+    let Some((_, after_scheme)) = s.split_once("://") else {
+        return String::new();
+    };
+    let Some(slash) = after_scheme.find('/') else {
+        return String::new();
+    };
+    let path_and_rest = &after_scheme[slash..];
+    let path_only = path_and_rest.split(['?', '#']).next().unwrap_or("");
+    let trimmed = path_only.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "/" {
+        return String::new();
+    }
+    if trimmed.split('/').any(|seg| seg == "..")
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return String::new();
+    }
+    trimmed.to_string()
+}
+
+/// Extract the active context's `cluster.server` path prefix from one
+/// kubeconfig YAML document.
+pub fn server_path_prefix_from_yaml(yaml: &str, context_name: &str) -> Option<String> {
+    server_path_prefix_from_yamls(&[yaml], context_name)
+}
+
+/// Extract the active context's `cluster.server` path prefix across one or
+/// more kubeconfig YAML documents using client-go first-wins merge precedence
+/// (`current-context`, `contexts`, and `clusters` may live in separate files in
+/// a multi-file `KUBECONFIG`).
+pub fn server_path_prefix_from_yamls<S: AsRef<str>>(
+    yamls: &[S],
+    context_name: &str,
+) -> Option<String> {
+    use std::collections::HashMap;
+    let mut current_ctx: Option<String> = None;
+    let mut contexts: HashMap<String, String> = HashMap::new();
+    let mut clusters: HashMap<String, String> = HashMap::new();
+
+    for raw in yamls {
+        let Ok(doc) = serde_yaml::from_str::<Value>(raw.as_ref()) else {
+            continue;
+        };
+        if current_ctx.is_none() {
+            if let Some(c) = doc
+                .get("current-context")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                current_ctx = Some(c.to_string());
+            }
+        }
+        if let Some(list) = doc.get("contexts").and_then(Value::as_array) {
+            for item in list {
+                if let (Some(name), Some(cluster)) = (
+                    item.get("name").and_then(Value::as_str),
+                    item.pointer("/context/cluster").and_then(Value::as_str),
+                ) {
+                    contexts
+                        .entry(name.to_string())
+                        .or_insert_with(|| cluster.to_string());
+                }
+            }
+        }
+        if let Some(list) = doc.get("clusters").and_then(Value::as_array) {
+            for item in list {
+                if let (Some(name), Some(server)) = (
+                    item.get("name").and_then(Value::as_str),
+                    item.pointer("/cluster/server").and_then(Value::as_str),
+                ) {
+                    clusters
+                        .entry(name.to_string())
+                        .or_insert_with(|| server.to_string());
+                }
+            }
+        }
+    }
+
+    let target_ctx = if context_name.trim().is_empty() {
+        current_ctx.as_deref()?
+    } else {
+        context_name.trim()
+    };
+    let cluster_name = contexts.get(target_ctx)?;
+    let server = clusters.get(cluster_name)?;
+    Some(extract_server_path_prefix(server))
+}
+
+/// Resolve the active context's server path prefix from the kubeconfig file(s)
+/// kubectl will load (merging multi-file `KUBECONFIG` lists with first-wins
+/// precedence), memoised by `(all contributing (path, mtime), context)`.
+fn kubeconfig_api_prefix(
+    kubeconfig_path: Option<&str>,
+    context_name: &str,
+    env: &[(String, String)],
+) -> String {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::time::SystemTime;
+
+    let files: Vec<PathBuf> =
+        if let Some(p) = kubeconfig_path.map(str::trim).filter(|p| !p.is_empty()) {
+            std::env::split_paths(p).collect()
+        } else {
+            let env_kc = env
+                .iter()
+                .find(|(k, _)| k == "KUBECONFIG")
+                .map(|(_, v)| v.clone())
+                .or_else(|| std::env::var("KUBECONFIG").ok())
+                .filter(|v| !v.trim().is_empty());
+            match env_kc {
+                Some(v) => std::env::split_paths(&v).collect(),
+                None => dirs::home_dir()
+                    .map(|h| vec![h.join(".kube").join("config")])
+                    .unwrap_or_default(),
+            }
+        };
+
+    let mut existing: Vec<(PathBuf, u128)> = Vec::new();
+    for path in files {
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > 4 * 1024 * 1024 {
+            continue;
+        }
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        existing.push((path, mtime));
+    }
+    if existing.is_empty() {
+        return String::new();
+    }
+
+    type ApiPrefixCache = Mutex<HashMap<(Vec<(PathBuf, u128)>, String), String>>;
+    static CACHE: OnceLock<ApiPrefixCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let ctx_key = context_name.trim().to_string();
+    let key = (existing.clone(), ctx_key.clone());
+
+    if let Ok(guard) = cache.lock() {
+        if let Some(cached) = guard.get(&key) {
+            return cached.clone();
+        }
+    }
+
+    let yamls: Vec<String> = existing
+        .iter()
+        .filter_map(|(path, _)| std::fs::read_to_string(path).ok())
+        .collect();
+    let prefix = server_path_prefix_from_yamls(&yamls, &ctx_key).unwrap_or_default();
+
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 128 {
+            guard.clear();
+        }
+        guard.insert(key, prefix.clone());
+    }
+    prefix
+}
+
 /// Parse kubectl's JSON output; an empty stdout (e.g. `get` with nothing to
 /// show in some versions) is an empty object rather than an error.
 pub fn parse_json(stdout: &str) -> Result<Value> {
@@ -745,8 +960,92 @@ mod tests {
             base: vec!["-c".into(), script.into()],
             base_stream: vec![],
             env: vec![],
+            api_prefix: String::new(),
             reauth: None,
         }
+    }
+
+    #[test]
+    fn extracts_server_path_prefix_from_kubeconfig() {
+        assert_eq!(
+            extract_server_path_prefix("https://rancher-prod.msdbs.com/k8s/clusters/c-k6cbk"),
+            "/k8s/clusters/c-k6cbk"
+        );
+        assert_eq!(
+            extract_server_path_prefix("https://rancher-prod.msdbs.com/k8s/clusters/c-k6cbk/"),
+            "/k8s/clusters/c-k6cbk"
+        );
+        assert_eq!(
+            extract_server_path_prefix("https://k8sapi.msdbs.com:6448"),
+            ""
+        );
+        assert_eq!(
+            extract_server_path_prefix("https://k8sapi.msdbs.com:6448/"),
+            ""
+        );
+        assert_eq!(
+            apply_api_prefix("/k8s/clusters/c-k6cbk", "/api/v1/pods"),
+            "/k8s/clusters/c-k6cbk/api/v1/pods"
+        );
+        assert_eq!(
+            apply_api_prefix("/k8s/clusters/c-k6cbk", "/k8s/clusters/c-k6cbk/api/v1/pods"),
+            "/k8s/clusters/c-k6cbk/api/v1/pods"
+        );
+        assert_eq!(apply_api_prefix("", "/api/v1/pods"), "/api/v1/pods");
+
+        let yaml = r#"
+apiVersion: v1
+kind: Config
+current-context: groove-prod
+contexts:
+  - name: groove-prod
+    context:
+      cluster: groove-prod
+      user: u1
+  - name: direct
+    context:
+      cluster: direct
+      user: u2
+clusters:
+  - name: groove-prod
+    cluster:
+      server: https://rancher-prod.msdbs.com/k8s/clusters/c-k6cbk
+  - name: direct
+    cluster:
+      server: https://k8s.example:6443
+"#;
+        assert_eq!(
+            server_path_prefix_from_yaml(yaml, "groove-prod").as_deref(),
+            Some("/k8s/clusters/c-k6cbk")
+        );
+        assert_eq!(
+            server_path_prefix_from_yaml(yaml, "direct").as_deref(),
+            Some("")
+        );
+
+        // Multi-file merged KUBECONFIG: context in file 1, cluster in file 2.
+        let file1 = r#"
+apiVersion: v1
+kind: Config
+current-context: prod-ctx
+contexts:
+  - name: prod-ctx
+    context:
+      cluster: rancher-cluster
+      user: u1
+"#;
+        let file2 = r#"
+apiVersion: v1
+kind: Config
+clusters:
+  - name: rancher-cluster
+    cluster:
+      server: https://rancher-prod.msdbs.com/k8s/clusters/c-k6cbk
+"#;
+        assert_eq!(
+            server_path_prefix_from_yamls(&[file1, file2], "").as_deref(),
+            Some("/k8s/clusters/c-k6cbk")
+        );
     }
 
     /// S6-16: a tolerant step (rollout status) reports "not complete" for an

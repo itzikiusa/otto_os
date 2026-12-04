@@ -12,7 +12,7 @@
   import { copyWithToast } from '../../lib/clipboard';
   import { formatBytes } from '../../lib/metric-format';
   import { formatHtml } from '../../lib/formatHtml';
-  import { ensureHljs, highlightLine, langFromPath } from '../../lib/hl';
+  import { ensureHljs, highlightLine, langFromPath, onHljsLanguageLoaded } from '../../lib/hl';
   import { ui } from '../../lib/stores/ui.svelte';
   import { parse as parseYaml } from 'yaml';
   import { renderD2 } from '../canvas/d2';
@@ -65,9 +65,11 @@
     };
   });
 
-  // Re-render highlighted lines once hljs lazily arrives.
+  // Re-render highlighted lines once hljs or an on-demand extended grammar arrives.
   let hlReady = $state(false);
-  onMount(() => void ensureHljs().then(() => (hlReady = true)));
+  let hlGen = $state(0);
+  onMount(() => void ensureHljs().then(() => (hlReady = true)).catch(() => {}));
+  $effect(() => onHljsLanguageLoaded(() => (hlGen += 1)));
 
   /** json/yaml parsed (null = not parseable / not structured). */
   const parsed = $derived.by(() => {
@@ -180,6 +182,7 @@
   const CODE_ROW_H = 20;
   const codeHtml = $derived.by(() => {
     void hlReady;
+    void hlGen;
     if (isImage || isPdf || isLarge) return null;
     if (openapi && !showRaw) return null;
     if (isD2 && !showRaw && d2Svg) return null;

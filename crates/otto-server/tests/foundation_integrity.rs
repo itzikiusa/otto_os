@@ -294,3 +294,80 @@ async fn restored_archive_does_not_activate_mcp_auto_approval() {
         "restore must require renewed approval, found {active:?}"
     );
 }
+
+#[tokio::test]
+async fn restore_preserves_workspace_flow_preset_override() {
+    let source = pool().await;
+    seed(&source).await;
+    let source_dir = tempfile::tempdir().unwrap();
+    let source_ctx = ServerCtx::for_tests(&source, source_dir.path()).await;
+    source_ctx.flows.seed_presets().await.unwrap();
+    // Insert a workspace-scoped builtin override in source (created_at == updated_at, builtin = 1).
+    let ts = "2026-10-08T00:00:00Z";
+    sqlx::query(
+        "INSERT INTO thread_flow_presets(id,workspace_id,name,description,category,icon,shortcut,builtin,config_json,created_by,created_at,updated_at)
+         VALUES('ws-override','ws','Archive Override','from archive','feature','split','/arch',1,'{}','owner',?,?)",
+    )
+    .bind(ts)
+    .bind(ts)
+    .execute(&source)
+    .await
+    .unwrap();
+    let archive = build_snapshot(
+        &source_ctx,
+        SnapshotOptions {
+            portable: false,
+            include_files: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Target has its own seeded global builtins PLUS a different local workspace override with the same id.
+    let target = pool().await;
+    seed(&target).await;
+    let target_dir = tempfile::tempdir().unwrap();
+    let target_ctx = ServerCtx::for_tests(&target, target_dir.path()).await;
+    target_ctx.flows.seed_presets().await.unwrap();
+    sqlx::query(
+        "INSERT INTO thread_flow_presets(id,workspace_id,name,description,category,icon,shortcut,builtin,config_json,created_by,created_at,updated_at)
+         VALUES('ws-override','ws','Local Custom Name','kept locally','feature','split','/local',1,'{}','owner',?,?)",
+    )
+    .bind(ts)
+    .bind(ts)
+    .execute(&target)
+    .await
+    .unwrap();
+
+    // Under SkipExisting, the local workspace override must NOT be overwritten.
+    let preview = preview_restore(&target_ctx, &archive, ConflictPolicy::SkipExisting)
+        .await
+        .unwrap();
+    assert!(preview.can_restore);
+    assert!(
+        preview
+            .conflicts
+            .iter()
+            .any(|c| c.location.starts_with("thread_flow_presets/")
+                && c.location.contains("ws-override")),
+        "workspace override must go through normal conflict handling, not builtin merge: {:?}",
+        preview.conflicts
+    );
+    restore_snapshot(
+        &target_ctx,
+        &archive,
+        RestoreOptions {
+            conflicts: ConflictPolicy::SkipExisting,
+            preview_token: preview.preview_token,
+            confirm: true,
+        },
+    )
+    .await
+    .unwrap();
+    let name: String =
+        sqlx::query_scalar("SELECT name FROM thread_flow_presets WHERE id='ws-override'")
+            .fetch_one(&target)
+            .await
+            .unwrap();
+    assert_eq!(name, "Local Custom Name");
+}

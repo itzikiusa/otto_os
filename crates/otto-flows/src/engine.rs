@@ -15,50 +15,69 @@ mod agents;
 mod review;
 mod tasks;
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-struct Report {
-    summary: String,
-    tasks: Vec<TaskDraft>,
-    questions: Vec<QuestionDraft>,
-    findings: Vec<ReportFlowFindingReq>,
-    skill_checks: Vec<SkillCheckResult>,
-    approved: Option<bool>,
-    checks: Vec<GateCheck>,
-    verifications: Vec<Verification>,
-    comparison: Vec<ComparisonMetric>,
-    answer: Option<String>,
+fn null_as_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
-struct TaskDraft {
-    title: String,
-    description: String,
-    owned_files: Vec<String>,
+pub(crate) struct Report {
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) summary: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) tasks: Vec<TaskDraft>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) questions: Vec<QuestionDraft>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) findings: Vec<ReportFlowFindingReq>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) skill_checks: Vec<SkillCheckResult>,
+    pub(crate) approved: Option<bool>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) checks: Vec<GateCheck>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) verifications: Vec<Verification>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) comparison: Vec<ComparisonMetric>,
+    pub(crate) answer: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct TaskDraft {
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) title: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) description: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) owned_files: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-struct QuestionDraft {
-    question: String,
-    #[serde(default)]
-    context: String,
-    #[serde(default)]
-    options: Vec<String>,
+pub(crate) struct QuestionDraft {
+    pub(crate) question: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub(crate) context: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub(crate) options: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-struct GateCheck {
-    command: String,
-    passed: bool,
-    evidence: String,
+pub(crate) struct GateCheck {
+    pub(crate) command: String,
+    pub(crate) passed: bool,
+    pub(crate) evidence: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-struct Verification {
-    id: Id,
-    status: FindingStatus,
-    note: String,
+pub(crate) struct Verification {
+    pub(crate) id: Id,
+    pub(crate) status: FindingStatus,
+    pub(crate) note: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -366,18 +385,60 @@ impl Stage<'_> {
         let prompt = if self.spec.key == "security_scan" {
             "Perform defensive static source and configuration review only. Return findings with file_path, line_start, title, claim, evidence, lens and severity. Do not probe targets, develop exploits, reproduce attacks or perform intrusion."
         } else if self.run.config.capture_before_after {
-            "Establish measured baselines and their commands, units and conditions. Cite supplied evidence. Include baseline evidence in the summary for the final comparison."
+            "Establish measured baselines and their commands, units and conditions. Cite supplied evidence. Include baseline evidence in the summary for the final comparison. Do not modify repository source files during this baseline scan."
         } else {
             "Produce a concrete plan or diagnosis based on evidence in the repository. Describe risks and verification."
+        };
+        // Non-security Scan steps (e.g. baseline performance measurement, bug
+        // reproduction, coverage scan) need shell/tool access when the flow is
+        // not read-only; read-only security scans stay confined without a shell.
+        // Run shell-enabled scans in isolated detached worktrees so commands
+        // cannot mutate the user's live checkout or collide across planners.
+        let needs_shell = self.spec.kind == StepKind::Scan
+            && !self.run.config.read_only
+            && self.spec.key != "security_scan";
+        let concurrency = if needs_shell && self.repo.root.is_none() {
+            1
+        } else {
+            self.parallel_agents()
         };
         let replies = stream::iter(planners.into_iter().enumerate().map(
             |(n, assignment)| async move {
                 let key = format!("planner-{n}");
-                self.call(agents::Call::new(role, &key, prompt).assignment(assignment))
-                    .await
+                let isolated_cwd = if needs_shell
+                    && let (Some(root), Some(stamp)) =
+                        (self.repo.root.as_deref(), self.repo.baseline.as_deref())
+                {
+                    let root_path = Path::new(root);
+                    let path = self
+                        .service
+                        .worktrees
+                        .join(&self.run.id)
+                        .join(format!("scan-{}-{n}", self.spec.key));
+                    if !path.is_dir() {
+                        crate::token_opt::prepare_worktree(root_path, &path, stamp).await?;
+                    }
+                    // Preserve the relative subdirectory when the flow was
+                    // launched inside a subfolder of the repo (e.g. `ui/`).
+                    let rel = Path::new(&self.run.cwd)
+                        .strip_prefix(root_path)
+                        .ok()
+                        .filter(|p| !p.as_os_str().is_empty());
+                    let target = rel.map_or_else(|| path.clone(), |r| path.join(r));
+                    Some(if target.is_dir() { target } else { path })
+                } else {
+                    None
+                };
+                let mut call = agents::Call::new(role, &key, prompt).assignment(assignment);
+                // In a Git repo, require an isolated worktree before granting
+                // shell/write access so measurements never mutate the live tree.
+                if needs_shell && (isolated_cwd.is_some() || self.repo.root.is_none()) {
+                    call = call.write().isolated(isolated_cwd.as_deref());
+                }
+                self.call(call).await
             },
         ))
-        .buffered(self.parallel_agents())
+        .buffered(concurrency)
         .collect::<Vec<_>>()
         .await
         .into_iter()
@@ -469,13 +530,38 @@ impl Stage<'_> {
             "Write a final summary in Markdown, including what was verified, what remains, and any limits. {perf}\nPrior phases:\n{previous}\nFindings:\n{}",
             clip(&json!(findings).to_string(), 8000),
         );
-        let Some(receipt) = self
-            .call(
-                agents::Call::new(AgentRole::Summarizer, "final", &prompt)
-                    .heavy(self.run.config.capture_before_after),
-            )
-            .await?
-        else {
+        let final_isolated = if self.run.config.capture_before_after
+            && !self.run.config.read_only
+            && let Some(root) = self.repo.root.as_deref()
+            && let Ok(stamp) = crate::token_opt::tree(Path::new(root)).await
+        {
+            let root_path = Path::new(root);
+            let path = self
+                .service
+                .worktrees
+                .join(&self.run.id)
+                .join(format!("final-measure-{stamp}"));
+            if !path.is_dir() {
+                crate::token_opt::prepare_worktree(root_path, &path, &stamp).await?;
+            }
+            let rel = Path::new(&self.run.cwd)
+                .strip_prefix(root_path)
+                .ok()
+                .filter(|p| !p.as_os_str().is_empty());
+            let target = rel.map_or_else(|| path.clone(), |r| path.join(r));
+            Some(if target.is_dir() { target } else { path })
+        } else {
+            None
+        };
+        let mut final_call = agents::Call::new(AgentRole::Summarizer, "final", &prompt)
+            .heavy(self.run.config.capture_before_after);
+        if self.run.config.capture_before_after
+            && !self.run.config.read_only
+            && (final_isolated.is_some() || self.repo.root.is_none())
+        {
+            final_call = final_call.write().isolated(final_isolated.as_deref());
+        }
+        let Some(receipt) = self.call(final_call).await? else {
             return Ok(None);
         };
         let summary = receipt.report.summary;
@@ -533,26 +619,27 @@ impl Stage<'_> {
     }
 }
 
-fn parse_report(text: &str) -> Result<Report> {
+pub(crate) fn parse_report(text: &str) -> Result<Report> {
+    parse_report_impl(text, true)
+}
+
+/// Stricter report parser used when adopting a manual reply on Continue:
+/// accepts only a standalone JSON object or a fenced JSON block carrying
+/// recognized report fields (never a loose `{...}` snippet embedded in prose).
+pub(crate) fn parse_report_strict(text: &str) -> Result<Report> {
+    parse_report_impl(text, false)
+}
+
+fn parse_report_impl(text: &str, allow_prose_fallback: bool) -> Result<Report> {
     if text.len() > 120 * 1024 {
         return Err(Error::PayloadTooLarge(
             "Thread Flow agent report exceeds 120 KiB".into(),
         ));
     }
     let trimmed = text.trim();
-    let value: Value = serde_json::from_str(trimmed)
-        .or_else(|error| {
-            let Some((_, fenced)) = trimmed.split_once("```json") else {
-                return Err(error);
-            };
-            let object = fenced
-                .rsplit_once("```")
-                .map_or(fenced, |(object, _)| object);
-            serde_json::from_str(object.trim())
-        })
-        .map_err(|_| {
-            Error::Upstream("the flow agent did not return the requested JSON report".into())
-        })?;
+    let value = extract_report_value(trimmed, allow_prose_fallback).ok_or_else(|| {
+        Error::Upstream("the flow agent did not return the requested JSON report".into())
+    })?;
     if !value.is_object() {
         return Err(Error::Upstream(
             "the flow agent report must be an object".into(),
@@ -560,6 +647,105 @@ fn parse_report(text: &str) -> Result<Report> {
     }
     serde_json::from_value(value)
         .map_err(|e| Error::Upstream(format!("invalid flow agent report: {e}")))
+}
+
+fn has_report_keys(v: &Value) -> bool {
+    v.as_object().is_some_and(|obj| {
+        [
+            "summary",
+            "questions",
+            "tasks",
+            "findings",
+            "checks",
+            "verifications",
+            "comparison",
+            "answer",
+            "approved",
+            "skill_checks",
+            "baseline",
+            "after",
+            "metrics",
+        ]
+        .iter()
+        .any(|k| obj.contains_key(*k))
+    })
+}
+
+fn extract_report_value(trimmed: &str, allow_prose_fallback: bool) -> Option<Value> {
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed)
+        && v.is_object()
+    {
+        return Some(v);
+    }
+    // Try fenced blocks (```json, ```JSON, or bare ```) from last to first;
+    // prefer objects carrying recognized report keys so a trailing diagnostic
+    // JSON example cannot displace an earlier valid report.
+    // Also handle a report whose JSON string itself contains ```json fences
+    // by trying the full span between the first ```json and last ``` first.
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(pos) = lower.find("```json") {
+        let after = &trimmed[pos + 7..];
+        if let Some((inside, _)) = after.rsplit_once("```")
+            && let Ok(v) = serde_json::from_str::<Value>(inside.trim())
+            && has_report_keys(&v)
+        {
+            return Some(v);
+        }
+    }
+    let mut fence_candidates: Vec<&str> = Vec::new();
+    let mut rest = trimmed;
+    while let Some(open) = rest.find("```") {
+        let after_open = &rest[open + 3..];
+        let body_start = after_open.find('\n').map_or(after_open.len(), |i| i + 1);
+        let body = &after_open[body_start..];
+        let Some(close) = body.find("```") else {
+            break;
+        };
+        fence_candidates.push(body[..close].trim());
+        rest = &body[close + 3..];
+    }
+    let mut fallback_fence_obj: Option<Value> = None;
+    for cand in fence_candidates.into_iter().rev() {
+        if let Ok(v) = serde_json::from_str::<Value>(cand)
+            && v.is_object()
+        {
+            if has_report_keys(&v) {
+                return Some(v);
+            }
+            if allow_prose_fallback && fallback_fence_obj.is_none() {
+                fallback_fence_obj = Some(v);
+            }
+        }
+    }
+    if let Some(v) = fallback_fence_obj {
+        return Some(v);
+    }
+    if !allow_prose_fallback {
+        return None;
+    }
+    // Fallback: extract a balanced JSON object embedded in prose (preferring
+    // the last object that carries a known report key).
+    let mut best: Option<Value> = None;
+    let bytes = trimmed.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'{' {
+            let mut stream =
+                serde_json::Deserializer::from_str(&trimmed[idx..]).into_iter::<Value>();
+            if let Some(Ok(v)) = stream.next()
+                && v.is_object()
+            {
+                let offset = stream.byte_offset();
+                if has_report_keys(&v) {
+                    best = Some(v);
+                }
+                idx = idx.saturating_add(offset.max(1));
+                continue;
+            }
+        }
+        idx += 1;
+    }
+    best
 }
 
 #[cfg(test)]

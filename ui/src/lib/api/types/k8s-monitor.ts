@@ -18,7 +18,7 @@ import type {
 
 export type K8sProbeFormat = 'prometheus' | 'json' | 'health';
 export type K8sUnit = 'number' | 'bytes' | 'bytes_human' | 'duration_human' | 'percent';
-export type K8sMonitorTransport = 'auto' | 'proxy' | 'port_forward';
+export type K8sMonitorTransport = 'auto' | 'proxy' | 'port_forward' | 'none';
 
 export interface K8sMapping {
   /** Dotted path into the JSON body, e.g. `memory_stats.sys`; numeric segments index arrays. */

@@ -287,6 +287,7 @@ export interface FlowControlReq {
   action: FlowControlAction;
   step_key?: string;
   reason?: string;
+  adopt_reply?: boolean;
 }
 
 export interface AnswerFlowQuestionReq {

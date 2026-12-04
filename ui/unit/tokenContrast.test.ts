@@ -177,6 +177,28 @@ for (const combo of COMBOS) {
     assert.deepEqual(fails, [], fails.join('; '));
   });
 
+  test(`${combo.name}: code syntax tokens >= 4.5:1 on code surfaces`, () => {
+    const fails: string[] = [];
+    const codeTokens = [
+      '--code-keyword',
+      '--code-string',
+      '--code-number',
+      '--code-builtin',
+      '--code-attr',
+      '--code-fn',
+      '--code-var',
+      '--code-meta',
+    ];
+    for (const token of codeTokens) {
+      const fg = hex(all, token);
+      for (const g of ['--surface', '--surface-2', '--surface-3']) {
+        const r = contrast(fg, hex(all, g));
+        if (r < 4.5) fails.push(`${token} on ${g}: ${r.toFixed(2)}`);
+      }
+    }
+    assert.deepEqual(fails, [], fails.join('; '));
+  });
+
   // Switch.svelte: OFF is an outlined track (--surface-2 fill, --text-dim
   // ring) with a --text-dim knob; ON is an --accent-solid / --success track
   // with an --accent-contrast knob (--bg on the success track: the bright dark-

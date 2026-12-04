@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { collectorLine } from '../src/modules/kubernetes/monitor/monitor-util.ts';
 import { TickCoalescer, type TickCoalescerEnv } from '../src/lib/k8s/monitor/tickCoalescer.ts';
 
 /** Manual clock + timer queue + visibility. */
@@ -82,4 +83,26 @@ test('a tick that comes due while hidden waits for visibility', () => {
   f.setHidden(false);
   f.advance(0);
   assert.deepEqual(ticks, [['a'], ['a']]);
+});
+
+test('collectorLine renders API + metrics-server mode cleanly when transport_used is none', () => {
+  const line = collectorLine(
+    {
+      cluster_id: 'c1',
+      last_cycle_at: '2026-12-04T10:00:00Z',
+      last_ok_at: '2026-12-04T10:00:00Z',
+      last_error: '',
+      transport_used: 'none',
+      metrics_server: 'ok',
+      pods_seen: 428,
+      pods_scraped: 0,
+      pods_failed: 0,
+      cycle_ms: 1400,
+    },
+    true,
+    () => '5s ago',
+  );
+  assert.ok(line.includes('428 pods observed'), line);
+  assert.ok(line.includes('API + metrics-server'), line);
+  assert.ok(!line.includes('port-forward'), line);
 });

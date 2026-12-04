@@ -15,7 +15,7 @@ pub async fn recover_before_serve(ctx: &ServerCtx, boot: &mut BootPhases) -> Res
     // Overlap independent old-life status flips with structured-runtime and
     // PTY holder adoption; credential/session reconciliation still waits for
     // `adopted.live_ids` before sweeping tokens or marking rows dormant.
-    let (restore_res, _, _, _, _, api_res, _, _) = tokio::join!(
+    let (restore_res, _, _, _, _, api_res, _, _, _) = tokio::join!(
         async {
             let adopted = match ctx.agent_runtime.recover_and_adopt().await {
                 Ok(adopted) => adopted,
@@ -59,6 +59,7 @@ pub async fn recover_before_serve(ctx: &ServerCtx, boot: &mut BootPhases) -> Res
             sess_res?;
             spawn_resumed_reviews(ctx, settled_reviews);
             recover_goal_loops(ctx).await;
+            ctx.flows.spawn_recover_stale_runs();
             Ok::<_, String>(())
         },
         fail_orphaned_skill_evals(ctx),
@@ -89,6 +90,7 @@ pub async fn recover_before_serve(ctx: &ServerCtx, boot: &mut BootPhases) -> Res
         },
         crate::scheduled_tasks_scheduler::reap_interrupted(ctx),
         otto_product::run::reap_orphaned_agents_on_startup(ctx.clone()),
+        ctx.flows.seed_presets_logged(),
     );
     boot.mark("restore");
     restore_res?;

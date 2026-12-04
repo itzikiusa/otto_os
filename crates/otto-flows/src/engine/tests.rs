@@ -484,6 +484,7 @@ async fn boot_recovery_pauses_interrupted_runs_and_retries_their_pending_step() 
                 action: ControlAction::Resume,
                 step_key: None,
                 reason: None,
+                adopt_reply: false,
             },
         )
         .await
@@ -1037,6 +1038,7 @@ async fn lock_wait_extends_the_budget_and_pause_releases_the_holder() {
             action: ControlAction::Pause,
             step_key: None,
             reason: Some("test pause".into()),
+            adopt_reply: false,
         },
     )
     .await
@@ -1078,6 +1080,7 @@ async fn skipping_a_future_phase_while_sampling_does_not_stop_the_run() {
             action: ControlAction::SkipStep,
             step_key: Some("skip".into()),
             reason: None,
+            adopt_reply: false,
         },
     )
     .await
@@ -1112,6 +1115,7 @@ async fn fix_loop_runs_initial_review_when_earlier_review_was_disabled() {
             action: ControlAction::SkipStep,
             step_key: Some("review".into()),
             reason: None,
+            adopt_reply: false,
         },
     )
     .await
@@ -1247,6 +1251,7 @@ async fn interrupted_task_fix_is_retried_before_review() {
                 action,
                 step_key: None,
                 reason: None,
+                adopt_reply: false,
             },
         )
         .await
@@ -1333,6 +1338,7 @@ async fn a_task_patch_cannot_enqueue_review_for_unintegrated_work() {
             action: ControlAction::Cancel,
             step_key: None,
             reason: None,
+            adopt_reply: false,
         },
     )
     .await
@@ -1480,6 +1486,7 @@ async fn closed_findings_dedup_across_line_buckets_and_rounds() {
             action: ControlAction::Cancel,
             step_key: None,
             reason: None,
+            adopt_reply: false,
         },
     )
     .await
@@ -1636,6 +1643,7 @@ async fn answering_wakes_the_questioning_worker_while_a_peer_is_busy() {
             action: ControlAction::Cancel,
             step_key: None,
             reason: None,
+            adopt_reply: false,
         },
     )
     .await
@@ -1698,6 +1706,7 @@ async fn integration_rejects_a_branch_switch_even_with_identical_source() {
             action: ControlAction::Pause,
             step_key: None,
             reason: None,
+            adopt_reply: false,
         },
     )
     .await
@@ -1715,6 +1724,7 @@ async fn integration_rejects_a_branch_switch_even_with_identical_source() {
             action: ControlAction::Resume,
             step_key: None,
             reason: None,
+            adopt_reply: false,
         },
     )
     .await
@@ -1730,5 +1740,399 @@ async fn integration_rejects_a_branch_switch_even_with_identical_source() {
     assert_ne!(
         std::fs::read_to_string(repo.join("a.txt")).unwrap(),
         "worker change\n"
+    );
+}
+
+#[test]
+fn parse_report_handles_prose_multiple_fences_and_null_fields() {
+    // Uppercase JSON fence + prose + null context/options.
+    let raw = "Here is the scan output:\n```JSON\n{\"summary\":\"ok\",\"questions\":[{\"question\":\"Enable pprof?\",\"context\":null,\"options\":null}]}\n```\n";
+    let parsed = parse_report(raw).unwrap();
+    assert_eq!(parsed.summary, "ok");
+    assert_eq!(parsed.questions.len(), 1);
+    assert_eq!(parsed.questions[0].question, "Enable pprof?");
+    assert!(parsed.questions[0].context.is_empty());
+    assert!(parsed.questions[0].options.is_empty());
+
+    // Multiple fences: picks the last valid report object.
+    let multi =
+        "Snippet:\n```bash\necho hi\n```\nFinal:\n```\n{\"summary\":\"final\",\"tasks\":null}\n```";
+    let parsed_multi = parse_report(multi).unwrap();
+    assert_eq!(parsed_multi.summary, "final");
+
+    // Bare embedded JSON object in prose.
+    let prose = "Done scanning. Result: {\"summary\":\"measured\",\"questions\":[{\"question\":\"Which env?\"}]} Thanks!";
+    let parsed_prose = parse_report(prose).unwrap();
+    assert_eq!(parsed_prose.summary, "measured");
+    assert_eq!(parsed_prose.questions.len(), 1);
+}
+
+struct FailingThenRecoveringExecutor {
+    calls: Mutex<Vec<FlowTurn>>,
+    manual_reply: Mutex<Option<String>>,
+    worker_reply: Mutex<Option<String>>,
+}
+
+#[async_trait]
+impl FlowAgentExecutor for FailingThenRecoveringExecutor {
+    async fn resolve(&self, _: &str, a: &FlowRoleAssignment) -> Result<FlowRoleAssignment> {
+        Ok(FlowRoleAssignment {
+            provider: Some(a.provider.clone().unwrap_or_else(|| "fake".into())),
+            model: Some(a.model.clone().unwrap_or_else(|| "flagship".into())),
+            effort: a.effort.clone(),
+        })
+    }
+    async fn root(&self, run: &ThreadFlowRun) -> Result<Option<Id>> {
+        Ok(Some(
+            run.root_session_id
+                .clone()
+                .unwrap_or_else(|| "root-recover".into()),
+        ))
+    }
+    async fn execute(
+        &self,
+        turn: FlowTurn,
+        progress: mpsc::UnboundedSender<AgentProgress>,
+        _: CancelSignal,
+    ) -> Result<AgentOutput> {
+        let n = {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(turn.clone());
+            calls.len()
+        };
+        let sid = format!("worker-{n}");
+        let _ = progress.send(AgentProgress::Started(sid.clone()));
+        if n == 1 {
+            return Ok(AgentOutput {
+                session_id: Some(sid),
+                error: Some("simulated stall".into()),
+                ..Default::default()
+            });
+        }
+        Ok(AgentOutput {
+            session_id: Some(sid),
+            reply: json!({"summary": "recovered ok"}).to_string(),
+            ..Default::default()
+        })
+    }
+    async fn latest_reply_after(
+        &self,
+        id: &Id,
+        _since: chrono::DateTime<chrono::Utc>,
+    ) -> Option<String> {
+        if id.starts_with("worker-") {
+            self.worker_reply.lock().unwrap().clone()
+        } else {
+            self.manual_reply.lock().unwrap().clone()
+        }
+    }
+}
+
+#[tokio::test]
+async fn resume_from_failed_adopts_manual_reply_questions_and_non_security_scan_gets_shell() {
+    let exec = Arc::new(FailingThenRecoveringExecutor {
+        calls: Mutex::new(Vec::new()),
+        manual_reply: Mutex::new(None),
+        worker_reply: Mutex::new(None),
+    });
+    let fs = tempfile::tempdir().unwrap();
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../../otto-state/migrations/0257_thread_flows.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../../otto-state/migrations/0258_thread_flow_event_indexes.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (events, _) = broadcast::channel(64);
+    let svc = FlowsService::with_executor(pool.into(), events, exec.clone(), fs.path().join("wt"));
+    let run = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            request(
+                fs.path(),
+                vec![step("perf_scan", StepKind::Scan)],
+                json!({"capture_before_after": true}),
+            ),
+        )
+        .await
+        .unwrap();
+    let failed = until(&svc, &run.run.id, RunStatus::Failed).await;
+    assert!(
+        failed
+            .run
+            .error_message
+            .unwrap()
+            .contains("simulated stall")
+    );
+    // Non-security Scan step on a writable flow gets shell access (read_only == false).
+    assert!(!exec.calls.lock().unwrap()[0].read_only);
+
+    // Both worker and root have replies; `adopt_reply: true` ("Use reply")
+    // must import ONLY the root thread's reply, not the worker's.
+    *exec.worker_reply.lock().unwrap() = Some(
+        "```json\n{\"summary\":\"stale worker\",\"questions\":[{\"question\":\"Wrong worker question?\"}]}\n```".into(),
+    );
+    *exec.manual_reply.lock().unwrap() = Some(
+        "```json\n{\"summary\":\"live baseline\",\"questions\":[{\"question\":\"Enable pprof on STG?\",\"options\":[\"Yes\",\"No\"]}]}\n```".into(),
+    );
+    let resumed = svc
+        .control(
+            &run.run.id,
+            ControlFlowReq {
+                action: ControlAction::Resume,
+                step_key: None,
+                reason: None,
+                adopt_reply: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed.run.status, RunStatus::WaitingInput);
+    assert_eq!(resumed.questions.len(), 1);
+    assert_eq!(resumed.questions[0].question, "Enable pprof on STG?");
+
+    // Answering the question resumes and completes the flow.
+    svc.answer(
+        &run.run.id,
+        &resumed.questions[0].id,
+        "u",
+        AnswerFlowQuestionReq {
+            answer: "Yes".into(),
+            dismiss: false,
+        },
+    )
+    .await
+    .unwrap();
+    let done = until(&svc, &run.run.id, RunStatus::Completed).await;
+    assert_eq!(done.steps[0].status, StepStatus::Completed);
+}
+
+#[test]
+fn parse_report_ignores_trailing_diagnostic_json_and_strict_rejects_prose() {
+    let with_trailing_example = "```json\n{\"summary\":\"real report\"}\n```\n\nExample payload:\n```json\n{\"foo\":\"bar\"}\n```";
+    let r = super::parse_report(with_trailing_example).unwrap();
+    assert_eq!(r.summary, "real report");
+
+    let prose_only = "What failed? It expected {\"summary\":\"placeholder\"} back.";
+    assert!(
+        super::parse_report_strict(prose_only).is_err(),
+        "strict manual adoption must not treat quoted JSON in prose as a report"
+    );
+    assert!(super::parse_report(prose_only).is_ok());
+}
+
+#[tokio::test]
+async fn resume_from_failed_guardrails_blank_questions_security_findings_and_skip_step() {
+    let exec = Arc::new(FailingThenRecoveringExecutor {
+        calls: Mutex::new(Vec::new()),
+        manual_reply: Mutex::new(None),
+        worker_reply: Mutex::new(None),
+    });
+    let fs = tempfile::tempdir().unwrap();
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../../otto-state/migrations/0257_thread_flows.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../../otto-state/migrations/0258_thread_flow_event_indexes.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (events, _) = broadcast::channel(64);
+    let svc = FlowsService::with_executor(pool.into(), events, exec.clone(), fs.path().join("wt"));
+    let run = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            request(
+                fs.path(),
+                vec![
+                    step("security_scan", StepKind::Scan),
+                    step("final", StepKind::Summary),
+                ],
+                json!({}),
+            ),
+        )
+        .await
+        .unwrap();
+    let _failed = until(&svc, &run.run.id, RunStatus::Failed).await;
+
+    // 1. Explicit `adopt_reply: true` on a security_scan with blank questions
+    // must be rejected (never park in WaitingInput with 0 questions and never
+    // silently mark security_scan Completed).
+    *exec.manual_reply.lock().unwrap() = Some(
+        "```json\n{\"summary\":\"found bug\",\"questions\":[{\"question\":\"   \"}]}\n```".into(),
+    );
+    let adopt_err = svc
+        .control(
+            &run.run.id,
+            ControlFlowReq {
+                action: ControlAction::Resume,
+                step_key: None,
+                reason: None,
+                adopt_reply: true,
+            },
+        )
+        .await;
+    assert!(
+        adopt_err.is_err(),
+        "adopt_reply on security_scan with only blank questions must fail instead of parking or dropping findings"
+    );
+    // Plain Resume (`adopt_reply: false`) ignores the root reply and retries cleanly.
+    let resumed = svc
+        .control(
+            &run.run.id,
+            ControlFlowReq {
+                action: ControlAction::Resume,
+                step_key: None,
+                reason: None,
+                adopt_reply: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(resumed.run.status, RunStatus::WaitingInput);
+    assert_ne!(resumed.steps[0].status, StepStatus::Completed);
+    let done = until(&svc, &run.run.id, RunStatus::Completed).await;
+    assert_eq!(done.steps[0].status, StepStatus::Completed);
+
+    // 2. SkipStep on a Failed run skips the failed step and finishes the rest.
+    let exec2 = Arc::new(FailingThenRecoveringExecutor {
+        calls: Mutex::new(Vec::new()),
+        manual_reply: Mutex::new(None),
+        worker_reply: Mutex::new(None),
+    });
+    let pool2 = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../../otto-state/migrations/0257_thread_flows.sql"
+    ))
+    .execute(&pool2)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../../otto-state/migrations/0258_thread_flow_event_indexes.sql"
+    ))
+    .execute(&pool2)
+    .await
+    .unwrap();
+    let (events2, _) = broadcast::channel(64);
+    let svc2 =
+        FlowsService::with_executor(pool2.into(), events2, exec2.clone(), fs.path().join("wt2"));
+    let run2 = svc2
+        .start(
+            "w".into(),
+            "u".into(),
+            request(
+                fs.path(),
+                vec![
+                    step("security_scan", StepKind::Scan),
+                    step("final", StepKind::Summary),
+                ],
+                json!({}),
+            ),
+        )
+        .await
+        .unwrap();
+    let _failed2 = until(&svc2, &run2.run.id, RunStatus::Failed).await;
+    let skipped = svc2
+        .control(
+            &run2.run.id,
+            ControlFlowReq {
+                action: ControlAction::SkipStep,
+                step_key: None,
+                reason: Some("skip broken scan".into()),
+                adopt_reply: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(skipped.steps[0].status, StepStatus::Skipped);
+    let done2 = until(&svc2, &run2.run.id, RunStatus::Completed).await;
+    assert_eq!(done2.steps[0].status, StepStatus::Skipped);
+    assert_eq!(done2.steps[1].status, StepStatus::Completed);
+
+    // 3. On a real Git repo, a shell-enabled scan runs in an isolated detached
+    // worktree, keeps it on Failure for Resume, and deletes it immediately
+    // when the Failed run is cancelled (discarded).
+    let exec3 = Arc::new(FailingThenRecoveringExecutor {
+        calls: Mutex::new(Vec::new()),
+        manual_reply: Mutex::new(None),
+        worker_reply: Mutex::new(None),
+    });
+    let pool3 = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../../otto-state/migrations/0257_thread_flows.sql"
+    ))
+    .execute(&pool3)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../../otto-state/migrations/0258_thread_flow_event_indexes.sql"
+    ))
+    .execute(&pool3)
+    .await
+    .unwrap();
+    let (events3, _) = broadcast::channel(64);
+    let wt_root = fs.path().join("wt3");
+    let repo3 = fs.path().join("repo3");
+    fixture_repo(&repo3).await;
+    let svc3 = FlowsService::with_executor(pool3.into(), events3, exec3.clone(), wt_root.clone());
+    let run3 = svc3
+        .start(
+            "w".into(),
+            "u".into(),
+            request(&repo3, vec![step("perf_scan", StepKind::Scan)], json!({})),
+        )
+        .await
+        .unwrap();
+    let _failed3 = until(&svc3, &run3.run.id, RunStatus::Failed).await;
+    let run_wt = wt_root.join(&run3.run.id);
+    assert!(
+        run_wt.join("scan-perf_scan-0").is_dir(),
+        "shell-enabled scan must run in an isolated detached worktree and retain it on Failed"
+    );
+    let cancelled = svc3
+        .control(
+            &run3.run.id,
+            ControlFlowReq {
+                action: ControlAction::Cancel,
+                step_key: None,
+                reason: Some("discarded".into()),
+                adopt_reply: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancelled.run.status, RunStatus::Cancelled);
+    assert!(
+        !run_wt.exists(),
+        "cancelling a failed run must delete its detached worktree directory"
     );
 }
