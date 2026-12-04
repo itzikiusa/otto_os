@@ -53,7 +53,11 @@ pub(crate) struct TaskDraft {
     pub(crate) title: String,
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) description: String,
-    #[serde(deserialize_with = "null_as_default")]
+    #[serde(
+        alias = "owned_paths",
+        alias = "files",
+        deserialize_with = "null_as_default"
+    )]
     pub(crate) owned_files: Vec<String>,
 }
 
@@ -66,10 +70,14 @@ pub(crate) struct QuestionDraft {
     pub(crate) options: Vec<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub(crate) struct GateCheck {
+    #[serde(deserialize_with = "null_as_default")]
     pub(crate) command: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub(crate) passed: bool,
+    #[serde(deserialize_with = "null_as_default")]
     pub(crate) evidence: String,
 }
 
@@ -77,6 +85,12 @@ pub(crate) struct GateCheck {
 pub(crate) struct Verification {
     pub(crate) id: Id,
     pub(crate) status: FindingStatus,
+    #[serde(
+        default,
+        alias = "reason",
+        alias = "evidence",
+        deserialize_with = "null_as_default"
+    )]
     pub(crate) note: String,
 }
 
@@ -366,7 +380,13 @@ impl Stage<'_> {
             }
             FixLoop => self.fix_loop().await,
             FinalSummary => self.final_summary().await,
-            VerifyGate => Ok(self.gate("gate").await?.then(|| "Build/test gate passed.".into())),
+            VerifyGate => match self.gate("gate").await? {
+                review::GateOutcome::Passed => Ok(Some("Build/test gate passed.".into())),
+                review::GateOutcome::SkippedNoCheckout => Ok(Some(
+                    "Build/test gate skipped (read-only flow outside a Git checkout).".into(),
+                )),
+                review::GateOutcome::Cancelled => Ok(None),
+            },
         }
     }
 
@@ -482,7 +502,9 @@ impl Stage<'_> {
                                 f.lens = "security".into();
                                 f.round = Some(1);
                                 f.reviewer_session_id = r.session.clone();
-                                crate::service::record_finding(snap, f)?;
+                                if let Some(clean) = sanitize_llm_finding(f) {
+                                    crate::service::record_finding(snap, clean)?;
+                                }
                             }
                         }
                         snap.run.current_iteration = 1;
@@ -505,14 +527,23 @@ impl Stage<'_> {
 
     async fn prior_summaries(&self) -> Result<String> {
         let snap = self.service.store.snapshot(&self.run.id).await?;
-        let mut reports = snap
+        let items: Vec<(&str, &str)> = snap
             .steps
             .iter()
-            .filter_map(|s| s.output_summary.as_ref().map(|v| (&s.title, v)))
-            .map(|(title, summary)| format!("{title}: {}", clip(summary, 4000)))
-            .collect::<Vec<_>>();
+            .filter_map(|s| {
+                s.output_summary
+                    .as_deref()
+                    .filter(|v| !v.trim().is_empty())
+                    .map(|v| (s.title.as_str(), v))
+            })
+            .collect();
+        let per_step = (24_000 / items.len().max(1)).clamp(4_000, 16_000);
+        let mut reports: Vec<String> = items
+            .into_iter()
+            .map(|(title, summary)| format!("{title}: {}", clip(summary, per_step)))
+            .collect();
         reports.reverse();
-        Ok(clip(&reports.join("\n"), 16_000).to_string())
+        Ok(clip(&reports.join("\n"), 24_000).to_string())
     }
 
     async fn final_summary(&self) -> Result<Option<String>> {
@@ -522,7 +553,7 @@ impl Stage<'_> {
             "title": f.title, "status": f.status, "severity": f.severity, "note": f.verifier_note,
         })).collect::<Vec<_>>();
         let perf = if self.run.config.capture_before_after {
-            "Run the same baseline measurement commands in the same conditions when available, using the recorded process and evidence. Emit comparison rows {metric,baseline,after,delta,improved,unit}. Document where comparable measurements are unavailable."
+            "Run the same baseline measurement commands in the same conditions when available, using the recorded process and evidence. Populate the top-level JSON `comparison` array with rows `{metric,baseline,after,delta,improved,unit}` (in addition to Markdown `summary`). Document where comparable measurements are unavailable."
         } else {
             ""
         };
@@ -617,6 +648,29 @@ impl Stage<'_> {
             answered_at: None,
         }
     }
+}
+
+pub(crate) fn sanitize_llm_finding(mut f: ReportFlowFindingReq) -> Option<ReportFlowFindingReq> {
+    if !f.file_path.trim().is_empty() {
+        f.file_path = crate::token_opt::normalize_owned_path(&f.file_path);
+    } else {
+        f.file_path.clear();
+    }
+    if f.claim.trim().is_empty() {
+        if !f.evidence.trim().is_empty() {
+            f.claim = f.evidence.trim().to_string();
+        } else if !f.title.trim().is_empty() {
+            f.claim = f.title.trim().to_string();
+        }
+    }
+    if f.title.trim().is_empty() && !f.claim.trim().is_empty() {
+        let first_line = f.claim.lines().next().unwrap_or(&f.claim).trim();
+        f.title = clip(first_line, 120).to_string();
+    }
+    if f.title.trim().is_empty() || f.claim.trim().is_empty() || f.lens.trim().is_empty() {
+        return None;
+    }
+    Some(f)
 }
 
 pub(crate) fn parse_report(text: &str) -> Result<Report> {

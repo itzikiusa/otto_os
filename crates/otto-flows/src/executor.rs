@@ -139,6 +139,7 @@ impl RuntimeFlowExecutor {
     fn root_meta(&self, run: &ThreadFlowRun, slug: &str, read_only: bool) -> Value {
         json!({
             "surface": "threads", "flow_root": true, "run_id": run.id,
+            "flow_preset": run.preset_name,
             "read_only": read_only, "project_settings": !read_only, PROVIDER_SLUG_META_KEY: slug,
         })
     }
@@ -148,6 +149,7 @@ impl RuntimeFlowExecutor {
         json!({
             "source": "thread_flow", "surface": "threads", "flow_root": false,
             "run_id": run.id, "root_session_id": run.root_session_id,
+            "flow_preset": run.preset_name,
             "read_only": read_only, "project_settings": !read_only, PROVIDER_SLUG_META_KEY: slug,
         })
     }

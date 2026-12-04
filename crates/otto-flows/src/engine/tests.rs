@@ -2136,3 +2136,751 @@ async fn resume_from_failed_guardrails_blank_questions_security_findings_and_ski
         "cancelling a failed run must delete its detached worktree directory"
     );
 }
+
+#[test]
+fn command_matching_handles_real_shell_wrappers_and_blocks_spoofing() {
+    use super::review::command_matches_any_evidence;
+    use crate::token_opt::{normalize_owned_path, owned_path, task_owned_path};
+
+    let executed = vec![
+        r#"CARGO_INCREMENTAL=0 scripts/check.sh"#.to_string(),
+        r#"CARGO_INCREMENTAL=0 cargo fmt --all --check >/tmp/fmt.out 2>&1"#.to_string(),
+        r#"CARGO_INCREMENTAL=0 cargo check -p otto-core 2>&1"#.to_string(),
+        r#"/bin/zsh -lc '(cd ./ui && npm run check 2>&1)'"#.to_string(),
+        r#"env CARGO_INCREMENTAL=0 /bin/bash -lc 'cargo test --lib'"#.to_string(),
+        "cargo test \\\n  --doc".to_string(),
+        // Unsafe wrappers that MUST NOT attest the masked command (even verbatim):
+        r#"cd ui && npm run check --bare-cdpath"#.to_string(),
+        r#"/bin/zsh -lc 'cargo test --outer-pipe' | tail -5"#.to_string(),
+        r#"/bin/zsh -lc 'cargo test --outer-or' || true"#.to_string(),
+        r#"set -o pipefail && set +o pipefail && cargo test --toggled-pipefail | tail -3"#
+            .to_string(),
+        r#"set -e; cargo clippy --lib; echo done"#.to_string(),
+        r#"cargo test --masked-pipe | tail -20"#.to_string(),
+        r#"true || cargo test --masked-or"#.to_string(),
+        r#"cargo test --masked-and-or && echo ok || true"#.to_string(),
+        r#"cargo test --masked-seq; echo done"#.to_string(),
+        r#"! cargo test --negated"#.to_string(),
+        r#"exit 0 && cargo test --unreachable-exit"#.to_string(),
+        r#"exec true && cargo test --unreachable-exec"#.to_string(),
+        r#"command exit 0 && cargo test --unreachable-dispatch"#.to_string(),
+        r#"cd ../other && cargo test --outside-rel"#.to_string(),
+        r#"cd /tmp/other && cargo test --outside-abs"#.to_string(),
+        r#"SKIP_TESTS=1 cargo test --masked-env"#.to_string(),
+        r#"echo cargo test --echo"#.to_string(),
+        r#"check"#.to_string(),
+    ];
+    assert!(command_matches_any_evidence(
+        "CARGO_INCREMENTAL=0 scripts/check.sh",
+        &executed
+    ));
+    assert!(command_matches_any_evidence(
+        "CARGO_INCREMENTAL=0 cargo fmt --all --check",
+        &executed
+    ));
+    assert!(command_matches_any_evidence(
+        "CARGO_INCREMENTAL=0 cargo check -p otto-core",
+        &executed
+    ));
+    assert!(command_matches_any_evidence(
+        "cargo check -p otto-core",
+        &executed
+    ));
+    assert!(command_matches_any_evidence(
+        "cd ./ui && npm run check",
+        &executed
+    ));
+    assert!(command_matches_any_evidence("cargo test --lib", &executed));
+    assert!(command_matches_any_evidence("cargo test --doc", &executed));
+
+    // Must reject bare `cd` (CDPATH), masked pipelines, || chains, any ; sequence, negation,
+    // verbatim masked commands, non-benign env overrides, mismatched cd,
+    // echo spoofing, and substrings.
+    assert!(!command_matches_any_evidence(
+        "cd ui && npm run check --bare-cdpath",
+        &executed
+    ));
+    assert!(!command_matches_any_evidence(
+        "cargo test --outer-pipe",
+        &executed
+    ));
+    assert!(!command_matches_any_evidence(
+        "cargo test --outer-or",
+        &executed
+    ));
+    assert!(!command_matches_any_evidence(
+        "cargo test --toggled-pipefail",
+        &executed
+    ));
+    assert!(!command_matches_any_evidence(
+        "cargo clippy --lib",
+        &executed
+    ));
+    assert!(!command_matches_any_evidence(
+        "cargo test --masked-pipe",
+        &executed
+    ));
+    assert!(!command_matches_any_evidence(
+        "cargo test --masked-pipe | tail -20",
+        &executed
+    ));
+    assert!(!command_matches_any_evidence(
+        "cargo test --masked-or",
+        &executed
+    ));
+    assert!(!command_matches_any_evidence(
+        "true || cargo test --masked-or",
+        &executed
+    ));
+    assert!(!command_matches_any_evidence(
+        "cargo test --masked-and-or",
+        &executed
+    ));
+    assert!(!command_matches_any_evidence(
+        "cargo test --masked-seq",
+        &executed
+    ));
+    assert!(!command_matches_any_evidence(
+        "cargo test --negated",
+        &executed
+    ));
+    assert!(!command_matches_any_evidence(
+        "cargo test --unreachable-exit",
+        &executed
+    ));
+    assert!(!command_matches_any_evidence(
+        "cargo test --unreachable-exec",
+        &executed
+    ));
+    assert!(!command_matches_any_evidence(
+        "cargo test --unreachable-dispatch",
+        &executed
+    ));
+    assert!(!command_matches_any_evidence(
+        "cd ../other && cargo test --outside-rel",
+        &executed
+    ));
+    assert!(!command_matches_any_evidence(
+        "cd /tmp/other && cargo test --outside-abs",
+        &executed
+    ));
+    assert!(!command_matches_any_evidence(
+        "cargo test --masked-env",
+        &executed
+    ));
+    assert!(!command_matches_any_evidence("npm run check", &executed));
+    assert!(!command_matches_any_evidence("he", &executed));
+    assert!(!command_matches_any_evidence(
+        "cargo test --echo",
+        &executed
+    ));
+    assert!(!command_matches_any_evidence(
+        "cargo check -p otto-server",
+        &executed
+    ));
+    assert!(!command_matches_any_evidence("", &executed));
+
+    // Path normalization & external-repo scope safety.
+    assert_eq!(
+        normalize_owned_path("./crates/otto-flows/"),
+        "crates/otto-flows"
+    );
+    assert_eq!(normalize_owned_path(" ~/go_utilities/ "), "~/go_utilities");
+    assert!(owned_path(&normalize_owned_path("./crates/otto-flows/")));
+    assert!(!owned_path(&normalize_owned_path("~/go_utilities/")));
+    assert!(task_owned_path(&normalize_owned_path("~/go_utilities/")));
+    assert!(task_owned_path(&normalize_owned_path(
+        "/Users/dev/sinatra-games-go/"
+    )));
+    assert!(!task_owned_path("../secret"));
+    assert!(!task_owned_path("~/../.ssh"));
+    assert!(!task_owned_path("/etc/passwd"));
+    assert!(!task_owned_path("~/repo/.git/config"));
+    assert!(!task_owned_path("~/repo/.env"));
+    assert!(!task_owned_path("src\\main.rs"));
+
+    // Symlink escape containment for `cd <subdir> && <cmd>` against a real checkout.
+    #[cfg(unix)]
+    {
+        use super::review::command_matches_any_evidence_in;
+        let tmp = tempfile::tempdir().unwrap();
+        let checkout = tmp.path().join("checkout");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(checkout.join("ui")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, checkout.join("escape")).unwrap();
+        let exec_cmds = vec![
+            "cd ./ui && npm run check".to_string(),
+            "cd ./escape && npm run check".to_string(),
+        ];
+        assert!(command_matches_any_evidence_in(
+            "cd ./ui && npm run check",
+            &exec_cmds,
+            Some(&checkout)
+        ));
+        assert!(!command_matches_any_evidence_in(
+            "cd ./escape && npm run check",
+            &exec_cmds,
+            Some(&checkout)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn performance_optimization_multi_repo_external_paths_and_wrapped_gate_commands() {
+    struct CustomCmdExecutor {
+        calls: Mutex<Vec<FlowTurn>>,
+        saw_full_baseline_in_tasks: Mutex<bool>,
+        saw_external_path_rejection: Mutex<bool>,
+    }
+    #[async_trait]
+    impl FlowAgentExecutor for CustomCmdExecutor {
+        async fn resolve(&self, _: &str, a: &FlowRoleAssignment) -> Result<FlowRoleAssignment> {
+            Ok(FlowRoleAssignment {
+                provider: Some(a.provider.clone().unwrap_or_else(|| "fake".into())),
+                model: Some(a.model.clone().unwrap_or_else(|| "flagship".into())),
+                effort: a.effort.clone(),
+            })
+        }
+        async fn root(&self, run: &ThreadFlowRun) -> Result<Option<Id>> {
+            Ok(Some(
+                run.root_session_id
+                    .clone()
+                    .unwrap_or_else(|| "root-thread".into()),
+            ))
+        }
+        async fn execute(
+            &self,
+            turn: FlowTurn,
+            progress: mpsc::UnboundedSender<AgentProgress>,
+            _: CancelSignal,
+        ) -> Result<AgentOutput> {
+            let n = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(turn.clone());
+                calls.len()
+            };
+            let _ = progress.send(AgentProgress::Started(format!("worker-{n}")));
+            let mut completed_commands = Vec::new();
+            let reply = if turn.label.starts_with("Baseline") {
+                // > 9 KB baseline table so we verify it is NOT truncated at 4 KB.
+                let mut body = String::from("# Baseline & Scope Scan\n");
+                for i in 0..160 {
+                    body.push_str(&format!("| svc-{i:03} | 512Mi | 120ms | 240ms | 480ms |\n"));
+                }
+                body.push_str("MARKER_END_OF_BASELINE_TABLE");
+                json!({"summary": body})
+            } else if turn.label.starts_with("Task List") {
+                if turn.prompt.contains("MARKER_END_OF_BASELINE_TABLE") {
+                    *self.saw_full_baseline_in_tasks.lock().unwrap() = true;
+                }
+                if turn.prompt.contains("VALIDATION CORRECTION:") {
+                    *self.saw_external_path_rejection.lock().unwrap() = true;
+                    // Self-healed to repo-relative path for writable Git flow.
+                    json!({
+                        "summary": "In-repo perf task",
+                        "tasks": [
+                            {"title": "Optimize hot path", "description": "Update a.txt", "owned_paths": ["./a.txt"]}
+                        ]
+                    })
+                } else {
+                    // First attempt proposes external paths — rejected in writable Git mode
+                    // (accepted in read-only mode).
+                    json!({
+                        "summary": "Multi-repo perf plan",
+                        "tasks": [
+                            {"title": "Shared libs", "description": "Audit go_utilities", "owned_files": ["~/go_utilities/"]},
+                            {"title": "Sinatra games", "description": "Audit sinatra-games-go", "owned_paths": ["~/sinatra-games-go/"]}
+                        ]
+                    })
+                }
+            } else if turn.label.starts_with("Implement") {
+                let p = turn.cwd.join("a.txt");
+                if p.exists() {
+                    let _ = std::fs::write(&p, "optimized\n");
+                }
+                json!({"summary": "Optimized hot path"})
+            } else if turn.label.starts_with("Per-Task Review") {
+                json!({"approved": true, "summary": "Optimization verified"})
+            } else if turn.label.starts_with("Build Gate") {
+                completed_commands = vec![
+                    r#"CARGO_INCREMENTAL=0 scripts/check.sh"#.into(),
+                    r#"CARGO_INCREMENTAL=0 cargo fmt --all --check >/tmp/fmt.out 2>&1"#.into(),
+                    r#"CARGO_INCREMENTAL=0 cargo check -p otto-core 2>&1"#.into(),
+                ];
+                json!({
+                    "summary": "Build gate passed",
+                    "checks": [
+                        {"command": "CARGO_INCREMENTAL=0 scripts/check.sh", "passed": true, "evidence": "exit=0"},
+                        {"command": "CARGO_INCREMENTAL=0 cargo fmt --all --check", "passed": true, "evidence": "exit=0"},
+                        {"command": "CARGO_INCREMENTAL=0 cargo check -p otto-core", "passed": true, "evidence": "exit=0"}
+                    ]
+                })
+            } else if turn.role == AgentRole::LensReviewer {
+                // Deliberately omit `lens` and use `"high"` severity to test resilient serde.
+                json!({
+                    "summary": "Reviewed",
+                    "findings": [{
+                        "severity": "high",
+                        "title": "Large allocation in hot loop",
+                        "file_path": "./a.txt",
+                        "line_start": 1,
+                        "evidence": "Allocates per request"
+                    }]
+                })
+            } else if turn.role == AgentRole::Skeptic {
+                let verifications: Vec<Value> = extract_skeptic_findings(&turn.prompt)
+                    .into_iter()
+                    .filter_map(|item| {
+                        item["id"].as_str().map(|id| {
+                            json!({
+                                "id": id,
+                                "status": "Refuted",
+                                "note": "Verified not reproducible"
+                            })
+                        })
+                    })
+                    .collect();
+                json!({"summary": "Verified", "verifications": verifications})
+            } else {
+                // FinalSummary with null after/delta/improved fields.
+                json!({
+                    "summary": "Final performance report",
+                    "comparison": [{
+                        "metric": "p99 latency",
+                        "baseline": 480,
+                        "after": null,
+                        "delta": null,
+                        "improved": null,
+                        "unit": "ms"
+                    }]
+                })
+            };
+            Ok(AgentOutput {
+                session_id: Some(format!("worker-{n}")),
+                model: turn.assignment.model,
+                reply: reply.to_string(),
+                completed_commands,
+                ..AgentOutput::default()
+            })
+        }
+    }
+
+    let fs = tempfile::tempdir().unwrap();
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../../otto-state/migrations/0257_thread_flows.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../../otto-state/migrations/0258_thread_flow_event_indexes.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (events, _) = broadcast::channel(512);
+    let exec = Arc::new(CustomCmdExecutor {
+        calls: Mutex::new(Vec::new()),
+        saw_full_baseline_in_tasks: Mutex::new(false),
+        saw_external_path_rejection: Mutex::new(false),
+    });
+    let svc = FlowsService::with_executor(pool.into(), events, exec.clone(), fs.path().join("wt"));
+    svc.initialize().await.unwrap();
+
+    // 1. Writable Git flow rejects external `~/` paths and self-heals to repo-relative ownership.
+    let req = StartThreadFlowReq {
+        preset_id: "performance-optimization".into(),
+        root_session_id: None,
+        title: None,
+        prompt: "Review prod services and optimize hot path".into(),
+        cwd: repo.to_string_lossy().into_owned(),
+        skills: Vec::new(),
+        external_links: Vec::new(),
+        instructions: String::new(),
+        config_override: Some(json!({
+            "min_free_disk_gb": 0,
+            "max_ram_percent": 100,
+            "review_lenses": ["performance"],
+            "review_fix_iterations": 1
+        })),
+    };
+    let started = svc.start("w".into(), "u".into(), req).await.unwrap();
+    let done = until(&svc, &started.run.id, RunStatus::Completed).await;
+    assert!(*exec.saw_full_baseline_in_tasks.lock().unwrap());
+    assert!(*exec.saw_external_path_rejection.lock().unwrap());
+    assert_eq!(done.tasks.len(), 1);
+    assert_eq!(done.tasks[0].owned_files, vec!["a.txt"]);
+    assert_eq!(done.run.comparison.as_ref().unwrap().len(), 1);
+
+    // 2. Read-only flow accepts normalized external multi-repo paths (`~/...`).
+    let ro_req = StartThreadFlowReq {
+        preset_id: "performance-optimization".into(),
+        root_session_id: None,
+        title: None,
+        prompt: "Read-only multi-repo perf audit".into(),
+        cwd: repo.to_string_lossy().into_owned(),
+        skills: Vec::new(),
+        external_links: Vec::new(),
+        instructions: String::new(),
+        config_override: Some(json!({
+            "read_only": true,
+            "min_free_disk_gb": 0,
+            "max_ram_percent": 100,
+            "review_lenses": ["performance"],
+            "review_fix_iterations": 1
+        })),
+    };
+    let ro_started = svc.start("w".into(), "u".into(), ro_req).await.unwrap();
+    let ro_done = until(&svc, &ro_started.run.id, RunStatus::Completed).await;
+    assert_eq!(ro_done.tasks.len(), 2);
+    assert_eq!(ro_done.tasks[0].owned_files, vec!["~/go_utilities"]);
+    assert_eq!(ro_done.tasks[1].owned_files, vec!["~/sinatra-games-go"]);
+}
+
+#[tokio::test]
+async fn all_ten_builtin_presets_complete_end_to_end_in_git_repo() {
+    let presets = crate::presets::builtins();
+    assert_eq!(presets.len(), 10);
+
+    for preset in presets {
+        let executor = MockFlowExecutor::new(|turn, n| match turn.role {
+            AgentRole::Scanner
+                if turn.label.starts_with("Build Gate") || turn.label.contains("gate") =>
+            {
+                json!({"summary":"gate ok","checks":[{"command":"check","passed":true,"evidence":"exit 0"}]})
+            }
+            AgentRole::Scanner if turn.label.starts_with("Threat Model") => {
+                json!({
+                    "summary": "security scan complete",
+                    "findings": [{
+                        "severity": "major",
+                        "title": "Unchecked input",
+                        "file_path": "./a.txt",
+                        "line_start": 1,
+                        "claim": "Input needs validation",
+                        "evidence": "line 1"
+                    }]
+                })
+            }
+            AgentRole::Scanner | AgentRole::PlanReviewer | AgentRole::Summarizer => {
+                json!({"summary": format!("done {}", turn.label)})
+            }
+            AgentRole::Planner if turn.label.starts_with("Task List") => {
+                json!({"summary":"tasks","tasks":[{"title":"Update a","description":"edit a","owned_files":["./a.txt"]}]})
+            }
+            AgentRole::Planner | AgentRole::Conductor => json!({"summary":"plan ready"}),
+            AgentRole::Implementer | AgentRole::Fixer => {
+                let p = turn.cwd.join("a.txt");
+                if p.exists() {
+                    let _ = std::fs::write(&p, format!("updated by turn {n}\n"));
+                }
+                json!({"summary":"implemented"})
+            }
+            AgentRole::TaskReviewer => json!({"approved": true, "summary": "looks good"}),
+            AgentRole::LensReviewer => json!({"summary": "clean", "findings": []}),
+            AgentRole::Skeptic => {
+                let verifications: Vec<Value> = extract_skeptic_findings(&turn.prompt)
+                    .into_iter()
+                    .filter_map(|item| {
+                        let id = item["id"].as_str()?;
+                        let status = if item["status"] == "fixed" || item["status"] == "verified" {
+                            "reverified"
+                        } else {
+                            "refuted"
+                        };
+                        Some(json!({"id": id, "status": status, "note": "checked source"}))
+                    })
+                    .collect();
+                json!({"summary": "verified", "verifications": verifications})
+            }
+        });
+        let (svc, _, fs) = setup(executor).await;
+        let repo = fs.path().join("repo");
+        fixture_repo(&repo).await;
+        let req = StartThreadFlowReq {
+            preset_id: preset.id.clone(),
+            root_session_id: None,
+            title: None,
+            prompt: format!("Run full preset {}", preset.id),
+            cwd: repo.to_string_lossy().into_owned(),
+            skills: Vec::new(),
+            external_links: Vec::new(),
+            instructions: String::new(),
+            config_override: Some(json!({
+                "min_free_disk_gb": 0,
+                "max_ram_percent": 100,
+                "review_lenses": ["correctness"],
+                "review_fix_iterations": 1
+            })),
+        };
+        let started = svc.start("w".into(), "u".into(), req).await.unwrap();
+        let done = until(&svc, &started.run.id, RunStatus::Completed).await;
+        assert_eq!(
+            done.run.status,
+            RunStatus::Completed,
+            "preset {} failed: {:?}",
+            preset.id,
+            done.run.error_message
+        );
+    }
+}
+
+#[tokio::test]
+async fn self_healing_repairs_prose_overlaps_missing_approved_and_skeptic_omission() {
+    let seen_task_list = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen_review = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen_skeptic = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let tl = seen_task_list.clone();
+    let rv = seen_review.clone();
+    let sk = seen_skeptic.clone();
+
+    struct RepairExecutor {
+        calls: Mutex<Vec<FlowTurn>>,
+        tl: Arc<std::sync::atomic::AtomicUsize>,
+        rv: Arc<std::sync::atomic::AtomicUsize>,
+        sk: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    #[async_trait]
+    impl FlowAgentExecutor for RepairExecutor {
+        async fn resolve(&self, _: &str, a: &FlowRoleAssignment) -> Result<FlowRoleAssignment> {
+            Ok(FlowRoleAssignment {
+                provider: Some(a.provider.clone().unwrap_or_else(|| "fake".into())),
+                model: Some(a.model.clone().unwrap_or_else(|| "flagship".into())),
+                effort: a.effort.clone(),
+            })
+        }
+        async fn root(&self, run: &ThreadFlowRun) -> Result<Option<Id>> {
+            Ok(Some(
+                run.root_session_id
+                    .clone()
+                    .unwrap_or_else(|| "root-thread".into()),
+            ))
+        }
+        async fn execute(
+            &self,
+            turn: FlowTurn,
+            progress: mpsc::UnboundedSender<AgentProgress>,
+            _: CancelSignal,
+        ) -> Result<AgentOutput> {
+            let n = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(turn.clone());
+                calls.len()
+            };
+            let _ = progress.send(AgentProgress::Started(format!("worker-{n}")));
+            let reply = if turn.label.starts_with("plan") {
+                if n == 1 {
+                    // Plain prose without JSON -> auto format-repair must recover on turn 2.
+                    "Here is my plain prose plan without JSON.".to_string()
+                } else {
+                    assert!(turn.prompt.contains("FORMAT CORRECTION"));
+                    json!({"summary": "Recovered JSON plan"}).to_string()
+                }
+            } else if turn.label.starts_with("tasks") {
+                let attempt = self.tl.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if attempt == 0 {
+                    // Overlapping paths -> auto repair must recover.
+                    json!({"summary":"bad","tasks":[
+                        {"title":"T1","owned_files":["src/"]},
+                        {"title":"T2","owned_files":["src/a.rs"]}
+                    ]})
+                    .to_string()
+                } else {
+                    assert!(turn.prompt.contains("VALIDATION CORRECTION"));
+                    json!({"summary":"good","tasks":[{"title":"T1","owned_files":["a.txt"]}]})
+                        .to_string()
+                }
+            } else if turn.role == AgentRole::Implementer {
+                json!({"summary": "done"}).to_string()
+            } else if turn.role == AgentRole::TaskReviewer {
+                let attempt = self.rv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if attempt == 0 {
+                    // Omit `approved` -> auto repair must recover.
+                    json!({"summary": "Forgot approved boolean"}).to_string()
+                } else {
+                    assert!(turn.prompt.contains("VALIDATION CORRECTION"));
+                    json!({"approved": true, "summary": "Approved"}).to_string()
+                }
+            } else if turn.role == AgentRole::LensReviewer {
+                json!({
+                    "summary": "1 finding",
+                    "findings": [{
+                        "severity": "minor",
+                        "title": "Check error",
+                        "file_path": "a.txt",
+                        "claim": "Unchecked error",
+                        "evidence": "line 1"
+                    }]
+                })
+                .to_string()
+            } else if turn.role == AgentRole::Skeptic {
+                let attempt = self.sk.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if attempt == 0 {
+                    // Omit the finding id -> auto repair must recover.
+                    json!({"summary": "Forgot ids", "verifications": []}).to_string()
+                } else {
+                    assert!(turn.prompt.contains("VALIDATION CORRECTION"));
+                    let verifications: Vec<Value> = extract_skeptic_findings(&turn.prompt)
+                        .into_iter()
+                        .filter_map(|item| {
+                            item["id"].as_str().map(|id| {
+                                json!({
+                                    "id": id,
+                                    "status": "refuted",
+                                    "note": "Verified not an issue"
+                                })
+                            })
+                        })
+                        .collect();
+                    json!({"summary": "All verified", "verifications": verifications}).to_string()
+                }
+            } else {
+                json!({"summary": "ok"}).to_string()
+            };
+            Ok(AgentOutput {
+                session_id: Some(format!("worker-{n}")),
+                model: turn.assignment.model,
+                reply,
+                completed_commands: vec!["check".into()],
+                ..AgentOutput::default()
+            })
+        }
+    }
+
+    let fs = tempfile::tempdir().unwrap();
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../../otto-state/migrations/0257_thread_flows.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../../otto-state/migrations/0258_thread_flow_event_indexes.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (events, _) = broadcast::channel(512);
+    let exec = Arc::new(RepairExecutor {
+        calls: Mutex::new(Vec::new()),
+        tl,
+        rv,
+        sk,
+    });
+    let svc = FlowsService::with_executor(pool.into(), events, exec, fs.path().join("wt"));
+    svc.initialize().await.unwrap();
+    let req = request(
+        &repo,
+        vec![
+            step("plan", StepKind::Plan),
+            step("tasks", StepKind::TaskList),
+            step("impl", StepKind::Implement),
+            step("tr", StepKind::TaskReview),
+            step("rev", StepKind::FullReview),
+            step("ver", StepKind::VerifyFindings),
+        ],
+        json!({"review_lenses": ["correctness"]}),
+    );
+    let started = svc.start("w".into(), "u".into(), req).await.unwrap();
+    let done = until(&svc, &started.run.id, RunStatus::Completed).await;
+    assert_eq!(done.run.status, RunStatus::Completed);
+    assert_eq!(seen_task_list.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(seen_review.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(seen_skeptic.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn continue_after_gate_failure_reruns_without_replaying_poisoned_checkpoint_and_readonly_non_git_completes()
+ {
+    let executor = MockFlowExecutor::new(|_, n| {
+        if n == 1 {
+            json!({"summary":"failed","checks":[{"command":"check","passed":false,"evidence":"exit 1"}]})
+        } else {
+            json!({"summary":"passed","checks":[{"command":"check","passed":true,"evidence":"exit 0"}]})
+        }
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let started = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            request(
+                fs.path(),
+                vec![step("gate", StepKind::VerifyGate)],
+                json!({}),
+            ),
+        )
+        .await
+        .unwrap();
+    let failed = until(&svc, &started.run.id, RunStatus::Failed).await;
+    assert!(
+        failed
+            .run
+            .error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("exit 1")
+    );
+    svc.control(
+        &started.run.id,
+        ControlFlowReq {
+            action: ControlAction::Resume,
+            step_key: None,
+            reason: None,
+            adopt_reply: false,
+        },
+    )
+    .await
+    .unwrap();
+    let done = until(&svc, &started.run.id, RunStatus::Completed).await;
+    assert_eq!(done.run.status, RunStatus::Completed);
+    assert_eq!(executor.calls.lock().unwrap().len(), 2);
+
+    // Read-only PR Review in a non-git directory skips the shell gate cleanly and completes.
+    let ro_exec = MockFlowExecutor::new(|turn, _| match turn.role {
+        AgentRole::LensReviewer => json!({"summary":"reviewed","findings":[]}),
+        _ => json!({"summary":"ok"}),
+    });
+    let (ro_svc, _, ro_fs) = setup(ro_exec).await;
+    let ro_req = StartThreadFlowReq {
+        preset_id: "pr-review-readonly".into(),
+        root_session_id: None,
+        title: None,
+        prompt: "Review non-git folder".into(),
+        cwd: ro_fs.path().to_string_lossy().into_owned(),
+        skills: Vec::new(),
+        external_links: Vec::new(),
+        instructions: String::new(),
+        config_override: Some(json!({
+            "min_free_disk_gb": 0,
+            "max_ram_percent": 100,
+            "review_lenses": ["correctness"]
+        })),
+    };
+    let ro_start = ro_svc.start("w".into(), "u".into(), ro_req).await.unwrap();
+    let ro_done = until(&ro_svc, &ro_start.run.id, RunStatus::Completed).await;
+    assert_eq!(ro_done.run.status, RunStatus::Completed);
+}
+
+fn extract_skeptic_findings(prompt: &str) -> Vec<Value> {
+    let Some((_, after)) = prompt.split_once("Provide every id exactly once.\n") else {
+        return Vec::new();
+    };
+    let line = after.lines().next().unwrap_or("");
+    serde_json::from_str::<Vec<Value>>(line).unwrap_or_default()
+}

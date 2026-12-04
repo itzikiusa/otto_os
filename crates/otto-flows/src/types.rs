@@ -71,21 +71,72 @@ words!(QuestionStatus {
     AnsweredAi,
     Dismissed
 });
-words!(Severity {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
     Blocker,
     Major,
+    #[default]
     Minor,
-    Note
-});
-words!(FindingStatus {
+    Note,
+}
+
+impl<'de> Deserialize<'de> for Severity {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = Option::<String>::deserialize(d)?.unwrap_or_default();
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "minor" | "medium" | "moderate" | "warning" | "warn" | "p2" => Ok(Self::Minor),
+            "blocker" | "critical" | "p0" | "fatal" => Ok(Self::Blocker),
+            "major" | "high" | "error" | "p1" => Ok(Self::Major),
+            "note" | "low" | "info" | "informational" | "nit" | "suggestion" | "p3" => {
+                Ok(Self::Note)
+            }
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["blocker", "major", "minor", "note"],
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingStatus {
     Unverified,
     Verified,
     Refuted,
     Deduped,
     Assigned,
     Fixed,
-    Reverified
-});
+    Reverified,
+}
+
+impl<'de> Deserialize<'de> for FindingStatus {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(d)?;
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "unverified" => Ok(Self::Unverified),
+            "verified" | "confirmed" => Ok(Self::Verified),
+            "refuted" | "false_positive" | "invalid" | "rejected" => Ok(Self::Refuted),
+            "deduped" | "duplicate" => Ok(Self::Deduped),
+            "assigned" => Ok(Self::Assigned),
+            "fixed" => Ok(Self::Fixed),
+            "reverified" | "resolved" => Ok(Self::Reverified),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &[
+                    "unverified",
+                    "verified",
+                    "refuted",
+                    "deduped",
+                    "assigned",
+                    "fixed",
+                    "reverified",
+                ],
+            )),
+        }
+    }
+}
 words!(AgentRole {
     Conductor,
     Planner,
@@ -275,12 +326,26 @@ pub struct ResourceSnapshot {
     pub sampled_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+fn null_or_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ComparisonMetric {
+    #[serde(deserialize_with = "null_or_default")]
     pub metric: String,
+    #[serde(deserialize_with = "null_or_default")]
     pub baseline: MetricValue,
+    #[serde(deserialize_with = "null_or_default")]
     pub after: MetricValue,
+    #[serde(deserialize_with = "null_or_default")]
     pub delta: MetricValue,
+    #[serde(deserialize_with = "null_or_default")]
     pub improved: bool,
     pub unit: Option<String>,
 }
@@ -290,6 +355,12 @@ pub struct ComparisonMetric {
 pub enum MetricValue {
     Number(f64),
     Text(String),
+}
+
+impl Default for MetricValue {
+    fn default() -> Self {
+        Self::Text(String::new())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -525,19 +596,25 @@ pub struct UpdateFlowTaskReq {
     pub skill_checks: Option<Vec<SkillCheckResult>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ReportFlowFindingReq {
     pub id: Option<Id>,
     pub round: Option<u32>,
+    #[serde(deserialize_with = "null_or_default")]
     pub lens: String,
+    #[serde(deserialize_with = "null_or_default")]
     pub severity: Severity,
+    #[serde(alias = "summary", deserialize_with = "null_or_default")]
     pub title: String,
-    #[serde(default)]
+    #[serde(alias = "file", alias = "path", deserialize_with = "null_or_default")]
     pub file_path: String,
+    #[serde(alias = "line")]
     pub line_start: Option<u32>,
     pub symbol: Option<String>,
+    #[serde(alias = "description", deserialize_with = "null_or_default")]
     pub claim: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "null_or_default")]
     pub evidence: String,
     pub reviewer_session_id: Option<Id>,
 }
