@@ -3239,3 +3239,34 @@ fn media_tools_are_tiered_and_route_to_the_media_api() {
     assert!(route_for("list_3d_jobs", &json!({})).is_err());
     assert_eq!(call_timeout("synthesize_voice", &json!({})).as_secs(), 100);
 }
+
+#[test]
+fn close_session_uses_the_guarded_lifecycle_routes() {
+    for (args, method, path) in [
+        (
+            json!({"session_id":"s1"}),
+            Method::Post,
+            "/api/v1/sessions/s1/archive",
+        ),
+        (
+            json!({"session_id":"s1","mode":"archive"}),
+            Method::Post,
+            "/api/v1/sessions/s1/archive",
+        ),
+        (
+            json!({"session_id":"s1","mode":"delete"}),
+            Method::Delete,
+            "/api/v1/sessions/s1",
+        ),
+    ] {
+        let call = route_for("close_session", &args).unwrap();
+        assert_eq!(call.method, method);
+        assert_eq!(call.path, path);
+    }
+    for mode in [json!("kill"), json!(null), json!(true)] {
+        assert!(route_for("close_session", &json!({"session_id":"s1","mode":mode})).is_err());
+    }
+    assert!(tool_is_dangerous("close_session"));
+    assert!(tool_is_irreversible("close_session"));
+    assert!(NATIVE_SESSION_WRITERS.contains(&"close_session"));
+}

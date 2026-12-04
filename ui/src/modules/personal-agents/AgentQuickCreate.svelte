@@ -18,6 +18,7 @@
   import { personalityPresets } from './personalities';
   import { personalAgentsApi } from '../../lib/api/personalAgents';
   import { router } from '../../lib/router.svelte';
+  import { browserTz, cadenceLabel } from './cadence';
 
   interface Props {
     /** No main agent yet: offer (and pre-pick) the main-agent start. */
@@ -50,19 +51,23 @@
    *  never creates a duplicate agent on retry (Codex UX #134). */
   let createdAgent = $state<PersonalAgent | null>(null);
   let scheduleIdemKey = '';
+  /** The template the created agent was made from: a retry adds its routine, whatever is picked now. */
+  let createdStart = '';
   const uid = $props.id();
 
   /** What it should do, in the user's words — becomes its instructions. */
   // svelte-ignore state_referenced_locally
   let purpose = $state(needsMain ? (templateById('main-agent')?.description ?? '') : '');
+  /** Empty, or a purpose a template/idea filled in: safe to replace. Your own words never are. */
+  const stockPurpose = (): boolean =>
+    !purpose.trim() || [templateById('main-agent'), ...TEMPLATES].some((t) => t?.description === purpose) || IDEAS.some((i) => i.purpose === purpose);
   function pick(id: string): void {
     start = start === id ? '' : id;
     const t = templateById(start);
-    if (t) {
-      if (!name.trim() || TEMPLATES.some((x) => x.name === name)) name = t.name;
-      purpose = t.description;
-    }
+    if (t && (!name.trim() || TEMPLATES.some((x) => x.name === name))) name = t.name;
+    if (stockPurpose()) purpose = t?.description ?? '';
   }
+  const startTemplate = $derived(start ? templateById(start) : undefined);
 
   /** Common jobs that need no template — they only fill the name and purpose. */
   const IDEAS = [
@@ -85,7 +90,7 @@
     start = '';
     picked = i;
     if (!name.trim() || [...IDEAS, ...TEMPLATES].some((x) => x.name === name)) name = i.name;
-    purpose = i.purpose;
+    if (stockPurpose()) purpose = i.purpose;
   }
 
   async function create(): Promise<void> {
@@ -101,7 +106,7 @@
     }
     busy = true;
     error = '';
-    const t = start ? templateById(start) : undefined;
+    const t = templateById(createdAgent ? createdStart : start);
     // A template's full instructions, unless its one-line purpose was rewritten.
     const soul = t && purpose.trim() === t.description ? t.soul_md : purpose.trim();
     try {
@@ -115,6 +120,7 @@
           ...(t?.primary ? { primary: true } : {}),
         });
         createdAgent = a;
+        createdStart = start;
         scheduleIdemKey = newId();
       }
       if (t?.schedule) {
@@ -157,7 +163,7 @@
   }
 </script>
 
-<Modal title="New agent" width={440} {onclose}>
+<Modal title="New agent" width={440} dismissable={!busy} {onclose}>
   <form class="qc" onsubmit={(e) => { e.preventDefault(); void create(); }} data-testid="pa-quick-create">
     <div class="qc-who">
       <AgentAvatar {avatar} name={name || '?'} size={48} />
@@ -193,7 +199,11 @@
       {/each}
     </fieldset>
     </details>
-    <p class="qc-hint">Add routines when you’re ready, or just tell it in chat.</p>
+    {#if startTemplate?.schedule}
+      <p class="qc-hint" data-testid="pa-qc-starter">Also adds a routine: {cadenceLabel(startTemplate.schedule, browserTz(), { cronWords: true })} — “{startTemplate.directive}”</p>
+    {:else}
+      <p class="qc-hint">Add routines when you’re ready, or just tell it in chat.</p>
+    {/if}
     {#if error}<p class="qc-err" use:announceShown={{ text: error, assertive: true }}>{error}</p>{/if}
     <div class="qc-actions">
       <span class="qc-gap"></span>
@@ -201,7 +211,7 @@
         <button type="button" class="btn" disabled={busy} onclick={() => createdAgent && oncreated(createdAgent)}>Open {createdAgent.name}</button>
         <button type="submit" class="btn primary" disabled={busy}>{busy ? 'Adding routine…' : 'Add routine again'}</button>
       {:else}
-        <button type="button" class="btn" onclick={onclose}>Cancel</button>
+        <button type="button" class="btn" disabled={busy} onclick={onclose}>Cancel</button>
         <button type="submit" class="btn primary" disabled={busy}>{busy ? 'Creating…' : 'Create'}</button>
       {/if}
     </div>
@@ -225,6 +235,7 @@
   .qc-glyph img { display: block; }
   .qc-glyph.on { border-color: var(--accent-line-strong); background: var(--accent-soft); }
   .qc-glyph:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 1px; }
+  @media (pointer: coarse) { .qc-glyph { inline-size: var(--hit-min); block-size: var(--hit-min); } .qc-start { min-block-size: var(--hit-min); } }
   .qc-hint { margin: 4px 0 0; font-size: var(--fs-s); color: var(--text-dim); }
   .qc-starts { display: flex; flex-wrap: wrap; gap: 6px; margin-block-start: 6px; }
   .qc-start {

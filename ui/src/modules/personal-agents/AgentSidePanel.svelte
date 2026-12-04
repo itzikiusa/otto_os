@@ -20,7 +20,6 @@
   import { router } from '../../lib/router.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
-  import { confirmRunAndDeliver } from '../../lib/confirmOutward';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { now } from '../../lib/stores/now.svelte';
@@ -30,6 +29,7 @@
   import { browserTz, routineWhen, scheduleForDays, workdays } from './cadence';
   import { nextRunWords } from './agentHome';
   import RoutineForm from './RoutineForm.svelte';
+  import { confirmResume, confirmRoutineRun } from './routineDelivery';
   import type {
     PersonalAgent,
     PersonalAgentInstructionsProposal,
@@ -72,16 +72,22 @@
    *  their next runs and delivery are unknown, with Retry. */
   let routinesError = $state<string | null>(null);
   let routinesAttempt = $state(0);
+  /** Re-read only when what a routine shows can change (not on every list refetch). */
+  const routinesKey = $derived(schedules.map((s) => `${s.id}:${s.enabled}:${s.next_run_at}:${s.updated_at}`).join());
+  let routinesGen = 0;
   $effect(() => {
     const id = agent.id;
-    void personalAgents.schedulesByAgent[id];
+    void routinesKey;
     void agent.enabled;
     void routinesAttempt;
+    // Only the newest read lands: an older one arriving late can't restore stale state.
+    const gen = ++routinesGen;
     personalAgentsApi
       .routines(id)
-      .then((r) => { if (id === agent.id) { routines = r.routines; routinesError = null; } })
-      .catch((e) => { if (id === agent.id) routinesError = loadErrorText(e); });
+      .then((r) => { if (gen === routinesGen) { routines = r.routines; routinesError = null; } })
+      .catch((e) => { if (gen === routinesGen) routinesError = loadErrorText(e); });
   });
+  const routineById = $derived(new Map(routines.map((r) => [r.id, r])));
 
   /** The routine form: null = closed, 'new', or the routine being edited. */
   let form = $state<'new' | PersonalAgentSchedule | null>(null);
@@ -146,25 +152,16 @@
   const when = (s: PersonalAgentSchedule): string => routineWhen(s);
 
   async function toggleRoutine(s: PersonalAgentSchedule): Promise<void> {
+    if (!s.enabled && !(await confirmResume(routineLabel(s.directive), [s], agent.delivery))) return;
     try {
       await personalAgents.updateSchedule(agent.id, s.id, { enabled: !s.enabled });
     } catch (e) {
       toasts.error(s.enabled ? 'Couldn’t pause the routine' : 'Couldn’t resume the routine', loadErrorText(e));
     }
   }
-  function effectiveDelivery(s: PersonalAgentSchedule): Record<string, unknown> | null | undefined {
-    const r = routines.find((x) => x.id === s.id);
-    if (r?.deliver?.type === 'slack') {
-      return { type: 'slack', chat_id: r.deliver.channel ?? '' };
-    }
-    const override = (s as PersonalAgentSchedule & { delivery?: Record<string, unknown> | null }).delivery;
-    if (override && typeof override === 'object') return override;
-    return agent.delivery;
-  }
-
   async function runRoutine(s: PersonalAgentSchedule): Promise<void> {
     if (!canEdit) return;
-    if (!(await confirmRunAndDeliver(`${agent.name} · ${routineLabel(s.directive)}`, effectiveDelivery(s)))) return;
+    if (!(await confirmRoutineRun(`${agent.name} · ${routineLabel(s.directive)}`, s, agent.delivery))) return;
     try {
       await personalAgents.runNow(agent.id, s.id);
       toasts.success(`${routineLabel(s.directive)} is running`, 'Its result is posted into the chat when it finishes.');
@@ -191,7 +188,7 @@
       { label: 'Delete…', icon: 'trash', danger: true, action: () => void deleteRoutine(s) },
     ]);
   }
-  const nextOf = (s: PersonalAgentSchedule): string | null => routines.find((x) => x.id === s.id)?.next_runs[0] ?? s.next_run_at ?? null;
+  const nextOf = (s: PersonalAgentSchedule): string | null => routineById.get(s.id)?.next_runs[0] ?? s.next_run_at ?? null;
   /** A state worth its own line (paused, won't run, starting), else null. */
   function warnLine(s: PersonalAgentSchedule): string | null {
     if (!s.enabled) return 'Paused';
@@ -239,6 +236,7 @@
   });
 
   async function stopRun(r: PersonalAgentRun): Promise<void> {
+    if (!(await confirmer.ask(`Stop “${runName(r)}”? Nothing is delivered.`, { title: 'Stop run', danger: true, confirmLabel: 'Stop' }))) return;
     try {
       await personalAgentsApi.cancelRun(r.id);
       toasts.info('Stopping the run…');
@@ -286,7 +284,7 @@
     <section class="sp-sec" data-testid="pa-routines">
       <div class="sp-sec-head">
         <h3>Routines</h3>
-        {#if canEdit}
+        {#if isOwner}
           <button type="button" class="btn small" data-testid="pa-add-routine" onclick={() => (form = 'new')}><Icon name="plus" size={12} />Add routine</button>
         {/if}
       </div>
@@ -298,7 +296,7 @@
           <LoadState what="this agent’s routines" variant="compact" error={personalAgents.schedulesError[agent.id]} empty={schedules.length === 0} onretry={() => void personalAgents.loadSchedules(agent.id)} />
         {/if}
         {#if schedules.length === 0 && !personalAgents.schedulesError[agent.id]}
-          {@const draft = canEdit ? personalAgents.routineDrafts[agent.id] : undefined}
+          {@const draft = isOwner ? personalAgents.routineDrafts[agent.id] : undefined}
           {#if draft}
             <div class="sp-suggest" data-testid="pa-routine-suggestion">
               <span class="sp-item-t"><span class="sp-dim">Suggested</span><strong class="ellipsis" dir="auto">{draft.name}</strong><span class="sp-dim ellipsis">{routineWhen({ schedule: scheduleForDays(workdays(), '09:00'), timezone: browserTz() })}</span></span>
@@ -306,7 +304,7 @@
               <button type="button" class="icon-btn" aria-label="Dismiss the suggested routine" title="Dismiss" onclick={dismissDraft}><Icon name="x" size={12} /></button>
             </div>
           {:else}
-            <p class="sp-dim">{canEdit ? `Nothing scheduled yet — add one, or ask ${agent.name} in chat.` : 'Nothing scheduled yet.'}</p>
+            <p class="sp-dim">{isOwner ? `Nothing scheduled yet — add one, or ask ${agent.name} in chat.` : 'Nothing scheduled yet.'}</p>
           {/if}
         {/if}
         {#if routinesError && schedules.length > 0}
@@ -315,7 +313,7 @@
         {#if schedules.length > 0}
         <ul class="sp-list">
           {#each showAll ? sortedSchedules : sortedSchedules.slice(0, ROUTINE_CAP) as s (s.id)}
-            {@const r = routines.find((x) => x.id === s.id)}
+            {@const r = routineById.get(s.id)}
             {@const warn = warnLine(s)}
             <li class="sp-routine" class:off={!s.enabled || !agent.enabled} data-schedule-id={s.id}>
               {#if canEdit}
@@ -375,7 +373,7 @@
 
 {#if form}
   {#key `${agent.id}:${form === 'new' ? 'new' : form.id}`}
-    <RoutineForm {agent} routine={form === 'new' ? null : form} onclose={() => (form = null)} />
+    <RoutineForm {agent} routine={form === 'new' ? null : form} ownerEditable={isOwner} onclose={() => (form = null)} />
   {/key}
 {/if}
 

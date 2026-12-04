@@ -132,6 +132,9 @@ async fn recorder() -> (String, Seen, tokio::task::JoinHandle<()>) {
                 }
                 let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                 log.lock().unwrap().push(json!([method.as_str(), pq, body]));
+                if pq == "/mcp/otto-tools/invoke" && body["tool"] == "otto.close_session" {
+                    return axum::Json(json!({"decision":"pending_approval","executed":false,"approval_id":"test-approval"}));
+                }
                 axum::Json(json!({"ok": true}))
             }
         },
@@ -188,6 +191,15 @@ fn twin_cases() -> Vec<(&'static str, Value)> {
         (
             "otto_send_message",
             json!({"session_id": "s1", "text": "hi"}),
+        ),
+        ("otto_close_session", json!({"session_id": ID})),
+        (
+            "otto_close_session",
+            json!({"session_id": ID, "mode": "archive"}),
+        ),
+        (
+            "otto_close_session",
+            json!({"session_id": ID, "mode": "delete"}),
         ),
         ("otto_list_product_stories", json!({})),
         ("otto_list_findings", json!({"review_id": "r1"})),
@@ -316,7 +328,7 @@ fn every_twin_has_a_dispatch_case() {
         .map(governed_stdio_name)
         .filter(|n| NATIVE_TOOL_NAMES.contains(n))
         .collect();
-    assert_eq!(twins.len(), 61, "{twins:?}");
+    assert_eq!(twins.len(), 62, "{twins:?}");
     let missing: Vec<&String> = twins
         .iter()
         .filter(|n| !cased.contains(n.as_str()))

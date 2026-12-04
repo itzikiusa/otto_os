@@ -17,11 +17,16 @@
   import { personalAgentsApi } from '../../lib/api/personalAgents';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { confirmRunAndDeliver } from '../../lib/confirmOutward';
+  import { auth } from '../../lib/stores/auth.svelte';
+  import { ws } from '../../lib/stores/workspace.svelte';
+  import { announceShown } from '../../lib/announce.svelte';
+  import { copyText } from '../../lib/clipboard';
   import { personalAgents } from '../../lib/stores/personalAgents.svelte';
   import { router } from '../../lib/router.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { loadErrorText } from '../../lib/loadError';
-  import type { PersonalAgent, PersonalAgentRun } from '../../lib/api/types';
+  import type { PersonalAgent, PersonalAgentRun, PersonalAgentSchedule } from '../../lib/api/types';
+  import { confirmResume, confirmRoutineRun } from './routineDelivery';
   import AgentAvatar from './AgentAvatar.svelte';
   import AgentCapabilityStrip from './AgentCapabilityStrip.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -63,13 +68,18 @@
     const s = personalAgents.startingRoutine(agent.id, now());
     return s ? routineLabel(s.directive) : null;
   });
-  /** Open hand-offs this agent led, plus the ones that ended in the last day. */
+  /** Open hand-offs this agent led, plus the ones that ended in the last day
+   *  (running, then not yet reported back, first — never buried by the cap). */
   const handoffs = $derived(
     (personalAgents.delegationsByAgent[agent.id] ?? [])
       .filter((d) => d.lead_agent_id === agent.id)
       .filter((d) => d.status === 'running' || Date.now() - Date.parse(d.finished_at ?? d.created_at) < 86_400_000)
+      .sort((a, b) => Number(a.status !== 'running') - Number(b.status !== 'running') || Number(!!a.delivered_at) - Number(!!b.delivered_at))
       .slice(0, 8),
   );
+  /** Workspace Editors only: viewers see the chat, not Run / Pause / Delete. */
+  const canEdit = $derived(auth.can('scheduled_tasks', 'edit') &&
+    (auth.isRoot || ['editor', 'admin'].includes(ws.workspaces.find((w) => w.id === agent.workspace_id)?.my_role ?? 'viewer')));
   // An agent never chatted with opens on its intro; a chat that exists opens.
   let started = $state(false);
   let sending = $state(false);
@@ -97,7 +107,13 @@
     echo = text ?? '';
     try {
       const chat = await personalAgentsApi.chatSession(agent.id);
-      if (text && !chat.runtime) throw new Error('This agent’s chat is a terminal — type your message there.');
+      if (text && !chat.runtime) {
+        // Open the terminal anyway; the draft stays (and is copied) to paste there.
+        started = true;
+        const copied = await copyText(text);
+        toasts.info(`${agent.name}’s chat is a terminal`, copied ? 'Your message is copied — paste it there.' : 'Type your message there.');
+        return;
+      }
       if (text) await api.post(`/runtime-sessions/${chat.session_id}/prompt`, { text });
       draft = '';
       started = true;
@@ -121,6 +137,12 @@
   }
 
   async function toggle(): Promise<void> {
+    if (!agent.enabled) {
+      // Resuming restarts its routines' outward posts: confirm where they go.
+      const list: PersonalAgentSchedule[] | null = personalAgents.schedulesByAgent[agent.id] ?? (await personalAgentsApi.schedules(agent.id).catch(() => null));
+      if (!list) return void toasts.error(`Couldn’t resume ${agent.name}`, 'Its routines couldn’t be read, so where they post is unknown. Try again.');
+      if (!(await confirmResume(agent.name, list, agent.delivery))) return;
+    }
     try {
       await personalAgents.setEnabled(agent.id, !agent.enabled);
     } catch (e) {
@@ -128,10 +150,10 @@
     }
   }
 
-  async function runRoutine(id: string, name: string): Promise<void> {
-    if (!(await confirmRunAndDeliver(agent.name, agent.delivery))) return;
+  async function runRoutine(s: PersonalAgentSchedule, name: string): Promise<void> {
+    if (!(await confirmRoutineRun(`${agent.name} · ${name}`, s, agent.delivery))) return;
     try {
-      await personalAgents.runNow(agent.id, id);
+      await personalAgents.runNow(agent.id, s.id);
       toasts.success(`${name} is running`, 'Its result is posted into this chat when it finishes.');
     } catch (e) {
       toasts.error(`Couldn’t run ${name}`, loadErrorText(e));
@@ -144,7 +166,7 @@
     if (list.length === 0) return { label: 'Run now', icon: 'play', action: () => void runNow() };
     if (list.length === 1) {
       const name = routineLabel(list[0].directive);
-      return { label: `Run “${name}” now`, icon: 'play', action: () => void runRoutine(list[0].id, name) };
+      return { label: `Run “${name}” now`, icon: 'play', action: () => void runRoutine(list[0], name) };
     }
     return {
       label: 'Run a routine now…',
@@ -152,24 +174,24 @@
       action: () =>
         ctxMenu.show(e, list.map((r) => {
           const name = routineLabel(r.directive);
-          return { label: name, icon: 'play' as const, action: () => void runRoutine(r.id, name) };
+          return { label: name, icon: 'play' as const, action: () => void runRoutine(r, name) };
         })),
     };
   }
 
   function more(e: MouseEvent): void {
     ctxMenu.show(e, [
-      runItem(e),
-      agent.enabled
-        ? ({ label: 'Pause', icon: 'pause', action: () => void toggle() } as const)
-        : ({ label: 'Resume', icon: 'refresh', action: () => void toggle() } as const),
+      ...(canEdit
+        ? [runItem(e), agent.enabled
+          ? ({ label: 'Pause', icon: 'pause', action: () => void toggle() } as const)
+          : ({ label: 'Resume', icon: 'refresh', action: () => void toggle() } as const)]
+        : []),
       { label: 'Settings', icon: 'gear', action: () => router.go(`personal-agents/${agent.id}/about`) },
       ...(agent.chat_session_id ? [{ label: 'Open chat in Threads', icon: 'threads' as const, action: () => router.go(`threads/${agent.chat_session_id}`) }] : []),
       { separator: true },
       { label: 'Scheduled tasks', icon: 'calendar', action: () => router.go('scheduled-tasks') },
       { label: 'Agent channels', icon: 'threads', action: () => router.go('personal-agents/rooms') },
-      { separator: true },
-      { label: 'Delete…', icon: 'trash', danger: true, action: () => ondelete(agent) },
+      ...(canEdit ? [{ separator: true }, { label: 'Delete…', icon: 'trash' as const, danger: true, action: () => ondelete(agent) }] : []),
     ]);
   }
 
@@ -202,14 +224,15 @@
     <p class="pa-paused" role="note" data-testid="pa-paused-banner">
       <Icon name="pause" size={12} />
       <span>Paused — its routines won’t run. Chat still works.</span>
-      <button type="button" class="btn small" onclick={() => void toggle()}>Resume</button>
+      {#if canEdit}<button type="button" class="btn small" onclick={() => void toggle()}>Resume</button>{/if}
     </p>
   {/if}
 
   {#if started && agent.enabled && (routineRunning || startingRoutine)}
-    <p class="pa-running" data-testid="pa-run-strip">
+    {@const live = routineRunning ? (runningName ? `Running “${runningName}”` : 'Running now') : `Starting “${startingRoutine}”`}
+    <p class="pa-running" data-testid="pa-run-strip" use:announceShown={live}>
       <span class="spinner" aria-hidden="true"></span>
-      <span>{routineRunning ? (runningName ? `Running “${runningName}”` : 'Running a run') : `Starting “${startingRoutine}”`} — its result lands here when it’s done.</span>
+      <span>{live} — its result lands here when it’s done.</span>
     </p>
   {/if}
 
@@ -222,7 +245,7 @@
             <AgentAvatar avatar={m?.avatar} name={d.member_name} size={18} round />
             <span class="ellipsis" dir="auto">{d.member_name}</span>
             {#if d.status === 'running'}<span class="spinner" aria-hidden="true"></span>{/if}
-            <span class="handoff-state">{HANDOFF[d.status] ?? d.status}</span>
+            <span class="handoff-state">{HANDOFF[d.status] ?? d.status}{d.status !== 'running' && !d.delivered_at ? ' · reporting back…' : ''}</span>
           </button>
         </li>
       {/each}
@@ -314,7 +337,7 @@
     display: flex; flex-direction: column; gap: 6px; padding: 10px 12px 8px;
     border: 1px solid var(--border); border-radius: var(--radius-l); background: var(--surface);
   }
-  .composer:focus-within { border-color: var(--border-strong); }
+  .composer:focus-within { border-color: var(--border-strong); outline: 2px solid var(--accent-text); outline-offset: 1px; }
   .composer-input {
     inline-size: 100%; min-block-size: 44px; max-block-size: 220px; resize: none; border: 0; padding: 0;
     background: transparent; color: var(--text); font: inherit; font-size: var(--fs-m); line-height: 1.55; outline: none; field-sizing: content;
@@ -326,6 +349,7 @@
   }
   .send:disabled { background: var(--surface-3); color: var(--text-dim); cursor: default; }
   .send:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; }
+  @media (pointer: coarse) { .send { inline-size: var(--hit-min); block-size: var(--hit-min); } }
   .handoffs { list-style: none; margin: 0; padding: 6px 12px; display: flex; gap: 6px; flex-wrap: wrap; border-block-end: 1px solid var(--border); flex: none; }
   .handoff {
     display: inline-flex; align-items: center; gap: 6px; max-inline-size: 260px; padding-block: 2px; padding-inline: 4px 10px; border-radius: 999px;

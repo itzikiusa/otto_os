@@ -1204,6 +1204,20 @@ fn admin_route(tool: &str, args: &Value) -> Option<Result<SelfCall, Error>> {
     admin.then(call)
 }
 
+fn close_session_call(args: &Value) -> Result<SelfCall, Error> {
+    let id = arg_str(args, "session_id")?;
+    let path = format!("/api/v1/sessions/{}", seg(&id));
+    let mode = args
+        .get("mode")
+        .map(Value::as_str)
+        .unwrap_or(Some("archive"));
+    match mode {
+        Some("archive") => Ok(SelfCall::post(format!("{path}/archive"), json!({}))),
+        Some("delete") => Ok(SelfCall::delete(path)),
+        _ => Err(Error::Invalid("mode must be archive or delete".into())),
+    }
+}
+
 /// Map an outward tool + its (validated) arguments to the exact self-call against
 /// the daemon's own REST API. Pure: no I/O, no token — every tool reuses its
 /// endpoint's native RBAC when the call is later executed as the user. `ask_human_approval`
@@ -2099,6 +2113,7 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
                 body,
             )
         }
+        "close_session" => close_session_call(args)?,
         "send_message" => {
             let id = arg_str(args, "session_id")?;
             let body = json!({ "text": arg_str(args, "text")? });

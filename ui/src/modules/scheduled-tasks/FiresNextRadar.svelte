@@ -10,8 +10,8 @@
   import { router } from '../../lib/router.svelte';
   import { personalAgents } from '../../lib/stores/personalAgents.svelte';
   import { scheduledTasks } from '../../lib/stores/scheduledTasks.svelte';
+  import { scheduledTasksApi } from '../../lib/api/scheduledTasks';
   import { toasts } from '../../lib/toast.svelte';
-  import { toastError } from '../../lib/toastError';
   import type { ScheduledTask } from '../../lib/api/types';
   import { buildFiresNext, countActiveAutomations } from './firesNext';
 
@@ -37,6 +37,11 @@
     agentState = personalAgents.agentsError ? 'error' : 'ready';
   }
 
+  // Live run events keep task status and routine next-runs current while the
+  // list (and so this radar) is on screen.
+  $effect(() => scheduledTasks.watch());
+  $effect(() => personalAgents.watch());
+
   $effect(() => {
     const id = wsId;
     if (!id) {
@@ -61,24 +66,27 @@
     if (active.tasks > 0) parts.push(`${active.tasks} scheduled ${active.tasks === 1 ? 'task' : 'tasks'}`);
     if (active.agents > 0) parts.push(`${active.agents} personal ${active.agents === 1 ? 'agent' : 'agents'}`);
     const ok = await confirmer.ask(
-      `Pause ${parts.join(' and ')} in this workspace? Scheduled runs and agent routines will stop firing until you resume them individually.`,
+      `Pause ${parts.join(' and ')} in this workspace? Scheduled runs and agent routines will stop firing until you resume them individually.${agentsLoadError ? ' Personal agents couldn’t be loaded and are not included.' : ''}`,
       { title: 'Pause all automations?', confirmLabel: 'Pause all', danger: true },
     );
     if (!ok) return;
     pausingAll = true;
-    try {
-      const taskTargets = tasks.filter((t) => t.enabled);
-      const agentTargets = wsAgents.filter((a) => a.enabled);
-      await Promise.all([
-        ...taskTargets.map((t) => scheduledTasks.setEnabled(t.id, false)),
-        ...agentTargets.map((a) => personalAgents.update(a.id, { enabled: false })),
-      ]);
-      toasts.success('Paused all automations', `${taskTargets.length + agentTargets.length} paused.`);
-    } catch (e) {
-      toastError('Couldn’t pause all automations', e);
-    } finally {
-      pausingAll = false;
-    }
+    const id = wsId;
+    // Every write is tried (one failure must not hide the rest), then the
+    // task list reloads ONCE; agents update in place from each PATCH reply.
+    const results = await Promise.allSettled([
+      ...tasks.filter((t) => t.enabled).map((t) => scheduledTasksApi.update(t.id, { enabled: false })),
+      ...wsAgents.filter((a) => a.enabled).map((a) => personalAgents.update(a.id, { enabled: false })),
+    ]);
+    if (id) void scheduledTasks.loadList(id);
+    pausingAll = false;
+    const failed = results.filter((r) => r.status === 'rejected').length;
+    if (failed === 0) toasts.success('Paused all automations', `${results.length} paused.`);
+    else toasts.error(`${failed} of ${results.length} couldn’t be paused`, 'They are still enabled. Try again, or pause them one by one.');
+  }
+  function openItem(item: (typeof upcoming)[number]): void {
+    if (item.kind === 'task') onopentask(item.id.slice('task:'.length));
+    else router.go(item.route);
   }
 </script>
 
@@ -88,13 +96,13 @@
       <Icon name="clock" size={13} />
       <h3>Fires next</h3>
       <!-- The tasks are listed right below: say what fires first, fold the rest. -->
-      <span class="radar-count" dir="auto">{#if upcoming.length}{upcoming[0].title} · <RelTime iso={upcoming[0].nextAt} />{:else if agentsLoadError}Personal agent routines unavailable{:else}No upcoming runs scheduled{/if}</span>
+      <span class="radar-count" dir="auto">{#if upcoming.length}<button type="button" class="radar-first" onclick={() => openItem(upcoming[0])}>{upcoming[0].title}</button> · <RelTime iso={upcoming[0].nextAt} />{:else if agentsLoadError}Personal agent routines unavailable{:else}No upcoming runs scheduled{/if}</span>
       <span class="grow"></span>
       {#if active.total > 0}
         <button
           type="button"
           class="btn small danger"
-          disabled={pausingAll}
+          disabled={pausingAll || agentState === 'loading'}
           onclick={() => void pauseAll()}
           title="Pause every enabled scheduled task and personal agent in this workspace"
           data-testid="pause-all-automations"
@@ -107,7 +115,7 @@
       <LoadState what="personal agent routines" variant="compact" error={agentsLoadError} empty={false} onretry={() => void loadWsAgents(wsId)} />
     {/if}
     {#if upcoming.length > 1}
-      <button type="button" class="radar-more" aria-expanded={showAll} onclick={() => (showAll = !showAll)}>{showAll ? 'Hide upcoming' : `All ${upcoming.length} upcoming`}</button>
+      <button type="button" class="radar-more" aria-expanded={showAll} onclick={() => (showAll = !showAll)}>{showAll ? 'Hide upcoming' : `Next ${upcoming.length} upcoming`}</button>
     {/if}
     {#if showAll && upcoming.length > 1}
       <ul class="radar-list">
@@ -116,10 +124,7 @@
             <button
               type="button"
               class="radar-item"
-              onclick={() => {
-                if (item.kind === 'task') onopentask(item.id.slice('task:'.length));
-                else router.go(item.route);
-              }}
+              onclick={() => openItem(item)}
             >
               <Badge label={item.kind === 'task' ? 'Task' : 'Agent'} tone={item.kind === 'task' ? 'neutral' : 'accent'} />
               <span class="radar-title" dir="auto">{item.title}</span>
@@ -151,6 +156,14 @@
     gap: 8px;
     flex-wrap: wrap;
     color: var(--text-dim);
+  }
+  .radar-first {
+    padding: 0;
+    border: 0;
+    background: none;
+    font: inherit;
+    color: var(--accent-text);
+    cursor: pointer;
   }
   .radar-more {
     align-self: flex-start;

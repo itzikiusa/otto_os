@@ -121,13 +121,7 @@ pub async fn execute(spec: &Spec<'_>, cancel: impl Future<Output = ()>) -> Finis
             let cache = std::env::temp_dir()
                 .join("otto-agent-cache")
                 .join(format!("goal-loop-{tag}"));
-            if let Some(home) = std::env::var_os("HOME") {
-                otto_sandbox::seed_agent_cache(&cache, Path::new(&home), |k| std::env::var(k).ok());
-            }
-            let mut argv: Vec<String> = otto_sandbox::agent_cache_env(&cache)
-                .into_iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect();
+            let mut argv = crate::scheduled_tasks_engine::shell_cache_args(cache).await;
             argv.extend([
                 "/bin/sh".to_string(),
                 "-c".to_string(),
@@ -173,6 +167,11 @@ pub async fn execute(spec: &Spec<'_>, cancel: impl Future<Output = ()>) -> Finis
         },
         None => None,
     };
+    tokio::select! {
+        biased;
+        _ = &mut cancel => return done(End::Canceled, String::new()),
+        _ = std::future::ready(()) => {}
+    }
     let mut child = match command_spec.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -228,6 +227,8 @@ pub async fn execute(spec: &Spec<'_>, cancel: impl Future<Output = ()>) -> Finis
     let output = tokio::select! {
         biased;
         _ = &mut cancel => {
+            #[cfg(unix)]
+            drop(_group);
             if let Some(log) = log.as_ref() {
                 use tokio::io::AsyncWriteExt;
                 let _ = log.lock().await.flush().await;
@@ -283,7 +284,7 @@ pub async fn run_with_sandbox(
     };
     let cancel = async {
         while !cancelled.load(Ordering::Relaxed) {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
     };
     execute(&spec, cancel).await.into_cmd_run(timeout)

@@ -20,8 +20,6 @@
 //! its workspace's agents) — the identity comes from the calling session
 //! (`personal_agent_team::session_agent`), never from the request.
 
-use std::path::{Path, PathBuf};
-
 use chrono::{DateTime, Utc};
 use otto_core::{Error, Result};
 use otto_state::{
@@ -325,7 +323,14 @@ pub fn routine_view(agent: &PersonalAgent, s: &PersonalAgentSchedule) -> Value {
         "deliver": deliver_of(s),
         "last_run_at": s.last_run_at,
         "next_runs": if s.enabled && agent.enabled {
-            next_runs(&s.schedule, &s.timezone, Utc::now(), NEXT_RUNS)
+            match s.next_run_at.as_deref().and_then(|v| DateTime::parse_from_rfc3339(v).ok()) {
+                Some(first) => {
+                    let mut upcoming = vec![first.to_rfc3339()];
+                    upcoming.extend(next_runs(&s.schedule, &s.timezone, first.with_timezone(&Utc), NEXT_RUNS - 1));
+                    upcoming
+                }
+                None => next_runs(&s.schedule, &s.timezone, Utc::now(), NEXT_RUNS),
+            }
         } else {
             Vec::new()
         },
@@ -335,6 +340,9 @@ pub fn routine_view(agent: &PersonalAgent, s: &PersonalAgentSchedule) -> Value {
 /// A routine's destination as `{type, channel?, as?}`.
 fn deliver_of(s: &PersonalAgentSchedule) -> Value {
     if let Some(d) = &s.delivery {
+        if let Some(channel) = d["slack_as_me_channel"].as_str() {
+            return json!({"type": "slack", "channel": channel, "as": "me"});
+        }
         if d["type"] == "slack" {
             return json!({"type": "slack", "channel": d["chat_id"], "as": "bot"});
         }
@@ -386,7 +394,10 @@ async fn plan_delivery(
             "{base}\n\n{SLACK_AS_ME_MARK} in {channel} with the slack_post_message tool, as \
              yourself acting for the user. Post it once.]"
         );
-        return Ok((Some(json!({"type": "none"})), text));
+        return Ok((
+            Some(json!({"type": "none", "slack_as_me_channel": channel})),
+            text,
+        ));
     }
     Ok((Some(json!({"type": "slack", "chat_id": channel})), base))
 }
@@ -494,7 +505,7 @@ fn stored_deliver_args(args: &Value, stored: &PersonalAgentSchedule) -> Option<V
     if only_pauses || deliver["type"] != "slack" {
         return None;
     }
-    if deliver["as"] == "me" {
+    if deliver["as"] == "me" && deliver["channel"].as_str().is_none() {
         deliver["channel"] = json!(slack_as_me_channel(&stored.directive).unwrap_or_default());
     }
     let mut out = args.clone();
@@ -600,7 +611,7 @@ pub async fn create(
     let (delivery, directive) =
         plan_delivery(ctx, agent, &instruction, req.deliver.as_ref()).await?;
     let s = repo
-        .create_schedule_once(
+        .create_schedule_configured(
             NewAgentSchedule {
                 agent_id: agent.id.clone(),
                 schedule: spec,
@@ -610,18 +621,12 @@ pub async fn create(
             },
             None,
             req.permission.as_deref().unwrap_or("directed"),
+            delivery.as_ref(),
         )
         .await?;
-    repo.set_schedule_delivery(&s.id, delivery.as_ref()).await?;
     crate::personal_agent_admin::refresh_next_run_inner(&repo, &s).await;
-    let resumed =
-        s.enabled && crate::personal_agent_admin::resume_for_routine(&repo, agent).await?;
     pa_engine::emit_changed(ctx, &agent.workspace_id, &agent.id, "schedules");
-    let agent = PersonalAgent {
-        enabled: agent.enabled || resumed,
-        ..agent.clone()
-    };
-    let mut view = routine_view(&agent, &repo.get_schedule(&s.id).await?);
+    let mut view = routine_view(agent, &repo.get_schedule(&s.id).await?);
     // A near-duplicate is usually a misunderstanding — say so, don't block.
     if let Some(twin) = existing
         .iter()
@@ -632,10 +637,6 @@ pub async fn create(
              whether to keep both.",
             routine_label(&twin.directive)
         ));
-    }
-    if resumed {
-        // Tell the agent so it can say so ("I was paused — I'm active again").
-        view["agent_resumed"] = json!(true);
     }
     Ok(view)
 }
@@ -673,10 +674,13 @@ pub async fn update(
         crate::personal_agent_admin::check_timezone(tz)?;
     }
     crate::personal_agent_admin::check_permission(req.permission.as_deref())?;
-    if let Some(p) = req.permission.as_deref() {
-        repo.set_schedule_permission(id, p).await?;
+    if cur.permission == "read_only" && req.permission.as_deref() == Some("directed") {
+        return Err(Error::Forbidden(
+            "only the owner can widen a read-only routine in Personal Agents".into(),
+        ));
     }
     let mut directive = None;
+    let mut destination = None;
     if req.instruction.is_some() || req.deliver.is_some() {
         let text = req
             .instruction
@@ -691,14 +695,14 @@ pub async fn update(
             None => serde_json::from_value::<Deliver>(deliver_of(&cur))
                 .ok()
                 .map(|mut d| {
-                    if d.kind == "slack" && d.as_ == "me" {
+                    if d.kind == "slack" && d.as_ == "me" && d.channel.is_empty() {
                         d.channel = slack_as_me_channel(&cur.directive).unwrap_or_default();
                     }
                     d
                 }),
         };
         let (delivery, text) = plan_delivery(ctx, agent, &text, deliver.as_ref()).await?;
-        repo.set_schedule_delivery(id, delivery.as_ref()).await?;
+        destination = Some(delivery);
         directive = Some(text);
     }
     let cadence_changed = spec.is_some() || req.timezone.is_some();
@@ -713,6 +717,9 @@ pub async fn update(
                 enabled: req.enabled,
                 rearm_at: (cadence_changed || resumed).then(|| Utc::now().to_rfc3339()),
                 reset_once: cadence_changed,
+                permission: req.permission,
+                delivery: destination,
+                expected_admission_generation: Some(cur.admission_generation),
             },
         )
         .await?;
@@ -751,7 +758,8 @@ pub async fn set_personality(
     note: Option<&str>,
 ) -> Result<Personality> {
     let repo = pa_engine::repo(ctx);
-    let mut cfg = repo.autonomy(&agent.id).await?;
+    let current = repo.autonomy(&agent.id).await?;
+    let mut cfg = current.clone();
     if let Some(p) = preset_id.map(str::trim) {
         if !p.is_empty() && preset(p).is_none() {
             let ids: Vec<String> = personalities()
@@ -771,27 +779,10 @@ pub async fn set_personality(
         }
         cfg.personality.note = n.trim().to_string();
     }
-    repo.save_autonomy(&agent.id, &cfg).await?;
+    repo.save_autonomy_if_unchanged(&agent.id, Some(&current), &cfg)
+        .await?;
     pa_engine::emit_changed(ctx, &agent.workspace_id, &agent.id, "agent");
     Ok(cfg.personality)
-}
-
-fn proposal_path(dir: &Path) -> PathBuf {
-    dir.join("proposals").join("instructions.json")
-}
-fn history_path(dir: &Path) -> PathBuf {
-    dir.join("proposals").join("instructions-history.json")
-}
-
-/// The agent's pending instruction proposal, if any:
-/// `{from, to, reason, proposed_at}`.
-pub async fn proposal(ctx: &dyn AssistantCtx, agent: &PersonalAgent) -> Result<Option<Value>> {
-    let dir = pa_engine::agent_directory_async(ctx, agent).await?;
-    match tokio::fs::read_to_string(proposal_path(&dir)).await {
-        Ok(t) => Ok(serde_json::from_str(&t).ok()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(Error::Internal(format!("read proposal: {e}"))),
-    }
 }
 
 /// `otto.instructions_propose`: record a proposed new version of the agent's
@@ -810,104 +801,47 @@ pub async fn propose(
             "that is the same as the current instructions".into(),
         ));
     }
-    let dir = pa_engine::agent_directory_async(ctx, agent).await?;
     let v = json!({
+        "id": otto_core::new_id(),
         "from": agent.soul_md,
         "to": to.trim(),
         "reason": one_line(reason).chars().take(500).collect::<String>(),
         "proposed_at": Utc::now().to_rfc3339(),
     });
-    write_json(&proposal_path(&dir), &v).await?;
+    pa_engine::repo(ctx)
+        .set_instruction_proposal(&agent.id, Some(&v))
+        .await?;
     pa_engine::emit_changed(ctx, &agent.workspace_id, &agent.id, "agent");
     Ok(json!({"ok": true, "status": "proposed — the user decides in Personal Agents › Details"}))
 }
 
-async fn write_json(path: &Path, v: &Value) -> Result<()> {
-    if let Some(p) = path.parent() {
-        tokio::fs::create_dir_all(p)
-            .await
-            .map_err(|e| Error::Internal(format!("proposal dir: {e}")))?;
-    }
-    tokio::fs::write(path, v.to_string())
-        .await
-        .map_err(|e| Error::Internal(format!("write proposal: {e}")))
-}
-
-/// Apply the pending proposal (optionally edited first: `text`), keeping the
-/// previous instructions for Undo. Returns the new instructions.
 pub async fn apply_proposal(
     ctx: &dyn AssistantCtx,
     agent: &PersonalAgent,
+    proposal_id: &str,
     text: Option<&str>,
 ) -> Result<String> {
-    let p = proposal(ctx, agent)
-        .await?
-        .ok_or_else(|| Error::NotFound("no pending instruction proposal".into()))?;
-    let to = text
-        .map(str::to_string)
-        .or_else(|| p["to"].as_str().map(str::to_string))
-        .unwrap_or_default();
-    if to.trim().is_empty() || to.len() > 32 * 1024 {
-        return Err(Error::Invalid("instructions must be 1 byte – 32 KB".into()));
-    }
-    set_instructions(ctx, agent, to.trim()).await?;
-    let dir = pa_engine::agent_directory_async(ctx, agent).await?;
-    let _ = tokio::fs::remove_file(proposal_path(&dir)).await;
-    Ok(to.trim().to_string())
+    let to = pa_engine::repo(ctx)
+        .settle_instruction_review(&agent.id, Some((proposal_id, text)))
+        .await?;
+    pa_engine::emit_changed(ctx, &agent.workspace_id, &agent.id, "agent");
+    Ok(to)
 }
 
-/// Write new instructions, remembering the old ones for one-step Undo.
-async fn set_instructions(ctx: &dyn AssistantCtx, agent: &PersonalAgent, to: &str) -> Result<()> {
-    let dir = pa_engine::agent_directory_async(ctx, agent).await?;
-    write_json(
-        &history_path(&dir),
-        &json!({"previous": agent.soul_md, "replaced_at": Utc::now().to_rfc3339()}),
-    )
-    .await?;
+pub async fn dismiss_proposal(ctx: &dyn AssistantCtx, agent: &PersonalAgent) -> Result<()> {
     pa_engine::repo(ctx)
-        .update(
-            &agent.id,
-            otto_state::PersonalAgentPatch {
-                soul_md: Some(to.to_string()),
-                ..Default::default()
-            },
-        )
+        .set_instruction_proposal(&agent.id, None)
         .await?;
     pa_engine::emit_changed(ctx, &agent.workspace_id, &agent.id, "agent");
     Ok(())
 }
 
-/// Dismiss the pending proposal.
-pub async fn dismiss_proposal(ctx: &dyn AssistantCtx, agent: &PersonalAgent) -> Result<()> {
-    let dir = pa_engine::agent_directory_async(ctx, agent).await?;
-    let _ = tokio::fs::remove_file(proposal_path(&dir)).await;
-    pa_engine::emit_changed(ctx, &agent.workspace_id, &agent.id, "agent");
-    Ok(())
-}
-
-/// Undo the last applied instruction change (restores the previous text).
 pub async fn undo_instructions(ctx: &dyn AssistantCtx, agent: &PersonalAgent) -> Result<String> {
-    let dir = pa_engine::agent_directory_async(ctx, agent).await?;
-    let h: Value = tokio::fs::read_to_string(history_path(&dir))
-        .await
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .ok_or_else(|| Error::NotFound("nothing to undo".into()))?;
-    let prev = h["previous"].as_str().unwrap_or("").to_string();
-    set_instructions(ctx, agent, &prev).await?;
-    // One step: undoing again would re-apply the change, so forget it.
-    let _ = tokio::fs::remove_file(history_path(&dir)).await;
-    Ok(prev)
-}
-
-/// Whether an applied change can be undone.
-pub async fn can_undo(ctx: &dyn AssistantCtx, agent: &PersonalAgent) -> bool {
-    match pa_engine::agent_directory_async(ctx, agent).await {
-        Ok(dir) => tokio::fs::try_exists(history_path(&dir))
-            .await
-            .unwrap_or(false),
-        Err(_) => false,
-    }
+    let previous = pa_engine::repo(ctx)
+        .settle_instruction_review(&agent.id, None)
+        .await?;
+    pa_engine::emit_changed(ctx, &agent.workspace_id, &agent.id, "agent");
+    Ok(previous)
 }
 
 #[cfg(test)]

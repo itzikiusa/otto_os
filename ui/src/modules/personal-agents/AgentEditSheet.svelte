@@ -1,7 +1,7 @@
 <script lang="ts">
   import { newId } from '../../lib/id';
   import { announceShown } from '../../lib/announce.svelte';
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import PathField from '../../lib/components/PathField.svelte';
   // Create/edit sheet for one personal agent: name, avatar, persona (soul),
   // provider + ModelPicker, browser toggle, delivery — mirrors the
@@ -14,7 +14,7 @@
   import { canCarryPersona, personaDefault, personaProviders, personaRefusal } from './personaProviders';
   import { personalAgents } from '../../lib/stores/personalAgents.svelte';
   import { toasts } from '../../lib/toast.svelte';
-  import { confirmer } from '../../lib/confirm.svelte';
+  import { confirmOutward, destWho, savedDestWhere } from '../../lib/confirmOutward';
   import { loadErrorText } from '../../lib/loadError';
   import { ui } from '../../lib/stores/ui.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
@@ -150,24 +150,6 @@
     return fDestType !== initialDestType || target !== initialDestTarget;
   }
 
-  function deliveryConfirm(): string {
-    const target = deliveryTarget(fDestType, fChatId, fEmailTo, fUrl);
-    switch (fDestType) {
-      case 'slack':
-      case 'telegram': {
-        const where = fDestType === 'slack' ? 'Slack' : 'Telegram';
-        const dest = target ? `${where} (${target})` : `${where} (the integration’s default channel)`;
-        return `Every run’s report will be posted to ${dest}. Everyone in that channel can see it. Unchanged reports aren’t re-sent.`;
-      }
-      case 'email':
-        return `Every run’s report will be emailed to ${target || 'the address you entered'}. That recipient is who sees it. Unchanged reports aren’t re-sent.`;
-      case 'webhook':
-        return `Every run’s report will be POSTed to ${target || 'the webhook URL'}. Whoever controls that URL can read it. Unchanged reports aren’t re-sent.`;
-      default:
-        return '';
-    }
-  }
-
   function saveLabel(): string {
     if (busy) return 'Saving…';
     if (deliversReports()) return 'Save and deliver reports';
@@ -188,25 +170,38 @@
     }
   }
 
+  /** The control an error belongs to, so it is marked and focused. */
+  let errorField = $state('');
+  const invalid = (field: string) => (error && errorField === field ? { 'aria-invalid': true, 'aria-describedby': `${uid}-err` } : {});
+  function fail(field: string, text: string): void {
+    error = text;
+    errorField = field;
+    // Focus after the error renders (aria-invalid set first).
+    void tick().then(() => document.getElementById(`${uid}-${field}`)?.focus());
+  }
+
   async function save(): Promise<void> {
     if (busy) return;
     error = '';
-    if (!fName.trim()) {
-      error = 'Name is required.';
-      return;
-    }
+    errorField = '';
+    if (showAbout && !fName.trim()) return fail('name', 'Name is required.');
+    if (showSetup && fDestType === 'email' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(fEmailTo.trim())) return fail('email', 'Enter the email address reports go to.');
+    if (showSetup && fDestType === 'webhook' && !/^https?:\/\/\S+$/i.test(fUrl.trim())) return fail('url', 'Enter a full http(s) URL, e.g. https://hooks.example.com/otto.');
     if (!agent && !createdAgent && !ws.currentId) {
       error = 'Add or select a workspace before saving. Your changes are kept in this form.';
       return;
     }
     if (deliversReports()) {
-      const ok = await confirmer.ask(deliveryConfirm(), {
+      const ok = await confirmOutward({
+        verb: 'Save and deliver',
         title: 'Deliver run reports?',
-        confirmLabel: 'Save and deliver',
+        where: savedDestWhere(buildDelivery()),
+        what: 'Every run’s report, after each run. Unchanged reports aren’t re-sent.',
+        who: destWho(fDestType),
       });
       if (!ok) return;
     }
-    const body = {
+    const full = {
       name: fName.trim(),
       avatar: fAvatar.trim(),
       soul_md: fSoul,
@@ -220,8 +215,12 @@
     busy = true;
     try {
       if (agent) {
-        await personalAgents.update(agent.id, body);
-        toasts.success(`Saved ${body.name}`);
+        // Only this section's fields: a name edit never rewrites setup (or a
+        // pause, model or instructions changed meanwhile), and vice versa.
+        await personalAgents.update(agent.id, section === 'about'
+          ? { name: full.name, avatar: full.avatar }
+          : { provider: full.provider, cwd: full.cwd, browser: full.browser, delivery: full.delivery, ...(full.provider !== agent.provider ? { model: full.model } : {}) });
+        toasts.success(`Saved ${full.name}`);
       } else if (createdAgent || ws.currentId) {
         if (!createdAgent) {
           const t = templateById(fTemplate);
@@ -234,15 +233,15 @@
             schedule: t.schedule, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
             directive: t.directive, enabled: true, idempotency_key: newId(),
           } : null;
-          createdAgent = await personalAgents.create(ws.currentId!, { ...body, ...(t?.primary ? { primary: true } : {}) });
+          createdAgent = await personalAgents.create(ws.currentId!, { ...full, ...(t?.primary ? { primary: true } : {}) });
         } else {
-          createdAgent = await personalAgents.update(createdAgent.id, body);
+          createdAgent = await personalAgents.update(createdAgent.id, full);
         }
         if (pendingSchedule) {
           await personalAgents.createSchedule(createdAgent.id, pendingSchedule);
           pendingSchedule = null;
         }
-        toasts.success(`Created ${body.name}`);
+        toasts.success(`Created ${full.name}`);
       }
       onclose();
     } catch (e) {
@@ -282,7 +281,7 @@
 
 <Modal title={agent ? (section === 'setup' ? `${agent.name} · Setup` : `Edit ${agent.name}`) : 'New agent'} width={620} {onclose}>
   <div class="sheet" data-pa-sheet>
-    {#if error}<div class="err" use:announceShown={{ text: error, assertive: true }} bind:this={errorEl}>{error}</div>{/if}
+    {#if error}<div class="err" id="{uid}-err" use:announceShown={{ text: error, assertive: true }} bind:this={errorEl}>{error}</div>{/if}
     {#if !agent && !ws.currentId}
       <button class="btn" onclick={() => (ui.newWorkspaceOpen = true)}>Add workspace</button>
     {/if}
@@ -303,7 +302,7 @@
       <AgentAvatar avatar={fAvatar} name={fName || '?'} size={44} />
       <div class="field grow">
         <label for="{uid}-name">Name</label>
-        <input dir="auto" id="{uid}-name" class="input" bind:value={fName} placeholder="e.g. PR watcher" />
+        <input dir="auto" id="{uid}-name" class="input" {...invalid('name')} bind:value={fName} placeholder="e.g. PR watcher" />
       </div>
     </div>
     <fieldset class="avatars">
@@ -375,12 +374,12 @@
       {:else if fDestType === 'email'}
         <div class="field">
           <label for="{uid}-email">Send to (email)</label>
-          <input dir="ltr" id="{uid}-email" class="input" bind:value={fEmailTo} placeholder="you@example.com" />
+          <input dir="ltr" id="{uid}-email" class="input" type="email" {...invalid('email')} bind:value={fEmailTo} placeholder="you@example.com" />
         </div>
       {:else if fDestType === 'webhook'}
         <div class="field">
           <label for="{uid}-url">Webhook URL</label>
-          <input dir="ltr" id="{uid}-url" class="input" bind:value={fUrl} placeholder="https://…" />
+          <input dir="ltr" id="{uid}-url" class="input" type="url" {...invalid('url')} bind:value={fUrl} placeholder="https://…" />
         </div>
       {/if}
     </div>
@@ -433,6 +432,7 @@
   .glyph { inline-size: 30px; block-size: 30px; border-radius: var(--radius-m); border: 1px solid var(--border); background: var(--surface-2); cursor: pointer; padding: 2px; display: grid; place-items: center; }
   .glyph.on { border-color: var(--accent-line-strong); background: var(--accent-soft); }
   .glyph:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 1px; }
+  @media (pointer: coarse) { .glyph { inline-size: var(--hit-min); block-size: var(--hit-min); } }
   .toggles { display: flex; flex-direction: column; gap: 6px; }
   .chk { display: flex; align-items: center; gap: 6px; font-size: var(--fs-m); color: var(--text); }
 </style>

@@ -68,8 +68,9 @@ pub fn cursor_is_current(after_seq: u64, epoch: Option<&str>) -> bool {
     epoch.is_none_or(|e| e == crate::transport::boot_id()) && after_seq <= last_seq()
 }
 
-fn push(agent_id: &str, item: ActivityItem) {
+fn push(agent_id: &str, mut item: ActivityItem) {
     let mut map = ring().lock().unwrap_or_else(|e| e.into_inner());
+    item.seq = next_seq();
     let q = map.entry(agent_id.to_string()).or_default();
     q.push_back(item);
     while q.len() > CAP {
@@ -85,7 +86,7 @@ pub fn item_for(bare: &str, session_id: &str, gate: &AgentGate) -> ActivityItem 
         AgentGate::ForceApproval { reason, .. } => ("approval_required", reason.clone()),
     };
     ActivityItem {
-        seq: next_seq(),
+        seq: 0,
         at: chrono::Utc::now().to_rfc3339(),
         kind: kind.into(),
         tool: bare.to_string(),
@@ -132,7 +133,7 @@ pub fn record_approval_waiting(
     push(
         agent_id,
         ActivityItem {
-            seq: next_seq(),
+            seq: 0,
             at: chrono::Utc::now().to_rfc3339(),
             kind: "approval_waiting".into(),
             tool: bare.to_string(),
@@ -158,12 +159,14 @@ pub fn recent_after(agent_id: &str, after_seq: u64, limit: usize) -> Vec<Activit
     let map = ring().lock().unwrap_or_else(|e| e.into_inner());
     map.get(agent_id)
         .map(|q| {
-            q.iter()
-                .rev()
-                .take_while(|i| i.seq > after_seq)
+            let mut page: Vec<_> = q
+                .iter()
+                .filter(|i| i.seq > after_seq)
                 .take(limit)
                 .cloned()
-                .collect()
+                .collect();
+            page.reverse();
+            page
         })
         .unwrap_or_default()
 }

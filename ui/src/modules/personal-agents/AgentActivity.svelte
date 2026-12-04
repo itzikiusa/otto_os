@@ -117,9 +117,12 @@
     detailsLoading = true;
     detailsError = null;
     try {
-      const list = await mcpCpApi.cpApprovals('pending');
+      // The shared coalesced pending read; forced only when it predates one of ours.
+      const ids = new Set(waiting.map((a) => a.approval_id));
+      let list = await mcpCpApi.cpPendingApprovals();
+      if ([...ids].some((id) => !list.some((x) => String(x.id) === id))) list = await mcpCpApi.cpPendingApprovals({ force: true });
       if (seq !== detailsSeq) return;
-      approvalDetails = Object.fromEntries(list.map((x) => [x.id, x]));
+      approvalDetails = Object.fromEntries(list.filter((x) => ids.has(String(x.id))).map((x) => [x.id, x]));
     } catch (e) {
       if (seq === detailsSeq) detailsError = loadErrorText(e);
     } finally {
@@ -178,8 +181,10 @@
   let decidingAs = $state<'approve' | 'deny' | null>(null);
   let stopping = $state(false);
 
+  /** `slack_post` → "Slack post": tool ids stay out of the primary text. */
+  const toolName = (tool: string): string => tool.replace(/^otto\./, '').replace(/[_.]+/g, ' ').replace(/^./, (c) => c.toUpperCase());
   function approvalWhat(a: PersonalAgentActivityApproval): string {
-    return a.title?.trim() || `otto.${a.tool}`;
+    return a.title?.trim() || toolName(a.tool);
   }
 
   async function stopRun(run: PersonalAgentRun): Promise<void> {
@@ -215,7 +220,8 @@
   }
 </script>
 
-<LoadState what="this agent’s activity" loading={data === null && !error} error={data === null ? error : null} rows={4} onretry={() => void poll?.now()}>
+<!-- A failed refresh over loaded data shows LoadState's "Couldn’t refresh" bar + Retry. -->
+<LoadState what="this agent’s activity" loading={data === null && !error} {error} empty={data === null} rows={4} onretry={() => void poll?.now()}>
   {#if data}
     <section class="pa-panel now" aria-labelledby="now-h">
       <h2 id="now-h">Now</h2>
@@ -246,7 +252,7 @@
               <Icon name="hand" size={14} />
               <div class="grow">
                 <strong>{approvalWhat(a)}</strong>
-                <p class="detail">{agentName} is waiting for you to allow otto.{a.tool}.</p>
+                <p class="detail" title="otto.{a.tool}">{agentName} is waiting for you to allow {toolName(a.tool)}.</p>
                 {#if a.detail}<p class="detail">{a.detail}</p>{/if}
                 {#if a.risk_label === 'sensitive'}<span class="chip pa-ichip pa-warn">Sensitive</span>{:else if a.risk_label === 'agent_rule'}<span class="chip">Agent rule</span>{/if}
                 {#if full?.args_redacted_json && full.args_redacted_json !== '{}'}
@@ -289,7 +295,7 @@
             {#if e.kind === 'item'}
               <li class="ev" class:blocked={e.item.kind === 'blocked'} class:ask={e.item.kind === 'approval_required'}>
                 <Icon name={ITEM_ICON[e.item.kind]} size={13} />
-                <span class="mono">otto.{e.item.tool}</span>
+                <span title="otto.{e.item.tool}">{toolName(e.item.tool)}</span>
                 <span class="detail grow">{e.item.kind === 'tool_call' ? 'called' : e.item.detail}</span>
                 <span class="meta"><RelTime iso={e.at} /></span>
               </li>
@@ -329,7 +335,6 @@
   .ev.blocked > :global(svg) { color: var(--danger); }
   .ev.ask > :global(svg) { color: var(--warning); }
   .ev .detail { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .mono { font-family: var(--font-mono); }
   .meta { color: var(--text-dim); font-size: var(--fs-s); white-space: nowrap; }
   .pa-ichip { display: inline-flex; align-items: center; gap: 4px; }
   .pa-warn { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 35%, transparent); }

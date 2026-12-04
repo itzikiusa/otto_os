@@ -52,6 +52,7 @@ const fn twin(short: &'static str) -> NativeTwin {
     NativeTwin {
         short,
         scoped: &[],
+        required_scoped: &[],
         note: None,
     }
 }
@@ -63,6 +64,7 @@ const fn scoped_twin(
     NativeTwin {
         short,
         scoped,
+        required_scoped: &[],
         note: None,
     }
 }
@@ -83,6 +85,7 @@ pub(super) const NATIVE_TWINS: &[NativeTwin] = &[
     NativeTwin {
         short: "list_connections",
         scoped: WS_DIR_ARG,
+        required_scoped: &[],
         note: Some(
             "This surface lists only the queryable DB kinds (mysql, postgres, redis, mongodb, clickhouse).",
         ),
@@ -111,6 +114,11 @@ pub(super) const NATIVE_TWINS: &[NativeTwin] = &[
     scoped_twin("get_session", SESSION_ARG),
     scoped_twin("wait_session", SESSION_ARG),
     twin("open_session"),
+    NativeTwin {
+        short: "close_session",
+        required_scoped: &["session_id"],
+        ..scoped_twin("close_session", SESSION_ARG)
+    },
     scoped_twin("send_message", SESSION_ARG),
     twin("list_product_stories"),
     twin("list_findings"),

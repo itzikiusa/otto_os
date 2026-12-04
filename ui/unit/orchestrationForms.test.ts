@@ -28,7 +28,7 @@ function scheduled(create=false) {
   const calls:{kind:string;id:string;body:any;result:ReturnType<typeof deferred<any>>}[]=[];
   let confirm=false,prompts=0;
   const form=handlers('modules/scheduled-tasks/ScheduledTasksPage.svelte',{
-    creating:create,editId:create?null:'task-A',busy:false,error:'',formSnapshot:'',originalDest:'',
+    creating:create,editId:create?null:'task-A',busy:false,error:'',formSnapshot:'',originalDest:'',originalDelivery:'',tzSent:'UTC',
     fName:'name A',fPrompt:'prompt A',fSkill:'',fKind:'agent_prompt',fProvider:'claude',fModel:'',fWorkflowId:'',fCadence:'interval',
     fEveryMin:60,fAt:'03:00',fWeekday:0,fCronExpr:'0 9 * * 1',fRunAt:'',fTimezone:'UTC',fSandbox:'none',fMaxRetries:0,
     fNotifyOnChange:false,fAttachProof:false,fDestType:'none',fChatId:'',fEmailTo:'',fUrl:'',fEnabled:true,fCwd:'/tmp',

@@ -65,16 +65,17 @@ test('S-52: nextForOnce parses wall time in a timezone and RoutineForm validates
       confirmer: { ask: async () => true },
       loadErrorText: (e: unknown) => String(e),
       onclose: () => {},
+      fail: async (field: string, text: string) => { form.error = { field, text }; },
     },
   );
 
   await form.save();
-  assert.match(form.error, /5 minutes/);
+  assert.match(form.error.text, /5 minutes/);
   assert.equal(created, 0);
 
   form.repeats = 'cron';
   await form.save();
-  assert.match(form.error, /5 fields/);
+  assert.match(form.error.text, /5 fields/);
   assert.equal(created, 0);
 });
 

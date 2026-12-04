@@ -264,7 +264,11 @@ pub fn run_post(run: &PersonalAgentRun, label: &str, report: Option<&str>) -> Po
     // "Open report" (ui `runNoticeOf`); a notice is plain text, so the run id
     // rides along in it.
     let notice = format!("{notice} [otto-run:{}]", run.id);
-    let turn = if run.mode == "proactive" {
+    let turn = if run.trigger != "manual"
+        || run.mode == "proactive"
+        || run.status != "ok"
+        || run.skipped_delivery
+    {
         Turn::Never
     } else {
         // Always a short turn: the agent must KNOW what its routine found
@@ -367,7 +371,7 @@ pub fn post_run_result(ctx: &dyn AssistantCtx, agent: &PersonalAgent, run_id: &s
             }
         };
         let report_fut = async {
-            if run.status == "ok" && run.mode != "proactive" {
+            if run.trigger == "manual" && run.status == "ok" && !run.skipped_delivery {
                 match run.report_path.as_deref() {
                     Some(p) => Ok(read_report_prefix(p, MAX_REPORT_READ_BYTES).await),
                     None => Ok(None),
@@ -376,28 +380,40 @@ pub fn post_run_result(ctx: &dyn AssistantCtx, agent: &PersonalAgent, run_id: &s
                 Ok(None)
             }
         };
-        let (routine, goal, report, chat) = match tokio::try_join!(
-            routine_fut,
-            goal_fut,
-            report_fut,
-            owner_chat(ctx.as_ref(), &agent),
-        ) {
-            Ok((routine, goal, report, Some(chat))) => (routine, goal, report, chat),
-            Ok((_, _, _, None)) => return,
-            Err(e) => {
-                warn!(agent = %agent.id, "posting a run result: no chat: {e}");
-                return;
-            }
-        };
+        let (routine, goal, report, chat) =
+            match tokio::try_join!(routine_fut, goal_fut, report_fut, async {
+                if run.trigger == "manual" && run.status == "ok" && !run.skipped_delivery {
+                    return owner_chat(ctx.as_ref(), &agent).await;
+                }
+                let fresh = repo.get(&agent.id).await?;
+                Ok(fresh.chat_session_id.filter(|id| !id.is_empty()))
+            },)
+            {
+                Ok((routine, goal, report, Some(chat))) => (routine, goal, report, chat),
+                Ok((_, _, _, None)) => return,
+                Err(e) => {
+                    warn!(agent = %agent.id, "posting a run result: no chat: {e}");
+                    return;
+                }
+            };
         let label = run_label(&run, routine.as_deref(), goal.as_deref());
-        if let Err(e) = deliver(
-            &RuntimeSink(ctx.as_ref()),
-            &chat,
-            &run_post(&run, &label, report.as_deref()),
-            BUSY_WAIT,
-        )
-        .await
-        {
+        let post = run_post(&run, &label, report.as_deref());
+        let posted = if post.turn == Turn::Never {
+            match ctx.agent_runtime().get(&chat).await {
+                Ok(t)
+                    if t.status != RuntimeSessionStatus::Closed
+                        && Some(&t.created_by) == agent.created_by.as_ref() =>
+                {
+                    ctx.thread_notice(&chat, &post.notice).await
+                }
+                _ => Ok(()),
+            }
+        } else {
+            deliver(&RuntimeSink(ctx.as_ref()), &chat, &post, BUSY_WAIT)
+                .await
+                .map(|_| ())
+        };
+        if let Err(e) = posted {
             warn!(agent = %agent.id, run = %run.id, "posting a run result into the chat failed: {e}");
         }
     });
@@ -531,12 +547,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn scheduled_runs_post_without_starting_a_chat_turn() {
+        let run = run("ok", "schedule", "scheduled");
+        let post = run_post(&run, "Scheduled · Brief", None);
+        assert_eq!(post.notice, "Brief ran · Two PRs need review [otto-run:r1]");
+        assert_eq!(post.turn, Turn::Never);
+    }
+
+    #[test]
     fn a_run_post_carries_the_outcome_and_links_the_run_thread() {
-        let ok = run_post(
-            &run("ok", "schedule", "scheduled"),
-            "Scheduled · Brief",
-            None,
-        );
+        let ok = run_post(&run("ok", "manual", "scheduled"), "Scheduled · Brief", None);
         assert_eq!(ok.notice, "Brief ran · Two PRs need review [otto-run:r1]");
         let Turn::Always(t) = &ok.turn else {
             panic!("{:?}", ok.turn)
@@ -561,7 +581,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_notice_says_what_it_found_and_the_agent_gets_the_whole_report() {
-        let mut r = run("ok", "schedule", "scheduled");
+        let mut r = run("ok", "manual", "scheduled");
         r.summary = "# Night Brief — Fri 6 Nov\n\nYou have 5 routines and one tip below.".into();
         let post = run_post(
             &r,
@@ -581,11 +601,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_report_lands_as_a_notice_and_a_turn_the_agent_sees() {
         let sink = FakeSink::open();
-        let post = run_post(
-            &run("ok", "schedule", "scheduled"),
-            "Scheduled · Brief",
-            None,
-        );
+        let post = run_post(&run("ok", "manual", "scheduled"), "Scheduled · Brief", None);
         let d = deliver(&sink, &"c".into(), &post, Duration::ZERO)
             .await
             .unwrap();
@@ -604,11 +620,7 @@ pub(crate) mod tests {
             can_notice: false,
             ..FakeSink::open()
         };
-        let post = run_post(
-            &run("ok", "schedule", "scheduled"),
-            "Scheduled · Brief",
-            None,
-        );
+        let post = run_post(&run("ok", "manual", "scheduled"), "Scheduled · Brief", None);
         let d = deliver(&sink, &"c".into(), &post, Duration::ZERO)
             .await
             .unwrap();

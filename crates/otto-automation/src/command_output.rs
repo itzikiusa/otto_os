@@ -5,13 +5,19 @@
 pub(crate) const STREAM_BYTES: usize = 512 * 1024;
 pub(crate) async fn drain(
     mut stream: impl tokio::io::AsyncRead + Unpin,
+    stop: impl std::future::Future<Output = ()>,
 ) -> std::io::Result<Vec<u8>> {
     use tokio::io::AsyncReadExt;
     let mut kept = Vec::new();
     let mut omitted = 0u64;
     let mut chunk = [0u8; 8192];
+    tokio::pin!(stop);
     loop {
-        let n = stream.read(&mut chunk).await?;
+        let n = tokio::select! {
+            biased;
+            _ = &mut stop => break,
+            n = stream.read(&mut chunk) => n?,
+        };
         if n == 0 {
             break;
         }

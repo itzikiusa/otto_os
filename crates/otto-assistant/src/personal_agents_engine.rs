@@ -44,7 +44,7 @@ use tracing::warn;
 use crate::ctx::{AgentSessionRun, RunFailureNotice};
 use crate::AssistantCtx;
 use otto_core::cancel_signal::{
-    supervisor_may_launch, until_cancelled, CancelSignal, InFlightSet, RunCancelGuard, RunCancels,
+    supervisor_may_launch, CancelSignal, InFlightSet, RunCancelGuard, RunCancels,
 };
 
 /// Marker the prompt-wrap embeds so the offline E2E stub returns a
@@ -219,6 +219,8 @@ pub struct RunPlan {
     pub trigger: &'static str,
     /// The routine's short name (a scheduled run) or the goal (proactive).
     pub routine: Option<String>,
+    pub(crate) proactive_admission:
+        Option<(String, otto_state::personal_agents::ProactiveStampClaim)>,
 }
 
 impl RunPlan {
@@ -230,6 +232,7 @@ impl RunPlan {
             max_duration: None,
             trigger: "manual",
             routine: None,
+            proactive_admission: None,
         }
     }
 
@@ -244,6 +247,7 @@ impl RunPlan {
             routine: Some(crate::personal_agent_feed::routine_label(
                 &schedule.directive,
             )),
+            proactive_admission: None,
         }
     }
 
@@ -258,6 +262,7 @@ impl RunPlan {
             )),
             trigger: "proactive",
             routine,
+            proactive_admission: None,
         }
     }
 }
@@ -330,8 +335,11 @@ pub fn render_autonomy(cfg: &AgentAutonomy, specialists: &[(String, String)]) ->
 
 /// Relative path for a run's report, using **server-generated** segments (the
 /// agent id + a server UTC timestamp) — never the user-supplied name.
-pub fn report_rel(agent_id: &str, now: DateTime<Utc>) -> String {
-    format!("{agent_id}/reports/{}.md", now.format("%Y%m%dT%H%M%SZ"))
+pub fn report_rel(agent_id: &str, run_id: &str, now: DateTime<Utc>) -> String {
+    format!(
+        "{agent_id}/reports/{}-{run_id}.md",
+        now.format("%Y%m%dT%H%M%SZ")
+    )
 }
 
 /// Seed content for a fresh agent's `memory/notes.md`.
@@ -409,7 +417,7 @@ pub fn agent_directory(
 
 /// Async variant of [`agent_directory`] for async call paths so Tokio workers
 /// never block on `symlink_metadata` / `canonicalize`.
-pub(crate) async fn agent_directory_async(
+pub async fn agent_directory_async(
     ctx: &dyn AssistantCtx,
     agent: &PersonalAgent,
 ) -> Result<std::path::PathBuf> {
@@ -643,39 +651,26 @@ pub struct RoomBrief {
 /// a read failure yields no rooms (the run must not fail over it).
 async fn agent_room_briefs(ctx: &dyn AssistantCtx, agent: &PersonalAgent) -> Vec<RoomBrief> {
     let rooms_repo = AgentRoomsRepo::new(ctx.pool().clone());
-    let rooms = match rooms_repo.list_for_agent(&agent.id).await {
-        Ok(r) if !r.is_empty() => r,
-        Ok(_) => return Vec::new(),
+    let rows = match rooms_repo.room_names_for_agent(&agent.id).await {
+        Ok(rows) => rows,
         Err(e) => {
             warn!(agent = %agent.id, "personal agent: listing its rooms failed: {e}");
             return Vec::new();
         }
     };
-    let mut members = rooms_repo
-        .members_by_workspace(&agent.workspace_id)
-        .await
-        .unwrap_or_default();
-    let names: std::collections::HashMap<String, String> = repo(ctx)
-        .list_by_workspace(&agent.workspace_id)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|a| (a.id, a.name))
-        .collect();
-    rooms
-        .into_iter()
-        .map(|r| RoomBrief {
-            others: members
-                .remove(&r.id)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|id| id != &agent.id)
-                .filter_map(|id| names.get(&id).cloned())
-                .collect(),
-            id: r.id,
-            name: r.name,
-        })
-        .collect()
+    let mut rooms = std::collections::BTreeMap::<String, RoomBrief>::new();
+    for (id, name, member) in rows {
+        rooms
+            .entry(id.clone())
+            .or_insert_with(|| RoomBrief {
+                id,
+                name,
+                others: Vec::new(),
+            })
+            .others
+            .extend(member);
+    }
+    rooms.into_values().collect()
 }
 
 /// Flatten a user-chosen name onto one line for the instructions file.
@@ -738,7 +733,10 @@ pub async fn run_agent(
     schedule: Option<&PersonalAgentSchedule>,
     trigger: &str,
 ) -> Result<String> {
-    let plan = schedule.map_or_else(RunPlan::directed, RunPlan::for_schedule);
+    let mut plan = schedule.map_or_else(RunPlan::directed, RunPlan::for_schedule);
+    if trigger == "manual" {
+        plan.trigger = "manual";
+    }
     let (run, cancel) = match open_agent_run(ctx, agent, schedule, trigger, &plan).await {
         Ok(v) => v,
         Err(e) => {
@@ -763,8 +761,7 @@ pub async fn run_agent(
 /// a needs-attention check and a manual run could interleave and lose each
 /// other's memory updates.
 pub(crate) fn in_flight() -> &'static InFlightSet {
-    static SET: OnceLock<InFlightSet> = OnceLock::new();
-    SET.get_or_init(InFlightSet::default)
+    otto_core::cancel_signal::personal_agent_work()
 }
 
 /// Claim the agent's run slot without starting a run — "reset agent" holds it
@@ -772,6 +769,28 @@ pub(crate) fn in_flight() -> &'static InFlightSet {
 /// run is in flight.
 pub fn claim_idle(agent_id: &str) -> Option<otto_core::cancel_signal::InFlightGuard> {
     in_flight().claim(agent_id)
+}
+
+pub async fn claim_for_removal(
+    ctx: &dyn AssistantCtx,
+    id: &str,
+) -> Result<otto_core::cancel_signal::InFlightGuard> {
+    let agents = repo(ctx);
+    if let Some(run) = agents.running_run(id).await? {
+        cancel_run(&run.id);
+    }
+    let guard = in_flight()
+        .wait_to_claim(id, Duration::from_secs(15))
+        .await
+        .ok_or_else(|| {
+            Error::Conflict(
+                "the agent still has work in progress — try deleting again after it settles".into(),
+            )
+        })?;
+    if agents.running_run(id).await?.is_some() {
+        return Err(Error::Conflict("the agent's run has not settled".into()));
+    }
+    Ok(guard)
 }
 
 /// Cancel handles of this engine's in-flight runs (see
@@ -804,17 +823,10 @@ pub async fn spawn_agent_run(
             "a run of this agent is already in progress".into(),
         ));
     };
-    let busy = repo(ctx)
-        .list_runs(&agent.id, 1)
-        .await?
-        .first()
-        .is_some_and(|r| r.status == "running");
-    if busy {
-        return Err(Error::Conflict(
-            "a run of this agent is already in progress".into(),
-        ));
+    let mut plan = schedule.map_or_else(RunPlan::directed, RunPlan::for_schedule);
+    if trigger == "manual" {
+        plan.trigger = "manual";
     }
-    let plan = schedule.map_or_else(RunPlan::directed, RunPlan::for_schedule);
     let (run, cancel) = open_agent_run(ctx, agent, schedule, trigger, &plan).await?;
     emit(ctx, agent, &run.id, "running");
     let (ctx2, agent2, schedule2, run_id, trigger2) = (
@@ -858,16 +870,6 @@ pub async fn spawn_directive_run(
             "a run of this agent is already in progress".into(),
         ));
     };
-    let busy = repo(ctx)
-        .list_runs(&agent.id, 1)
-        .await?
-        .first()
-        .is_some_and(|r| r.status == "running");
-    if busy {
-        return Err(Error::Conflict(
-            "a run of this agent is already in progress".into(),
-        ));
-    }
     let (run, cancel) = open_agent_run(ctx, agent, None, "manual", &RunPlan::directed()).await?;
     emit(ctx, agent, &run.id, "running");
     let (ctx2, agent2, run_id, directive2) = (
@@ -989,8 +991,12 @@ pub(crate) async fn launch_proactive(
         ));
     }
     emit(ctx, agent, &run.id, "running");
+    let stamp = run.proactive_stamp.clone();
+    let goal_id = goal_id.to_string();
     tokio::spawn(async move {
         let _guard = guard;
+        let mut plan = plan;
+        plan.proactive_admission = stamp.map(|claim| (goal_id, claim));
         let _ = complete_agent_run(
             ctx2.as_ref(),
             &agent2,
@@ -1096,9 +1102,13 @@ async fn complete_agent_run(
     // became due while it ran. Manual/unscheduled runs fall back to Utc::now().
     let served = schedule.map_or_else(Utc::now, |s| served_for(s, Utc::now()));
     // A routine with its own destination delivers there.
-    let destination = schedule
-        .and_then(|s| s.delivery.clone())
-        .unwrap_or_else(|| agent.delivery.clone());
+    let destination = if directive_override.is_some() {
+        serde_json::json!({"type": "none"})
+    } else {
+        schedule
+            .and_then(|s| s.delivery.clone())
+            .unwrap_or_else(|| agent.delivery.clone())
+    };
 
     let directive = directive_override
         .map(str::to_string)
@@ -1106,6 +1116,24 @@ async fn complete_agent_run(
         .filter(|d| !d.trim().is_empty())
         .unwrap_or_else(|| "Check in: review your standing instructions and report status.".into());
 
+    // A queued run is stoppable, but spends its wall-clock budget only once
+    // execution capacity exists. Workspace provisioning is inside that limit.
+    let permit = tokio::select! {
+        biased;
+        _ = cancel.signal.cancelled() => None,
+        permit = run_semaphore().acquire() => Some(permit.map_err(|_| Error::Internal("personal-agent semaphore closed".into()))?),
+    };
+    if permit.is_none() {
+        if let Some((goal, claim)) = &plan.proactive_admission {
+            if repo
+                .release_unstarted_proactive_goal(&run_id, &agent.id, goal, claim)
+                .await?
+            {
+                emit(ctx, agent, &run_id, "error");
+                return Ok(run_id);
+            }
+        }
+    }
     // A user's Stop drops the execution (no retry) and kills its session.
     // The proactive budget caps a run's wall clock; the normal watchdogs
     // (no-progress / stuck) still apply underneath.
@@ -1117,11 +1145,15 @@ async fn complete_agent_run(
         }
     };
     let mut timed_out = false;
-    let result = tokio::select! {
-        biased;
-        _ = until_cancelled(&cancel.signal) => None,
-        _ = over_budget => { timed_out = true; None }
-        r = execute_agent(ctx, agent, &run_id, &directive, &plan, &cancel.signal) => Some(r),
+    let result = if let Some(_permit) = permit {
+        tokio::select! {
+            biased;
+            _ = cancel.signal.cancelled() => None,
+            _ = over_budget => { timed_out = true; None }
+            r = execute_agent(ctx, agent, &run_id, &directive, &plan, &cancel.signal) => Some(r),
+        }
+    } else {
+        None
     };
     if result.is_none() {
         cancel.signal.cancel();
@@ -1135,7 +1167,7 @@ async fn complete_agent_run(
                 }
             }
         }
-        record_finish(
+        let status = record_finish(
             &repo,
             &run_id,
             FinishAgentRun {
@@ -1151,12 +1183,7 @@ async fn complete_agent_run(
         .await;
         advance_cursor(ctx, schedule, trigger, served).await;
         prune(ctx, &agent.id).await;
-        emit(
-            ctx,
-            agent,
-            &run_id,
-            if timed_out { "error" } else { "canceled" },
-        );
+        emit(ctx, agent, &run_id, &status);
         crate::personal_agent_feed::post_run_result(ctx, agent, &run_id);
         return Ok(run_id);
     };
@@ -1164,7 +1191,7 @@ async fn complete_agent_run(
     match result {
         Ok(out) => {
             let now = Utc::now();
-            let rel = report_rel(&agent.id, now);
+            let rel = report_rel(&agent.id, &run_id, now);
             let abs = ctx.data_dir().join("personal").join(&rel);
             let (report_path, report_rel_opt, report_error) =
                 saved_report(ctx.write_report(&abs, &out.report).await, &abs, rel);
@@ -1184,7 +1211,7 @@ async fn complete_agent_run(
             // the report also always lands on the agent page regardless).
             let hash = destination_report_hash(&destination, &ctx.report_hash(&out.report));
             let unchanged = repo
-                .last_ok_report_hash(&agent.id, &run_id)
+                .last_ok_report_hash(&agent.id, &run_id, schedule.map(|s| s.id.as_str()))
                 .await
                 .ok()
                 .flatten()
@@ -1193,7 +1220,9 @@ async fn complete_agent_run(
                         .is_some_and(|hash| ctx.report_hash_matches(hash, &out.report))
                 });
             // Proactive findings go to the agent's feed only — never outward.
-            let (delivered, derr, skipped) = if unchanged || plan.mode == "proactive" {
+            let (delivered, derr, skipped) = if report_error.is_some() {
+                (false, None, false)
+            } else if unchanged || plan.mode == "proactive" {
                 (false, None, true)
             } else {
                 let (d, e) = ctx
@@ -1209,7 +1238,7 @@ async fn complete_agent_run(
                 (d, e, false)
             };
 
-            record_finish(
+            let status = record_finish(
                 &repo,
                 &run_id,
                 FinishAgentRun {
@@ -1232,7 +1261,7 @@ async fn complete_agent_run(
             // every tick or drift forward on slow runs.
             advance_cursor(ctx, schedule, trigger, served).await;
             prune(ctx, &agent.id).await;
-            emit(ctx, agent, &run_id, status);
+            emit(ctx, agent, &run_id, &status);
             agent_notice(ctx, agent, report_error.as_deref(), derr.as_deref()).await;
             crate::personal_agent_feed::post_run_result(ctx, agent, &run_id);
             Ok(run_id)
@@ -1240,7 +1269,7 @@ async fn complete_agent_run(
         Err(e) => {
             let msg = e.to_string();
             warn!(agent = %agent.id, "personal agent run failed: {msg}");
-            record_finish(
+            let status = record_finish(
                 &repo,
                 &run_id,
                 FinishAgentRun {
@@ -1254,7 +1283,7 @@ async fn complete_agent_run(
             // Failed runs count against the history cap too (an always-failing
             // agent used to grow its run list without bound).
             prune(ctx, &agent.id).await;
-            emit(ctx, agent, &run_id, "error");
+            emit(ctx, agent, &run_id, &status);
             agent_notice(ctx, agent, Some(&msg), None).await;
             crate::personal_agent_feed::post_run_result(ctx, agent, &run_id);
             Ok(run_id)
@@ -1300,11 +1329,11 @@ async fn agent_notice(
 /// `finish_run` (a busy/locked database) wedged the agent until a daemon
 /// restart. Retry the full write briefly, then fall back to a minimal `error`
 /// row (the scheduled-tasks engine's `record_finish`).
-async fn record_finish(repo: &PersonalAgentsRepo, run_id: &str, f: FinishAgentRun) {
+async fn record_finish(repo: &PersonalAgentsRepo, run_id: &str, f: FinishAgentRun) -> String {
     let mut last_err = None;
     for attempt in 0..3u64 {
         match repo.finish_run(run_id, f.clone()).await {
-            Ok(()) => return,
+            Ok(()) => return f.status,
             Err(e) => {
                 warn!(run = %run_id, "personal agent: finish_run attempt {} failed: {e}", attempt + 1);
                 last_err = Some(e);
@@ -1320,8 +1349,14 @@ async fn record_finish(repo: &PersonalAgentsRepo, run_id: &str, f: FinishAgentRu
         )),
         ..Default::default()
     };
-    if let Err(e) = repo.finish_run(run_id, minimal).await {
-        warn!(run = %run_id, "personal agent: minimal finish_run failed too: {e}");
+    let mut delay = Duration::from_secs(1);
+    loop {
+        match repo.finish_run(run_id, minimal.clone()).await {
+            Ok(()) => return minimal.status,
+            Err(e) => warn!(run = %run_id, "retrying run settlement: {e}"),
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(30));
     }
 }
 
@@ -1344,7 +1379,11 @@ fn served_for(schedule: &PersonalAgentSchedule, now: DateTime<Utc>) -> DateTime<
     otto_core::cadence::served_occurrence(
         &schedule.schedule,
         cursor,
-        parse_schedule_ts(&schedule.created_at),
+        schedule
+            .armed_at
+            .as_deref()
+            .and_then(parse_schedule_ts)
+            .or_else(|| parse_schedule_ts(&schedule.created_at)),
         now,
         otto_core::cadence::task_tz(&schedule.timezone),
     )
@@ -1467,11 +1506,6 @@ async fn execute_agent(
     };
     let model = (!agent.model.trim().is_empty()).then_some(agent.model.as_str());
 
-    let _permit = run_semaphore()
-        .acquire()
-        .await
-        .map_err(|_| Error::Internal("personal-agent semaphore closed".into()))?;
-
     // Deterministic offline path for tests (mirrors scheduled_tasks_engine).
     if otto_core::e2e::isolated() {
         let report = ctx
@@ -1492,6 +1526,11 @@ async fn execute_agent(
     let owner = match agent.created_by.as_deref().filter(|s| !s.is_empty()) {
         Some(o) => o.to_string(),
         None => {
+            if plan.read_only {
+                return Err(Error::Forbidden(
+                    "assign this agent an owner before running it read-only".into(),
+                ));
+            }
             if !matches!(agent.provider.trim(), "" | "claude") {
                 return Err(Error::Invalid(format!(
                     "personal agent '{}' uses provider '{}' but has no owner to open a session \
@@ -1542,30 +1581,13 @@ async fn execute_agent(
     })
 }
 
-/// Runs past the cap read per prune to find their threads (prune runs after
-/// every run, so normally one or two are past it).
-const PRUNE_SCAN: i64 = 50;
-
 async fn prune(ctx: &dyn AssistantCtx, agent_id: &str) {
-    let repo = repo(ctx);
-    // Read BEFORE the rows go: the run row is all that ties a run to the
-    // Threads thread it opened.
-    let doomed: Vec<PersonalAgentRun> = repo
-        .list_runs(agent_id, KEEP_RUNS + PRUNE_SCAN)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .skip(KEEP_RUNS as usize)
-        .collect();
-    if let Ok(old) = repo.prune_runs(agent_id, KEEP_RUNS).await {
-        for p in old {
-            let _ = tokio::fs::remove_file(&p).await;
-        }
-    }
+    let Ok(doomed) = repo(ctx).prune_runs(agent_id, KEEP_RUNS).await else {
+        return;
+    };
     for run in doomed {
-        // Only a row that is really gone (same order, but never trust a tie).
-        if !matches!(repo.get_run(&run.id).await, Err(Error::NotFound(_))) {
-            continue;
+        if let Some(path) = &run.report_path {
+            let _ = tokio::fs::remove_file(path).await;
         }
         let Some(sid) = run.session_id.as_deref() else {
             continue;
@@ -1825,7 +1847,10 @@ mod tests {
     #[test]
     fn report_rel_uses_agent_id_and_stamp() {
         let now = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 9, 1, 4, 9, 49).unwrap();
-        assert_eq!(report_rel("A1", now), "A1/reports/20260901T040949Z.md");
+        assert_eq!(
+            report_rel("A1", "R1", now),
+            "A1/reports/20260901T040949Z-R1.md"
+        );
     }
 
     #[test]

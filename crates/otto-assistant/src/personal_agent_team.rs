@@ -25,7 +25,7 @@
 //! lead briefs the specialist, ends its turn, and is resumed by the report.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use otto_core::agent_runtime::{OpenPeerReq, RuntimeSession, RuntimeSessionStatus};
 use otto_core::cancel_signal::InFlightGuard;
@@ -48,7 +48,8 @@ const MAX_TEXT: usize = 32 * 1024;
 const MAX_REPORT: usize = feed::MAX_POST;
 /// How long Otto waits for a delegated turn before telling the lead it is
 /// still running and stopping the wait.
-const REPORT_WAIT: Duration = Duration::from_secs(4 * 60 * 60);
+static DELEGATION_ADMISSION: otto_core::keyed_lock::KeyedLocks<String> =
+    otto_core::keyed_lock::KeyedLocks::new();
 /// Most open hand-offs listed in a report turn's "still out" block.
 const OUTSTANDING_SHOWN: usize = 8;
 
@@ -243,16 +244,14 @@ pub async fn create_member(
     // when the member is saved, not on its first run.
     pa_engine::check_agent_provider(ctx.manager().providers(), &provider)?;
     let repo = pa_engine::repo(ctx);
-    let taken = repo
-        .list_by_workspace(&lead.workspace_id)
-        .await?
-        .iter()
-        .any(|a| a.name.trim().eq_ignore_ascii_case(&name));
-    if taken {
-        return Err(Error::Conflict(format!(
-            "an agent named \"{name}\" already exists — delegate to it instead"
-        )));
-    }
+    crate::personal_agent_admin::check_name_free(
+        &repo,
+        &lead.workspace_id,
+        Some(owner),
+        &name,
+        None,
+    )
+    .await?;
     repo.create(NewPersonalAgent {
         soul_md: req.instructions.trim().to_string(),
         provider,
@@ -363,20 +362,18 @@ pub async fn delegate(
             THREAD_PROVIDERS.join(", ")
         ))
     })?;
-    let out = DelegationsRepo::new(ctx.pool().clone())
-        .list_for_agent(&lead.id, 200)
-        .await?;
-    refuse_over_cap(&out, &lead.id, chrono::Utc::now())?;
+    let _admission = DELEGATION_ADMISSION.lock(lead.id.as_str()).await;
+    let delegations = DelegationsRepo::new(ctx.pool().clone());
+    refuse_over_cap(delegations.running_count(&lead.id).await?)?;
     // The member's one-run-at-a-time slot, held until its delegated turn
     // ends (released in `spawn_report_back`): a routine, a manual or a
     // proactive run of it would otherwise share its folder and rewrite its
     // memory at the same time.
     let slot = claim_member_slot(&member)?;
     let busy = pa_engine::repo(ctx)
-        .list_runs(&member.id, 1)
+        .running_run(&member.id)
         .await?
-        .first()
-        .is_some_and(|r| r.status == "running");
+        .is_some();
     if busy {
         return Err(busy_error(&member));
     }
@@ -406,7 +403,7 @@ pub async fn delegate(
             },
         )
         .await?;
-    let row = DelegationsRepo::new(ctx.pool().clone())
+    let row = delegations
         .create(NewDelegation {
             id: thread.id.clone(),
             workspace_id: lead.workspace_id.clone(),
@@ -448,26 +445,8 @@ fn refuse_paused(member: &PersonalAgent) -> Result<()> {
     )))
 }
 
-/// Refuse a new hand-off while `lead` already has
-/// [`MAX_RUNNING_DELEGATIONS`] running. A row still `running` past
-/// [`REPORT_WAIT`] is one Otto stopped waiting for — not counted, so it
-/// cannot wedge the lead.
-fn refuse_over_cap(
-    rows: &[PersonalAgentDelegation],
-    lead_id: &str,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<()> {
-    let window =
-        chrono::Duration::from_std(REPORT_WAIT).unwrap_or_else(|_| chrono::Duration::hours(4));
-    let running = rows
-        .iter()
-        .filter(|d| d.lead_agent_id == lead_id && d.status == "running")
-        .filter(|d| {
-            chrono::DateTime::parse_from_rfc3339(&d.created_at)
-                .map(|t| now - t.with_timezone(&chrono::Utc) < window)
-                .unwrap_or(true)
-        })
-        .count();
+/// Running hand-offs retain capacity until their specialist settles.
+fn refuse_over_cap(running: usize) -> Result<()> {
     if running < MAX_RUNNING_DELEGATIONS {
         return Ok(());
     }
@@ -502,8 +481,6 @@ pub enum Outcome {
     Failed(String),
     /// Stopped (the thread was closed or its turn interrupted).
     Stopped(String),
-    /// Still running after [`REPORT_WAIT`].
-    StillRunning,
     /// A daemon restart interrupted it.
     Interrupted,
 }
@@ -515,7 +492,6 @@ impl Outcome {
             Self::Done(_) => "done",
             Self::Failed(_) => "failed",
             Self::Stopped(_) => "stopped",
-            Self::StillRunning => "running",
             Self::Interrupted => "interrupted",
         }
     }
@@ -556,7 +532,6 @@ impl Outcome {
         };
         match self {
             Self::Done(t) | Self::Failed(t) | Self::Stopped(t) => line(t),
-            Self::StillRunning => "still working after 4 hours".into(),
             Self::Interrupted => "interrupted by an Otto restart".into(),
         }
     }
@@ -599,14 +574,6 @@ pub fn report_post(
                 feed::clip(why, MAX_REPORT)
             ),
         ),
-        Outcome::StillRunning => (
-            "still working",
-            format!(
-                "{member} is still working on the task you delegated after 4 hours; Otto stopped \
-                 waiting for it. Tell the user, and check on it with otto_thread_read \
-                 (session_id {peer}) when they ask."
-            ),
-        ),
         Outcome::Interrupted => (
             "interrupted",
             format!(
@@ -646,23 +613,32 @@ pub fn report_post(
 
 /// Wait for `peer`'s delegated turn and turn it into an [`Outcome`].
 async fn await_outcome(ctx: &dyn AssistantCtx, peer: &Id) -> Outcome {
+    use otto_agent_protocol::{Ended, TurnOpts};
     let rt = ctx.agent_runtime();
-    let started = Instant::now();
+    let opts = TurnOpts::new(otto_core::cancel_signal::CancelSignal::new());
     loop {
-        match rt.latest_reply(peer, Duration::from_secs(25)).await {
-            Ok(r) if !r.busy => {
+        match rt.await_settled(peer, 0, opts.clone(), |_| {}).await {
+            Ok(turn) if matches!(turn.ended, Ended::Settled | Ended::LoopGuard) => {
+                let status = turn
+                    .turn_status
+                    .and_then(|status| serde_json::to_value(status).ok());
+                let status = status.as_ref().and_then(serde_json::Value::as_str);
                 let closed = rt
                     .get(peer)
                     .await
                     .is_ok_and(|t| t.status == RuntimeSessionStatus::Closed);
-                if closed && r.turn_status.as_deref() != Some("completed") {
+                if closed && status != Some("completed") {
                     return Outcome::Stopped("its thread was closed".into());
                 }
-                return Outcome::of(r.turn_status.as_deref(), &r.text);
+                return Outcome::of(status, &turn.answer);
             }
-            Ok(_) if started.elapsed() < REPORT_WAIT => continue,
-            Ok(_) => return Outcome::StillRunning,
-            Err(e) => return Outcome::Failed(format!("its thread is gone ({e})")),
+            Ok(turn) if turn.ended == Ended::ServerRestart => return Outcome::Interrupted,
+            Ok(_) => continue,
+            Err(Error::NotFound(e)) => return Outcome::Failed(format!("its thread is gone ({e})")),
+            Err(e) => {
+                warn!(%peer, "retrying delegation supervision: {e}");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
         }
     }
 }
@@ -679,22 +655,19 @@ pub async fn settle_and_report(
     outcome: Outcome,
 ) -> Result<()> {
     let repo = DelegationsRepo::new(ctx.pool().clone());
-    if outcome != Outcome::StillRunning {
-        let _ = repo
-            .finish(peer, outcome.status(), &outcome.summary())
-            .await;
-    }
-    let still_out: Vec<PersonalAgentDelegation> = repo
-        .list_for_agent(&lead.id, 50)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|d| d.lead_agent_id == lead.id && d.status == "running" && &d.id != peer)
-        .collect();
+    let text = match &outcome {
+        Outcome::Done(text) | Outcome::Stopped(text) | Outcome::Failed(text) => {
+            Some(feed::clip(text, MAX_REPORT))
+        }
+        Outcome::Interrupted => None,
+    };
+    repo.finish_with_outcome(peer, outcome.status(), &outcome.summary(), text.as_deref())
+        .await?;
+    let still_out = repo.running_for_lead(&lead.id).await?;
     pa_engine::emit_changed(ctx, &lead.workspace_id, &lead.id, "delegations");
     let post = report_post(member, peer, &outcome, &still_out);
     feed::deliver(&feed::RuntimeSink(ctx), lead_thread, &post, feed::BUSY_WAIT).await?;
-    let _ = repo.mark_delivered(peer).await;
+    repo.mark_delivered(peer).await?;
     Ok(())
 }
 
@@ -712,8 +685,7 @@ fn spawn_report_back(
 ) {
     tokio::spawn(async move {
         let outcome = await_outcome(ctx.as_ref(), &peer).await;
-        // The member's turn is over (or Otto stopped waiting): its run slot
-        // is free again — also on a panic, the guard drops with the task.
+        // Keep the member exclusive for the entire delegated turn.
         drop(slot);
         if let Err(e) =
             settle_and_report(ctx.as_ref(), &lead, &lead_thread, &peer, &member, outcome).await
@@ -739,6 +711,8 @@ pub async fn recover_delegations(
     let n = owed.len();
     let mut lead_cache: std::collections::HashMap<String, Option<PersonalAgent>> =
         std::collections::HashMap::new();
+    let mut relays =
+        std::collections::HashMap::<Id, (PersonalAgent, Vec<PersonalAgentDelegation>)>::new();
     for d in owed {
         let lead = if let Some(cached) = lead_cache.get(&d.lead_agent_id) {
             cached.clone()
@@ -763,22 +737,52 @@ pub async fn recover_delegations(
             );
             continue;
         }
-        let outcome = match d.status.as_str() {
-            "running" => Outcome::Interrupted,
-            "done" => Outcome::Done(d.summary.clone()),
-            "stopped" => Outcome::Stopped(d.summary.clone()),
-            _ => Outcome::Failed(d.summary.clone()),
-        };
-        let ctx2 = ctx.clone_arc();
-        tokio::spawn(async move {
-            let (lt, peer) = (d.lead_thread_id.clone(), d.id.clone());
-            if let Err(e) =
-                settle_and_report(ctx2.as_ref(), &lead, &lt, &peer, &d.member_name, outcome).await
-            {
-                warn!(%peer, "delivering an owed delegation outcome failed: {e}");
-            }
-        });
+        relays
+            .entry(lead.id.clone())
+            .or_insert_with(|| (lead, Vec::new()))
+            .1
+            .push(d);
     }
+    let ctx = ctx.clone_arc();
+    tokio::spawn(async move {
+        let mut workers = tokio::task::JoinSet::new();
+        for (lead, rows) in relays.into_values() {
+            if workers.len() >= 8 {
+                let _ = workers.join_next().await;
+            }
+            let ctx = ctx.clone();
+            let repo = repo.clone();
+            workers.spawn(async move {
+                for d in rows {
+                    let text = repo
+                        .stored_outcome(&d.id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or(d.summary);
+                    let outcome = match d.status.as_str() {
+                        "running" => Outcome::Interrupted,
+                        "done" => Outcome::Done(text),
+                        "stopped" => Outcome::Stopped(text),
+                        _ => Outcome::Failed(text),
+                    };
+                    if let Err(e) = settle_and_report(
+                        ctx.as_ref(),
+                        &lead,
+                        &d.lead_thread_id,
+                        &d.id,
+                        &d.member_name,
+                        outcome,
+                    )
+                    .await
+                    {
+                        warn!(peer = %d.id, "delivering an owed delegation outcome failed: {e}");
+                    }
+                }
+            });
+        }
+        while workers.join_next().await.is_some() {}
+    });
     Ok(n)
 }
 
@@ -810,12 +814,23 @@ pub async fn close_reaped_run_threads(
         return;
     }
     let until = chrono::Utc::now() + chrono::Duration::hours(168);
+    let ids: Arc<[Id]> = Arc::from(reaped_run_ids);
+    let mut workers = tokio::task::JoinSet::new();
     for id in held_threads {
-        let meta = ctx.agent_runtime().get(id).await.ok().and_then(|s| s.meta);
-        if is_reaped_pa_run_thread(meta.as_ref(), reaped_run_ids) {
-            let _ = ctx.agent_runtime().close_retained(id, until).await;
+        if workers.len() >= 8 {
+            let _ = workers.join_next().await;
         }
+        let ctx = ctx.clone_arc();
+        let ids = ids.clone();
+        let id = id.clone();
+        workers.spawn(async move {
+            let meta = ctx.agent_runtime().get(&id).await.ok().and_then(|s| s.meta);
+            if is_reaped_pa_run_thread(meta.as_ref(), &ids) {
+                let _ = ctx.agent_runtime().close_retained(&id, until).await;
+            }
+        });
     }
+    while workers.join_next().await.is_some() {}
 }
 
 #[cfg(test)]
@@ -942,7 +957,6 @@ mod tests {
                 Outcome::Stopped("closed".into()),
                 "stopped before finishing",
             ),
-            (Outcome::StillRunning, "still working"),
             (Outcome::Interrupted, "restart interrupted"),
         ] {
             let p = report_post("Scout", "p1", &o, &[]);
@@ -1056,26 +1070,8 @@ mod tests {
 
     #[test]
     fn a_lead_cannot_fan_out_without_bound() {
-        let now = chrono::Utc::now();
-        let fresh = |i: usize| PersonalAgentDelegation {
-            created_at: now.to_rfc3339(),
-            ..row(&format!("d{i}"), "Scout", "t")
-        };
-        let mut rows: Vec<_> = (0..MAX_RUNNING_DELEGATIONS - 1).map(fresh).collect();
-        assert!(refuse_over_cap(&rows, "lead", now).is_ok());
-        rows.push(fresh(99));
-        let e = refuse_over_cap(&rows, "lead", now).unwrap_err();
-        assert!(
-            matches!(&e, Error::Conflict(t) if t.contains("wait for a report")),
-            "{e}"
-        );
-        // Settled hand-offs, another lead's, and ones Otto stopped waiting
-        // for (older than the report wait) do not count.
-        rows[0].status = "done".into();
-        assert!(refuse_over_cap(&rows, "lead", now).is_ok());
-        rows[0].status = "running".into();
-        rows[0].created_at = (now - chrono::Duration::hours(5)).to_rfc3339();
-        assert!(refuse_over_cap(&rows, "lead", now).is_ok());
-        assert!(refuse_over_cap(&rows, "other-lead", now).is_ok());
+        assert!(refuse_over_cap(MAX_RUNNING_DELEGATIONS - 1).is_ok());
+        let e = refuse_over_cap(MAX_RUNNING_DELEGATIONS).unwrap_err();
+        assert!(matches!(&e, Error::Conflict(t) if t.contains("wait for a report")));
     }
 }

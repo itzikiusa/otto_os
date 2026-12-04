@@ -1576,6 +1576,41 @@ impl McpApprovalRepo {
         Ok(rows.iter().map(row_to_approval).collect())
     }
 
+    /// Read recent card statuses together with outstanding cards aged out of
+    /// the activity ring. Both collections fit in one bounded statement.
+    pub async fn personal_agent_activity_approvals(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+        recent_ids: &[String],
+    ) -> Result<Vec<McpApproval>> {
+        let rows = sqlx::query(
+            "WITH recent AS (SELECT value AS id FROM json_each(?)),
+                  pending AS (
+                      SELECT p.* FROM mcp_approvals p
+                      LEFT JOIN sessions s ON s.id = p.requested_by_session_id
+                      LEFT JOIN agent_runtime_sessions r ON r.id = p.requested_by_session_id
+                      WHERE p.workspace_id = ? AND p.status = 'pending'
+                        AND (p.expires_at IS NULL OR p.expires_at > ?)
+                        AND (CASE WHEN json_valid(s.meta_json) THEN json_extract(s.meta_json, '$.personal_agent') END = ?
+                             OR CASE WHEN json_valid(r.meta) THEN json_extract(r.meta, '$.personal_agent') END = ?)
+                      ORDER BY p.created_at DESC LIMIT 200
+                  )
+             SELECT a.* FROM mcp_approvals a JOIN recent ON a.id = recent.id
+             UNION ALL SELECT * FROM pending WHERE id NOT IN (SELECT id FROM recent)
+             ORDER BY created_at DESC",
+        )
+        .bind(serde_json::json!(recent_ids).to_string())
+        .bind(workspace_id)
+        .bind(fmt(Utc::now()))
+        .bind(agent_id)
+        .bind(agent_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("personal agent approvals"))?;
+        Ok(rows.iter().map(row_to_approval).collect())
+    }
+
     /// Several approvals in ONE statement (perf W4: the personal-agent
     /// activity feed did one `get` per waiting item). Missing ids are simply
     /// absent; order is unspecified.

@@ -16,8 +16,6 @@
 //! (`AgentRoomMessage`); there is no other agent-to-agent transport.
 
 use axum::extract::{Path, Query, State};
-use axum::http::header;
-use axum::response::IntoResponse;
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -31,7 +29,7 @@ use otto_core::Error;
 use otto_state::{
     AgentRoom, AgentRoomMessage, AgentRoomsRepo, AgentSchedulePatch, NewPersonalAgent,
     NewRoomMessage, PersonalAgent, PersonalAgentPatch, PersonalAgentRun, PersonalAgentSchedule,
-    PersonalAgentsRepo, SettingsRepo,
+    PersonalAgentsRepo,
 };
 
 use crate::auth::{require_ws_role, CurrentAuthContext, CurrentUser};
@@ -279,20 +277,22 @@ async fn adopt(ctx: &ServerCtx, agent_id: &str, user_id: &str) -> bool {
 
 // --- Agent handlers --------------------------------------------------------
 
-/// `GET /workspaces/{id}/personal-agents` — seeds the main agent (once per
-/// workspace, active) before the first listing.
+#[derive(Deserialize)]
+struct ListAgentsQuery {
+    #[serde(default)]
+    include_details: bool,
+}
+
 async fn list(
     Path(ws_id): Path<String>,
     State(ctx): State<ServerCtx>,
     CurrentUser(user): CurrentUser,
-) -> ApiResult<Json<Vec<PersonalAgent>>> {
+    Query(query): Query<ListAgentsQuery>,
+) -> ApiResult<Json<Vec<personal_agent_admin::AgentListItem>>> {
     require_ws_role(&ctx, &user, &ws_id, WorkspaceRole::Viewer).await?;
     seed_presets(&ctx, &ws_id, &user).await;
     Ok(Json(
-        agents(&ctx)
-            .list_by_workspace(&ws_id)
-            .await
-            .map_err(ApiError)?,
+        personal_agent_admin::list_workspace(&agents(&ctx), &ws_id, query.include_details).await?,
     ))
 }
 
@@ -371,9 +371,6 @@ async fn update(
         .await
         .map_err(ApiError)?;
     if resumed {
-        let _ = repo
-            .rearm_agent_schedules(&id, &chrono::Utc::now().to_rfc3339())
-            .await;
         if let Ok(schedules) = repo.list_schedules(&id).await {
             for s in &schedules {
                 refresh_next_run(&repo, s).await;
@@ -389,41 +386,21 @@ async fn update(
 async fn remove(
     Path(id): Path<String>,
     State(ctx): State<ServerCtx>,
-    CurrentUser(user): CurrentUser,
+    CurrentAuthContext(auth): CurrentAuthContext,
 ) -> ApiResult<Json<Value>> {
     let repo = agents(&ctx);
     let agent = repo.get(&id).await.map_err(ApiError)?;
-    require_ws_role(&ctx, &user, &agent.workspace_id, WorkspaceRole::Editor).await?;
-    // Stop a run still going first: the cascade removed its row, but the
-    // engine still delivered its report and left its session running.
-    let running = repo
-        .list_runs(&id, 1)
-        .await
-        .map_err(ApiError)?
-        .into_iter()
-        .find(|r| r.status == "running");
-    if let Some(run) = running {
-        if !personal_agents_engine::cancel_run(&run.id) {
-            return Err(ApiError(Error::Conflict(
-                "the agent is finishing a run (saving and delivering its report) — delete it once \
-                 that run has finished"
-                    .into(),
-            )));
-        }
-        let waiter = repo.clone();
-        crate::api_helpers::wait_until_settled(|| {
-            let repo = waiter.clone();
-            let run_id = run.id.clone();
-            async move {
-                repo.get_run(&run_id)
-                    .await
-                    .map(|r| r.status != "running")
-                    .unwrap_or(true)
-            }
-        })
-        .await;
-    }
+    require_ws_role(
+        &ctx,
+        &auth.effective_user,
+        &agent.workspace_id,
+        WorkspaceRole::Editor,
+    )
+    .await?;
+    require_agent_owner(&ctx, &auth, &agent, &["delete"]).await?;
+    let _idle = personal_agents_engine::claim_for_removal(&ctx, &id).await?;
     repo.delete(&id).await.map_err(ApiError)?;
+    crate::personal_agent_activity::clear(&id);
     changed(&ctx, &agent.workspace_id, &id, "deleted");
     Ok(Json(json!({"ok": true})))
 }
@@ -514,11 +491,6 @@ async fn update_schedule(
         check_timezone(tz)?;
     }
     check_permission(req.permission.as_deref())?;
-    if let Some(p) = req.permission.as_deref() {
-        repo.set_schedule_permission(&schedule_id, p)
-            .await
-            .map_err(ApiError)?;
-    }
     let cadence_changed = req.schedule.is_some() || req.timezone.is_some();
     // Resumed, or a really new cadence/timezone → re-arm; a re-timed `once`
     // forgets it fired (the engine disables a spent once — editing its time
@@ -544,6 +516,9 @@ async fn update_schedule(
                 // against the old cursor.
                 rearm_at: (rearm || reset_once).then(|| chrono::Utc::now().to_rfc3339()),
                 reset_once,
+                permission: req.permission,
+                expected_admission_generation: Some(schedule.admission_generation),
+                ..Default::default()
             },
         )
         .await
@@ -618,7 +593,7 @@ async fn list_runs(
     let repo = agents(&ctx);
     let agent = repo.get(&id).await.map_err(ApiError)?;
     require_ws_role(&ctx, &user, &agent.workspace_id, WorkspaceRole::Viewer).await?;
-    Ok(Json(repo.list_runs(&id, 100).await.map_err(ApiError)?))
+    Ok(Json(repo.list_runs_for_feed(&id, 100).await?))
 }
 
 /// `GET /personal-agents/runs/{run_id}/report` — the stored Markdown report.
@@ -631,8 +606,13 @@ async fn cancel_run(
 ) -> ApiResult<Json<Value>> {
     let run = agents(&ctx).get_run(&run_id).await.map_err(ApiError)?;
     require_ws_role(&ctx, &user, &run.workspace_id, WorkspaceRole::Editor).await?;
-    if run.status != "running" || !personal_agents_engine::cancel_run(&run_id) {
-        return Err(ApiError(Error::Conflict("the run is not running".into())));
+    if run.status != "running" {
+        return Err(Error::Conflict("the run is not running".into()).into());
+    }
+    if !personal_agents_engine::cancel_run(&run_id) {
+        return Err(
+            Error::Conflict("the run is finishing and can no longer be stopped".into()).into(),
+        );
     }
     Ok(Json(json!({"ok": true})))
 }
@@ -647,32 +627,7 @@ async fn report(
     let rel = run
         .report_rel
         .ok_or_else(|| ApiError(Error::NotFound("no report for this run".into())))?;
-    let root = ctx.data_dir.join("personal");
-    let candidate = root.join(&rel);
-    // Path-traversal/symlink guard: canonicalize BOTH off the runtime worker.
-    let canon = tokio::task::spawn_blocking(move || -> Result<std::path::PathBuf, Error> {
-        let canon_root = std::fs::canonicalize(&root)
-            .map_err(|e| Error::Internal(format!("reports root: {e}")))?;
-        let canon = std::fs::canonicalize(&candidate)
-            .map_err(|_| Error::NotFound("report file missing".into()))?;
-        if !canon.starts_with(&canon_root) {
-            return Err(Error::Forbidden(
-                "report path escapes the reports root".into(),
-            ));
-        }
-        Ok(canon)
-    })
-    .await
-    .map_err(|e| ApiError(Error::Internal(format!("report canonicalize join: {e}"))))?
-    .map_err(ApiError)?;
-    let body = tokio::fs::read_to_string(&canon)
-        .await
-        .map_err(|e| ApiError(Error::Internal(format!("read report: {e}"))))?;
-    Ok((
-        [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
-        body,
-    )
-        .into_response())
+    crate::api_helpers::markdown_report(&ctx.data_dir.join("personal"), &rel).await
 }
 
 // --- User-editable documents ------------------------------------------------
@@ -700,7 +655,7 @@ async fn read_memory(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<crate::personal_agent_documents::AgentDocument>> {
     let agent = document_agent(&ctx, &user, &id, WorkspaceRole::Viewer).await?;
-    let root = personal_agents_engine::agent_directory(&ctx, &agent).map_err(ApiError)?;
+    let root = personal_agents_engine::agent_directory_async(&ctx, &agent).await?;
     crate::personal_agent_documents::read_memory(&root)
         .await
         .map(Json)
@@ -716,7 +671,7 @@ async fn save_memory(
     let agent = document_agent(&ctx, &auth.effective_user, &id, WorkspaceRole::Editor).await?;
     // Memory is injected into every run, which runs as the owner.
     require_agent_owner(&ctx, &auth, &agent, &["memory"]).await?;
-    let root = personal_agents_engine::agent_directory(&ctx, &agent).map_err(ApiError)?;
+    let root = personal_agents_engine::agent_directory_async(&ctx, &agent).await?;
     crate::personal_agent_documents::save_memory(&root, &req.version, &req.content)
         .await
         .map(Json)
@@ -826,9 +781,12 @@ async fn chat_session(
     // Snapshot once, before creating the session. Reusing an existing chat above
     // never injects or rewrites its context behind the user's back.
     let (user_context, context_version) = repo.context(&agent.id).await.map_err(ApiError)?;
-    let cwd = personal_agents_engine::ensure_agent_workspace(&ctx, &agent)
-        .await
-        .map_err(ApiError)?;
+    let cwd = {
+        let _work = personal_agents_engine::claim_idle(&agent.id).ok_or_else(|| {
+            Error::Conflict("this personal agent is busy with another run or chat".into())
+        })?;
+        personal_agents_engine::ensure_agent_workspace(&ctx, &agent).await?
+    };
     let mut meta = json!({
         "source": "personal_agent",
         "personal_agent": agent.id,
@@ -1160,36 +1118,17 @@ async fn seed_presets(ctx: &ServerCtx, ws_id: &str, user: &User) {
     if cache.read().is_ok_and(|g| g.contains(&key)) {
         return;
     }
-    let settings = SettingsRepo::new(ctx.pool.clone());
-    let marker = format!("personal_agents_seeded_{ws_id}");
-    if matches!(settings.get(&marker).await, Ok(Some(_))) {
-        if let Ok(mut g) = cache.write() {
-            g.insert(key);
-        }
-        return;
-    }
-    let repo = agents(ctx);
-    match repo.list_by_workspace(ws_id).await {
-        Ok(existing) if existing.is_empty() => {}
-        _ => {
-            let _ = settings.put(&marker, &json!(true)).await;
-            if let Ok(mut g) = cache.write() {
-                g.insert(key);
-            }
-            return;
-        }
-    }
     let owner = require_ws_role(ctx, user, &ws_id.to_string(), WorkspaceRole::Editor)
         .await
         .is_ok()
         .then(|| user.id.clone());
-    match repo.create(main_agent_preset(ws_id, owner)).await {
-        Ok(created) => {
-            let _ = otto_assistant::personal_agent_admin::make_primary(&repo, &created).await;
-        }
-        Err(e) => tracing::warn!("personal agents: seed main agent failed: {e}"),
+    if let Err(e) = agents(ctx)
+        .seed_main_agent(main_agent_preset(ws_id, owner))
+        .await
+    {
+        tracing::warn!("personal agents: seed main agent failed: {e}");
+        return;
     }
-    let _ = settings.put(&marker, &json!(true)).await;
     if let Ok(mut g) = cache.write() {
         g.insert(key);
     }

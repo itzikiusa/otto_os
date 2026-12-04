@@ -53,9 +53,9 @@ pub fn thread_provider(provider: &str) -> Option<RuntimeProvider> {
 }
 
 /// `<agent dir>/<run>.report.md` — where a run's agent writes its report.
-pub fn report_path(ctx: &dyn AssistantCtx, agent: &PersonalAgent, run_id: &str) -> PathBuf {
+pub fn report_path(cwd: &str, run_id: &str) -> PathBuf {
     let run_name = otto_core::paths::safe_component(run_id).unwrap_or("invalid");
-    pa_engine::default_agent_dir(ctx, &agent.id).join(format!("{run_name}.report.md"))
+    PathBuf::from(cwd).join(format!("{run_name}.report.md"))
 }
 
 /// The server-owned meta a run's session (thread or terminal) runs under.
@@ -123,7 +123,7 @@ async fn run_thread(
         plan,
         cancel,
     } = run;
-    let out_path = report_path(ctx, agent, run_id);
+    let out_path = report_path(cwd, run_id);
     if let Some(p) = out_path.parent() {
         let _ = tokio::fs::create_dir_all(p).await;
     }
@@ -215,7 +215,23 @@ async fn drive_turn(
         .run_turn(id, &RuntimePromptReq::of(prompt), opts, |_| {})
         .await
         .map_err(|e| format!("create-failed: {e}"))?;
-    let file = tokio::fs::read_to_string(out_path).await.ok();
+    use tokio::io::AsyncReadExt;
+    const MAX_REPORT_BYTES: u64 = 2 * 1024 * 1024;
+    let file = match tokio::fs::File::open(out_path).await {
+        Ok(file) => {
+            let mut text = String::new();
+            file.take(MAX_REPORT_BYTES + 1)
+                .read_to_string(&mut text)
+                .await
+                .map_err(|e| format!("could not read the report: {e}"))?;
+            if text.len() as u64 > MAX_REPORT_BYTES {
+                return Err("the report exceeds 2 MiB".into());
+            }
+            Some(text)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("could not open the report: {e}")),
+    };
     report(out.ended, file, out.answer, out.turn_status)
 }
 
@@ -234,6 +250,11 @@ fn report(
         Ended::Deadline | Ended::NoProgress | Ended::BackgroundLimit | Ended::LoopGuard => {
             return Err("stuck".into())
         }
+    }
+    if status != Some(otto_core::agent_runtime::ProviderTurnStatus::Completed) {
+        return Err(format!(
+            "the provider did not complete the turn ({status:?})"
+        ));
     }
     let report = file.filter(|t| !t.trim().is_empty()).unwrap_or(answer);
     if report.trim().is_empty() {
@@ -281,68 +302,42 @@ pub async fn chat_thread(
         return Ok(None);
     };
     let rt = ctx.agent_runtime();
-    let open =
-        |s: &otto_core::agent_runtime::RuntimeSession| s.status != RuntimeSessionStatus::Closed;
-    let pinned = match agent.chat_session_id.as_deref().filter(|s| !s.is_empty()) {
-        Some(sid) => rt.get(&sid.to_string()).await.ok().filter(open),
+    let pinned = match agent.chat_session_id.as_ref().filter(|s| !s.is_empty()) {
+        Some(id) => rt.get(id).await.ok(),
         None => None,
     };
-    if let Some(t) = pinned.as_ref().filter(|t| t.created_by == user_id) {
+    let mine = if let Some(t) = pinned.as_ref().filter(|t| t.created_by == user_id) {
+        Some(t.clone())
+    } else {
+        let reset_at = pa_engine::repo(ctx).chat_reset_at(&agent.id).await?;
+        rt.list(&agent.workspace_id, Some(&user_id.to_string()))
+            .await?
+            .into_iter()
+            .filter(|t| {
+                t.meta_flag("personal_agent_chat")
+                    && reset_at.is_none_or(|boundary| t.created_at > boundary)
+                    && t.meta.as_ref().and_then(|m| m["personal_agent"].as_str())
+                        == Some(agent.id.as_str())
+            })
+            .max_by(|a, b| a.created_at.cmp(&b.created_at))
+    };
+    if let Some(t) = mine {
+        if t.status == RuntimeSessionStatus::Closed {
+            ctx.reopen_thread(&t.id).await?;
+        }
         return Ok(Some(ChatThread {
-            session_id: t.id.clone(),
+            session_id: t.id,
             created: false,
         }));
     }
-    // The chat is permanent: the caller's own pinned chat that was closed
-    // (an app restart, a stray Close) is reopened in place — same history,
-    // the provider's session resumed — instead of a fresh, empty thread.
-    if pinned.is_none() {
-        if let Some(sid) = agent.chat_session_id.as_deref().filter(|s| !s.is_empty()) {
-            let id: Id = sid.to_string();
-            let mine =
-                rt.get(&id).await.ok().filter(|t| {
-                    t.created_by == user_id && t.status == RuntimeSessionStatus::Closed
-                });
-            if mine.is_some() {
-                match ctx.reopen_thread(&id).await {
-                    Ok(_) => {
-                        return Ok(Some(ChatThread {
-                            session_id: id,
-                            created: false,
-                        }))
-                    }
-                    Err(e) if e.to_string().contains(crate::ctx::RUNTIME_UNSUPPORTED) => {}
-                    Err(e) => warn!(agent = %agent.id, "reopening the chat failed: {e}"),
-                }
-            }
-        }
-    }
-    if pinned.is_some() {
-        let own = rt
-            .list(&agent.workspace_id, Some(&user_id.to_string()))
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|t| open(t) && t.meta_flag("personal_agent_chat"))
-            .filter(|t| {
-                t.meta
-                    .as_ref()
-                    .and_then(|m| m.get("personal_agent"))
-                    .and_then(Value::as_str)
-                    == Some(agent.id.as_str())
-            })
-            .max_by(|a, b| a.created_at.cmp(&b.created_at));
-        if let Some(t) = own {
-            return Ok(Some(ChatThread {
-                session_id: t.id,
-                created: false,
-            }));
-        }
-    }
-    // Snapshot once, before creating the thread: reusing an existing chat
-    // above never injects or rewrites its context behind the user's back.
+    // A new chat snapshots context once.
     let (user_context, context_version) = pa_engine::repo(ctx).context(&agent.id).await?;
-    let cwd = pa_engine::ensure_agent_workspace(ctx, agent).await?;
+    let cwd = {
+        let _guard = pa_engine::claim_idle(&agent.id).ok_or_else(|| {
+            Error::Conflict("this personal agent is busy with another run or chat".into())
+        })?;
+        pa_engine::ensure_agent_workspace(ctx, agent).await?
+    };
     let created = rt
         .create(
             &user_id.to_string(),
@@ -379,7 +374,7 @@ pub async fn chat_thread(
             )));
         }
     }
-    if pinned.is_none() {
+    if pinned.is_none() || agent.created_by.as_deref() == Some(user_id) {
         pa_engine::repo(ctx)
             .set_chat_session(&agent.id, Some(&thread.id))
             .await?;
@@ -429,6 +424,23 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_turn_cannot_deliver_a_partial_report() {
+        for status in [
+            ProviderTurnStatus::Failed,
+            ProviderTurnStatus::Interrupted,
+            ProviderTurnStatus::Cancelled,
+        ] {
+            assert!(report(
+                Ended::Settled,
+                Some("partial".into()),
+                "partial".into(),
+                Some(status)
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
     fn thread_providers_are_the_runtime_ones() {
         assert_eq!(thread_provider(""), Some(RuntimeProvider::Claude));
         assert_eq!(thread_provider(" codex "), Some(RuntimeProvider::Codex));
@@ -467,6 +479,7 @@ mod tests {
             max_duration: None,
             trigger: "proactive",
             routine: None,
+            proactive_admission: None,
         };
         let ro = run_meta(&agent, "r1", &proactive);
         assert_eq!(ro["read_only"], true);

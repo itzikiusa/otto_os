@@ -575,15 +575,38 @@ impl WorkflowsRepo {
         graph: &WorkflowGraph,
         created_by: &Id,
     ) -> Result<Workflow> {
-        let id = new_id();
-        let now = fmt(Utc::now());
-        let graph_json =
-            serde_json::to_string(graph).map_err(|e| Error::Internal(e.to_string()))?;
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(dberr("begin create workflow"))?;
+        let wf = Self::create_in(
+            &mut tx,
+            workspace_id,
+            name,
+            description,
+            instructions,
+            graph,
+            created_by,
+        )
+        .await?;
+        tx.commit().await.map_err(dberr("commit create workflow"))?;
+        Ok(wf)
+    }
+
+    pub(crate) async fn create_in(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        workspace_id: &Id,
+        name: &str,
+        description: &str,
+        instructions: &str,
+        graph: &WorkflowGraph,
+        created_by: &Id,
+    ) -> Result<Workflow> {
+        let id = new_id();
+        let now = fmt(Utc::now());
+        let graph_json =
+            serde_json::to_string(graph).map_err(|e| Error::Internal(e.to_string()))?;
         sqlx::query(
             "INSERT INTO workflows (id, workspace_id, name, description, instructions, graph_json,
                                     created_by, created_at, updated_at)
@@ -598,18 +621,16 @@ impl WorkflowsRepo {
         .bind(created_by)
         .bind(&now)
         .bind(&now)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(dberr("create workflow"))?;
-        Self::snapshot_live(&mut tx, &id, "initial", Some(created_by), None).await?;
+        Self::snapshot_live(tx, &id, "initial", Some(created_by), None).await?;
         let row = sqlx::query("SELECT * FROM workflows WHERE id=?")
             .bind(&id)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await
             .map_err(dberr("created workflow"))?;
-        let wf = row_to_workflow(&row)?;
-        tx.commit().await.map_err(dberr("commit create workflow"))?;
-        Ok(wf)
+        row_to_workflow(&row)
     }
 
     pub async fn get(&self, id: &Id) -> Result<Workflow> {

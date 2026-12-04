@@ -14,14 +14,19 @@
   import type { PersonalAgent, PersonalAgentPermission, PersonalAgentSchedule } from '../../lib/api/types';
   import { browserTz, buildCadence, DAY_CHIPS, daysOf, loadCadence, nextForDays, nextForOnce, scheduleForDays, timezones, workdays, type CadenceForm } from './cadence';
   import { joinDirective, nextRunWords, splitDirective } from './agentHome';
+  import { newId } from '../../lib/id';
+  import { tick } from 'svelte';
+  import { confirmResume } from './routineDelivery';
 
   interface Props {
     agent: PersonalAgent;
     /** null = a new routine. */
     routine: PersonalAgentSchedule | null;
+    /** false: what it does and what it may do are the owner's (server S3-05). */
+    ownerEditable?: boolean;
     onclose: () => void;
   }
-  let { agent, routine, onclose }: Props = $props();
+  let { agent, routine, ownerEditable = true, onclose }: Props = $props();
   // A new routine starts from the agent's suggested first routine, if any.
   // svelte-ignore state_referenced_locally
   const draft = routine ? undefined : personalAgents.routineDrafts[agent.id];
@@ -48,8 +53,21 @@
   let directive = $state(split.instruction || (draft?.instruction ?? ''));
   let permission = $state<PersonalAgentPermission>(init?.permission ?? 'directed');
   let busy = $state(false);
-  let error = $state('');
+  /** The message, and the control it belongs to (`''` = the form as a whole). */
+  let error = $state<{ field: string; text: string } | null>(null);
   const ZONES = timezones(init?.timezone || browserTz());
+  /** One key per open: a retry after a lost response returns the same routine. */
+  const idemKey = newId();
+  const timing = (): string => JSON.stringify([repeats, days, at, other, tz]);
+  /** An edit that leaves the timing alone keeps the stored schedule exactly
+   *  (no minute rounding of a `once`, no "in the past" block on a renamed one). */
+  const initialTiming = init ? timing() : '';
+  const invalid = (field: string) => (error?.field === field ? { 'aria-invalid': true, 'aria-describedby': `${uid}-err` } : {});
+  async function fail(field: string, text: string): Promise<void> {
+    error = { field, text };
+    await tick();
+    if (field) document.getElementById(`${uid}-${field}`)?.focus();
+  }
 
   function toggleDay(d: number): void {
     days = days.includes(d) ? days.filter((x) => x !== d) : [...days, d].sort((a, b) => a - b);
@@ -94,39 +112,45 @@
 
   async function save(): Promise<void> {
     if (busy || (typeof ownerAgentId === 'string' && agent.id !== ownerAgentId)) return;
-    error = '';
-    if (repeats === 'days' && days.length === 0) return void (error = 'Pick at least one day.');
-    if (repeats === 'interval' && (!Number.isFinite(Number(other.everyMin)) || Number(other.everyMin) < 5)) {
-      return void (error = 'The shortest interval is 5 minutes.');
-    }
-    if (repeats === 'once') {
-      if (!other.runAt) return void (error = 'Pick the date and time it runs.');
-      const d = nextForOnce(other.runAt, tz);
-      if (!d || d.getTime() <= Date.now()) {
-        return void (error = 'That time is in the past — pick a future time.');
+    error = null;
+    const retimed = !init || timing() !== initialTiming;
+    if (retimed) {
+      if (repeats === 'days' && days.length === 0) return fail('day0', 'Pick at least one day.');
+      if (repeats === 'interval' && (!Number.isFinite(Number(other.everyMin)) || Number(other.everyMin) < 5)) {
+        return fail('every', 'The shortest interval is 5 minutes.');
+      }
+      if (repeats === 'once') {
+        if (!other.runAt) return fail('once', 'Pick the date and time it runs.');
+        const d = nextForOnce(other.runAt, tz);
+        if (!d || d.getTime() <= Date.now()) return fail('once', 'That time is in the past — pick a future time.');
+      }
+      if (repeats === 'cron' && other.cronExpr.trim().split(/\s+/).filter(Boolean).length !== 5) {
+        return fail('cron', 'Cron expression needs 5 fields (minute hour day month weekday).');
       }
     }
-    if (repeats === 'cron' && other.cronExpr.trim().split(/\s+/).filter(Boolean).length !== 5) {
-      return void (error = 'Cron expression needs 5 fields (minute hour day month weekday).');
-    }
-    if (!directive.trim()) return void (error = 'Say what it should do.');
-    const schedule = repeats === 'days' ? scheduleForDays(days, at) : buildCadence({ ...other, cadence: repeats });
-    const body = { schedule, timezone: tz, directive: joinDirective(name, directive), permission, enabled: init?.enabled ?? true };
-    // Same time as another routine of this agent: usually a slip — ask, don't block.
-    const twin = (personalAgents.schedulesByAgent[agent.id] ?? []).find(
-      (s) => s.id !== init?.id && s.timezone === tz && JSON.stringify(s.schedule) === JSON.stringify(schedule),
-    );
-    if (twin) {
-      const other = routineLabel(twin.directive);
-      const verb = init ? 'save' : 'add';
-      const ok = await confirmer.ask(`Same time as “${other}” — ${verb} anyway?`, { title: 'Two routines at the same time', confirmLabel: init ? 'Save anyway' : 'Add anyway' });
-      if (!ok) return;
-    }
+    if (!directive.trim()) return fail('what', 'Say what it should do.');
+    const schedule = !retimed && init ? init.schedule : repeats === 'days' ? scheduleForDays(days, at) : buildCadence({ ...other, cadence: repeats });
+    const text = joinDirective(name, directive);
+    const body = {
+      ...(retimed ? { schedule, timezone: tz } : {}),
+      ...(ownerEditable ? { directive: text, permission } : {}),
+      enabled: init?.enabled ?? true,
+    };
+    // Locked from here: a second click can't start a second save mid-confirm.
     busy = true;
     try {
+      // Same time as another routine of this agent: usually a slip — ask, don't block.
+      const list = personalAgents.schedulesByAgent[agent.id] ?? [];
+      const twin = retimed && list.find((s) => s.id !== init?.id && s.timezone === tz && JSON.stringify(s.schedule) === JSON.stringify(schedule));
+      if (twin) {
+        const ok = await confirmer.ask(`Same time as “${routineLabel(twin.directive)}” — ${init ? 'save' : 'add'} anyway?`, { title: 'Two routines at the same time', confirmLabel: init ? 'Save anyway' : 'Add anyway' });
+        if (!ok) return;
+      }
+      // Adding to a paused agent resumes it, and its other routines with it.
+      if (!init && !agent.enabled && !(await confirmResume(agent.name, [...list, { directive: text, delivery: null }], agent.delivery))) return;
       if (init) await personalAgents.updateSchedule(agent.id, init.id, body);
       else {
-        await personalAgents.createSchedule(agent.id, body);
+        await personalAgents.createSchedule(agent.id, { schedule, timezone: tz, directive: text, permission, enabled: true, idempotency_key: idemKey });
         if (draft) {
           const { [agent.id]: _used, ...rest } = personalAgents.routineDrafts;
           personalAgents.routineDrafts = rest;
@@ -134,7 +158,7 @@
       }
       onclose();
     } catch (e) {
-      error = `Couldn’t save the routine. ${loadErrorText(e)}`;
+      error = { field: '', text: `Couldn’t save the routine. ${loadErrorText(e)}` };
     } finally {
       busy = false;
     }
@@ -150,17 +174,17 @@
   {/each}
 {/snippet}
 
-<Modal title={init ? 'Edit routine' : `New routine for ${agent.name}`} width={520} {onclose}>
+<Modal title={init ? 'Edit routine' : `New routine for ${agent.name}`} width={520} dismissable={!busy} {onclose}>
   <form class="rf" onsubmit={(e) => { e.preventDefault(); void save(); }} data-testid="pa-routine-form">
-    {#if error}<p class="rf-err" use:announceShown={{ text: error, assertive: true }}>{error}</p>{/if}
+    {#if error}<p class="rf-err" id="{uid}-err" use:announceShown={{ text: error.text, assertive: true }}>{error.text}</p>{/if}
     {#if !init}<p class="rf-note" data-testid="pa-routine-chat-hint">Or just tell {agent.name} in chat: “every weekday at 9, brief me”.</p>{/if}
     <div class="field">
       <label for="{uid}-name">Name <span class="rf-opt">(optional)</span></label>
-      <input id="{uid}-name" class="input" dir="auto" maxlength="60" bind:value={name} placeholder="e.g. Morning PR brief" />
+      <input id="{uid}-name" class="input" dir="auto" maxlength="60" disabled={!ownerEditable} bind:value={name} placeholder="e.g. Morning PR brief" />
     </div>
     <div class="field">
       <label for="{uid}-what">What should it do?</label>
-      <textarea id="{uid}-what" class="input" rows="3" dir="auto" bind:value={directive} placeholder="e.g. Brief me on my open pull requests and anything failing"></textarea>
+      <textarea id="{uid}-what" class="input" rows="3" dir="auto" disabled={!ownerEditable} {...invalid('what')} bind:value={directive} placeholder="e.g. Brief me on my open pull requests and anything failing"></textarea>
     </div>
     <div class="field">
       <label for="{uid}-repeats">Repeats</label>
@@ -175,7 +199,7 @@
       <fieldset class="rf-days">
         <legend>Days</legend>
         {#each DAY_CHIPS as d, i (d)}
-          <button type="button" class="rf-day" aria-pressed={days.includes(i)} onclick={() => toggleDay(i)}>{d}</button>
+          <button type="button" id={i === 0 ? `${uid}-day0` : undefined} class="rf-day" aria-pressed={days.includes(i)} {...(i === 0 ? invalid('day0') : {})} onclick={() => toggleDay(i)}>{d}</button>
         {/each}
       </fieldset>
       <div class="rf-row">
@@ -193,13 +217,13 @@
     {:else if repeats === 'interval'}
       <div class="field">
         <label for="{uid}-every">Every (minutes, at least 5)</label>
-        <input id="{uid}-every" class="input" type="number" min="5" bind:value={other.everyMin} />
+        <input id="{uid}-every" class="input" type="number" min="5" {...invalid('every')} bind:value={other.everyMin} />
       </div>
     {:else if repeats === 'once'}
       <div class="rf-row">
         <div class="field">
           <label for="{uid}-once">On</label>
-          <input id="{uid}-once" class="input" type="datetime-local" bind:value={other.runAt} />
+          <input id="{uid}-once" class="input" type="datetime-local" {...invalid('once')} bind:value={other.runAt} />
         </div>
         <div class="field rf-grow">
           <label for="{uid}-tz2">Timezone</label>
@@ -212,7 +236,7 @@
       <div class="rf-row">
         <div class="field rf-grow">
           <label for="{uid}-cron">Cron (5 fields)</label>
-          <input id="{uid}-cron" class="input" dir="ltr" bind:value={other.cronExpr} placeholder="0 9 * * 0-4" />
+          <input id="{uid}-cron" class="input" dir="ltr" {...invalid('cron')} bind:value={other.cronExpr} placeholder="0 9 * * 0-4" />
         </div>
         <div class="field rf-grow">
           <label for="{uid}-tz3">Timezone</label>
@@ -224,11 +248,12 @@
     {/if}
     <div class="field">
       <label for="{uid}-may">It can</label>
-      <select id="{uid}-may" class="input" bind:value={permission}>
+      <select id="{uid}-may" class="input" disabled={!ownerEditable} bind:value={permission}>
         <option value="directed">Make changes (asks you first)</option>
         <option value="read_only">Only read and report</option>
       </select>
     </div>
+    {#if !ownerEditable}<p class="rf-note">Only its owner can change what it does and what it can do.</p>{/if}
     {#if preview}<p class="rf-next" data-testid="pa-routine-preview">{preview}</p>{/if}
     {#if !agent.enabled}
       <p class="rf-note">

@@ -25,7 +25,6 @@
   import { toasts } from '../../lib/toast.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import AgentAvatar from './AgentAvatar.svelte';
-  import { loadErrorOf } from './loadError';
   import type { AgentRoomMessage, AgentRoomWithMembers } from '../../lib/api/types';
 
   let selectedId = $state<string | null>(null);
@@ -41,7 +40,11 @@
   let createError = $state('');
   let feedEl = $state<HTMLElement | null>(null);
   let roomsLoading = $state(true);
-  const roomsError = $derived(loadErrorOf(personalAgents, 'roomsError'));
+  const roomsError = $derived(personalAgents.roomsError);
+  // Channel writes (create, rename, delete, membership, posting) need Editor;
+  // a Viewer still reads every transcript.
+  const canEdit = $derived(auth.can('scheduled_tasks', 'edit') && (auth.isRoot || ws.myRole !== 'viewer'));
+  const detached = $derived(selectedId ? !!personalAgents.detachedByRoom[selectedId] : false);
 
   const rooms = $derived(personalAgents.rooms);
   const selected = $derived(rooms.find((r) => r.room.id === selectedId) ?? null);
@@ -103,11 +106,16 @@
     const el = feedEl;
     if (el) atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
   }
-  function jumpLatest(): void {
+  async function jumpLatest(): Promise<void> {
+    // A window that stopped following the tail re-reads it first.
+    if (detached && selectedId) await personalAgents.loadMessages(selectedId);
+    await tick();
     const el = feedEl;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
     atBottom = true;
+    // The button unmounts: keep keyboard focus on the feed it moved.
+    el.focus();
   }
   $effect(() => {
     void selectedId;
@@ -182,7 +190,9 @@
   }
 
   async function removeMember(agentId: string): Promise<void> {
-    if (!selectedId) return;
+    // Capture the room now: the selection can change while the dialog is open.
+    const roomId = selectedId;
+    if (!roomId) return;
     const name = personalAgents.agent(agentId)?.name ?? 'this agent';
     const channel = selected?.room.name ?? 'this channel';
     const ok = await confirmer.ask(
@@ -191,7 +201,7 @@
     );
     if (!ok) return;
     try {
-      await personalAgents.removeMember(selectedId, agentId);
+      await personalAgents.removeMember(roomId, agentId);
     } catch (e) {
       toasts.error('Couldn’t remove the agent from the channel', loadErrorText(e));
     }
@@ -219,14 +229,14 @@
 <div class="rooms">
 <ListDetail module="personal-agents" pane="channels" name="Channels" open={phoneOpen} onback={() => (phoneOpen = false)} empty={!roomsLoading && !roomsError && rooms.length === 0} legacy={{ w: 'personalAgents.rooms.listW' }}>
   {#snippet list()}
-    <ListPane count={rooms.length} primary={{ icon: 'plus', label: 'New channel', onclick: () => void createRoom(), testid: 'pa-new-channel' }} testid="pa-channels">
+    <ListPane count={rooms.length} primary={canEdit ? { icon: 'plus', label: 'New channel', onclick: () => void createRoom(), testid: 'pa-new-channel' } : undefined} testid="pa-channels">
       {#if createError}<div class="err" use:announceShown={{ text: createError, assertive: true }}>{createError}</div>{/if}
       {#each rooms as r (r.room.id)}
         <SideRow
           title={r.room.name}
           meta="{plural(r.members.length, 'agent')}{r.last_message_at ? '' : ' · no messages yet'}"
           selected={r.room.id === selectedId}
-          menu={() => roomMenu(r)}
+          menu={canEdit ? () => roomMenu(r) : undefined}
           testid="pa-channel-row"
           onclick={() => open(r.room.id)}
         >
@@ -250,7 +260,7 @@
           icon="comment"
           title="No agent channels yet"
           body="Channels are how personal agents talk to each other. Every message is kept and shown here, and you can post into any channel."
-          actionLabel="Create a channel"
+          actionLabel={canEdit ? 'Create a channel' : undefined}
           actionIcon="plus"
           onaction={() => void createRoom()}
         >
@@ -260,11 +270,11 @@
       {#if selected}
         <header class="detail-head">
           <strong class="detail-title" title={selected.room.name}>{selected.room.name}</strong>
-          <button
+          {#if canEdit}<button
             class="icon-btn"
             aria-label="Channel actions for {selected.room.name}"
             title="Channel actions"
-            onclick={(e) => ctxMenu.showAt(e.currentTarget as HTMLElement, roomMenu(selected), { align: 'end' })}><Icon name="more" size={14} /></button>
+            onclick={(e) => ctxMenu.showAt(e.currentTarget as HTMLElement, roomMenu(selected), { align: 'end' })}><Icon name="more" size={14} /></button>{/if}
         </header>
 
         <div class="members" role="group" aria-label="Member agents">
@@ -273,14 +283,14 @@
             <span class="member">
               <AgentAvatar avatar={a?.avatar} name={a?.name ?? '?'} size={18} round />
               <span class="member-name" title={a?.name ?? 'Removed agent'}>{a?.name ?? 'Removed agent'}</span>
-              <button
+              {#if canEdit}<button
                 class="icon-btn unlink"
                 aria-label="Remove {a?.name ?? 'this agent'} from {selected.room.name}"
                 title="Remove from channel"
-                onclick={() => void removeMember(mid)}><Icon name="x" size={12} /></button>
+                onclick={() => void removeMember(mid)}><Icon name="x" size={12} /></button>{/if}
             </span>
           {/each}
-          {#if nonMembers.length > 0}
+          {#if canEdit && nonMembers.length > 0}
             <select
               class="add-member"
               value=""
@@ -306,7 +316,8 @@
         {/if}
 
         <div class="feed-wrap">
-        <div class="feed" bind:this={feedEl} onscroll={onFeedScroll} role="log" aria-label="Channel messages" aria-live="polite">
+        <div class="feed" bind:this={feedEl} onscroll={onFeedScroll} role="log" aria-label="Channel messages" aria-live="polite" aria-relevant="additions" tabindex="-1"
+          aria-busy={!!(personalAgents.messagesLoading[selectedId ?? ''] || personalAgents.olderLoading[selectedId ?? ''])}>
           <LoadState what="channel messages" loading={personalAgents.messagesLoading[selectedId ?? '']}
             error={personalAgents.messagesError[selectedId ?? '']} empty={messages.length === 0}
             onretry={() => selectedId && void personalAgents.loadMessages(selectedId)}>
@@ -338,14 +349,18 @@
               </div>
             </div>
           {/each}
+          {#if detached}
+            <button class="btn small ghost earlier" type="button" onclick={() => void jumpLatest()}>Show latest messages</button>
+          {/if}
           </LoadState>
         </div>
         {#if !atBottom && messages.length > 0}
-          <button class="btn small jump" type="button" onclick={jumpLatest}><Icon name="arrowDown" size={12} /> Jump to latest</button>
+          <button class="btn small jump" type="button" onclick={() => void jumpLatest()}><Icon name="arrowDown" size={12} /> Jump to latest</button>
         {/if}
         </div>
 
         {#if error}<div class="err" use:announceShown={{ text: error, assertive: true }}>{error}</div>{/if}
+        {#if canEdit}
         <div class="composer">
           <textarea dir="auto"
             value={draft}
@@ -354,11 +369,16 @@
             aria-label="Message to the channel"
             placeholder="Post into the channel (visible to all member agents)…"
             onkeydown={(e) => {
-              if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) void send();
+              // Enter sends, Shift+Enter is a newline — like the agent composer;
+              // never mid-IME composition.
+              if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
+              e.preventDefault();
+              void send();
             }}
           ></textarea>
-          <button class="btn primary" disabled={sending[selectedId ?? ''] || !draft.trim()} onclick={send} title="Send (⌘↩)">Send</button>
+          <button class="btn primary" disabled={sending[selectedId ?? ''] || !draft.trim()} onclick={send} title="Send (↩)">Send</button>
         </div>
+        {/if}
       {/if}
     </LoadState>
   </section>

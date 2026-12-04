@@ -216,6 +216,7 @@ pub(super) const ROUTED_TWINS: &[(&str, TwinScope, TwinReply)] = &[
         TwinReply::Wrap("messages"),
     ),
     ("otto_open_session", TwinScope::Workspace, TwinReply::Raw),
+    ("otto_close_session", TwinScope::Plain, TwinReply::Raw),
     (
         "otto_thread_open",
         TwinScope::CallingSession,

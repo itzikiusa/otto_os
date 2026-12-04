@@ -3,7 +3,7 @@
   import { personalAgentsApi } from '../../lib/api/personalAgents';
   import { listVaults } from '../../lib/api/vault';
   import type { PersonalAgentDocument, Vault } from '../../lib/api/types';
-  import Markdown from '../agents/conversation/Markdown.svelte';
+  import { renderMarkdownGfm } from '../../lib/md';
   import LoadState from '../../lib/components/LoadState.svelte';
   import FolderPicker from '../../lib/components/FolderPicker.svelte';
   import { loadErrorText } from '../../lib/loadError';
@@ -31,6 +31,8 @@
   let generation = 0;
   const label = $derived(kind === 'memory' ? 'Memory' : 'Context');
   const heading = $derived(kind === 'memory' ? 'What it remembers' : 'Background you give it');
+  /** Sanitized (lib/md's allowlist), so safe for {@html}. */
+  const html = $derived(document?.content ? renderMarkdownGfm(document.content) : '');
   $effect(() => router.guard(() => !saving));
   $effect(() => guardUnsaved(() => editing && draft !== (document?.content ?? ''), { what: 'this agent’s document' }));
 
@@ -97,7 +99,7 @@
           </div>
           {#if vaults}
             <div class="actions">
-              <select aria-label="Vault" bind:value={vaultId}>{#each vaults as vault (vault.id)}<option value={String(vault.id)}>{vault.name}</option>{/each}</select>
+              <select class="input" aria-label="Vault" bind:value={vaultId}>{#each vaults as vault (vault.id)}<option value={String(vault.id)}>{vault.name}</option>{/each}</select>
               <button type="button" class="btn" disabled={!vaultId} onclick={() => (picker = vaults?.find((v) => String(v.id) === vaultId)?.root_path ?? '')}>Choose note…</button>
               {#if !vaults.length}<span class="hint">No Vaults in this workspace.</span>{/if}
             </div>
@@ -109,7 +111,7 @@
           {#if error}<button type="button" class="btn" disabled={saving} onclick={load}>Load saved version</button>{/if}
         </div>
       {:else}
-        {#if document.content}<Markdown md={document.content} />{:else}<p class="hint">Nothing yet.</p>{/if}
+        {#if html}<div class="md-body" dir="auto">{@html html}</div>{:else}<p class="hint">Nothing yet.</p>{/if}
         <div class="actions">
           {#if editable}<button type="button" class="btn" data-edit-for={`doc-${kind}`} aria-label={`Edit ${label.toLowerCase()}`} onclick={() => (editing = true)}>Edit</button>{/if}
         </div>

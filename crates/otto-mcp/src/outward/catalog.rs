@@ -239,6 +239,7 @@ pub const DANGEROUS: &[&str] = &[
     // Delegation: opening a worker session and driving one session by id are
     // the same capability as broadcast (they type into a running agent).
     "open_session",
+    "close_session",
     "send_message",
     // Self-improvement (writes — apply/reject/rollback code & skill edits, run a pass)
     "run_self_improvement",
@@ -309,6 +310,7 @@ pub const DANGEROUS: &[&str] = &[
 /// Confluence edits, messages to agents, vault edits — `vault_delete` is a soft
 /// trash move) stay auto-approvable by category.
 pub const IRREVERSIBLE: &[&str] = &[
+    "close_session",
     "merge_pr",
     "k8s_action",
     "k8s_pod_http",
@@ -334,6 +336,7 @@ pub const IRREVERSIBLE: &[&str] = &[
 /// `api_upsert_request` is not irreversible but rides the same path: a saved
 /// request is what `api_execute` later sends, credentials included.
 pub const NATIVE_SESSION_WRITERS: &[&str] = &[
+    "close_session",
     "k8s_action",
     "k8s_pod_http",
     "aws_sqs_send",
@@ -985,13 +988,17 @@ pub fn otto_tool_specs() -> Vec<Value> {
             "inputSchema":{"type":"object","required":["workspace_id","text"],"properties":{
                 "workspace_id":{"type":"string"},"text":{"type":"string"}}}}),
         json!({"name":"otto.open_session","mutating":true,"category":"Sessions",
-            "description":"Open a new agent session (claude/codex) in a workspace and queue an opening prompt once its TUI is up; returns the session (poll otto.wait_session for status). For a lead delegating work to visible, resumable worker sessions. DANGEROUS: spawns an agent — approval-gated.",
+            "description":"Open a Claude or Codex worker and queue its optional prompt. Approval required.",
             "inputSchema":{"type":"object","required":["workspace_id","provider"],"properties":{
                 "workspace_id":{"type":"string"},"provider":{"type":"string","description":"claude | codex"},
                 "title":{"type":"string"},"cwd":{"type":"string"},"model":{"type":"string","description":"optional; provider default when omitted"},
                 "prompt":{"type":"string","description":"submitted as the first user message"}}}}),
+        json!({"name":"otto.close_session","mutating":true,"category":"Sessions",
+            "description":"Archive a terminal session, or permanently delete it. Approval required.",
+            "inputSchema":{"type":"object","required":["session_id"],"properties":{
+                "session_id":{"type":"string"},"mode":{"type":"string","enum":["archive","delete"],"default":"archive"}}}}),
         json!({"name":"otto.send_message","mutating":true,"category":"Sessions",
-            "description":"Send one text message to ONE live agent session by id, as if typed + Enter. DANGEROUS: drives a running agent — approval-gated.",
+            "description":"Submit one message to a live agent session by id. Approval required.",
             "inputSchema":{"type":"object","required":["session_id","text"],"properties":{
                 "session_id":{"type":"string"},"text":{"type":"string"}}}}),
         json!({"name":"otto.wait_session","mutating":false,"category":"Sessions",
@@ -2395,6 +2402,14 @@ pub fn dangerous_detail(tool: &str, args: &Value) -> String {
             args.get("provider").and_then(Value::as_str).unwrap_or("?"),
             args.get("workspace_id").and_then(Value::as_str).unwrap_or("?")
         ),
+        "close_session" => {
+            let action = if args.get("mode").and_then(Value::as_str) == Some("delete") {
+                "Permanently delete"
+            } else {
+                "Stop and archive"
+            };
+            format!("{action} session '{}'", args.get("session_id").and_then(Value::as_str).unwrap_or("?"))
+        }
         "send_message" => {
             let text = preview(args.get("text").and_then(Value::as_str).unwrap_or(""), 120);
             format!(

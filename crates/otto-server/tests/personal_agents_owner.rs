@@ -237,7 +237,7 @@ async fn another_editor_cannot_change_goals_rules_or_memory_items() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn another_editor_may_still_toggle_and_resave_unchanged() {
+async fn another_editor_cannot_enable_proactive_work_but_may_resave_unchanged() {
     let d = boot().await;
     let id = d.agent(Some("alice")).await;
     let path = format!("/personal-agents/{id}/autonomy");
@@ -249,21 +249,21 @@ async fn another_editor_may_still_toggle_and_resave_unchanged() {
             json!({"proactive": {"enabled": true, "runs_per_day": 2, "max_minutes": 5}, "primary": true}),
         )
         .await;
-    assert_eq!(st, 200, "toggles: {body}");
-    // A full-form save: same goal text (now disabled), same rule.
+    assert_eq!(st, 403, "proactive and primary changes: {body}");
+    // A full-form save: same goal and rule.
     let (st, body) = d
         .send(
             "PUT",
             &d.bob,
             &path,
-            json!({"goals": [{"id": "g1", "text": "Watch CI", "enabled": false}],
+            json!({"goals": [{"id": "g1", "text": "Watch CI", "enabled": true}],
                    "rules": [{"id": "r1", "text": "ask before any kubectl action"}]}),
         )
         .await;
     assert_eq!(st, 200, "unchanged full form: {body}");
     let after = d.autonomy(&id).await;
-    assert!(after.proactive.enabled && after.primary);
-    assert!(!after.goals[0].enabled);
+    assert!(!after.proactive.enabled && !after.primary);
+    assert!(after.goals[0].enabled);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -680,22 +680,45 @@ async fn personality_and_instruction_proposals() {
         .await;
     assert_eq!(st, 200);
     assert_eq!(prop["proposal"]["to"], "Always answer in bullets.");
+    let original_proposal = prop["proposal"]["id"].as_str().unwrap();
     // Another Editor cannot apply it (instructions are the owner's).
     let (st, _) = d
         .send(
             "POST",
             &d.bob,
             &format!("/personal-agents/{me}/instructions-proposal/apply"),
-            json!({}),
+            json!({"proposal_id": original_proposal}),
         )
         .await;
     assert_eq!(st, 403);
+    let (st, _) = d
+        .send("POST", &d.alice, "/personal-agents/self/instructions",
+            json!({"session_id": "thr-me", "instructions": "A different proposal.", "reason": "replacement"}))
+        .await;
+    assert_eq!(st, 200);
     let (st, _) = d
         .send(
             "POST",
             &d.alice,
             &format!("/personal-agents/{me}/instructions-proposal/apply"),
-            json!({"text": "Always answer in short bullets."}),
+            json!({"proposal_id": original_proposal}),
+        )
+        .await;
+    assert_eq!(st, 409, "a replaced proposal cannot be applied");
+    let (_, newest) = d
+        .send(
+            "GET",
+            &d.alice,
+            &format!("/personal-agents/{me}/instructions-proposal"),
+            json!(null),
+        )
+        .await;
+    let (st, _) = d
+        .send(
+            "POST",
+            &d.alice,
+            &format!("/personal-agents/{me}/instructions-proposal/apply"),
+            json!({"proposal_id": newest["proposal"]["id"], "text": "Always answer in short bullets."}),
         )
         .await;
     assert_eq!(st, 200);

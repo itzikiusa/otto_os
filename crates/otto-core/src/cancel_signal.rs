@@ -107,6 +107,12 @@ pub fn supervisor_may_launch(cancel: &CancelSignal) -> bool {
 #[derive(Clone, Default)]
 pub struct InFlightSet(Arc<Mutex<HashSet<String>>>);
 
+/// Personal-agent routines, delegated work and chat turns share a persona folder.
+pub fn personal_agent_work() -> &'static InFlightSet {
+    static WORK: std::sync::OnceLock<InFlightSet> = std::sync::OnceLock::new();
+    WORK.get_or_init(InFlightSet::default)
+}
+
 impl InFlightSet {
     /// Claim `task_id`; `None` when a run of it is already in flight. The
     /// claim is released when the returned guard drops — including on panic,
@@ -117,6 +123,23 @@ impl InFlightSet {
             set: self.clone(),
             id: task_id.to_string(),
         })
+    }
+
+    pub async fn wait_to_claim(
+        &self,
+        id: &str,
+        timeout: std::time::Duration,
+    ) -> Option<InFlightGuard> {
+        tokio::time::timeout(timeout, async {
+            loop {
+                if let Some(guard) = self.claim(id) {
+                    return guard;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .ok()
     }
 }
 

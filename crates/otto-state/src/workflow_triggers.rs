@@ -191,15 +191,23 @@ impl TriggersRepo {
         new: NewWorkflowTrigger,
         actor: Option<&Id>,
     ) -> Result<WorkflowTrigger> {
+        Self::create_in(&self.pool, new, actor).await
+    }
+
+    pub(crate) async fn create_in<'e>(
+        executor: impl sqlx::SqliteExecutor<'e>,
+        new: NewWorkflowTrigger,
+        actor: Option<&Id>,
+    ) -> Result<WorkflowTrigger> {
         let id = new_id();
         let spec_json = serde_json::to_string(&new.spec)
             .map_err(|e| Error::Internal(format!("spec serialize: {e}")))?;
         let now = Utc::now().to_rfc3339();
-        sqlx::query(
+        let row = sqlx::query(
             "INSERT INTO workflow_triggers
                  (id, workflow_id, kind, spec_json, enabled, created_at, armed_at,
                   updated_by, updated_by_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? IS NULL THEN NULL ELSE ? END)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? IS NULL THEN NULL ELSE ? END) RETURNING *",
         )
         .bind(&id)
         .bind(&new.workflow_id)
@@ -211,11 +219,11 @@ impl TriggersRepo {
         .bind(actor)
         .bind(actor)
         .bind(fmt(Utc::now()))
-        .execute(&self.pool)
+        .fetch_one(executor)
         .await
         .map_err(dberr("create trigger"))?;
 
-        self.get(&id).await
+        row_to_trigger(&row)
     }
 
     /// Update the spec and/or enabled flag of a trigger.

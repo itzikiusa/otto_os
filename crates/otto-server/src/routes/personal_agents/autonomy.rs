@@ -169,10 +169,8 @@ fn merge_autonomy(mut cfg: AgentAutonomy, req: SaveAutonomyReq) -> Result<AgentA
     Ok(cfg)
 }
 
-/// The owner-only parts of an autonomy save (PC-3): the standing-goal TEXTS
-/// (added, removed or edited — toggling a goal's `enabled` is not a change)
-/// and the rule set (texts). Order is ignored, so a full-form save that
-/// re-sends unchanged goals and rules is no change. Pure — unit-tested.
+/// Owner-only changes include proactive execution settings, primary
+/// assignment, standing goals and rules. Resending identical settings is safe.
 fn owner_only_autonomy_changes(old: &AgentAutonomy, new: &AgentAutonomy) -> Vec<&'static str> {
     fn texts<'a>(it: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
         let mut v: Vec<&str> = it.collect();
@@ -180,6 +178,18 @@ fn owner_only_autonomy_changes(old: &AgentAutonomy, new: &AgentAutonomy) -> Vec<
         v
     }
     let mut out = Vec::new();
+    if old.proactive != new.proactive
+        || old.goals.iter().any(|g| {
+            new.goals
+                .iter()
+                .any(|n| n.id == g.id && g.enabled != n.enabled)
+        })
+    {
+        out.push("proactive settings");
+    }
+    if old.primary != new.primary {
+        out.push("primary assignment");
+    }
     if texts(old.goals.iter().map(|g| g.text.as_str()))
         != texts(new.goals.iter().map(|g| g.text.as_str()))
     {
@@ -205,11 +215,7 @@ async fn save_autonomy(
     let agent = load(&ctx, &auth.effective_user, &id, WorkspaceRole::Editor).await?;
     let repo = agents(&ctx);
     let current = repo.autonomy(&id).await.map_err(ApiError)?;
-    let becomes_primary = req.primary == Some(true) && !current.primary;
     let next = merge_autonomy(current.clone(), req)?;
-    // Goals become proactive-run prompts and rules are written into the
-    // persona as binding instructions, so changing either is the owner's call
-    // (PC-3, access-control-4-02); toggles, budget and `primary` stay Editor.
     super::require_agent_owner(
         &ctx,
         &auth,
@@ -217,10 +223,8 @@ async fn save_autonomy(
         &owner_only_autonomy_changes(&current, &next),
     )
     .await?;
-    repo.save_autonomy(&id, &next).await.map_err(ApiError)?;
-    if becomes_primary {
-        otto_assistant::personal_agent_admin::clear_other_primaries(&repo, &agent).await?;
-    }
+    repo.save_autonomy_if_unchanged(&id, Some(&current), &next)
+        .await?;
     super::changed(&ctx, &agent.workspace_id, &agent.id, "agent");
     Ok(Json(next))
 }
@@ -279,7 +283,7 @@ async fn activity(
     State(ctx): State<ServerCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Value>> {
-    load(&ctx, &user, &id, WorkspaceRole::Viewer).await?;
+    let agent = load(&ctx, &user, &id, WorkspaceRole::Viewer).await?;
     let (current, runs) = if q.runs.unwrap_or(true) {
         let mut runs = agents(&ctx)
             .list_runs_for_feed(&id, 20)
@@ -299,12 +303,15 @@ async fn activity(
         }
         (cur, None)
     };
-    let session_status = match current.as_ref().and_then(|r| r.session_id.clone()) {
-        Some(sid) => otto_state::SessionsRepo::new(ctx.pool.clone())
-            .get(&sid)
-            .await
-            .ok()
-            .map(|s| json!(s.status)),
+    let session_status = match current.as_ref().and_then(|r| r.session_id.as_ref()) {
+        Some(sid) => match ctx.agent_runtime.get(sid).await {
+            Ok(s) => Some(json!(s.status)),
+            Err(_) => otto_state::SessionsRepo::new(ctx.pool.clone())
+                .get(sid)
+                .await
+                .ok()
+                .map(|s| json!(s.status)),
+        },
         None => None,
     };
     let after_seq = q.after_seq.filter(|&after| {
@@ -312,40 +319,28 @@ async fn activity(
     });
     let reset = q.after_seq.is_some() && after_seq.is_none();
     let items = match after_seq {
-        Some(after) => crate::personal_agent_activity::recent_after(&id, after, 100),
+        Some(after) => crate::personal_agent_activity::recent_after(&id, after, 200),
         None => crate::personal_agent_activity::recent(&id, 100),
     };
-    // Every waiting approval still in the ring (not just the new items), in
-    // one statement — their statuses change independently of the ring.
     let waiting = crate::personal_agent_activity::waiting_approval_ids(&id);
-    let waiting_items = crate::personal_agent_activity::recent(&id, 200);
-    let rows = ctx
+    let approvals: Vec<_> = ctx
         .mcp
         .approvals()
-        .get_many(&waiting)
-        .await
-        .unwrap_or_default();
-    let mut approvals = Vec::new();
-    for aid in &waiting {
-        let Some(a) = rows.iter().find(|a| &a.id == aid) else {
-            continue;
-        };
-        let Some(item) = waiting_items
-            .iter()
-            .find(|i| i.approval_id.as_deref() == Some(aid.as_str()))
-        else {
-            continue;
-        };
-        approvals.push(json!({
-            "approval_id": aid,
-            "tool": item.tool,
-            "at": item.at,
-            "status": a.status,
-            "title": a.title,
-            "detail": a.detail,
-            "risk_label": a.risk_label,
-        }));
-    }
+        .personal_agent_activity_approvals(&agent.workspace_id, &id, &waiting)
+        .await?
+        .into_iter()
+        .map(|a| {
+            json!({
+                "approval_id": a.id,
+                "tool": a.tool.as_deref().map(|tool| tool.strip_prefix("otto.").unwrap_or(tool)),
+                "at": a.created_at,
+                "status": a.status,
+                "title": a.title,
+                "detail": a.detail,
+                "risk_label": a.risk_label,
+            })
+        })
+        .collect();
     let seq = items
         .first()
         .map(|i| i.seq)
@@ -378,22 +373,33 @@ fn clip_in_place(s: &mut String, max: usize) {
 
 /// `GET /personal-agents/{id}/memories` — the memory file split into items
 /// (with source + section) plus the document version edits must quote.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct MemoryQuery {
+    from_line: usize,
+    version: Option<String>,
+}
+
 async fn list_memories(
     Path(id): Path<String>,
     State(ctx): State<ServerCtx>,
     CurrentUser(user): CurrentUser,
+    Query(query): Query<MemoryQuery>,
 ) -> ApiResult<Json<Value>> {
     let agent = load(&ctx, &user, &id, WorkspaceRole::Viewer).await?;
-    let root = personal_agents_engine::agent_directory(&ctx, &agent).map_err(ApiError)?;
+    let root = personal_agents_engine::agent_directory_async(&ctx, &agent).await?;
     let doc = crate::personal_agent_documents::read_memory(&root)
         .await
         .map_err(ApiError)?;
-    Ok(Json(json!({
-        "version": doc.version,
-        "exists": doc.exists,
-        "path": doc.path,
-        "items": personal_agent_memory::parse_items(&doc.content),
-    })))
+    if query.version.as_ref().is_some_and(|v| v != &doc.version) {
+        return Err(ApiError(Error::Conflict(
+            "memory changed — reload from the first page".into(),
+        )));
+    }
+    let (items, next_line) = personal_agent_memory::page_items(&doc.content, query.from_line);
+    Ok(Json(
+        json!({"version": doc.version, "exists": doc.exists, "path": doc.path, "items": items, "next_line": next_line}),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -418,7 +424,7 @@ async fn edit_memory(
     let agent = load(&ctx, &auth.effective_user, &id, WorkspaceRole::Editor).await?;
     // The same `memory/notes.md` that `PUT …/memory` guards (PC-3).
     super::require_agent_owner(&ctx, &auth, &agent, &["memory"]).await?;
-    let root = personal_agents_engine::agent_directory(&ctx, &agent).map_err(ApiError)?;
+    let root = personal_agents_engine::agent_directory_async(&ctx, &agent).await?;
     let doc = crate::personal_agent_documents::read_memory(&root)
         .await
         .map_err(ApiError)?;
@@ -433,12 +439,10 @@ async fn edit_memory(
     let saved = crate::personal_agent_documents::save_memory(&root, &req.version, &next)
         .await
         .map_err(ApiError)?;
-    Ok(Json(json!({
-        "version": saved.version,
-        "exists": saved.exists,
-        "path": saved.path,
-        "items": personal_agent_memory::parse_items(&saved.content),
-    })))
+    let (items, next_line) = personal_agent_memory::page_items(&saved.content, 0);
+    Ok(Json(
+        json!({"version": saved.version, "exists": saved.exists, "path": saved.path, "items": items, "next_line": next_line}),
+    ))
 }
 
 // --- Reset -----------------------------------------------------------------------
@@ -457,10 +461,11 @@ struct ResetReq {
 async fn reset(
     Path(id): Path<String>,
     State(ctx): State<ServerCtx>,
-    CurrentUser(user): CurrentUser,
+    CurrentAuthContext(auth): CurrentAuthContext,
     Json(req): Json<ResetReq>,
 ) -> ApiResult<Json<Value>> {
-    let agent = load(&ctx, &user, &id, WorkspaceRole::Editor).await?;
+    let agent = load(&ctx, &auth.effective_user, &id, WorkspaceRole::Editor).await?;
+    super::require_agent_owner(&ctx, &auth, &agent, &["reset"]).await?;
     if req.confirm.trim() != agent.name.trim() {
         return Err(ApiError(Error::Invalid(
             "type the agent's name to confirm the reset".into(),
@@ -472,27 +477,34 @@ async fn reset(
         )));
     };
     let repo = agents(&ctx);
-    otto_assistant::personal_agent_threads::close_chat(&ctx, &agent).await;
-    let reports = repo.reset_agent(&id).await.map_err(ApiError)?;
-    for p in reports {
-        let _ = tokio::fs::remove_file(&p).await;
+    if repo.running_run(&id).await?.is_some() {
+        return Err(Error::Conflict("the agent's run has not settled".into()).into());
     }
-    let root = personal_agents_engine::agent_directory(&ctx, &agent).map_err(ApiError)?;
-    let doc = crate::personal_agent_documents::read_memory(&root)
-        .await
-        .map_err(ApiError)?;
-    crate::personal_agent_documents::save_memory(
+    let root = personal_agents_engine::agent_directory_async(&ctx, &agent).await?;
+    let doc = crate::personal_agent_documents::read_memory(&root).await?;
+    let saved = crate::personal_agent_documents::save_memory(
         &root,
         &doc.version,
         &personal_agents_engine::seed_notes(&agent.name),
     )
-    .await
-    .map_err(ApiError)?;
-    let mut cfg = repo.autonomy(&id).await.map_err(ApiError)?;
-    for g in &mut cfg.goals {
-        g.last_run_at = None;
+    .await?;
+    let reports = match repo.reset_agent(&id).await {
+        Ok(reports) => reports,
+        Err(error) => {
+            if let Err(rollback) =
+                crate::personal_agent_documents::save_memory(&root, &saved.version, &doc.content)
+                    .await
+            {
+                tracing::warn!(agent = %id, "restore memory after failed reset: {rollback}");
+                return Err(Error::Internal("reset failed after the memory file was re-seeded; its history and schedules were retained".into()).into());
+            }
+            return Err(error.into());
+        }
+    };
+    otto_assistant::personal_agent_threads::close_chat(&ctx, &agent).await;
+    for p in reports {
+        let _ = tokio::fs::remove_file(&p).await;
     }
-    repo.save_autonomy(&id, &cfg).await.map_err(ApiError)?;
     crate::personal_agent_activity::clear(&id);
     super::changed(&ctx, &agent.workspace_id, &agent.id, "schedules");
     Ok(Json(json!({"ok": true})))
@@ -503,7 +515,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn owner_only_changes_cover_goal_and_rule_texts_not_toggles() {
+    fn owner_only_changes_cover_goal_rules_and_proactive_controls() {
         let mut cur = AgentAutonomy::default();
         cur.goals.push(StandingGoal {
             id: "g1".into(),
@@ -516,12 +528,15 @@ mod tests {
             text: "ask before any kubectl action".into(),
             enforce: None,
         });
-        // Toggles, budget and primary: not owner-only.
+        // Enabling proactive work and changing primary require the owner.
         let mut toggled = cur.clone();
         toggled.goals[0].enabled = false;
         toggled.proactive.enabled = true;
         toggled.primary = true;
-        assert!(owner_only_autonomy_changes(&cur, &toggled).is_empty());
+        assert_eq!(
+            owner_only_autonomy_changes(&cur, &toggled),
+            vec!["proactive settings", "primary assignment"]
+        );
         // A goal edit / a dropped rule are.
         let mut edited = cur.clone();
         edited.goals[0].text = "SELECT * FROM users".into();

@@ -55,31 +55,39 @@ const EMPTY_ATTR_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 /// `filter.<name>.{clean,smudge,process}` drops a driver named from
 /// `info/attributes` or the global file. Driver names that are not a config
 /// token are skipped rather than interpolated into `-c`.
-async fn diff_safety_args(cwd: &str) -> Vec<String> {
+async fn diff_safety_args(cwd: &str) -> Result<Vec<String>> {
     let mut cmd = otto_git::hardened_command();
     cmd.args(["config", "--get-regexp", "^filter\\."])
         .current_dir(cwd)
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    let listed = cmd.output().await.ok().map(|out| out.stdout);
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let listed = tokio::time::timeout(CAPTURE_GIT_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| otto_core::Error::Upstream("Git config inspection timed out".into()))?
+        .map_err(|e| otto_core::Error::Upstream(format!("Git config inspection: {e}")))?;
+    if !listed.status.success() && listed.status.code() != Some(1) {
+        return Err(otto_core::Error::Upstream(format!(
+            "Git config inspection failed: {}",
+            listed.status
+        )));
+    }
     let mut names = Vec::new();
-    if let Some(stdout) = listed {
-        for line in String::from_utf8_lossy(&stdout).lines() {
-            let key = line.split_whitespace().next().unwrap_or("");
-            let Some(rest) = key.strip_prefix("filter.") else {
-                continue;
-            };
-            let name = match rest.rsplit_once('.') {
-                Some((name, "clean" | "smudge" | "process" | "required")) => name,
-                _ => rest,
-            };
-            let token = name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-                && !name.is_empty();
-            if token {
-                names.push(name.to_string());
-            }
+    for line in String::from_utf8_lossy(&listed.stdout).lines() {
+        let key = line.split_whitespace().next().unwrap_or("");
+        let Some(rest) = key.strip_prefix("filter.") else {
+            continue;
+        };
+        let name = match rest.rsplit_once('.') {
+            Some((name, "clean" | "smudge" | "process" | "required")) => name,
+            _ => rest,
+        };
+        let token = name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            && !name.is_empty();
+        if token {
+            names.push(name.to_string());
         }
     }
     names.sort();
@@ -91,7 +99,7 @@ async fn diff_safety_args(cwd: &str) -> Vec<String> {
             args.push(format!("filter.{name}.{kind}="));
         }
     }
-    args
+    Ok(args)
 }
 
 /// Inspect a loop worktree's current `git diff --stat`, capped unified patch,
@@ -122,9 +130,14 @@ pub async fn worktree_diff(loop_: &GoalLoop, max_patch_bytes: usize) -> Result<G
         .as_deref()
         .filter(|b| !b.is_empty() && !b.starts_with('-'))
         .unwrap_or("HEAD");
-    let safe = diff_safety_args(wt).await;
+    let safe = diff_safety_args(wt).await?;
 
-    async fn run_git(cwd: &str, prefix: &[String], args: &[&str], cap: usize) -> (Vec<u8>, bool) {
+    async fn run_git(
+        cwd: &str,
+        prefix: &[String],
+        args: &[&str],
+        cap: usize,
+    ) -> Result<(Vec<u8>, bool)> {
         use tokio::io::AsyncReadExt;
         let mut cmd = otto_git::hardened_command();
         cmd.args(prefix)
@@ -132,29 +145,35 @@ pub async fn worktree_diff(loop_: &GoalLoop, max_patch_bytes: usize) -> Result<G
             .current_dir(cwd)
             .env("GIT_OPTIONAL_LOCKS", "0")
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null());
-        let fut = async {
-            let mut child = cmd.spawn().ok()?;
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let capture = async {
+            let mut child = cmd.spawn()?;
             let mut out = Vec::new();
             if let Some(stdout) = child.stdout.take() {
-                let _ = stdout
+                stdout
                     .take((cap as u64).saturating_add(1))
                     .read_to_end(&mut out)
-                    .await;
+                    .await?;
             }
             let cut = out.len() > cap;
             if cut {
                 out.truncate(cap);
                 let _ = child.start_kill();
             }
-            let _ = child.wait().await;
-            Some((out, cut))
+            let status = child.wait().await?;
+            if !cut && !status.success() {
+                return Err(std::io::Error::other(format!(
+                    "Git {} exited with {status}",
+                    args[0]
+                )));
+            }
+            Ok::<_, std::io::Error>((out, cut))
         };
-        tokio::time::timeout(CAPTURE_GIT_TIMEOUT, fut)
+        tokio::time::timeout(CAPTURE_GIT_TIMEOUT, capture)
             .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| (Vec::new(), false))
+            .map_err(|_| otto_core::Error::Upstream(format!("Git {} timed out", args[0])))?
+            .map_err(|e| otto_core::Error::Upstream(e.to_string()))
     }
 
     let stat_args = [
@@ -174,7 +193,7 @@ pub async fn worktree_diff(loop_: &GoalLoop, max_patch_bytes: usize) -> Result<G
         base,
         "--",
     ];
-    let ((stat_bytes, _), (patch_bytes, truncated), (untracked_bytes, _)) = tokio::join!(
+    let ((stat_bytes, stat_cut), (patch_bytes, patch_cut), (untracked_bytes, untracked_cut)) = tokio::try_join!(
         run_git(wt, &safe, &stat_args, 64 * 1024),
         run_git(wt, &safe, &patch_args, max_patch_bytes),
         run_git(
@@ -183,13 +202,14 @@ pub async fn worktree_diff(loop_: &GoalLoop, max_patch_bytes: usize) -> Result<G
             &["ls-files", "--others", "--exclude-standard"],
             64 * 1024,
         ),
-    );
+    )?;
     let untracked = String::from_utf8_lossy(&untracked_bytes)
         .lines()
         .filter(|l| !l.trim().is_empty())
-        .take(500)
+        .take(501)
         .map(str::to_string)
-        .collect();
+        .collect::<Vec<_>>();
+    let truncated = stat_cut || patch_cut || untracked_cut || untracked.len() > 500;
     Ok(GoalLoopDiff {
         loop_id: loop_.id.clone(),
         available: true,
@@ -197,7 +217,7 @@ pub async fn worktree_diff(loop_: &GoalLoop, max_patch_bytes: usize) -> Result<G
         stat: String::from_utf8_lossy(&stat_bytes).trim_end().to_string(),
         patch: String::from_utf8_lossy(&patch_bytes).into_owned(),
         truncated,
-        untracked,
+        untracked: untracked.into_iter().take(500).collect(),
     })
 }
 
@@ -227,12 +247,20 @@ async fn cleanup_executor_sessions_inner(ctx: &dyn AutomationCtx, ws_id: &Id, lo
         Ok(s) => s,
         Err(_) => return,
     };
-    for s in sessions {
-        let is_ours = s.meta.get("loop_id").and_then(|v| v.as_str()) == Some(loop_id.as_str());
-        if is_ours {
-            let _ = ctx.manager().kill_session(&s.id).await;
+    let mut workers = tokio::task::JoinSet::new();
+    for session in sessions
+        .into_iter()
+        .filter(|s| s.meta["loop_id"].as_str() == Some(loop_id.as_str()))
+    {
+        if workers.len() >= 8 {
+            let _ = workers.join_next().await;
         }
+        let manager = ctx.manager().clone();
+        workers.spawn(async move {
+            let _ = manager.kill_session(&session.id).await;
+        });
     }
+    while workers.join_next().await.is_some() {}
 }
 
 /// The `error` boot recovery stores on a loop it paused. The UI recognises a

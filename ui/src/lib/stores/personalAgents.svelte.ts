@@ -40,6 +40,10 @@ export type AgentPresence = 'needs_you' | 'working' | 'idle';
 /** Room messages per request / kept in memory on live appends. */
 const ROOM_PAGE = 200;
 const ROOM_KEEP = 500;
+/** Most messages held for a room the reader paged back into ("Show earlier").
+ *  Past it the window stops following the live tail instead of trimming the
+ *  history under the reader (see `detachedByRoom`). */
+const ROOM_WINDOW = 1000;
 
 class PersonalAgentsStore {
   agents: PersonalAgent[] = $state([]);
@@ -83,6 +87,11 @@ class PersonalAgentsStore {
   olderLoading: Record<string, boolean> = $state({});
   messagesLoading: Record<string, boolean> = $state({});
   messagesError: Record<string, string> = $state({});
+  /** room_id → the held window no longer reaches the live tail (the reader
+   *  paged back past ROOM_WINDOW): live messages wait; "Show latest" re-reads. */
+  detachedByRoom: Record<string, boolean> = $state({});
+  /** Rooms whose reader loaded older history: live appends stop trimming. */
+  private pagedBack = new Set<string>();
   private messageRequests = new Map<string, number>();
   private scheduleRequests = new Map<string, number>();
   private runRequests = new Map<string, number>();
@@ -100,9 +109,22 @@ class PersonalAgentsStore {
     return this.agents.find((a) => a.id === id);
   }
 
-  /** The workspace's main agent (autonomy `primary`), once autonomy loaded. */
+  /** The first agent flagged main (any owner). Prefer {@link primaryOf}: the
+   *  daemon keeps one main agent per (workspace, owner). */
   get primary(): PersonalAgent | null {
-    return this.agents.find((a) => this.autonomyById[a.id]?.primary) ?? null;
+    return this.primaryOf(undefined);
+  }
+
+  /** `me`'s main agent — the daemon scopes `primary` per (workspace, owner),
+   *  so another member's main agent must not become this user's default.
+   *  Ownerless (seeded) agents and an unknown `me` count as the user's own. */
+  primaryOf(me: string | null | undefined): PersonalAgent | null {
+    return this.agents.find((a) => this.isMain(a.id, me)) ?? null;
+  }
+
+  isMain(agentId: string, me: string | null | undefined): boolean {
+    const owner = this.agent(agentId)?.created_by;
+    return !!this.autonomyById[agentId]?.primary && (!me || !owner || owner === me);
   }
 
   /** Every thread that runs as `agentId`, newest activity first. */
@@ -135,6 +157,9 @@ class PersonalAgentsStore {
   }
 
   private adopting = new Set<string>();
+  /** Sessions already fetched and found not to be agent threads (bounded):
+   *  ordinary Threads traffic must not re-fetch them on every event burst. */
+  private notAgentThreads = new Set<string>();
 
   /** A runtime event (`agent_runtime_event`, routed by the mounted page):
    *  keep a known agent thread's status live; fetch a new one once (a run /
@@ -142,12 +167,15 @@ class PersonalAgentsStore {
   applyThreadEvent(ev: RuntimeEvent): void {
     const i = this.threads.findIndex((t) => t.id === ev.session_id);
     if (i < 0) {
-      if (this.adopting.has(ev.session_id)) return;
+      if (this.adopting.has(ev.session_id) || this.notAgentThreads.has(ev.session_id)) return;
       this.adopting.add(ev.session_id);
       void personalAgentsApi
         .thread(ev.session_id)
         .then((r) => {
-          if (personalAgentOf(r.meta) && !this.threads.some((t) => t.id === r.id)) this.threads = [...this.threads, r];
+          if (!personalAgentOf(r.meta)) {
+            if (this.notAgentThreads.size >= 1000) this.notAgentThreads.clear();
+            this.notAgentThreads.add(r.id);
+          } else if (!this.threads.some((t) => t.id === r.id)) this.threads = [...this.threads, r];
         })
         .catch(() => {})
         .finally(() => this.adopting.delete(ev.session_id));
@@ -229,12 +257,24 @@ class PersonalAgentsStore {
     }
     if (!current()) return;
     // Schedules feed the rail's next-run + Routines; autonomy marks the
-    // main agent. Both best-effort.
-    await mapLimit(this.agents, 2, async (a) => {
+    // main agent. Both best-effort, and fetched only for agents not cached
+    // (or marked stale): live events keep cached ones current, so a revisit
+    // costs one list GET instead of 1 + 2N.
+    const stale = this.staleDetails;
+    const need = this.agents.filter((a) => stale.has(a.id) || !(a.id in this.schedulesByAgent) || !(a.id in this.autonomyById));
+    await mapLimit(need, 2, async (a) => {
       if (!current()) return;
-      await Promise.all([this.loadSchedules(a.id), this.loadAutonomy(a.id)]);
+      const all = stale.delete(a.id);
+      await Promise.all([
+        all || !(a.id in this.schedulesByAgent) ? this.loadSchedules(a.id) : null,
+        all || !(a.id in this.autonomyById) ? this.loadAutonomy(a.id) : null,
+      ]);
     });
   }
+
+  /** Agents whose cached schedules / autonomy may have moved while no page
+   *  watched (or events were missed): the next {@link loadAgents} refetches. */
+  private staleDetails = new Set<string>();
 
   async loadSchedules(agentId: string): Promise<void> {
     const request = (this.scheduleRequests.get(agentId) ?? 0) + 1;
@@ -361,12 +401,17 @@ class PersonalAgentsStore {
 
   async addMember(roomId: string, agentId: string): Promise<void> {
     await personalAgentsApi.addMember(roomId, agentId);
-    if (this.wsId) await this.loadRooms(this.wsId);
+    this.setMembers(roomId, (m) => (m.includes(agentId) ? m : [...m, agentId]));
   }
 
   async removeMember(roomId: string, agentId: string): Promise<void> {
     await personalAgentsApi.removeMember(roomId, agentId);
-    if (this.wsId) await this.loadRooms(this.wsId);
+    this.setMembers(roomId, (m) => m.filter((x) => x !== agentId));
+  }
+
+  /** Apply a membership delta locally (no full channel-list reload). */
+  private setMembers(roomId: string, next: (members: string[]) => string[]): void {
+    this.rooms = this.rooms.map((r) => (r.room.id === roomId ? { ...r, members: next(r.members) } : r));
   }
 
   /** Fetch messages after the cached cursor and append. A room with nothing
@@ -386,6 +431,8 @@ class PersonalAgentsStore {
         const tail = await personalAgentsApi.messagesBefore(roomId, undefined, PAGE);
         if (this.messageRequests.get(roomId) !== request) return;
         this.tailReload.delete(roomId);
+        this.pagedBack.delete(roomId);
+        this.detachedByRoom[roomId] = false;
         this.messagesByRoom = { ...this.messagesByRoom, [roomId]: tail };
         this.olderByRoom[roomId] = tail.length >= PAGE;
         return;
@@ -420,7 +467,16 @@ class PersonalAgentsStore {
       const cur = this.messagesByRoom[roomId] ?? [];
       // A reset/delete in between: don't resurrect the room.
       if (cur.length === 0 || cur[0].id !== have[0].id) return;
-      this.messagesByRoom = { ...this.messagesByRoom, [roomId]: page.concat(cur) };
+      let next = page.concat(cur);
+      this.pagedBack.add(roomId);
+      // Bounded: drop the NEWEST beyond the window (never what is being read);
+      // the feed then stops following the tail until "Show latest".
+      if (next.length > ROOM_WINDOW) {
+        next = next.slice(0, ROOM_WINDOW);
+        this.detachedByRoom[roomId] = true;
+        this.tailReload.add(roomId);
+      }
+      this.messagesByRoom = { ...this.messagesByRoom, [roomId]: next };
       this.olderByRoom[roomId] = page.length >= ROOM_PAGE;
     } catch (e) {
       this.messagesError[roomId] = loadErrorText(e);
@@ -440,18 +496,26 @@ class PersonalAgentsStore {
 
   /** Append one live message to a held feed (dedup by id, capped at
    *  ROOM_KEEP). A room with a fetch in flight or a suspected hole re-reads
-   *  instead, so a live append never lands past a gap. */
+   *  instead, so a live append never lands past a gap. A reader who paged
+   *  back keeps their history: no front trim; past ROOM_WINDOW the window
+   *  detaches from the tail instead. */
   private appendMessage(msg: AgentRoomMessage): void {
     const roomId = msg.room_id;
     const have = this.messagesByRoom[roomId];
-    if (!have) return;
+    if (!have || this.detachedByRoom[roomId]) return;
     if (this.messagesLoading[roomId] || this.tailReload.has(roomId)) {
       void this.loadMessages(roomId);
       return;
     }
     if (have.some((m) => m.id === msg.id)) return;
     let next = have.concat(msg);
-    if (next.length > ROOM_KEEP) {
+    if (this.pagedBack.has(roomId)) {
+      if (next.length > ROOM_WINDOW) {
+        this.detachedByRoom[roomId] = true;
+        this.tailReload.add(roomId);
+        return;
+      }
+    } else if (next.length > ROOM_KEEP) {
       next = next.slice(next.length - ROOM_KEEP);
       this.olderByRoom[roomId] = true;
     }
@@ -483,7 +547,11 @@ class PersonalAgentsStore {
     if (this.wsId && ev.workspace_id !== this.wsId) return;
     // Presence is a flag per agent — cheap, kept even with no page mounted.
     this.runningByAgent = { ...this.runningByAgent, [ev.agent_id]: ev.status === 'running' };
-    if (this.viewers === 0) return;
+    if (this.viewers === 0) {
+      // Its next-run moved: the next list load refetches this agent.
+      if (ev.agent_id in this.schedulesByAgent) this.staleDetails.add(ev.agent_id);
+      return;
+    }
     if (ev.agent_id in this.runsByAgent) void this.loadRuns(ev.agent_id);
     if (ev.agent_id in this.schedulesByAgent) void this.loadSchedules(ev.agent_id);
   }
@@ -514,19 +582,31 @@ class PersonalAgentsStore {
       }
       return;
     }
-    // "agent": a create, edit or autonomy save.
+    // "agent": a create, edit or autonomy save — refetch THAT agent only.
     void personalAgentsApi
       .get(id)
-      .then((a) => {
+      .then(async (a) => {
         if (a.workspace_id !== this.wsId) return;
         const known = this.agents.some((x) => x.id === id);
         this.agents = known ? this.agents.map((x) => (x.id === id ? a : x)) : [...this.agents, a];
         if (!known) void this.loadSchedules(id);
+        await this.loadAutonomy(id);
+        if (this.autonomyById[id]?.primary) this.clearOtherPrimaries(a);
       })
       .catch(() => {});
-    // Becoming the main agent clears every other agent's flag.
-    for (const a of this.agents) void this.loadAutonomy(a.id);
-    if (!this.agents.some((a) => a.id === id)) void this.loadAutonomy(id);
+  }
+
+  /** Becoming the main agent cleared the flag on the owner's other agents
+   *  server-side (per workspace + owner): mirror it locally, no refetch. */
+  clearOtherPrimaries(main: Pick<PersonalAgent, 'id' | 'created_by'>): void {
+    const owner = main.created_by ?? null;
+    let next: Record<string, PersonalAgentAutonomy> | null = null;
+    for (const [k, v] of Object.entries(this.autonomyById)) {
+      if (k === main.id || !v.primary || (this.agent(k)?.created_by ?? null) !== owner) continue;
+      next ??= { ...this.autonomyById };
+      next[k] = { ...v, primary: false };
+    }
+    if (next) this.autonomyById = next;
   }
 
   /** Mounted Rooms views. Room events touch message feeds only while one is. */
@@ -563,6 +643,10 @@ class PersonalAgentsStore {
   /** Events were missed (WS reconnect / lag): held feeds may have holes. The
    *  shown room re-reads its tail now; the rest on their next open. */
   resyncRooms(): void {
+    // Agents' schedules / autonomy may have moved too: refetch them on the
+    // next list load (now, if a page shows them).
+    for (const id of Object.keys(this.schedulesByAgent)) this.staleDetails.add(id);
+    if (this.viewers > 0 && this.agentsWs) void this.loadAgents(this.agentsWs);
     for (const id of Object.keys(this.messagesByRoom)) this.tailReload.add(id);
     if (this.roomViewers > 0 && this.activeRoom && this.activeRoom in this.messagesByRoom) {
       void this.loadMessages(this.activeRoom);

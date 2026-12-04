@@ -21,19 +21,25 @@ use crate::AutomationCtx;
 /// horizontal rule, else the first ~800 characters. Always trimmed.
 pub fn extract_summary(report: &str) -> String {
     let trimmed = report.trim();
-    for sep in ["\n---", "\n***"] {
-        if let Some(idx) = trimmed.find(sep) {
-            let head = trimmed[..idx].trim();
-            if !head.is_empty() {
-                return head.to_string();
-            }
-        }
+    let end = trimmed
+        .char_indices()
+        .nth(800)
+        .map_or(trimmed.len(), |(i, _)| i);
+    let prefix = &trimmed[..end];
+    if let Some(head) = ["\n---", "\n***"]
+        .into_iter()
+        .filter_map(|sep| prefix.find(sep))
+        .min()
+        .map(|cut| prefix[..cut].trim())
+        .filter(|head| !head.is_empty())
+    {
+        return head.to_string();
     }
-    if trimmed.chars().count() <= 800 {
-        return trimmed.to_string();
+    if end == trimmed.len() {
+        trimmed.to_string()
+    } else {
+        format!("{}…", prefix.trim_end())
     }
-    let cut: String = trimmed.chars().take(800).collect();
-    format!("{}…", cut.trim_end())
 }
 
 /// The text posted alongside the report attachment.
@@ -155,7 +161,7 @@ pub async fn deliver_destination(
         "slack" | "telegram" => {
             deliver_channel(ctx, workspace_id, destination, kind, &msg, &report_bytes).await
         }
-        "email" => deliver_email(ctx, owner, destination, &msg, &report_bytes).await,
+        "email" => deliver_email(ctx, owner, destination, name, &msg, &report_bytes).await,
         "webhook" => {
             let url = destination.get("url").and_then(Value::as_str).unwrap_or("");
             match deliver_webhook_observed(url, &msg, "report.md", &report_bytes).await {
@@ -213,10 +219,13 @@ async fn deliver_channel(
             Some("channel send failed (bot token missing or API error)".into()),
         );
     };
-    if adapter.send_formatted(&chat, None, msg).await.is_err() {
+    if let Err(e) = adapter.send_formatted(&chat, None, msg).await {
         return (
             false,
-            Some("channel send failed (bot token missing or API error)".into()),
+            Some(format!(
+                "channel send failed: {}",
+                otto_core::redact::redact_text(&e.to_string()).value
+            )),
         );
     }
     if let Err(e) = adapter.upload(&chat, None, "report.md", bytes).await {
@@ -232,6 +241,7 @@ async fn deliver_email(
     ctx: &dyn AutomationCtx,
     owner: Option<&str>,
     destination: &Value,
+    name: &str,
     msg: &str,
     bytes: &[u8],
 ) -> (bool, Option<String>) {
@@ -266,8 +276,13 @@ async fn deliver_email(
         .get("subject")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .unwrap_or("Scheduled task report")
-        .to_string();
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            format!(
+                "{} report",
+                name.split_whitespace().collect::<Vec<_>>().join(" ")
+            )
+        });
     let mailer = GmailSender::new(sender.gmail_address, pw);
     match mailer
         .send_with_attachment(to, &subject, msg, "report.md", bytes)

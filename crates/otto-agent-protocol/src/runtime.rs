@@ -289,6 +289,7 @@ pub(super) struct State {
     ring: EventRing,
     pub(super) proj: Projection,
     pub(super) turn: Option<ActiveTurn>,
+    personal_chat_work: Option<otto_core::cancel_signal::InFlightGuard>,
     pub(super) proc: Option<Proc>,
     /// Streaming upserts waiting out their coalescing window (latest per id).
     pub(super) held: Vec<TurnItem>,
@@ -1002,6 +1003,7 @@ impl AgentRuntime {
                     ring: EventRing::new(self.inner.config.ring),
                     proj,
                     turn: None,
+                    personal_chat_work: None,
                     proc: None,
                     held: Vec::new(),
                     held_delta_ids: Vec::new(),
@@ -1370,6 +1372,7 @@ impl AgentRuntime {
     ) -> Result<RuntimePromptResp> {
         let mut st = live.lock();
         check_can_prompt(&st)?;
+        let work = claim_personal_chat_work(&st)?;
         let turn_id = new_id();
         let sent = delegation::for_driver(&self.inner, &st, req);
         let Some(proc) = st.proc.as_mut() else {
@@ -1385,6 +1388,9 @@ impl AgentRuntime {
             .driver
             .prompt(&turn_id, &sent)
             .map_err(|e| Error::Invalid(e.0))?;
+        if work.is_some() {
+            st.personal_chat_work = work;
+        }
         if req.fresh_context {
             self.commit_fresh(live, &mut st, &turn_id);
         }
@@ -2429,6 +2435,26 @@ fn idle_settle_deadline(st: &State, cfg: &RuntimeConfig) -> Option<Instant> {
 }
 
 /// Working: a turn (the person's or the agent's own) or background work.
+fn claim_personal_chat_work(st: &State) -> Result<Option<otto_core::cancel_signal::InFlightGuard>> {
+    if st.personal_chat_work.is_some() || !st.session.meta_flag("personal_agent_chat") {
+        return Ok(None);
+    }
+    let Some(agent_id) = st
+        .session
+        .meta
+        .as_ref()
+        .and_then(|meta| meta["personal_agent"].as_str())
+    else {
+        return Ok(None);
+    };
+    otto_core::cancel_signal::personal_agent_work()
+        .claim(agent_id)
+        .map(Some)
+        .ok_or_else(|| {
+            Error::Conflict("this personal agent is busy with another run or chat".into())
+        })
+}
+
 fn is_busy(st: &State) -> bool {
     st.turn.is_some() || !st.session.background_tasks.is_empty()
 }
@@ -2459,6 +2485,16 @@ fn current_status(st: &State) -> (ProviderSessionStatus, Option<String>) {
 fn open_agent_turn(inner: &Inner, live: &Live, st: &mut State, turn_id: String) {
     if st.turn.is_some() || st.session.status == RuntimeSessionStatus::Closed {
         return;
+    }
+    match claim_personal_chat_work(st) {
+        Ok(Some(work)) => st.personal_chat_work = Some(work),
+        Ok(None) => {}
+        Err(_) => {
+            if let Some(proc) = st.proc.as_ref() {
+                proc.interrupt_process_group();
+            }
+            return;
+        }
     }
     let now = Utc::now();
     st.proj.next_turn_ordinal += 1;
@@ -2671,6 +2707,9 @@ fn set_session_status(
     status: ProviderSessionStatus,
     last_error: Option<String>,
 ) {
+    if !is_busy(st) {
+        st.personal_chat_work = None;
+    }
     if st.session.status != RuntimeSessionStatus::Closed {
         st.session.status = match status {
             ProviderSessionStatus::Starting => RuntimeSessionStatus::Starting,

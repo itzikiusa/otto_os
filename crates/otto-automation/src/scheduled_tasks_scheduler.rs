@@ -36,13 +36,13 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use otto_core::event::Event;
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast::error::RecvError, Semaphore};
 use tracing::{debug, info, warn};
 
 use crate::cadence;
 use crate::cancel_signal::CancelSignal;
 use crate::scheduled_tasks_engine::{
-    in_flight, resume_workflow_handoff, run_task_after_supervisor,
+    in_flight, resume_workflow_handoff, run_task_after_supervisor, scheduled_parallelism,
 };
 use crate::AutomationCtx;
 
@@ -58,6 +58,7 @@ pub fn start(ctx: impl AutomationCtx) -> CancelSignal {
 
 fn start_erased(ctx: Arc<dyn AutomationCtx>) -> CancelSignal {
     let cancel = CancelSignal::new();
+    tokio::spawn(supervise_security_scans(ctx.clone(), cancel.clone()));
     tokio::spawn(supervise(ctx, cancel.clone()));
     cancel
 }
@@ -88,13 +89,32 @@ pub async fn reap_interrupted(ctx: &dyn AutomationCtx) {
     }
 }
 
+async fn supervise_security_scans(ctx: Arc<dyn AutomationCtx>, cancel: CancelSignal) {
+    while !cancel.is_cancelled() {
+        tokio::select! {
+            () = cancel.cancelled() => break,
+            result = ctx.security_scan_tick() => {
+                if let Err(e) = result {
+                    warn!("project security scheduler tick: {e}");
+                }
+            }
+        }
+        if cancel.sleep(SCAN).await {
+            break;
+        }
+    }
+}
+
 async fn supervise(ctx: Arc<dyn AutomationCtx>, cancel: CancelSignal) {
     let mut events = Some(ctx.events().subscribe());
+    let limit = scheduled_parallelism();
+    let workers = Arc::new(Semaphore::new(limit));
+    let handoffs = Arc::new(Semaphore::new(limit));
     'scan: loop {
         if cancel.is_cancelled() {
             return;
         }
-        let sleep_for = match tick(ctx.as_ref(), &cancel).await {
+        let sleep_for = match tick(ctx.as_ref(), &cancel, &workers, &handoffs).await {
             Ok(d) => d,
             Err(e) => {
                 warn!("scheduled tasks scheduler tick: {e}");
@@ -122,11 +142,15 @@ async fn supervise(ctx: Arc<dyn AutomationCtx>, cancel: CancelSignal) {
                     }
                     break;
                 }
+                () = ctx.scheduled_tasks().changed() => break,
                 ev = rx.recv() => match ev {
-                    Ok(Event::ScheduledTaskRunUpdated { status, .. }) if status != "running" => {
+                    Ok(Event::ScheduledTaskRunUpdated { status, .. }) if !matches!(status.as_str(), "running" | "skipped") => {
                         break;
                     }
-                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    Ok(Event::WorkflowRunUpdated { status, node_id: None, .. })
+                        if matches!(status.as_str(), "success" | "error" | "canceled") => break,
+                    Err(RecvError::Lagged(_)) => break,
+                    Ok(_) => {}
                     Err(RecvError::Closed) => events = None,
                 },
             }
@@ -157,10 +181,12 @@ fn next_due_at(
     cadence::next_run(schedule, anchor, tz)
 }
 
-async fn tick(ctx: &dyn AutomationCtx, cancel: &CancelSignal) -> otto_core::Result<Duration> {
-    if let Err(e) = ctx.security_scan_tick().await {
-        warn!("project security scheduler tick: {e}");
-    }
+async fn tick(
+    ctx: &dyn AutomationCtx,
+    cancel: &CancelSignal,
+    workers: &Arc<Semaphore>,
+    handoffs: &Arc<Semaphore>,
+) -> otto_core::Result<Duration> {
     let now = Utc::now();
     // Pad by 2s with a `Z` suffix so `+00:00`, `.xxx+00:00`, and `Z` RFC3339
     // strings at or before `now` are always selected while distant rows are
@@ -222,6 +248,14 @@ async fn tick(ctx: &dyn AutomationCtx, cancel: &CancelSignal) -> otto_core::Resu
         let Some(guard) = in_flight().claim(&task.id) else {
             continue;
         };
+        let slots = if task.kind == "workflow" {
+            handoffs
+        } else {
+            workers
+        };
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
         // Re-check after the claim. A stop that arrived since the list await
         // drops the guard and does not spawn. The guard's drop is the release.
         if !launch_after_await(cancel) {
@@ -234,7 +268,7 @@ async fn tick(ctx: &dyn AutomationCtx, cancel: &CancelSignal) -> otto_core::Resu
         let supervisor = cancel.clone();
         tokio::spawn(async move {
             // The guard clears the in-flight entry on drop — including on panic.
-            let _guard = guard;
+            let (_guard, _permit) = (guard, permit);
             let _ = run_task_after_supervisor(ctx2.as_ref(), &task, &supervisor).await;
         });
     }

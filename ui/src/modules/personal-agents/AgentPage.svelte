@@ -80,7 +80,9 @@
   /** The edit sheet's open section (null = closed). */
   let editing = $state<null | 'about' | 'setup'>(null);
   let soulOpen = $state(false);
-  let advancedOpen = $state(false);
+  // Opened once, the autonomy panel stays mounted (collapsing it keeps drafts);
+  // `#/personal-agents/<id>/autonomy` lands with it open.
+  let advancedSeen = $state(router.parts[2] === 'autonomy');
   let activityOpen = $state(false);
   let busy = $state(false);
 
@@ -108,17 +110,16 @@
     if (tab === 'activity') void personalAgents.loadRuns(agentId);
   });
 
-  // Autonomy summary for the header badges (primary / proactive). Best-effort:
-  // the Autonomy tab shows its own load state.
-  let autonomy = $state<PersonalAgentAutonomy | null>(null);
+  // Autonomy summary for the header badges (primary / proactive), from the
+  // store's cache (WS-refreshed); fetched only when it isn't cached yet.
+  const autonomy = $derived(personalAgents.autonomyById[agentId] ?? null);
   $effect(() => {
     const id = agentId;
-    autonomy = null;
-    personalAgentsApi
-      .autonomy(id)
-      .then((a) => { if (id === agentId) autonomy = a; })
-      .catch((e) => console.warn('autonomy badges unavailable', e));
+    if (!untrack(() => personalAgents.autonomyById[id])) void personalAgents.loadAutonomy(id);
   });
+  const setAutonomy = (a: PersonalAgentAutonomy): void => {
+    personalAgents.autonomyById = { ...personalAgents.autonomyById, [agentId]: a };
+  };
 
   // Reset: memories + conversations + schedules + run history (confirmed by
   // typing the agent's name — the server checks it too).
@@ -128,13 +129,9 @@
     const name = agent.name;
     const typed = await confirmer.promptText(
       `Reset “${name}”? It forgets everything it learned (memory), its chat is closed, and its routines and run history are deleted. Its persona, rules, goals and model stay. Type the agent’s name to confirm.`,
-      { title: 'Reset agent', confirmLabel: 'Reset agent', placeholder: name, danger: true },
+      { title: 'Reset agent', confirmLabel: 'Reset agent', placeholder: name, mustMatch: name.trim(), danger: true },
     );
     if (typed === null) return;
-    if (typed.trim() !== name.trim()) {
-      toasts.error('Not reset', 'The name didn’t match.');
-      return;
-    }
     try {
       await personalAgentsApi.reset(agentId, typed);
       memoryReload += 1;
@@ -209,8 +206,7 @@
   let autonomyReload = $state(0);
   $effect(() => paAgentPort.bind({ agentId, reloadAutonomy: () => {
     autonomyReload += 1;
-    const id = agentId;
-    personalAgentsApi.autonomy(id).then((a) => { if (id === agentId) autonomy = a; }).catch((e) => console.warn('autonomy badges unavailable', e));
+    void personalAgents.loadAutonomy(agentId);
   }, viewReport: (r) => void viewReport(r) }));
 
   // --- Runs / report viewer -------------------------------------------------
@@ -233,14 +229,26 @@
     return s ? routineLabel(s.directive) : '';
   }
 
-  function scheduleName(r: PersonalAgentRun): string {
+  /** `when` caches each routine's label so a run list formats it once. */
+  function scheduleName(r: PersonalAgentRun, when = new Map<string, string>()): string {
     if (r.mode === 'proactive') {
       const g = autonomy?.goals.find((x) => x.id === r.goal_id);
       return g ? `Goal · ${g.text}` : 'Standing goal';
     }
     const s = r.schedule_id ? schedules.find((x) => x.id === r.schedule_id) : undefined;
     if (r.schedule_id && !s) return 'Scheduled · deleted routine';
-    return runBadge(r, s ? `${routineLabel(s.directive)} (${routineWhen(s)})` : null).label;
+    if (s && !when.has(s.id)) when.set(s.id, `${routineLabel(s.directive)} (${routineWhen(s)})`);
+    return runBadge(r, s ? when.get(s.id)! : null).label;
+  }
+  const runNames = $derived.by(() => {
+    const when = new Map<string, string>();
+    return new Map(runs.map((r) => [r.id, scheduleName(r, when)]));
+  });
+  function runMenu(e: MouseEvent, r: PersonalAgentRun): void {
+    ctxMenu.showAt(e.currentTarget as HTMLElement, [
+      ...(r.session_id ? [{ label: 'Open thread', icon: 'threads', title: 'Open the thread this run worked in', action: () => void openAgentSession(r.session_id ?? '') }] : []),
+      ...(r.status === 'running' ? [{ label: 'Stop run…', icon: 'stop', danger: true, action: () => void stopRun(r) }] : []),
+    ]);
   }
 
   /** Where each run's report goes, in words (outward destinations named). */
@@ -267,6 +275,11 @@
   $effect(() => () => {
     clearTimeout(soulTimer);
     clearTimeout(setupTimer);
+    // Esc / closing the sheet unmounts the textarea without a blur: keep the edit.
+    if (agent && soulDraft !== agent.soul_md) {
+      const name = agent.name;
+      personalAgents.update(agent.id, { soul_md: soulDraft }).catch((e) => toasts.error(`Couldn’t save what ${name} does`, loadErrorText(e)));
+    }
   });
   // Follows the stored text — but never over what is being typed.
   $effect(() => {
@@ -346,7 +359,6 @@
     makingMain = true;
     try {
       const next = await personalAgentsApi.saveAutonomy(id, { primary: true });
-      if (agentId === id) autonomy = next;
       // Update autonomyById locally instead of N HTTP fetches across every agent.
       const updated: Record<string, PersonalAgentAutonomy> = {};
       for (const [k, v] of Object.entries(personalAgents.autonomyById)) {
@@ -371,7 +383,7 @@
 <!-- Settings is a page of the agent inside Personal Agents, not a separate
      place: the trail leads back to the hub and to the agent's chat. -->
 <PageHeader
-  title={!agent ? 'Personal agent' : viewport.isPhone ? agent.name : (TABS.find((t) => t.id === tab)?.label ?? 'Settings')}
+  title={agent?.name ?? 'Personal agent'}
   crumbs={viewport.isPhone ? [] : [
     { label: 'Personal Agents', onclick: () => router.go('personal-agents') },
     ...(agent ? [{ label: agent.name, onclick: () => router.go(`personal-agents/${agentId}`) }] : []),
@@ -459,7 +471,7 @@
           <p class="muted">None yet. Just tell {agent.name} in chat who it is and how it works.</p>
         {/if}
       </section>
-      <AgentPersonality {agentId} name={agent.name} {autonomy} editable={canEditDocuments} ownerEditable={canEditOwnerFields} onsaved={(a) => (autonomy = a)} />
+      <AgentPersonality {agentId} name={agent.name} {autonomy} editable={canEditDocuments} ownerEditable={canEditOwnerFields} />
       <section class="pa-panel">
         <div class="setup-head">
           <h2>Setup</h2>
@@ -500,10 +512,10 @@
         </dl>
       </section>
     </div>
-    <details class="pa-more" ontoggle={(e) => (advancedOpen = (e.currentTarget as HTMLDetailsElement).open)}>
+    <details class="pa-more" open={advancedSeen} ontoggle={(e) => { if ((e.currentTarget as HTMLDetailsElement).open) advancedSeen = true; }}>
       <summary>Rules, background work and Slack</summary>
-      {#if advancedOpen}
-        {#key `${agentId}:${autonomyReload}`}<AgentAutonomy {agentId} editable={canEditDocuments} ownerEditable={canEditOwnerFields} {ownerNote} onsaved={(a) => (autonomy = a)} />{/key}
+      {#if advancedSeen}
+        {#key `${agentId}:${autonomyReload}`}<AgentAutonomy {agentId} editable={canEditDocuments} ownerEditable={canEditOwnerFields} {ownerNote} onsaved={setAutonomy} />{/key}
       {/if}
     </details>
   {:else if tab === 'activity'}
@@ -527,10 +539,11 @@
       <ul class="rows">
         {#each runs as r (r.id)}
           {@const sum = (r.summary ? leadLine(r.summary) : firstLine(r.error ?? '')) || 'No summary'}
+          {@const name = runNames.get(r.id) ?? ''}
           <li class="run" data-run-id={r.id}>
             <StatusBadge status={runStatus(r.status)} variant="text" />
             <span class="run-when"><RelTime iso={r.started_at} /></span>
-            <span class="chip clip-chip" title={scheduleName(r)}>{scheduleName(r)}</span>
+            <span class="chip clip-chip" title={name}>{name}</span>
             {#if r.read_only}<span class="chip" title="This run could read and report, but not change anything"><Icon name="lock" size={12} /> Read-only</span>{/if}
             {#if duration(r)}<span class="meta">{duration(r)}</span>{/if}
             <span class="run-sum" dir="auto" title={sum}>{sum}</span>
@@ -541,11 +554,8 @@
             {#if r.report_rel}
               <button class="btn small" onclick={() => viewReport(r)}>Result</button>
             {/if}
-            {#if r.session_id}
-              <button class="btn small" title="Open the thread this run worked in" onclick={() => void openAgentSession(r.session_id ?? '')}>Thread</button>
-            {/if}
-            {#if r.status === 'running'}
-              <button class="btn small danger" title="Stop this run (its agent session is stopped)" aria-label="Stop {scheduleName(r)}" onclick={() => void stopRun(r)}>Stop…</button>
+            {#if r.session_id || r.status === 'running'}
+              <button class="icon-btn" aria-label="More for the {name} run" title="Open its thread or stop it" onclick={(e) => runMenu(e, r)}><Icon name="more" size={14} /></button>
             {/if}
             {#if r.status === 'error' && r.error && r.summary}
               <p class="run-err" role="note">{r.error}</p>
