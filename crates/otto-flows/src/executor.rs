@@ -47,7 +47,10 @@ pub struct FlowTurn {
 pub enum AgentProgress {
     Started(Id),
     Activity(String),
+    /// A live wait on a person (an approval); later activity keeps it.
     Waiting(String),
+    /// The wait was answered and the turn goes on.
+    Resumed,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -57,6 +60,9 @@ pub struct AgentOutput {
     pub usage: TurnTokenUsage,
     pub reply: String,
     pub error: Option<String>,
+    /// The step runner's error class (`rate_limit`, `provider`, `spawn`, …).
+    #[serde(default)]
+    pub error_class: Option<String>,
     pub question: Option<String>,
     pub completed_commands: Vec<String>,
 }
@@ -91,6 +97,9 @@ pub trait FlowAgentExecutor: Send + Sync + 'static {
     async fn nudge(&self, _id: &Id) -> Result<()> {
         Ok(())
     }
+
+    /// Post a progress note to a thread without starting a turn. Best effort.
+    async fn notify_thread(&self, _id: &Id, _message: &str) {}
 
     /// Return the latest completed assistant message text on `id` updated after
     /// `since`, if any. Used when resuming a failed flow whose thread was
@@ -167,7 +176,7 @@ impl RuntimeFlowExecutor {
         let provider = self.runtime.resolve_runtime_provider(slug).ok_or_else(|| {
             Error::Invalid(format!("structured provider '{slug}' is unavailable"))
         })?;
-        let s = self
+        let opened = self
             .runtime
             .open_peer(
                 root,
@@ -181,8 +190,16 @@ impl RuntimeFlowExecutor {
                     meta: Some(self.meta(&t.run, slug, t.read_only)),
                 },
             )
-            .await?;
-        Ok(Some(s.id))
+            .await;
+        match opened {
+            Ok(s) => Ok(Some(s.id)),
+            // A closed or deleted root cannot host children; the step runner
+            // then starts a standalone worker thread (same flow metadata).
+            Err(error) => {
+                tracing::warn!(%root, %error, "opening a Thread Flow worker under its root");
+                Ok(None)
+            }
+        }
     }
 }
 
@@ -226,23 +243,19 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
                 "structured provider '{provider}' is unavailable"
             )));
         }
-        let model = if let Some(model) =
-            role.model.as_ref().filter(|model| !model.trim().is_empty())
-        {
-            Some(model.clone())
-        } else {
-            let catalog = probe_provider_models_cached(&ModelProbe::for_registry(registry)).await;
-            match catalog.get(&provider) {
-                Some(list) if !list.is_empty() => {
-                    let ids = list.iter().map(|option| option.id.as_str());
-                    Some(flagship_model(ids).ok_or_else(|| {
-                        Error::Invalid(format!("no flagship model found for '{provider}'; choose a model in this flow's roles"))
-                    })?.to_string())
+        let model =
+            if let Some(model) = role.model.as_ref().filter(|model| !model.trim().is_empty()) {
+                Some(model.clone())
+            } else {
+                let catalog =
+                    probe_provider_models_cached(&ModelProbe::for_registry(registry)).await;
+                match catalog.get(&provider) {
+                    Some(list) => flagship_model(list.iter().map(|option| option.id.as_str()))
+                        .map(str::to_string),
+                    // A provider without a catalog keeps its configured native default.
+                    _ => None,
                 }
-                // A provider without a catalog keeps its configured native default.
-                _ => None,
-            }
-        };
+            };
         Ok(FlowRoleAssignment {
             provider: Some(provider),
             model,
@@ -264,6 +277,16 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
                 return Err(Error::Conflict(
                     "the root thread cannot host this flow".into(),
                 ));
+            }
+            // Mark the attached thread as the flow's root, as a created one
+            // is, so it lists under Working with its Flow badge everywhere.
+            let patch = json!({
+                "flow_root": true, "run_id": run.id, "flow_preset": run.preset_name,
+            });
+            if let Value::Object(patch) = patch
+                && let Err(error) = self.runtime.update_thread_meta(id, patch).await
+            {
+                tracing::warn!(%id, %error, "marking a Thread Flow root thread");
             }
             return Ok(Some(id.clone()));
         }
@@ -306,30 +329,39 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
         progress: mpsc::UnboundedSender<AgentProgress>,
         cancel: CancelSignal,
     ) -> Result<AgentOutput> {
-        let slug = t.assignment.provider.as_deref().unwrap_or("claude");
-        if let Some(id) = &t.thread {
-            let session = self.runtime.get(id).await?;
-            if session.workspace_id != t.run.workspace_id
-                || session.created_by != t.run.created_by
-                || session.cwd != t.cwd.to_string_lossy()
-                || session.meta_flag("read_only") != t.read_only
-                || session
-                    .meta
-                    .as_ref()
-                    .and_then(|meta| meta["run_id"].as_str())
-                    != Some(t.run.id.as_str())
-            {
-                return Err(Error::Conflict(
-                    "flow worker thread no longer matches its assignment".into(),
-                ));
-            }
+        let slug = t
+            .assignment
+            .provider
+            .as_deref()
+            .unwrap_or("claude")
+            .to_string();
+        // Reuse a worker thread only while it still matches this turn; a
+        // deleted, moved or differently-confined thread gets a fresh one.
+        let reuse = match &t.thread {
+            Some(id) => self.runtime.get(id).await.ok().filter(|session| {
+                session.workspace_id == t.run.workspace_id
+                    && session.created_by == t.run.created_by
+                    && session.cwd == t.cwd.to_string_lossy()
+                    && session.meta_flag("read_only") == t.read_only
+                    && session
+                        .meta
+                        .as_ref()
+                        .and_then(|meta| meta["run_id"].as_str())
+                        == Some(t.run.id.as_str())
+            }),
+            None => None,
         }
+        .map(|session| session.id);
+        if t.thread.is_some() && reuse.is_none() {
+            tracing::warn!(run_id = %t.run.id, "Thread Flow worker thread changed; starting a fresh one");
+        }
+        let t = FlowTurn { thread: reuse, ..t };
         let mut new_peer = if t.thread.is_some() || t.detached {
             None
         } else {
             let owner = self.clone();
             let next = t.clone();
-            let slug = slug.to_string();
+            let slug = slug.clone();
             let (tx, rx) = tokio::sync::oneshot::channel();
             tokio::spawn(async move {
                 let result = owner.worker(&next, &slug).await.map(|id| {
@@ -363,12 +395,12 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
         let step = StepTurn {
             user_id: t.run.created_by.clone(),
             workspace_id: t.run.workspace_id.clone(),
-            provider: slug.into(),
+            provider: slug.clone(),
             model: t.assignment.model.clone(),
             effort: t.assignment.effort.clone(),
             cwd: t.cwd.clone(),
             title: t.label,
-            meta: self.meta(&t.run, slug, t.read_only),
+            meta: self.meta(&t.run, &slug, t.read_only),
             prompt: t.prompt,
             continue_thread: thread.clone(),
             handoff: None,
@@ -400,9 +432,10 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
                         Some(StepEvent::NeedsYou(att)) => { let _ = progress.send(AgentProgress::Waiting(att.text)); }
                         Some(StepEvent::Waiting(reason)) => { let _ = progress.send(AgentProgress::Activity(reason.text)); }
                         Some(StepEvent::Activity(activity)) => { let _ = progress.send(AgentProgress::Activity(activity.phase)); }
-                        Some(StepEvent::Working | StepEvent::Resumed { .. }) => {
+                        Some(StepEvent::Working) => {
                             let _ = progress.send(AgentProgress::Activity("Working".into()));
                         }
+                        Some(StepEvent::Resumed { .. }) => { let _ = progress.send(AgentProgress::Resumed); }
                         Some(StepEvent::Finishing) => { let _ = progress.send(AgentProgress::Activity("Finishing".into())); }
                         Some(StepEvent::Log(line)) => { let _ = progress.send(AgentProgress::Activity(line)); }
                         None => stream_open = false,
@@ -434,16 +467,14 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
             }
         }
         let outcome = outcome?;
+        let error = outcome.error.filter(|_| native_question.is_none());
         Ok(AgentOutput {
             session_id: settled,
             model: outcome.model,
             usage: outcome.usage,
             reply: outcome.reply,
-            error: if native_question.is_some() {
-                None
-            } else {
-                outcome.error.map(|e| e.message)
-            },
+            error_class: error.as_ref().map(|e| e.class.as_str().to_string()),
+            error: error.map(|e| e.message),
             question: native_question,
             completed_commands,
         })
@@ -471,6 +502,14 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
         )
         .await
         .map_err(|_| Error::Upstream("thread progress check timed out".into()))?
+    }
+
+    async fn notify_thread(&self, id: &Id, message: &str) {
+        match tokio::time::timeout(Duration::from_secs(3), self.runtime.notice(id, message)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::debug!(%id, %error, "posting a Thread Flow notice"),
+            Err(_) => tracing::debug!(%id, "posting a Thread Flow notice timed out"),
+        }
     }
 
     async fn latest_reply_after(
@@ -564,8 +603,10 @@ impl Drop for PeerCleanup {
     }
 }
 
+/// The first catalog model that is not a lower tier, else the catalog's first.
 fn flagship_model<'a>(models: impl Iterator<Item = &'a str>) -> Option<&'a str> {
-    models.into_iter().find(|id| {
+    let models: Vec<&str> = models.collect();
+    let flagship = models.iter().copied().find(|id| {
         let lower = id.to_ascii_lowercase();
         !lower.split(['-', '/', '.', '_']).any(|part| {
             matches!(
@@ -584,14 +625,21 @@ fn flagship_model<'a>(models: impl Iterator<Item = &'a str>) -> Option<&'a str> 
                     | "oss"
             )
         })
-    })
+    });
+    flagship.or_else(|| models.first().copied())
 }
 
 fn commands(replay: RuntimeReplay, start_ordinal: u32) -> Vec<String> {
     let completed = |item: TurnItem| match item.kind {
         TurnItemKind::CommandExecution {
-            input, exit_code, ..
-        } if item.status == TurnItemStatus::Completed && exit_code.is_none_or(|code| code == 0) => {
+            input,
+            output,
+            exit_code,
+            ..
+        } if item.status == TurnItemStatus::Completed
+            && item.error.is_none()
+            && succeeded(exit_code, output.as_deref()) =>
+        {
             Some(input)
         }
         _ => None,
@@ -625,9 +673,19 @@ fn commands(replay: RuntimeReplay, start_ordinal: u32) -> Vec<String> {
     }
 }
 
+/// Gate evidence: an explicit exit 0. Claude, ACP and Pi never report exit
+/// codes, so for them a completed, error-free command counts unless it was
+/// only started in the background.
+fn succeeded(exit_code: Option<i32>, output: Option<&str>) -> bool {
+    match exit_code {
+        Some(code) => code == 0,
+        None => !output.is_some_and(|out| out.contains("running in background")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::flagship_model;
+    use super::{flagship_model, succeeded};
 
     #[test]
     fn default_selection_skips_lower_tiers_in_catalog_order() {
@@ -639,9 +697,25 @@ mod tests {
             flagship_model(["gpt-5.4-mini", "gpt-5.4"].into_iter()),
             Some("gpt-5.4")
         );
+        // A catalog of lower tiers only falls back to its first model.
         assert_eq!(
             flagship_model(["gemini-3-flash", "gemini-3-lite"].into_iter()),
-            None
+            Some("gemini-3-flash")
         );
+        assert_eq!(flagship_model(std::iter::empty()), None);
+    }
+
+    #[test]
+    fn gate_evidence_needs_exit_zero_or_a_settled_foreground_command() {
+        assert!(succeeded(Some(0), None));
+        assert!(!succeeded(Some(1), None));
+        assert!(!succeeded(Some(101), Some("test result: FAILED")));
+        // Drivers without exit codes: a settled foreground command counts.
+        assert!(succeeded(None, Some("test result: ok")));
+        assert!(succeeded(None, None));
+        assert!(!succeeded(
+            None,
+            Some("Command running in background with ID: bash_1")
+        ));
     }
 }

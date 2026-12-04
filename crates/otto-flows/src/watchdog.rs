@@ -72,6 +72,9 @@ pub(crate) fn active_secs(elapsed: Duration, lock_wait_secs: u64) -> u64 {
 }
 
 pub(crate) fn stall_after(budget_secs: u64) -> Duration {
+    if budget_secs == 0 {
+        return Duration::from_secs(600);
+    }
     Duration::from_secs(((budget_secs.saturating_mul(3)) / 4).clamp(60, 480))
 }
 

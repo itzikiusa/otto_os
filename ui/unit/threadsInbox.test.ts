@@ -70,15 +70,15 @@ test('subagents: their own words and the roll-up the parent shows', async () => 
   );
 });
 
-test('a family moves together: a working lead with a waiting worker stays in the main list', () => {
+test('a family moves together: a working lead with a waiting worker stays in Working above idle pins', () => {
   const cls: Record<string, string> = { lead: 'working', kid: 'needs', lead2: 'working', kid2: 'rest' };
   const list = [s('lead', 5), s('kid', 4, 'lead'), s('lead2', 6), s('kid2', 3, 'lead2')];
   const { main, working } = inboxSections(list, (x) => cls[x.id] as never, parentOf);
-  assert.deepEqual(main.map((r) => [r.session.id, r.child]), [['lead', false], ['kid', true]]);
-  assert.deepEqual(working.map((r) => [r.session.id, r.child]), [['lead2', false], ['kid2', true]]);
+  assert.deepEqual(main, []);
+  assert.deepEqual(working.map((r) => [r.session.id, r.child]), [['lead', false], ['kid', true], ['lead2', false], ['kid2', true]]);
   const folded = inboxSections(list, (x) => cls[x.id] as never, parentOf, (id) => id === 'lead');
-  assert.deepEqual(folded.main.map((r) => r.session.id), ['lead']);
-  assert.deepEqual(folded.main[0].kids, ['kid']);
+  assert.deepEqual(folded.working.map((r) => r.session.id), ['lead', 'lead2', 'kid2']);
+  assert.deepEqual(folded.working[0].kids, ['kid']);
 });
 
 // A thread waiting on the person is "Approval" in the main list, never in the
@@ -103,15 +103,15 @@ test('MCP ask: a waiting approval card counts as a pending permission request â†
   assert.equal(waitingWord(kinds), 'Approval');
 });
 
-test('subagent approval: a waiting subagent keeps its family out of Working, its parent needs you', async () => {
+test('subagent approval: a working family with a waiting subagent stays in Working and its parent rolls up Needs you', async () => {
   const { childRollup } = await import('../src/modules/threads/runtime/childThreads.ts');
   const { subagentWord } = await import('../src/modules/threads/threadInbox.ts');
   const kid = s('kid', 2, 'lead');
   const lead = s('lead', 1);
   const cls: Record<string, string> = { lead: 'working', kid: inboxClass('needs-you', false) };
   const { main, working } = inboxSections([lead, kid], (x) => cls[x.id] as never, parentOf);
-  assert.deepEqual(working, []);
-  assert.equal(main.map((r) => r.session.id)[0], 'lead');
+  assert.deepEqual(main, []);
+  assert.equal(working.map((r) => r.session.id)[0], 'lead');
   // The parent's own row: its subagents' roll-up says one needs the person.
   assert.equal(childRollup([{ title: 'kid', word: subagentWord('needs-you') }]).needsYou, 1);
 });

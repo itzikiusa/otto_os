@@ -66,6 +66,8 @@
   let flowBar: FlowBarHandle | null = null;
   let flowSlash = $state.raw<ComposerSlashCommand[]>([]);
   let flowSelected = $state(false);
+  /** A send is under way (worktree, folder check, the start): the flow strip's Launch shows it. */
+  let launching = $state(false);
 
   const PROMPT_TEMPLATES = [
     { label: 'Review changes', text: 'Review the uncommitted changes and point out bugs, regressions, or missing tests.' },
@@ -338,6 +340,16 @@
     const flow = flowBar?.active() && req.withPrompt ? flowBar : null;
     const runFlow = flow ? (flow.prepare ? flow.prepare(req.message, launchWs) : flow.check(req.message) ? (d: string) => flow.launch(req.message, d) : null) : null;
     if (flow && !runFlow) return false;
+    // A made worktree moves the stage onto it (its own draft: an empty box),
+    // so a start that fails after that puts the prompt back — never lost.
+    const text = composer?.draftText() ?? '';
+    const keep = (): false => {
+      if (text && targetWs === launchWs && composer && !composer.draftText().trim()) {
+        composer.setDraft(text);
+        if (stageDraftKey !== submittedDraftKey) saveTransientComposerDraft(submittedDraftKey, '');
+      }
+      return false;
+    };
     let dir = cwd.trim();
     if (homePath !== '~' && (dir === '~' || dir.startsWith('~/'))) dir = homePath + dir.slice(1);
     // Every provider starts after this: the worktree comes first.
@@ -351,10 +363,14 @@
       const check = await checkFolder(dir, (url) => api.get(url));
       if (!check.ok) {
         if (targetWs === launchWs) cwdError = check.message;
-        return false;
+        return keep();
       }
     }
-    if (runFlow) return runFlow(dir);
+    if (runFlow) {
+      if (!(await runFlow(dir))) return keep();
+      started(launchWs, launchScratch, dir);
+      return true;
+    }
     const firstMsg = req.message;
     try {
       const meta: Record<string, unknown> = {
@@ -388,25 +404,49 @@
               ? await ws.openSessionWithPrompt({ provider, title, cwd: dir || null, prompt: firstMsg, meta }, opts)
               : await ws.createSessionQuiet({ kind: 'agent', provider, title, cwd: dir || null, meta }, opts);
       if (firstMsg && !req.runtime && !req.council) transcript.recordOptimisticPrompt(created.id, firstMsg);
-      if (!threads.draftWorkspaceId || threads.draftWorkspaceId === launchWs) {
-        threads.draftCwd = null;
-        threads.draftWorkspaceId = null;
-      }
-      if (!launchScratch) threads.rememberProject(dir || null);
-      threadsChrome.rememberProject(launchWs, dir || null);
+      started(launchWs, launchScratch, dir);
       if (openInBeside && threads.paneIds.length > 0 && !req.council) threads.openBeside(created.id);
       else if (!req.council) threads.selectThread(created.id);
       if (stageDraftKey !== submittedDraftKey) saveTransientComposerDraft(submittedDraftKey, '');
       return true;
     } catch (e) {
       toastError('Couldn’t start thread', e);
-      return false;
+      return keep();
     }
+  }
+
+  /** A thread or flow started from `dir`: the seeded folder is used up and the project remembered. */
+  function started(launchWs: string, launchScratch: boolean, dir: string): void {
+    if (!threads.draftWorkspaceId || threads.draftWorkspaceId === launchWs) {
+      threads.draftCwd = null;
+      threads.draftWorkspaceId = null;
+    }
+    if (!launchScratch) threads.rememberProject(dir || null);
+    threadsChrome.rememberProject(launchWs, dir || null);
+  }
+
+  /** `launch`, with the flow strip's Launch showing it busy meanwhile. */
+  async function send(req: StartLaunch): Promise<boolean> {
+    launching = true;
+    try {
+      return await launch(req);
+    } finally {
+      launching = false;
+    }
+  }
+
+  /** Back to the thread the stage opened over, on its own route: a phone
+   *  came here from the bare list (`#/threads`), so only leaving draft mode
+   *  would land on the list, not the thread. */
+  function backToThread(): void {
+    const id = threads.focusedSessionId;
+    if (id && threads.paneIds.includes(id)) threads.focusPane(id);
+    else threads.newDraftMode = false;
   }
 
   function escape(): boolean {
     if (threads.paneIds.length === 0) return false;
-    threads.newDraftMode = false;
+    backToThread();
     return true;
   }
 </script>
@@ -418,7 +458,7 @@
       class="btn small ghost nt-back"
       title="Return to your open thread (Esc)"
       data-testid="new-thread-back"
-      onclick={() => (threads.newDraftMode = false)}
+      onclick={backToThread}
     >
       <Icon name="chevronLeft" size={13} />Back to thread
     </button>
@@ -452,12 +492,13 @@
       error={cwdError}
       {accessMode}
       onaccess={(m) => (pickedAccess = m)}
-      onlaunch={launch}
+      onlaunch={send}
       onescape={escape}
       prefill={threads.draftText}
       onprefilled={() => (threads.draftText = null)}
       onpromptchange={(t) => (liveDraft = t)}
       {flowSlash}
+      flowActive={flowSelected}
     >
       {#snippet below(m)}
         <NewThreadMetaRow
@@ -503,7 +544,7 @@
       lazy={FlowBar}
       what="flow presets"
       quiet
-      props={{ draft: liveDraft, workspaceId: targetWs, onready: (h: FlowBarHandle | null) => (flowBar = h), onslash: (c: ComposerSlashCommand[]) => (flowSlash = c), onsubmit: () => composer?.retry(), onselected: (active: boolean) => (flowSelected = active) }}
+      props={{ draft: liveDraft, workspaceId: targetWs, draftKey: stageDraftKey, launching, onready: (h: FlowBarHandle | null) => (flowBar = h), onslash: (c: ComposerSlashCommand[]) => (flowSlash = c), onsubmit: () => composer?.retry(), onselected: (active: boolean) => (flowSelected = active) }}
     />
     {#if !liveDraft.trim() && !flowSelected}
       <div class="nt-starters" data-testid="new-thread-starters">
@@ -662,7 +703,11 @@
       padding: 12px;
     }
     .nt-back {
-      position: static;
+      /* Stay a containing block (`relative`, never `static`): app.css grows
+         `.btn.small::after` with `position: absolute; inset: -6px` on coarse
+         pointers, which otherwise escapes to `.nt-stage` and covers the stage. */
+      position: relative;
+      inset: auto;
       align-self: flex-start;
       margin-block-end: 8px;
     }

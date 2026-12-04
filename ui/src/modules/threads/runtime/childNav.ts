@@ -23,6 +23,7 @@ export function openChildThread(id: string, modifier = false): void {
     threads.selectThread(id);
     return;
   }
+  threadsChrome.subagentTask = null;
   threadsChrome.subagentId = id;
   threads.setInspectorTab('subagent');
 }

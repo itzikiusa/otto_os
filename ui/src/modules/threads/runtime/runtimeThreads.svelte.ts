@@ -715,7 +715,7 @@ class RuntimeThreads {
       this.queuedOwner.set(resp.queued_id, id);
     }
     this.emitSequence(id, resp.sequence);
-    let row = this.rawGet(id);
+    let row = resp.queued_id ? undefined : this.rawGet(id);
     if (row) {
       let changed = false;
       if (req.access_mode && row.access_mode !== req.access_mode) {

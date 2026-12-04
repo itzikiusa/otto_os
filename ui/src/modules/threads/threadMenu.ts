@@ -13,9 +13,11 @@ import { toastError } from '../../lib/toastError';
 import { delegatedParentId, isPlainShellSession } from './threadsHelpers';
 import { threads } from './threadsStore.svelte';
 import { phoneHandoff } from '../../lib/stores/phoneHandoff.svelte';
-import { openProjectInIde } from './ideProjects.svelte';
-import { relatedPopover } from './relatedPopover.svelte';
-import { RELATED_LABEL } from './threadsPageMenu';
+import { relatedPopover, RELATED_LABEL } from './relatedPopover.svelte';
+
+const openInIde = (cwd: string, id: string): void => {
+  void import('./ideProjects.svelte').then((m) => m.openProjectInIde(cwd, id));
+};
 
 export async function promptRenameThread(s: Session): Promise<void> {
   const next = await confirmer.promptText('Enter a title for this thread.', {
@@ -89,7 +91,7 @@ export function buildThreadMenu(s: Session): MenuItem[] {
     ...(cwd && cwd !== '~'
       ? [
           { label: 'Start another in same folder', icon: 'plus' as const, action: () => threads.startNewThread({ workspaceId: s.workspace_id, cwd }) },
-          { label: 'Open in IDE', icon: 'ide' as const, action: () => openProjectInIde(cwd, id) },
+          { label: 'Open in IDE', icon: 'ide' as const, action: () => openInIde(cwd, id) },
         ]
       : []),
     ...(ws.myRole !== 'viewer' && canSwitchSessionSurface(s) ? [{ label: 'Open in Terminal', icon: 'terminal', title: 'Continue with the same agent in Agents', action: () => void openSessionSurface(s, 'agents') }] : []),
@@ -168,7 +170,7 @@ export function buildSidebarLegacyThreadMenu(
     ...(cwd && cwd !== '~'
       ? [
           { label: 'Start another in same folder', icon: 'plus' as const, action: () => { threads.startNewThread({ workspaceId: s.workspace_id, cwd }); opts.onselect?.(); } },
-          { label: 'Open in IDE', icon: 'ide' as const, action: () => openProjectInIde(cwd, s.id) },
+          { label: 'Open in IDE', icon: 'ide' as const, action: () => openInIde(cwd, s.id) },
         ]
       : []),
     ...(!isPlainShellSession(s) ? [{ label: 'Copy transcript', icon: 'copy' as const, action: () => void copyLegacyThreadTranscript(s) }] : []),

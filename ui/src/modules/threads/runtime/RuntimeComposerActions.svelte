@@ -18,6 +18,7 @@
     agent: string;
     sendDisabled: boolean;
     stopping: boolean;
+    pending?: boolean;
     /** The agent waits on an answer in the dock: Stop is secondary. */
     waiting: boolean;
     /** Stop shows beside the primary (a turn runs with a draft typed). */
@@ -28,9 +29,11 @@
     onsend: () => void;
     onalt?: () => void;
   }
-  let { action, canSteer, agent, sendDisabled, stopping, waiting, running, stopTestId, sendTestId, onstop, onsend, onalt }: Props = $props();
+  let { action, canSteer, agent, sendDisabled, stopping, pending = false, waiting, running, stopTestId, sendTestId, onstop, onsend, onalt }: Props = $props();
   const mac = isMacPlatform();
   const stopKeys = mac ? 'Esc · ⌘.' : 'Esc · Ctrl+.';
+  const coarse = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches; // ui-guards: allow — input capability for the shortcut hint
+  const altKey = coarse ? '' : ` (${mac ? '⌘↵' : 'Ctrl+↵'})`;
   const ICON: Record<Exclude<PrimaryAction, 'stop'>, IconName> = { send: 'arrowUp', queue: 'clock', steer: 'zap' };
   const named = $derived(primaryLabel(action, { agent, canSteer, mac }));
   const altAction = $derived<Exclude<PrimaryAction, 'stop' | 'send'> | null>(
@@ -60,7 +63,7 @@
       type="button"
       class="rt-alt"
       aria-label={altAction === 'steer' ? 'Steer mid-turn' : 'Queue after turn'}
-      title={altAction === 'steer' ? 'Steer mid-turn (⌘↵)' : 'Queue after turn (⌘↵)'}
+      title={(altAction === 'steer' ? 'Steer mid-turn' : 'Queue after turn') + altKey}
       disabled={sendDisabled}
       onmousedown={(e) => e.preventDefault()}
       onclick={onalt}
@@ -73,15 +76,17 @@
     type="button"
     class="rt-send"
     class:worded={action !== 'send'}
-    aria-label={named.label}
-    title={named.title}
+    aria-label={pending ? 'Sending message' : named.label}
+    aria-busy={pending}
+    title={pending ? 'Sending…' : coarse ? named.label : named.title}
     data-testid={sendTestId}
     data-delivery={action}
     disabled={sendDisabled}
     onmousedown={(e) => e.preventDefault()}
     onclick={onsend}
   >
-    <Icon name={ICON[action]} size={action === 'send' ? 16 : 14} />
+    {#if pending}<span class="spinner" aria-hidden="true"></span>
+    {:else}<Icon name={ICON[action]} size={action === 'send' ? 16 : 14} />{/if}
     <!-- Queue / Steer say their word (a narrow phone keeps the icon + its label). -->
     {#if action !== 'send'}<span class="rt-word" aria-hidden="true">{action === 'queue' ? 'Queue' : 'Steer'}</span>{/if}
   </button>
@@ -167,6 +172,10 @@
   }
   /* Touch: the primary gets a full 44 px+ target; the secondary Stop a 44 px one. */
   @media (pointer: coarse) {
+    .rt-alt {
+      min-block-size: calc(var(--hit-min) + 4px);
+      padding-inline: 10px;
+    }
     .rt-send {
       inline-size: calc(var(--hit-min) + 8px);
       block-size: calc(var(--hit-min) + 8px);
@@ -180,14 +189,10 @@
       block-size: calc(var(--hit-min) + 8px);
     }
   }
-  /* A phone: icon only (the button's label still names it). */
   @media (max-width: 640px) {
-    .rt-word {
-      display: none;
-    }
     .rt-send.worded {
       justify-content: center;
-      padding-inline: 0;
+      padding-inline: 8px;
     }
   }
 </style>

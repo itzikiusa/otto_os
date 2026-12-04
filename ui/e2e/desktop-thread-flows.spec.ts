@@ -4,6 +4,7 @@ import { apiCtx, seedWorkspace, tempDir } from './seed';
 import { isDesktopProject } from './perf';
 import { shoot } from './threadsReviewNotesFixture';
 import { expectNoHorizontalOverflow } from './helpers';
+import type { RuntimeEvent, TurnItem } from '../src/lib/api/types';
 
 // Thread Flows (v0.7.7) + IDE GA. The last test runs against the REAL daemon
 // (no mocks). The others mock the flow API at the route boundary and
@@ -41,6 +42,13 @@ function config() {
   };
 }
 
+const RAW_REPLY = JSON.stringify({ tasks: [{ title: 'Verify the rollout', description: 'Check readiness' }] });
+const REFS = 'Steps #1 and #2. See PR #265, issue #42, and owner/repo#99.';
+
+function itemBase(id: string, ordinal: number) {
+  return { id, turn_id: null, ordinal, status: 'completed' as const, title: null, started_at: TS, updated_at: TS, completed_at: TS };
+}
+
 interface Mock {
   presets: Record<string, unknown>[];
   creates: Record<string, any>[];
@@ -52,7 +60,7 @@ interface Mock {
   workspaceId: string;
 }
 
-async function setup(page: Page): Promise<Mock> {
+async function setup(page: Page, fixture?: 'inbox' | 'replies'): Promise<Mock> {
   const { ctx, base } = await apiCtx();
   const workspaceId = await seedWorkspace(ctx, base);
   await ctx.dispose();
@@ -63,10 +71,10 @@ async function setup(page: Page): Promise<Mock> {
     send: (ev) => sockets.forEach((s) => s.send(JSON.stringify({ type: 'thread_flow_updated', workspace_id: workspaceId, run_id: 'run1', root_session_id: 'flow-root', ...ev }))),
   };
   await page.routeWebSocket('**/ws/events*', (socket) => { sockets.push(socket); });
-  let started = false;
-  const session = { id: 'flow-root', workspace_id: workspaceId, provider: 'claude', title: 'Ship the release notes', cwd: '/tmp/flows', status: 'idle', access_mode: 'approval-required', created_by: 'root', created_at: TS, last_active_at: TS, last_sequence: 1, parent_id: null, meta: {}, model: null };
+  let started = Boolean(fixture);
+  const session = { id: 'flow-root', workspace_id: workspaceId, provider: fixture === 'replies' ? 'codex' : 'claude', title: 'Ship the release notes', cwd: '/tmp/flows', status: 'idle', access_mode: 'approval-required', created_by: 'root', created_at: TS, last_active_at: TS, last_sequence: 1, parent_id: null, meta: fixture ? { flow_root: true, flow_preset: 'Ship it', run_id: 'run1' } : {}, model: null };
   const snapshot = () => ({
-    run: { id: 'run1', workspace_id: workspaceId, root_session_id: 'flow-root', preset_id: 'custom-1', preset_name: 'Ship it', title: 'Ship the release notes', prompt: 'build the release notes', cwd: '/tmp/flows', status: 'running', current_step_id: 's2', current_iteration: 0, config: config(), external_links: [], skills: [], instructions: '', metrics: { tokens_in: 1200, tokens_out: 300, tokens_cached: 800, tokens_saved_estimate: 500, lock_wait_secs: 12, heavy_lock_holder: null, heavy_lock_queue_depth: 0, resources: { free_disk_gb: 140, cpu_load_pct: 40, ram_used_pct: 60, warning: null, sampled_at: TS } }, summary_markdown: null, comparison: null, error_message: null, created_by: 'root', created_at: TS, updated_at: TS, finished_at: null },
+    run: { id: 'run1', workspace_id: workspaceId, root_session_id: 'flow-root', preset_id: 'custom-1', preset_name: 'Ship it', title: 'Ship the release notes', prompt: 'build the release notes', cwd: '/tmp/flows', status: fixture === 'inbox' ? 'paused' : 'running', current_step_id: 's2', current_iteration: 0, config: config(), external_links: [], skills: [], instructions: '', metrics: { tokens_in: 1200, tokens_out: 300, tokens_cached: 800, tokens_saved_estimate: 500, lock_wait_secs: 12, heavy_lock_holder: null, heavy_lock_queue_depth: 0, resources: { free_disk_gb: 140, cpu_load_pct: 40, ram_used_pct: 60, warning: null, sampled_at: TS } }, summary_markdown: null, comparison: null, error_message: null, created_by: 'root', created_at: TS, updated_at: TS, finished_at: null },
     steps: [
       { id: 's1', run_id: 'run1', step_key: 'plan', title: 'Plan & Architecture', step_order: 1, status: 'completed', delegated_to_ai: false, iteration: 0, budget_secs: 600, active_secs: 60, lock_wait_secs: 0, output_summary: null, started_at: TS, finished_at: TS },
       { id: 's2', run_id: 'run1', step_key: 'implement', title: 'Implement', step_order: 2, status: 'running', delegated_to_ai: false, iteration: 0, budget_secs: 900, active_secs: 30, lock_wait_secs: 12, output_summary: null, started_at: TS, finished_at: null },
@@ -97,7 +105,12 @@ async function setup(page: Page): Promise<Mock> {
     started = true;
     return json(r, snapshot(), 201);
   });
-  await page.route(/\/api\/v1\/workspaces\/[^/]+\/thread-flows(\?.*)?$/, (r) => json(r, { runs: started ? [snapshot().run] : [] }));
+  await page.route(/\/api\/v1\/workspaces\/[^/]+\/thread-flows(\?.*)?$/, (r) => {
+    const sessionId = new URL(r.request().url()).searchParams.get('session_id');
+    const runs = [snapshot().run];
+    if (fixture === 'inbox') runs.push({ ...runs[0], id: 'attached-run', root_session_id: 'attached-flow', status: 'waiting_input' });
+    return json(r, { runs: started ? runs.filter((run) => !sessionId || run.root_session_id === sessionId) : [] });
+  });
   await page.route(/\/api\/v1\/thread-flows\/run1$/, (r) => { m.snapshotGets++; return json(r, snapshot()); });
   await page.route(/\/api\/v1\/thread-flows\/run1\/questions\/([^/]+)\/answer$/, (r) => {
     const body = r.request().postDataJSON();
@@ -105,11 +118,46 @@ async function setup(page: Page): Promise<Mock> {
     const id = /questions\/([^/]+)\/answer/.exec(r.request().url())![1];
     return json(r, { id, run_id: 'run1', task_id: null, step_key: 'implement', question: 'Include internal PRs?', context: '', options: ['Yes', 'No'], status: 'answered_user', answer: body.answer, answered_by: 'You', blocking: true, created_at: TS, answered_at: TS });
   });
-  await page.route(`**/api/v1/workspaces/${workspaceId}/runtime-sessions`, (r) => json(r, started ? [session] : []));
-  await page.route('**/api/v1/runtime-sessions', (r) => json(r, started ? [session] : []));
-  await page.route('**/api/v1/runtime-sessions/flow-root', (r) => json(r, session));
-  await page.route('**/api/v1/runtime-sessions/flow-root/events**', (r) => json(r, { kind: 'snapshot', snapshot_sequence: 1, snapshot: { provider_session: { status: 'ready', cwd: '/tmp/flows', model: null, updated_at: TS, last_error: null }, provider_thread: null, turns: [], turn_items: [], runtime_requests: [], plans: [] } }));
-  await page.route('**/api/v1/runtime-sessions/flow-root/draft', (r) => json(r, { revision: 0, draft: null }));
+  const plain = { ...session, id: 'plain-root', title: 'Ordinary thread', provider: 'codex', meta: {} };
+  const worker = {
+    ...session, id: 'flow-worker', title: 'Running Flow worker', status: 'working',
+    meta: { source: 'thread_flow', flow_root: false, root_session_id: session.id, run_id: 'run1' },
+  };
+  const waiting = { ...worker, id: 'waiting-worker', title: 'Waiting Flow worker', status: 'awaiting_permission' };
+  const archived = { ...worker, id: 'archived-worker', title: 'Closed Flow worker', status: 'closed' };
+  const history = { ...plain, id: 'closed-plain', title: 'Closed ordinary thread', status: 'closed' };
+  const pinned = { ...plain, id: 'pinned-plain', title: 'Pinned ordinary thread', meta: { thread_pinned: true } };
+  const attached = { ...plain, id: 'attached-flow', title: 'Existing thread with an attached flow' };
+  const rows = fixture === 'inbox' ? [session, plain, worker, waiting, archived, history, pinned, attached] :
+    fixture === 'replies' ? [session, plain] : [session];
+  await page.route(`**/api/v1/workspaces/${workspaceId}/runtime-sessions`, (r) => json(r, started ? rows : []));
+  await page.route('**/api/v1/runtime-sessions', (r) => json(r, started ? rows : []));
+  for (const row of rows) {
+    const items: TurnItem[] = [];
+    if (fixture === 'inbox' && row.id === session.id) {
+      items.push({ ...itemBase('flow-started', 1), type: 'system_notice', message: 'Thread Flow started' });
+    }
+    if (fixture === 'replies') {
+      items.push({ ...itemBase('json-reply', 1), type: 'assistant_message', message_id: 'json-reply', text: RAW_REPLY, streaming: false });
+      items.push({ ...itemBase('references', 2), type: 'assistant_message', message_id: 'references', text: REFS, streaming: false });
+    }
+    await page.route(`**/api/v1/runtime-sessions/${row.id}`, (r) => json(r, row));
+    await page.route(`**/api/v1/runtime-sessions/${row.id}/events**`, (r) => json(r, {
+      kind: 'snapshot', snapshot_sequence: row.last_sequence, snapshot: {
+        provider_session: { status: 'ready', cwd: row.cwd, model: null, updated_at: TS, last_error: null },
+        provider_thread: null, turns: [], turn_items: items, runtime_requests: [], plans: [],
+      },
+    }));
+    await page.route(`**/api/v1/runtime-sessions/${row.id}/draft`, (r) => json(r, { revision: 0, draft: null }));
+  }
+  if (fixture === 'replies') {
+    const repo = {
+      id: 'flow-repo', workspace_id: workspaceId, path: session.cwd, name: 'flow-fixture',
+      remote_url: 'https://github.com/otto-fixture/flow-fixture.git', provider: 'github',
+      git_account_id: null, created_at: TS,
+    };
+    await page.route(`**/api/v1/workspaces/${workspaceId}/repos/detect`, (r) => json(r, repo));
+  }
   await page.addInitScript((id) => {
     localStorage.setItem('otto_workspace', id);
     localStorage.setItem('otto_firstrun_dismissed', '1');
@@ -366,6 +414,86 @@ test('/review via the slash popup, a key-combo preset, all four Flow Monitor tab
 
 // REAL daemon end-to-end (no route mocks, a real /ws/events): ottod + SQLite +
 // REST. Run with a daemon built from this tree (OTTO_E2E_BIN=<repo>/target/debug/ottod).
+test('a working Flow family rises above Pinned, then a Flow question stays visible in Needs you', async ({ page }) => {
+  const m = await setup(page, 'inbox');
+  await page.goto('/#/threads/plain-root');
+  const working = page.getByTestId('threads-working-list');
+  const pinned = page.getByTestId('threads-pinned-list');
+  const active = page.getByTestId('threads-active-list');
+  const root = page.getByTestId('thread-row-flow-root');
+  await expect(working.getByTestId('thread-row-flow-root')).toBeVisible();
+  await expect(pinned.getByTestId('thread-pinned-pinned-plain')).toBeVisible();
+  await expect(active.getByTestId('thread-row-plain-root')).toBeVisible();
+  // This existing thread has no flow metadata. The workspace run list has to seed it.
+  await expect(active.getByTestId('thread-status-attached-flow')).toHaveText('Question');
+  expect((await working.boundingBox())!.y).toBeLessThan((await pinned.boundingBox())!.y);
+  expect((await pinned.boundingBox())!.y).toBeLessThan((await active.boundingBox())!.y);
+  await page.getByTestId('thread-family-fold-flow-root').click();
+  await expect(working.getByTestId('thread-status-flow-worker')).toHaveText('Working');
+  await expect(working.getByTestId('thread-status-waiting-worker')).toHaveText('Needs you');
+
+  await root.click();
+  const thread = page.getByTestId('runtime-thread-flow-root');
+  // A lifecycle notice exists in the snapshot, but no chat messages yet.
+  await expect(thread.getByTestId('thread-flow-inline-monitor').getByTestId('flow-monitor-status')).toHaveText('Paused');
+  const ts = '2026-12-04T08:01:00Z';
+  for (const id of ['flow-worker', 'waiting-worker']) {
+    const event: RuntimeEvent = {
+      type: 'provider_session.updated', session_id: id, sequence: 2, ts,
+      provider_session: { status: 'ready', cwd: '/tmp/flows', model: null, updated_at: ts, last_error: null },
+    };
+    m.send({ type: 'agent_runtime_event', event });
+  }
+  m.send({ kind: 'run', payload: { status: 'waiting_input', updated_at: ts } });
+  await expect(active.getByTestId('thread-status-flow-root')).toHaveText('Question');
+  await expect(working.getByTestId('thread-row-flow-root')).toHaveCount(0);
+
+  const needs = page.getByTestId('threads-needs-filter');
+  await needs.click();
+  await expect(needs).toHaveAttribute('aria-pressed', 'true');
+  await expect(root).toBeVisible();
+  await expect(page.getByTestId('thread-row-plain-root')).toHaveCount(0);
+  await needs.click();
+
+  const history = page.getByTestId('threads-history-list');
+  await page.getByTestId('threads-history-toggle').click();
+  await expect(history.getByTestId('thread-history-closed-plain')).toBeVisible();
+  await expect(history.getByTestId('thread-history-archived-worker')).toHaveCount(0);
+});
+
+test('Flow replies show Markdown with raw JSON and copy, and only qualified references link', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await setup(page, 'replies');
+  await page.goto('/#/threads/flow-root');
+  const flow = page.getByTestId('runtime-thread-flow-root');
+  const reply = flow.locator('[data-rt-msg="json-reply"]');
+  await expect(reply.getByRole('heading', { name: 'Tasks' })).toBeVisible();
+  await expect(reply.locator('li')).toHaveText('Verify the rollout — Check readiness');
+  await reply.getByText('Raw JSON', { exact: true }).click();
+  await expect(reply.locator('details pre')).toHaveText(RAW_REPLY);
+  await reply.getByTestId('runtime-copy-reply').click();
+  const clipboard = () => page.evaluate(() => navigator.clipboard.readText());
+  await expect.poll(clipboard).toBe(RAW_REPLY);
+
+  const references = flow.locator('[data-rt-msg="references"]');
+  await expect(references).toContainText('Steps #1 and #2.');
+  await expect(references.getByRole('link')).toHaveCount(3);
+  await expect(references.getByRole('link', { name: 'owner/repo#99' })).toHaveAttribute('href', 'https://github.com/owner/repo/issues/99');
+  for (const [label, path] of [['#265', 'pull/265'], ['#42', 'issues/42']]) {
+    const chip = references.getByRole('link', { name: label, exact: true });
+    // The chip's destination is resolved against the thread's repo at click time.
+    await chip.click({ button: 'right' });
+    await page.getByRole('menuitem', { name: 'Copy link', exact: true }).click();
+    await expect.poll(clipboard).toBe(`https://github.com/otto-fixture/flow-fixture/${path}`);
+  }
+
+  await page.getByTestId('thread-row-plain-root').click();
+  const plain = page.getByTestId('runtime-thread-plain-root').locator('[data-rt-msg="json-reply"]');
+  await expect(plain).toContainText(RAW_REPLY);
+  await expect(plain.getByText('Raw JSON', { exact: true })).toHaveCount(0);
+  await expect(plain.getByRole('heading', { name: 'Tasks' })).toHaveCount(0);
+});
+
 test('real daemon: 10 built-in presets, a custom preset + shortcut and a built-in override persist across reloads, reset and delete', async ({ page }) => {
   test.setTimeout(180_000);
   const { ctx, base } = await apiCtx();
@@ -431,7 +559,7 @@ test('real daemon: 10 built-in presets, a custom preset + shortcut and a built-i
 
   // The daemon's presets reach the strip and the modal; IDE is GA.
   const firstLoad = page.waitForResponse((r) => r.url().includes('/api/v1/thread-flows/presets') && r.request().method() === 'GET');
-  await page.goto('/#/threads');
+  await page.goto('/#/threads/new');
   expect((await firstLoad).status()).toBe(200);
   await expect(page.getByTestId('new-thread-stage')).toBeVisible({ timeout: 45_000 });
   await expect(page.getByText('IDE (Beta)')).toHaveCount(0);

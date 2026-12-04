@@ -92,6 +92,11 @@ class ContextMenuStore {
    *  component closure reachable from it) after the user navigated away. */
   private lastTrigger: WeakRef<HTMLElement> | null = null;
 
+  /** Use the current position while the trigger survives a viewport change. */
+  anchorRect(): AnchorRect | null {
+    return this.anchor ? visibleRect(this.liveTrigger()) ?? this.anchor : null;
+  }
+
   private routeHooked = false;
   /** The route path (hash without its query) the open menu belongs to. */
   private routePath = '';

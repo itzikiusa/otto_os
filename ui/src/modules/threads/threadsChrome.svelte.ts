@@ -56,6 +56,13 @@ class ThreadsChrome {
   lastProjectByWs = $state<Record<string, string>>({});
   /** The subagent open as the right panel's tab (not remembered). */
   subagentId = $state<string | null>(null);
+  /** A provider-native subagent (Claude Agent/Task, agy swarm) open in the right panel's Subagent tab. */
+  subagentTask = $state<{ sessionId: string; itemId: string; title: string } | null>(null);
+  selectSubagentTask(sessionId: string, itemId: string, title: string): void {
+    this.subagentId = null;
+    this.subagentTask = { sessionId, itemId, title };
+  }
+
   /** Pane temporarily zoomed to fill the multi-pane canvas (not persisted). */
   zoomedPaneId = $state<string | null>(null);
   /** Sync scroll across council panes (session-only). */

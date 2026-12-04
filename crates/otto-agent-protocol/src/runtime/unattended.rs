@@ -29,6 +29,8 @@ pub const AUTO_TURN_GRACE: Duration = Duration::from_secs(10);
 pub const RESUME_REFUSED: &str = "the agent could not resume its earlier conversation";
 /// Background work a settled step may still wait on, at most.
 pub const BACKGROUND_LIMIT: Duration = Duration::from_secs(45 * 60);
+const ACTIVITY_INTERVAL: Duration = Duration::from_secs(5);
+const ACTIVE_STREAM_WINDOW: Duration = Duration::from_secs(120);
 
 /// How a wait may end early.
 #[derive(Clone)]
@@ -36,9 +38,10 @@ pub struct TurnOpts {
     pub cancel: CancelSignal,
     /// The step's hard budget (an unanswered wait included).
     pub deadline: Option<Duration>,
-    /// No event for this long (paused while a request waits on a person or
-    /// background work runs) ends it.
+    /// No provider progress for this long ends the wait, except while a
+    /// request waits on a person or background work runs.
     pub no_progress: Option<Duration>,
+    /// Background-only budget. `Duration::MAX` leaves it to the caller.
     pub background_limit: Duration,
     /// A pre-admitted machine place for the spawn this turn may need (a
     /// dormant or closed thread respawning); claimed by the spawn.
@@ -54,6 +57,12 @@ impl TurnOpts {
             background_limit: BACKGROUND_LIMIT,
             permit: None,
         }
+    }
+
+    /// Use `None` when the caller owns the background-work budget.
+    pub fn with_background_limit(mut self, limit: Option<Duration>) -> Self {
+        self.background_limit = limit.unwrap_or(Duration::MAX);
+        self
     }
 }
 
@@ -300,9 +309,11 @@ impl AgentRuntime {
     ) -> Result<SettledTurn> {
         let started = Instant::now();
         let root = self.live(id).await?;
+        self.card_swarm_members(&root).await;
         let mut descendants: Vec<(Id, Arc<Live>)> = Vec::new();
         let mut reported: Vec<Wait> = Vec::new();
         let mut shown = Vec::new();
+        let mut last_report: Option<(Instant, Instant)> = None;
         let mut sideband_after: Option<u64> = None;
         let mut background_since: Option<Instant> = None;
         let ended = loop {
@@ -328,6 +339,31 @@ impl AgentRuntime {
                 continue;
             }
             let now = Instant::now();
+            let waiting = !look.waits.is_empty();
+            // Subagent changes are reported immediately. Other progress is
+            // coalesced, including the final update in a burst.
+            let mut heartbeat_due = look
+                .last_activity
+                .and_then(|at| match last_report {
+                    None => Some(now),
+                    Some((reported_activity, sent_at)) if at > reported_activity => {
+                        Some(sent_at + ACTIVITY_INTERVAL)
+                    }
+                    _ => None,
+                })
+                .filter(|_| !waiting);
+            let rows_changed = look.subagents != shown;
+            if !waiting && (rows_changed || heartbeat_due.is_some_and(|t| t <= now)) {
+                shown = std::mem::take(&mut look.subagents);
+                let mut activity = sub_activity(&shown);
+                if !rows_changed && activity.pending_tasks == 0 {
+                    activity.phase = if look.turn { "Working" } else { "Finishing" }.into();
+                }
+                activity.last_progress_at = Some(activity.updated_at);
+                on(StepEvent::Activity(activity));
+                last_report = look.last_activity.map(|at| (at, now));
+                heartbeat_due = None;
+            }
             // Requests waiting on a person: new ones first, then cleared ones.
             for w in &look.waits {
                 if !reported.iter().any(|r| r.key == w.key) {
@@ -345,12 +381,6 @@ impl AgentRuntime {
                     by,
                 });
             }
-            // The step's sub-agent rows (the PTY path's phase feed has them too).
-            if look.subagents != shown {
-                shown = std::mem::take(&mut look.subagents);
-                on(StepEvent::Activity(sub_activity(&shown)));
-            }
-            let waiting = !look.waits.is_empty();
             reported = std::mem::take(&mut look.waits);
             if look.closed {
                 break Ended::Settled;
@@ -398,8 +428,8 @@ impl AgentRuntime {
             ) {
                 next.push((at + d, Ended::NoProgress));
             }
-            if let Some(t) = background_since {
-                next.push((t + opts.background_limit, Ended::BackgroundLimit));
+            if let Some(t) = background_since.and_then(|t| t.checked_add(opts.background_limit)) {
+                next.push((t, Ended::BackgroundLimit));
             }
             // Only a wake-up: once past, the grace is `settled`'s to judge,
             // and it must not hide a limit that is due behind it.
@@ -412,7 +442,12 @@ impl AgentRuntime {
             if let Some((_, e)) = next.first().filter(|(t, _)| *t <= now) {
                 break *e;
             }
-            let timer = next.first().map(|(t, _)| *t);
+            let timer = next
+                .first()
+                .map(|(t, _)| *t)
+                .into_iter()
+                .chain(heartbeat_due)
+                .min();
             tokio::select! {
                 _ = futures_util::future::select_all(wakes.iter_mut().map(|w| w.as_mut())) => {}
                 _ = opts.cancel.cancelled() => {}
@@ -452,7 +487,7 @@ impl AgentRuntime {
             look.background = !st.session.background_tasks.is_empty();
             (look.ready_queue, look.held_wake) = queue_state(&st);
             look.pending = has_pending(&st);
-            look.last_activity = Some(st.last_activity);
+            look.last_activity = Some(st.last_provider_activity());
             look.background_ended = st.background_ended_idle_at;
             for r in st.proj.requests.values() {
                 if r.status == RuntimeRequestStatus::Pending {
@@ -515,7 +550,7 @@ impl AgentRuntime {
                     }
                     look.background_below |= background && !turn;
                     look.held_wake |= held;
-                    look.last_activity = look.last_activity.max(Some(st.last_activity));
+                    look.last_activity = look.last_activity.max(Some(st.last_provider_activity()));
                     look.background_ended = look.background_ended.max(st.background_ended_idle_at);
                     // A sub-thread's question goes to its opener's agent first:
                     // it needs a person only when that agent left it pending.
@@ -710,29 +745,26 @@ impl AgentRuntime {
         }))
     }
 
-    /// Whether the current turn has an actively running tool/command item
-    /// (shell command, MCP/dynamic tool, web search, file change, or subagent).
-    /// Deliberately excludes `AssistantMessage`/`Reasoning` `streaming: true`
-    /// items so a dead/hung provider stream with no arriving deltas is still
-    /// caught by the flow stall watchdog (live deltas reset the heartbeat via
-    /// `Activity` events).
+    /// Whether this thread or an open descendant has active work. A streaming
+    /// item counts only while the thread has shown recent progress.
     pub async fn turn_has_active_work(&self, id: &Id) -> Result<bool> {
         let live = self.live(id).await?;
-        let state = live.lock();
-        Ok(state.turn.as_ref().is_some_and(|turn| {
-            state.proj.items.values().any(|item| {
-                item.turn_id.as_ref() == Some(&turn.id)
-                    && item.status == TurnItemStatus::Running
-                    && matches!(
-                        item.kind,
-                        TurnItemKind::CommandExecution { .. }
-                            | TurnItemKind::DynamicTool { .. }
-                            | TurnItemKind::WebSearch { .. }
-                            | TurnItemKind::FileChange { .. }
-                            | TurnItemKind::Subagent { .. }
-                    )
-            })
-        }))
+        self.card_swarm_members(&live).await;
+        if state_has_active_work(&live.lock()) {
+            return Ok(true);
+        }
+        for child in self.family(id).await.into_iter().skip(1) {
+            if let Some(live) = self.inner.live.get(&child).map(|l| Arc::clone(l.value())) {
+                let st = live.lock();
+                if state_has_active_work(&st)
+                    || (st.turn.is_some()
+                        && st.last_provider_activity().elapsed() < ACTIVE_STREAM_WINDOW)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// The thread's latest turn ordinal (a new turn gets the next one).
@@ -760,6 +792,39 @@ impl AgentRuntime {
         auto_close::release_locked(&self.inner, &live, &mut st);
         Ok(())
     }
+}
+
+impl State {
+    fn last_provider_activity(&self) -> Instant {
+        self.last_activity
+    }
+}
+
+fn state_has_active_work(st: &State) -> bool {
+    if !st.session.background_tasks.is_empty() {
+        return true;
+    }
+    let recent = st.last_provider_activity().elapsed() < ACTIVE_STREAM_WINDOW;
+    st.turn.as_ref().is_some_and(|turn| {
+        st.proj.items.values().any(|item| {
+            item.turn_id.as_ref() == Some(&turn.id)
+                && item.status == TurnItemStatus::Running
+                && match item.kind {
+                    TurnItemKind::CommandExecution { .. }
+                    | TurnItemKind::DynamicTool { .. }
+                    | TurnItemKind::WebSearch { .. }
+                    | TurnItemKind::FileChange { .. }
+                    | TurnItemKind::Subagent { .. } => true,
+                    TurnItemKind::Reasoning {
+                        streaming: true, ..
+                    }
+                    | TurnItemKind::AssistantMessage {
+                        streaming: true, ..
+                    } => recent,
+                    _ => false,
+                }
+        })
+    })
 }
 
 impl Live {

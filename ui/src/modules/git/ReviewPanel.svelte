@@ -1552,7 +1552,7 @@
     /* The absolutely-positioned Configure button collides with the empty-state
        title on a narrow phone — drop it back into normal flow, full-width. */
     .rp-cfg-btn {
-      position: static;
+      position: relative; inset: auto;
       width: 100%;
       margin-top: 8px;
       min-height: var(--hit-min);

@@ -141,7 +141,7 @@ test('a background command opens its launch call and output, running or finished
 });
 
 test('swarm members without a card join the list; carded ones are not repeated', async () => {
-  const { withSwarm } = await import('../src/modules/threads/runtime/agentTasks.ts');
+  const { withSwarm } = await import('../src/modules/threads/runtime/swarmTasks.ts');
   const carded = card('t1:swarm:echoer', 'echoer', 'running', '2026-11-13T10:00:00Z', { tool_name: 'swarm' });
   const t = withSwarm(agentTasks([carded], []), [
     { name: 'echoer', killed: false },
@@ -223,7 +223,7 @@ test('structured task_settlement, due_at deadlines, and top-level dynamic_tool s
 });
 
 test('a swarm row and a swarm subagent card both name their agy member; other rows none', async () => {
-  const { swarmMemberOf, withSwarm } = await import('../src/modules/threads/runtime/agentTasks.ts');
+  const { swarmMemberOf, withSwarm } = await import('../src/modules/threads/runtime/swarmTasks.ts');
   const carded = card('t1:swarm:echoer', 'echoer', 'running', '2026-11-13T10:00:00Z', { tool_name: 'swarm' });
   const plain = card('t1:tool:a', 'alpha', 'running', '2026-11-13T10:00:00Z');
   const items = [carded, plain];

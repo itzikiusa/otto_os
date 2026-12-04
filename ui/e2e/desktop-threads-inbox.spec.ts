@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { apiCtx } from './seed';
 import { requireThreadMeta } from './daemonFeatures';
 import { expectFullyInViewport, expectNoHorizontalOverflow, showThreadList } from './helpers';
+import type { BackgroundTask } from '../src/lib/api/types';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // The Threads sidebar as an inbox (docs/features/threads.md "The sidebar"),
@@ -21,11 +22,11 @@ let wsId = '';
 let root = '';
 const ids: Record<string, string> = {};
 
-async function waitStatus(id: string, ok: (r: Record<string, unknown>) => boolean): Promise<void> {
+async function waitStatus(id: string, ok: (r: Record<string, unknown>) => boolean): Promise<Record<string, unknown>> {
   let last: Record<string, unknown> = {};
   for (let i = 0; i < 120; i++) {
     last = (await (await ctx.get(`${base}/api/v1/runtime-sessions/${id}`)).json()) as Record<string, unknown>;
-    if (ok(last)) return;
+    if (ok(last)) return last;
     await new Promise((r) => setTimeout(r, 250));
   }
   const ev = await (await ctx.get(`${base}/api/v1/runtime-sessions/${id}/events?after_sequence=0`)).text();
@@ -179,23 +180,26 @@ test('the sidebar is an inbox: status words, needs you first, Working and Histor
   await expect(word(page, 'working')).toHaveText(/^Working \d+[smh]/, { timeout: 15_000 });
 });
 
-test('Working and History stay pinned above the footer while the list scrolls', async ({ page }) => {
+test('Working sits at the top of the list and History stays pinned above the footer', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await open(page, ids.idle);
   const side = page.getByTestId('threads-sidebar');
   const fold = side.getByTestId('threads-working-toggle');
+  const main = side.getByTestId('threads-active-list');
   const history = side.getByTestId('threads-history-toggle');
   await expect(fold).toBeVisible();
-  // Not part of the scrolling list: they sit between it and the footer.
-  expect(await fold.evaluate((el) => !!el.closest('.th-scroll'))).toBe(false);
+  // Working lives right at the top of the scrolling list (above the active list);
+  // History stays pinned between the list and the footer.
+  expect(await fold.evaluate((el) => !!el.closest('.th-scroll'))).toBe(true);
   expect(await history.evaluate((el) => !!el.closest('.th-scroll'))).toBe(false);
-  // …and the pane's bottom: its footer when it has something to say, else its own edge.
+  expect((await fold.boundingBox())!.y).toBeLessThan((await main.boundingBox())!.y);
+  // …and History sits at the pane's bottom: above its footer when visible, else its own edge.
   const footEl = side.locator('.side-pane-foot');
   const sideBox = (await side.boundingBox())!;
   const bottom = (await footEl.isVisible()) ? (await footEl.boundingBox())!.y : sideBox.y + sideBox.height;
   const h = (await history.boundingBox())!;
   expect(bottom - (h.y + h.height)).toBeLessThan(60);
-  // An open fold takes at most ~40 % of the sidebar and scrolls inside.
+  // An open History fold takes at most ~40 % of the sidebar and scrolls inside.
   const sb = (await side.boundingBox())!;
   const folds = (await side.locator('.th-folds').boundingBox())!;
   expect(folds.height).toBeLessThanOrEqual(sb.height * 0.42);
@@ -346,4 +350,74 @@ test('screenshots: the sidebar, light and dark, desktop and phone', async ({ pag
     await p.screenshot({ path: join(SHOTS, `${tag}-phone-${scheme}.png`) });
   }
   await phone.close();
+});
+
+
+async function openNativeWorker(page: Page, key: string, seconds: number) {
+  await page.setViewportSize({ width: 1600, height: 1000 });
+  const id = await thread(key, 'claude', 'fieldnotes', 'Native subagent inbox', null);
+  await open(page, id);
+  const conversation = page.getByTestId(`runtime-thread-${id}`);
+  const input = conversation.getByTestId('runtime-composer');
+  await input.fill(`agent ${seconds}`);
+  await input.press('Enter');
+  const running = await waitStatus(id, (row) => Array.isArray(row.background_tasks) &&
+    row.background_tasks.some((task) => task.kind === 'agent' && task.label === 'PR sweep'));
+  const task = (running.background_tasks as BackgroundTask[]).find((t) => t.kind === 'agent' && t.label === 'PR sweep')!;
+  await expect(conversation.getByText("I'm waiting for the PR sweep to come back.")).toBeVisible();
+
+  const sidebar = page.getByTestId('threads-sidebar');
+  await sidebar.getByTestId(`thread-family-fold-${id}`).click();
+  const native = sidebar.locator(`[data-testid^="thread-native-task-${id}-"]`);
+  await expect(native).toHaveCount(1);
+  await expect(native).toContainText('PR sweep');
+  await expect(native).toContainText('Working');
+  await native.click();
+
+  const pane = page.getByTestId('runtime-subagent-task-pane');
+  await expect(pane).toBeVisible();
+  await expect(pane).toHaveAttribute('data-item', task.item_id ?? task.id);
+  await expect(pane.getByText('Sweep the open PRs')).toBeVisible();
+  await expect(pane.getByText('Activity', { exact: true })).toBeVisible();
+  await expect(pane.getByText('Looking at PRs')).toBeVisible();
+  return { id, native, pane, task };
+}
+
+test('stopping a native subagent from its task pane settles that task', async ({ page }) => {
+  const { id, native, pane, task } = await openNativeWorker(page, 'native-stop', 120);
+  const stop = pane.getByRole('button', { name: 'Stop PR sweep', exact: true });
+  const requested = page.waitForResponse((r) => r.request().method() === 'POST' &&
+    new URL(r.url()).pathname.startsWith(`/api/v1/runtime-sessions/${id}/tasks/`) && r.url().endsWith('/stop'));
+  await stop.click();
+  const response = await requested;
+  expect(response.ok(), await response.text()).toBeTruthy();
+  expect(await response.json()).toMatchObject({ task_id: task.id, outcome: 'native' });
+  await waitStatus(id, (row) => !Array.isArray(row.background_tasks) ||
+    !row.background_tasks.some((work) => work.id === task.id));
+  await expect(pane).toHaveAttribute('data-item', task.item_id ?? task.id);
+  await expect(pane.locator('.stp-status')).toHaveAttribute('data-tone', 'stopped');
+  await expect(pane.locator('.stp-status')).toHaveText(/^\s*Stopped\b/);
+  await expect(stop).toBeHidden();
+  await expect(native).toHaveCount(1);
+  await expect(native).toContainText('Stopped');
+});
+
+test('a naturally completed native subagent reopens with its result from the right sidebar', async ({ page }) => {
+  const { native, pane } = await openNativeWorker(page, 'native-result', 15);
+  await expect(pane.getByText('Found 2 open PRs')).toBeVisible({ timeout: 30_000 });
+
+  await page.getByTestId('threads-tab-close-subagent').click();
+  await expect(pane).toBeHidden();
+  const toggle = page.getByTestId('threads-toggle-inspector');
+  if (await toggle.getAttribute('aria-pressed') !== 'true') await toggle.click();
+  const inspector = page.getByTestId('threads-inspector');
+  const details = inspector.getByTestId('thread-details-card');
+  await details.getByTestId('details-previous').click();
+  const task = details.getByTestId('details-subagent').filter({ hasText: 'PR sweep' });
+  await expect(task).toHaveCount(1);
+  await task.getByRole('button', { name: /PR sweep/ }).click();
+  await expect(pane.getByText('Sweep the open PRs')).toBeVisible();
+  await expect(pane.getByText('Looking at PRs')).toBeVisible();
+  await expect(pane.getByText('Found 2 open PRs')).toBeVisible();
+  await expect(native).toHaveCount(1);
 });

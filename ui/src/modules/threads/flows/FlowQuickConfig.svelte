@@ -4,20 +4,13 @@
   // Optimization), the four knobs people change most, Edit preset and Launch.
   import type { FlowPreset, FlowRoleAssignment } from '../../../lib/api/types';
   import Icon from '../../../lib/components/Icon.svelte';
-  import { clampInt, presetIcon, presetSummary, shortcutLabel } from './flowModel';
+  import { clampInt, presetIcon, presetSummary, shortcutLabel, type QuickConfig } from './flowModel';
   import { roleLabel } from './flowProviders';
 
-  interface Quick {
-    skills: string;
-    links: string;
-    max_parallel_agents: number;
-    max_worktrees: number;
-    review_fix_iterations: number;
-    delegate_questions_to_ai: boolean;
-  }
   interface Props {
     preset: FlowPreset;
-    quick: Quick;
+    quick: QuickConfig;
+    /** Starting (worktree, folder check, the flow itself): Launch spins and waits. */
     busy: boolean;
     viaShortcut: boolean;
     onpick?: (e: MouseEvent) => void;
@@ -33,6 +26,14 @@
   const summary = $derived(presetSummary({ ...c, ...quick, skills: c.skills }));
   // An unset role inherits: say so, so "Claude · Opus" is never mistaken for a pin.
   const who = (a: FlowRoleAssignment | null | undefined): string => `${roleLabel(a)}${a?.provider ? '' : ' (default)'}`;
+
+  /** A knob left (blur / Enter): clamped, and the box shows the clamped value
+   *  even when the knob already held it (`value` alone wouldn't repaint). */
+  function knob(e: Event & { currentTarget: HTMLInputElement }, k: 'max_parallel_agents' | 'max_worktrees' | 'review_fix_iterations', min: number, max: number): void {
+    const v = clampInt(e.currentTarget.value, min, max, c[k]);
+    quick[k] = v;
+    e.currentTarget.value = String(v);
+  }
 </script>
 
 <section class="fqc" aria-label="{preset.name} launch settings" data-testid="flow-quick-config">
@@ -59,7 +60,7 @@
     >
       Options <Icon name={optionsOpen ? 'chevronUp' : 'chevronDown'} size={12} />
     </button>
-    <button type="button" class="btn small primary" disabled={busy} data-testid="flow-launch" onclick={onlaunch}>
+    <button type="button" class="btn small primary" disabled={busy} aria-busy={busy} data-testid="flow-launch" onclick={onlaunch}>
       {#if busy}<span class="spinner" aria-hidden="true"></span>{:else}<Icon name="play" size={12} />{/if}
       Launch
     </button>
@@ -85,9 +86,9 @@
       </div>
       <div class="fqc-knobs">
         {#if !c.read_only}
-          <label>Agents <input class="input fqc-num" type="number" min="1" max="12" value={quick.max_parallel_agents} onchange={(e) => (quick.max_parallel_agents = clampInt(e.currentTarget.value, 1, 12, c.max_parallel_agents))} /></label>
-          <label>Worktrees <input class="input fqc-num" type="number" min="1" max="12" value={quick.max_worktrees} onchange={(e) => (quick.max_worktrees = clampInt(e.currentTarget.value, 1, 12, c.max_worktrees))} /></label>
-          <label>Review rounds <input class="input fqc-num" type="number" min="0" max="10" value={quick.review_fix_iterations} onchange={(e) => (quick.review_fix_iterations = clampInt(e.currentTarget.value, 0, 10, c.review_fix_iterations))} /></label>
+          <label>Agents <input class="input fqc-num" type="number" min="1" max="12" value={quick.max_parallel_agents} onchange={(e) => knob(e, 'max_parallel_agents', 1, 12)} /></label>
+          <label>Worktrees <input class="input fqc-num" type="number" min="1" max="12" value={quick.max_worktrees} onchange={(e) => knob(e, 'max_worktrees', 1, 12)} /></label>
+          <label>Review rounds <input class="input fqc-num" type="number" min="0" max="10" value={quick.review_fix_iterations} onchange={(e) => knob(e, 'review_fix_iterations', 0, 10)} /></label>
         {/if}
         <label class="fqc-check"><input type="checkbox" bind:checked={quick.delegate_questions_to_ai} /> Let AI answer questions</label>
       </div>

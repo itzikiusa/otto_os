@@ -156,20 +156,31 @@ impl AgentRuntime {
     /// access mode (never wider than the opener's), grouped under the
     /// caller's root; the opening prompt (if any) is sent framed.
     pub async fn open_peer(&self, caller: &Id, mut req: OpenPeerReq) -> Result<RuntimeSession> {
+        use otto_core::agent_runtime::{ChildOpener, CHILD_META_KEY};
+
         let only_slug_meta = req.meta.as_ref().is_none_or(|m| {
             m.as_object().is_some_and(|o| {
                 o.keys()
                     .all(|k| k == otto_core::agent_runtime::PROVIDER_SLUG_META_KEY)
             })
         });
-        if only_slug_meta {
-            let child_obj =
-                children::child_meta(caller, otto_core::agent_runtime::ChildOpener::Agent);
+        let flow_worker = req
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("source"))
+            .and_then(|s| s.as_str())
+            == Some("thread_flow");
+        if only_slug_meta || flow_worker {
+            let by = if flow_worker {
+                ChildOpener::Person
+            } else {
+                ChildOpener::Agent
+            };
+            let child_obj = children::child_meta(caller, by);
             let target = req.meta.get_or_insert_with(|| serde_json::json!({}));
-            if let (Some(dst), Some(src)) = (target.as_object_mut(), child_obj.as_object()) {
-                for (k, v) in src {
-                    dst.insert(k.clone(), v.clone());
-                }
+            if let Some(dst) = target.as_object_mut() {
+                dst.entry(CHILD_META_KEY)
+                    .or_insert_with(|| child_obj[CHILD_META_KEY].clone());
             }
         }
         self.open_linked(caller, req, true).await

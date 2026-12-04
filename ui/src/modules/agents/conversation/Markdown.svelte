@@ -95,7 +95,7 @@
     emoji?: boolean;
   }
   let { md, small = false, streaming = false, emoji = true }: Props = $props();
-  const ctx = getContext<ConvContext | undefined>(CONV_CTX);
+  const ctx = getContext<(Partial<ConvContext> & { issueUrl?: (n: number, kind?: 'pr' | 'issue') => string | null }) | undefined>(CONV_CTX);
   // File references resolve against the session's folders (lib/pathLinks): the
   // conversation view's session, or the Threads runtime thread hosting us.
   const linkHost = getContext<(() => PathLinkTarget) | undefined>(PATH_LINK_CTX);
@@ -285,6 +285,11 @@
     else toasts.error('Couldn’t copy', `The clipboard isn’t available here. Select the text and copy it manually: ${what}`);
   }
 
+  function issueHref(a: HTMLAnchorElement): string | null {
+    if (!a.dataset.raw) return null;
+    return ctx?.issueUrl?.(Number(a.dataset.raw), a.classList.contains('pr') ? 'pr' : 'issue') ?? null;
+  }
+
   /** A file reference, an issue chip or an external link — what it opens. */
   function activate(a: HTMLAnchorElement, alt: boolean): boolean {
     if (a.classList.contains('file-ref')) {
@@ -294,7 +299,7 @@
     }
     if (a.classList.contains('ref-chip') && a.dataset.raw) {
       const n = Number(a.dataset.raw);
-      const url = ctx?.issueUrl?.(n) ?? null;
+      const url = issueHref(a);
       if (url) openUrl(url, alt);
       else toasts.info(`#${n}`, 'No GitHub remote is known for this session’s repository');
       return true;
@@ -342,7 +347,7 @@
       showPathLinkMenu(e, fileRef(a), linkTarget(), linkOpts, a);
       return;
     }
-    const href = a.getAttribute('href') ?? (a.dataset.raw ? ctx?.issueUrl?.(Number(a.dataset.raw)) : null) ?? '';
+    const href = a.getAttribute('href') ?? issueHref(a) ?? '';
     if (!/^https?:/i.test(href)) return;
     e.preventDefault();
     ctxMenu.show(e, [

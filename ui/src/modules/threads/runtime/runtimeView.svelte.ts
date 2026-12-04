@@ -166,6 +166,7 @@ export class RuntimeViews {
   /** Keyed live streaming overlay (`sessionId -> itemId -> TurnItem`) so prose
    *  deltas update the single streaming row without copying `p.items`. */
   liveItems = new SvelteMap<string, Record<string, TurnItem>>();
+  liveSeq = new SvelteMap<string, number>();
   /** A failed first load of an open thread, by session id. */
   loadError = $state<Record<string, string>>({});
   /** Threads that answered 404 (deleted) or 403 (not readable by this person), by session id. */
@@ -243,11 +244,11 @@ export class RuntimeViews {
   }
 
   /** Trim loaded older pages when returning to the live tail so long-lived views stay bounded. */
-  trimHistoryToLiveTail(id: string): void {
+  trimHistoryToLiveTail(id: string, selectedItemId?: string): void {
     const p = this.projections[id];
     const keep = defaultTailTurns() * 2;
     if (!p || p.turns.length <= keep) return;
-    const trimmed = trimProjectionToTail(p, keep);
+    const trimmed = trimProjectionToTail(p, keep, selectedItemId);
     if (trimmed !== p) this.projections[id] = trimmed;
   }
 
@@ -511,6 +512,7 @@ export class RuntimeViews {
       if (projection !== prev) this.projections[id] = projection;
     }
     this.liveItems.delete(id);
+    this.liveSeq.delete(id);
   }
 
   private applyOverlayOrBatch(id: string, view: View, batch: RuntimeEvent[]): void {
@@ -531,6 +533,7 @@ export class RuntimeViews {
         }
       }
       this.liveItems.set(id, nextMap);
+      this.liveSeq.set(id, view.overlaySeq);
       view.lastLiveFlushAt = Date.now();
       return;
     }
@@ -739,7 +742,8 @@ export class RuntimeViews {
       this.itemError = restErr;
     }
     this.loadingItem = { ...this.loadingItem, [key]: true };
-    const signal = this.views.get(id)?.abortCtrl.signal;
+    const view = this.views.get(id);
+    const signal = view?.abortCtrl.signal;
     const req = api
       .get<RuntimeTurnItemDetailResponse>(`/runtime-sessions/${id}/items/${encodeURIComponent(itemId)}`, signal)
       .then((res) => {
@@ -748,13 +752,15 @@ export class RuntimeViews {
             ? (res as { item: TurnItem }).item
             : res;
         const latest = this.projections[id];
-        if (this.views.has(id) && latest) {
-          this.projections[id] = replaceHydratedItem(latest, item);
+        if (view && this.views.get(id) === view && latest) {
+          const next = replaceHydratedItem(latest, item);
+          if (next !== latest) this.projections[id] = next;
+          return next.items.find((it) => it.id === item.id) ?? null;
         }
         return item;
       })
       .catch((e) => {
-        if (this.views.has(id) && !isAborted(e)) {
+        if (view && this.views.get(id) === view && !isAborted(e)) {
           this.itemError = { ...this.itemError, [key]: loadErrorText(e) };
         }
         return null;

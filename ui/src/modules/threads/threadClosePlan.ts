@@ -10,6 +10,8 @@ interface ThreadRow {
 }
 
 const parentOf = (r: ThreadRow): string | null => {
+  const root = r.meta?.root_session_id;
+  if (r.meta?.source === 'thread_flow' && typeof root === 'string' && root && root !== r.id) return root;
   const c = r.meta?.child_of as { id?: unknown } | undefined;
   return c && typeof c.id === 'string' ? c.id : null;
 };

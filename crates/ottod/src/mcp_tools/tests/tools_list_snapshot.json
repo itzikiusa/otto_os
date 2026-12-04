@@ -5280,6 +5280,10 @@
         },
         "reason": {
           "type": "string"
+        },
+        "adopt_reply": {
+          "type": "boolean",
+          "description": "Resume: adopt the root thread's JSON reply."
         }
       }
     },
@@ -5287,8 +5291,7 @@
       "type": "object",
       "required": [
         "run_id",
-        "question_id",
-        "answer"
+        "question_id"
       ],
       "properties": {
         "run_id": {
@@ -5302,7 +5305,8 @@
           "type": "string"
         },
         "answer": {
-          "type": "string"
+          "type": "string",
+          "description": "Unless dismiss."
         },
         "dismiss": {
           "type": "boolean"

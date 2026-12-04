@@ -3,6 +3,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -37,6 +38,7 @@ pub enum HolderEvent {
 
 enum ClientCmd {
     Stdin(String),
+    StdinConfirmed { id: u64, line: String },
     CloseStdin,
     Signal(HolderSignal),
     Detach(Box<HolderCheckpoint>),
@@ -49,6 +51,8 @@ pub struct HolderClient {
     cp_tx: watch::Sender<Option<HolderCheckpoint>>,
     writer_task: JoinHandle<()>,
     socket_path: PathBuf,
+    stdin_acks: Option<watch::Receiver<Option<(u64, bool)>>>,
+    next_stdin_id: AtomicU64,
 }
 
 impl HolderClient {
@@ -58,6 +62,27 @@ impl HolderClient {
 
     pub fn send_stdin(&self, line: String) -> bool {
         self.cmd_tx.send(ClientCmd::Stdin(line)).is_ok()
+    }
+
+    pub(crate) fn supports_stdin_confirmation(&self) -> bool {
+        self.stdin_acks.is_some()
+    }
+
+    pub(crate) fn send_stdin_confirmed(
+        &self,
+        line: String,
+    ) -> Option<impl std::future::Future<Output = bool> + use<>> {
+        let mut receipts = self.stdin_acks.clone()?;
+        let id = self.next_stdin_id.fetch_add(1, Ordering::Relaxed);
+        self.cmd_tx
+            .send(ClientCmd::StdinConfirmed { id, line })
+            .ok()?;
+        Some(async move {
+            receipts
+                .wait_for(|ack| ack.is_some_and(|(got, _)| got >= id))
+                .await
+                .is_ok_and(|ack| *ack == Some((id, true)))
+        })
     }
 
     pub fn close_stdin(&self) {
@@ -84,6 +109,8 @@ impl HolderClient {
                 cp_tx,
                 writer_task,
                 socket_path: PathBuf::from("/tmp/otto-holder-test.sock"),
+                stdin_acks: None,
+                next_stdin_id: AtomicU64::new(0),
             },
             cp_rx,
         )
@@ -314,7 +341,7 @@ async fn adopt_socket_inner(
     )
     .await?;
 
-    let (holder_pid, child_pid, checkpoint, exited, replay_lines) =
+    let (holder_pid, child_pid, checkpoint, exited, replay_lines, stdin_ack) =
         tokio::time::timeout(CONNECT_TIMEOUT, async {
             let hello = read_frame::<_, HolderFrame>(&mut reader, &mut buf)
                 .await?
@@ -323,6 +350,7 @@ async fn adopt_socket_inner(
                 })?;
             let HolderFrame::Hello {
                 proto_version,
+                stdin_ack,
                 holder_pid,
                 child_pid,
                 checkpoint,
@@ -363,7 +391,7 @@ async fn adopt_socket_inner(
                     _ => {}
                 }
             }
-            Ok::<_, io::Error>((holder_pid, child_pid, cp, exited, replay))
+            Ok::<_, io::Error>((holder_pid, child_pid, cp, exited, replay, stdin_ack))
         })
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "holder handshake timed out"))??;
@@ -378,6 +406,11 @@ async fn adopt_socket_inner(
                     match cmd {
                         Some(ClientCmd::Stdin(line)) => {
                             if write_frame(&mut write_half, &DaemonFrame::Stdin { line }).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(ClientCmd::StdinConfirmed { id, line }) => {
+                            if write_frame(&mut write_half, &DaemonFrame::StdinConfirmed { id, line }).await.is_err() {
                                 break;
                             }
                         }
@@ -433,13 +466,21 @@ async fn adopt_socket_inner(
     } else {
         ((Vec::new(), None), replay_lines)
     };
-    tokio::spawn(stream_holder_events(reader, ev_tx, initial_for_stream));
+    let (ack_tx, ack_rx) = watch::channel(None);
+    tokio::spawn(stream_holder_events(
+        reader,
+        ev_tx,
+        initial_for_stream,
+        ack_tx,
+    ));
 
     let client = HolderClient {
         cmd_tx,
         cp_tx,
         writer_task,
         socket_path: socket_path.to_path_buf(),
+        stdin_acks: stdin_ack.then_some(ack_rx),
+        next_stdin_id: AtomicU64::new(0),
     };
     Ok(AdoptedHolder {
         socket_path: socket_path.to_path_buf(),
@@ -457,6 +498,7 @@ async fn stream_holder_events(
     mut reader: BufReader<OwnedReadHalf>,
     ev_tx: mpsc::Sender<HolderEvent>,
     initial: (Vec<SequencedLine>, Option<HolderExitStatus>),
+    ack_tx: watch::Sender<Option<(u64, bool)>>,
 ) {
     for entry in initial.0 {
         if ev_tx.send(HolderEvent::Line(entry)).await.is_err() {
@@ -472,6 +514,7 @@ async fn stream_holder_events(
             .await;
         return;
     }
+    let mut exited = false;
     let mut buf = Vec::new();
     while let Ok(Some(maybe_frame)) =
         read_tolerant_frame::<_, HolderFrame>(&mut reader, &mut buf).await
@@ -486,22 +529,28 @@ async fn stream_holder_events(
                 }
             }
             HolderFrame::Exit { status } => {
+                // The final pipe receipt can be scheduled just after Exit.
+                exited = true;
                 let _ = ev_tx
                     .send(HolderEvent::Exited {
                         code: status.code,
                         stderr_tail: status.stderr_tail,
                     })
                     .await;
-                return;
             }
             HolderFrame::Superseded => {
                 let _ = ev_tx.send(HolderEvent::Disconnected).await;
                 return;
             }
+            HolderFrame::StdinAck { id, written } => {
+                ack_tx.send_replace(Some((id, written)));
+            }
             HolderFrame::Hello { .. } | HolderFrame::ReplayDone => {}
         }
     }
-    let _ = ev_tx.send(HolderEvent::Disconnected).await;
+    if !exited {
+        let _ = ev_tx.send(HolderEvent::Disconnected).await;
+    }
 }
 
 async fn read_ready_line(

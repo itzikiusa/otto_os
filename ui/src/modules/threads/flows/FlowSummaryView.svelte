@@ -16,7 +16,19 @@
   const spent = $derived((m.tokens_in ?? 0) + (m.tokens_out ?? 0));
   const savedPct = $derived(m.tokens_saved_estimate ? Math.round((100 * m.tokens_saved_estimate) / (spent + m.tokens_saved_estimate)) : 0);
   const cachedPct = $derived(m.tokens_in ? Math.round((100 * (m.tokens_cached ?? 0)) / m.tokens_in) : 0);
-  const efficiency = $derived([savedPct && `${savedPct}% saved by the shared digest, finding dedup and delta-only re-reviews`, `${cachedPct}% of input served from cache`].filter(Boolean).join(' · '));
+  const efficiency = $derived(
+    [savedPct && `${savedPct}% saved by the shared digest, finding dedup and delta-only re-reviews`, m.tokens_in ? `${cachedPct}% of input served from cache` : '']
+      .filter(Boolean)
+      .join(' · '),
+  );
+  /** `42` + `ms` → `42ms`; a value that already ends in its unit (`42ms`, `-20%`) stays. */
+  const withUnit = (v: string | number, unit: string | null | undefined): string => {
+    const t = String(v);
+    return unit && !t.endsWith(unit) ? `${t}${unit}` : t;
+  };
+  const noSummary = $derived(
+    run.status === 'failed' || run.status === 'cancelled' ? 'The flow stopped before writing a summary.' : 'The final summary appears when the flow finishes.',
+  );
   const gauges = $derived(
     res
       ? [
@@ -33,7 +45,7 @@
     {#if run.summary_markdown}
       <Markdown md={run.summary_markdown} small emoji={false} />
     {:else}
-      <p class="fsv-dim">The final summary appears when the flow finishes.</p>
+      <p class="fsv-dim" data-testid="flow-summary-empty">{noSummary}</p>
     {/if}
   </section>
 
@@ -45,12 +57,12 @@
         <table class="fsv-table" data-testid="flow-comparison">
           <thead><tr><th scope="col">Metric</th><th scope="col">Baseline</th><th scope="col">After</th><th scope="col">Change</th></tr></thead>
           <tbody>
-            {#each trends as { c, t } (c.metric)}
+            {#each trends as { c, t }, i (`${i}:${c.metric}`)}
               <tr>
                 <th scope="row">{c.metric}</th>
-                <td>{c.baseline}{c.unit ?? ''}</td>
-                <td>{c.after}{c.unit ?? ''}</td>
-                <td class="fsv-change">{c.delta}{c.unit && typeof c.delta === 'number' ? c.unit : ''} <FlowBadge meta={TREND[t]} testid="flow-trend-{c.metric}" /></td>
+                <td>{withUnit(c.baseline, c.unit)}</td>
+                <td>{withUnit(c.after, c.unit)}</td>
+                <td class="fsv-change">{typeof c.delta === 'number' ? withUnit(c.delta, c.unit) : c.delta} <FlowBadge meta={TREND[t]} testid="flow-trend-{c.metric}" /></td>
               </tr>
             {/each}
           </tbody>
@@ -67,7 +79,7 @@
       <div><dt>Cached</dt><dd>{compactNumber(m.tokens_cached)}</dd></div>
       <div class="ok"><dt>Saved (est.)</dt><dd>{compactNumber(m.tokens_saved_estimate)}</dd></div>
     </dl>
-    <p class="fsv-dim" data-testid="flow-token-efficiency">{efficiency}</p>
+    {#if efficiency}<p class="fsv-dim" data-testid="flow-token-efficiency">{efficiency}</p>{/if}
     {#if run.config.max_total_tokens}<p class="fsv-dim">Budget used: {Math.round(m.budget_utilization_pct ?? 0)}% of {compactNumber(run.config.max_total_tokens)}</p>{/if}
   </section>
 
@@ -82,7 +94,7 @@
     <h4>Machine</h4>
     {#if res}
       <div class="fsv-gauges">
-        <div class="fsv-gauge"><span>Free disk</span><strong class:warn={res.free_disk_gb != null && res.free_disk_gb < run.config.min_free_disk_gb}>{res.free_disk_gb != null ? `${Math.round(res.free_disk_gb)} GB` : '—'}</strong></div>
+        <div class="fsv-gauge"><span>Free disk</span><span aria-hidden="true"></span><strong class:warn={res.free_disk_gb != null && res.free_disk_gb < run.config.min_free_disk_gb}>{res.free_disk_gb != null ? `${Math.round(res.free_disk_gb)} GB` : '—'}</strong></div>
         {#each gauges as g (g.label)}
           <div class="fsv-gauge">
             <span>{g.label}</span>

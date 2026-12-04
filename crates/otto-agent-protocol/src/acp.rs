@@ -126,6 +126,10 @@ pub struct AcpFlavor {
     /// A native method that adds a message to the running prompt (Grok's
     /// `_x.ai/interject`, T3 Code #37335): steering, `capabilities().steer`.
     pub interject: Option<&'static str>,
+    /// The agent steers a running `session/prompt` by accepting a second
+    /// `session/prompt` on the same session and immediately settling the
+    /// superseded one (`agy acp`): steering, `capabilities().steer`.
+    pub steer_via_prompt: bool,
     /// The env var naming an Otto context bundle (`AGENTS.md` +
     /// `.agents/skills`) to send as `_meta.antigravity.systemPrompt.append`
     /// instead of a workspace root (otto-context `AGY_BUNDLE_ENV`).
@@ -170,6 +174,10 @@ pub(super) struct Tool {
     pub(super) status: ToolCallStatus,
     pub(super) raw_input: Option<Value>,
     pub(super) output: String,
+    #[serde(default)]
+    pub(super) exit_code: Option<i32>,
+    #[serde(default)]
+    parsed_exit_code: Option<i32>,
     pub(super) images: Vec<otto_core::agent_runtime::ToolOutputImage>,
     pub(super) file: Option<String>,
     pub(super) diff: Option<(Option<String>, String)>,
@@ -187,11 +195,43 @@ pub(super) struct Tool {
 const MAX_RETIRED_TOOL_IDS: usize = 512;
 
 impl Tool {
+    pub(super) fn terminal_exit_code(&self) -> Option<i32> {
+        if !matches!(
+            self.status,
+            ToolCallStatus::Completed | ToolCallStatus::Failed
+        ) {
+            return None;
+        }
+        self.exit_code
+            .or_else(|| self.exit_code_from_output())
+            .or(self.parsed_exit_code)
+    }
+
+    fn exit_code_from_output(&self) -> Option<i32> {
+        self.output.lines().rev().find_map(|line| {
+            let line = line.trim();
+            let code = line
+                .strip_prefix("Exit Code:")
+                .or_else(|| line.strip_prefix("Command exited with code "))?
+                .trim();
+            code.strip_suffix('.').unwrap_or(code).parse().ok()
+        })
+    }
+
+    pub(super) fn read_exit_code(&mut self, raw: Option<&Value>) {
+        if self.kind == ToolKind::Execute {
+            self.exit_code = structured_exit_code(raw).or(self.exit_code);
+        }
+    }
+
     pub(super) fn compact_terminal(&mut self) {
         if matches!(
             self.status,
             ToolCallStatus::Completed | ToolCallStatus::Failed
         ) {
+            if self.kind == ToolKind::Execute {
+                self.parsed_exit_code = self.exit_code_from_output().or(self.parsed_exit_code);
+            }
             self.output = String::new();
             self.diff = None;
             self.diffs = Vec::new();
@@ -279,6 +319,15 @@ pub(super) struct AcpDriverState {
     /// In-flight interjections (`AcpFlavor::interject`).
     #[serde(default)]
     pub(super) interject_reqs: Vec<u64>,
+    /// Older in-flight prompt IDs after a replacement takes over out of order.
+    #[serde(default)]
+    pub(super) superseded_prompt_ids: Vec<u64>,
+    /// Replacement prompts in send order. The original prompt remains
+    /// authoritative until it settles or a replacement completes.
+    #[serde(default)]
+    pub(super) pending_steer_ids: VecDeque<u64>,
+    /// The previous prompt finished while its replacement was still in flight.
+    prompt_fallback: Option<(Option<Value>, Option<Value>)>,
     /// The bundle text for `_meta.antigravity.systemPrompt.append`.
     pub(super) system_append: Option<String>,
     pub(super) queued: Option<(String, RuntimePromptReq)>,
@@ -293,7 +342,9 @@ pub(super) struct AcpDriverState {
     pub(super) auto_turns: u64,
     pub(super) segment: Option<Segment>,
     pub(super) segments: u32,
-    /// This turn's closed named segments by `messageId`: a message that
+    #[serde(default)]
+    pub(super) steer_epoch: u64,
+    /// Closed named segments by steer epoch and `messageId`: a message that
     /// resumes after a thought (or another message) keeps its text and its
     /// place (T3 Code #33604).
     pub(super) closed_named: HashMap<String, Segment>,
@@ -315,11 +366,15 @@ pub(super) struct AcpDriverState {
     pub(super) sideband: crate::acp_sideband::AcpSideband,
     /// agy swarm members this session added, by member name.
     pub(super) swarm: HashMap<String, TurnItem>,
-    /// Every swarm member that has a card (open or settled): a `session/load`
-    /// replay cards only members it never saw (added before an agent restart
-    /// or before cards existed), never one twice.
+    /// Swarm members already projected, including cards from older checkpoints.
     #[serde(default)]
     pub(super) swarm_seen: std::collections::HashSet<String>,
+    /// Persisted card identities available to a fresh session/load replay.
+    #[serde(default)]
+    swarm_cards: HashMap<String, TurnItem>,
+    /// Advances even when a completed kill names a member absent locally.
+    #[serde(default)]
+    swarm_rev: u64,
     /// The mode the session opened in (`modes.currentModeId`): where leaving
     /// plan mode returns when the access mode has no mode of its own.
     pub(super) base_mode: Option<String>,
@@ -418,6 +473,9 @@ impl AcpDriver {
                 mode_req: None,
                 effort_req: None,
                 interject_reqs: Vec::new(),
+                superseded_prompt_ids: Vec::new(),
+                pending_steer_ids: VecDeque::new(),
+                prompt_fallback: None,
                 system_append: None,
                 queued: None,
                 prompt_id: None,
@@ -428,6 +486,7 @@ impl AcpDriver {
                 segment: None,
                 segments: 0,
                 closed_named: HashMap::new(),
+                steer_epoch: 0,
                 tools: HashMap::new(),
                 retired_tool_ids: VecDeque::new(),
                 bg_tasks: Vec::new(),
@@ -440,6 +499,8 @@ impl AcpDriver {
                 sideband: crate::acp_sideband::AcpSideband::for_provider(provider),
                 swarm: HashMap::new(),
                 swarm_seen: Default::default(),
+                swarm_cards: HashMap::new(),
+                swarm_rev: 0,
                 base_mode: None,
                 plan_active: false,
                 denied_noticed: false,
@@ -472,6 +533,45 @@ impl AcpDriver {
         let ids: Vec<String> = self.state.tools.drain().map(|(id, _)| id).collect();
         for id in ids {
             if !self.state.subagents.contains_key(&id) {
+                self.retire_tool_id(id);
+            }
+        }
+        let mut retired = Vec::new();
+        self.state.child_tools.retain(|id, entry| {
+            let keep = self.state.subagents.contains_key(&entry.parent_call_id);
+            if !keep {
+                retired.push(id.clone());
+            }
+            keep
+        });
+        for id in retired {
+            self.retire_tool_id(id);
+        }
+        self.prune_completed_child_tools();
+    }
+
+    /// Bound settled routes while keeping in-flight tools available to finish.
+    pub(super) fn prune_completed_child_tools(&mut self) {
+        if self.state.child_tools.len() <= MAX_RETIRED_TOOL_IDS {
+            return;
+        }
+        let mut completed: Vec<_> = self
+            .state
+            .child_tools
+            .iter()
+            .filter(|(_, entry)| {
+                matches!(
+                    entry.tool.status,
+                    ToolCallStatus::Completed | ToolCallStatus::Failed
+                )
+            })
+            .map(|(id, entry)| (entry.started_at, id.clone()))
+            .collect();
+        if completed.len() > MAX_RETIRED_TOOL_IDS {
+            completed.sort_unstable();
+            let excess = completed.len() - MAX_RETIRED_TOOL_IDS;
+            for (_, id) in completed.into_iter().take(excess) {
+                self.state.child_tools.remove(&id);
                 self.retire_tool_id(id);
             }
         }
@@ -569,6 +669,7 @@ impl AcpDriver {
                 }),
                 set_model: true,
                 effort_config_id: Some("thought_level"),
+                steer_via_prompt: true,
                 bundle_env: Some("OTTO_AGY_CONTEXT_DIR"),
                 ..AcpFlavor::default()
             },
@@ -924,7 +1025,7 @@ impl AcpDriver {
             other => {
                 return Err(DriverError(format!(
                     "{name} has no '{other}' reasoning effort"
-                )))
+                )));
             }
         };
         const LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -969,21 +1070,7 @@ impl AcpDriver {
                 }
             }
         }
-        let mut blocks: Vec<ContentBlock> = req
-            .images
-            .iter()
-            .map(|i| ContentBlock::Image(ImageContent::new(&i.data_base64, &i.mime)))
-            .collect();
-        blocks.extend(req.files.iter().map(|f| {
-            let blob = BlobResourceContents::new(&f.data_base64, format!("attachment:{}", f.name))
-                .mime_type(f.mime.clone());
-            ContentBlock::Resource(EmbeddedResource::new(
-                EmbeddedResourceResource::BlobResourceContents(blob),
-            ))
-        }));
-        if !req.text.is_empty() {
-            blocks.push(ContentBlock::Text(TextContent::new(&req.text)));
-        }
+        let blocks = Self::prompt_blocks(req);
         let access_changed = req.access_mode.is_some_and(|m| m != self.state.access);
         self.state.access = req.access_mode.unwrap_or(self.state.access);
         if req.plan && self.state.modes.iter().any(|m| m == "plan") {
@@ -1017,9 +1104,29 @@ impl AcpDriver {
         self.state.turn_id = Some(turn_id);
         self.state.autonomous = false;
         self.state.segments = 0;
+        self.state.steer_epoch = 0;
         self.state.closed_named.clear();
         self.settle_bg_on_user_prompt(step);
         step.write(line);
+    }
+
+    fn prompt_blocks(req: &RuntimePromptReq) -> Vec<ContentBlock> {
+        let mut blocks: Vec<ContentBlock> = req
+            .images
+            .iter()
+            .map(|i| ContentBlock::Image(ImageContent::new(&i.data_base64, &i.mime)))
+            .collect();
+        blocks.extend(req.files.iter().map(|f| {
+            let blob = BlobResourceContents::new(&f.data_base64, format!("attachment:{}", f.name))
+                .mime_type(f.mime.clone());
+            ContentBlock::Resource(EmbeddedResource::new(
+                EmbeddedResourceResource::BlobResourceContents(blob),
+            ))
+        }));
+        if !req.text.is_empty() {
+            blocks.push(ContentBlock::Text(TextContent::new(&req.text)));
+        }
+        blocks
     }
 
     fn write_mode(&mut self, step: &mut DriverStep, sid: &str, mode: RuntimeAccessMode) {
@@ -1206,6 +1313,7 @@ impl AcpDriver {
         self.state.turn_id = Some(id.clone());
         self.state.autonomous = true;
         self.state.segments = 0;
+        self.state.steer_epoch = 0;
         self.state.closed_named.clear();
         step.push(DriverEvent::TurnStarted { turn_id: id });
         if native_wakeup {
@@ -1239,9 +1347,26 @@ impl AcpDriver {
         if let Some(seg) = self.state.segment.take() {
             step.push(DriverEvent::TurnItem(self.segment_item(&seg, false)));
             if seg.named {
-                self.state.closed_named.insert(seg.message_id.clone(), seg);
+                let key = self.segment_key(&seg.message_id);
+                self.state.closed_named.insert(key, seg);
             }
         }
+    }
+
+    fn segment_key(&self, message_id: &str) -> String {
+        // Epoch zero keeps the format of checkpoints from before steering.
+        if self.state.steer_epoch == 0 {
+            message_id.to_string()
+        } else {
+            format!("{}:{message_id}", self.state.steer_epoch)
+        }
+    }
+
+    fn start_steer_segment(&mut self, step: &mut DriverStep) {
+        self.close_segment(step);
+        self.state.steer_epoch += 1;
+        // Earlier epochs can no longer receive chunks.
+        self.state.closed_named.clear();
     }
 
     fn append_text(
@@ -1269,9 +1394,9 @@ impl AcpDriver {
             .is_some_and(|s| s.kind == kind && mid.as_ref().is_none_or(|m| *m == s.message_id));
         if !reuse {
             self.close_segment(step);
-            let resumed = mid
-                .as_ref()
-                .and_then(|m| self.state.closed_named.remove(m))
+            let key = mid.as_deref().map(|m| self.segment_key(m));
+            let resumed = key
+                .and_then(|key| self.state.closed_named.remove(&key))
                 .filter(|seg| seg.kind == kind);
             self.state.segment = Some(match resumed {
                 Some(seg) => seg,
@@ -1323,7 +1448,7 @@ impl AcpDriver {
             ToolKind::Execute => TurnItemKind::CommandExecution {
                 input: command_text(t.raw_input.as_ref()).unwrap_or_else(|| t.title.clone()),
                 output,
-                exit_code: None,
+                exit_code: t.terminal_exit_code(),
             },
             ToolKind::Edit | ToolKind::Delete | ToolKind::Move => {
                 // Every file it names when no diff lists them (a move, a delete).
@@ -1495,6 +1620,7 @@ impl AcpDriver {
             }
         }
         Self::merge_raw_images(&mut t, call.raw_output.as_ref());
+        t.read_exit_code(call.raw_output.as_ref());
         let meta_val = call.meta.map(Value::Object);
         self.emit_tool_or_subagent(
             step,
@@ -1580,6 +1706,7 @@ impl AcpDriver {
             t.images.clear();
         }
         Self::merge_raw_images(&mut t, f.raw_output.as_ref());
+        t.read_exit_code(f.raw_output.as_ref());
         // Grok 1.0.92 in agent mode denies an unapproved tool without a
         // `session/request_permission` when its own settings say `dontAsk`
         // (it also reads Claude Code's `permissions.defaultMode`; live).
@@ -1668,6 +1795,7 @@ impl AcpDriver {
         };
         match s("action") {
             Some("add") => {
+                self.state.swarm_rev += 1;
                 let brief = s("brief").unwrap_or_default();
                 let tasks: Vec<&str> = input
                     .get("tasks")
@@ -1691,10 +1819,15 @@ impl AcpDriver {
                 } else {
                     vec![(name.to_string(), brief.to_string())]
                 };
+                let mut changed = false;
                 for (member, prompt) in members {
-                    if self.state.swarm.contains_key(&member)
-                        || (replayed && self.state.swarm_seen.contains(&member))
-                    {
+                    if self.state.swarm.contains_key(&member) {
+                        continue;
+                    }
+                    let prior = replayed
+                        .then(|| self.state.swarm_cards.get(&member))
+                        .flatten();
+                    if prior.is_none() && replayed && self.state.swarm_seen.contains(&member) {
                         continue;
                     }
                     let id = if replayed {
@@ -1702,38 +1835,51 @@ impl AcpDriver {
                     } else {
                         format!("{}:swarm:{member}", self.turn())
                     };
-                    let mut it = item(
-                        id,
-                        TurnItemStatus::Running,
-                        Some(member.clone()),
-                        TurnItemKind::Subagent {
-                            tool_name: "swarm".into(),
-                            description: Some(member.clone()),
-                            subagent_type: Some("Swarm worker".into()),
-                            prompt: (!prompt.is_empty()).then_some(prompt),
-                            output: None,
-                            background: true,
-                            last_tool: None,
-                            tool_uses: 0,
-                        },
-                    );
-                    // Its card stays in the turn that added it.
-                    it.turn_id = if replayed {
-                        None
-                    } else {
-                        self.state.turn_id.clone()
-                    };
-                    step.push(DriverEvent::TurnItem(it.clone()));
+                    let mut it = prior.cloned().unwrap_or_else(|| {
+                        item(
+                            id,
+                            TurnItemStatus::Running,
+                            Some(member.clone()),
+                            TurnItemKind::Subagent {
+                                tool_name: "swarm".into(),
+                                description: Some(member.clone()),
+                                subagent_type: Some("Swarm worker".into()),
+                                prompt: (!prompt.is_empty()).then_some(prompt),
+                                output: None,
+                                background: true,
+                                last_tool: None,
+                                tool_uses: 0,
+                            },
+                        )
+                    });
+                    let upsert = prior.is_none_or(|card| !card.is_background_open());
+                    if !replayed {
+                        it.turn_id.clone_from(&self.state.turn_id);
+                    }
+                    it.status = TurnItemStatus::Running;
+                    it.completed_at = None;
+                    if let TurnItemKind::Subagent { background, .. } = &mut it.kind {
+                        *background = true;
+                    }
+                    changed |= Self::track_swarm_member(&mut self.state.bg_tasks, &member, &it);
+                    if upsert {
+                        step.push(DriverEvent::TurnItem(it.clone()));
+                    }
                     self.state.swarm_seen.insert(member.clone());
                     self.state.swarm.insert(member, it);
+                }
+                if changed {
+                    step.push(DriverEvent::BackgroundTasks(self.state.bg_tasks.clone()));
                 }
             }
             // `kill{name}` also takes a whole `name-1..k` group.
             Some("kill") => {
-                let gone: Vec<String> = self
+                self.state.swarm_rev += 1;
+                let gone: std::collections::HashSet<String> = self
                     .state
                     .swarm
                     .keys()
+                    .chain(self.state.swarm_cards.keys())
                     .filter(|m| {
                         *m == name
                             || m.strip_prefix(name)
@@ -1745,17 +1891,105 @@ impl AcpDriver {
                     .cloned()
                     .collect();
                 for m in gone {
-                    if let Some(mut it) = self.state.swarm.remove(&m) {
+                    let prior = self
+                        .state
+                        .swarm_cards
+                        .get(&m)
+                        .filter(|card| card.is_background_open())
+                        .cloned();
+                    if let Some(mut it) = self.state.swarm.remove(&m).or(prior) {
                         let now = chrono::Utc::now();
                         it.status = TurnItemStatus::Interrupted;
                         it.completed_at = Some(now);
                         it.updated_at = now;
+                        if replayed {
+                            if let Some(card) = self.state.swarm_cards.get_mut(&m) {
+                                *card = it.clone();
+                            }
+                        }
                         step.push(DriverEvent::TurnItem(it));
+                        self.remove_bg_task_silent(step, &format!("swarm/{m}"));
+                    }
+                    if !replayed {
+                        self.state.swarm_cards.remove(&m);
                     }
                 }
             }
             _ => {}
         }
+    }
+
+    pub(crate) fn seed_swarm_cards(
+        driver: &mut dyn StructuredDriver,
+        cards: HashMap<String, TurnItem>,
+    ) -> Result<(), DriverError> {
+        if cards.is_empty() {
+            return Ok(());
+        }
+        let mut snapshot = driver.snapshot_state();
+        if let Some(state) = snapshot.as_object_mut() {
+            state.insert("swarm_cards".into(), json!(cards));
+            driver.restore_state(&snapshot)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn swarm_revision(driver: &dyn StructuredDriver) -> u64 {
+        driver.snapshot_state()["swarm_rev"]
+            .as_u64()
+            .unwrap_or_default()
+    }
+
+    /// Seed fresh resumes with the board's members so a later kill can
+    /// settle the same card and remove its background task.
+    pub(crate) fn reconcile_swarm_board(
+        driver: &mut dyn StructuredDriver,
+        cards: &[(String, TurnItem)],
+        revision: u64,
+    ) -> Result<Option<DriverStep>, DriverError> {
+        let mut step = DriverStep::default();
+        let snapshot = driver.snapshot_state();
+        if snapshot["swarm_rev"].as_u64().unwrap_or_default() != revision {
+            return Ok(None);
+        }
+        if cards.is_empty() {
+            return Ok(Some(step));
+        }
+        let mut state: AcpDriverState = serde_json::from_value(snapshot)
+            .map_err(|e| DriverError(format!("invalid ACP state while restoring swarm: {e}")))?;
+        for (name, card) in cards {
+            state.swarm_seen.insert(name.clone());
+            state.swarm_cards.remove(name);
+            if card.is_background_open() {
+                Self::track_swarm_member(&mut state.bg_tasks, name, card);
+                state.swarm.insert(name.clone(), card.clone());
+            } else {
+                state.swarm.remove(name);
+                let task_id = format!("swarm/{name}");
+                state.bg_tasks.retain(|task| task.id != task_id);
+            }
+        }
+        step.push(DriverEvent::BackgroundTasks(state.bg_tasks.clone()));
+        let snapshot = serde_json::to_value(state)
+            .map_err(|e| DriverError(format!("could not save reconciled ACP swarm: {e}")))?;
+        driver.restore_state(&snapshot)?;
+        Ok(Some(step))
+    }
+
+    fn track_swarm_member(tasks: &mut Vec<BackgroundTask>, member: &str, card: &TurnItem) -> bool {
+        bg::upsert_bg_task(
+            tasks,
+            BackgroundTask {
+                id: format!("swarm/{member}"),
+                kind: "swarm".into(),
+                label: member.to_string(),
+                started_at: card.started_at.unwrap_or(card.updated_at),
+                item_id: Some(card.id.clone()),
+                due_at: None,
+                stopping: false,
+                stop_error: None,
+            },
+        )
     }
 
     fn on_plan(&mut self, step: &mut DriverStep, plan: Plan) {
@@ -1844,8 +2078,7 @@ impl AcpDriver {
             _ => {}
         }
         if matches!(self.state.phase, Phase::Creating { loading: true }) {
-            // History replayed by session/load is dropped — except a swarm
-            // member with no card yet: it gets one, like a new member.
+            // Replay only swarm changes. They can settle or reopen a persisted card.
             self.replayed_swarm(step, &n.update);
             return;
         }
@@ -1928,7 +2161,12 @@ impl AcpDriver {
                 let id = up.tool_call_id.0.as_ref();
                 let known = self.state.tools.contains_key(id)
                     || self.state.subagents.contains_key(id)
-                    || self.state.child_tools.contains_key(id);
+                    || parent_call_id.is_some_and(|parent| {
+                        self.state
+                            .child_tools
+                            .get(id)
+                            .is_some_and(|e| e.parent_call_id == parent)
+                    });
                 if !known {
                     let has_title = up
                         .fields
@@ -2068,6 +2306,52 @@ impl AcpDriver {
         result: Option<Value>,
         error: Option<Value>,
     ) {
+        let pending_steer = self.state.pending_steer_ids.iter().position(|r| *r == id);
+        let superseded = self
+            .state
+            .superseded_prompt_ids
+            .iter()
+            .position(|r| *r == id);
+        let in_prompt_group =
+            self.state.prompt_id == Some(id) || pending_steer.is_some() || superseded.is_some();
+        let cancel_ack = self.state.cancelling
+            && in_prompt_group
+            && result
+                .as_ref()
+                .and_then(|r| r.get("stopReason"))
+                .and_then(Value::as_str)
+                == Some("cancelled");
+
+        if cancel_ack {
+            // ACP cancel is session-scoped. The provider may acknowledge it
+            // on any prompt in the handoff, including the original one.
+            self.state.prompt_id = Some(id);
+            self.state.pending_steer_ids.clear();
+            self.state.superseded_prompt_ids.clear();
+        } else if let Some(pos) = pending_steer {
+            if let Some(e) = &error {
+                self.state.pending_steer_ids.remove(pos);
+                self.emit_steer_rejected(step, e);
+                return;
+            }
+            if self.state.cancelling {
+                self.state.pending_steer_ids.remove(pos);
+                return;
+            }
+            // A replacement can settle before the RPC response for an older
+            // prompt arrives. Keep those IDs for a possible cancel ack.
+            self.state
+                .superseded_prompt_ids
+                .extend(self.state.prompt_id.replace(id));
+            self.state
+                .superseded_prompt_ids
+                .extend(self.state.pending_steer_ids.drain(..pos));
+            self.state.pending_steer_ids.pop_front();
+        } else if let Some(pos) = superseded {
+            self.state.superseded_prompt_ids.swap_remove(pos);
+            return;
+        }
+
         if let Phase::Authenticating { load } = self.state.phase {
             if id == self.state.auth_id {
                 if let Some(e) = error {
@@ -2300,111 +2584,141 @@ impl AcpDriver {
                 step.push(DriverEvent::Error(rpc_failure("provider_error", &e)));
             }
         } else if Some(id) == self.state.prompt_id {
-            let was_cancelling = std::mem::replace(&mut self.state.cancelling, false);
-            self.state.prompt_id = None;
-            self.state.sideband.finish_prompted_turn();
-            self.close_segment(step);
-            self.settle_foreground_subagents(
-                step,
-                if was_cancelling {
-                    TurnItemStatus::Interrupted
-                } else if error.is_some() {
-                    TurnItemStatus::Failed
+            self.on_prompt_response(step, result, error);
+        }
+    }
+
+    pub(crate) fn rollback_steer(driver: &mut dyn StructuredDriver, id: u64) -> DriverStep {
+        // Use the same transition as a rejected RPC, including promotion of
+        // the saved original result if this replacement was already active.
+        driver.on_line(
+            &json!({"jsonrpc":"2.0","id":id,
+            "error":{"code":-32000,"message":"the agent stopped accepting input"}})
+            .to_string(),
+        )
+    }
+
+    fn emit_steer_rejected(&self, step: &mut DriverStep, error: &Value) {
+        if !self.state.cancelling {
+            let mut failure = rpc_failure("provider_error", error);
+            failure.message = format!("Mid-turn steer rejected: {}", failure.message);
+            step.push(DriverEvent::Error(failure));
+        }
+    }
+
+    fn on_prompt_response(
+        &mut self,
+        step: &mut DriverStep,
+        mut result: Option<Value>,
+        mut error: Option<Value>,
+    ) {
+        if let (Some(rejection), Some(fallback)) = (&error, self.state.prompt_fallback.take()) {
+            self.emit_steer_rejected(step, rejection);
+            (result, error) = fallback;
+        }
+        if let Some(next) = self.state.pending_steer_ids.pop_front() {
+            self.state.prompt_id = Some(next);
+            self.state.prompt_fallback = Some((result, error));
+            return;
+        }
+        let was_cancelling = std::mem::replace(&mut self.state.cancelling, false);
+        self.state.prompt_id = None;
+        self.state.prompt_fallback = None;
+        self.state.pending_steer_ids.clear();
+        self.state.superseded_prompt_ids.clear();
+        self.state.sideband.finish_prompted_turn();
+        self.close_segment(step);
+        let ev = match (result, error) {
+            (_, Some(e)) => DriverEvent::Terminal {
+                status: if was_cancelling {
+                    TurnTerminalStatus::Interrupted
                 } else {
-                    TurnItemStatus::Completed
+                    TurnTerminalStatus::Failed
                 },
-            );
-            self.retire_tools();
-            let ev = match (result, error) {
-                (_, Some(e)) => DriverEvent::Terminal {
-                    status: if was_cancelling {
-                        TurnTerminalStatus::Interrupted
-                    } else {
-                        TurnTerminalStatus::Failed
-                    },
-                    failure: (!was_cancelling).then(|| self.failure("provider_error", &e)),
-                    reason: None,
-                },
-                (Some(r), None) => {
-                    // The draft `usage` of a prompt response (agy, gemini):
-                    // input excludes the cache reads.
-                    if let Some(u) = r.get("usage").filter(|u| u.is_object()) {
-                        let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
-                        step.push(DriverEvent::Usage(TurnTokenUsage {
-                            input_tokens: n("inputTokens") + n("cachedReadTokens"),
-                            output_tokens: n("outputTokens"),
-                            cached_input_tokens: Some(n("cachedReadTokens")),
-                            reasoning_tokens: Some(n("thoughtTokens")),
-                            cost_usd: None,
-                        }));
-                    }
-                    let stop = serde_json::from_value::<PromptResponse>(r)
-                        .map(|p| p.stop_reason)
-                        .unwrap_or(StopReason::EndTurn);
-                    // T3 Code #28797: a refusal or a limit stop is not a
-                    // finished answer, so it fails the turn with a reason.
-                    let stopped = |code: &str, message: &str| DriverEvent::Terminal {
-                        status: TurnTerminalStatus::Failed,
-                        failure: Some(ProviderFailure {
-                            class: "provider_error".into(),
-                            message: message.into(),
-                            code: Some(code.into()),
-                            retryable: None,
-                        }),
-                        reason: Some(code.into()),
-                    };
-                    let done = |status| DriverEvent::Terminal {
-                        status,
-                        failure: None,
-                        reason: None,
-                    };
-                    if was_cancelling {
-                        done(TurnTerminalStatus::Interrupted)
-                    } else {
-                        match stop {
-                            StopReason::Cancelled => done(TurnTerminalStatus::Interrupted),
-                            StopReason::MaxTokens => stopped(
-                                "max_tokens",
-                                "The agent stopped: the reply hit the model's output token limit.",
-                            ),
-                            StopReason::MaxTurnRequests => stopped(
-                                "max_turn_requests",
-                                "The agent stopped: the turn hit its limit of model requests.",
-                            ),
-                            StopReason::Refusal => stopped(
-                                "refusal",
-                                "The agent refused this request. It won't remember this message.",
-                            ),
-                            _ => done(TurnTerminalStatus::Completed),
-                        }
-                    }
+                failure: (!was_cancelling).then(|| self.failure("provider_error", &e)),
+                reason: None,
+            },
+            (Some(r), None) => {
+                // The draft `usage` of a prompt response (agy, gemini):
+                // input excludes the cache reads.
+                if let Some(u) = r.get("usage").filter(|u| u.is_object()) {
+                    let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+                    step.push(DriverEvent::Usage(TurnTokenUsage {
+                        input_tokens: n("inputTokens") + n("cachedReadTokens"),
+                        output_tokens: n("outputTokens"),
+                        cached_input_tokens: Some(n("cachedReadTokens")),
+                        reasoning_tokens: Some(n("thoughtTokens")),
+                        cost_usd: None,
+                    }));
                 }
-                (None, None) => DriverEvent::Terminal {
-                    status: if was_cancelling {
-                        TurnTerminalStatus::Interrupted
-                    } else {
-                        TurnTerminalStatus::Completed
-                    },
+                let stop = serde_json::from_value::<PromptResponse>(r)
+                    .map(|p| p.stop_reason)
+                    .unwrap_or(StopReason::EndTurn);
+                // T3 Code #28797: a refusal or a limit stop is not a
+                // finished answer, so it fails the turn with a reason.
+                let stopped = |code: &str, message: &str| DriverEvent::Terminal {
+                    status: TurnTerminalStatus::Failed,
+                    failure: Some(ProviderFailure {
+                        class: "provider_error".into(),
+                        message: message.into(),
+                        code: Some(code.into()),
+                        retryable: None,
+                    }),
+                    reason: Some(code.into()),
+                };
+                let done = |status| DriverEvent::Terminal {
+                    status,
                     failure: None,
                     reason: None,
+                };
+                if was_cancelling {
+                    done(TurnTerminalStatus::Interrupted)
+                } else {
+                    match stop {
+                        StopReason::Cancelled => done(TurnTerminalStatus::Interrupted),
+                        StopReason::MaxTokens => stopped(
+                            "max_tokens",
+                            "The agent stopped: the reply hit the model's output token limit.",
+                        ),
+                        StopReason::MaxTurnRequests => stopped(
+                            "max_turn_requests",
+                            "The agent stopped: the turn hit its limit of model requests.",
+                        ),
+                        StopReason::Refusal => stopped(
+                            "refusal",
+                            "The agent refused this request. It won't remember this message.",
+                        ),
+                        _ => done(TurnTerminalStatus::Completed),
+                    }
+                }
+            }
+            (None, None) => DriverEvent::Terminal {
+                status: if was_cancelling {
+                    TurnTerminalStatus::Interrupted
+                } else {
+                    TurnTerminalStatus::Completed
                 },
-            };
-            step.push(ev);
-            self.state.autonomous = false;
-            self.state.turn_id = None;
-            self.state.closed_named.clear();
-            // Prune multi-hour ACP bookkeeping for settled subagents / tasks.
+                failure: None,
+                reason: None,
+            },
+        };
+        let DriverEvent::Terminal { status, .. } = &ev else {
+            unreachable!("prompt response always yields a terminal event");
+        };
+        self.settle_foreground_subagents(step, status.item_status());
+        self.retire_tools();
+        step.push(ev);
+        self.state.autonomous = false;
+        self.state.turn_id = None;
+        self.state.closed_named.clear();
+        // Prune multi-hour ACP bookkeeping for settled subagents / tasks.
+        if self.state.bg_meta.len() > 64 {
             self.state
-                .child_tools
-                .retain(|_, ct| self.state.subagents.contains_key(&ct.parent_call_id));
-            if self.state.bg_meta.len() > 64 {
-                self.state
-                    .bg_meta
-                    .retain(|id, _| self.state.bg_tasks.iter().any(|t| &t.id == id));
-            }
-            while self.state.finished_bg_ids.len() > 256 {
-                self.state.finished_bg_ids.pop_front();
-            }
+                .bg_meta
+                .retain(|id, _| self.state.bg_tasks.iter().any(|t| &t.id == id));
+        }
+        while self.state.finished_bg_ids.len() > 256 {
+            self.state.finished_bg_ids.pop_front();
         }
     }
 }
@@ -2495,6 +2809,10 @@ fn block_text(block: &ContentBlock) -> Option<String> {
         ContentBlock::Audio(_) => "(audio clip — not played here)".into(),
         _ => return None,
     })
+}
+
+fn structured_exit_code(raw: Option<&Value>) -> Option<i32> {
+    i32::try_from(raw?.get("exitCode")?.as_i64()?).ok()
 }
 
 fn raw_output_text(raw: Option<&Value>) -> Option<String> {
@@ -2647,7 +2965,11 @@ impl AcpDriver {
                 if self.state.cancelling {
                     return step;
                 }
-                let parent_cid = self.resolve_parent_subagent_call_id(&params);
+                let parent_cid = match self.resolve_parent_subagent_call_id(&params) {
+                    subagent::Owner::Root => None,
+                    subagent::Owner::Subagent(id) => Some(id),
+                    subagent::Owner::UnresolvedExplicitParent => return step,
+                };
                 let has_raw_status = params.pointer("/update/status").is_some();
                 let parsed = env
                     .params
@@ -2789,13 +3111,63 @@ impl StructuredDriver for AcpDriver {
             }
             c.plan = self.state.modes.iter().any(|m| m == "plan");
         }
-        c.steer = self.flavor.interject.is_some();
+        c.steer = self.flavor.interject.is_some() || self.flavor.steer_via_prompt;
         c
     }
 
-    /// Steering through the flavor's `interject` method: text and images
-    /// join the running prompt; the running tool keeps going.
+    /// Steering into the running prompt: either by sending another
+    /// `session/prompt` (`steer_via_prompt`, e.g. `agy acp`) or through the
+    /// flavor's `interject` method (Grok `_x.ai/interject`). The running tool
+    /// keeps going and post-steer assistant text starts a fresh segment.
     fn steer(&mut self, req: &RuntimePromptReq) -> Result<DriverStep, DriverError> {
+        if self.flavor.steer_via_prompt {
+            if self.state.cancelling {
+                return Err(DriverError("prompt is cancelling".into()));
+            }
+            if !self.state.pending.is_empty() || !self.state.questions.is_empty() {
+                return Err(DriverError(
+                    "the running turn is waiting for approval or input".into(),
+                ));
+            }
+            if req.plan != self.state.plan_active {
+                return Err(DriverError(
+                    "plan mode changes wait for the next turn".into(),
+                ));
+            }
+            let Some(sid) = self
+                .state
+                .session_id
+                .clone()
+                .filter(|_| self.state.prompt_id.is_some())
+            else {
+                return Err(DriverError("no prompt is running".into()));
+            };
+            if req.text.trim().is_empty() && req.images.is_empty() && req.files.is_empty() {
+                return Err(DriverError("empty steer input".into()));
+            }
+            let ready = self.state.phase == Phase::Ready;
+            if ready && !req.images.is_empty() && !self.state.images {
+                return Err(DriverError(format!(
+                    "{} does not accept images",
+                    self.provider.as_str()
+                )));
+            }
+            if ready && !req.files.is_empty() && !self.state.embedded {
+                return Err(DriverError(format!(
+                    "{} does not accept file attachments",
+                    self.provider.as_str()
+                )));
+            }
+            let (id, line) = self.request(
+                M_SESSION_PROMPT,
+                PromptRequest::new(sid, Self::prompt_blocks(req)),
+            );
+            self.state.pending_steer_ids.push_back(id);
+            let mut step = DriverStep::default();
+            self.start_steer_segment(&mut step);
+            step.write(line);
+            return Ok(step);
+        }
         let Some(method) = self.flavor.interject else {
             return Err(DriverError(
                 "this agent cannot take a message mid-turn".into(),
@@ -2826,7 +3198,7 @@ impl StructuredDriver for AcpDriver {
         self.state.interject_reqs.push(id);
         let mut step = DriverStep::default();
         // What streams after the steer answers it: a new segment, after it.
-        self.close_segment(&mut step);
+        self.start_steer_segment(&mut step);
         step.write(line);
         Ok(step)
     }
@@ -3122,6 +3494,11 @@ impl StructuredDriver for AcpDriver {
     }
 
     fn on_exit(&mut self, _code: Option<i32>) -> DriverStep {
+        let mut step = DriverStep::default();
+        if let Some((result, error)) = self.state.prompt_fallback.take() {
+            self.state.pending_steer_ids.clear();
+            self.on_prompt_response(&mut step, result, error);
+        }
         self.state.pending.clear();
         self.state.questions.clear();
         self.state.tools.clear();
@@ -3129,14 +3506,18 @@ impl StructuredDriver for AcpDriver {
         self.state.bg_tasks.clear();
         self.state.bg_meta.clear();
         self.state.subagents.clear();
+        self.state.swarm.clear();
         self.state.child_tools.clear();
         self.state.finished_bg_ids.clear();
+        self.state.pending_steer_ids.clear();
+        self.state.prompt_fallback = None;
+        self.state.superseded_prompt_ids.clear();
         self.state.cancelling = false;
         self.state.autonomous = false;
         self.state.segment = None;
         self.state.closed_named.clear();
         self.state.sideband.on_turn_settled();
-        DriverStep::default()
+        step
     }
 
     fn snapshot_state(&self) -> Value {
@@ -3154,10 +3535,21 @@ impl StructuredDriver for AcpDriver {
         }
         let mut s: AcpDriverState = serde_json::from_value(state.clone())
             .map_err(|e| DriverError(format!("invalid acp driver state: {e}")))?;
-        s.sideband.ensure_restored(self.provider);
+        // Adoption starts with a fresh driver. In-process restores (steer
+        // rollback and board reconciliation) keep live client calls intact.
+        let adopting = self.state.phase == Phase::Initializing && self.state.init_id == 0;
+        if adopting {
+            s.sideband.ensure_restored(self.provider);
+        }
         s.mcp_servers = std::mem::take(&mut self.state.mcp_servers);
+        if !adopting {
+            s.terminal_output = std::mem::take(&mut self.state.terminal_output);
+            s.client_orphans = std::mem::take(&mut self.state.client_orphans);
+        }
         self.state = s;
-        self.orphan_restored_waits();
+        if adopting {
+            self.orphan_restored_waits();
+        }
         Ok(())
     }
 
@@ -3165,6 +3557,14 @@ impl StructuredDriver for AcpDriver {
         // The agent waits on these answers and prints nothing until then.
         let mut step = DriverStep::default();
         self.answer_orphans(&mut step);
+        // Older checkpoints carried swarm cards without background tasks.
+        let mut changed = false;
+        for (member, card) in &self.state.swarm {
+            changed |= Self::track_swarm_member(&mut self.state.bg_tasks, member, card);
+        }
+        if changed {
+            step.push(DriverEvent::BackgroundTasks(self.state.bg_tasks.clone()));
+        }
         step
     }
 
@@ -3346,7 +3746,7 @@ mod tests {
         d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","configOptions":[{"id":"model","type":"select","currentValue":"gemini-4-carbon","options":[{"value":"gemini-4-carbon"}]},{"id":"thought_level","category":"thought_level","type":"select","currentValue":"medium","options":[{"value":"low"},{"value":"medium"},{"value":"high"}]}]}}"#);
         let caps = d.capabilities();
         assert_eq!(caps.efforts, ["low", "medium", "high"]);
-        assert!(caps.images && !caps.files && !caps.steer);
+        assert!(caps.images && !caps.files && caps.steer);
         let mut req = RuntimePromptReq::of("go");
         req.effort = Some("xhigh".into());
         let s = d.prompt("t1", &req).unwrap();
@@ -3556,6 +3956,83 @@ mod tests {
         );
         let chunk = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"old"}}}}"#;
         assert!(d.on_line(chunk).events.is_empty());
+    }
+
+    #[test]
+    fn load_replay_reuses_the_persisted_card_for_add_and_kill() {
+        let mut d = AcpDriver::agy("agy");
+        let mut persisted = swarm_card("old-turn:swarm:worker");
+        persisted.turn_id = Some("old-turn".into());
+        persisted.status = TurnItemStatus::Interrupted;
+        AcpDriver::seed_swarm_cards(
+            &mut d,
+            HashMap::from([("worker".into(), persisted.clone())]),
+        )
+        .unwrap();
+        d.start(&ctx(Some("s1")));
+        let init = d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{}}}}}"#);
+        assert_eq!(sent(&init, 0)["method"], "session/resume");
+        let refused = d.on_line(
+            r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"not resident"}}"#,
+        );
+        assert_eq!(sent(&refused, 0)["method"], "session/load");
+        for (action, status) in [
+            ("add", TurnItemStatus::Running),
+            ("kill", TurnItemStatus::Interrupted),
+            ("add", TurnItemStatus::Running),
+        ] {
+            let step = agy_update(
+                &mut d,
+                json!({
+                    "sessionUpdate":"tool_call","toolCallId":action,"title":"Run swarm","kind":"other",
+                    "status":"completed","rawInput":{"action":action,"name":"worker"}
+                }),
+            );
+            let cards: Vec<_> = step
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    DriverEvent::TurnItem(item) => Some(item),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(cards.len(), 1);
+            assert_eq!(
+                (&cards[0].id, &cards[0].turn_id, cards[0].status),
+                (&persisted.id, &persisted.turn_id, status)
+            );
+        }
+    }
+
+    #[test]
+    fn a_kill_of_an_unknown_member_invalidates_an_in_flight_board_read() {
+        let mut d = ready_agy();
+        d.prompt("t1", &RuntimePromptReq::of("go")).unwrap();
+        let read_revision = AcpDriver::swarm_revision(&d);
+        let mut worker = swarm_card("board:swarm:worker");
+        let stale = [("worker".into(), worker.clone())];
+        agy_update(
+            &mut d,
+            json!({
+                "sessionUpdate":"tool_call","toolCallId":"kill","title":"Run swarm","kind":"other",
+                "status":"completed","rawInput":{"action":"kill","name":"worker"}
+            }),
+        );
+        assert!(
+            AcpDriver::reconcile_swarm_board(&mut d, &stale, read_revision)
+                .unwrap()
+                .is_none()
+        );
+        assert!(d.state.swarm.is_empty());
+        worker.status = TurnItemStatus::Interrupted;
+        let new_revision = AcpDriver::swarm_revision(&d);
+        let step =
+            AcpDriver::reconcile_swarm_board(&mut d, &[("worker".into(), worker)], new_revision)
+                .unwrap()
+                .unwrap();
+        assert!(
+            matches!(step.events.as_slice(), [DriverEvent::BackgroundTasks(tasks)] if tasks.is_empty())
+        );
     }
 
     #[test]
@@ -4664,6 +5141,563 @@ mod tests {
             &json!({"jsonrpc":"2.0","id":w["id"],"result":{"status":"rejected"}}).to_string(),
         );
         assert!(matches!(&no.events[0], DriverEvent::Error(f) if f.message.contains("mid-turn")));
+    }
+
+    /// `agy acp` steers a running turn by sending another `session/prompt`
+    /// on the same session; `agy` immediately settles the earlier prompt id
+    /// while keeping active tool calls running until the steering prompt ends.
+    #[test]
+    fn agy_steers_running_prompt_by_sending_another_session_prompt() {
+        let mut d = AcpDriver::agy("agy");
+        assert!(d.capabilities().steer);
+        d.start(&ctx(None));
+        d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true,"embeddedContext":true}}}}"#);
+        d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#);
+        assert!(
+            d.steer(&RuntimePromptReq::of("too early")).is_err(),
+            "idle session refuses steer"
+        );
+
+        let p1 = d.prompt("t1", &RuntimePromptReq::of("run sleep")).unwrap();
+        let p1_id = sent(&p1, 0)["id"].as_u64().unwrap();
+        // In-flight tool call + open text segment.
+        d.on_line(
+            &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1",
+                "update":{"sessionUpdate":"tool_call","toolCallId":"tc1","title":"sleep 4","kind":"execute","status":"in_progress"}}})
+                .to_string(),
+        );
+        d.on_line(
+            &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1",
+                "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"starting"}}}})
+                .to_string(),
+        );
+
+        // Steer mid-turn with text + image + file attachment.
+        let mut req = RuntimePromptReq::of("actually say STEERED_OK");
+        req.images.push(otto_core::agent_runtime::PromptImage {
+            mime: "image/png".into(),
+            data_base64: "aGk=".into(),
+            name: None,
+        });
+        req.files.push(otto_core::agent_runtime::PromptFile {
+            name: "note.txt".into(),
+            mime: "text/plain".into(),
+            data_base64: "YWJj".into(),
+            path: None,
+        });
+        let steered = d.steer(&req).unwrap();
+        let w = sent(&steered, 0);
+        let p2_id = w["id"].as_u64().unwrap();
+        assert_ne!(p1_id, p2_id);
+        assert_eq!(w["method"], "session/prompt");
+        assert_eq!(w["params"]["sessionId"], "s1");
+        assert_eq!(w["params"]["prompt"].as_array().unwrap().len(), 3);
+        assert!(
+            steered.events.iter().any(|e| matches!(
+                e,
+                DriverEvent::TurnItem(i) if i.status == TurnItemStatus::Completed
+                    && matches!(&i.kind, TurnItemKind::AssistantMessage { text, .. } if text == "starting")
+            )),
+            "steer closes the open text segment so post-steer text lands after the steer bubble"
+        );
+
+        // `agy acp` settles the superseded first prompt immediately.
+        let superseded = d.on_line(
+            &json!({"jsonrpc":"2.0","id":p1_id,"result":{"stopReason":"end_turn","usage":{"inputTokens":100,"outputTokens":10}}})
+                .to_string(),
+        );
+        assert!(
+            !superseded
+                .events
+                .iter()
+                .any(|e| matches!(e, DriverEvent::Terminal { .. })),
+            "superseded prompt response must not terminate the running turn"
+        );
+
+        // In-flight tool call continues and completes; post-steer reply opens a fresh segment.
+        let tool_done = d.on_line(
+            &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1",
+                "update":{"sessionUpdate":"tool_call_update","toolCallId":"tc1","status":"completed"}}})
+                .to_string(),
+        );
+        assert!(
+            tool_done.events.iter().any(|e| matches!(
+                e,
+                DriverEvent::TurnItem(i) if i.status == TurnItemStatus::Completed
+                    && matches!(&i.kind, TurnItemKind::CommandExecution { .. })
+            )),
+            "active tool call stays live across steer"
+        );
+        let after = d.on_line(
+            &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1",
+                "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"STEERED_OK"}}}})
+                .to_string(),
+        );
+        assert!(after.events.iter().any(|e| matches!(
+            e,
+            DriverEvent::TurnItem(i) if matches!(&i.kind, TurnItemKind::AssistantMessage { text, .. } if text == "STEERED_OK")
+        )));
+
+        // Final response for the steering prompt completes the turn cleanly.
+        let done = d.on_line(
+            &json!({"jsonrpc":"2.0","id":p2_id,"result":{"stopReason":"end_turn","usage":{"inputTokens":120,"outputTokens":20}}})
+                .to_string(),
+        );
+        assert!(done.events.iter().any(|e| matches!(
+            e,
+            DriverEvent::Terminal {
+                status: TurnTerminalStatus::Completed,
+                ..
+            }
+        )));
+    }
+
+    /// Back-to-back steers on `agy` absorb every superseded prompt id and still
+    /// cancel cleanly when interrupted.
+    #[test]
+    fn agy_chained_steers_and_cancel_settle_cleanly() {
+        let mut d = AcpDriver::agy("agy");
+        d.start(&ctx(None));
+        d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+        d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#);
+        let p1 = sent(&d.prompt("t1", &RuntimePromptReq::of("first")).unwrap(), 0)["id"]
+            .as_u64()
+            .unwrap();
+        let p2 = sent(&d.steer(&RuntimePromptReq::of("steer 1")).unwrap(), 0)["id"]
+            .as_u64()
+            .unwrap();
+        let p3 = sent(&d.steer(&RuntimePromptReq::of("steer 2")).unwrap(), 0)["id"]
+            .as_u64()
+            .unwrap();
+
+        let _ = d.interrupt();
+        assert!(
+            d.steer(&RuntimePromptReq::of("while cancelling")).is_err(),
+            "refuse steer while cancelling"
+        );
+        for old in [p2, p1] {
+            let s = d.on_line(
+                &json!({"jsonrpc":"2.0","id":old,"result":{"stopReason":"end_turn"}}).to_string(),
+            );
+            assert!(
+                !s.events
+                    .iter()
+                    .any(|e| matches!(e, DriverEvent::Terminal { .. })),
+                "superseded prompt {old} stays absorbed"
+            );
+        }
+        let cancelled = d.on_line(
+            &json!({"jsonrpc":"2.0","id":p3,"result":{"stopReason":"cancelled"}}).to_string(),
+        );
+        assert!(cancelled.events.iter().any(|e| matches!(
+            e,
+            DriverEvent::Terminal {
+                status: TurnTerminalStatus::Interrupted,
+                ..
+            }
+        )));
+    }
+
+    fn swarm_card(id: &str) -> TurnItem {
+        crate::driver::item(
+            id.into(),
+            TurnItemStatus::Running,
+            None,
+            TurnItemKind::Subagent {
+                tool_name: "swarm".into(),
+                description: Some("worker".into()),
+                subagent_type: None,
+                prompt: None,
+                output: None,
+                background: true,
+                last_tool: None,
+                tool_uses: 0,
+            },
+        )
+    }
+
+    #[test]
+    fn resumed_swarm_board_tasks_are_tracked_and_kill_settles_the_original_card() {
+        let mut d = AcpDriver::agy("agy");
+        d.start(&ctx(None));
+        d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+        d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#);
+        let card = swarm_card("board:swarm:worker");
+        let step = AcpDriver::reconcile_swarm_board(&mut d, &[("worker".into(), card.clone())], 0)
+            .unwrap()
+            .unwrap();
+        assert!(step.events.iter().any(|e| matches!(e, DriverEvent::BackgroundTasks(tasks)
+            if tasks.len() == 1 && tasks[0].id == "swarm/worker" && tasks[0].item_id.as_ref() == Some(&card.id))));
+        d.prompt("t1", &RuntimePromptReq::of("kill the worker"))
+            .unwrap();
+        let kill = d.on_line(
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{
+            "sessionUpdate":"tool_call","toolCallId":"kill","title":"Run swarm","kind":"other",
+            "status":"completed","rawInput":{"action":"kill","name":"worker"}
+        }}}"#,
+        );
+        assert!(kill
+            .events
+            .iter()
+            .any(|e| matches!(e, DriverEvent::TurnItem(i)
+            if i.id == card.id && i.status == TurnItemStatus::Interrupted)));
+        assert!(kill
+            .events
+            .iter()
+            .any(|e| matches!(e, DriverEvent::BackgroundTasks(tasks) if tasks.is_empty())));
+    }
+
+    #[test]
+    fn agy_keeps_completed_prompt_and_usage_if_replacement_is_rejected() {
+        let mut d = AcpDriver::agy("agy");
+        d.start(&ctx(None));
+        d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+        d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#);
+        let first = d.prompt("t1", &RuntimePromptReq::of("go")).unwrap();
+        let next = d.steer(&RuntimePromptReq::of("steer")).unwrap();
+        let original = d.on_line(&json!({
+            "jsonrpc":"2.0","id":sent(&first, 0)["id"],
+            "result":{"stopReason":"end_turn","usage":{"inputTokens":7,"cachedReadTokens":2,"outputTokens":4}}
+        }).to_string());
+        assert!(!original
+            .events
+            .iter()
+            .any(|e| matches!(e, DriverEvent::Terminal { .. })));
+
+        // The fallback also survives a holder checkpoint between both replies.
+        let mut restored = AcpDriver::agy("agy");
+        restored.restore_state(&d.snapshot_state()).unwrap();
+        let rejected = restored.on_line(
+            &json!({
+                "jsonrpc":"2.0","id":sent(&next, 0)["id"],
+                "error":{"code":-32000,"message":"replacement refused"}
+            })
+            .to_string(),
+        );
+        assert!(rejected
+            .events
+            .iter()
+            .any(|e| matches!(e, DriverEvent::Error(f) if f.message.contains("steer rejected"))));
+        assert!(rejected.events.iter().any(
+            |e| matches!(e, DriverEvent::Usage(u) if u.input_tokens == 9 && u.output_tokens == 4)
+        ));
+        assert!(matches!(
+            rejected.events.last(),
+            Some(DriverEvent::Terminal {
+                status: TurnTerminalStatus::Completed,
+                failure: None,
+                ..
+            })
+        ));
+        assert!(restored
+            .prompt("t2", &RuntimePromptReq::of("next turn"))
+            .is_ok());
+    }
+
+    #[test]
+    fn late_child_updates_keep_their_owner_and_unknown_parents_never_use_foreground_fallback() {
+        let mut d = AcpDriver::agy("agy");
+        d.start(&ctx(None));
+        d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+        d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#);
+        d.prompt("t1", &RuntimePromptReq::of("go")).unwrap();
+        let update = |d: &mut AcpDriver, u: Value| {
+            d.on_line(
+            &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":u}}).to_string()
+        )
+        };
+        let sub = |id, status| {
+            json!({"sessionUpdate":"tool_call","toolCallId":id,
+            "title":"codebase_investigator","kind":"other","status":status,
+            "rawInput":{"prompt":"investigate"}})
+        };
+        update(&mut d, sub("first", "in_progress"));
+        update(
+            &mut d,
+            json!({"sessionUpdate":"tool_call","toolCallId":"child",
+            "title":"make check","kind":"execute","status":"completed",
+            "_meta":{"parentToolCallId":"first"}}),
+        );
+        let finished = update(
+            &mut d,
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"first","status":"completed"}),
+        );
+        assert!(finished
+            .events
+            .iter()
+            .any(|e| matches!(e, DriverEvent::TurnItem(i)
+            if matches!(&i.kind, TurnItemKind::Subagent { tool_uses: 1, .. }))));
+        update(&mut d, sub("second", "in_progress"));
+
+        let late = update(
+            &mut d,
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"child",
+            "rawOutput":"Exit Code: 7"}),
+        );
+        assert!(late
+            .events
+            .iter()
+            .any(|e| matches!(e, DriverEvent::TurnItem(i)
+            if i.parent_item_id.as_deref().is_some_and(|p| p.ends_with(":first"))
+            && matches!(&i.kind, TurnItemKind::CommandExecution { exit_code: Some(7), .. }))));
+
+        update(
+            &mut d,
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"unknown",
+            "title":"unresolved","_meta":{"parentToolCallId":"missing"}}),
+        );
+        assert!(!d.state.child_tools.contains_key("unknown"));
+        assert_eq!(d.state.subagents["second"].tool_uses, 0);
+    }
+
+    #[test]
+    fn execute_tools_use_structured_exit_code_or_an_explicit_output_line() {
+        let mut d = AcpDriver::agy("agy");
+        d.start(&ctx(None));
+        d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+        d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#);
+        d.prompt("t1", &RuntimePromptReq::of("go")).unwrap();
+        for (id, output, expected) in [
+            (
+                "structured",
+                json!({"exitCode":0,"stdout":"Exit Code: 9"}),
+                Some(0),
+            ),
+            ("output", json!({"output":"logs\nExit Code: 5\n"}), Some(5)),
+            ("command", json!("Command exited with code -2"), Some(-2)),
+            ("arbitrary", json!("The exit code was 17"), None),
+        ] {
+            let step = d.on_line(
+                &json!({
+                    "jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{
+                        "sessionUpdate":"tool_call","toolCallId":id,"title":"run","kind":"execute",
+                        "status":"completed","rawOutput": output
+                    }}
+                })
+                .to_string(),
+            );
+            assert!(step.events.iter().any(|e| matches!(e, DriverEvent::TurnItem(i)
+                if matches!(i.kind, TurnItemKind::CommandExecution { exit_code, .. } if exit_code == expected))), "{id}");
+        }
+    }
+
+    #[test]
+    fn explicit_unknown_parent_never_projects_a_root_tool() {
+        let mut d = ready_agy();
+        d.prompt("t1", &RuntimePromptReq::of("go")).unwrap();
+        for kind in ["tool_call", "tool_call_update"] {
+            let step = agy_update(
+                &mut d,
+                json!({
+                    "sessionUpdate": kind, "toolCallId":"child", "title":"child command",
+                    "kind":"execute", "status":"in_progress",
+                    "_meta":{"parentToolCallId":"missing"}
+                }),
+            );
+            assert!(step.events.is_empty(), "{:?}", step.events);
+            assert!(!d.state.tools.contains_key("child"));
+        }
+    }
+
+    #[test]
+    fn completed_background_child_accepts_final_output_after_the_turn() {
+        let mut d = ready_agy();
+        let first = d.prompt("t1", &RuntimePromptReq::of("go")).unwrap();
+        agy_update(
+            &mut d,
+            json!({
+                "sessionUpdate":"tool_call","toolCallId":"parent","title":"invoke_subagent",
+                "kind":"other","status":"completed","rawInput":{"prompt":"investigate","background":true}
+            }),
+        );
+        let child = agy_update(
+            &mut d,
+            json!({
+                "sessionUpdate":"tool_call","toolCallId":"child","title":"run","kind":"execute",
+                "status":"completed","_meta":{"parentToolCallId":"parent"}
+            }),
+        );
+        let item_id = child
+            .events
+            .iter()
+            .find_map(|e| match e {
+                DriverEvent::TurnItem(i) if i.parent_item_id.is_some() => Some(i.id.clone()),
+                _ => None,
+            })
+            .expect("child item");
+        d.on_line(
+            &json!({"jsonrpc":"2.0","id":sent(&first, 0)["id"],
+            "result":{"stopReason":"end_turn"}})
+            .to_string(),
+        );
+        d.prompt("t2", &RuntimePromptReq::of("another")).unwrap();
+        let late = agy_update(
+            &mut d,
+            json!({
+                "sessionUpdate":"tool_call_update","toolCallId":"child",
+                "rawOutput":{"output":"final output","exitCode":7}
+            }),
+        );
+        assert!(late
+            .events
+            .iter()
+            .any(|e| matches!(e, DriverEvent::TurnItem(i)
+            if i.id == item_id && i.turn_id.as_deref() == Some("t1")
+            && matches!(&i.kind, TurnItemKind::CommandExecution {
+                exit_code: Some(7), output, ..
+            } if output.as_deref() == Some("final output")))));
+    }
+
+    #[test]
+    fn a_partial_tool_update_preserves_a_text_exit_code_until_overridden() {
+        let mut d = ready_agy();
+        d.prompt("t1", &RuntimePromptReq::of("go")).unwrap();
+        agy_update(
+            &mut d,
+            json!({
+                "sessionUpdate":"tool_call","toolCallId":"cmd","title":"run","kind":"execute",
+                "status":"completed","rawOutput":"Exit Code: 5"
+            }),
+        );
+        for (fields, expected) in [
+            (json!({"title":"renamed"}), 5),
+            (json!({"rawOutput":"Exit Code: 7"}), 7),
+            (json!({"rawOutput":{"exitCode":0}}), 0),
+            (json!({"title":"done"}), 0),
+        ] {
+            let mut update = json!({"sessionUpdate":"tool_call_update","toolCallId":"cmd"});
+            update
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let step = agy_update(&mut d, update);
+            assert!(step
+                .events
+                .iter()
+                .any(|e| matches!(e, DriverEvent::TurnItem(i)
+                if matches!(&i.kind, TurnItemKind::CommandExecution { exit_code: Some(code), .. }
+                    if *code == expected))));
+        }
+    }
+
+    fn ready_agy() -> AcpDriver {
+        let mut d = AcpDriver::agy("agy");
+        d.start(&ctx(None));
+        d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+        d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#);
+        d
+    }
+
+    fn agy_update(d: &mut AcpDriver, update: Value) -> DriverStep {
+        d.on_line(
+            &json!({"jsonrpc":"2.0","method":"session/update",
+            "params":{"sessionId":"s1","update":update}})
+            .to_string(),
+        )
+    }
+
+    #[test]
+    fn a_failed_steer_write_settles_the_saved_prompt_with_its_usage() {
+        let mut d = ready_agy();
+        let first = d.prompt("t1", &RuntimePromptReq::of("go")).unwrap();
+        let next = d.steer(&RuntimePromptReq::of("steer")).unwrap();
+        let original = d.on_line(
+            &json!({
+                "jsonrpc":"2.0","id":sent(&first, 0)["id"],
+                "result":{"stopReason":"end_turn","usage":{"inputTokens":7,"outputTokens":4}}
+            })
+            .to_string(),
+        );
+        assert!(original.events.is_empty());
+
+        let step = AcpDriver::rollback_steer(&mut d, sent(&next, 0)["id"].as_u64().unwrap());
+        assert!(step.events.iter().any(
+            |e| matches!(e, DriverEvent::Usage(u) if u.input_tokens == 7 && u.output_tokens == 4)
+        ));
+        assert!(matches!(
+            step.events.last(),
+            Some(DriverEvent::Terminal {
+                status: TurnTerminalStatus::Completed,
+                ..
+            })
+        ));
+        assert!(d.prompt("t2", &RuntimePromptReq::of("next")).is_ok());
+    }
+
+    #[test]
+    fn parentless_tool_update_keeps_its_root_owner_during_a_subagent_call() {
+        let mut d = AcpDriver::agy("agy");
+        d.start(&ctx(None));
+        d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+        d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#);
+        d.prompt("t1", &RuntimePromptReq::of("go")).unwrap();
+        let update = |u: Value| {
+            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":u}})
+                .to_string()
+        };
+        d.on_line(&update(
+            json!({"sessionUpdate":"tool_call","toolCallId":"root",
+            "title":"make check","kind":"execute","status":"in_progress"}),
+        ));
+        let sub = d.on_line(&update(
+            json!({"sessionUpdate":"tool_call","toolCallId":"sub",
+            "title":"codebase_investigator","kind":"other","status":"in_progress",
+            "rawInput":{"prompt":"investigate"}}),
+        ));
+        assert!(sub.events.iter().any(|e| matches!(e,
+            DriverEvent::TurnItem(i) if i.status.is_open() && matches!(i.kind, TurnItemKind::Subagent { .. }))));
+        let done = d.on_line(&update(json!({"sessionUpdate":"tool_call_update",
+            "toolCallId":"root","status":"completed"})));
+        assert!(done.events.iter().any(|e| matches!(e, DriverEvent::TurnItem(i)
+            if i.id == "t1:tool:root" && i.status == TurnItemStatus::Completed && i.parent_item_id.is_none())));
+        assert!(!d.state.child_tools.contains_key("root"));
+    }
+
+    #[test]
+    fn prompt_stop_reasons_settle_foreground_subagents_with_the_turn_status() {
+        for (stop, expected) in [
+            ("cancelled", TurnTerminalStatus::Interrupted),
+            ("refusal", TurnTerminalStatus::Failed),
+            ("max_tokens", TurnTerminalStatus::Failed),
+        ] {
+            let mut d = AcpDriver::agy("agy");
+            d.start(&ctx(None));
+            d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+            d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#);
+            let start = d.prompt("t1", &RuntimePromptReq::of("go")).unwrap();
+            d.on_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"sub","title":"codebase_investigator","kind":"other","status":"in_progress","rawInput":{"prompt":"investigate"}}}}"#);
+            let s = d.on_line(
+                &json!({"jsonrpc":"2.0","id":sent(&start, 0)["id"],
+                "result":{"stopReason":stop}})
+                .to_string(),
+            );
+            assert!(s.events.iter().any(|e| matches!(e, DriverEvent::TurnItem(i)
+                if matches!(i.kind, TurnItemKind::Subagent { .. }) && i.status == expected.item_status())), "{stop}");
+            assert!(
+                matches!(s.events.last(), Some(DriverEvent::Terminal { status, .. }) if *status == expected)
+            );
+        }
+    }
+
+    #[test]
+    fn agy_steer_declines_pending_elicitation_and_plan_mode_changes() {
+        let mut d = AcpDriver::agy("agy");
+        d.start(&ctx(None));
+        d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+        d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"},{"id":"plan","name":"Plan"}]}}}"#);
+        let plan = RuntimePromptReq {
+            plan: true,
+            ..RuntimePromptReq::of("plan")
+        };
+        d.prompt("t1", &plan).unwrap();
+        assert!(d.steer(&RuntimePromptReq::of("leave plan")).is_err());
+        let ask = d.on_line(r#"{"jsonrpc":"2.0","id":99,"method":"elicitation/create","params":{"sessionId":"s1","mode":"form","message":"Which name?","requestedSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}"#);
+        assert!(ask
+            .events
+            .iter()
+            .any(|e| matches!(e, DriverEvent::Question { .. })));
+        assert!(d.steer(&plan).is_err());
+        assert!(d.state.pending_steer_ids.is_empty());
     }
 
     /// The answer after a steer is a new segment: it is not appended to the

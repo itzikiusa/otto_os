@@ -24,7 +24,8 @@
   import { toastError } from '../../../lib/toastError';
   import { formatDuration } from './workLog';
   import { toasts } from '../../../lib/toast.svelte';
-  import { activityOf, answerOf, childOf, childState, elapsedMs, firstLine, removedLine, removedState, rowTone, type RemovedKid } from './childThreads';
+  import { activityOf, answerItemsOf, childOf, childState, elapsedMs, firstLine, removedLine, removedState, rowTone, type RemovedKid } from './childThreads';
+  import { formatStructuredReply } from './formatStructuredReply';
   import { answerHandoff } from './askAgents';
   import { stopThreadWork } from './taskStops.svelte';
   import { mainViewKey, OPEN_CHILD_CTX, openChildThread, READ_ONLY_CTX } from './childNav';
@@ -93,11 +94,17 @@
   });
   const sub = $derived([model, hint.effort ? formatEffortShort(hint.effort) : null].filter(Boolean).join(' · ') || null);
   const name = $derived(s?.title ?? hint.title ?? (provider ? harnessLabel(provider) : 'Thread'));
-  const answer = $derived(answerOf(p));
+  const flowWorker = $derived(s?.meta?.source === 'thread_flow');
+  const reply = $derived.by(() => {
+    const overlay = runtimeViews.liveItems.get(id);
+    return answerItemsOf(p && overlay ? { ...p, items: p.items.map((i) => overlay[i.id] ?? i) } : p);
+  });
+  const streaming = $derived(reply.some((i) => i.streaming));
+  const answer = $derived(formatStructuredReply(reply.map((i) => i.text.trim()).join('\n\n'), flowWorker, streaming));
   const live = $derived(st.tone === 'working' || st.tone === 'starting' || st.tone === 'background' || st.tone === 'needs-you');
   /** Asked by a person: its answer is the person's to pass on (the agent path wakes the parent itself). */
   const parent = $derived(childOf(s));
-  const parentRow = $derived(parent?.by === 'person' ? runtimeThreads.get(parent.id) : null);
+  const parentRow = $derived(!flowWorker && parent?.by === 'person' ? runtimeThreads.get(parent.id) : null);
   const parentAgent = $derived(parentRow ? harnessLabel(parentRow.provider).replace(/ Code$/, '') : null);
   let handing = $state(false);
   let handed = $state(false);
@@ -173,7 +180,7 @@
   {/if}
   {#if open && answer}
     <div class="rc-answer" dir="auto" aria-label="{name}: last answer" data-testid="runtime-child-answer-{id}">
-      <Markdown md={answer} />
+      <Markdown md={answer} {streaming} />
     </div>
   {/if}
 </div>

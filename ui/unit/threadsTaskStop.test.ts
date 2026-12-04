@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { register } from 'node:module';
 import { loadSource } from './sourceHarness.ts';
+import { withSwarm } from '../src/modules/threads/runtime/swarmTasks.ts';
 
 const hook =
   'export async function resolve(s, c, n) {' +
@@ -101,7 +102,7 @@ test('background rows carry the task id to stop and the daemon’s stop fields',
     { id: 'b2', kind: 'command', label: 'tail -f log', started_at: '2026-11-16T10:00:01Z', stop_error: 'busy' },
   ]);
   assert.deepEqual(t.running.map((r) => [r.stopId, r.stopping, r.stopError]), [['b1', true, null], ['b2', false, 'busy']]);
-  const sw = at.withSwarm({ running: [], finished: [] }, [{ name: 'scout', killed: false }], []);
+  const sw = withSwarm({ running: [], finished: [] }, [{ name: 'scout', killed: false }], []);
   assert.equal(sw.running[0].stopId, undefined, 'a swarm member has no per-task stop');
 });
 

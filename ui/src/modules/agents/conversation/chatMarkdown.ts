@@ -5,7 +5,7 @@
 //     `a.file-ref[data-path][data-anchor=line][data-auto=1]`, verified in batch
 //     by Markdown.svelte via `POST /api/v1/fs/resolve`;
 //   • GitHub pull-request / issue URLs autolinked as `owner/repo#123` chips;
-//     a bare `#123` becomes a `ref-chip` the host resolves against the
+//     an issue keyword followed by `#123` becomes a `ref-chip` the host resolves against the
 //     session's repo remote;
 //   • fenced code is highlighted as one block, line by line (`codeLines`).
 // Everything here is a STRING transform, so the md cache keeps one string per
@@ -159,8 +159,13 @@ export function githubRef(url: string): { owner: string; repo: string; kind: 'pr
   return m ? { owner: m[1], repo: m[2], kind: m[3].toLowerCase() === 'pull' ? 'pr' : 'issue', n: Number(m[4]) } : null;
 }
 
-const ISSUE_REF_START_RE = /(?<![\w&#/])#\d{1,6}\b/;
-const ISSUE_REF_TOK_RE = /^#(\d{1,6})\b(?![\w-])/;
+const ISSUE_REF_START_RE = /(?<![\w./@:-])(?:([\w-]+)\/([\w.-]+)#(\d+)|((?:pull[ \t]+request|PR|issue|fixes|closes|resolves|refs)[ \t]*|GH-)#(\d+))\b(?![\w-])/i;
+
+export function githubRepoUrl(remote: string | null | undefined): string | null {
+  // Match the same GitHub remote formats as ConversationView's issue resolver.
+  const match = /^(?:(?:https?|ssh|git):\/\/(?:[^/@]+@)?|[^/@]+@)?github\.com[:/]([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/i.exec(remote?.trim() ?? '');
+  return match ? `https://github.com/${match[1]}/${match[2]}` : null;
+}
 const HTML_TAG_RE = /^<\/?([a-z][a-z0-9-]*)/i;
 
 export const chatMarkedExtension: MarkedExtension = {
@@ -202,13 +207,20 @@ export const chatMarkedExtension: MarkedExtension = {
         return m ? m.index : undefined;
       },
       tokenizer(src: string) {
-        const m = ISSUE_REF_TOK_RE.exec(src);
-        if (!m) return undefined;
-        return { type: 'chatIssueRef', raw: m[0], n: m[1] };
+        if (this.lexer.state.inLink) return undefined;
+        const m = ISSUE_REF_START_RE.exec(src);
+        if (!m || m.index !== 0) return undefined;
+        return { type: 'chatIssueRef', raw: m[0], owner: m[1], repo: m[2], n: m[3] ?? m[5], prefix: m[4] };
       },
       renderer(token) {
-        const n = String((token as unknown as { n: string }).n);
-        return `<a class="ref-chip issue" data-raw="${n}" title="Pull request or issue #${n}">#${n}</a>`;
+        const { raw, owner, repo, n, prefix } = token as unknown as {
+          raw: string; owner?: string; repo?: string; n: string; prefix?: string;
+        };
+        if (owner && repo) {
+          return `<a class="ref-chip issue" href="https://github.com/${esc(owner)}/${esc(repo)}/issues/${n}">${esc(raw)}</a>`;
+        }
+        const kind = /^(?:PR|pull[ \t]+request)\b/i.test(prefix ?? '') ? 'pr' : 'issue';
+        return `${esc(prefix ?? '')}<a class="ref-chip ${kind}" data-raw="${n}" title="Pull request or issue #${n}">#${n}</a>`;
       },
     },
   ],

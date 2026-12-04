@@ -6,12 +6,13 @@
   // send path starts the flow (`onready` hands it this strip's check/launch);
   // "Launch flow" submits through that same path (`onsubmit`), so worktree
   // creation and the folder check always run first.
-  import { onMount } from 'svelte';
-  import type { FlowPreset } from '../../../lib/api/types';
+  import { onMount, untrack } from 'svelte';
+  import type { FlowPreset, FlowPresetConfig } from '../../../lib/api/types';
   import type { ComposerSlashCommand } from '../../../lib/slashActions';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LazyMount from '../../../lib/components/LazyMount.svelte';
+  import LoadState from '../../../lib/components/LoadState.svelte';
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import { toastError } from '../../../lib/toastError';
@@ -19,12 +20,19 @@
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import { threads } from '../threadsStore.svelte';
   import FlowQuickConfig from './FlowQuickConfig.svelte';
-  import { chordFromEvent, flowSlashCommands, matchChord, matchShortcut, presetIcon, quickOverride, shortcutLabel, splitList, stripShortcut, type FlowBarHandle } from './flowModel';
+  import {
+    chordFromEvent, flowSlashCommands, matchChord, matchShortcut, presetIcon, quickFrom, quickOverride, resyncQuick,
+    shortcutLabel, splitList, stripShortcut, type FlowBarHandle, type QuickConfig,
+  } from './flowModel';
   import { threadFlows } from './threadFlowsStore.svelte';
 
   interface Props {
     draft: string;
     workspaceId: string;
+    /** Workspace+folder qualified draft key from NewThreadStage, for launch navigation guards. */
+    draftKey?: string;
+    /** The stage is starting the send (worktree, folder check): Launch shows it at once. */
+    launching?: boolean;
     onready?: (h: FlowBarHandle | null) => void;
     /** The presets' slash shortcuts, for the composer's `/` popup. */
     onslash?: (cmds: ComposerSlashCommand[]) => void;
@@ -33,16 +41,21 @@
     /** Notifies the stage when a preset is selected so plain starter chips hide. */
     onselected?: (active: boolean) => void;
   }
-  let { draft, workspaceId, onready, onslash, onsubmit, onselected }: Props = $props();
+  let { draft, workspaceId, draftKey, launching = false, onready, onslash, onsubmit, onselected }: Props = $props();
 
   const PresetModal = lazyComponent(() => import('./FlowPresetModal.svelte'));
 
   let selectedId = $state<string | null>(null);
   let viaShortcut = $state(false);
+  /** A shortcut-picked preset the person cleared (✕): the token still in the
+   *  draft doesn't pick it again until it is removed or changed. */
+  let dismissedShortcutId: string | null = null;
   let busy = $state(false);
   let mounted = true;
   let modal = $state<{ id: string | null } | null>(null);
-  let quick = $state({ skills: '', links: '', max_parallel_agents: 3, max_worktrees: 3, review_fix_iterations: 2, delegate_questions_to_ai: false });
+  let quick = $state<QuickConfig>({ skills: '', links: '', max_parallel_agents: 3, max_worktrees: 3, review_fix_iterations: 2, delegate_questions_to_ai: false });
+  /** The preset config `quick` was filled from (a save of the preset resyncs it). */
+  let quickBase: FlowPresetConfig | null = null;
 
   const presets = $derived(threadFlows.presets);
   const selected = $derived(presets.find((p) => p.id === selectedId) ?? null);
@@ -50,6 +63,27 @@
   $effect(() => void threadFlows.loadPresets(workspaceId));
   $effect(() => onslash?.(flowSlashCommands(presets)));
   $effect(() => onselected?.(selected !== null));
+
+  // Another workspace: its own presets — nothing picked here carries over.
+  let seenWs = untrack(() => workspaceId);
+  $effect(() => {
+    const w = workspaceId;
+    if (w !== seenWs) {
+      seenWs = w;
+      untrack(() => pick(null));
+    }
+  });
+
+  // The picked preset was saved (Edit preset): what the person left alone
+  // follows the saved values, what they changed here stays.
+  $effect(() => {
+    const p = selected;
+    if (!p || !quickBase || p.config === quickBase) return;
+    untrack(() => {
+      quick = resyncQuick(quick, quickBase!, p.config);
+      quickBase = p.config;
+    });
+  });
 
   function openPicker(e: MouseEvent): void {
     const items: MenuItem[] = presets.map((p): MenuItem => ({
@@ -64,32 +98,35 @@
       { separator: true },
       { label: 'Manage presets…', icon: 'settings', pinned: true, action: () => (modal = { id: null }) },
     );
-    ctxMenu.show(e, items, { filter: presets.length > 8, filterPlaceholder: 'Find a flow…' });
+    // Anchored to the button, so a keyboard press never opens it at (0, 0).
+    ctxMenu.showAt(e.currentTarget as HTMLElement, items, { filter: presets.length > 8, filterPlaceholder: 'Find a flow…' });
   }
 
-  // Typing a shortcut picks its preset; deleting it lets go (a clicked pick stays).
+  // Typing a shortcut picks its preset; deleting it lets go. A preset picked
+  // by hand stays: a slash word in the task never replaces it.
   $effect(() => {
     const hit = matchShortcut(draft, presets);
-    if (hit && hit.id !== selectedId) pick(hit, true);
-    else if (!hit && viaShortcut) {
-      selectedId = null;
-      viaShortcut = false;
-    }
+    untrack(() => {
+      if (hit?.id !== dismissedShortcutId) dismissedShortcutId = null;
+      if (hit && hit.id !== dismissedShortcutId && hit.id !== selectedId && (selectedId === null || viaShortcut)) pick(hit, true);
+      else if (!hit && viaShortcut && !launching) {
+        selectedId = null;
+        viaShortcut = false;
+      }
+    });
   });
+
+  /** ✕: no flow — a shortcut token left in the draft doesn't pick its preset again. */
+  function clear(): void {
+    dismissedShortcutId = matchShortcut(draft, presets)?.id ?? null;
+    pick(null);
+  }
 
   function pick(p: FlowPreset | null, fromShortcut = false): void {
     selectedId = p?.id ?? null;
     viaShortcut = fromShortcut;
-    if (!p) return;
-    const c = p.config;
-    quick = {
-      skills: c.skills.join(', '),
-      links: '',
-      max_parallel_agents: c.max_parallel_agents,
-      max_worktrees: c.max_worktrees,
-      review_fix_iterations: c.review_fix_iterations,
-      delegate_questions_to_ai: c.delegate_questions_to_ai,
-    };
+    quickBase = p?.config ?? null;
+    if (p) quick = quickFrom(p.config);
   }
 
   function check(message: string): boolean {
@@ -113,17 +150,21 @@
     const p = selected;
     if (!p || !check(message)) return null;
     const prompt = stripShortcut(message, p.shortcut);
-    const skills = splitList(quick.skills);
     const external_links = splitList(quick.links);
+    // Skills ride in the override: it REPLACES the preset's list, so one
+    // removed here stays removed (the request's `skills` only add).
     const config_override = quickOverride(p.config, quick);
     return async (dir: string): Promise<boolean> => {
+      // The stage as it is NOW — after the launch's own worktree, which moved
+      // it onto the new folder — is the one navigation must still find; only a
+      // change the person makes while the flow starts cancels the jump.
+      const startKey = draftKey ?? threads.stageCwd;
       busy = true;
       try {
         const snap = await threadFlows.start(targetWorkspaceId, {
           preset_id: p.id,
           prompt,
           cwd: dir,
-          skills,
           external_links,
           config_override,
         });
@@ -131,13 +172,10 @@
         const sid = snap.run.root_session_id;
         if (sid) await runtimeThreads.loadOne(sid).catch(() => undefined);
         const phone = viewport.isPhone || viewport.isShort;
-        const startWs = targetWorkspaceId;
-        const startCwd = dir.trim().replace(/\/+$/, '');
         setTimeout(() => {
           // Only take over navigation if this draft stage is still mounted,
-          // active, and pointing at the same workspace and folder.
-          const currentCwd = (threads.stageCwd ?? '').trim().replace(/\/+$/, '');
-          if (!mounted || !threads.newDraftMode || workspaceId !== startWs || (currentCwd && currentCwd !== startCwd)) return;
+          // active, and on the workspace + folder the flow started from.
+          if (!mounted || !threads.newDraftMode || workspaceId !== targetWorkspaceId || (draftKey ?? threads.stageCwd) !== startKey) return;
           if (sid) threads.selectThread(sid);
           if (!phone) threads.setInspectorTab('flow');
         });
@@ -172,39 +210,39 @@
 
 <svelte:window onkeydown={onKey} />
 
-{#if presets.length > 0}
-  <div class="fpb" data-testid="flow-preset-bar">
-    {#if selected}
-      <FlowQuickConfig
-        preset={selected}
-        bind:quick
-        {busy}
-        {viaShortcut}
-        onpick={openPicker}
-        onedit={() => (modal = { id: selected.id })}
-        onclear={() => pick(null)}
-        onlaunch={() => onsubmit?.()}
-      />
-    {:else}
-      <div class="fpb-row" role="group" aria-label="Flow presets">
-        <button
-          type="button"
-          class="fpb-trigger"
-          aria-haspopup="menu"
-          data-testid="flow-picker"
-          onclick={openPicker}
-        >
+<div class="fpb" data-testid="flow-preset-bar">
+  {#if selected}
+    <FlowQuickConfig
+      preset={selected}
+      bind:quick
+      busy={busy || launching}
+      {viaShortcut}
+      onpick={openPicker}
+      onedit={() => (modal = { id: selected.id })}
+      onclear={clear}
+      onlaunch={() => { if (check(draft)) onsubmit?.(); }}
+    />
+  {:else}
+    <div class="fpb-row" role="group" aria-label="Flow presets">
+      {#if presets.length > 0}
+        <button type="button" class="fpb-trigger" aria-haspopup="menu" data-testid="flow-picker" onclick={openPicker}>
           <Icon name="split" size={12} />
           <span>Run a flow</span>
           <Icon name="chevronDown" size={12} />
         </button>
-        <button type="button" class="fpb-manage" data-testid="flow-presets-all" onclick={() => (modal = { id: null })}>
-          Manage presets
-        </button>
-      </div>
-    {/if}
-  </div>
-{/if}
+      {:else if threadFlows.presetsError}
+        <div class="fpb-err" data-testid="flow-presets-error">
+          <LoadState what="flow presets" variant="compact" error={threadFlows.presetsError} empty onretry={() => void threadFlows.loadPresets(workspaceId, true)} />
+        </div>
+      {:else if threadFlows.presetsLoading}
+        <button type="button" class="fpb-trigger" disabled aria-busy="true" data-testid="flow-picker"><span class="spinner" aria-hidden="true"></span>Loading flows…</button>
+      {/if}
+      <button type="button" class="fpb-manage" data-testid="flow-presets-all" onclick={() => (modal = { id: null })}>
+        Manage presets
+      </button>
+    </div>
+  {/if}
+</div>
 
 {#if modal}
   <LazyMount
@@ -264,5 +302,14 @@
   .fpb-manage:hover {
     color: var(--text);
     background: var(--hover);
+  }
+  .fpb-err {
+    min-inline-size: 0;
+  }
+  @media (pointer: coarse) {
+    .fpb-trigger,
+    .fpb-manage {
+      min-block-size: 44px;
+    }
   }
 </style>

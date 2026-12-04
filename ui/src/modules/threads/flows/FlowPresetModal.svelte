@@ -11,7 +11,7 @@
   import { toasts } from '../../../lib/toast.svelte';
   import { toastError } from '../../../lib/toastError';
   import FlowPresetEditor from './FlowPresetEditor.svelte';
-  import { clonePreset, normalizeShortcut, presetIcon, shortcutProblem } from './flowModel';
+  import { clonePreset, isChord, normalizeShortcut, presetIcon, shortcutLabel, shortcutProblem } from './flowModel';
   import { threadFlows } from './threadFlowsStore.svelte';
 
   interface Props {
@@ -29,6 +29,10 @@
   let draft = $state<FlowPreset | null>(null);
   let original = $state('');
   let saving = $state(false);
+  let removing = $state(false);
+  /** A built-in someone saved changes to (a pristine one is stamped at the epoch). */
+  const edited = (p: FlowPreset): boolean => p.builtin && Date.parse(p.updated_at) !== 0;
+  const useHint = (sc: string): string => (isChord(sc) ? `Press ${shortcutLabel(sc)} in a new thread to use it.` : `Type ${sc} in a new thread to use it.`);
 
   const dirty = $derived(!!draft && JSON.stringify($state.snapshot(draft)) !== original);
   const problem = $derived.by(() => {
@@ -58,10 +62,14 @@
   }
 
   async function startNew(from?: FlowPreset): Promise<void> {
-    const base = from ?? presets.find((p) => p.id === 'feature-implementation') ?? presets[0];
+    let base = from ?? presets.find((p) => p.id === 'feature-implementation') ?? presets[0];
     if (!base) return;
-    if (dirty && !(await confirmer.ask('Changes to this preset have not been saved.', { title: 'Discard changes?', confirmLabel: 'Discard', danger: true }))) return;
-    const copy = clonePreset(base, from ? `${from.name} (copy)` : 'My flow');
+    if (dirty) {
+      if (!(await confirmer.ask('Changes to this preset have not been saved.', { title: 'Discard changes?', confirmLabel: 'Discard', danger: true }))) return;
+      // The edits were discarded: Duplicate copies the saved preset, not them.
+      if (from) base = presets.find((p) => p.id === from.id) ?? from;
+    }
+    const copy = clonePreset(base, from ? `${base.name} (copy)` : 'My flow');
     if (!from) copy.category = 'custom';
     draft = copy;
     original = '';
@@ -75,7 +83,7 @@
       body.shortcut = normalizeShortcut(body.shortcut) || null;
       const saved = await threadFlows.savePreset(body, workspaceId);
       open(saved);
-      toasts.success('Preset saved', saved.shortcut ? `Type ${saved.shortcut} in a new thread to use it.` : undefined);
+      toasts.success('Preset saved', saved.shortcut ? useHint(saved.shortcut) : undefined);
     } catch (e) {
       toastError('Couldn’t save the preset', e);
     } finally {
@@ -85,11 +93,12 @@
 
   async function remove(): Promise<void> {
     const d = draft;
-    if (!d?.id) return;
+    if (!d?.id || removing || saving) return;
     const ok = d.builtin
-      ? await confirmer.ask(`“${d.name}” goes back to Otto’s defaults: its steps, models, limits and shortcut.`, { title: 'Reset built-in preset?', confirmLabel: 'Reset', danger: true })
+      ? await confirmer.ask(`Your changes to “${d.name}”${d.workspace_id ? ' in this workspace' : ''} are dropped: its steps, models, limits and shortcut go back to Otto’s defaults.`, { title: 'Reset built-in preset?', confirmLabel: 'Reset', danger: true })
       : await confirmer.ask(`“${d.name}” and its shortcut are removed. Flows already started keep running.`, { title: 'Delete preset?', confirmLabel: 'Delete', danger: true });
     if (!ok) return;
+    removing = true;
     try {
       await threadFlows.deletePreset(d, workspaceId);
       const back = threadFlows.presets.find((p) => p.id === d.id) ?? threadFlows.presets[0] ?? null;
@@ -98,11 +107,13 @@
       toasts.success(d.builtin ? 'Preset reset' : 'Preset deleted');
     } catch (e) {
       toastError(d.builtin ? 'Couldn’t reset the preset' : 'Couldn’t delete the preset', e);
+    } finally {
+      removing = false;
     }
   }
 </script>
 
-<Modal title="Flow presets & shortcuts" width={940} height={680} {dirty} {onclose}>
+<Modal title="Flow presets & shortcuts" width={940} height={680} {dirty} dismissable={!saving && !removing} {onclose}>
   <div class="fpm" data-testid="flow-preset-modal">
     <nav class="fpm-list" aria-label="Flow presets">
       <button type="button" class="btn small fpm-new" data-testid="flow-preset-new" onclick={() => void startNew()}>
@@ -125,7 +136,7 @@
                   >
                     <Icon name={presetIcon(p.icon)} size={13} />
                     <span class="ellipsis">{p.name}</span>
-                    {#if p.shortcut}<kbd>{p.shortcut}</kbd>{/if}
+                    {#if p.shortcut}<kbd>{shortcutLabel(p.shortcut)}</kbd>{/if}
                   </button>
                 </li>
               {/each}
@@ -143,16 +154,26 @@
   {#snippet footer()}
     {#if draft}
       {#if draft.id}
-        <button type="button" class="btn small ghost" class:danger={!draft.builtin} data-testid="flow-preset-remove" onclick={() => void remove()}>
-          {draft.builtin ? 'Reset to default' : 'Delete'}
-        </button>
+        {#if !draft.builtin || edited(draft)}
+          <button
+            type="button"
+            class="btn small ghost"
+            class:danger={!draft.builtin}
+            disabled={removing || saving}
+            title={draft.builtin ? `You changed this built-in${draft.workspace_id ? ' in this workspace' : ''}: drop your changes and use Otto’s default` : undefined}
+            data-testid="flow-preset-remove"
+            onclick={() => void remove()}
+          >
+            {draft.builtin ? 'Reset to default' : 'Delete'}
+          </button>
+        {/if}
         <button type="button" class="btn small ghost" data-testid="flow-preset-duplicate" onclick={() => draft && void startNew(draft)}>Duplicate</button>
       {/if}
       <span class="fpm-grow" role="status">{problem ?? ''}</span>
       {#if onuse && draft.id && !dirty}
         <button type="button" class="btn small" data-testid="flow-preset-use" onclick={() => draft && onuse?.(draft)}>Use for this thread</button>
       {/if}
-      <button type="button" class="btn small primary" disabled={!!problem || saving || (!dirty && !!draft.id)} data-testid="flow-preset-save" onclick={() => void save()}>
+      <button type="button" class="btn small primary" disabled={!!problem || saving || removing || (!dirty && !!draft.id)} data-testid="flow-preset-save" onclick={() => void save()}>
         {saving ? 'Saving…' : draft.id ? 'Save' : 'Create preset'}
       </button>
     {/if}
@@ -160,12 +181,26 @@
 </Modal>
 
 <style>
+  /* The list and the editor scroll on their own: the sheet body stops
+     scrolling and hands its height down to the two columns. */
+  :global(.sheet-body:has(> .sheet-body-inner > .fpm)) {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  :global(.sheet-body-inner:has(> .fpm)) {
+    display: flex;
+    flex: 1;
+    min-block-size: 0;
+  }
   .fpm {
+    flex: 1;
     display: grid;
     grid-template-columns: minmax(180px, 230px) 1fr;
+    grid-template-rows: minmax(0, 1fr);
     gap: 14px;
+    min-inline-size: 0;
     min-block-size: 0;
-    block-size: 100%;
   }
   .fpm-list {
     display: flex;
@@ -238,6 +273,7 @@
   @media (max-width: 640px) {
     .fpm {
       grid-template-columns: 1fr;
+      grid-template-rows: auto minmax(0, 1fr);
     }
     .fpm-list {
       max-block-size: 180px;

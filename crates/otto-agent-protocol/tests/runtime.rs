@@ -4370,7 +4370,7 @@ for raw in sys.stdin:
 }
 
 #[tokio::test]
-async fn agy_switches_model_and_effort_live_while_acp_steer_falls_back_to_queue() {
+async fn agy_switches_model_and_effort_live_and_steers_mid_turn() {
     use otto_core::agent_runtime::PromptDelivery;
 
     let dir = tempfile::tempdir().unwrap();
@@ -4415,9 +4415,9 @@ async fn agy_switches_model_and_effort_live_while_acp_steer_falls_back_to_queue(
     host.wait_n(is_terminal, 3).await;
     assert_eq!(last_assistant_text(&host), "effort: high");
 
-    // ACP v1 has no mid-turn steer RPC: `PromptDelivery::Steer` falls back to
-    // queueing instead of failing or corrupting the active turn.
-    rt.prompt(&s.id, "hang").await.unwrap();
+    // `agy acp` accepts a mid-turn `session/prompt` to steer the running turn
+    // in place instead of falling back to the queue.
+    let first = rt.prompt(&s.id, "hang").await.unwrap();
     host.wait(|e| {
         matches!(&e.body, RuntimeEventBody::TurnItemUpdated { turn_item }
             if matches!(&turn_item.kind, TurnItemKind::AssistantMessage { text, .. } if text == "working"))
@@ -4427,15 +4427,590 @@ async fn agy_switches_model_and_effort_live_while_acp_steer_falls_back_to_queue(
         .prompt_with(&s.id, &queued(PromptDelivery::Steer, "after hang"))
         .await
         .unwrap();
-    assert!(!r.steered);
-    assert!(r.queued_id.is_some());
-    rt.interrupt(&s.id).await.unwrap();
-    let stopped = host.wait_n(is_terminal, 4).await;
-    assert_eq!(terminal(&stopped), Some(TurnTerminalStatus::Interrupted));
-    let drained = host.wait_n(is_terminal, 5).await;
-    assert_eq!(terminal(&drained), Some(TurnTerminalStatus::Completed));
-    assert_eq!(last_assistant_text(&host), "echo: after hang");
+    assert!(r.steered);
+    assert!(r.queued_id.is_none());
+    assert_eq!(r.turn_id, first.turn_id);
+    let done = host.wait_n(is_terminal, 4).await;
+    assert_eq!(terminal(&done), Some(TurnTerminalStatus::Completed));
+    assert_eq!(last_assistant_text(&host), "steered: after hang");
+    let items = host.items();
+    let before = items.iter().find(|i| {
+        i.turn_id.as_ref() == Some(&first.turn_id)
+            && matches!(&i.kind, TurnItemKind::AssistantMessage { text, .. } if text == "working")
+    }).unwrap();
+    let user = items
+        .iter()
+        .find(|i| matches!(&i.kind, TurnItemKind::UserMessage { text, .. } if text == "after hang"))
+        .unwrap();
+    let after = items.iter().find(|i| {
+        matches!(&i.kind, TurnItemKind::AssistantMessage { text, .. } if text == "steered: after hang")
+    }).unwrap();
+    assert_eq!(user.turn_id.as_ref(), Some(&first.turn_id));
+    assert!(before.ordinal < user.ordinal && user.ordinal < after.ordinal);
+    rt.flush_result(&s.id).await.unwrap();
+    let row = AgentRuntimeRepo::new(pool.clone())
+        .raw_entities(&s.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.entity_id == user.id)
+        .expect("persisted steer message");
+    let persisted: TurnItem = serde_json::from_str(&row.payload_json).unwrap();
+    assert_eq!(persisted, *user);
     rt.close(&s.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn agy_rejected_steer_leaves_the_original_turn_running() {
+    use otto_core::agent_runtime::PromptDelivery;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let host = TestHost::new(cwd, false);
+    let rt = runtime(&pool().await, &host, RuntimeConfig::default());
+    let s = create_as(&rt, cwd, RuntimeProvider::Agy).await;
+    let p1 = rt.prompt(&s.id, "steer-reject").await.unwrap();
+    host.wait_n(is_type("turn_item.updated"), 2).await;
+    let p2 = rt
+        .prompt_with(&s.id, &queued(PromptDelivery::Steer, "rejected"))
+        .await
+        .unwrap();
+    assert!(p2.steered);
+    assert_eq!(p2.turn_id, p1.turn_id);
+    let done = host.wait(is_terminal).await;
+    assert_eq!(terminal(&done), Some(TurnTerminalStatus::Completed));
+    assert_eq!(last_assistant_text(&host), "original finished");
+    assert_eq!(turns(&host).len(), 1);
+    let items = host.items();
+    assert!(items
+        .iter()
+        .any(|i| matches!(&i.kind, TurnItemKind::Error { failure }
+        if failure.message.contains("steer rejected"))));
+    let tool_id = format!("{}:tool:original", p1.turn_id);
+    assert!(items
+        .iter()
+        .any(|i| i.id == tool_id && i.status == TurnItemStatus::Completed));
+    rt.close(&s.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn agy_rejected_steer_preserves_a_completed_turn_and_its_usage() {
+    use otto_core::agent_runtime::PromptDelivery;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let host = TestHost::new(cwd, false);
+    let rt = runtime(&pool().await, &host, RuntimeConfig::default());
+    let s = create_as(&rt, cwd, RuntimeProvider::Agy).await;
+    rt.prompt(&s.id, "steer-reject-after-original")
+        .await
+        .unwrap();
+    host.wait_n(is_type("turn_item.updated"), 2).await;
+    let steer = rt
+        .prompt_with(&s.id, &queued(PromptDelivery::Steer, "rejected"))
+        .await
+        .unwrap();
+    assert!(steer.steered);
+    assert_eq!(
+        terminal(&host.wait(is_terminal).await),
+        Some(TurnTerminalStatus::Completed)
+    );
+    let turns = turns(&host);
+    assert_eq!(turns.len(), 1);
+    let usage = turns[0].turn_token_usage.as_ref().unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (11, 3));
+    assert_eq!(last_assistant_text(&host), "working");
+    assert!(host
+        .items()
+        .iter()
+        .any(|i| matches!(&i.kind, TurnItemKind::Error { failure }
+        if failure.message.contains("steer rejected"))));
+    rt.close(&s.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn agy_cancels_on_the_original_prompt_during_chained_steers() {
+    use otto_core::agent_runtime::PromptDelivery;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let host = TestHost::new(cwd, false);
+    let grace = Duration::from_secs(60);
+    let rt = runtime(
+        &pool().await,
+        &host,
+        RuntimeConfig {
+            interrupt_grace: grace,
+            ..RuntimeConfig::default()
+        },
+    );
+    let s = create_as(&rt, cwd, RuntimeProvider::Agy).await;
+    let p1 = rt.prompt(&s.id, "steer-cancel").await.unwrap();
+    host.wait_n(is_type("turn_item.updated"), 2).await;
+    for text in ["first steer", "second steer"] {
+        let res = rt
+            .prompt_with(&s.id, &queued(PromptDelivery::Steer, text))
+            .await
+            .unwrap();
+        assert!(res.steered);
+        assert_eq!(res.turn_id, p1.turn_id);
+    }
+    assert!(rt.interrupt(&s.id).await.unwrap());
+    assert_eq!(
+        terminal(&host.wait(is_terminal).await),
+        Some(TurnTerminalStatus::Interrupted)
+    );
+    rt.prompt(&s.id, "model").await.unwrap();
+    assert_eq!(
+        terminal(&host.wait_n(is_terminal, 2).await),
+        Some(TurnTerminalStatus::Completed)
+    );
+    assert_eq!(host.prepared.lock().unwrap().len(), 1);
+    rt.close(&s.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn agy_queues_steering_while_an_approval_is_pending_or_settings_change() {
+    use otto_core::agent_runtime::PromptDelivery;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let host = TestHost::new(cwd, false);
+    let rt = runtime(&pool().await, &host, RuntimeConfig::default());
+    let s = create_as(&rt, cwd, RuntimeProvider::Agy).await;
+    rt.prompt(&s.id, "ask").await.unwrap();
+    let req = host.wait(is_type("runtime_request.updated")).await;
+    let RuntimeEventBody::RuntimeRequestUpdated { runtime_request } = req.body else {
+        panic!("expected permission request");
+    };
+    let queued_reply = rt
+        .prompt_with(
+            &s.id,
+            &queued(PromptDelivery::Steer, "queued behind permission"),
+        )
+        .await
+        .unwrap();
+    assert!(!queued_reply.steered && queued_reply.queued_id.is_some());
+    rt.respond(&s.id, &runtime_request.id, ApprovalDecision::Accept)
+        .await
+        .unwrap();
+    host.wait_n(is_terminal, 2).await;
+    assert_eq!(last_assistant_text(&host), "echo: queued behind permission");
+
+    rt.prompt(&s.id, "hang").await.unwrap();
+    host.wait(|e| matches!(&e.body, RuntimeEventBody::TurnItemUpdated { turn_item }
+        if matches!(&turn_item.kind, TurnItemKind::AssistantMessage { text, .. } if text == "working"))).await;
+    for req in [
+        RuntimePromptReq {
+            plan: true,
+            ..queued(PromptDelivery::Steer, "mode")
+        },
+        RuntimePromptReq {
+            effort: Some("high".into()),
+            ..queued(PromptDelivery::Steer, "effort")
+        },
+    ] {
+        let res = rt.prompt_with(&s.id, &req).await.unwrap();
+        assert!(!res.steered && res.queued_id.is_some());
+    }
+    assert!(rt.get(&s.id).await.unwrap().effort.is_none());
+    assert!(rt.interrupt(&s.id).await.unwrap());
+    host.wait_n(is_terminal, 5).await;
+    let items = host.items();
+    for expected in ["mode: plan", "effort: high"] {
+        assert!(items.iter().any(|item| matches!(&item.kind, TurnItemKind::AssistantMessage { text, .. } if text == expected)));
+    }
+    rt.close(&s.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn agy_queues_steers_while_its_governed_mcp_approval_is_pending() {
+    use otto_core::agent_runtime::PromptDelivery;
+    use otto_state::{McpApprovalRepo, NewApproval};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let host = TestHost::new(cwd, false);
+    let pool = pool().await;
+    let repo = McpApprovalRepo::new(pool.clone());
+    let rt = runtime(&pool, &host, RuntimeConfig::default());
+    rt.set_mcp_approval_repo(repo.clone());
+    let s = create_as(&rt, cwd, RuntimeProvider::Agy).await;
+    rt.prompt(&s.id, "hang").await.unwrap();
+    host.wait_n(is_type("turn_item.updated"), 2).await;
+    let approval = repo
+        .create(NewApproval {
+            workspace_id: Some("w1".into()),
+            kind: "tool_call".into(),
+            server_id: None,
+            server_name: None,
+            tool: Some("otto.test".into()),
+            title: "Approve tool call".into(),
+            detail: None,
+            args_redacted_json: "{}".into(),
+            args_hash: None,
+            risk_label: None,
+            requested_by: Some("u1".into()),
+            requested_by_kind: Some("agent".into()),
+            requested_by_session_id: Some(s.id.clone()),
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+    let queued_steer = rt
+        .prompt_with(&s.id, &queued(PromptDelivery::Steer, "wait"))
+        .await
+        .unwrap();
+    assert!(queued_steer.queued_id.is_some());
+    assert!(!queued_steer.steered);
+    assert_eq!(user_texts(&host), ["hang"]);
+
+    repo.decide(&approval.id, true, "u1", None).await.unwrap();
+    let delivered = rt
+        .prompt_with(&s.id, &queued(PromptDelivery::Steer, "now"))
+        .await
+        .unwrap();
+    assert!(delivered.steered);
+    host.wait_n(is_terminal, 2).await;
+    assert_eq!(last_assistant_text(&host), "echo: wait");
+    rt.close(&s.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn agy_steers_an_image_only_prompt_and_projects_its_attachment() {
+    use otto_core::agent_runtime::PromptDelivery;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let host = TestHost::new(cwd, false);
+    let rt = runtime(&pool().await, &host, RuntimeConfig::default());
+    let s = create_as(&rt, cwd, RuntimeProvider::Agy).await;
+    let p1 = rt.prompt(&s.id, "hang").await.unwrap();
+    host.wait_n(is_type("turn_item.updated"), 2).await;
+    let req = RuntimePromptReq {
+        images: vec![PromptImage {
+            mime: "image/png".into(),
+            data_base64: "iVBORw0KGgo=".into(),
+            name: None,
+        }],
+        ..queued(PromptDelivery::Steer, "")
+    };
+    let res = rt.prompt_with(&s.id, &req).await.unwrap();
+    assert!(res.steered);
+    host.wait(is_terminal).await;
+    assert_eq!(last_assistant_text(&host), "steered images: 1");
+    let image = host.items().into_iter().find(|i| matches!(&i.kind,
+        TurnItemKind::UserMessage { text, attachments } if text.is_empty() && attachments.len() == 1)).unwrap();
+    assert_eq!(image.turn_id, Some(p1.turn_id));
+    assert!(rt.get_item(&s.id, &image.id).await.is_ok());
+    rt.close(&s.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_closed_agent_stdin_rejects_steering_before_recording_a_message() {
+    use otto_agent_protocol::process::{ChildCommand, ChildHandle, ChildMsg, ChildTransport};
+    use otto_core::agent_runtime::PromptDelivery;
+    use serde_json::{json, Value};
+    use tokio::sync::mpsc;
+
+    struct ClosedInput(Arc<tokio::sync::Notify>);
+    impl ChildTransport for ClosedInput {
+        fn spawn(&self, _: &ChildCommand) -> std::io::Result<ChildHandle> {
+            let (stdin, mut input) = mpsc::unbounded_channel::<String>();
+            let (control, mut stop) = mpsc::unbounded_channel();
+            let (tx, messages) = mpsc::channel(16);
+            let finish = Arc::clone(&self.0);
+            tokio::spawn(async move {
+                while let Some(line) = input.recv().await {
+                    let msg: Value = serde_json::from_str(&line).unwrap();
+                    let result = match msg["method"].as_str() {
+                        Some("initialize") => json!({"protocolVersion":1}),
+                        Some("session/new") => json!({"sessionId":"s1"}),
+                        Some("session/prompt") => {
+                            drop(input);
+                            let chunk = json!({"jsonrpc":"2.0","method":"session/update",
+                            "params":{"sessionId":"s1","update":{
+                                "sessionUpdate":"agent_message_chunk",
+                                "content":{"type":"text","text":"working"}
+                            }}});
+                            let _ = tx.send(ChildMsg::Line(chunk.to_string())).await;
+                            tokio::select! {
+                                _ = finish.notified() => {
+                                    let chunk = json!({"jsonrpc":"2.0","method":"session/update",
+                                        "params":{"sessionId":"s1","update":{
+                                            "sessionUpdate":"agent_message_chunk",
+                                            "content":{"type":"text","text":" done"}
+                                        }}});
+                                    let _ = tx.send(ChildMsg::Line(chunk.to_string())).await;
+                                    let reply = json!({"jsonrpc":"2.0","id":msg["id"],
+                                        "result":{"stopReason":"end_turn"}});
+                                    let _ = tx.send(ChildMsg::Line(reply.to_string())).await;
+                                    let _ = stop.recv().await;
+                                }
+                                _ = stop.recv() => {}
+                            }
+                            return;
+                        }
+                        _ => json!({}),
+                    };
+                    let reply = json!({"jsonrpc":"2.0","id":msg["id"],"result":result});
+                    if tx.send(ChildMsg::Line(reply.to_string())).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            Ok(ChildHandle {
+                pid: 0,
+                stdin,
+                control,
+                messages,
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let host = TestHost::new(cwd, false);
+    let finish = Arc::new(tokio::sync::Notify::new());
+    let rt = runtime(
+        &pool().await,
+        &host,
+        RuntimeConfig {
+            transport: Some(Arc::new(ClosedInput(Arc::clone(&finish)))),
+            ..RuntimeConfig::default()
+        },
+    );
+    let s = create_as(&rt, cwd, RuntimeProvider::Agy).await;
+    rt.prompt(&s.id, "original").await.unwrap();
+    host.wait_n(is_type("turn_item.updated"), 2).await;
+    let err = rt
+        .prompt_with(&s.id, &queued(PromptDelivery::Steer, "unwritten"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Conflict(m) if m.contains("stopped accepting input")));
+    assert_eq!(user_texts(&host), ["original"]);
+    finish.notify_one();
+    let ended = host.wait(is_terminal).await;
+    assert!(matches!(
+        ended.body,
+        RuntimeEventBody::TurnTerminal {
+            status: TurnTerminalStatus::Completed,
+            ..
+        }
+    ));
+    assert_eq!(last_assistant_text(&host), "working done");
+    rt.close(&s.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn agy_failed_pipe_write_keeps_the_original_turn_and_usage() {
+    use otto_agent_protocol::{
+        acp::AcpFlavor,
+        holder::{socket_path_for, HolderLauncher},
+    };
+    use otto_core::agent_runtime::PromptDelivery;
+
+    // The original prompt can still finish on stdout after stdin closes.
+    const AGENT: &str = r#"
+IFS= read -r initialize
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+IFS= read -r create
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}'
+IFS= read -r prompt
+exec 0<&-
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working"}}}}'
+while [ ! -f finish ]; do sleep 0.02; done
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"inputTokens":7,"outputTokens":4}}}'
+"#;
+
+    for held in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let host = TestHost::new(cwd, false);
+        let config = RuntimeConfig {
+            holders_dir: held.then(|| dir.path().join("holders")),
+            holder_launcher: held
+                .then(|| HolderLauncher::for_bin(fake_bin!("otto-runtime-holder"))),
+            attachments_dir: dir.path().join("attachments"),
+            ..RuntimeConfig::default()
+        };
+        let rt = AgentRuntime::new(
+            AgentRuntimeRepo::new(pool().await),
+            Arc::clone(&host) as Arc<dyn RuntimeHost>,
+            Arc::new(|p| -> Option<Box<dyn StructuredDriver>> {
+                Some(Box::new(AcpDriver::with_flavor(
+                    p,
+                    AcpFlavor {
+                        program: "/bin/sh".into(),
+                        head_args: vec!["-c".into(), AGENT.into()],
+                        steer_via_prompt: true,
+                        ..AcpFlavor::default()
+                    },
+                )))
+            }),
+            config,
+        );
+        let s = create_as(&rt, cwd, RuntimeProvider::Agy).await;
+        rt.prompt(&s.id, "original").await.unwrap();
+        host.wait_n(is_type("turn_item.updated"), 2).await;
+        if held {
+            let socket = socket_path_for(&dir.path().join("holders"), &s.id).unwrap();
+            assert!(socket.exists(), "the held case must use a holder");
+        }
+        let result = tokio::time::timeout(
+            WAIT,
+            rt.prompt_with(&s.id, &queued(PromptDelivery::Steer, "unwritten")),
+        )
+        .await;
+        std::fs::write(dir.path().join("finish"), "").unwrap();
+        assert!(
+            matches!(result.unwrap(), Err(Error::Conflict(m)) if m.contains("stopped accepting input"))
+        );
+        assert_eq!(user_texts(&host), ["original"]);
+        assert_eq!(
+            terminal(&host.wait(is_terminal).await),
+            Some(TurnTerminalStatus::Completed)
+        );
+        let turns = turns(&host);
+        let usage = turns[0].turn_token_usage.as_ref().unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (7, 4));
+        rt.close(&s.id).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn unattended_activity_reports_streaming_without_subagents() {
+    use otto_agent_protocol::TurnOpts;
+    use otto_agent_run::step::StepEvent;
+    use otto_core::cancel_signal::CancelSignal;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let host = TestHost::new(cwd, false);
+    let rt = runtime(&pool().await, &host, RuntimeConfig::default());
+    let s = create_as(&rt, cwd, RuntimeProvider::Agy).await;
+    rt.prompt(&s.id, "hold-chunk").await.unwrap();
+    host.wait_n(is_type("turn_item.updated"), 2).await;
+    assert!(rt.turn_has_active_work(&s.id).await.unwrap());
+
+    let cancel = CancelSignal::new();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let wait = rt.await_settled(&s.id, 0, TurnOpts::new(cancel.clone()), |event| {
+        if let StepEvent::Activity(activity) = event {
+            let _ = tx.send(activity);
+        }
+    });
+    tokio::pin!(wait);
+    let activity = tokio::select! {
+        activity = tokio::time::timeout(WAIT, rx.recv()) => activity.unwrap().unwrap(),
+        result = &mut wait => panic!("stream settled early: {result:?}"),
+    };
+    assert!(activity.subagents.is_empty());
+    assert!(activity.last_progress_at.is_some());
+    cancel.cancel();
+    assert_eq!(
+        wait.await.unwrap().ended,
+        otto_agent_protocol::Ended::Cancelled
+    );
+    rt.close(&s.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn watchdog_notices_do_not_extend_the_unattended_progress_deadline() {
+    use otto_agent_protocol::{Ended, TurnOpts};
+    use otto_core::cancel_signal::CancelSignal;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let host = TestHost::new(cwd, false);
+    let rt = runtime(&pool().await, &host, RuntimeConfig::default());
+    let s = create_as(&rt, cwd, RuntimeProvider::Agy).await;
+    rt.prompt(&s.id, "hang").await.unwrap();
+    host.wait_n(is_type("turn_item.updated"), 2).await;
+    let mut opts = TurnOpts::new(CancelSignal::new());
+    opts.no_progress = Some(Duration::from_millis(400));
+    opts.deadline = Some(Duration::from_secs(2));
+    let wait = rt.await_settled(&s.id, 0, opts, |_| {});
+    tokio::pin!(wait);
+    let mut notices = tokio::time::interval(Duration::from_millis(25));
+    let settled = loop {
+        tokio::select! {
+            out = &mut wait => break out.unwrap(),
+            _ = notices.tick() => rt.notice(&s.id, "Checking step progress").await.unwrap(),
+        }
+    };
+    assert_eq!(settled.ended, Ended::NoProgress);
+    assert!(host.items().iter().any(
+        |i| matches!(&i.kind, TurnItemKind::SystemNotice { message, .. }
+        if message == "Checking step progress")
+    ));
+    rt.close(&s.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn active_swarm_members_keep_an_unattended_turn_open_until_killed() {
+    use otto_agent_protocol::TurnOpts;
+    use otto_core::cancel_signal::CancelSignal;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let host = TestHost::new(cwd, false);
+    let rt = runtime(&pool().await, &host, RuntimeConfig::default());
+    let s = create_as(&rt, cwd, RuntimeProvider::Agy).await;
+    rt.prompt(&s.id, "swarm-start").await.unwrap();
+    host.wait(is_terminal).await;
+    assert!(rt.turn_has_active_work(&s.id).await.unwrap());
+    let opts = TurnOpts::new(CancelSignal::new()).with_background_limit(None);
+    assert!(tokio::time::timeout(
+        Duration::from_millis(100),
+        rt.await_settled(&s.id, 0, opts, |_| {})
+    )
+    .await
+    .is_err());
+    rt.prompt(&s.id, "swarm-stop").await.unwrap();
+    host.wait_n(is_terminal, 2).await;
+    assert!(!rt.turn_has_active_work(&s.id).await.unwrap());
+    assert!(rt.get(&s.id).await.unwrap().background_tasks.is_empty());
+    rt.close(&s.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn thread_flow_worker_keeps_its_parent_and_counts_as_active_descendant() {
+    use otto_core::agent_runtime::ChildOpener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let host = TestHost::new(cwd, false);
+    let rt = runtime(&pool().await, &host, RuntimeConfig::default());
+    let root = create_as(&rt, cwd, RuntimeProvider::Agy).await;
+    let mut req = worker_req("worker", None);
+    req.meta = Some(serde_json::json!({"source":"thread_flow","run_id":"test-run"}));
+    let worker = rt.open_peer(&root.id, req).await.unwrap();
+    let child = worker.child_of().expect("worker opener");
+    assert_eq!(child.id, root.id);
+    assert_eq!(child.by, ChildOpener::Person);
+    assert_eq!(worker.parent_id.as_ref(), Some(&root.id));
+    assert_eq!(worker.meta.as_ref().unwrap()["source"], "thread_flow");
+
+    let mut req = worker_req("explicit child", None);
+    req.meta = Some(serde_json::json!({
+        "source":"thread_flow","child_of":{"id":worker.id,"by":"agent"}
+    }));
+    let grandchild = rt.open_peer(&worker.id, req).await.unwrap();
+    assert_eq!(grandchild.child_of().unwrap().id, worker.id);
+    assert_eq!(grandchild.child_of().unwrap().by, ChildOpener::Agent);
+
+    rt.prompt(&grandchild.id, "hold-chunk").await.unwrap();
+    host.wait(|e| {
+        e.session_id == grandchild.id
+            && matches!(&e.body,
+        RuntimeEventBody::TurnItemUpdated { turn_item } if turn_item.is_streaming())
+    })
+    .await;
+    assert!(rt.turn_has_active_work(&root.id).await.unwrap());
+    rt.close(&grandchild.id).await.unwrap();
+    rt.close(&worker.id).await.unwrap();
+    rt.close(&root.id).await.unwrap();
 }
 
 #[tokio::test]

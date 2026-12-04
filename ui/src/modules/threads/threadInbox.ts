@@ -14,7 +14,15 @@ import type { InboxClass } from '../../lib/statusWords.ts';
 // re-exported so the Threads call sites and specs keep one import.
 export { elapsed, inboxClass, statusWord, subagentWord, waitingWord, type InboxClass } from '../../lib/statusWords.ts';
 
-const RANK: Record<InboxClass, number> = { needs: 0, failed: 1, done: 2, working: 3, rest: 3 };
+const RANK: Record<InboxClass, number> = { needs: 0, working: 1, failed: 2, done: 3, rest: 4 };
+
+export function threadInboxClass(cls: InboxClass, flowStatus: string | undefined, hasAgentWork: boolean): InboxClass {
+  if (flowStatus === 'waiting_input') return 'needs';
+  if (flowStatus === 'failed') return 'failed';
+  if (cls === 'needs') return cls;
+  return hasAgentWork || flowStatus === 'running' || flowStatus === 'queued'
+    ? 'working' : cls;
+}
 
 /** The main list's sort key (lower first; ties go to the most recent). */
 export function inboxScore(cls: InboxClass): number {
@@ -23,7 +31,7 @@ export function inboxScore(cls: InboxClass): number {
 
 /** The main list and the Working fold, each in inbox order with families
  *  nested (threadFamilies.ts). A family goes to Working when one of its
- *  members works and none needs you, failed or finished unread. */
+ *  members works, including families with a waiting member. */
 export function inboxSections(
   list: readonly Session[],
   classOf: (s: Session) => InboxClass,
@@ -46,23 +54,69 @@ export function inboxSections(
     }
   };
   const cls = new Map(list.map((s) => [s.id, classOf(s)] as const));
-  const fam = new Map<string, InboxClass[]>();
-  for (const s of list) {
-    const r = rootOf(s);
-    fam.set(r, [...(fam.get(r) ?? []), cls.get(s.id)!]);
-  }
-  const working = (root: string): boolean => {
-    const cls = fam.get(root) ?? [];
-    return cls.includes('working') && cls.every((c) => c === 'working' || c === 'rest');
-  };
+  const working = new Set(list.filter((s) => cls.get(s.id) === 'working').map(rootOf));
   const score = (s: Session): number => RANK[cls.get(s.id)!];
   const mainList: Session[] = [];
   const workList: Session[] = [];
-  for (const s of list) (working(rootOf(s)) ? workList : mainList).push(s);
+  for (const s of list) (working.has(rootOf(s)) ? workList : mainList).push(s);
   return {
     main: inboxOrder(mainList, score, parentOf, folded, at),
-    working: inboxOrder(workList, () => 0, parentOf, folded, at),
+    working: inboxOrder(workList, score, parentOf, folded, at),
   };
+}
+
+/** Keep an unpinned child with its pinned family. Explicitly pinned children
+ *  still have their own row when the parent isn't in Pinned. */
+export function splitPinnedFamilies(
+  list: readonly Session[],
+  pins: readonly Session[],
+  parentOf: (s: Session) => string | null,
+): { pinned: Session[]; main: Session[] } {
+  const byId = new Map([...list, ...pins].map((s) => [s.id, s]));
+  const pinnedIds = new Set(pins.map((s) => s.id));
+  const pinned = [...pins];
+  const main: Session[] = [];
+  for (const s of list) {
+    if (pinnedIds.has(s.id)) continue;
+    const visited = new Set([s.id]);
+    let item: Session | undefined = s;
+    let belongsWithPin = false;
+    while (item) {
+      const parent = parentOf(item);
+      if (!parent || visited.has(parent)) break;
+      if (pinnedIds.has(parent)) {
+        belongsWithPin = true;
+        break;
+      }
+      visited.add(parent);
+      item = byId.get(parent);
+    }
+    (belongsWithPin ? pinned : main).push(s);
+  }
+  return { pinned, main };
+}
+
+export function filterFolded(rows: readonly FamilyRow[], folded: (id: string) => boolean): FamilyRow[] {
+  const hidden = new Set<string>();
+  const out: FamilyRow[] = [];
+  for (const row of rows) {
+    const visible = !hidden.has(row.session.id);
+    if (visible) out.push(row);
+    if (!visible || folded(row.session.id)) for (const child of row.kids) hidden.add(child);
+  }
+  return out;
+}
+
+/** Follow the rendered rows, including lazy groups' own folds and page limits. */
+export function observeThreadRows(body: HTMLElement, setOrder: (ids: string[]) => void): () => void {
+  const syncOrder = (): void => {
+    const rows = [...body.querySelectorAll<HTMLElement>('[data-thread-nav-id]')];
+    setOrder([...new Set(rows.map((row) => row.dataset.threadNavId!))]);
+  };
+  syncOrder();
+  const observer = new MutationObserver(syncOrder);
+  observer.observe(body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-thread-nav-id'] });
+  return () => observer.disconnect();
 }
 
 /** Finished unread ("Done") across reloads and devices: the last turn ended

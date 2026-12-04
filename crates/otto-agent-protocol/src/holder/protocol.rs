@@ -254,6 +254,7 @@ pub enum HolderSignal {
 pub enum DaemonFrame {
     Hello { proto_version: u32 },
     Stdin { line: String },
+    StdinConfirmed { id: u64, line: String },
     CloseStdin,
     Signal { signal: HolderSignal },
     Checkpoint { checkpoint: serde_json::Value },
@@ -266,6 +267,8 @@ pub enum DaemonFrame {
 pub enum HolderFrame {
     Hello {
         proto_version: u32,
+        #[serde(default)]
+        stdin_ack: bool,
         holder_pid: u32,
         child_pid: u32,
         checkpoint: serde_json::Value,
@@ -280,6 +283,10 @@ pub enum HolderFrame {
     },
     Exit {
         status: HolderExitStatus,
+    },
+    StdinAck {
+        id: u64,
+        written: bool,
     },
     Superseded,
 }

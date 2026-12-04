@@ -36,6 +36,9 @@ class ThreadsStore {
   focusedSessionId = $state<string | null>(null);
   layoutMode = $state<ThreadsLayoutMode>('single');
   newDraftMode = $state(false);
+  /** Monotonic counter bumped by explicit `startNewThread()` calls so phones
+   *  distinguish a deliberate `+` tap from the automatic empty-pane fallback. */
+  draftRequestSeq = $state(0);
   draftWorkspaceId = $state<string | null>(null);
   draftCwd = $state<string | null>(null);
   /** Text the stage's composer opens with ("Continue with this answer"), taken once. */
@@ -507,6 +510,7 @@ class ThreadsStore {
     this.draftWorkspaceId = opts.workspaceId ?? null;
     this.draftCwd = opts.cwd ?? null;
     this.newDraftMode = true;
+    this.draftRequestSeq += 1;
   }
 
   // ── Pane chrome driven from the top bar (T3-style panel toggles) ──────────

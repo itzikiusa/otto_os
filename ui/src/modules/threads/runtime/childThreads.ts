@@ -135,19 +135,21 @@ const top = (p: RuntimeProjection): TurnItem[] => p.items.filter((i) => !i.paren
 /** The child's last answer: the assistant messages of its latest turn that
  *  has any (the whole projection when it has no turns yet). */
 export function answerOf(p: RuntimeProjection | null | undefined): string {
-  if (!p) return '';
-  const said = (list: TurnItem[]): string =>
-    list
-      .flatMap((i) => (i.type === 'assistant_message' && i.text.trim() ? [i.text.trim()] : []))
-      .join('\n\n');
+  return answerItemsOf(p).map((i) => i.text.trim()).join('\n\n');
+}
+
+type AnswerItem = Extract<TurnItem, { type: 'assistant_message' }>;
+
+export function answerItemsOf(p: RuntimeProjection | null | undefined): AnswerItem[] {
+  if (!p) return [];
+  const messages = top(p).filter((i): i is AnswerItem => i.type === 'assistant_message' && !!i.text.trim());
   const turns = [...p.turns].sort((a, b) => b.ordinal - a.ordinal);
   for (const t of turns) {
-    const text = said(top(p).filter((i) => i.turn_id === t.id));
-    if (text) return text;
+    const answer = messages.filter((i) => i.turn_id === t.id);
+    if (answer.length) return answer;
   }
   // No turn entities (an old thread's snapshot): the last answer said.
-  const last = top(p).findLast((i) => i.type === 'assistant_message' && i.text.trim() !== '');
-  return last?.type === 'assistant_message' ? last.text.trim() : '';
+  return messages.slice(-1);
 }
 
 /** One line of `text` (its first non-empty one, without a leading heading mark). */

@@ -983,8 +983,10 @@ its own after the handshake, which `provider_session.capabilities` carries
 live — an ACP agent's `promptCapabilities` and its effort config option
 (agy and Muse `thought_level`, grok `reasoning_effort`). `steer`: Claude (stdin),
 Codex (`turn/steer`), pi (RPC `steer`), Grok (`_x.ai/interject`, text and
-images; T3 Code #37335); no other ACP agent (ACP v1 has no way into a
-running prompt, so a message for it waits in the queue). `files`:
+images; T3 Code #37335), and agy (a new `session/prompt` joins the active
+turn). Agy queues the message while an approval or elicitation is pending,
+or when the message changes Plan mode or reasoning effort. Gemini and other
+ACP agents without native steering queue the message. `files`:
 PDFs — natively for Claude and ACP agents with `embeddedContext`; Codex and
 pi get the path the runtime saved it at (with its `.pdf` extension) appended
 to the text, T3 Code's `providerMessageTextWithAttachmentPaths`. `plan`: a
@@ -1041,11 +1043,14 @@ it says `delivery`: `queue` — it waits in the session's **queue** (persisted
 with the projection: it survives a daemon restart, after which it is sent)
 and goes out when the turn ends, one per turn, oldest first; `steer` — into
 the running turn now (Claude reads it at its next step, Codex takes it as
-`turn/steer`, pi as its RPC `steer`, Grok as `_x.ai/interject` (anything but
-`{status: "queued"}` is a refusal); it is a `user_message` of that turn; a
-steer the agent then refuses shows as a failed `system_notice`) — a provider
-that cannot steer (`capabilities.steer` false: the other ACP agents) queues it
-instead; `interrupt` — first in the queue, then the running turn is stopped
+`turn/steer`, pi as its RPC `steer`, Grok as `_x.ai/interject` (accepted when
+it returns `{status: "queued"}`), and agy as another `session/prompt`).
+Otto records it as a `user_message` of that turn
+and displays an error item if the provider refuses it. Gemini and other
+providers with `capabilities.steer` false queue it. Agy also queues it
+during pending approvals or elicitations, or to apply a Plan or effort
+change on the next turn. With `interrupt`, Otto queues it first and then
+stops the running turn
 ("Stop & send now"). The queue is `queued_prompts: [{id, text, attachments,
 created_at, error?}]` on the snapshot and `queue.updated` events. At most
 **20** messages and **64 MiB** of attachment data wait in one queue: past
@@ -7701,7 +7706,7 @@ gives every user implicit membership.
 | POST | `/workspaces/{wid}/thread-flows/start` | `StartThreadFlowReq`. Returns `201` and `FlowRunSnapshot`. |
 | GET | `/thread-flows/{run_id}` | Returns `FlowRunSnapshot`. |
 | POST | `/thread-flows/{run_id}/control` | `{action, step_key?, reason?, adopt_reply?}`. Returns `FlowRunSnapshot`. |
-| POST | `/thread-flows/{run_id}/questions/{qid}/answer` | `{answer: string, dismiss?: boolean}`. Returns the question. |
+| POST | `/thread-flows/{run_id}/questions/{qid}/answer` | `{answer?: string, dismiss?: boolean}`. `answer` is required unless `dismiss: true`. Returns the question. |
 | PATCH | `/thread-flows/{run_id}/tasks/{tid}` | `{status?, review_notes?, skill_checks?}`. Returns the task. |
 | POST | `/thread-flows/{run_id}/findings` | `ReportFlowFindingReq`. Returns the finding with fingerprint and dedup disposition. |
 | PATCH | `/thread-flows/{run_id}/findings/{fid}` | `{status, verifier_note?, assigned_task_id?, duplicate_of?}`. Returns the finding. |
@@ -7721,18 +7726,26 @@ Categories are `feature`, `performance`, `review`, `testing`, `debugging`,
 Start takes `{preset_id, root_session_id?, title?, prompt, cwd, skills?,
 external_links?, instructions?, config_override?}`. `preset_id` can be a slug,
 custom ID, or shortcut. A missing `root_session_id` creates a Threads runtime
-session. An attached thread must belong to the caller and workspace. The
-absolute `cwd` and its Git checkout root must resolve within the workspace.
-The daemon rechecks the directory on resume. The resolved config and provider
+session. An attached thread must belong to the caller and workspace. A thread
+hosts one live flow at a time: starting a flow, or resuming an older one, while
+another run in the same thread is queued, running, waiting for input or paused
+returns 409. The request body is capped at 40 KiB (413). The
+absolute `cwd` must resolve within the workspace; its Git checkout root may sit
+above it. `cwd` can be a package folder inside a larger repository (a monorepo): worker
+checkouts open the same folder, and task paths, the context digest, diffs and
+gate commands are relative to it. The daemon rechecks the directory on resume. The resolved config and provider
 choices are persisted with the run. On restart, stale queued or running runs
 become paused. Runs already awaiting answers retain their open questions.
 
 Git write tasks use independent worktrees, including when `max_worktrees`
-is 1. Integration requires the original Git branch and HEAD. An integration
-that overlaps pre-existing dirty files or newer changes to the same files
-fails with the user checkout and index intact. Paused runs
-retain unfinished checkouts. Integrated and terminal worktrees are cleaned
-up by the daemon. A later delta review starts a fresh session and requires
+is 1. Integration requires the original Git branch and HEAD. Workers start
+from the caller's working tree as it was at dispatch, uncommitted edits
+included, so integration keeps those edits. It fails, with the user checkout
+and index intact, only if the caller changes a task's owned files again after
+dispatch. Paused runs
+retain unfinished checkouts. Integrated, completed and cancelled worktrees are
+cleaned up by the daemon; a failed run keeps its worktrees for 7 days so it can
+be resumed, then they are removed. A later delta review starts a fresh session and requires
 the preceding Git source checkpoint.
 
 `FlowPresetConfig` contains ordered `steps`, `roles`, `extra_planners`,
@@ -7749,7 +7762,12 @@ The role keys are `planner`, `plan_reviewer`, `implementer`, `task_reviewer`,
 `skippable`, `delegate_to_ai`, `multi_model`, `budget_secs`, and
 `description`. Kinds are `plan`, `plan_review`, `scan`, `task_list`,
 `implement`, `task_review`, `summary`, `full_review`, `verify_findings`,
-`fix_loop`, `final_summary`, and `verify_gate`.
+`fix_loop`, `final_summary`, and `verify_gate`. `default_step_budget_secs` and
+each step's `budget_secs` take 0..=604800 seconds of active agent time. A step
+budget of 0 uses the default, and a default of 0 (the factory value) is
+unlimited. Built-in presets still at the old factory 600 s budgets are lifted to
+0 on startup and after a state restore; any other value is kept. Resuming a run
+started under the 600 s default lifts its unfinished 600 s steps the same way.
 
 `FlowRunSnapshot` has `{run, steps, tasks, questions, findings, agents}`. Fields
 for persisted JSON travel without their database `_json` suffix. Run metrics
@@ -7774,9 +7792,12 @@ utilization measures active worker time against the step budgets. Token savings
 are estimates based on omitted prompt bytes.
 
 The daemon retains the latest 256 ordinary audit events per run alongside
-restart checkpoints. An individual live row payload is capped at 64 KiB.
-Oversized writes return 413. Snapshots allow up to 400 tasks, 200 questions,
-800 findings and 1,200 agents.
+restart checkpoints. An oversized payload is clipped rather than rejected
+(stored checkpoints at 128 KiB; checkpoints are internal and never published).
+A live event payload over 64 KiB is clipped and carries `"_clipped": true`;
+clients refetch the snapshot. Only a start request over 40 KiB returns 413.
+Snapshots allow up to 400 tasks, 200 questions, 800 open findings (refuted and
+deduped ones do not count), 1,200 unfinished agents and 10,000 agents in total.
 
 | Entity | Status values |
 |---|---|
@@ -7788,9 +7809,21 @@ Oversized writes return 413. Snapshots allow up to 400 tasks, 200 questions,
 | Agent | `queued`, `running`, `waiting_lock`, `waiting_input`, `stalled`, `done`, `failed`, `cancelled` |
 
 Control actions are `pause`, `resume`, `cancel`, and `skip_step`. With no
-`step_key`, `skip_step` uses the current step. Answering or dismissing the last
-blocking question resumes a waiting flow. A settled run rejects state changes
-with 409. A missing run, task, question, finding, or lease returns 404.
+`step_key`, `skip_step` uses the current (or failed) step. A paused or failed
+run accepts `resume`; a failed run also accepts `skip_step` and `cancel`.
+Resuming a failed run first looks for a JSON report the failed step's own worker
+thread completed after the failure and adopts it. `adopt_reply: true` ("Use
+reply") instead adopts the latest JSON report posted in the root thread after
+the failure, and returns 409 when there is none or it has no questions or
+summary for that step. Answering or dismissing the last blocking question
+resumes a waiting flow. A provider rate limit that outlasts the retries, or a
+usage limit with no known reset, pauses the run with the reason; resume once
+the limit resets. Skipping the failed step of a failed run revives it, so it
+returns 409 like `resume` while another flow is live in the same thread. While the machine is
+short of disk or RAM the run stays `running` and waits before starting more
+agents. Apart from `resume`, `skip_step` and `cancel` on a failed run, a
+terminal run (`completed`, `failed` or `cancelled`) rejects state changes with
+409. A missing run, task, question, finding, or lease returns 404.
 
 Finding reports take `{round?, lens, severity, title, file_path?, line_start?,
 symbol?, claim, evidence?, reviewer_session_id?}`. Severity is `blocker`,

@@ -144,15 +144,26 @@ test('file references: code spans, prose paths and locations', () => {
 test('the chat markdown extension: file refs, chips, and URLs left alone', () => {
   const m = new Marked({ gfm: true, breaks: true }).use(chat.chatMarkedExtension);
   const html = m.parse(
-    'Fixed in crates/otto-net/src/retry.rs:7 and `src/lib.rs`. See https://github.com/a/b/pull/12 (#64), [docs](https://docs.rs/x/y.html), and/or v0.4.1.',
+    'Fixed in crates/otto-net/src/retry.rs:7 and `src/lib.rs`. See https://github.com/a/b/pull/12 (issue #64, step #2), [docs](https://docs.rs/x/y.html), and/or v0.4.1.',
   ) as string;
   assert.match(html, /<a class="file-ref" data-path="crates\/otto-net\/src\/retry.rs" data-anchor="7"[^>]*>crates\/otto-net\/src\/retry.rs:7<\/a>/);
   assert.match(html, /<a class="file-ref code" data-path="src\/lib.rs"[^>]*><code>src\/lib.rs<\/code><\/a>/);
   assert.match(html, /<a class="ref-chip pr" href="https:\/\/github.com\/a\/b\/pull\/12"[^>]*>a\/b#12<\/a>/);
   assert.match(html, /<a class="ref-chip issue" data-raw="64"[^>]*>#64<\/a>/);
+  assert.doesNotMatch(html, /data-raw="2"/, 'bare numbered prose like step #2 stays plain text');
   assert.match(html, /<a href="https:\/\/docs.rs\/x\/y.html">docs<\/a>/, 'a labelled link stays a link; its path is not a file ref');
   assert.doesNotMatch(html, /data-path="docs.rs/);
   assert.match(html, /and\/or v0.4.1/, 'no false paths');
+});
+
+test('reference chips do not become links inside an explicit Markdown link', () => {
+  const m = new Marked({ gfm: true }).use(chat.chatMarkedExtension);
+  const html = m.parse(
+    '[owner/repo#99 and issue #64](https://example.com/details) then PR #265 and #2.',
+  ) as string;
+  assert.match(html, /<a href="https:\/\/example.com\/details">owner\/repo#99 and issue #64<\/a>/);
+  assert.match(html, /<a class="ref-chip pr" data-raw="265"[^>]*>#265<\/a>/);
+  assert.doesNotMatch(html, /data-raw="2"/);
 });
 
 test('chatMarkdown rejects prose OR-slashes, supports rooted spaced paths, relative markdown links, and marks auto refs', () => {

@@ -254,13 +254,38 @@ export interface FlowEvent {
 }
 
 type Entity = { id: string };
-const LIST: Record<string, 'steps' | 'tasks' | 'questions' | 'findings' | 'agents'> = {
+type ListKey = 'steps' | 'tasks' | 'questions' | 'findings' | 'agents';
+const LIST: Record<string, ListKey> = {
   step: 'steps', task: 'tasks', question: 'questions', finding: 'findings', agent: 'agents',
 };
 const ORDER: Record<string, (a: Record<string, unknown>, b: Record<string, unknown>) => number> = {
   steps: (a, b) => Number(a.step_order ?? 0) - Number(b.step_order ?? 0),
   tasks: (a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0),
 };
+/** What a NEW row must carry to render (the views read these unguarded:
+ *  `owned_files.length`, `options.length`, `agentMeta(status)`…). A partial
+ *  insert can't be patched in: the store refetches the snapshot instead. */
+const REQUIRED: Record<ListKey, readonly string[]> = {
+  steps: ['status', 'step_key', 'title'],
+  tasks: ['status', 'title', 'owned_files', 'required_skills', 'skill_checks'],
+  questions: ['status', 'question', 'options'],
+  findings: ['status', 'severity', 'title'],
+  agents: ['status', 'role', 'label'],
+};
+const ARRAYS = new Set(['owned_files', 'required_skills', 'skill_checks', 'options']);
+const insertable = (key: ListKey, row: Record<string, unknown>): boolean =>
+  REQUIRED[key].every((f) => (ARRAYS.has(f) ? Array.isArray(row[f]) : row[f] != null));
+
+/** A run that can never change again (a failed one can: Continue resumes it). */
+const FINAL_RUN = new Set<string>(['completed', 'cancelled']);
+/** `a` is strictly older than `b`, compared as instants: as text `…00.150Z`
+ *  sorts before `…00Z`, which dropped sub-second events. Unknown or
+ *  unparsable never counts as older. */
+export function older(a: unknown, b: unknown): boolean {
+  const ta = typeof a === 'string' ? Date.parse(a) : NaN;
+  const tb = typeof b === 'string' ? Date.parse(b) : NaN;
+  return Number.isFinite(ta) && Number.isFinite(tb) && ta < tb;
+}
 
 function upsert<T extends Entity>(list: readonly T[], row: Partial<T> & Entity, key: string): T[] {
   const i = list.findIndex((x) => x.id === row.id);
@@ -271,16 +296,30 @@ function upsert<T extends Entity>(list: readonly T[], row: Partial<T> & Entity, 
 
 /** The snapshot with one `thread_flow_updated` applied — a NEW object (the
  *  store assigns it, never mutating in place) — or null when the event can't
- *  be applied from its payload (the store then refetches the snapshot). */
+ *  be applied from its payload (the store then refetches the snapshot): a
+ *  `_clipped` payload (the daemon cut an oversized row) is never patched in.
+ *  A stale event (older `updated_at`, a finished run or an answered question
+ *  going back) leaves the snapshot as it is. */
 export function applyFlowEvent(snap: FlowRunSnapshot, ev: FlowEvent): FlowRunSnapshot | null {
   if (ev.run_id !== snap.run.id) return snap;
   const p = ev.payload ?? {};
+  if (p._clipped === true) return null;
   const listKey = LIST[ev.kind];
   if (listKey) {
     if (typeof p.id !== 'string') return null;
-    return { ...snap, [listKey]: upsert(snap[listKey] as Entity[], p as Entity, listKey) } as FlowRunSnapshot;
+    const list = snap[listKey] as unknown as (Entity & Record<string, unknown>)[];
+    const held = list.find((x) => x.id === p.id);
+    if (!held) return insertable(listKey, p) ? ({ ...snap, [listKey]: upsert(list, p as Entity, listKey) } as FlowRunSnapshot) : null;
+    if (older(p.updated_at, held.updated_at)) return snap;
+    if (listKey === 'questions' && held.status !== 'open' && p.status === 'open') return snap;
+    return { ...snap, [listKey]: upsert(list, p as Entity, listKey) } as FlowRunSnapshot;
   }
-  if (ev.kind === 'run') return { ...snap, run: { ...snap.run, ...(p as Partial<ThreadFlowRun>) } };
+  if (ev.kind === 'run') {
+    if (older(p.updated_at, snap.run.updated_at)) return snap;
+    const run = { ...snap.run, ...(p as Partial<ThreadFlowRun>) };
+    if (FINAL_RUN.has(snap.run.status)) run.status = snap.run.status;
+    return { ...snap, run };
+  }
   if (ev.kind === 'metrics') return { ...snap, run: { ...snap.run, metrics: { ...snap.run.metrics, ...p } } };
   if (ev.kind === 'summary') {
     const run = { ...snap.run };
@@ -349,17 +388,53 @@ export function presetSummary(c: FlowPresetConfig): string {
   return parts.join(' · ');
 }
 
+/** The quick-launch strip's editable fields. */
+export interface QuickConfig {
+  skills: string;
+  links: string;
+  max_parallel_agents: number;
+  max_worktrees: number;
+  review_fix_iterations: number;
+  delegate_questions_to_ai: boolean;
+}
+const KNOBS = ['max_parallel_agents', 'max_worktrees', 'review_fix_iterations', 'delegate_questions_to_ai'] as const;
+
+/** The strip's values for a freshly picked preset. */
+export function quickFrom(c: FlowPresetConfig): QuickConfig {
+  const { max_parallel_agents, max_worktrees, review_fix_iterations, delegate_questions_to_ai } = c;
+  return { skills: c.skills.join(', '), links: '', max_parallel_agents, max_worktrees, review_fix_iterations, delegate_questions_to_ai };
+}
+
 /** What the quick-launch strip changes, as a `config_override` (only the
- *  fields that differ from the preset, so the server keeps its defaults). */
+ *  fields that differ from the preset, so the server keeps its defaults).
+ *  Edited skills replace the preset's (the server ADDS the request's own
+ *  `skills` to the preset's, so a removed one would come back). */
 export function quickOverride(
   c: FlowPresetConfig,
-  q: { max_parallel_agents: number; max_worktrees: number; review_fix_iterations: number; delegate_questions_to_ai: boolean },
+  q: Pick<QuickConfig, (typeof KNOBS)[number]> & { skills?: string },
 ): Partial<FlowPresetConfig> | undefined {
   const out: Partial<FlowPresetConfig> = {};
-  for (const k of ['max_parallel_agents', 'max_worktrees', 'review_fix_iterations', 'delegate_questions_to_ai'] as const) {
+  for (const k of KNOBS) {
     if (q[k] !== c[k]) (out as Record<string, unknown>)[k] = q[k];
   }
+  const skills = q.skills === undefined ? c.skills : splitList(q.skills);
+  if (skills.join('\n') !== c.skills.join('\n')) out.skills = skills;
   return Object.keys(out).length ? out : undefined;
+}
+
+/** The picked preset was saved (Edit preset): fields the person left as the
+ *  old preset had them follow the new values; the ones they changed stay. */
+export function resyncQuick(q: QuickConfig, prev: FlowPresetConfig, next: FlowPresetConfig): QuickConfig {
+  const out = { ...q };
+  for (const k of KNOBS) if (q[k] === prev[k]) (out as Record<string, unknown>)[k] = next[k];
+  if (q.skills === prev.skills.join(', ')) out.skills = next.skills.join(', ');
+  return out;
+}
+
+/** The Token cap field: blank or 0 is "No cap" (null), anything else 1k…1B. */
+export function tokenCap(raw: string): number | null {
+  const n = Math.round(Number(raw.trim() || 0));
+  return Number.isFinite(n) && n > 0 ? Math.min(1e9, Math.max(1000, n)) : null;
 }
 
 /** Split a chips / links input on commas, whitespace and newlines; unique. */
@@ -387,6 +462,9 @@ export function clampInt(v: unknown, min: number, max: number, fallback: number)
 }
 
 // ── Flow Monitor alerts ──────────────────────────────────────────────────
+
+/** The Flow Monitor's views (kept per run). */
+export type MonitorTab = 'tasks' | 'agents' | 'questions' | 'review' | 'summary';
 
 /** What the Flow Monitor's tabs flag: open questions, findings posted since
  *  the Review tab was last looked at (`seen` = the count then), and whether

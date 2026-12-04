@@ -14,7 +14,8 @@
   import { now } from '../../../lib/stores/now.svelte';
   import Markdown from '../../agents/conversation/Markdown.svelte'; // ui-guards: allow — shared chat markdown
   import { threads } from '../threadsStore.svelte';
-  import { agentTasks, swarmMemberOf, taskElapsed, type AgentTask, type LinkedChildThreadSummary } from './agentTasks';
+  import { agentTasks, taskElapsed, type AgentTask, type LinkedChildThreadSummary } from './agentTasks';
+  import { swarmMemberOf } from './swarmTasks';
   import { isSubagentTask } from './liveStatus';
   import RuntimeSwarmWork from './RuntimeSwarmWork.svelte';
   import RuntimeTaskOutput from './RuntimeTaskOutput.svelte';
@@ -31,18 +32,6 @@
   /** Finished tasks shown when the fold opens (newest first). */
   const FINISHED_SHOWN = 8;
   let showAllFinished = $state(false);
-  let maxBlockPx = $state(340);
-
-  $effect(() => {
-    if (typeof window === 'undefined') return;
-    const syncHeight = (): void => {
-      maxBlockPx = Math.max(160, Math.floor((window.innerHeight || 720) * 0.48));
-    };
-    syncHeight();
-    window.addEventListener('resize', syncHeight);
-    return () => window.removeEventListener('resize', syncHeight);
-  });
-
   const p = $derived(runtimeViews.projections[sessionId] ?? null);
   const childThreads = $derived.by((): LinkedChildThreadSummary[] => {
     const out: LinkedChildThreadSummary[] = [];
@@ -331,7 +320,6 @@
 {#if any}
   <section
     class="tat"
-    style:--tat-max="{maxBlockPx}px"
     aria-label="Background tasks"
     data-testid="thread-agents-tasks"
     tabindex="-1"
@@ -367,8 +355,6 @@
 <style>
   .tat {
     flex-shrink: 0;
-    max-block-size: var(--tat-max, 340px);
-    overflow-y: auto;
     padding-block: 8px;
     padding-inline: 10px;
     border-block-end: 1px solid var(--border);

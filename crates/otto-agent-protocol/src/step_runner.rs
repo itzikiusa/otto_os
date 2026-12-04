@@ -26,6 +26,16 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::runtime::RESUME_REFUSED;
 use crate::{AgentRuntime, Ended, SettledTurn, TurnOpts};
 
+fn step_turn_opts(turn: &StepTurn, cancel: &CancelSignal) -> TurnOpts {
+    let opts = TurnOpts::new(cancel.clone());
+    if turn.meta.get("source").and_then(Value::as_str) == Some("thread_flow") {
+        // Thread Flows enforce their own active-time budget in the monitor.
+        opts.with_background_limit(None)
+    } else {
+        opts
+    }
+}
+
 /// What the runner needs from the daemon around a thread.
 #[async_trait]
 pub trait StepHost: Send + Sync {
@@ -48,6 +58,9 @@ pub trait StepHost: Send + Sync {
         _model: Option<&str>,
         _effort: Option<&str>,
     ) -> Option<String> {
+        None
+    }
+    fn mcp_approval_repo(&self) -> Option<otto_state::McpApprovalRepo> {
         None
     }
     /// Report the governed Otto MCP approval cards the calls of `thread` and
@@ -139,6 +152,10 @@ impl StepHost for DaemonStepHost {
             _ => None,
         }
     }
+    fn mcp_approval_repo(&self) -> Option<otto_state::McpApprovalRepo> {
+        self.approvals.as_ref().map(|(repo, _)| repo.clone())
+    }
+
     async fn watch_mcp(&self, rt: &AgentRuntime, thread: &Id, ev: UnboundedSender<StepEvent>) {
         let Some((repo, bus)) = &self.approvals else {
             return std::future::pending().await;
@@ -240,6 +257,9 @@ struct Tally {
 
 impl ThreadStepRunner {
     pub fn new(rt: AgentRuntime, host: Arc<dyn StepHost>) -> Self {
+        if let Some(repo) = host.mcp_approval_repo() {
+            rt.set_mcp_approval_repo(repo);
+        }
         Self { rt, host }
     }
 
@@ -363,7 +383,7 @@ impl ThreadStepRunner {
         if first {
             req.effort = t.effort.clone().filter(|e| !e.trim().is_empty());
         }
-        let mut opts = TurnOpts::new(cancel.clone());
+        let mut opts = step_turn_opts(t, cancel);
         opts.no_progress = t.no_progress;
         opts.deadline = t.timeout.map(|d| d.saturating_sub(tally.started.elapsed()));
         // A thread with no process respawns for this turn: wait for its
@@ -731,7 +751,7 @@ impl StepRunner for ThreadStepRunner {
             start_ordinal,
             started,
         };
-        let mut opts = TurnOpts::new(cancel.clone());
+        let mut opts = step_turn_opts(t, &cancel);
         opts.no_progress = t.no_progress;
         opts.deadline = t.timeout;
         let ev2 = ev.clone();

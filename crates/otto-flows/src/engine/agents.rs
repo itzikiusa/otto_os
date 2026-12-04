@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 use super::{QuestionDraft, Receipt, Report, Stage, parse_report};
 use crate::executor::{AgentOutput, AgentProgress, FlowTurn};
 use crate::heavy_lock::AcquireHeavyLockReq;
-use crate::service::{answer_question, checkpoint};
+use crate::service::{answer_question, checkpoint, park};
 use crate::token_opt::clip;
 use crate::types::*;
 use crate::watchdog;
@@ -27,6 +27,37 @@ pub(super) struct Call<'a> {
     detached: bool,
     collect_commands: bool,
     delta_only: bool,
+    thread: Option<Id>,
+}
+
+/// A same-call follow-up turn after a reply that could not be used as is.
+enum FollowUp {
+    /// The reply did not parse as the JSON report.
+    Format { error: String, excerpt: String },
+    /// The agent's questions were answered (again, when `repeated`).
+    Answers { repeated: bool },
+    /// A transient provider failure interrupted the turn.
+    Retry,
+}
+
+const MAX_FORMAT_RETRIES: u32 = 1;
+const MAX_CLARIFICATIONS: u32 = 5;
+const MAX_TRANSIENT_RETRIES: u32 = 4;
+
+/// Wait before retry `attempt` of a transient failure: 5, 10, 20, 40 s.
+fn backoff(attempt: u32) -> Duration {
+    let base = if cfg!(test) {
+        Duration::from_millis(10)
+    } else {
+        Duration::from_secs(5)
+    };
+    (base * 2u32.pow(attempt.min(5))).min(Duration::from_secs(120))
+}
+
+fn format_correction(error: &str) -> String {
+    format!(
+        "FORMAT CORRECTION: Your previous reply could not be parsed as the required JSON object ({error}). Return ONLY one valid JSON object matching the requested schema (no prose outside the JSON)."
+    )
 }
 
 impl<'a> Call<'a> {
@@ -44,7 +75,14 @@ impl<'a> Call<'a> {
             detached: false,
             collect_commands: false,
             delta_only: false,
+            thread: None,
         }
+    }
+
+    /// Continue this worker thread instead of opening a new one.
+    pub(super) fn continue_thread(mut self, thread: Option<Id>) -> Self {
+        self.thread = thread;
+        self
     }
 
     pub(super) fn assignment(mut self, assignment: FlowRoleAssignment) -> Self {
@@ -100,9 +138,13 @@ impl Stage<'_> {
         {
             return Ok(Some(serde_json::from_value(value)?));
         }
-        let mut format_hint: Option<String> = None;
+        // Follow-ups continue the thread that produced the reply, so they
+        // only carry what changed; separate counters bound each kind.
+        let mut thread = job.thread.clone();
+        let mut follow_up: Option<FollowUp> = None;
         let mut prior_commands: Vec<String> = Vec::new();
-        for _ in 0..5 {
+        let (mut format_retries, mut clarifications, mut transient) = (0, 0, 0);
+        loop {
             let Some(snap) = self.when_runnable().await? else {
                 return Ok(None);
             };
@@ -121,15 +163,59 @@ impl Stage<'_> {
                 self.answer_delegated(delegated).await?;
                 continue;
             }
-            let mut prompt = self.prompt(&job, &snap);
-            if let Some(hint) = format_hint.as_deref() {
-                prompt.push_str("\n\n");
-                prompt.push_str(hint);
-            }
-            let Some(output) = self.execute(&job, prompt, snap).await? else {
+            let prompt = self.turn_prompt(&job, &snap, follow_up.as_ref(), thread.is_some());
+            let Some(mut output) = self.execute(&job, prompt, snap, thread.clone()).await? else {
                 return Ok(None);
             };
-            prior_commands.extend(output.completed_commands);
+            prior_commands.append(&mut output.completed_commands);
+            if output.session_id.is_some() {
+                thread.clone_from(&output.session_id);
+            }
+            if let Some(error) = output.error.take() {
+                let class = output.error_class.as_deref();
+                if transient < MAX_TRANSIENT_RETRIES
+                    && matches!(class, Some("rate_limit" | "provider" | "spawn"))
+                {
+                    let wait = backoff(transient);
+                    transient += 1;
+                    tracing::warn!(run_id = %self.run.id, job = job.key, %error, ?wait, "retrying a transient Thread Flow agent failure");
+                    if class == Some("spawn") {
+                        thread = None;
+                    }
+                    // Re-send an undelivered follow-up; otherwise ask to go on.
+                    follow_up.get_or_insert(FollowUp::Retry);
+                    tokio::select! {
+                        () = self.cancel.cancelled() => return Ok(None),
+                        () = tokio::time::sleep(wait) => {}
+                    }
+                    continue;
+                }
+                // A provider limit outlasting the retries (or a usage limit
+                // with no known reset) pauses the flow, resumable once it
+                // resets, instead of failing a long run.
+                if let Some(limit @ ("rate_limit" | "usage_limit")) = class {
+                    let reason = format!(
+                        "Provider {} ({} · {}): {error}. Resume when the limit resets.",
+                        limit.replace('_', " "),
+                        self.spec.title,
+                        job.key
+                    );
+                    self.service
+                        .store
+                        .change(&self.run.id, |snap, _| {
+                            if self.live(snap) {
+                                park(snap, RunStatus::Paused, Some(reason));
+                            }
+                            Ok(())
+                        })
+                        .await?;
+                    return Ok(None);
+                }
+                return Err(Error::Upstream(format!(
+                    "{} · {}: {error}",
+                    self.spec.title, job.key
+                )));
+            }
             let mut report = if let Some(question) = output.question {
                 Report {
                     questions: vec![QuestionDraft {
@@ -142,25 +228,43 @@ impl Stage<'_> {
             } else {
                 match parse_report(&output.reply) {
                     Ok(report) => report,
-                    Err(err) if format_hint.is_none() => {
-                        format_hint = Some(format!(
-                            "FORMAT CORRECTION: Your previous reply could not be parsed as the required JSON object ({err}). Return ONLY one valid JSON object matching the requested schema (no prose outside the JSON). Previous reply excerpt:\n{}",
-                            clip(&output.reply, 2000),
-                        ));
+                    Err(err) if format_retries < MAX_FORMAT_RETRIES => {
+                        format_retries += 1;
+                        follow_up = Some(FollowUp::Format {
+                            error: err.to_string(),
+                            excerpt: clip(&output.reply, 2000).to_string(),
+                        });
                         continue;
+                    }
+                    // A step whose only output is its summary keeps the prose.
+                    Err(Error::Upstream(_))
+                        if self.summary_only() && !output.reply.trim().is_empty() =>
+                    {
+                        Report {
+                            summary: clip(output.reply.trim(), 32_000).to_string(),
+                            ..Report::default()
+                        }
                     }
                     Err(err) => return Err(err),
                 }
             };
             if !report.questions.is_empty() {
-                self.resolve_questions(&job, std::mem::take(&mut report.questions))
+                clarifications += 1;
+                if clarifications > MAX_CLARIFICATIONS {
+                    return Err(Error::Conflict(
+                        "the agent exceeded the clarification rounds for this step".into(),
+                    ));
+                }
+                let repeated = self
+                    .resolve_questions(&job, std::mem::take(&mut report.questions))
                     .await?;
+                follow_up = Some(FollowUp::Answers { repeated });
                 continue;
             }
             let receipt = Receipt {
                 report,
                 session: output.session_id,
-                completed_commands: std::mem::take(&mut prior_commands),
+                completed_commands: prior_commands,
             };
             let saved = self
                 .service
@@ -176,9 +280,44 @@ impl Stage<'_> {
                 .await?;
             return Ok(saved.then_some(receipt));
         }
-        Err(Error::Conflict(
-            "the agent exceeded the clarification rounds for this step".into(),
-        ))
+    }
+
+    /// The next turn's prompt. A fresh thread has no context, so it gets the
+    /// full brief (which carries prior answers); the same thread gets only
+    /// the follow-up.
+    fn turn_prompt(
+        &self,
+        job: &Call<'_>,
+        snap: &FlowRunSnapshot,
+        follow_up: Option<&FollowUp>,
+        same_thread: bool,
+    ) -> String {
+        let Some(next) = follow_up else {
+            return self.prompt(job, snap);
+        };
+        if !same_thread {
+            let mut prompt = self.prompt(job, snap);
+            if let FollowUp::Format { error, excerpt } = next {
+                prompt.push_str("\n\n");
+                prompt.push_str(&format_correction(error));
+                prompt.push_str(" Previous reply excerpt:\n");
+                prompt.push_str(excerpt);
+            }
+            return prompt;
+        }
+        match next {
+            FollowUp::Format { error, .. } => format_correction(error),
+            FollowUp::Answers { repeated } => format!(
+                "{}Answers to your clarifications: {}\nContinue this step with these answers and return the requested JSON object only.",
+                if *repeated {
+                    "These questions were already answered. "
+                } else {
+                    ""
+                },
+                json!(self.answers(job, snap)),
+            ),
+            FollowUp::Retry => "Your previous turn was interrupted by a transient provider error. Continue this step and return the requested JSON object only.".into(),
+        }
     }
 
     async fn when_runnable(&self) -> Result<Option<FlowRunSnapshot>> {
@@ -212,9 +351,8 @@ impl Stage<'_> {
         }
     }
 
-    fn prompt(&self, job: &Call<'_>, snap: &FlowRunSnapshot) -> String {
-        let answers = snap
-            .questions
+    fn answers(&self, job: &Call<'_>, snap: &FlowRunSnapshot) -> Vec<serde_json::Value> {
+        snap.questions
             .iter()
             .filter(|q| {
                 q.step_key.as_deref() == Some(self.step.step_key.as_str())
@@ -222,7 +360,11 @@ impl Stage<'_> {
                     && q.status != QuestionStatus::Open
             })
             .map(|q| json!({"question": q.question, "answer": q.answer, "status": q.status}))
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    fn prompt(&self, job: &Call<'_>, snap: &FlowRunSnapshot) -> String {
+        let answers = self.answers(job, snap);
         let task_scoped = job.task.is_some();
         let digest = if job.delta_only {
             String::new()
@@ -279,36 +421,34 @@ impl Stage<'_> {
         )
     }
 
+    /// Record the agent's questions and wait for answers (delegated ones
+    /// are answered here). Returns true when every question repeats one that
+    /// was already answered, so the caller re-sends the answers instead.
     async fn resolve_questions(&self, job: &Call<'_>, drafts: Vec<QuestionDraft>) -> Result<bool> {
         let delegated = self.spec.delegate_to_ai || self.run.config.delegate_questions_to_ai;
-        let questions = self
+        let (questions, repeated) = self
             .service
             .store
             .change(&self.run.id, |snap, _| {
                 if !self.live(snap) {
-                    return Ok(Vec::new());
+                    return Ok((Vec::new(), false));
                 }
                 let mut result = Vec::new();
+                let mut repeated = false;
                 for draft in drafts.into_iter().take(10) {
                     if draft.question.trim().is_empty() {
                         continue;
-                    }
-                    if snap.questions.iter().any(|q| {
-                        q.task_id.as_ref() == job.task
-                            && q.step_key.as_deref() == Some(&self.spec.key)
-                            && q.question == draft.question
-                            && q.status != QuestionStatus::Open
-                    }) {
-                        return Err(Error::Conflict(
-                            "the agent repeated an answered clarification".into(),
-                        ));
                     }
                     if let Some(q) = snap.questions.iter().find(|q| {
                         q.task_id.as_ref() == job.task
                             && q.step_key.as_deref() == Some(self.spec.key.as_str())
                             && q.question == draft.question
                     }) {
-                        result.push(q.clone());
+                        if q.status == QuestionStatus::Open {
+                            result.push(q.clone());
+                        } else {
+                            repeated = true;
+                        }
                         continue;
                     }
                     let mut q = self.question(job.task, draft);
@@ -316,19 +456,43 @@ impl Stage<'_> {
                     result.push(q.clone());
                     snap.questions.push(q);
                 }
-                if result.is_empty() {
+                if result.is_empty() && !repeated {
                     return Err(Error::Upstream("agent asked an empty flow question".into()));
                 }
-                if !delegated {
+                if !delegated && !result.is_empty() {
                     wait_for_human(snap, &self.step.id, job.task);
                 }
-                Ok(result)
+                Ok((result, repeated))
             })
             .await?;
-        if !delegated || questions.is_empty() {
-            return Ok(false);
+        if questions.is_empty() {
+            return Ok(repeated);
         }
-        self.answer_delegated(questions).await
+        if delegated {
+            self.answer_delegated(questions).await?;
+        } else {
+            let asked: Vec<&str> = questions.iter().map(|q| q.question.as_str()).collect();
+            self.notify_waiting(&asked).await;
+        }
+        Ok(false)
+    }
+
+    /// Tell the root thread which questions wait for a person.
+    async fn notify_waiting(&self, questions: &[&str]) {
+        let list = questions
+            .iter()
+            .map(|q| format!("• {}", clip(q, 500)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.service
+            .notify_root(
+                self.run,
+                &format!(
+                    "❓ Thread Flow needs your answer ({}):\n{list}",
+                    self.spec.title
+                ),
+            )
+            .await;
     }
 
     async fn answer_delegated(&self, questions: Vec<ThreadFlowQuestion>) -> Result<bool> {
@@ -350,10 +514,12 @@ impl Stage<'_> {
                 continue;
             }
             let conductor = Call::new(AgentRole::Conductor, "clarification", &prompt);
-            let (answer, session) = match self.execute(&conductor, prompt.clone(), snap).await {
+            let (answer, session) = match self.execute(&conductor, prompt.clone(), snap, None).await
+            {
                 Ok(Some(output)) => (
                     parse_report(&output.reply)
                         .ok()
+                        .filter(|_| output.error.is_none())
                         .and_then(|report| report.answer)
                         .filter(|answer| !answer.trim().is_empty()),
                     output.session_id,
@@ -395,6 +561,9 @@ impl Stage<'_> {
                 })
                 .await?;
             if !answered {
+                if self.service.store.run(&self.run.id).await?.status == RunStatus::WaitingInput {
+                    self.notify_waiting(&[q.question.as_str()]).await;
+                }
                 return Ok(false);
             }
         }
@@ -406,17 +575,12 @@ impl Stage<'_> {
         job: &Call<'_>,
         prompt: String,
         snap: FlowRunSnapshot,
+        thread: Option<Id>,
     ) -> Result<Option<AgentOutput>> {
         if !self.live(&snap) || snap.run.status != RunStatus::Running {
             return Ok(None);
         }
-        if self
-            .service
-            .resources(&self.run.id)
-            .await?
-            .warning
-            .is_some()
-        {
+        if !self.service.admit(&self.run.id, self.cancel).await? {
             return Ok(None);
         }
         let assignment = job
@@ -464,11 +628,8 @@ impl Stage<'_> {
                 if !self.live(s) || s.run.status != RunStatus::Running {
                     return Ok(None);
                 }
-                if s.steps[self.step.step_order].active_secs >= self.step.budget_secs {
-                    return Err(Error::Conflict(
-                        "Thread Flow step exhausted its active-time budget".into(),
-                    ));
-                }
+                // The step budget is per agent (see `monitor`); parallel
+                // agents' time is never summed against it.
                 if self.run.config.max_total_tokens.is_some_and(|cap| {
                     s.run
                         .metrics
@@ -479,9 +640,12 @@ impl Stage<'_> {
                     return Err(Error::Conflict("Thread Flow token budget reached".into()));
                 }
                 let mut agent = agent;
-                if self.run.config.session_mode == SessionMode::Reuse && !job.delta_only {
-                    agent.session_id = reusable_thread(&agent, &s.agents);
-                }
+                let session = thread.clone().or_else(|| {
+                    (self.run.config.session_mode == SessionMode::Reuse && !job.delta_only)
+                        .then(|| reusable_thread(&agent, &s.agents))
+                        .flatten()
+                });
+                agent.session_id = session;
                 s.agents.push(agent.clone());
                 if let Some(task) = s.tasks.iter_mut().find(|t| Some(&t.id) == job.task)
                     && matches!(job.role, AgentRole::Implementer | AgentRole::Fixer)
@@ -505,7 +669,34 @@ impl Stage<'_> {
                 command_label: label.clone(),
                 timeout_secs: None,
             };
-            Some(self.service.acquire(req, self.cancel).await?)
+            match self.service.admit_heavy(req, self.cancel, None).await {
+                Ok(lease) => Some(lease),
+                Err(error) => {
+                    // The agent never started: settle its row, never leave it live.
+                    self.service.lock.remove_agent(&agent.id);
+                    let status = if self.cancel.is_cancelled() {
+                        AgentStatus::Cancelled
+                    } else {
+                        AgentStatus::Failed
+                    };
+                    self.service
+                        .store
+                        .change(&self.run.id, |snap, _| {
+                            if let Some(a) = snap
+                                .agents
+                                .iter_mut()
+                                .find(|a| a.id == agent.id && a.finished_at.is_none())
+                            {
+                                a.status = status;
+                                a.activity = clip(&error.public_message(), 300).into();
+                                a.finished_at = Some(Utc::now());
+                            }
+                            Ok(())
+                        })
+                        .await?;
+                    return Err(error);
+                }
+            }
         } else {
             None
         };
@@ -525,8 +716,8 @@ impl Stage<'_> {
         };
         let initial_wait = lease.as_ref().map_or(0, |l| l.wait_secs);
         let result = self.monitor(turn, &agent, initial_wait).await;
-        // A worker can hold a lease acquired through the HTTP route, even
-        // when the engine did not acquire one for its turn.
+        // Ends the engine's own lease (it has no expiry) and any lease the
+        // worker acquired through the HTTP route.
         self.service.lock.remove_agent(&agent.id);
         result
     }
@@ -553,13 +744,18 @@ impl Stage<'_> {
         let mut session = agent.session_id.clone();
         let mut heartbeat = Instant::now();
         let mut nudge = None;
-        let mut stall_extensions: u8 = 0;
         let mut exit_error = None;
         let mut last_resource = Instant::now();
         let mut last_progress = Instant::now();
         let mut stop_deadline = None;
         let mut stream_open = true;
-        let period = watchdog::LIVE_TICK.min(Duration::from_secs(agent.budget_secs.max(1)));
+        // A live wait on a person (approval) outlasts later activity events.
+        let mut waiting_input = false;
+        let period = if agent.budget_secs > 0 {
+            watchdog::LIVE_TICK.min(Duration::from_secs(agent.budget_secs))
+        } else {
+            watchdog::LIVE_TICK
+        };
         let mut clock = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         self.progress(
@@ -571,144 +767,133 @@ impl Stage<'_> {
             elapsed(),
         )
         .await?;
-        let output = async {
-            let result = loop {
-                tokio::select! {
-                output = &mut running => break output,
-                () = async {
-                    if let Some(deadline) = stop_deadline { tokio::time::sleep_until(deadline).await; }
-                    else { std::future::pending::<()>().await; }
-                } => {
-                    if let Some(id) = &session {
-                        let _ = tokio::time::timeout(Duration::from_secs(5), self.service.executor.stop(id)).await;
-                    }
-                    break Err(Error::Upstream("agent did not stop within the cancellation grace period".into()));
+        let result = loop {
+            tokio::select! {
+            output = &mut running => break output,
+            () = async {
+                if let Some(deadline) = stop_deadline { tokio::time::sleep_until(deadline).await; }
+                else { std::future::pending::<()>().await; }
+            } => {
+                if let Some(id) = &session {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), self.service.executor.stop(id)).await;
                 }
-                () = self.cancel.cancelled(), if !child_cancel.is_cancelled() => {
-                    child_cancel.cancel();
-                    stop_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(15));
-                },
-                event = rx.recv(), if stream_open => {
-                    let state_change = !matches!(&event, Some(AgentProgress::Activity(_)));
-                    let (status, text) = match event {
-                        Some(AgentProgress::Started(id)) => {
-                            session = Some(id);
-                            (AgentStatus::Running, "Working".into())
-                        }
-                        Some(AgentProgress::Activity(text)) => (AgentStatus::Running, text),
-                        Some(AgentProgress::Waiting(text)) => (AgentStatus::WaitingInput, text),
-                        None => { stream_open = false; continue; }
-                    };
-                    heartbeat = Instant::now();
-                    nudge = None;
-                    stall_extensions = 0;
-                    if state_change || last_progress.elapsed() >= Duration::from_millis(250) {
-                        self.progress(&agent.id, &session, Some(text), status, true, elapsed()).await?;
-                        last_progress = Instant::now();
+                break Err(Error::Upstream("agent did not stop within the cancellation grace period".into()));
+            }
+            () = self.cancel.cancelled(), if !child_cancel.is_cancelled() => {
+                child_cancel.cancel();
+                stop_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(15));
+            },
+            event = rx.recv(), if stream_open => {
+                let state_change = !matches!(&event, Some(AgentProgress::Activity(_)));
+                let (status, text) = match event {
+                    Some(AgentProgress::Started(id)) => {
+                        session = Some(id);
+                        waiting_input = false;
+                        (AgentStatus::Running, "Working".into())
                     }
-                }
-                _ = clock.tick() => {
-                    let state = self.service.store.snapshot(&self.run.id).await?;
-                    if !self.live(&state) {
-                        child_cancel.cancel();
-                        stop_deadline.get_or_insert(tokio::time::Instant::now() + Duration::from_secs(15));
+                    // Late activity never hides a pending approval.
+                    Some(AgentProgress::Activity(_)) if waiting_input => {
+                        heartbeat = Instant::now();
                         continue;
                     }
-                    let current = state.agents.iter().find(|a| a.id == agent.id).unwrap_or(agent);
-                    let elapsed = elapsed();
-                    let active = watchdog::active_secs(elapsed, current.lock_wait_secs);
-                    let step_active = state.steps[self.step.step_order].active_secs
-                        .saturating_add(active.saturating_sub(current.active_secs));
-                    if active >= agent.budget_secs || step_active >= self.step.budget_secs {
-                        exit_error = Some("agent or step exceeded its active-time budget".into());
-                        stop_deadline.get_or_insert(tokio::time::Instant::now() + Duration::from_secs(15));
-                        child_cancel.cancel();
-                    } else if current.status == AgentStatus::WaitingLock {
+                    Some(AgentProgress::Activity(text)) => (AgentStatus::Running, text),
+                    Some(AgentProgress::Waiting(text)) => {
+                        waiting_input = true;
+                        (AgentStatus::WaitingInput, text)
+                    }
+                    Some(AgentProgress::Resumed) => {
+                        waiting_input = false;
+                        (AgentStatus::Running, "Working".into())
+                    }
+                    None => { stream_open = false; continue; }
+                };
+                heartbeat = Instant::now();
+                nudge = None;
+                if state_change || last_progress.elapsed() >= Duration::from_millis(250) {
+                    self.beat(&agent.id, &session, Some(text), status, true, elapsed()).await;
+                    last_progress = Instant::now();
+                }
+            }
+            _ = clock.tick() => {
+                // A failed bookkeeping read or write never stops the agent.
+                let state = match self.service.store.snapshot(&self.run.id).await {
+                    Ok(state) => state,
+                    Err(error) => {
+                        tracing::warn!(run_id = %self.run.id, %error, "reading Thread Flow state for the agent watchdog");
+                        continue;
+                    }
+                };
+                if !self.live(&state) {
+                    child_cancel.cancel();
+                    stop_deadline.get_or_insert(tokio::time::Instant::now() + Duration::from_secs(15));
+                    continue;
+                }
+                let current = state.agents.iter().find(|a| a.id == agent.id).unwrap_or(agent);
+                let status = current.status;
+                let elapsed = elapsed();
+                let active = watchdog::active_secs(elapsed, current.lock_wait_secs);
+                let stall_after = watchdog::stall_after(agent.budget_secs);
+                if agent.budget_secs > 0 && active >= agent.budget_secs {
+                    exit_error = Some("agent exceeded its active-time budget".into());
+                    stop_deadline.get_or_insert(tokio::time::Instant::now() + Duration::from_secs(15));
+                    child_cancel.cancel();
+                } else if status == AgentStatus::WaitingLock {
+                    heartbeat = Instant::now();
+                    nudge = None;
+                } else if status != AgentStatus::WaitingInput && heartbeat.elapsed() > stall_after {
+                    let busy = match &session {
+                        Some(thread) => self.service.executor.command_running(thread).await,
+                        None => false,
+                    };
+                    // A running command is never stopped for silence.
+                    if busy {
                         heartbeat = Instant::now();
                         nudge = None;
-                        stall_extensions = 0;
-                    } else if current.status != AgentStatus::WaitingInput && heartbeat.elapsed() > watchdog::stall_after(agent.budget_secs) {
-                        if stall_extensions < 2
-                            && let Some(thread) = &session
-                            && self.service.executor.command_running(thread).await
-                        {
-                            stall_extensions += 1;
-                            heartbeat = Instant::now();
-                            nudge = None;
-                            self.progress(&agent.id, &session, Some("Command running".into()), current.status, true, elapsed).await?;
-                            continue;
+                        self.beat(&agent.id, &session, Some("Command running".into()), status, true, elapsed).await;
+                        continue;
+                    }
+                    match nudge {
+                        None => {
+                            if let Some(thread) = &session { let _ = self.service.executor.nudge(thread).await; }
+                            nudge = Some(Instant::now());
                         }
-                        match nudge {
-                            None => {
-                                if let Some(thread) = &session { let _ = self.service.executor.nudge(thread).await; }
-                                nudge = Some(Instant::now());
-                            }
-                            Some(at) if at.elapsed() > Duration::from_secs(60) => {
-                                if stall_extensions < 2
-                                    && let Some(thread) = &session
-                                    && self.service.executor.command_running(thread).await
-                                {
-                                    stall_extensions += 1;
-                                    heartbeat = Instant::now();
-                                    nudge = None;
-                                    self.progress(&agent.id, &session, Some("Working".into()), current.status, true, elapsed).await?;
-                                    continue;
-                                }
-                                exit_error = Some("agent stalled after a progress check".into());
-                                stop_deadline.get_or_insert(tokio::time::Instant::now() + Duration::from_secs(15));
-                                child_cancel.cancel();
-                                self.progress(&agent.id, &session, exit_error.clone(), AgentStatus::Stalled, false, elapsed).await?;
-                            }
-                            _ => {}
+                        // An agent without a time budget is nudged once per
+                        // silence but never stopped for it.
+                        Some(_) if agent.budget_secs == 0 => {}
+                        // A nudge buys a second full stall window.
+                        Some(at) if at.elapsed() > stall_after => {
+                            exit_error = Some("agent stalled after a progress check".into());
+                            stop_deadline.get_or_insert(tokio::time::Instant::now() + Duration::from_secs(15));
+                            child_cancel.cancel();
+                            self.beat(&agent.id, &session, exit_error.clone(), AgentStatus::Stalled, false, elapsed).await;
                         }
-                    }
-                    if exit_error.is_none() {
-                        self.progress(&agent.id, &session, None, current.status, false, elapsed).await?;
-                    }
-                    if last_resource.elapsed() >= watchdog::RESOURCE_TICK {
-                        last_resource = Instant::now();
-                        self.service.resources(&self.run.id).await?;
+                        _ => {}
                     }
                 }
+                if exit_error.is_none() {
+                    self.beat(&agent.id, &session, None, status, false, elapsed).await;
                 }
-            };
-            Ok::<_, Error>(result)
-        }.await;
-        let output = match output {
-            Ok(result) => result,
-            Err(error) => {
-                child_cancel.cancel();
-                if tokio::time::timeout(Duration::from_secs(15), &mut running)
-                    .await
-                    .is_err()
-                    && let Some(id) = &session
-                {
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(5),
-                        self.service.executor.stop(id),
-                    )
-                    .await;
+                if last_resource.elapsed() >= watchdog::RESOURCE_TICK {
+                    last_resource = Instant::now();
+                    if let Err(error) = self.service.record_resources(&self.run.id).await {
+                        tracing::warn!(run_id = %self.run.id, %error, "sampling Thread Flow resources");
+                    }
                 }
-                return Err(error);
+            }
             }
         };
-        let mut output = match output {
-            Ok(output) => output,
-            Err(error) => AgentOutput {
-                error: Some(error.public_message()),
-                ..AgentOutput::default()
-            },
-        };
+        let mut output = result.unwrap_or_else(|error| AgentOutput {
+            error: Some(error.public_message()),
+            ..AgentOutput::default()
+        });
         output.session_id = output.session_id.or(session);
         if exit_error.is_some() {
             output.error = exit_error;
+            output.error_class = None;
         }
         let accepted = self.settle(agent, &output, elapsed()).await?;
         if !accepted {
             return Ok(None);
-        }
-        if let Some(error) = output.error.as_ref() {
-            return Err(Error::Upstream(format!("{}: {error}", agent.label)));
         }
         if let Some(cap) = self.run.config.max_total_tokens {
             let metrics = self.service.store.run(&self.run.id).await?.metrics;
@@ -716,7 +901,26 @@ impl Stage<'_> {
                 return Err(Error::Conflict("Thread Flow token budget exceeded".into()));
             }
         }
+        // The caller decides whether a failed turn is retried.
         Ok(Some(output))
+    }
+
+    /// [`Self::progress`] for the watchdog loop: a failed write is logged.
+    async fn beat(
+        &self,
+        id: &str,
+        session: &Option<Id>,
+        activity: Option<String>,
+        status: AgentStatus,
+        heartbeat: bool,
+        elapsed: Duration,
+    ) {
+        if let Err(error) = self
+            .progress(id, session, activity, status, heartbeat, elapsed)
+            .await
+        {
+            tracing::warn!(run_id = %self.run.id, %error, "recording Thread Flow agent progress");
+        }
     }
 
     async fn progress(
@@ -864,8 +1068,10 @@ fn update_time(snap: &mut FlowRunSnapshot, step: &str, delta: u64) {
     metrics.active_secs = metrics.active_secs.saturating_add(delta);
     metrics.budget_utilization_pct = if let Some(cap) = snap.run.config.max_total_tokens {
         100.0 * metrics.tokens_in.saturating_add(metrics.tokens_out) as f64 / cap.max(1) as f64
+    } else if budget > 0 {
+        100.0 * metrics.active_secs as f64 / budget as f64
     } else {
-        100.0 * metrics.active_secs as f64 / budget.max(1) as f64
+        0.0
     };
 }
 

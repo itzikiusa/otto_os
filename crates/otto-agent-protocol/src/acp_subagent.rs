@@ -139,11 +139,19 @@ pub(crate) struct AcpSubagent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ChildToolEntry {
     pub parent_call_id: String,
+    #[serde(default)]
+    pub parent_item_id: Option<String>,
     pub item_id: String,
     #[serde(default)]
     pub turn_id: Option<String>,
     pub started_at: DateTime<Utc>,
     pub tool: Tool,
+}
+
+pub(super) enum Owner {
+    Root,
+    Subagent(String),
+    UnresolvedExplicitParent,
 }
 
 impl AcpDriver {
@@ -199,27 +207,12 @@ impl AcpDriver {
     /// Resolve whether an incoming `session/update` JSON object belongs to an
     /// active subagent card (via `_meta.parentToolUseId` / `parentToolCallId`,
     /// child `sessionId`, or an active synchronous foreground subagent).
-    pub(super) fn resolve_parent_subagent_call_id(&mut self, params: &Value) -> Option<String> {
-        if self.state.subagents.is_empty() {
-            return None;
-        }
+    pub(super) fn resolve_parent_subagent_call_id(&mut self, params: &Value) -> Owner {
         let up = params.get("update");
-        let self_tool_id = up.and_then(|u| u.get("toolCallId")).and_then(Value::as_str);
-        if let Some(tid) = self_tool_id {
-            if self.state.subagents.contains_key(tid) {
-                return None;
-            }
-            if let Some(existing) = self.state.child_tools.get(tid) {
-                if self.state.subagents.contains_key(&existing.parent_call_id) {
-                    return Some(existing.parent_call_id.clone());
-                }
-            }
-        }
-
         let explicit_parent = extract_parent_tool_id(params, up);
         if let Some(pid) = explicit_parent {
             if self.state.subagents.contains_key(&pid) {
-                return Some(pid);
+                return Owner::Subagent(pid);
             }
             if let Some((cid, _)) = self
                 .state
@@ -227,7 +220,18 @@ impl AcpDriver {
                 .iter()
                 .find(|(_, a)| a.task_id.as_deref() == Some(pid.as_str()) || a.item_id == pid)
             {
-                return Some(cid.clone());
+                return Owner::Subagent(cid.clone());
+            }
+            return Owner::UnresolvedExplicitParent;
+        }
+
+        let self_tool_id = up.and_then(|u| u.get("toolCallId")).and_then(Value::as_str);
+        if let Some(tid) = self_tool_id {
+            if self.state.subagents.contains_key(tid) {
+                return Owner::Root;
+            }
+            if let Some(existing) = self.state.child_tools.get(tid) {
+                return Owner::Subagent(existing.parent_call_id.clone());
             }
         }
 
@@ -241,7 +245,7 @@ impl AcpDriver {
                 if let Some((cid, _)) = self.state.subagents.iter().find(|(_, a)| {
                     a.child_session_id.as_deref() == Some(sid) || a.task_id.as_deref() == Some(sid)
                 }) {
-                    return Some(cid.clone());
+                    return Owner::Subagent(cid.clone());
                 }
                 let mut open_cards = self
                     .state
@@ -251,7 +255,7 @@ impl AcpDriver {
                 if let Some((cid, card)) = open_cards.next() {
                     if open_cards.next().is_none() {
                         card.child_session_id = Some(sid.to_string());
-                        return Some(cid.clone());
+                        return Owner::Subagent(cid.clone());
                     }
                 }
             }
@@ -266,16 +270,18 @@ impl AcpDriver {
             let title = u.get("title").and_then(Value::as_str).unwrap_or("");
             canonical_subagent_tool_name(title, u.get("rawInput")).is_some()
         });
-        if !is_new_subagent && self_tool_id.is_some() {
+        // An update for a known root tool keeps its owner even while a
+        // foreground subagent is open.
+        if !is_new_subagent && self_tool_id.is_some_and(|id| !self.state.tools.contains_key(id)) {
             return self
                 .state
                 .subagents
                 .iter()
                 .filter(|(_, a)| !a.background && a.status.is_open())
                 .max_by_key(|(_, a)| a.started_at)
-                .map(|(cid, _)| cid.clone());
+                .map_or(Owner::Root, |(cid, _)| Owner::Subagent(cid.clone()));
         }
-        None
+        Owner::Root
     }
 
     pub(super) fn append_child_text(
@@ -346,8 +352,10 @@ impl AcpDriver {
         parent_call_id: Option<&str>,
     ) -> bool {
         if let Some(parent_cid) = parent_call_id {
-            if self.state.subagents.contains_key(parent_cid) {
-                self.emit_child_tool(step, parent_cid, call_id, t);
+            if self.state.subagents.contains_key(parent_cid)
+                || self.state.child_tools.contains_key(call_id)
+            {
+                self.emit_child_tool(step, parent_cid, call_id, t, raw_output);
                 return true;
             }
         }
@@ -359,7 +367,13 @@ impl AcpDriver {
             return true;
         }
 
-        step.push(DriverEvent::TurnItem(self.tool_item(call_id, t)));
+        let mut item = self.tool_item(call_id, t);
+        if let TurnItemKind::CommandExecution { exit_code, .. } = &mut item.kind {
+            if !item.status.is_open() {
+                *exit_code = super::structured_exit_code(raw_output).or(*exit_code);
+            }
+        }
+        step.push(DriverEvent::TurnItem(item));
         self.note_tool_background(step, call_id, t);
         false
     }
@@ -370,45 +384,50 @@ impl AcpDriver {
         parent_cid: &str,
         child_call_id: &str,
         t: &Tool,
+        raw_output: Option<&Value>,
     ) {
         self.close_child_segment(step, parent_cid);
         let is_new = !self.state.child_tools.contains_key(child_call_id);
-        let (parent_item_id, parent_turn_id) = match self.state.subagents.get_mut(parent_cid) {
-            Some(card) => {
-                if is_new {
-                    card.tool_uses = card.tool_uses.saturating_add(1);
-                    card.last_tool = Some(short_tool_label(&t.title));
-                }
-                (card.item_id.clone(), card.turn_id.clone())
-            }
-            None => return,
-        };
+        if is_new {
+            let Some(card) = self.state.subagents.get_mut(parent_cid) else {
+                return;
+            };
+            card.tool_uses = card.tool_uses.saturating_add(1);
+            card.last_tool = Some(short_tool_label(&t.title));
+            self.state.child_tools.insert(
+                child_call_id.to_string(),
+                ChildToolEntry {
+                    parent_call_id: parent_cid.to_string(),
+                    parent_item_id: Some(card.item_id.clone()),
+                    item_id: format!("{}:child:{child_call_id}", card.item_id),
+                    turn_id: card.turn_id.clone(),
+                    started_at: Utc::now(),
+                    tool: t.clone(),
+                },
+            );
+        }
         let entry = self
             .state
             .child_tools
-            .entry(child_call_id.to_string())
-            .or_insert_with(|| ChildToolEntry {
-                parent_call_id: parent_cid.to_string(),
-                item_id: format!("{parent_item_id}:child:{child_call_id}"),
-                turn_id: parent_turn_id.clone(),
-                started_at: Utc::now(),
-                tool: t.clone(),
-            });
-        entry.tool = t.clone();
+            .get_mut(child_call_id)
+            .expect("known child tool");
+        entry.tool.clone_from(t);
+        entry.tool.read_exit_code(raw_output);
         let mut child_item = build_tool_turn_item(&entry.item_id, &entry.tool);
-        child_item.parent_item_id = Some(parent_item_id);
+        child_item.parent_item_id = entry.parent_item_id.clone().or_else(|| {
+            self.state
+                .subagents
+                .get(parent_cid)
+                .map(|a| a.item_id.clone())
+        });
         child_item.turn_id = entry.turn_id.clone();
         child_item.started_at = Some(entry.started_at);
-        let terminal = matches!(
-            entry.tool.status,
-            ToolCallStatus::Completed | ToolCallStatus::Failed
-        );
-        if terminal {
-            self.state.child_tools.remove(child_call_id);
-        }
         step.push(DriverEvent::TurnItem(child_item));
         if is_new {
             self.emit_subagent(step, parent_cid);
+        }
+        if matches!(t.status, ToolCallStatus::Completed | ToolCallStatus::Failed) {
+            self.prune_completed_child_tools();
         }
     }
 
@@ -596,27 +615,30 @@ impl AcpDriver {
     ) {
         self.close_child_segment(step, call_id);
         let parent_item_id = self.state.subagents.get(call_id).map(|a| a.item_id.clone());
-        let child_ids: Vec<String> = self
+        for entry in self
             .state
             .child_tools
-            .iter()
-            .filter(|(_, e)| e.parent_call_id == call_id)
-            .map(|(k, _)| k.clone())
-            .collect();
-        for cid in child_ids {
-            if let Some(mut entry) = self.state.child_tools.remove(&cid) {
-                entry.tool.status = match terminal_status {
-                    TurnItemStatus::Failed => ToolCallStatus::Failed,
-                    _ => ToolCallStatus::Completed,
-                };
-                let mut it = build_tool_turn_item(&entry.item_id, &entry.tool);
-                it.parent_item_id = parent_item_id.clone();
-                it.turn_id = entry.turn_id;
-                it.started_at = Some(entry.started_at);
-                it.status = terminal_status;
-                it.completed_at = Some(Utc::now());
-                step.push(DriverEvent::TurnItem(it));
+            .values_mut()
+            .filter(|e| e.parent_call_id == call_id)
+        {
+            entry.parent_item_id.clone_from(&parent_item_id);
+            if matches!(
+                entry.tool.status,
+                ToolCallStatus::Completed | ToolCallStatus::Failed
+            ) {
+                continue;
             }
+            entry.tool.status = match terminal_status {
+                TurnItemStatus::Failed => ToolCallStatus::Failed,
+                _ => ToolCallStatus::Completed,
+            };
+            let mut it = build_tool_turn_item(&entry.item_id, &entry.tool);
+            it.parent_item_id = parent_item_id.clone();
+            it.turn_id = entry.turn_id.clone();
+            it.started_at = Some(entry.started_at);
+            it.status = terminal_status;
+            it.completed_at = Some(Utc::now());
+            step.push(DriverEvent::TurnItem(it));
         }
         if let Some(card) = self.state.subagents.get_mut(call_id) {
             while let Some(pending) = card.agy_tail.pending_tools.pop_front() {
@@ -936,6 +958,8 @@ impl AcpDriver {
                 .state
                 .bg_tasks
                 .iter()
+                // A named swarm member can send several messages before it stops.
+                .filter(|b| !b.id.starts_with("swarm/"))
                 .find(|b| {
                     b.id == snd
                         || b.id.ends_with(&format!("/{snd}"))
@@ -1422,7 +1446,7 @@ fn build_tool_turn_item(item_id: &str, t: &Tool) -> TurnItem {
         ToolKind::Execute => TurnItemKind::CommandExecution {
             input: command_text(t.raw_input.as_ref()).unwrap_or_else(|| t.title.clone()),
             output,
-            exit_code: None,
+            exit_code: t.terminal_exit_code(),
         },
         ToolKind::Edit | ToolKind::Delete | ToolKind::Move => {
             let file_name = t.file.clone().unwrap_or_else(|| t.title.clone());

@@ -16,8 +16,11 @@ use crate::executor::{FlowAgentExecutor, RuntimeFlowExecutor};
 use crate::heavy_lock::{AcquireHeavyLockReq, HeavyLockLease, HeavyLockManager, HeavyLockStatus};
 use crate::presets;
 use crate::store::Store;
-use crate::token_opt::{fingerprint, near_duplicate};
+use crate::token_opt::{clip, fingerprint, near_duplicate};
 use crate::types::*;
+
+/// The per-step budget 0.7.9 presets stamped on every step; 0 is unlimited.
+const LEGACY_STEP_BUDGET_SECS: u64 = 600;
 
 pub struct FlowsService {
     pub(crate) store: Store,
@@ -28,7 +31,11 @@ pub struct FlowsService {
     ready: OnceCell<()>,
     jobs: Mutex<HashMap<Id, CancelSignal>>,
     pub(crate) preset_writes: Mutex<()>,
-    pub(crate) integration: Mutex<()>,
+    /// One integration gate per Git root (see [`Self::integrate`]).
+    integration: otto_core::keyed_lock::KeyedLocks<String>,
+    /// Runs whose root thread already heard about the current resource
+    /// shortage; cleared once a sample comes back clean.
+    resource_notices: std::sync::Mutex<HashSet<Id>>,
 }
 
 impl FlowsService {
@@ -47,7 +54,8 @@ impl FlowsService {
             ready: OnceCell::new(),
             jobs: Mutex::new(HashMap::new()),
             preset_writes: Mutex::new(()),
-            integration: Mutex::new(()),
+            integration: otto_core::keyed_lock::KeyedLocks::new(),
+            resource_notices: std::sync::Mutex::default(),
         });
         service.watch_lock();
         service
@@ -128,6 +136,8 @@ impl FlowsService {
             .get_or_try_init(|| async {
                 let mut stale_threads: Vec<Id> = Vec::new();
                 for id in self.store.stale_runs().await? {
+                    // One unreadable run must not keep every other run (and
+                    // the service) from recovering.
                     let stale = self
                         .store
                         .change(&id, |snap, _| {
@@ -153,8 +163,13 @@ impl FlowsService {
                             }
                             Ok(stale)
                         })
-                        .await?;
-                    stale_threads.extend(stale);
+                        .await;
+                    match stale {
+                        Ok(stale) => stale_threads.extend(stale),
+                        Err(error) => {
+                            tracing::warn!(%id, %error, "settling an interrupted Thread Flow");
+                        }
+                    }
                 }
                 stream::iter(stale_threads)
                     .for_each_concurrent(8, |thread| async move {
@@ -187,6 +202,12 @@ impl FlowsService {
             })
             .await
             .map(|_| ())
+    }
+
+    /// Reset legacy 600 s budgets on built-in presets, e.g. after a state
+    /// archive restore brought back 0.7.9 rows.
+    pub async fn normalize_preset_budgets(&self) -> Result<()> {
+        self.store.normalize_preset_budgets().await
     }
 
     /// Seed built-in presets on boot, logging any error instead of aborting startup.
@@ -238,6 +259,14 @@ impl FlowsService {
             .map_err(|e| Error::Invalid(format!("cwd: {e}")))?;
         if !cwd.is_dir() {
             return Err(Error::Invalid("cwd must be a directory".into()));
+        }
+        // Two flows posting into one thread would interleave their turns.
+        if let Some(root) = &req.root_session_id
+            && let Some(live) = self.store.live_run_on_root(root, None).await?
+        {
+            return Err(Error::Conflict(format!(
+                "Thread Flow {live} is still active in this thread; finish or cancel it first"
+            )));
         }
         let preset = presets::resolve(&self.store, Some(&workspace), &req.preset_id).await?;
         let mut config = presets::apply_override(&preset.config, req.config_override)?;
@@ -362,44 +391,99 @@ impl FlowsService {
             }
             return Err(error);
         }
+        self.notify_root(
+            &snap.run,
+            &format!(
+                "▶ Thread Flow \"{}\" ({}) started.\nObjective: {}",
+                snap.run.title,
+                snap.run.preset_name,
+                clip(&snap.run.prompt, 1_500)
+            ),
+        )
+        .await;
         self.launch(&snap.run.id).await;
         Ok(snap)
     }
 
-    pub(crate) async fn resources(&self, id: &str) -> Result<ResourceSnapshot> {
-        let run = self.store.run(id).await?;
-        if let Some(sample) = run.metrics.resources
-            && Utc::now()
-                .signed_duration_since(sample.sampled_at)
-                .num_seconds()
-                < crate::watchdog::RESOURCE_TICK.as_secs() as i64
-        {
-            return Ok(sample);
+    /// Post a progress note to the run's root thread. Best effort.
+    pub(crate) async fn notify_root(&self, run: &ThreadFlowRun, message: &str) {
+        if let Some(root) = &run.root_session_id {
+            self.executor.notify_thread(root, message).await;
         }
+    }
+
+    /// Serialize Git integration per repository root, so workers of any
+    /// flow on one checkout never race a base snapshot or `git apply`.
+    pub(crate) async fn integrate(&self, root: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        self.integration.lock(root).await
+    }
+
+    /// Sample host resources and record them on the run (display only).
+    pub(crate) async fn record_resources(&self, id: &str) -> Result<ResourceSnapshot> {
+        let run = self.store.run(id).await?;
         let sample = crate::watchdog::sample(&run.cwd, &self.worktrees, &run.config).await?;
-        let _integration = if sample.warning.is_some() {
-            Some(self.integration.lock().await)
-        } else {
-            None
-        };
-        let paused = self
-            .store
+        self.store
             .change(id, |snap, _| {
-                if snap.run.status != RunStatus::Running {
-                    return Ok(false);
+                if !snap.run.status.terminal() {
+                    snap.run.metrics.resources = Some(sample.clone());
                 }
-                snap.run.metrics.resources = Some(sample.clone());
-                if let Some(warning) = &sample.warning {
-                    park(snap, RunStatus::Paused, Some(warning.clone()));
-                    return Ok(true);
-                }
-                Ok(false)
+                Ok(())
             })
             .await?;
-        if paused && let Some(signal) = self.jobs.lock().await.get(id) {
-            signal.cancel();
+        if sample.warning.is_none() {
+            self.resource_notices().remove(id);
         }
         Ok(sample)
+    }
+
+    fn resource_notices(&self) -> std::sync::MutexGuard<'_, HashSet<Id>> {
+        self.resource_notices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Admit new agent work, waiting while the machine is short of disk or
+    /// RAM. A breach is re-sampled about 2 s apart, so a short spike costs
+    /// seconds; once it holds for three samples the root thread hears why
+    /// (once per shortage, however many agents wait) and the wait
+    /// re-samples every resource tick until it clears. The run
+    /// stays Running and agents already running are never stopped.
+    /// `false` = cancelled.
+    pub(crate) async fn admit(&self, id: &str, cancel: &CancelSignal) -> Result<bool> {
+        let (gap, tick) = if cfg!(test) {
+            (Duration::from_millis(10), Duration::from_millis(50))
+        } else {
+            (Duration::from_secs(2), crate::watchdog::RESOURCE_TICK)
+        };
+        let run = self.store.run(id).await?;
+        if run.metrics.resources.as_ref().is_some_and(|sample| {
+            sample.warning.is_none()
+                && Utc::now()
+                    .signed_duration_since(sample.sampled_at)
+                    .num_seconds()
+                    < crate::watchdog::RESOURCE_TICK.as_secs() as i64
+        }) {
+            return Ok(true);
+        }
+        let mut breaches = 0;
+        loop {
+            let Some(warning) = self.record_resources(id).await?.warning else {
+                return Ok(true);
+            };
+            breaches += 1;
+            // Parallel agents share one breach: the thread hears it once.
+            if breaches == 3 && self.resource_notices().insert(id.into()) {
+                self.notify_root(
+                    &run,
+                    &format!("⏳ Thread Flow is waiting for resources before starting more agents: {warning}"),
+                )
+                .await;
+            }
+            tokio::select! {
+                () = cancel.cancelled() => return Ok(false),
+                () = tokio::time::sleep(if breaches < 3 { gap } else { tick }) => {}
+            }
+        }
     }
 
     pub(crate) async fn remove_checkout(&self, root: &Path, path: &Path) {
@@ -490,11 +574,20 @@ impl FlowsService {
             }
             let mut jobs = self.jobs.lock().await;
             let state = self.store.run(&id).await;
-            if state.is_ok_and(|run| run.status == RunStatus::Running) {
+            if state
+                .as_ref()
+                .is_ok_and(|run| run.status == RunStatus::Running)
+            {
                 signal = CancelSignal::new();
                 jobs.insert(id.clone(), signal.clone());
             } else {
                 jobs.remove(&id);
+                drop(jobs);
+                if let Ok(run) = state
+                    && let Some(note) = settled_notice(&run)
+                {
+                    self.notify_root(&run, &note).await;
+                }
                 break;
             }
         }
@@ -518,6 +611,18 @@ impl FlowsService {
         id: &str,
         req: ControlFlowReq,
     ) -> Result<FlowRunSnapshot> {
+        // As at start: two flows driving one thread would interleave turns.
+        // Resume, and a skip that revives a failed flow, both restart it.
+        let run = self.store.run(id).await?;
+        if (req.action == ControlAction::Resume
+            || (req.action == ControlAction::SkipStep && run.status == RunStatus::Failed))
+            && let Some(root) = run.root_session_id
+            && let Some(live) = self.store.live_run_on_root(&root, Some(id)).await?
+        {
+            return Err(Error::Conflict(format!(
+                "Thread Flow {live} is still active in this thread; finish or cancel it first"
+            )));
+        }
         // When resuming a failed flow, inspect recent manual replies OUTSIDE
         // the global integration/jobs locks so slow transcript replays never
         // block other flows. Re-verify the failed step inside the lock below.
@@ -578,12 +683,12 @@ impl FlowsService {
             None
         };
         // Order the durable transition and its cancellation against the loop
-        // that hands a stopped attempt to its replacement.
-        let integration = self.integration.lock().await;
+        // that hands a stopped attempt to its replacement. Integration needs
+        // no lock here: re-applying an integrated slice is a no-op.
         let jobs = self.jobs.lock().await;
         let (restart, was_failed_cancel) = self
             .store
-            .change(id, |snap, _| {
+            .change(id, |snap, out| {
                 let status = snap.run.status;
                 match req.action {
                     ControlAction::Pause
@@ -599,8 +704,35 @@ impl FlowsService {
                         if matches!(status, RunStatus::Paused | RunStatus::Failed) =>
                     {
                         let prior_finished_at = snap.run.finished_at;
-                        snap.run.error_message = None;
+                        let prior_error = snap.run.error_message.take();
                         snap.run.finished_at = None;
+                        // Lift legacy 600 s step budgets (now unlimited) —
+                        // including runs started under 0.7.9's 600 s default —
+                        // and any budget that just stopped this run.
+                        let budget_error = prior_error
+                            .as_deref()
+                            .is_some_and(|e| e.contains("active-time budget"));
+                        if budget_error
+                            || matches!(
+                                snap.run.config.default_step_budget_secs,
+                                0 | LEGACY_STEP_BUDGET_SECS
+                            )
+                        {
+                            for step in &mut snap.steps {
+                                if !matches!(step.status, StepStatus::Completed | StepStatus::Skipped)
+                                    && (step.budget_secs == LEGACY_STEP_BUDGET_SECS
+                                        || (budget_error && step.status == StepStatus::Failed))
+                                {
+                                    step.budget_secs = 0;
+                                }
+                            }
+                        }
+                        // A resumed task gets a fresh fix allowance.
+                        for task in &snap.tasks {
+                            if task.status == TaskStatus::NeedsFixes {
+                                checkpoint(out, &format!("fix-base:{}", task.id), task.fix_attempts);
+                            }
+                        }
                         if status == RunStatus::Failed {
                             let failed_idx = snap.steps.iter().position(|s| {
                                 s.status == StepStatus::Failed
@@ -663,22 +795,18 @@ impl FlowsService {
                                     // durable output is `output_summary`:
                                     // never drop findings on `security_scan`
                                     // or tasks on `Plan` steps.
-                                    let summary_only_step = match step_kind {
-                                        Some(StepKind::Scan) => {
-                                            step_key != "security_scan"
-                                                && report.findings.is_empty()
-                                        }
-                                        Some(StepKind::PlanReview | StepKind::Summary) => {
-                                            report.findings.is_empty()
-                                        }
-                                        _ => false,
-                                    };
+                                    let summary_only_step = step_kind.is_some_and(|kind| {
+                                        crate::engine::summary_only(kind, &step_key)
+                                    }) && report.findings.is_empty();
                                     if summary_only_step && !report.summary.trim().is_empty() {
                                         snap.steps[idx].status = StepStatus::Completed;
                                         snap.steps[idx].output_summary =
                                             Some(report.summary.clone());
                                         snap.steps[idx].finished_at = Some(Utc::now());
-                                        if step_kind == Some(StepKind::Summary) {
+                                        if matches!(
+                                            step_kind,
+                                            Some(StepKind::Summary | StepKind::FinalSummary)
+                                        ) {
                                             snap.run.summary_markdown =
                                                 Some(report.summary.clone());
                                             if snap.run.config.capture_before_after
@@ -704,11 +832,21 @@ impl FlowsService {
                                 step.active_secs = 0;
                             }
                         }
-                        snap.run.status = if blocking_questions(snap) {
-                            RunStatus::WaitingInput
+                        if blocking_questions(snap) {
+                            snap.run.status = RunStatus::WaitingInput;
+                            if let Some(step) = snap.steps.iter_mut().find(|step| {
+                                Some(&step.id) == snap.run.current_step_id.as_ref()
+                                    && !matches!(
+                                        step.status,
+                                        StepStatus::Completed | StepStatus::Skipped
+                                    )
+                            }) {
+                                step.status = StepStatus::WaitingInput;
+                                step.finished_at = None;
+                            }
                         } else {
-                            RunStatus::Running
-                        };
+                            snap.run.status = RunStatus::Running;
+                        }
                         Ok((false, false))
                     }
                     ControlAction::Cancel if !status.terminal() || status == RunStatus::Failed => {
@@ -745,9 +883,10 @@ impl FlowsService {
                         {
                             return Err(Error::Conflict("this step cannot be skipped".into()));
                         }
+                        // Skipping a later step of a failed run leaves it failed.
                         let current = snap.run.current_step_id.as_ref()
                             == Some(&snap.steps[index].id)
-                            || status == RunStatus::Failed;
+                            || snap.steps[index].status == StepStatus::Failed;
                         if current {
                             park(
                                 snap,
@@ -786,7 +925,6 @@ impl FlowsService {
             signal.cancel();
         }
         drop(jobs);
-        drop(integration);
         let status = self.store.run(id).await?.status;
         // For runs that were already Failed (no active job running inside the
         // worktrees), clean up immediately; cancelling a live run lets its
@@ -1008,10 +1146,24 @@ impl FlowsService {
         self.lock.status()
     }
 
+    /// The HTTP route: a bounded wait and a lease that expires.
     pub async fn acquire(
         &self,
         req: AcquireHeavyLockReq,
         cancel: &CancelSignal,
+    ) -> Result<HeavyLockLease> {
+        let wait = Duration::from_secs(req.timeout_secs.unwrap_or(600).clamp(1, 86_400));
+        self.admit_heavy(req, cancel, Some(wait)).await
+    }
+
+    /// `wait: None` is the engine's own heavy turn: it waits as long as the
+    /// run lives and holds a lease with no expiry until its agent settles
+    /// (`remove_agent`), so a long build is never cut off.
+    pub(crate) async fn admit_heavy(
+        &self,
+        req: AcquireHeavyLockReq,
+        cancel: &CancelSignal,
+        wait: Option<Duration>,
     ) -> Result<HeavyLockLease> {
         if req.command_label.trim().is_empty() || req.command_label.len() > 300 {
             return Err(Error::Invalid(
@@ -1019,7 +1171,6 @@ impl FlowsService {
             ));
         }
         let (run, agent) = (req.run_id.clone(), req.agent_id.clone());
-        let wait = Duration::from_secs(req.timeout_secs.unwrap_or(600).clamp(1, 86_400));
         let snap = self.store.snapshot(&run).await?;
         if snap.run.status != RunStatus::Running {
             return Err(Error::Conflict("the flow is not running".into()));
@@ -1031,7 +1182,13 @@ impl FlowsService {
                 a.id == agent && matches!(a.status, AgentStatus::Queued | AgentStatus::Running)
             })
             .ok_or_else(|| Error::NotFound("active flow agent".into()))?;
-        let lease_for = Duration::from_secs(a.budget_secs.saturating_add(30).min(86_430));
+        let lease_for = wait.map(|_| {
+            if a.budget_secs == 0 {
+                Duration::from_secs(3_600)
+            } else {
+                Duration::from_secs(a.budget_secs.saturating_add(30).min(86_430))
+            }
+        });
         let mut ticket = self.lock.enqueue(req)?;
         let step = snap.run.current_step_id;
         let base = a.lock_wait_secs;
@@ -1048,12 +1205,17 @@ impl FlowsService {
                 "the flow agent stopped before heavy lock admission".into(),
             ));
         }
-        let deadline = tokio::time::Instant::now() + wait;
+        let deadline = wait.map(|wait| tokio::time::Instant::now() + wait);
         let result = loop {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => break Err(Error::Conflict("heavy lock wait cancelled".into())),
-                () = tokio::time::sleep_until(deadline) => break Err(Error::Conflict("heavy lock wait timed out".into())),
+                () = async {
+                    match deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => break Err(Error::Conflict("heavy lock wait timed out".into())),
                 result = ticket.acquire(lease_for) => break result,
                 () = tokio::time::sleep(Duration::from_secs(1)) => {
                     if !admission.progress(ticket.wait_secs(), true).await? {
@@ -1101,6 +1263,7 @@ impl FlowsService {
                 let state = self.lock.status();
                 for agent in &mut snap.agents {
                     if agent.status == AgentStatus::WaitingLock
+                        && agent.finished_at.is_none()
                         && !state
                             .waiting
                             .iter()
@@ -1201,6 +1364,33 @@ impl LockAdmission<'_> {
         self.charged = waited;
         Ok(active)
     }
+}
+
+/// The root-thread note for a run that stopped driving, if any.
+fn settled_notice(run: &ThreadFlowRun) -> Option<String> {
+    let reason = run
+        .error_message
+        .as_deref()
+        .map(|reason| clip(reason, 1_500))
+        .filter(|reason| !reason.trim().is_empty());
+    Some(match run.status {
+        RunStatus::Completed => match run.summary_markdown.as_deref() {
+            Some(summary) if !summary.trim().is_empty() => {
+                format!("✓ Thread Flow completed.\n\n{}", clip(summary, 6_000))
+            }
+            _ => "✓ Thread Flow completed.".into(),
+        },
+        RunStatus::Failed => format!(
+            "✗ Thread Flow failed: {}\nResume it from the flow when ready.",
+            reason.unwrap_or("unknown error")
+        ),
+        RunStatus::Paused => match reason {
+            Some(reason) => format!("Thread Flow paused: {reason}"),
+            None => "Thread Flow paused.".into(),
+        },
+        RunStatus::Cancelled => "Thread Flow cancelled.".into(),
+        _ => return None,
+    })
 }
 
 pub(crate) fn ensure_open(snap: &FlowRunSnapshot) -> Result<()> {

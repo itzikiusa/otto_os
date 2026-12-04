@@ -397,6 +397,7 @@ async fn serve_holder(socket_path: &Path, spec: HolderSpawnSpec) -> Result<(), S
                             mpsc::channel::<HolderFrame>(HOLDER_OUT_QUEUE_DEPTH);
                         let hello = HolderFrame::Hello {
                             proto_version: PROTO_VERSION,
+                            stdin_ack: true,
                             holder_pid: std::process::id(),
                             child_pid,
                             checkpoint: checkpoint.clone(),
@@ -459,8 +460,22 @@ async fn serve_holder(socket_path: &Path, spec: HolderSpawnSpec) -> Result<(), S
                             DaemonFrame::Hello { .. } => {}
                             DaemonFrame::Stdin { line } => {
                                 if let Some(tx) = &stdin_tx {
-                                    let _ = tx.send(StdinCmd::Line(line));
+                                    let _ = tx.send(StdinCmd::Write(crate::process::StdinWrite::new(line, None)));
                                 }
+                            }
+                            DaemonFrame::StdinConfirmed { id, line } => {
+                                let (reply, receipt) = tokio::sync::oneshot::channel();
+                                if let Some(tx) = &stdin_tx {
+                                    let write = crate::process::StdinWrite::new(line, Some(reply));
+                                    let _ = tx.send(StdinCmd::Write(write));
+                                } else {
+                                    drop(reply);
+                                }
+                                let out = active_client.as_ref().expect("checked connection").out_tx.clone();
+                                tokio::spawn(async move {
+                                    let written = receipt.await.unwrap_or(false);
+                                    let _ = out.send(HolderFrame::StdinAck { id, written }).await;
+                                });
                             }
                             DaemonFrame::CloseStdin => {
                                 if let Some(tx) = stdin_tx.take() {

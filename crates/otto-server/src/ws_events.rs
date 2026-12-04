@@ -1,18 +1,10 @@
 //! `GET /ws/events` — event stream WebSocket (see docs/contracts/ws.md).
 //!
-//! Auth: the bearer token is read from the `Sec-WebSocket-Protocol` header
-//! (the browser sends `["otto-bearer", "<token>"]`; we validate the token and
-//! echo back the `otto-bearer` subprotocol). This keeps the token out of the
-//! request URL, which is logged everywhere. The legacy `?token=` query
-//! parameter is NOT accepted (S11-312). Validation happens BEFORE the upgrade (401
-//! otherwise). Session-scoped events are delivered only to the session's
-//! **owner**, a workspace **Admin** of the session's workspace, or root — and
-//! only after the workspace-Viewer membership gate passes (so a non-member
-//! never reaches the owner check). `Notice` events go to every authenticated
-//! client; `Notification` events are delivered per the notice's owner. A Ping
-//! frame is sent every 30 seconds.
+//! Validate the `["otto-bearer", "<token>"]` subprotocol before upgrade (S11-312).
+//! Session events require workspace Viewer plus owner, workspace Admin, or root.
+//! Notices are authenticated, notifications owner-scoped, and pings every 30 s.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -20,7 +12,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use otto_core::auth::AuthContext;
 #[cfg(test)]
 use otto_core::auth::RoleChecker;
@@ -34,8 +26,7 @@ use crate::error::ApiError;
 use crate::feature_guard::HasGrants;
 use crate::state::ServerCtx;
 
-/// Fixed first subprotocol the browser offers alongside the token; echoed back
-/// on a successful upgrade so the handshake completes.
+/// First browser subprotocol, echoed on a successful upgrade.
 pub(crate) const BEARER_SUBPROTOCOL: &str = "otto-bearer";
 
 const PING_INTERVAL: Duration = Duration::from_secs(30);
@@ -44,6 +35,76 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const CTRL_QUEUE_CAP: usize = 32;
 const EVENT_QUEUE_CAP: usize = 128;
 const WRITER_BATCH_MAX: usize = 16;
+
+enum QueueBoundary {
+    Subscribe(String),
+    Resync(u64),
+}
+
+enum WriterControl {
+    Frame(Message),
+    Replace(QueueBoundary, mpsc::Receiver<Message>),
+}
+
+impl WriterControl {
+    fn into_frame(
+        self,
+        events: &mut mpsc::Receiver<Message>,
+        pending: &mut Option<Self>,
+    ) -> Message {
+        match self {
+            Self::Frame(frame) => frame,
+            Self::Replace(boundary, fresh) => {
+                let text = match boundary {
+                    QueueBoundary::Subscribe(ack) => match events.try_recv() {
+                        Ok(old) => {
+                            *pending = Some(Self::Replace(QueueBoundary::Subscribe(ack), fresh));
+                            return old;
+                        }
+                        Err(_) => ack,
+                    },
+                    QueueBoundary::Resync(skipped) => {
+                        resync_frame(skipped.saturating_add(events.len() as u64))
+                    }
+                };
+                *events = fresh;
+                Message::Text(text.into())
+            }
+        }
+    }
+}
+
+fn replace_queue(
+    ctrl: &mpsc::Sender<WriterControl>,
+    events: &mut mpsc::Sender<Message>,
+    boundary: QueueBoundary,
+) -> bool {
+    let (tx, rx) = mpsc::channel(EVENT_QUEUE_CAP);
+    if ctrl.try_send(WriterControl::Replace(boundary, rx)).is_err() {
+        return false;
+    }
+    *events = tx;
+    true
+}
+
+fn schedule_resync(
+    fanout: &mut crate::ws_fanout::FanSubscription,
+    ctrl: &mpsc::Sender<WriterControl>,
+    events: &mut mpsc::Sender<Message>,
+    mut skipped: u64,
+) -> bool {
+    use crate::ws_fanout::FanItem;
+    // Drain the backlog while keeping the installed topic filter.
+    for _ in 0..512 {
+        let missed = match tokio::task::unconstrained(fanout.recv()).now_or_never() {
+            Some(Some(FanItem::Event(_))) => 1,
+            Some(Some(FanItem::Lagged(n))) => n,
+            _ => return replace_queue(ctrl, events, QueueBoundary::Resync(skipped)),
+        };
+        skipped = skipped.saturating_add(missed);
+    }
+    false
+}
 
 #[cfg(test)]
 async fn send_within<S>(sink: &mut S, frame: Message, budget: Duration) -> bool
@@ -56,54 +117,49 @@ where
     )
 }
 
-/// Dedicated bounded writer task: prioritizes control frames (Close, Ping,
-/// subscribe_ack, UI bridge, resync) over ordinary events and batches flushes
-/// so a slow peer never stalls the socket control loop.
 async fn run_writer<S>(
     mut sink: S,
-    mut ctrl_rx: mpsc::Receiver<Message>,
+    mut ctrl_rx: mpsc::Receiver<WriterControl>,
     mut ev_rx: mpsc::Receiver<Message>,
 ) where
     S: futures_util::Sink<Message> + Unpin,
 {
     let mut pacer = crate::ws_fanout::Pacer::new();
+    let mut pending: Option<WriterControl> = None;
     loop {
-        let first = tokio::select! {
-            biased;
-            msg = ctrl_rx.recv() => match msg {
-                Some(m) => m,
-                None => break,
-            },
-            msg = ev_rx.recv() => match msg {
-                Some(m) => m,
-                None => break,
+        let first = match pending.take() {
+            Some(m) => m.into_frame(&mut ev_rx, &mut pending),
+            None => tokio::select! {
+                biased;
+                msg = ctrl_rx.recv() => match msg {
+                    Some(m) => m.into_frame(&mut ev_rx, &mut pending),
+                    None => break,
+                },
+                Some(m) = ev_rx.recv() => m,
             },
         };
-        let is_close = matches!(first, Message::Close(_));
+        let mut closing = matches!(first, Message::Close(_));
         let mut batch_bytes = frame_len(&first);
         let flush_ok = tokio::time::timeout(SEND_TIMEOUT, async {
             sink.feed(first).await.map_err(|_| ())?;
-            if !is_close {
-                let mut count = 1usize;
-                while count < WRITER_BATCH_MAX {
-                    let next = match ctrl_rx.try_recv() {
-                        Ok(m) => Some(m),
-                        Err(_) => ev_rx.try_recv().ok(),
-                    };
-                    let Some(m) = next else { break };
-                    let closing = matches!(m, Message::Close(_));
-                    batch_bytes = batch_bytes.saturating_add(frame_len(&m));
-                    sink.feed(m).await.map_err(|_| ())?;
-                    count += 1;
-                    if closing {
-                        break;
-                    }
+            for _ in 1..WRITER_BATCH_MAX {
+                if closing {
+                    break;
                 }
+                let next = pending
+                    .take()
+                    .or_else(|| ctrl_rx.try_recv().ok())
+                    .map(|m| m.into_frame(&mut ev_rx, &mut pending))
+                    .or_else(|| ev_rx.try_recv().ok());
+                let Some(m) = next else { break };
+                closing = matches!(m, Message::Close(_));
+                batch_bytes += frame_len(&m);
+                sink.feed(m).await.map_err(|_| ())?;
             }
             sink.flush().await.map_err(|_| ())
         })
         .await;
-        if !matches!(flush_ok, Ok(Ok(()))) || is_close {
+        if !matches!(flush_ok, Ok(Ok(()))) || closing {
             break;
         }
         pacer.sent(batch_bytes).await;
@@ -118,8 +174,6 @@ fn frame_len(msg: &Message) -> usize {
     }
 }
 
-/// Whether a socket whose last client frame arrived `since_inbound` ago is
-/// past [`INBOUND_DEADLINE`] (checked on each ping tick).
 fn inbound_expired(since_inbound: Duration) -> bool {
     since_inbound > INBOUND_DEADLINE
 }
@@ -129,75 +183,52 @@ pub async fn events_ws(
     headers: HeaderMap,
     State(ctx): State<ServerCtx>,
 ) -> Response {
-    // The bearer travels ONLY in the `otto-bearer` subprotocol. The legacy
-    // `?token=` query fallback is gone (S11-312): a URL lands in proxy/tunnel
-    // access logs, and every Otto client uses the subprotocol.
     let Some(token) = token_from_subprotocol(&headers) else {
         return ApiError(Error::Unauthorized).into_response();
     };
-    // Capture before authentication: logout can finish after the lookup but
-    // before the upgrade task starts. Capturing inside that task would adopt
-    // the revoke as its baseline and delay rejection until the 60 s recheck.
     let authenticated_generation = otto_rbac::tokens::revocation_generation();
-    match ctx.authenticator.authenticate(&token).await {
-        Ok(auth) => {
-            // Scoped (share-link) tokens get ZERO event-stream access: `/ws/events`
-            // is workspace-scoped and would leak every sibling session's status,
-            // trail, and tasks. A share token only ever sees its one session's live
-            // terminal via `/ws/term`. Refuse the upgrade with 403 (deny-by-default).
-            if scope_denied(&auth) {
-                return ApiError(Error::Forbidden(
-                    "share-scoped tokens cannot subscribe to the event stream".into(),
-                ))
-                .into_response();
-            }
-            // Agent-credential rules for root routes (MCP-restricted tokens
-            // never subscribe; an agent session's token only receives).
-            if let Err(e) = crate::feature_guard::root_route_gate(
-                crate::feature_guard::RootRoute::Events,
-                &auth,
-                Some(&ctx.pool),
-            )
-            .await
-            {
-                return ApiError(e).into_response();
-            }
-            // Only a person's own credential may act as an Otto window for
-            // agent UI control (`hello`); an agent session's token — which
-            // can open this socket too — only ever receives events.
-            let ui_capable = crate::ui_bridge::is_human(&auth);
-            // Authorize against the effective user (== real for a normal token).
-            let user = auth.effective_user;
-            // Client frames are small JSON (hello / presence): cap them.
-            let ws = ws
-                .max_message_size(crate::ui_bridge::MAX_CLIENT_FRAME)
-                .max_frame_size(crate::ui_bridge::MAX_CLIENT_FRAME);
-            // Echo `otto-bearer` so the browser completes the handshake.
-            ws.protocols([BEARER_SUBPROTOCOL])
-                .on_upgrade(move |socket| {
-                    handle_events(
-                        socket,
-                        ctx,
-                        user,
-                        ui_capable,
-                        token,
-                        authenticated_generation,
-                    )
-                })
-        }
-        Err(_) => ApiError(Error::Unauthorized).into_response(),
+    let Ok(auth) = ctx.authenticator.authenticate(&token).await else {
+        return ApiError(Error::Unauthorized).into_response();
+    };
+    if scope_denied(&auth) {
+        return ApiError(Error::Forbidden(
+            "share-scoped tokens cannot subscribe to the event stream".into(),
+        ))
+        .into_response();
     }
+    if let Err(e) = crate::feature_guard::root_route_gate(
+        crate::feature_guard::RootRoute::Events,
+        &auth,
+        Some(&ctx.pool),
+    )
+    .await
+    {
+        return ApiError(e).into_response();
+    }
+    let ui_capable = crate::ui_bridge::is_human(&auth);
+    let user = auth.effective_user;
+    let max_frame = crate::ui_bridge::MAX_CLIENT_FRAME;
+    ws.max_message_size(max_frame)
+        .max_frame_size(max_frame)
+        .protocols([BEARER_SUBPROTOCOL])
+        .on_upgrade(move |socket| {
+            handle_events(
+                socket,
+                ctx,
+                user,
+                ui_capable,
+                token,
+                authenticated_generation,
+            )
+        })
 }
 
-/// Extract the bearer token from a `Sec-WebSocket-Protocol: otto-bearer, <token>`
-/// request header. Returns `None` when the header is absent or not in that form.
+/// Extract the bearer token from `Sec-WebSocket-Protocol: otto-bearer, <token>`.
 pub(crate) fn token_from_subprotocol(headers: &HeaderMap) -> Option<String> {
     let raw = headers
         .get(axum::http::header::SEC_WEBSOCKET_PROTOCOL)?
         .to_str()
         .ok()?;
-    // The header is a comma-separated list; the browser sends the fixed marker
-    // first and the token second.
     let mut parts = raw.split(',').map(str::trim);
     if parts.next()? != BEARER_SUBPROTOCOL {
         return None;
@@ -206,32 +237,22 @@ pub(crate) fn token_from_subprotocol(headers: &HeaderMap) -> Option<String> {
     (!token.is_empty()).then(|| token.to_string())
 }
 
-/// True iff this authenticated context must be denied `/ws/events` outright: a
-/// scoped (`kind='share'`) token is pinned to a single session's terminal and is
-/// never allowed onto the workspace-wide event stream. Pure (no I/O) so the
-/// pre-upgrade denial is exercised directly by the unit test below — building a
-/// full `ServerCtx` to drive `events_ws` end-to-end is infeasible in tests.
+/// Scoped (`kind='share'`) tokens are never allowed on `/ws/events`.
 fn scope_denied(auth: &AuthContext) -> bool {
     auth.is_scoped()
 }
 
-/// How often an open `/ws/events` socket re-validates its credential (S8-03).
-/// A revocation (`otto_rbac::tokens::signal_revocation`) re-checks within a
-/// [`REVOCATION_POLL`] beat;
-/// this cadence catches the rest — user disable, an impersonation token's TTL.
+/// Periodic credential check for user disable and token expiry (S8-03).
 const EVENTS_REAUTH_INTERVAL: Duration = Duration::from_secs(60);
 
-/// How often an events socket looks at the revocation generation.
 const REVOCATION_POLL: Duration = Duration::from_secs(1);
 
 /// WebSocket close code sent when the socket's credential stopped verifying
 /// (docs/contracts/ws.md): the client must not silently reconnect with it.
 pub(crate) const CLOSE_AUTH_REVOKED: u16 = 4401;
 
-/// Whether the token that opened this socket still verifies AS THE SAME user.
-/// A transient store error keeps the socket (retry next tick): only a definite
-/// verdict — revoked, expired, disabled, or now another identity — closes it.
-/// `None` leaves the pending generation / periodic deadline unacknowledged.
+/// Revalidate the token and its user. A transient store error leaves the
+/// generation or deadline unacknowledged so the socket retries next tick.
 async fn still_authorized(ctx: &ServerCtx, token: &str, user: &User) -> Option<bool> {
     match ctx.authenticator.authenticate(token).await {
         Ok(auth) => Some(auth.effective_user.id == user.id && !scope_denied(&auth)),
@@ -286,16 +307,12 @@ async fn handle_events(
 ) {
     let mut events =
         crate::ws_fanout::subscribe_filtered(&ctx.events, user.id.clone(), user.is_root);
-    let (ui_conn, mut ui_frames) = if ui_capable {
-        let (id, rx) = ctx.ui_bridge.register(&user.id);
-        (Some(id), Some(rx))
-    } else {
-        (None, None)
-    };
+    let mut ui = ui_capable.then(|| ctx.ui_bridge.register(&user.id));
     let (sink, mut stream) = socket.split();
-    let (ctrl_tx, ctrl_rx) = mpsc::channel::<Message>(CTRL_QUEUE_CAP);
-    let (ev_tx, ev_rx) = mpsc::channel::<Message>(EVENT_QUEUE_CAP);
+    let (ctrl_tx, ctrl_rx) = mpsc::channel(CTRL_QUEUE_CAP);
+    let (mut ev_tx, ev_rx) = mpsc::channel(EVENT_QUEUE_CAP);
     let writer = tokio::spawn(run_writer(sink, ctrl_rx, ev_rx));
+    let mut topics: Option<HashSet<String>> = None;
     let mut ping = tokio::time::interval(PING_INTERVAL);
     ping.tick().await;
     let mut last_inbound = std::time::Instant::now();
@@ -314,27 +331,31 @@ async fn handle_events(
                 seen_generation = generation;
                 retry_reauth = false;
                 if !authorized {
-                    let _ = ctrl_tx.try_send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                        code: CLOSE_AUTH_REVOKED,
-                        reason: "credential revoked".into(),
-                    })));
+                    let _ = ctrl_tx.try_send(WriterControl::Frame(Message::Close(Some(
+                        axum::extract::ws::CloseFrame {
+                            code: CLOSE_AUTH_REVOKED,
+                            reason: "credential revoked".into(),
+                        },
+                    ))));
                     break;
                 }
             }
         }
-        tokio::select! {
+        let skipped = tokio::select! {
             changed = rev_rx.changed() => {
                 if changed.is_ok() && *rev_rx.borrow_and_update() != seen_generation {
                     retry_reauth = true;
                 }
+                0
             }
-            _ = reauth.tick() => {
-                retry_reauth = true;
-            }
-            _ = tokio::time::sleep(REVOCATION_POLL), if retry_reauth => {}
+            _ = reauth.tick() => { retry_reauth = true; 0 }
+            _ = tokio::time::sleep(REVOCATION_POLL), if retry_reauth => 0,
             event = events.recv() => match event {
                 Some(crate::ws_fanout::FanItem::Event(frame)) => {
                     let event = &frame.event;
+                    if topics.as_ref().is_some_and(|t| !t.contains(event.type_name())) {
+                        continue;
+                    }
                     caches.expire(std::time::Instant::now());
                     let ok = allowed(&ctx, &user, event, &mut caches).await;
                     caches.forget(event);
@@ -343,21 +364,12 @@ async fn handle_events(
                     }
                     let Some(text) = frame.text() else { continue };
                     match ev_tx.try_send(Message::Text(text)) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            if ctrl_tx.try_send(Message::Text(resync_frame(1).into())).is_err() {
-                                break;
-                            }
-                        }
+                        Ok(()) => continue,
                         Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        Err(mpsc::error::TrySendError::Full(_)) => 1,
                     }
                 }
-                Some(crate::ws_fanout::FanItem::Lagged(skipped)) => {
-                    tracing::warn!("events ws lagged, skipped {skipped} events — sent resync");
-                    if ctrl_tx.try_send(Message::Text(resync_frame(skipped).into())).is_err() {
-                        break;
-                    }
-                }
+                Some(crate::ws_fanout::FanItem::Lagged(skipped)) => skipped,
                 None => break,
             },
             _ = ping.tick() => {
@@ -365,63 +377,55 @@ async fn handle_events(
                     tracing::debug!("events ws: no client frame within the liveness deadline — closing");
                     break;
                 }
-                if ctrl_tx.try_send(Message::Ping(Bytes::new())).is_err() {
+                if ctrl_tx.try_send(WriterControl::Frame(Message::Ping(Bytes::new()))).is_err() {
                     break;
                 }
+                0
             }
-            frame = async {
-                match ui_frames.as_mut() {
-                    Some(rx) => rx.recv().await,
-                    None => std::future::pending().await,
+            frame = async { ui.as_mut()?.1.recv().await }, if ui.is_some() => {
+                let Some(text) = frame else { break };
+                if ctrl_tx.try_send(WriterControl::Frame(Message::Text(text.into()))).is_err() {
+                    break;
                 }
-            } => match frame {
-                Some(text) => {
-                    if ctrl_tx.try_send(Message::Text(text.into())).is_err() {
-                        break;
-                    }
-                }
-                None => break,
+                0
             },
             incoming = stream.next() => match incoming {
                 Some(Ok(Message::Text(text))) => {
                     last_inbound = std::time::Instant::now();
                     if let Some(filter) = parse_subscribe(text.as_str()) {
                         let ack = subscribe_ack(filter.as_ref());
-                        events.set_topics(filter);
-                        if ctrl_tx.try_send(Message::Text(ack.into())).is_err() {
+                        topics = filter;
+                        events.set_topics(topics.clone());
+                        if !replace_queue(&ctrl_tx, &mut ev_tx, QueueBoundary::Subscribe(ack)) {
                             break;
                         }
                         continue;
                     }
-                    if let Some(conn) = &ui_conn {
+                    if let Some((conn, _)) = &ui {
                         ctx.ui_bridge.on_client_frame(conn, text.as_str());
                     }
-                }
-                Some(Ok(_)) => {
-                    last_inbound = std::time::Instant::now();
                     continue;
                 }
+                Some(Ok(_)) => { last_inbound = std::time::Instant::now(); 0 }
                 _ => break,
             },
+        };
+        if skipped > 0 && !schedule_resync(&mut events, &ctrl_tx, &mut ev_tx, skipped) {
+            break;
         }
     }
     drop(ev_tx);
     drop(ctrl_tx);
     let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
-    if let Some(conn) = &ui_conn {
+    if let Some((conn, _)) = &ui {
         ctx.ui_bridge.unregister(conn);
     }
 }
 
-/// Most topics one `subscribe` frame may name, and the longest topic accepted.
 const MAX_TOPICS: usize = 64;
 const MAX_TOPIC_LEN: usize = 64;
 
-/// Parse a client `{"type":"subscribe","topics":[…]}` frame. `None` = not a
-/// (valid) subscribe frame; `Some(None)` = clear the filter (an empty list);
-/// `Some(Some(set))` = deliver only these event types. Over-long lists or
-/// topics are rejected whole (the frame is then ignored).
-fn parse_subscribe(text: &str) -> Option<Option<std::collections::HashSet<String>>> {
+fn parse_subscribe(text: &str) -> Option<Option<HashSet<String>>> {
     #[derive(Deserialize)]
     struct Subscribe {
         #[serde(rename = "type")]
@@ -440,9 +444,7 @@ fn parse_subscribe(text: &str) -> Option<Option<std::collections::HashSet<String
     Some((!f.topics.is_empty()).then(|| f.topics.into_iter().collect()))
 }
 
-/// `subscribe_ack`: the active filter (sorted; `null` = everything) and the
-/// daemon's boot id (a changed id means the daemon restarted).
-fn subscribe_ack(filter: Option<&std::collections::HashSet<String>>) -> String {
+fn subscribe_ack(filter: Option<&HashSet<String>>) -> String {
     let topics = filter.map(|t| {
         let mut v: Vec<&String> = t.iter().collect();
         v.sort();
@@ -456,33 +458,20 @@ fn subscribe_ack(filter: Option<&std::collections::HashSet<String>>) -> String {
     .to_string()
 }
 
-/// Per-connection `resync` frame sent when the broadcast receiver lagged and
-/// `skipped` events were dropped for this socket.
 fn resync_frame(skipped: u64) -> String {
     serde_json::json!({ "type": "resync", "skipped": skipped }).to_string()
 }
 
 /// How a single event is scoped on the wire.
 enum Scope<'a> {
-    /// Every authenticated client receives it (free-form `Notice` toasts).
     Everyone,
-    /// Per-user: a global notice (`None`) → everyone; an owned notice → that
-    /// user (root sees all), mirroring the REST `NoticeAccess` policy.
     User(&'a Option<Id>),
-    /// Workspace-scoped, delivered to any member with viewer+ on `workspace_id`
     Workspace(&'a Id),
-    /// Session-family event: viewer membership on `workspace_id` is required AND
-    /// the recipient must be the session's `owner`, a workspace Admin, or root.
-    /// `owner` is `SessionCreated`'s `session.created_by` when known up front;
-    /// `None` means it must be resolved from `session_id` (with the per-conn
-    /// cache) inside `allowed`.
     Session {
         workspace_id: &'a Id,
         session_id: &'a Id,
         owner: Option<&'a Id>,
     },
-    /// Strictly one user's: delivered ONLY to that user's connections — not to
-    /// workspace members and not to root (the Otto Assistant is personal).
     Owner(&'a Id),
 }
 
@@ -973,6 +962,96 @@ mod tests {
     fn resync_frame_shape() {
         let v: serde_json::Value = serde_json::from_str(&resync_frame(42)).unwrap();
         assert_eq!(v, serde_json::json!({"type": "resync", "skipped": 42}));
+    }
+
+    #[tokio::test]
+    async fn resync_discards_queued_frames_and_precedes_fresh_events() {
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(CTRL_QUEUE_CAP);
+        let (mut ev_tx, ev_rx) = mpsc::channel(EVENT_QUEUE_CAP);
+        for _ in 0..EVENT_QUEUE_CAP {
+            ev_tx.try_send(Message::Text("stale".into())).unwrap();
+        }
+        assert!(replace_queue(
+            &ctrl_tx,
+            &mut ev_tx,
+            QueueBoundary::Resync(1)
+        ));
+        ev_tx.try_send(Message::Text("fresh".into())).unwrap();
+
+        let (sent_tx, mut sent_rx) = mpsc::unbounded_channel();
+        let sink = Box::pin(futures_util::sink::unfold(
+            sent_tx,
+            |tx, frame| async move {
+                tx.send(frame).map_err(|_| ())?;
+                Ok::<_, ()>(tx)
+            },
+        ));
+        let writer = tokio::spawn(run_writer(sink, ctrl_rx, ev_rx));
+        let resync = resync_frame(1 + EVENT_QUEUE_CAP as u64);
+        for expected in [resync, "fresh".into()] {
+            let received = tokio::time::timeout(Duration::from_secs(2), sent_rx.recv())
+                .await
+                .unwrap();
+            assert_eq!(received, Some(Message::Text(expected.into())));
+        }
+        drop(ctrl_tx);
+        drop(ev_tx);
+        writer.await.unwrap();
+        assert!(sent_rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn subscribe_ack_follows_preceding_events_even_after_a_resync() {
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(CTRL_QUEUE_CAP);
+        let (mut ev_tx, ev_rx) = mpsc::channel(EVENT_QUEUE_CAP);
+        let (bus, _) = tokio::sync::broadcast::channel(8);
+        let mut fanout = crate::ws_fanout::subscribe_filtered(&bus, "user".into(), false);
+        let topics = HashSet::from(["notice".to_string()]);
+        fanout.set_topics(Some(topics.clone()));
+
+        ev_tx.try_send(Message::Text("stale".into())).unwrap();
+        assert!(schedule_resync(&mut fanout, &ctrl_tx, &mut ev_tx, 1));
+        let _ = bus.send(Event::NotificationsChanged {
+            user_id: "user".into(),
+        });
+        let _ = bus.send(Event::Notice {
+            level: "info".into(),
+            title: "filtered".into(),
+            body: String::new(),
+        });
+        let received = tokio::time::timeout(Duration::from_secs(2), fanout.recv())
+            .await
+            .unwrap();
+        assert!(matches!(received, Some(crate::ws_fanout::FanItem::Event(f))
+            if matches!(f.event, Event::Notice { .. })));
+
+        ev_tx.try_send(Message::Text("before".into())).unwrap();
+        let ack = subscribe_ack(Some(&topics));
+        assert!(replace_queue(
+            &ctrl_tx,
+            &mut ev_tx,
+            QueueBoundary::Subscribe(ack.clone())
+        ));
+        ev_tx.try_send(Message::Text("after".into())).unwrap();
+        let (sent_tx, mut sent_rx) = mpsc::unbounded_channel();
+        let sink = Box::pin(futures_util::sink::unfold(
+            sent_tx,
+            |tx, frame| async move {
+                tx.send(frame).map_err(|_| ())?;
+                Ok::<_, ()>(tx)
+            },
+        ));
+        let writer = tokio::spawn(run_writer(sink, ctrl_rx, ev_rx));
+        for expected in [resync_frame(2), "before".into(), ack, "after".into()] {
+            let received = tokio::time::timeout(Duration::from_secs(2), sent_rx.recv())
+                .await
+                .unwrap();
+            assert_eq!(received, Some(Message::Text(expected.into())));
+        }
+        drop(ctrl_tx);
+        drop(ev_tx);
+        writer.await.unwrap();
+        assert!(sent_rx.recv().await.is_none());
     }
 
     fn user(id: &str, is_root: bool) -> User {

@@ -342,6 +342,8 @@ pub(crate) async fn confined_checkout(root: &std::path::Path, cwd: &str) -> Resu
     if !cwd.is_dir() {
         return Err(Error::Invalid("flow directory must be a directory".into()));
     }
+    // The Git root may sit above the workspace (a monorepo opened at a
+    // package): the flow's ownership is confined to its own folder anyway.
     if !cwd.starts_with(root)
         || cwd.strip_prefix(root).is_ok_and(|relative| {
             relative.components().any(|part| {
@@ -350,9 +352,6 @@ pub(crate) async fn confined_checkout(root: &std::path::Path, cwd: &str) -> Resu
                     .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
             })
         })
-        || crate::token_opt::git_root(&cwd)
-            .await?
-            .is_some_and(|git| !std::path::Path::new(&git).starts_with(root))
     {
         return Err(Error::Forbidden(
             "flow checkout must be within the workspace".into(),
@@ -571,4 +570,34 @@ async fn heavy_status(
     status.waiting.retain(|waiter| allowed(&waiter.run_id));
     status.queue_depth = status.waiting.len();
     Ok(Json(status))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::confined_checkout;
+
+    #[tokio::test]
+    async fn a_workspace_inside_a_monorepo_is_a_valid_flow_checkout() {
+        let repo = tempfile::tempdir().unwrap();
+        let repo_path = std::fs::canonicalize(repo.path()).unwrap();
+        std::fs::create_dir_all(repo_path.join(".git")).unwrap();
+        let package = repo_path.join("packages/app");
+        std::fs::create_dir_all(package.join("src")).unwrap();
+        let cwd = package.join("src");
+        let confined = confined_checkout(&package, cwd.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(confined, cwd.to_str().unwrap());
+        // Outside the workspace and inside `.git` stay forbidden.
+        assert!(
+            confined_checkout(&package, repo_path.to_str().unwrap())
+                .await
+                .is_err()
+        );
+        assert!(
+            confined_checkout(&repo_path, repo_path.join(".git").to_str().unwrap())
+                .await
+                .is_err()
+        );
+    }
 }

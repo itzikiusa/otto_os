@@ -1,9 +1,11 @@
 <script lang="ts">
   // Flow Monitor › Questions: open clarifications first, each answerable inline
-  // (an option, or your own words) or dismissable; answered ones show who
-  // answered — the AI conductor when the flow delegates questions.
+  // (an option, or your own words — Enter sends, Shift+Enter is a new line) or
+  // dismissable; answered ones show who answered — the AI conductor when the
+  // flow delegates questions. A half-typed answer is kept per run + question.
   import type { FlowRunSnapshot, ThreadFlowQuestion } from '../../../lib/api/types';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
+  import { auth } from '../../../lib/stores/auth.svelte';
   import { toastError } from '../../../lib/toastError';
   import FlowBadge from './FlowBadge.svelte';
   import { questionMeta } from './flowModel';
@@ -12,21 +14,37 @@
   let { snap }: { snap: FlowRunSnapshot } = $props();
   const open = $derived(snap.questions.filter((q) => q.status === 'open'));
   const closed = $derived(snap.questions.filter((q) => q.status !== 'open'));
-  let text = $state<Record<string, string>>({});
+  const BLOCKING = { label: 'Blocking', tone: 'danger' } as const;
   let busy = $state<string | null>(null);
+  const draft = (q: ThreadFlowQuestion): string => threadFlows.answerDraft(snap.run.id, q.id);
 
   async function send(q: ThreadFlowQuestion, answer: string, dismiss = false): Promise<void> {
     if (busy || (!dismiss && !answer.trim())) return;
     busy = q.id;
     try {
       await threadFlows.answer(snap.run.id, q.id, answer.trim(), dismiss);
-      text = { ...text, [q.id]: '' };
+      threadFlows.setAnswerDraft(snap.run.id, q.id, '');
     } catch (e) {
       toastError('Couldn’t send the answer', e);
     } finally {
       busy = null;
     }
   }
+
+  /** Grow with the answer, up to a cap (then it scrolls); also on mount (`use:`), so a kept draft shows whole. */
+  function grow(el: HTMLTextAreaElement): void {
+    el.style.blockSize = 'auto';
+    el.style.blockSize = `${Math.min(el.scrollHeight + 2, 160)}px`;
+  }
+
+  function onKey(e: KeyboardEvent, q: ThreadFlowQuestion): void {
+    if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
+    e.preventDefault();
+    void send(q, draft(q));
+  }
+
+  const who = (q: ThreadFlowQuestion): string =>
+    q.status === 'answered_ai' ? 'AI conductor' : !q.answered_by || q.answered_by === auth.me?.id ? 'You' : q.answered_by;
 </script>
 
 {#if snap.questions.length === 0}
@@ -37,24 +55,37 @@
       <li class="fqv-card" class:open={q.status === 'open'} data-testid="flow-question-{q.id}">
         <div class="fqv-top">
           <strong class="fqv-q" dir="auto">{q.question}</strong>
+          {#if q.blocking && q.status === 'open'}<FlowBadge meta={BLOCKING} testid="flow-question-blocking-{q.id}" />{/if}
           <FlowBadge meta={questionMeta(q.status)} />
         </div>
+        {#if q.step_key}<span class="fqv-step">Step · {q.step_key.replace(/_/g, ' ')}</span>{/if}
         {#if q.context}<p class="fqv-ctx" dir="auto">{q.context}</p>{/if}
         {#if q.status === 'open'}
           {#if q.options.length > 0}
             <div class="fqv-opts">
-              {#each q.options as o (o)}
-                <button type="button" class="btn small" disabled={busy === q.id} onclick={() => void send(q, o)}>{o}</button>
+              {#each q.options as o, i (`${i}:${o}`)}
+                <button type="button" class="btn small" disabled={busy !== null} onclick={() => void send(q, o)}>{o}</button>
               {/each}
             </div>
           {/if}
-          <form class="fqv-form" onsubmit={(e) => { e.preventDefault(); void send(q, text[q.id] ?? ''); }}>
-            <input class="input fqv-input" dir="auto" placeholder="Your answer" aria-label="Answer: {q.question}" value={text[q.id] ?? ''} oninput={(e) => (text = { ...text, [q.id]: e.currentTarget.value })} data-testid="flow-question-input-{q.id}" />
-            <button type="submit" class="btn small primary" disabled={busy === q.id || !(text[q.id] ?? '').trim()} data-testid="flow-question-send-{q.id}">Answer</button>
-            {#if !q.blocking}<button type="button" class="btn small ghost" disabled={busy === q.id} onclick={() => void send(q, '', true)}>Dismiss</button>{/if}
+          <form class="fqv-form" onsubmit={(e) => { e.preventDefault(); void send(q, draft(q)); }}>
+            <textarea
+              class="input fqv-input"
+              rows="1"
+              dir="auto"
+              placeholder="Your answer"
+              aria-label="Answer: {q.question}"
+              value={draft(q)}
+              use:grow
+              oninput={(e) => { threadFlows.setAnswerDraft(snap.run.id, q.id, e.currentTarget.value); grow(e.currentTarget); }}
+              onkeydown={(e) => onKey(e, q)}
+              data-testid="flow-question-input-{q.id}"
+            ></textarea>
+            <button type="submit" class="btn small primary" disabled={busy !== null || !draft(q).trim()} data-testid="flow-question-send-{q.id}">{busy === q.id ? 'Sending…' : 'Answer'}</button>
+            {#if !q.blocking}<button type="button" class="btn small ghost" disabled={busy !== null} onclick={() => void send(q, '', true)}>Dismiss</button>{/if}
           </form>
         {:else if q.answer}
-          <p class="fqv-answer" dir="auto"><span class="fqv-by">{q.status === 'answered_ai' ? 'AI conductor' : (q.answered_by ?? 'You')}:</span> {q.answer}</p>
+          <p class="fqv-answer" dir="auto"><span class="fqv-by">{who(q)}:</span> {q.answer}</p>
         {/if}
       </li>
     {/each}
@@ -94,6 +125,10 @@
     font-weight: 500;
     overflow-wrap: anywhere;
   }
+  .fqv-step {
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
   .fqv-ctx,
   .fqv-answer {
     margin: 0;
@@ -113,6 +148,7 @@
   .fqv-form {
     display: flex;
     flex-wrap: wrap;
+    align-items: flex-end;
     gap: 6px;
   }
   .fqv-opts :global(.btn) {
@@ -124,6 +160,8 @@
   }
   .fqv-input {
     flex: 1 1 160px;
+    min-block-size: 28px;
+    resize: none;
   }
   @media (max-width: 1024px) {
     .fqv-input {
