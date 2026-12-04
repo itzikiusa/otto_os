@@ -114,6 +114,19 @@ async function setupMobileFlows(page: Page): Promise<Fixture> {
       created_at: TS,
       updated_at: TS,
     },
+    ...Array.from({ length: 8 }, (_, idx) => ({
+      id: `extra-preset-${idx + 1}`,
+      workspace_id: null,
+      name: `Preset ${idx + 1}`,
+      description: 'Built-in preset',
+      category: 'feature',
+      icon: 'split',
+      shortcut: `/p${idx + 1}`,
+      builtin: true,
+      config: { ...flowConfig(), capture_before_after: false },
+      created_at: TS,
+      updated_at: TS,
+    })),
   ];
 
   const sessions = () => [
@@ -408,4 +421,94 @@ test('phone: active & failed Flow thread keeps composer visible (incl. keyboard 
       await expect(mon.locator('.fqv-answer')).toContainText('Production only');
     }
   }
+});
+
+test('phone: tapping + from Threads with an open thread lets user tap Run a flow and composer (nt-back never intercepts)', async ({ page }, info) => {
+  test.skip(!PHONES.test(info.project.name), 'phones only');
+  await setupMobileFlows(page);
+  // Open an existing thread first so threads.paneIds is non-empty and
+  // NewThreadStage renders its `.nt-back` ("Back to thread") button.
+  await page.goto('/#/threads/plain-thread-1');
+  await expect(page.getByTestId('runtime-thread-plain-thread-1')).toBeVisible({ timeout: 20_000 });
+
+  // Return to the Threads list and tap + ("New thread")
+  await showThreadList(page);
+  await page.getByTestId('threads-new-btn').tap();
+  const stage = page.getByTestId('new-thread-stage');
+  await expect(stage).toBeVisible({ timeout: 20_000 });
+  await expect(stage.getByTestId('new-thread-back')).toBeVisible();
+
+  // Verify `.nt-back`'s touch hit area stays strictly on itself and NEVER covers
+  // the composer, Run a flow button, or Manage presets button.
+  const composer = stage.getByTestId('new-thread-input');
+  const flowPicker = stage.getByTestId('flow-picker');
+  const managePresets = stage.getByTestId('flow-presets-all');
+  await expect(flowPicker).toBeVisible();
+  expect(await onTop(page, composer), 'composer must not be intercepted by nt-back').toBe(true);
+  expect(await onTop(page, flowPicker), 'Run a flow button must not be intercepted by nt-back').toBe(true);
+  expect(await onTop(page, managePresets), 'Manage presets button must not be intercepted by nt-back').toBe(true);
+  await shot(page, 'new-thread-from-open-thread');
+
+  // Real touch tap on Run a flow -> pick preset from 10-item filterable menu -> Launch
+  await flowPicker.tap();
+  const menu = page.locator('.ctx-menu');
+  await expect(menu).toBeVisible();
+  await menu.getByRole('menuitem', { name: /Performance Optimization/ }).tap();
+  await expect(stage.getByTestId('flow-quick-config')).toBeVisible();
+  await expect(stage, 'picking a flow must stay on NewThreadStage, never jump back to Threads').toBeVisible();
+
+  await composer.fill('Profile slow endpoints');
+  await stage.getByTestId('flow-launch').tap();
+  await expect(page.getByTestId('runtime-thread-flow-perf-root')).toBeVisible({ timeout: 20_000 });
+});
+
+test('phone: tapping + on a history-only Threads list opens New Thread stage repeatedly', async ({ page }, info) => {
+  test.skip(!PHONES.test(info.project.name), 'phones only');
+  const { ctx, base } = await apiCtx();
+  const workspaceId = await seedWorkspace(ctx, base);
+  await ctx.dispose();
+
+  const json = (r: Route, body: unknown, status = 200) =>
+    r.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+  const closedSession = {
+    id: 'closed-hist-1',
+    workspace_id: workspaceId,
+    provider: 'claude',
+    title: 'Previously finished thread',
+    cwd: '/tmp/flows-mobile',
+    status: 'closed',
+    closed: true,
+    access_mode: 'approval-required',
+    created_by: 'root',
+    created_at: TS,
+    last_active_at: TS,
+    last_sequence: 1,
+    parent_id: null,
+    meta: {},
+    model: null,
+  };
+
+  await page.routeWebSocket('**/ws/events*', () => {});
+  await page.route(/\/api\/v1\/thread-flows\/presets(\?.*)?$/, (r) => json(r, { presets: [] }));
+  await page.route(`**/api/v1/workspaces/${workspaceId}/runtime-sessions`, (r) => json(r, [closedSession]));
+  await page.route('**/api/v1/runtime-sessions', (r) => json(r, [closedSession]));
+  await page.addInitScript((id) => {
+    localStorage.setItem('otto_workspace', id);
+    localStorage.setItem('otto_firstrun_dismissed', '1');
+    localStorage.setItem('otto_threads_v1', JSON.stringify({ paneIds: [], focusedSessionId: null, rightOpen: false }));
+  }, workspaceId);
+
+  await page.goto('/#/threads');
+  const side = page.getByTestId('threads-sidebar');
+  await expect(side).toBeVisible({ timeout: 20_000 });
+
+  // Tap + from history-only Threads list -> must open NewThreadStage
+  await page.getByTestId('threads-new-btn').tap();
+  await expect(page.getByTestId('new-thread-stage')).toBeVisible({ timeout: 10_000 });
+
+  // Tap Back -> returns to list; tap + a second time -> opens NewThreadStage again
+  await page.getByTestId('phone-back').tap();
+  await expect(side).toBeVisible({ timeout: 10_000 });
+  await page.getByTestId('threads-new-btn').tap();
+  await expect(page.getByTestId('new-thread-stage')).toBeVisible({ timeout: 10_000 });
 });

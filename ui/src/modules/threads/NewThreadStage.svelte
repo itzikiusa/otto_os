@@ -503,7 +503,7 @@
       lazy={FlowBar}
       what="flow presets"
       quiet
-      props={{ draft: liveDraft, workspaceId: targetWs, onready: (h: FlowBarHandle | null) => (flowBar = h), onslash: (c: ComposerSlashCommand[]) => (flowSlash = c), onsubmit: () => composer?.retry(), onselected: (active: boolean) => (flowSelected = active) }}
+      props={{ draft: liveDraft, workspaceId: targetWs, draftKey: stageDraftKey, onready: (h: FlowBarHandle | null) => (flowBar = h), onslash: (c: ComposerSlashCommand[]) => (flowSlash = c), onsubmit: () => composer?.retry(), onselected: (active: boolean) => (flowSelected = active) }}
     />
     {#if !liveDraft.trim() && !flowSelected}
       <div class="nt-starters" data-testid="new-thread-starters">
@@ -662,7 +662,11 @@
       padding: 12px;
     }
     .nt-back {
-      position: static;
+      /* Stay a containing block (`relative`, never `static`): app.css grows
+         `.btn.small::after` with `position: absolute; inset: -6px` on coarse
+         pointers, which otherwise escapes to `.nt-stage` and covers the stage. */
+      position: relative;
+      inset: auto;
       align-self: flex-start;
       margin-block-end: 8px;
     }

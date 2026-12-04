@@ -476,10 +476,16 @@
   // The new-thread stage counts as pushed only when the person started it from
   // a list that has threads (the stage shown because there are none is the page).
   let draftPushed = $state(false);
+  let seenDraftReq = untrack(() => threads.draftRequestSeq);
   $effect(() => {
     const on = threads.newDraftMode;
+    const req = threads.draftRequestSeq;
     const hasThreads = liveThreadIds.length > 0;
-    untrack(() => (draftPushed = on && (draftPushed || hasThreads)));
+    untrack(() => {
+      const explicit = req !== seenDraftReq;
+      seenDraftReq = req;
+      draftPushed = on && (draftPushed || explicit || hasThreads);
+    });
   });
   const phoneOpen = $derived(!!router.parts[1] || draftPushed || !!threadsChrome.stageView);
   function backToList(): void {

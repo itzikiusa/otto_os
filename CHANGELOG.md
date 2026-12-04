@@ -5,6 +5,13 @@ What changed in each Otto release, newest first. A release candidate
 release's notes are the whole section. The release workflow reads its notes
 from this file (`packaging/release-manifest.py notes`).
 
+### What's new in 0.7.10
+
+- **Mobile New Thread & Flow launcher touch fixes.**
+  - *Fix touch-target overlay intercepting every tap on phones:* kept `.nt-back` (`NewThreadStage.svelte`) and `.rp-cfg-btn` (`ReviewPanel.svelte`) positioned as `position: relative; inset: auto` instead of `position: static` on narrow viewports so `app.css`'s coarse-pointer `.btn.small::after` hit-target expansion stays bounded to the button instead of covering the entire New Thread stage and redirecting taps on **Run a flow** or the composer back to Threads.
+  - *Fix `+` (New thread) on history-only phone lists:* tracked explicit `startNewThread()` requests via `draftRequestSeq` so tapping `+` on a phone workspace with only closed/history threads always opens the New Thread stage reliably (including on repeated visits after Back).
+  - *Fix post-launch flow navigation guard:* matched Flow launches against the workspace-and-folder-qualified `draftKey` so home-folder (`~`) expansions and shared-folder workspace switches stay accurate.
+
 ### What's new in 0.7.9
 
 - **Thread Flows — end-to-end reliability across all 10 presets.**

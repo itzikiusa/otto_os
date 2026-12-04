@@ -25,6 +25,8 @@
   interface Props {
     draft: string;
     workspaceId: string;
+    /** Workspace+folder qualified draft key from NewThreadStage, for launch navigation guards. */
+    draftKey?: string;
     onready?: (h: FlowBarHandle | null) => void;
     /** The presets' slash shortcuts, for the composer's `/` popup. */
     onslash?: (cmds: ComposerSlashCommand[]) => void;
@@ -33,7 +35,7 @@
     /** Notifies the stage when a preset is selected so plain starter chips hide. */
     onselected?: (active: boolean) => void;
   }
-  let { draft, workspaceId, onready, onslash, onsubmit, onselected }: Props = $props();
+  let { draft, workspaceId, draftKey, onready, onslash, onsubmit, onselected }: Props = $props();
 
   const PresetModal = lazyComponent(() => import('./FlowPresetModal.svelte'));
 
@@ -116,6 +118,7 @@
     const skills = splitList(quick.skills);
     const external_links = splitList(quick.links);
     const config_override = quickOverride(p.config, quick);
+    const startDraftKey = draftKey;
     return async (dir: string): Promise<boolean> => {
       busy = true;
       try {
@@ -136,8 +139,13 @@
         setTimeout(() => {
           // Only take over navigation if this draft stage is still mounted,
           // active, and pointing at the same workspace and folder.
-          const currentCwd = (threads.stageCwd ?? '').trim().replace(/\/+$/, '');
-          if (!mounted || !threads.newDraftMode || workspaceId !== startWs || (currentCwd && currentCwd !== startCwd)) return;
+          if (!mounted || !threads.newDraftMode || workspaceId !== startWs) return;
+          if (startDraftKey !== undefined) {
+            if (draftKey !== startDraftKey) return;
+          } else {
+            const currentCwd = (threads.stageCwd ?? '').trim().replace(/\/+$/, '');
+            if (currentCwd && currentCwd !== startCwd) return;
+          }
           if (sid) threads.selectThread(sid);
           if (!phone) threads.setInspectorTab('flow');
         });
