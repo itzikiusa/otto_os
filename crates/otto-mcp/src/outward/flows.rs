@@ -27,11 +27,12 @@ pub fn specs() -> [Value; 8] {
         json!({"name":"otto.control_thread_flow","mutating":true,"category":"Agents",
             "description":"Pause, resume, cancel or skip a skippable step in a Thread Flow. Returns the flow snapshot. Approval-gated.",
             "inputSchema":{"type":"object","required":["run_id","action"],"properties":{"run_id":{"type":"string"},"workspace_id":{"type":"string","description":"Workspace constraint. Required for workspace-pinned MCP tokens."},
-                "action":{"type":"string","enum":["pause","resume","cancel","skip_step"]},"step_key":{"type":"string"},"reason":{"type":"string"}}}}),
+                "action":{"type":"string","enum":["pause","resume","cancel","skip_step"]},"step_key":{"type":"string"},"reason":{"type":"string"},
+                "adopt_reply":{"type":"boolean","description":"Resume: adopt the root thread's JSON reply."}}}}),
         json!({"name":"otto.answer_flow_question","mutating":true,"category":"Agents",
-            "description":"Answer or dismiss a Thread Flow clarification. The flow resumes when all blocking questions are resolved.",
-            "inputSchema":{"type":"object","required":["run_id","question_id","answer"],"properties":{
-                "run_id":{"type":"string"},"workspace_id":{"type":"string","description":"Workspace constraint. Required for workspace-pinned MCP tokens."},"question_id":{"type":"string"},"answer":{"type":"string"},"dismiss":{"type":"boolean"}}}}),
+            "description":"Answer or dismiss a Thread Flow clarification. The flow resumes when all blocking questions are resolved. Approval-gated.",
+            "inputSchema":{"type":"object","required":["run_id","question_id"],"properties":{
+                "run_id":{"type":"string"},"workspace_id":{"type":"string","description":"Workspace constraint. Required for workspace-pinned MCP tokens."},"question_id":{"type":"string"},"answer":{"type":"string","description":"Unless dismiss."},"dismiss":{"type":"boolean"}}}}),
         json!({"name":"otto.update_flow_task","mutating":true,"category":"Agents",
             "description":"Move an inactive Thread Flow task to pending, needs fixes or skipped, or update review notes and evidenced skill checks.",
             "inputSchema":{"type":"object","required":["run_id","task_id"],"properties":{"run_id":{"type":"string"},"workspace_id":{"type":"string","description":"Workspace constraint. Required for workspace-pinned MCP tokens."},"task_id":{"type":"string"},
@@ -116,7 +117,7 @@ fn build_route(tool: &str, args: &Value) -> Result<SelfCall, Error> {
         ),
         "control_thread_flow" => SelfCall::post(
             in_workspace(format!("{ROOT}/{}/control", field("run_id")?)),
-            body(&["action", "step_key", "reason"]),
+            body(&["action", "step_key", "reason", "adopt_reply"]),
         ),
         "answer_flow_question" => SelfCall::post(
             in_workspace(format!(

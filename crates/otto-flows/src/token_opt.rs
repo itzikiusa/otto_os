@@ -24,7 +24,19 @@ fn command(cwd: &Path) -> tokio::process::Command {
 }
 
 async fn output(cmd: &mut tokio::process::Command) -> Result<std::process::Output> {
-    tokio::time::timeout(Duration::from_secs(45), cmd.output())
+    output_within(cmd, 45).await
+}
+
+/// Worktree checkouts and patch application touch every file of a large
+/// repository; give them longer than a metadata query. `hardened_command`
+/// sets `kill_on_drop`, so a timeout also stops the child.
+const CHECKOUT_SECS: u64 = 180;
+
+async fn output_within(
+    cmd: &mut tokio::process::Command,
+    secs: u64,
+) -> Result<std::process::Output> {
+    tokio::time::timeout(Duration::from_secs(secs), cmd.output())
         .await
         .map_err(|_| Error::Upstream("flow git command timed out".into()))?
         .map_err(|e| Error::Upstream(format!("flow git command: {e}")))
@@ -85,6 +97,8 @@ async fn git_prefix(cwd: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>> 
             .map_err(|e| Error::Upstream(format!("reading flow git: {e}")))?;
         if bytes.len() > limit {
             bytes.truncate(limit);
+            // Stop and reap the writer instead of leaving it blocked on a full pipe.
+            let _ = child.kill().await;
             return Ok(bytes);
         }
         let status = child
@@ -132,9 +146,10 @@ pub(crate) async fn build_context_digest(cwd: &str, git_cwd: Option<&str>) -> Re
     let mut digest =
         json!({"cwd":digest_text(cwd, 768), "branch":null, "repo_tree":[], "manifests":[]});
     if let Some(root) = git_cwd {
-        let path = Path::new(root);
+        // Paths relative to the flow folder, as agents and task ownership see them.
+        let path = Path::new(cwd);
         let excludes = private_excludes();
-        let mut status_args = vec!["status", "--short", "--", "."];
+        let mut status_args = vec!["status", "--short", "-uall", "--", "."];
         status_args.extend(excludes.iter().map(String::as_str));
         let (branch, status, paths) = tokio::try_join!(
             git_prefix(path, &["rev-parse", "--abbrev-ref", "HEAD"], 512),
@@ -235,8 +250,10 @@ pub(crate) fn task_digest(digest: &Value) -> String {
 
 pub(crate) fn slice_brief(run: &ThreadFlowRun, task: &ThreadFlowTask) -> String {
     format!(
-        "Shared context: thread flow {}. Task {}: {}\n{}\nOwned files (only these may be changed): {}\n         Skills: {}. Enforce skill evaluations: {}. Report checks with skill, kind (skill or eval), passed (true, false, or null), and detail with concrete validation evidence.\n         User instructions: {}",
+        "Shared context: thread flow {}. Overall request: {}\nExternal evidence links: {}\nTask {}: {}\n{}\nOwned files (only these may be changed): {}\n         Skills: {}. Enforce skill evaluations: {}. Report checks with skill, kind (skill or eval), passed (true, false, or null), and detail with concrete validation evidence.\n         User instructions: {}",
         run.id,
+        clip(&run.prompt, 4_000),
+        clip(&json!(run.external_links).to_string(), 2_000),
         task.seq,
         task.title,
         task.description,
@@ -408,21 +425,47 @@ pub(crate) fn task_owned_path(s: &str) -> bool {
     false
 }
 
+/// `.` owns the whole folder (a repository-wide fix for findings without a path).
 pub(crate) fn is_owned(path: &str, files: &[String]) -> bool {
     files.iter().any(|file| {
-        file == path
+        file == "."
+            || file == path
             || path
                 .strip_prefix(file)
                 .is_some_and(|rest| rest.starts_with('/'))
     })
 }
 
+/// HEAD's commit, or None on an unborn branch (a repository without commits).
+async fn head_commit(cwd: &Path) -> Result<Option<String>> {
+    let out = output(command(cwd).args(["rev-parse", "--verify", "-q", "HEAD^{commit}"])).await?;
+    Ok(out
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()))
+}
+
+async fn empty_tree(cwd: &Path) -> Result<String> {
+    let tree = git(cwd, &["mktree"]).await?;
+    Ok(String::from_utf8_lossy(&tree).trim().to_string())
+}
+
 pub(crate) async fn head_ref(cwd: &Path) -> Result<String> {
+    if head_commit(cwd).await?.is_none() {
+        let branch = git(cwd, &["symbolic-ref", "-q", "HEAD"]).await?;
+        return Ok(format!(
+            "unborn {}",
+            String::from_utf8_lossy(&branch).trim()
+        ));
+    }
     let result = git(cwd, &["rev-parse", "HEAD", "--abbrev-ref", "HEAD"]).await?;
     Ok(String::from_utf8_lossy(&result).trim_end().to_string())
 }
 
 pub(crate) async fn head_tree(cwd: &Path) -> Result<String> {
+    if head_commit(cwd).await?.is_none() {
+        return empty_tree(cwd).await;
+    }
     let result = git(cwd, &["rev-parse", "--verify", "HEAD^{tree}"]).await?;
     Ok(String::from_utf8_lossy(&result).trim().to_string())
 }
@@ -433,14 +476,20 @@ pub(crate) async fn head_tree(cwd: &Path) -> Result<String> {
 pub(crate) async fn tree(cwd: &Path) -> Result<String> {
     let tmp = tempfile::tempdir().map_err(|e| Error::Internal(e.to_string()))?;
     let index = tmp.path().join("index");
-    checked(
-        output(
-            command(cwd)
-                .env("GIT_INDEX_FILE", &index)
-                .args(["read-tree", "HEAD"]),
-        )
-        .await?,
-    )?;
+    // Start from a copy of the caller's index: its stat cache lets `add -A`
+    // skip unchanged files instead of hashing the whole working copy.
+    let source = git(cwd, &["rev-parse", "--git-path", "index"]).await?;
+    let source = cwd.join(String::from_utf8_lossy(&source).trim());
+    if tokio::fs::copy(&source, &index).await.is_err() && head_commit(cwd).await?.is_some() {
+        checked(
+            output(
+                command(cwd)
+                    .env("GIT_INDEX_FILE", &index)
+                    .args(["read-tree", "HEAD"]),
+            )
+            .await?,
+        )?;
+    }
     checked(
         output(
             command(cwd)
@@ -463,30 +512,93 @@ pub(crate) async fn prepare_worktree(cwd: &Path, target: &Path, base: &str) -> R
             .map_err(|e| Error::Internal(e.to_string()))?;
     }
     if !target.is_dir() {
+        let start = match head_commit(cwd).await? {
+            Some(commit) => commit,
+            // An unborn branch has no commit to check out: root the worktree
+            // on a dangling empty commit (no ref changes), then load `base`.
+            None => {
+                let empty = empty_tree(cwd).await?;
+                let commit = checked(
+                    output(
+                        command(cwd)
+                            .env("GIT_AUTHOR_NAME", "Otto")
+                            .env("GIT_AUTHOR_EMAIL", "otto@localhost")
+                            .env("GIT_COMMITTER_NAME", "Otto")
+                            .env("GIT_COMMITTER_EMAIL", "otto@localhost")
+                            .args(["commit-tree", &empty, "-m", "Thread Flow base"]),
+                    )
+                    .await?,
+                )?;
+                String::from_utf8_lossy(&commit).trim().to_string()
+            }
+        };
         checked(
-            output(
+            output_within(
                 command(cwd)
                     .args(["worktree", "add", "--detach", "--"])
                     .arg(target)
-                    .arg("HEAD"),
+                    .arg(&start),
+                CHECKOUT_SECS,
             )
             .await?,
         )?;
     }
-    git(target, &["read-tree", "--reset", "-u", base]).await?;
+    checked(
+        output_within(
+            command(target).args(["read-tree", "--reset", "-u", base]),
+            CHECKOUT_SECS,
+        )
+        .await?,
+    )?;
+    // A reused checkout may hold an abandoned attempt's untracked files;
+    // ignored build output stays (warm caches).
+    checked(output_within(command(target).args(["clean", "-fdq"]), CHECKOUT_SECS).await?)?;
     Ok(())
 }
 
 pub(crate) async fn remove_worktree(root: &Path, target: &Path) -> Result<()> {
     checked(
-        output(
+        output_within(
             command(root)
                 .args(["worktree", "remove", "--force", "--"])
                 .arg(target),
+            CHECKOUT_SECS,
         )
         .await?,
     )?;
     Ok(())
+}
+
+/// Whether tracked files in `cwd` differ from `tree`. Untracked files (build
+/// output, caches) are ignored.
+pub(crate) async fn tracked_changed(cwd: &Path, tree: &str) -> Result<bool> {
+    let out = output(command(cwd).args(["diff", "--quiet", "--no-ext-diff", tree, "--"])).await?;
+    match out.status.code() {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => checked(out).map(|_| true),
+    }
+}
+
+/// A bounded `git diff --stat` between two trees, limited to and relative
+/// to `cwd` (the flow folder).
+pub(crate) async fn diff_stat(cwd: &Path, from: &str, to: &str) -> Result<String> {
+    let stat = git_prefix(
+        cwd,
+        &[
+            "diff",
+            "--stat",
+            "--relative",
+            "--no-ext-diff",
+            "--no-renames",
+            from,
+            to,
+            "--",
+        ],
+        4_000,
+    )
+    .await?;
+    Ok(String::from_utf8_lossy(&stat).into_owned())
 }
 
 pub(crate) async fn apply_slice(
@@ -494,7 +606,6 @@ pub(crate) async fn apply_slice(
     worker: &Path,
     base: &str,
     paths: &[String],
-    initial: Option<(&str, &str)>,
 ) -> Result<String> {
     let end = tree(worker).await?;
     let changed = git(
@@ -530,13 +641,9 @@ pub(crate) async fn apply_slice(
     if matching_paths(cwd, &current, &end, &paths_changed).await? {
         return Ok(end);
     }
-    if let Some((clean, initial)) = initial
-        && !matching_paths(cwd, clean, initial, &paths_changed).await?
-    {
-        return Err(Error::Conflict(
-            "the flow cannot replace files with pre-existing uncommitted changes".into(),
-        ));
-    }
+    // The worker started from `base`, which already holds the caller's
+    // uncommitted edits, so the patch keeps them. Refuse only when the caller
+    // changed these files again after dispatch.
     if !matching_paths(cwd, &current, base, &paths_changed).await? {
         return Err(Error::Conflict(
             "the checkout changed in the task's owned files since dispatch".into(),
@@ -579,7 +686,7 @@ pub(crate) async fn apply_slice(
         write.map_err(|e| Error::Upstream(e.to_string()))?;
         Ok::<_, Error>(out)
     };
-    let applied = tokio::time::timeout(Duration::from_secs(45), apply)
+    let applied = tokio::time::timeout(Duration::from_secs(CHECKOUT_SECS), apply)
         .await
         .map_err(|_| Error::Upstream("integrating flow slice timed out".into()))?;
     applied?;
@@ -606,10 +713,13 @@ pub(crate) async fn delta_review(
     now: &str,
     full_base: &str,
 ) -> Result<(String, u64)> {
+    // Run in the flow folder: `--relative` (and `git grep`) report paths
+    // relative to it, as the reviewers see them.
     let delta = git_prefix(
         cwd,
         &[
             "diff",
+            "--relative",
             "--no-ext-diff",
             "--no-textconv",
             "--unified=3",
@@ -620,7 +730,12 @@ pub(crate) async fn delta_review(
         20_000,
     )
     .await?;
-    let paths = git_prefix(cwd, &["diff", "--name-only", "-z", prior, now, "--"], 4_000).await?;
+    let paths = git_prefix(
+        cwd,
+        &["diff", "--relative", "--name-only", "-z", prior, now, "--"],
+        4_000,
+    )
+    .await?;
     let paths = String::from_utf8_lossy(&paths);
     let mut callers = HashSet::new();
     for stem in paths
@@ -647,6 +762,7 @@ pub(crate) async fn delta_review(
         cwd,
         &[
             "diff",
+            "--relative",
             "--no-ext-diff",
             "--no-textconv",
             full_base,

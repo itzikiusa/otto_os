@@ -527,6 +527,7 @@ impl SessionManager {
         // The PTY spawn's build budget (`manager/resources.rs`); priority and
         // admission stay with the runtime, which spawns the child itself.
         self.apply_machine_budget(session, spec).await;
+        apply_flow_cli_env(&cli_family, &session.meta, spec);
         if let Some((account, home)) = &account {
             crate::accounts::apply_account(spec, account, home)?;
         }
@@ -677,6 +678,28 @@ impl SessionManager {
     }
 }
 
+/// Thread Flow workers (`source: thread_flow`, every CLI) get an empty
+/// `CDPATH`, so a profile's value cannot send a gate's `cd ui` elsewhere.
+/// Claude Code's Bash tool defaults to a 2-minute timeout (10-minute max),
+/// which kills long builds/tests inside unattended workers: raise both to
+/// 4 hours for Claude workers unless already overridden.
+fn apply_flow_cli_env(cli_family: &str, meta: &serde_json::Value, spec: &mut CommandSpec) {
+    if meta.get("source").and_then(|v| v.as_str()) != Some("thread_flow") {
+        return;
+    }
+    spec.env.retain(|(k, _)| k != "CDPATH");
+    spec.env.push(("CDPATH".into(), String::new()));
+    if cli_family != "claude" {
+        return;
+    }
+    const FOUR_HOURS_MS: &str = "14400000";
+    for key in ["BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS"] {
+        if !spec.env.iter().any(|(k, _)| k == key) {
+            spec.env.push((key.into(), FOUR_HOURS_MS.into()));
+        }
+    }
+}
+
 #[cfg(test)]
 mod persona_tests {
     use super::*;
@@ -793,5 +816,59 @@ mod persona_tests {
             resolve_git_common_dir_fast(&wt_sub),
             GitCommonDirLookup::Found(p) if p == expected_common
         ));
+    }
+
+    #[test]
+    fn thread_flow_workers_get_an_empty_cdpath_and_claude_long_bash_timeouts() {
+        let mk = |prog: &str| CommandSpec {
+            program: prog.into(),
+            args: vec![],
+            cwd: None,
+            env: vec![],
+        };
+        let mut spec = mk("claude");
+        apply_flow_cli_env("claude", &json!({"source": "thread_flow"}), &mut spec);
+        assert!(spec
+            .env
+            .contains(&("BASH_DEFAULT_TIMEOUT_MS".into(), "14400000".into())));
+        assert!(spec
+            .env
+            .contains(&("BASH_MAX_TIMEOUT_MS".into(), "14400000".into())));
+
+        // Respects explicit timeout overrides; a profile's CDPATH is emptied.
+        let mut custom = mk("claude");
+        custom
+            .env
+            .push(("BASH_MAX_TIMEOUT_MS".into(), "60000".into()));
+        custom.env.push(("CDPATH".into(), "/Users/me/src".into()));
+        apply_flow_cli_env("claude", &json!({"source": "thread_flow"}), &mut custom);
+        assert_eq!(
+            custom
+                .env
+                .iter()
+                .filter(|(k, _)| k == "CDPATH")
+                .collect::<Vec<_>>(),
+            [&("CDPATH".to_string(), String::new())]
+        );
+        assert!(custom
+            .env
+            .contains(&("BASH_MAX_TIMEOUT_MS".into(), "60000".into())));
+        assert_eq!(
+            custom
+                .env
+                .iter()
+                .filter(|(k, _)| k == "BASH_MAX_TIMEOUT_MS")
+                .count(),
+            1
+        );
+
+        // Other CLIs' flow workers get only the empty CDPATH; non-flow
+        // sessions get nothing.
+        let mut other = mk("codex");
+        apply_flow_cli_env("codex", &json!({"source": "thread_flow"}), &mut other);
+        assert_eq!(other.env, [("CDPATH".to_string(), String::new())]);
+        let mut manual = mk("claude");
+        apply_flow_cli_env("claude", &json!({"source": "manual"}), &mut manual);
+        assert!(manual.env.is_empty());
     }
 }

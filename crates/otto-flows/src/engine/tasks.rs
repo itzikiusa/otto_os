@@ -35,7 +35,7 @@ impl Stage<'_> {
         let path_rule = if allow_external_paths {
             "Every task needs precise, disjoint ownership (no trailing slash or leading './', e.g. 'crates/foo' or 'src/app.ts'; for read-only multi-repo scope outside this checkout, use '~/repo-name')."
         } else {
-            "Every task needs precise, disjoint workspace-relative ownership inside this assigned folder (no '~/' or absolute paths, no trailing slash or leading './', e.g. 'crates/foo' or 'src/app.ts')."
+            "Every task needs precise, disjoint ownership with paths relative to this folder (no '~/' or absolute paths, no trailing slash or leading './', e.g. 'crates/foo' or 'src/app.ts')."
         };
         let base_prompt = format!(
             "PLANNING ONLY — DO NOT edit, create, or delete any files. Break the requested work into concrete tasks for downstream implementer agents. \
@@ -56,7 +56,7 @@ impl Stage<'_> {
                 let extra = if allow_external_paths {
                     "paths have no trailing '/' or '..' or '.git'"
                 } else {
-                    "every path is repository-relative inside this Git checkout (no '~/' or absolute paths, no trailing '/' or '..' or '.git'; if external-repo findings have no in-repo edits, omit them or set tasks to [])"
+                    "every path is relative to this folder (no '~/' or absolute paths, no trailing '/' or '..' or '.git'; if external-repo findings have no in-repo edits, omit them or set tasks to [])"
                 };
                 format!(
                     "{base_prompt}\n\nVALIDATION CORRECTION: Your previous task list was rejected ({err}). Fix every task so titles are non-empty, {extra}, and no two tasks own overlapping files or subtrees. Return ONLY the corrected JSON object."
@@ -240,27 +240,39 @@ impl Stage<'_> {
     }
 
     pub(super) async fn run_task(&self, id: &Id, fix: bool, review_later: bool) -> Result<bool> {
-        let (task, go) = self
-            .edit_task(id, |task| {
+        // Claim the task only while the run is running, so siblings never
+        // show as in progress behind a pause or an open question.
+        let started = self
+            .service
+            .store
+            .change(&self.run.id, |snap, _| {
+                if !self.live(snap) || snap.run.status != RunStatus::Running {
+                    return Ok(None);
+                }
+                let task = snap
+                    .tasks
+                    .iter_mut()
+                    .find(|task| &task.id == id)
+                    .ok_or_else(|| Error::NotFound("flow task".into()))?;
                 let go = !matches!(
                     task.status,
                     TaskStatus::Skipped | TaskStatus::Done | TaskStatus::ReadyForReview
                 );
                 if go {
                     task.status = TaskStatus::InProgress;
+                    task.updated_at = Utc::now();
                 }
-                go
+                Ok(Some((task.clone(), go)))
             })
             .await?;
+        let Some((task, go)) = started else {
+            return Ok(false);
+        };
         if !go {
             return Ok(true);
         }
-        let snap = self.service.store.snapshot(&self.run.id).await?;
-        if !self.live(&snap) || snap.run.status != RunStatus::Running {
-            return Ok(false);
-        }
         let key = format!("task-{}-{}", task.id, task.fix_attempts);
-        let (worktree, baseline) = self.checkout(&task, &key).await?;
+        let (worktree, cwd, baseline) = self.checkout(&task, &key).await?;
         let mut prompt = slice_brief(self.run, &task);
         if let Some(notes) = &task.review_notes {
             prompt.push_str(&format!(
@@ -274,12 +286,13 @@ impl Stage<'_> {
         } else {
             AgentRole::Implementer
         };
+        let heavy = self.run.preset_id == "test-coverage";
         let Some(receipt) = self
             .call(
                 Call::new(role, &key, &prompt)
-                    .task(id, worktree.as_deref())
+                    .task(id, cwd.as_deref())
                     .write()
-                    .heavy(self.run.preset_id == "test-coverage"),
+                    .heavy(heavy),
             )
             .await?
         else {
@@ -297,11 +310,36 @@ impl Stage<'_> {
         let mut checks = current.clone();
         checks.skill_checks.clear();
         merge_checks(&mut checks, receipt.report.skill_checks.clone());
-        if !skills_passed(&checks, self.run.config.enforce_skill_evals) {
-            // Invalidate the failed attempt's cached receipt so a subsequent
-            // Continue/retry runs a fresh agent instead of replaying this
-            // rejected receipt. Completed sibling tasks keep their checkpoints.
+        let enforce = self.run.config.enforce_skill_evals;
+        let repair_key = format!("{key}-skills");
+        if !skills_passed(&checks, enforce) {
+            // One repair turn in the same thread, which still holds the work.
+            let repair = format!(
+                "{}\nSKILL CHECK CORRECTION: required skill evidence is missing or failed. Run the checks now and return skill_checks with one entry per skill (kind \"skill\"{}) for: {}. Each needs passed and a concrete detail.",
+                slice_brief(self.run, &task),
+                if enforce { " and kind \"eval\"" } else { "" },
+                json!(task.required_skills),
+            );
+            let Some(fixed) = self
+                .call(
+                    Call::new(role, &repair_key, &repair)
+                        .task(id, cwd.as_deref())
+                        .write()
+                        .heavy(heavy)
+                        .continue_thread(receipt.session.clone()),
+                )
+                .await?
+            else {
+                return Ok(false);
+            };
+            merge_checks(&mut checks, fixed.report.skill_checks);
+        }
+        if !skills_passed(&checks, enforce) {
+            // Invalidate the failed attempt's cached receipts so a subsequent
+            // Continue/retry runs a fresh agent instead of replaying them.
+            // Completed sibling tasks keep their checkpoints.
             self.mark(&key, serde_json::Value::Null).await?;
+            self.mark(&repair_key, serde_json::Value::Null).await?;
             self.edit_task(id, |row| {
                 row.skill_checks = checks.skill_checks;
                 row.status = TaskStatus::NeedsFixes;
@@ -314,7 +352,10 @@ impl Stage<'_> {
                 task.seq
             )));
         }
-        let _integrate = self.service.integration.lock().await;
+        let _integrate = match self.repo.root.as_deref() {
+            Some(root) => Some(self.service.integrate(root).await),
+            None => None,
+        };
         let latest = self.service.store.snapshot(&self.run.id).await?;
         if !self.live(&latest) {
             return Ok(false);
@@ -332,7 +373,7 @@ impl Stage<'_> {
             baseline.as_deref(),
         ) {
             // A private index and atomic git apply preserve the user's existing
-            // staging area. Apply while holding the per-service integration lock
+            // staging area. Apply while holding the checkout's integration lock
             // so disjoint workers cannot race Git's worktree validation.
             if self.prior(&format!("{key}-integrated")).await?.is_none() {
                 if let Some(expected) = &self.repo.head_ref
@@ -346,11 +387,7 @@ impl Stage<'_> {
                     Path::new(root),
                     worker,
                     base,
-                    &task.owned_files,
-                    self.repo
-                        .clean_head
-                        .as_deref()
-                        .zip(self.repo.baseline.as_deref()),
+                    &self.repo_paths(&task.owned_files),
                 )
                 .await
                 {
@@ -363,6 +400,7 @@ impl Stage<'_> {
                             self.mark(&key, serde_json::Value::Null).await?;
                             self.mark(&format!("{key}-checkout-ready"), serde_json::Value::Null)
                                 .await?;
+                            self.mark(&repair_key, serde_json::Value::Null).await?;
                             self.service.remove_checkout(Path::new(root), worker).await;
                             let note = format!(
                                 "Previous integration failed: {}. Keep all edits strictly inside your owned_files.",
@@ -397,13 +435,14 @@ impl Stage<'_> {
         Ok(true)
     }
 
+    /// The task's worktree, the agent's folder inside it, and its base tree.
     async fn checkout(
         &self,
         task: &ThreadFlowTask,
         key: &str,
-    ) -> Result<(Option<PathBuf>, Option<String>)> {
+    ) -> Result<(Option<PathBuf>, Option<PathBuf>, Option<String>)> {
         let Some(root) = self.repo.root.as_deref() else {
-            return Ok((None, None));
+            return Ok((None, None, None));
         };
         // Store the private tree identity before creating or touching the
         // worktree. On resume the same checkout is retained for the same
@@ -413,14 +452,23 @@ impl Stage<'_> {
         let baseline = if let Some(value) = self.prior(&checkpoint_key).await? {
             serde_json::from_value(value)?
         } else {
-            let _integrate = self.service.integration.lock().await;
+            let _integrate = self.service.integrate(root).await;
             let base = tree(Path::new(root)).await?;
             self.mark(&checkpoint_key, json!(base)).await?;
             base
         };
         let ready = format!("{key}-checkout-ready");
         let ready_ok = self.prior(&ready).await?.is_some_and(|v| !v.is_null());
-        if !ready_ok || !path.is_dir() {
+        // Half-done edits of an attempt that never reported would leak into
+        // the retry: start it from the base again.
+        let abandoned = ready_ok
+            && path.is_dir()
+            && self.prior(key).await?.is_none_or(|v| v.is_null())
+            && tree(&path).await? != baseline;
+        if abandoned {
+            self.service.remove_checkout(Path::new(root), &path).await;
+        }
+        if abandoned || !ready_ok || !path.is_dir() {
             prepare_worktree(Path::new(root), &path, &baseline).await?;
             self.mark(&ready, json!(true)).await?;
         }
@@ -428,10 +476,21 @@ impl Stage<'_> {
             row.worktree_path = Some(path.to_string_lossy().into_owned())
         })
         .await?;
-        Ok((Some(path), Some(baseline)))
+        let cwd = self.subdir(&path);
+        Ok((Some(path), Some(cwd), Some(baseline)))
     }
 
     async fn review_task(&self, id: &Id) -> Result<bool> {
+        // Resume grants a fresh allowance from the attempts made so far.
+        let fix_base: u32 = self
+            .service
+            .store
+            .checkpoint(&self.run.id, &format!("fix-base:{id}"))
+            .await?
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or(0);
+        let max_fixes = fix_base.saturating_add(MAX_TASK_FIXES);
         loop {
             let (task, _) = self
                 .edit_task(id, |row| {
@@ -444,7 +503,7 @@ impl Stage<'_> {
                 return Ok(true);
             }
             if task.status == TaskStatus::NeedsFixes {
-                if task.fix_attempts >= MAX_TASK_FIXES
+                if task.fix_attempts >= max_fixes
                     && self
                         .prior(&format!("review-{}-{}", task.id, task.fix_attempts))
                         .await?
@@ -508,7 +567,7 @@ impl Stage<'_> {
                         } else {
                             TaskStatus::NeedsFixes
                         };
-                    if !approved && task.fix_attempts < MAX_TASK_FIXES {
+                    if !approved && task.fix_attempts < max_fixes {
                         row.fix_attempts += 1;
                     }
                 })
@@ -521,7 +580,7 @@ impl Stage<'_> {
                 }
                 return Ok(true);
             }
-            if task.fix_attempts >= MAX_TASK_FIXES {
+            if task.fix_attempts >= max_fixes {
                 return Err(Error::Conflict(format!(
                     "task {} still needs fixes after {MAX_TASK_FIXES} attempts",
                     task.seq

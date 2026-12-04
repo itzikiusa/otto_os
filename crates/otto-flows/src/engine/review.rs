@@ -8,14 +8,27 @@ use serde_json::json;
 
 use super::{GateCheck, Stage, TaskDraft, Verification, agents::Call, sanitize_llm_finding};
 use crate::service::{checkpoint, record_finding};
-use crate::token_opt::{clip, delta_review, is_owned, owned_path, prepare_worktree, tree};
+use crate::token_opt::{
+    clip, delta_review, diff_stat, is_owned, owned_path, prepare_worktree, tracked_changed, tree,
+};
 use crate::types::*;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The checkpoint of build-gate checks that already failed on the working
+/// copy the flow started from: `{commands: [gate_key], summary}`.
+const PREEXISTING: &str = "preexisting-gate-failures";
+
+/// A gate check command, whitespace-normalized, as one excused failure.
+fn gate_key(command: &str) -> String {
+    command.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum GateOutcome {
     Cancelled,
     Passed,
     SkippedNoCheckout,
+    /// Failing checks on a working copy this flow has not changed yet.
+    PreExisting(String),
 }
 
 impl Stage<'_> {
@@ -50,6 +63,8 @@ impl Stage<'_> {
             } else {
                 None
             };
+        // The agent works in the flow's folder inside the checkout.
+        let gate_cwd = checkout.as_deref().map(|path| self.subdir(path));
         // A read-only flow outside a Git checkout cannot spawn a shell-enabled
         // isolated worktree, so there is no executable build gate to run.
         if self.run.config.read_only && checkout.is_none() {
@@ -61,11 +76,12 @@ impl Stage<'_> {
             "Do NOT re-reproduce the original bug against HEAD or prior commits, and do NOT modify source files. ",
             "Read repo build instructions, then run the relevant project build and tests locally ",
             "(and lint when the preset calls for it) against the CURRENT files in this worktree. ",
-            "Run each verification command as its own separate command from the worktree root ",
-            "(optional `cd ./<subdir> && <cmd>` and `2>&1` are fine; ",
+            "Run each verification command as its own separate command from your working directory ",
+            "(optional `cd <folder in this checkout> && <cmd>`, e.g. `cd ..` for the repository root, and `2>&1` are fine; ",
             "do NOT chain multiple checks with '&&', ';', '||', or pipes '|') ",
             "so each check's real exit status is attested. ",
             "Use CARGO_INCREMENTAL=0 for Cargo. ",
+            "Never rewrite lockfiles: pass `--locked` to Cargo and use `npm ci` (not `npm install`). ",
             "Return checks: [{command,passed,evidence}] with each executed verification command verbatim, ",
             "its exit status, and concise output. Include at least one executed check on the current working copy. ",
             "Report failures of the current working copy as passed:false."
@@ -78,34 +94,79 @@ impl Stage<'_> {
         self.mark(&gate_job, serde_json::Value::Null).await?;
         let mut call = Call::new(AgentRole::Scanner, &gate_job, prompt)
             .heavy(true)
-            .gate(checkout.as_deref());
+            .gate(gate_cwd.as_deref());
         if checkout.is_some() || !self.run.config.read_only {
             call = call.write();
         }
         let Some(result) = self.call(call).await? else {
             return Ok(GateOutcome::Cancelled);
         };
-        let gate_root = checkout
+        let gate_root = gate_cwd
             .as_deref()
             .unwrap_or_else(|| Path::new(&self.run.cwd));
-        if let Some(reason) = validate_gate_checks(
+        let known: Vec<String> = self
+            .service
+            .store
+            .checkpoint(&self.run.id, PREEXISTING)
+            .await?
+            .and_then(|known| serde_json::from_value(known["commands"].clone()).ok())
+            .unwrap_or_default();
+        let failing: Vec<String> = result
+            .report
+            .checks
+            .iter()
+            .filter(|check| !check.passed)
+            .map(|check| gate_key(&check.command))
+            .collect();
+        let failure = validate_gate_checks(
             &result.report.checks,
             &result.completed_commands,
             Some(gate_root),
-        ) {
+            checkout.as_deref(),
+            &known,
+        );
+        if let Some(reason) = failure {
             // Clear the cached gate receipt and discard the checkout so Continue / retry
             // runs fresh against a clean worktree of `stamp`.
             self.mark(&gate_job, serde_json::Value::Null).await?;
             if let (Some(root), Some(path)) = (self.repo.root.as_deref(), checkout.as_deref()) {
                 self.service.remove_checkout(Path::new(root), path).await;
             }
-            return Err(Error::Conflict(format!(
-                "build/test gate did not pass with evidence. {}",
-                clip(&reason, 2000)
-            )));
+            let reason = clip(&reason, 2000).to_string();
+            if !self.untouched(stamp.as_deref()).await? {
+                return Err(Error::Conflict(format!(
+                    "build/test gate did not pass with evidence. {reason}"
+                )));
+            }
+            // A flow that has changed nothing yet is looking at the caller's
+            // own work: record the failing commands for the reviewers (and
+            // to excuse them on later gates) instead of failing the flow on
+            // files it never touched.
+            let mut commands = known;
+            for key in failing {
+                if !commands.contains(&key) {
+                    commands.push(key);
+                }
+            }
+            self.service
+                .store
+                .change(&self.run.id, |snap, out| {
+                    if self.live(snap) {
+                        checkpoint(out, "build-gate", &stamp);
+                        checkpoint(
+                            out,
+                            PREEXISTING,
+                            json!({"commands": commands, "summary": reason}),
+                        );
+                    }
+                    Ok(())
+                })
+                .await?;
+            return Ok(GateOutcome::PreExisting(reason));
         }
+        // Only tracked source counts: builds legitimately leave untracked output.
         if let (Some(checkout), Some(stamp)) = (&checkout, &stamp)
-            && tree(checkout).await? != *stamp
+            && tracked_changed(checkout, stamp).await?
         {
             // Clear the cached receipt and remove the dirty checkout so
             // Continue re-runs the gate in a fresh worktree of `stamp`.
@@ -131,7 +192,27 @@ impl Stage<'_> {
         if let (Some(root), Some(path)) = (self.repo.root.as_deref(), checkout.as_deref()) {
             self.service.remove_checkout(Path::new(root), path).await;
         }
+        let excused: Vec<_> = failing.iter().filter(|key| known.contains(key)).collect();
+        if !excused.is_empty() {
+            return Ok(GateOutcome::PreExisting(format!(
+                "Still failing as on the starting working copy: {}",
+                clip(&json!(excused).to_string(), 2000)
+            )));
+        }
         Ok(GateOutcome::Passed)
+    }
+
+    /// A flow whose working copy still matches its starting snapshot and
+    /// that has completed no task. A read-only flow never changes it.
+    async fn untouched(&self, stamp: Option<&str>) -> Result<bool> {
+        if self.run.config.read_only {
+            return Ok(true);
+        }
+        if stamp.is_none() || stamp != self.repo.baseline.as_deref() {
+            return Ok(false);
+        }
+        let snap = self.service.store.snapshot(&self.run.id).await?;
+        Ok(!snap.tasks.iter().any(|t| t.status == TaskStatus::Done))
     }
 
     pub(super) async fn review_round(&self, round: u32, need_gate: bool) -> Result<bool> {
@@ -139,22 +220,39 @@ impl Stage<'_> {
         if self.prior(&done_key).await?.is_some() {
             return Ok(true);
         }
-        if need_gate
-            && matches!(
-                self.gate(&format!("gate-{round}")).await?,
-                GateOutcome::Cancelled
-            )
-        {
-            return Ok(false);
+        let mut gate_note = None;
+        if need_gate {
+            match self.gate(&format!("gate-{round}")).await? {
+                GateOutcome::Cancelled => return Ok(false),
+                GateOutcome::PreExisting(reason) => {
+                    self.service
+                        .notify_root(
+                            self.run,
+                            &format!(
+                                "⚠️ Review round {round}: the build/test gate still has failures from before this flow; reviewing anyway. {}",
+                                clip(&reason, 500)
+                            ),
+                        )
+                        .await;
+                    gate_note = Some(reason);
+                }
+                GateOutcome::Passed | GateOutcome::SkippedNoCheckout => {}
+            }
         }
         let tree_key = format!("review:{round}:tree");
         let mut scope =
             "Review the integrated repository and the user's requested scope.".to_string();
         let mut saved = 0;
         let mut review_tree = None;
+        // Delta re-reviews need Git trees; outside a checkout every round is a full review.
+        let delta_only = self.run.config.delta_only_rereviews
+            && round > 1
+            && self.repo.root.is_some()
+            && self.repo.baseline.is_some();
         if let (Some(root), Some(base)) = (self.repo.root.as_deref(), self.repo.baseline.as_deref())
         {
             let root = Path::new(root);
+            let folder = Path::new(&self.run.cwd);
             let current = tree(root).await?;
             if need_gate
                 && self
@@ -168,7 +266,7 @@ impl Stage<'_> {
                     "the checkout changed after the build gate".into(),
                 ));
             }
-            if self.run.config.delta_only_rereviews && round > 1 {
+            if delta_only {
                 let prior = self
                     .service
                     .store
@@ -182,13 +280,36 @@ impl Stage<'_> {
                             "the preceding review has no source checkpoint for delta review".into(),
                         )
                     })?;
-                (scope, saved) = delta_review(root, prior, &current, base).await?;
+                (scope, saved) = delta_review(folder, prior, &current, base).await?;
+            } else if let Some(head) = self.repo.clean_head.as_deref() {
+                let stat = diff_stat(folder, head, &current).await?;
+                if !stat.trim().is_empty() {
+                    scope.push_str("\nWorking-copy changes against HEAD (git diff --stat):\n");
+                    scope.push_str(&stat);
+                }
             }
             review_tree = Some(current);
-        } else if self.run.config.delta_only_rereviews && round > 1 {
-            return Err(Error::Conflict(
-                "delta re-review requires a Git checkout".into(),
-            ));
+        }
+        let known = self
+            .service
+            .store
+            .checkpoint(&self.run.id, PREEXISTING)
+            .await?;
+        let known = known.as_ref().and_then(|known| known["summary"].as_str());
+        if let Some(summary) = known {
+            scope.push_str("\nChecks that already failed on the working copy this flow started from (not caused by this flow; report only new failures):\n");
+            scope.push_str(clip(summary, 2_000));
+        }
+        if let Some(reason) = gate_note.as_deref().filter(|reason| Some(*reason) != known) {
+            scope.push_str("\nThis round's build/test gate:\n");
+            scope.push_str(clip(reason, 2_000));
+        }
+        if !delta_only {
+            let earlier = self.prior_summaries().await?;
+            if !earlier.trim().is_empty() {
+                scope.push_str("\nEarlier flow phases:\n");
+                scope.push_str(clip(&earlier, 8_000));
+            }
         }
         let checkpoint_tree = self.prior(&format!("review-{round}-source")).await?;
         if let Some(previous) = checkpoint_tree {
@@ -213,7 +334,6 @@ impl Stage<'_> {
                 Ok(())
             })
             .await?;
-        let delta_only = self.run.config.delta_only_rereviews && round > 1;
         let lens_count = self.run.config.review_lenses.len() as u64;
         let receipts = stream::iter(self.run.config.review_lenses.clone().into_iter().map(|lens| {
             let scope = &scope;
@@ -312,8 +432,11 @@ impl Stage<'_> {
                 };
                 let Some(receipt) = self
                     .call(
-                        Call::new(AgentRole::Skeptic, &job, &prompt)
-                            .delta(round > 1 && self.run.config.delta_only_rereviews),
+                        Call::new(AgentRole::Skeptic, &job, &prompt).delta(
+                            round > 1
+                                && self.run.config.delta_only_rereviews
+                                && self.repo.root.is_some(),
+                        ),
                     )
                     .await?
                 else {
@@ -373,7 +496,7 @@ impl Stage<'_> {
     }
 
     pub(super) async fn fix_loop(&self) -> Result<Option<String>> {
-        let mut round = if let Some(value) = self.prior("fix-start-round").await? {
+        let start = if let Some(value) = self.prior("fix-start-round").await? {
             serde_json::from_value(value)?
         } else {
             let round = self
@@ -386,33 +509,43 @@ impl Stage<'_> {
             self.mark("fix-start-round", json!(round)).await?;
             round
         };
+        // Resume after the last finished iteration instead of replaying
+        // earlier rounds (and their verifications) from the start round.
+        let (mut round, finished): (u32, u32) = match self.prior("fix-progress").await? {
+            Some(value) => serde_json::from_value(value)?,
+            None => (start, 0),
+        };
         let prior_steps = self.service.store.snapshot(&self.run.id).await?.steps;
-        let has_review = self
-            .service
-            .store
-            .checkpoint(&self.run.id, &format!("review:{round}:recorded"))
-            .await?
-            .is_some()
-            || prior_steps.iter().take(self.step.step_order).any(|step| {
-                step.status == StepStatus::Completed
-                    && step.iteration == round
-                    && self.run.config.steps[step.step_order].kind == StepKind::FullReview
-            });
-        if !has_review
-            && !self
-                .review_round(round, self.run.config.require_build_gate_before_review)
-                .await?
-        {
-            return Ok(None);
-        }
-        if !self.verify(round, &format!("pre-fix-{round}")).await? {
-            return Ok(None);
+        let need_gate = self.need_gate(&prior_steps);
+        // Without a verification step, blocker and major claims are fixed
+        // unverified (the loop's own re-review still verifies the result).
+        let unverified = self.skipped_before(&prior_steps, StepKind::VerifyFindings);
+        if finished == 0 {
+            // A skipped review or verification step stays skipped here too.
+            let has_review = self.skipped_before(&prior_steps, StepKind::FullReview)
+                || self
+                    .service
+                    .store
+                    .checkpoint(&self.run.id, &format!("review:{round}:recorded"))
+                    .await?
+                    .is_some()
+                || prior_steps.iter().take(self.step.step_order).any(|step| {
+                    step.status == StepStatus::Completed
+                        && step.iteration == round
+                        && self.run.config.steps[step.step_order].kind == StepKind::FullReview
+                });
+            if !has_review && !self.review_round(round, need_gate).await? {
+                return Ok(None);
+            }
+            if !unverified && !self.verify(round, &format!("pre-fix-{round}")).await? {
+                return Ok(None);
+            }
         }
         if self.run.config.read_only {
             return Ok(Some(format!("Verified review round {round}.")));
         }
-        for _ in 0..self.run.config.review_fix_iterations {
-            let tasks = self.split_fixes(round).await?;
+        for iteration in finished..self.run.config.review_fix_iterations {
+            let tasks = self.split_fixes(round, unverified).await?;
             if tasks.is_empty() {
                 break;
             }
@@ -429,18 +562,18 @@ impl Stage<'_> {
                 return Ok(None);
             }
             round += 1;
-            if !self
-                .review_round(round, self.run.config.require_build_gate_before_review)
-                .await?
+            if !self.review_round(round, need_gate).await?
                 || !self.verify(round, &format!("verify-{round}")).await?
             {
                 return Ok(None);
             }
+            self.mark("fix-progress", json!([round, iteration + 1]))
+                .await?;
         }
-        Ok(Some(format!("Finished on verified review round {round}.")))
+        Ok(Some(format!("Finished on review round {round}.")))
     }
 
-    async fn split_fixes(&self, round: u32) -> Result<Vec<Id>> {
+    async fn split_fixes(&self, round: u32, unverified: bool) -> Result<Vec<Id>> {
         let key = format!("fix-tasks-{round}");
         if let Some(prior) = self.prior(&key).await? {
             return Ok(serde_json::from_value(prior)?);
@@ -453,11 +586,15 @@ impl Stage<'_> {
                 }
                 let mut by_path: BTreeMap<String, Vec<usize>> = BTreeMap::new();
                 for (index, f) in snap.findings.iter().enumerate() {
-                    if f.status == FindingStatus::Verified
-                        && f.round <= round
-                        && owned_path(&f.file_path)
-                    {
-                        by_path.entry(f.file_path.clone()).or_default().push(index);
+                    let fixable = f.status == FindingStatus::Verified
+                        || (unverified
+                            && f.status == FindingStatus::Unverified
+                            && matches!(f.severity, Severity::Blocker | Severity::Major));
+                    if !fixable || f.round > round {
+                        continue;
+                    }
+                    if let Some(owner) = fix_owner(&f.file_path) {
+                        by_path.entry(owner).or_default().push(index);
                     }
                 }
                 let groups = merge_overlaps(by_path);
@@ -477,10 +614,15 @@ impl Stage<'_> {
                         })
                         .collect::<Vec<_>>()
                         .join("\n\n");
+                    let place = if path == "." {
+                        "the flow folder"
+                    } else {
+                        path.as_str()
+                    };
                     let task = self.task(
                         snap.tasks.len() + 1,
                         TaskDraft {
-                            title: format!("Fix verified findings in {path}"),
+                            title: format!("Fix review findings in {place}"),
                             description,
                             owned_files: vec![path],
                         },
@@ -547,7 +689,33 @@ impl Stage<'_> {
     }
 }
 
-fn merge_overlaps(by_path: BTreeMap<String, Vec<usize>>) -> BTreeMap<String, Vec<usize>> {
+/// What a fix task owns for a finding at `file_path`: the finding's folder,
+/// so the fix can reach its tests and siblings, or the whole flow folder
+/// (`.`) for a finding without a path. A path outside the flow is skipped.
+pub(super) fn fix_owner(file_path: &str) -> Option<String> {
+    if file_path.trim().is_empty() {
+        return Some(".".into());
+    }
+    owned_path(file_path).then(|| {
+        Path::new(file_path)
+            .parent()
+            .and_then(Path::to_str)
+            .filter(|parent| !parent.is_empty())
+            .unwrap_or(file_path)
+            .to_string()
+    })
+}
+
+pub(super) fn merge_overlaps(
+    mut by_path: BTreeMap<String, Vec<usize>>,
+) -> BTreeMap<String, Vec<usize>> {
+    // A folder-wide owner absorbs every other group.
+    if let Some(mut all) = by_path.remove(".") {
+        for (_, mut indexes) in by_path {
+            all.append(&mut indexes);
+        }
+        return BTreeMap::from([(".".to_string(), all)]);
+    }
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (path, mut indexes) in by_path {
         if let Some((_, owner)) = groups
@@ -606,10 +774,15 @@ fn validate_verifications(
     Ok(accepted)
 }
 
+/// Why the gate's checks fail, if they do. `cwd` is the agent's folder and
+/// `checkout` the worktree root a `cd` may reach (defaults to `cwd`); a
+/// failing check named in `preexisting` (see [`gate_key`]) is excused.
 pub(crate) fn validate_gate_checks(
     checks: &[GateCheck],
     completed_commands: &[String],
-    root: Option<&Path>,
+    cwd: Option<&Path>,
+    checkout: Option<&Path>,
+    preexisting: &[String],
 ) -> Option<String> {
     if checks.is_empty() {
         return Some("no executed checks were reported".into());
@@ -619,10 +792,12 @@ pub(crate) fn validate_gate_checks(
         let cmd = check.command.trim();
         let ev = check.evidence.trim();
         if !check.passed {
-            problems.push(format!("{cmd}: {ev}"));
+            if !preexisting.contains(&gate_key(cmd)) {
+                problems.push(format!("{cmd}: {ev}"));
+            }
         } else if cmd.is_empty() || ev.is_empty() {
             problems.push(format!("check '{cmd}' omitted command or evidence"));
-        } else if !command_matches_any_evidence_in(cmd, completed_commands, root) {
+        } else if !command_matches_any_evidence_in(cmd, completed_commands, cwd, checkout) {
             problems.push(format!(
                 "check command '{cmd}' has no matching executed command"
             ));
@@ -650,8 +825,13 @@ struct AttestedCommand {
     argv: Vec<String>,
 }
 
+/// Variables an executed check may add without reporting them. Anything
+/// that can change which tests run (`GOFLAGS=-run=^$`, `RUSTFLAGS`, a
+/// nextest profile) must appear in the reported command itself.
 const BENIGN_GATE_ENV_KEYS: &[&str] = &[
     "CARGO_INCREMENTAL",
+    "CARGO_TARGET_DIR",
+    "NODE_ENV",
     "RUST_BACKTRACE",
     "NO_COLOR",
     "CLICOLOR",
@@ -669,13 +849,15 @@ fn is_benign_gate_env(kv: &str) -> bool {
 
 #[cfg(test)]
 pub(crate) fn command_matches_any_evidence(reported: &str, executed: &[String]) -> bool {
-    command_matches_any_evidence_in(reported, executed, None)
+    command_matches_any_evidence_in(reported, executed, None, None)
 }
 
+/// See [`validate_gate_checks`] for `cwd` and `checkout`.
 pub(crate) fn command_matches_any_evidence_in(
     reported: &str,
     executed: &[String],
-    root: Option<&Path>,
+    cwd: Option<&Path>,
+    checkout: Option<&Path>,
 ) -> bool {
     let rep_trimmed = reported.trim();
     if rep_trimmed.is_empty() {
@@ -683,28 +865,23 @@ pub(crate) fn command_matches_any_evidence_in(
     }
     // Always run the same operator-safety attestation on both reported and
     // executed commands (no raw-string bypass for masked pipes or conditionals).
-    let rep_cmds = attested_commands(rep_trimmed);
-    if rep_cmds.is_empty() {
+    let canon = |path: Option<&Path>| path.map(std::fs::canonicalize).transpose();
+    let (Ok(cwd), Ok(root)) = (canon(cwd), canon(checkout.or(cwd))) else {
         return false;
-    }
-    if let Some(root) = root {
-        let Ok(canon_root) = std::fs::canonicalize(root) else {
-            return false;
-        };
-        for rep in &rep_cmds {
-            if let Some(sub) = rep.cd.as_deref() {
-                let Ok(canon_sub) = std::fs::canonicalize(root.join(sub)) else {
-                    return false;
-                };
-                if !canon_sub.starts_with(&canon_root) {
-                    return false;
-                }
-            }
-        }
-    }
+    };
+    let checkout = cwd.as_deref().zip(root.as_deref());
+    let Some(rep_cmds) = attested_commands(rep_trimmed)
+        .into_iter()
+        .map(|cmd| resolve_cd(cmd, checkout))
+        .collect::<Option<Vec<_>>>()
+        .filter(|cmds| !cmds.is_empty())
+    else {
+        return false;
+    };
     let exec_cmds: Vec<AttestedCommand> = executed
         .iter()
         .flat_map(|cmd| attested_commands(cmd))
+        .filter_map(|cmd| resolve_cd(cmd, checkout))
         .collect();
     rep_cmds.iter().all(|rep| {
         exec_cmds.iter().any(|ex| {
@@ -717,6 +894,39 @@ pub(crate) fn command_matches_any_evidence_in(
                     .all(|kv| rep.env.contains(kv) || is_benign_gate_env(kv))
         })
     })
+}
+
+/// Resolve a leading `cd` to the folder it names so `cd ui`, `cd ./ui/` and
+/// `cd <checkout>/ui` compare equal (`None` = the agent's own folder). With a
+/// known checkout (canonical `(cwd, root)`) the canonical target may be any
+/// folder inside the worktree root — `cd ..` from a monorepo package reaches
+/// the repository root — but never outside it (no symlink or `..` escape);
+/// without one only plain relative folders below the cwd are accepted.
+fn resolve_cd(
+    mut cmd: AttestedCommand,
+    checkout: Option<(&Path, &Path)>,
+) -> Option<AttestedCommand> {
+    let Some(dir) = cmd.cd.take() else {
+        return Some(cmd);
+    };
+    let Some((cwd, root)) = checkout else {
+        let dir = crate::token_opt::normalize_owned_path(&dir);
+        if dir.is_empty() || dir == "." {
+            return Some(cmd);
+        }
+        cmd.cd = Some(dir).filter(|dir| owned_path(dir));
+        return cmd.cd.is_some().then_some(cmd);
+    };
+    let target = std::fs::canonicalize(cwd.join(&dir)).ok()?;
+    let inside = target.strip_prefix(root).ok()?;
+    if inside
+        .components()
+        .any(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
+    {
+        return None;
+    }
+    cmd.cd = (target != cwd).then(|| inside.to_string_lossy().into_owned());
+    Some(cmd)
 }
 
 fn join_line_continuations(cmd: &str) -> String {
@@ -912,8 +1122,9 @@ fn is_shell_control_keyword(word: &str) -> bool {
 
 /// Extracts the single simple command whose exit-0 completion is strictly
 /// attested by the enclosing shell command exiting 0: a single invocation
-/// (optionally preceded only by `cd <dir> &&`). Any multi-command chain,
-/// `|`, `;`, `\n`, `||`, or shell control/negation keyword disqualifies it.
+/// (optionally preceded only by `cd <dir> &&`; `resolve_cd` confines the
+/// folder). Any multi-command chain, `|`, `;`, `\n`, `||`, or shell
+/// control/negation keyword disqualifies it.
 fn attested_commands(cmd: &str) -> Vec<AttestedCommand> {
     let (outer_env, unwrapped) = unwrap_shell_wrapper(cmd);
     let segments = split_shell_ops(&unwrapped);
@@ -935,23 +1146,24 @@ fn attested_commands(cmd: &str) -> Vec<AttestedCommand> {
             return Vec::new();
         }
         if argv[0] == "cd" {
-            // Only a leading `cd ./<subdir> && <cmd>` strictly inside the checkout is permitted;
-            // requiring the explicit `./` prefix ensures POSIX shells never consult `CDPATH`.
-            if !out.is_empty() || cd.is_some() || *closes_subshell || argv.len() != 2 {
+            // Only one leading `cd <dir> && <cmd>`; `resolve_cd` checks the
+            // folder. An assignment on it (`CDPATH=/x cd ui`) could send it
+            // elsewhere.
+            if !out.is_empty()
+                || cd.is_some()
+                || *closes_subshell
+                || argv.len() != 2
+                || !env.is_empty()
+                || outer_env.iter().any(|kv| kv.starts_with("CDPATH="))
+            {
                 return Vec::new();
             }
             let raw_dir = argv[1].trim();
-            if raw_dir == "." || raw_dir == "./" {
-                continue;
-            }
-            if !raw_dir.starts_with("./") {
+            if raw_dir.is_empty() || raw_dir.starts_with(['-', '~']) || raw_dir.contains(['$', '`'])
+            {
                 return Vec::new();
             }
-            let clean_dir = crate::token_opt::normalize_owned_path(raw_dir);
-            if clean_dir.starts_with('-') || !owned_path(&clean_dir) {
-                return Vec::new();
-            }
-            cd = Some(clean_dir);
+            cd = Some(raw_dir.to_string());
             continue;
         }
         // Exactly one non-`cd` command per shell invocation: no earlier command

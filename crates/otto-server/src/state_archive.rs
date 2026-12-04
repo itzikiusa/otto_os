@@ -812,6 +812,10 @@ async fn restore_owned(
     if let Err(e) = ctx.agent_runtime.settle_after_restore().await {
         tracing::warn!("state_archive: runtime settle after restore failed: {e}");
     }
+    // A 0.7.9 archive brings back built-in presets with 600 s step budgets.
+    if let Err(e) = ctx.flows.normalize_preset_budgets().await {
+        tracing::warn!("state_archive: Thread Flow preset budgets after restore: {e}");
+    }
     if let Err(e) = ctx.ide.projects.reload_from_db(&ctx.pool).await {
         tracing::warn!("state_archive: failed to reload IDE projects after restore: {e}");
     }

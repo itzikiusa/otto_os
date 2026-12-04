@@ -2120,11 +2120,14 @@ workspace with the Agents View grant. A client can subscribe to that topic and m
 ```
 
 `root_session_id` is omitted when the run has no linked thread. The payload is
-the full changed row for `run`, `step`, `task`, `question`, `finding` and
-`agent`. The example abbreviates the task row. The `metrics` payload is
-`FlowRunMetrics`. The `summary` payload is
+the full changed row for `step`, `task`, `question`, `finding` and `agent`.
+The example abbreviates the task row. The `run` payload is a lean header: the
+`ThreadFlowRun` without `prompt`, `config`, `context_digest`,
+`summary_markdown`, `comparison` and `metrics` (status, current step, error and
+timestamps stay). The `metrics` payload is `FlowRunMetrics`. The `summary`
+payload is
 `{summary_markdown: string | null, comparison: ComparisonMetric[] | null}`.
-Events are broadcast as soon as the data and audit record commit together.
-The per-event row payload is capped at 64 KiB. Use
+Events are broadcast as soon as the data and audit record commit together. A payload over 64 KiB is clipped and carries `"_clipped": true`:
+treat it as a signal to refetch the REST snapshot rather than as the row. Use
 the REST snapshot after reconnect or a `resync` frame. See the
 [Thread Flows REST contract](./api.md#thread-flows).

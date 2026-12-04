@@ -7,6 +7,23 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.7.10
 
+- **Thread Flows — no default step time cap & continuous live-command heartbeats.**
+  - Removed the hardcoded 10-minute (`600 s`) active-time kill from all 10 built-in Thread Flow presets (`budget_secs = 0`, unlimited by default) and automatically refreshed untouched factory built-ins on boot while preserving user overrides; resuming a run that failed from an active-time budget also clears its cap.
+  - Kept actively running commands/subagents alive indefinitely without capping stall extensions at 2 (idle-silence nudges only trigger when nothing is running; a silent agent with no time limit is nudged once and never stopped).
+  - Updated Flow Preset Editor / Steps UI to support `0` (no time limit).
+- **Thread Flows — one live flow per thread & monorepo packages.**
+  - *Single live flow per thread:* starting a flow, or resuming an older one, in a thread that already has a queued, running, waiting or paused flow is refused (409, naming the blocking run) so two flows can no longer interleave turns in one conversation.
+  - *Monorepo package checkouts:* a flow can run in a package folder inside a larger repository; task paths are prefixed once, the context digest, diffs and task-list paths stay relative to the package, and the Build Gate attests `cd ..` to the repository root while rejecting a `cd` outside the checkout or one carrying `CDPATH`; flow workers of every CLI run with an empty `CDPATH`.
+- **Chat issue/PR references only link when they are references.**
+  - A bare `#1` / `#2` (a numbered list item or finding) stays plain text; `PR #265`, `issue #12`, `fixes #3` and `owner/repo#123` still become pull-request/issue chips.
+- **Antigravity (`agy`) mid-turn steering in Threads.**
+  - Enabled native mid-turn steering for `agy acp` threads by sending a steering `session/prompt` into the running turn and absorbing the superseded prompt response without ending the turn or retiring active tool calls — unlocking the **Steer** / **Queue** controls, `⌘↵` mid-turn steer shortcut, and **Send now** on queued messages for Antigravity threads.
+- **Threads sidebar — Working threads stay at the top.**
+  - Moved the **Working** section to the very top of the Threads list, above **Pinned** (a pinned thread that is working is lifted into **Working**), instead of dropping active threads into a bottom fold above **History**.
+- **Threads sidebars — dive into provider-native subagents.**
+  - Clicking any subagent row in the left Threads list or under **Subagents** in the right sidebar (including Claude `Agent`/`Task` subagents and Antigravity swarm members, not only delegated child threads) now opens its live **Subagent** detail tab showing the full task prompt, live activity steps, and result/error.
+- **Readable Thread Flow JSON replies (live streaming & completed).**
+  - Formatted structured Thread Flow JSON envelopes (`{"summary": "# ...\n\n...", ...}`) into clean Markdown both once finished and smoothly while streaming so Codex/Claude flow replies no longer render raw escaped `\n\n` JSON walls or jump during streaming.
 - **Mobile New Thread & Flow launcher touch fixes.**
   - *Fix touch-target overlay intercepting every tap on phones:* kept `.nt-back` (`NewThreadStage.svelte`) and `.rp-cfg-btn` (`ReviewPanel.svelte`) positioned as `position: relative; inset: auto` instead of `position: static` on narrow viewports so `app.css`'s coarse-pointer `.btn.small::after` hit-target expansion stays bounded to the button instead of covering the entire New Thread stage and redirecting taps on **Run a flow** or the composer back to Threads.
   - *Fix `+` (New thread) on history-only phone lists:* tracked explicit `startNewThread()` requests via `draftRequestSeq` so tapping `+` on a phone workspace with only closed/history threads always opens the New Thread stage reliably (including on repeated visits after Back).

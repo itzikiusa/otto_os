@@ -277,17 +277,31 @@ impl Store {
         .bind(filters.session_id)
         .bind(status)
         .bind(filters.limit.unwrap_or(50).min(500))
-        .fetch_all(&self.pool)
+        .fetch_all(self.pool.reader())
         .await
         .map_err(db)?;
         rows.iter().map(|row| decode(row)).collect()
+    }
+
+    /// A run other than `except` still active (or resumable from a pause) in
+    /// this root thread.
+    pub async fn live_run_on_root(&self, root: &str, except: Option<&str>) -> Result<Option<Id>> {
+        sqlx::query_scalar(
+            "SELECT id FROM thread_flow_runs WHERE root_session_id = ?1 AND (?2 IS NULL OR id <> ?2)
+             AND status IN ('queued','running','waiting_input','paused') LIMIT 1",
+        )
+        .bind(root)
+        .bind(except)
+        .fetch_optional(self.pool.reader())
+        .await
+        .map_err(db)
     }
 
     pub async fn stale_runs(&self) -> Result<Vec<Id>> {
         sqlx::query_scalar(
             "SELECT id FROM thread_flow_runs WHERE status IN ('running','queued','waiting_input')",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.pool.reader())
         .await
         .map_err(db)
     }
@@ -302,7 +316,7 @@ impl Store {
             "WHERE workspace_id IS NULL OR workspace_id = ? ORDER BY workspace_id IS NOT NULL, id",
         ))
         .bind(ws)
-        .fetch_all(&self.pool)
+        .fetch_all(self.pool.reader())
         .await
         .map_err(db)?;
         rows.iter().map(|row| decode(row)).collect()
@@ -317,17 +331,35 @@ impl Store {
     pub async fn seed_presets(&self, rows: &[FlowPreset]) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(db)?;
         for row in rows {
-            let exists = sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT 1 FROM thread_flow_presets WHERE id = ?)",
+            let existing = sqlx::query_as::<_, (Option<String>, String)>(
+                "SELECT created_by, updated_at FROM thread_flow_presets WHERE id = ?",
             )
             .bind(&row.id)
-            .fetch_one(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(db)?;
-            if !exists {
-                put(&mut tx, row).await?;
+            // Compare instants, not text: stored rows say `Z`, chrono writes `+00:00`.
+            let factory = |at: &str| {
+                chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|t| t.timestamp() == 0)
+            };
+            match existing {
+                None => put(&mut tx, row).await?,
+                // Refresh untouched factory built-ins so new defaults (e.g. unlimited step time)
+                // reach existing databases without clobbering user edits or workspace overrides.
+                Some((None, updated_at)) if factory(&updated_at) => put(&mut tx, row).await?,
+                Some(_) => {}
             }
         }
+        normalize_legacy_budgets(&mut tx).await?;
+        tx.commit().await.map_err(db)
+    }
+
+    /// Lift the retired 600 s factory step cap from every built-in row,
+    /// including edited copies and `@workspace` overrides. Safe to repeat,
+    /// e.g. after a state archive restores rows written by an older build.
+    pub async fn normalize_preset_budgets(&self) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        normalize_legacy_budgets(&mut tx).await?;
         tx.commit().await.map_err(db)
     }
 
@@ -344,10 +376,10 @@ impl Store {
         let _write = self.writes.lock().await;
         let mut tx = self.pool.begin().await.map_err(db)?;
         put(&mut tx, &snap.run).await?;
-        let mut payloads = vec![("run", json!(snap.run))];
+        let mut payloads = vec![("run", run_header(&snap.run))];
         put_rows(&mut tx, &snap.steps.iter().collect::<Vec<_>>()).await?;
         payloads.extend(snap.steps.iter().map(|step| ("step", json!(step))));
-        record(&mut tx, &snap.run.id, &payloads).await?;
+        record(&mut tx, &snap.run.id, &mut payloads).await?;
         tx.commit().await.map_err(db)?;
         self.publish(&snap.run, payloads);
         Ok(())
@@ -364,10 +396,19 @@ impl Store {
         let mut after = before.clone();
         let mut payloads = Vec::new();
         let result = f(&mut after, &mut payloads)?;
-        if after.agents.len() > 1200
+        // Settled history never counts against the live caps, so a flow
+        // running for days cannot brick itself: only unfinished agents and
+        // findings still in play do.
+        let unfinished = after.agents.iter().filter(|a| a.finished_at.is_none());
+        let in_play = after
+            .findings
+            .iter()
+            .filter(|f| !matches!(f.status, FindingStatus::Refuted | FindingStatus::Deduped));
+        if unfinished.count() > 1200
+            || after.agents.len() > 10_000
             || after.tasks.len() > 400
             || after.questions.len() > 200
-            || after.findings.len() > 800
+            || in_play.count() > 800
         {
             return Err(Error::Conflict(
                 "Thread Flow exceeded its snapshot row limits".into(),
@@ -384,7 +425,7 @@ impl Store {
                 header.summary_markdown = before.run.summary_markdown.clone();
                 header.comparison = before.run.comparison.clone();
                 if header != before.run {
-                    payloads.push(("run", json!(after.run)));
+                    payloads.push(("run", run_header(&after.run)));
                 }
                 if after.run.metrics != before.run.metrics {
                     payloads.push(("metrics", json!(after.run.metrics)));
@@ -416,7 +457,7 @@ impl Store {
             save!(findings, "finding");
             save!(agents, "agent");
         }
-        record(&mut tx, id, &payloads).await?;
+        record(&mut tx, id, &mut payloads).await?;
         tx.commit().await.map_err(db)?;
         self.publish(&after.run, payloads);
         Ok(result)
@@ -426,7 +467,7 @@ impl Store {
         let value: Option<String> = sqlx::query_scalar(
             "SELECT payload_json -> '$.value' FROM thread_flow_events WHERE run_id = ? AND kind = 'checkpoint'
              AND json_extract(payload_json, '$.key') = ? ORDER BY seq DESC LIMIT 1",
-        ).bind(run).bind(key).fetch_optional(&self.pool).await.map_err(db)?;
+        ).bind(run).bind(key).fetch_optional(self.pool.reader()).await.map_err(db)?;
         value
             .as_deref()
             .map(serde_json::from_str)
@@ -469,25 +510,105 @@ async fn changed<T: Row + PartialEq>(
     Ok(())
 }
 
-async fn record(conn: &mut SqliteConnection, run: &str, payloads: &Payloads) -> Result<()> {
+/// The live `run` event: status and progress, without the request text,
+/// configuration, digest or summary (`metrics`/`summary` have their own events
+/// and the snapshot carries everything).
+fn run_header(run: &ThreadFlowRun) -> Value {
+    let mut value = json!(run);
+    if let Value::Object(map) = &mut value {
+        for key in [
+            "prompt",
+            "config",
+            "context_digest",
+            "summary_markdown",
+            "comparison",
+            "metrics",
+        ] {
+            map.remove(key);
+        }
+    }
+    value
+}
+
+/// Clip the longest strings until `value` serializes within `limit` bytes.
+fn fit(value: &mut Value, limit: usize) -> bool {
+    let mut cap = limit / 2;
+    while value.to_string().len() > limit {
+        if cap < 64 {
+            return false;
+        }
+        clip_strings(value, cap);
+        cap /= 2;
+    }
+    true
+}
+
+fn clip_strings(value: &mut Value, cap: usize) {
+    match value {
+        Value::String(s) if s.len() > cap => {
+            s.truncate(s.floor_char_boundary(cap));
+            s.push('…');
+        }
+        Value::Array(items) => items.iter_mut().for_each(|v| clip_strings(v, cap)),
+        Value::Object(map) => map.values_mut().for_each(|v| clip_strings(v, cap)),
+        _ => {}
+    }
+}
+
+async fn normalize_legacy_budgets(conn: &mut SqliteConnection) -> Result<()> {
+    // 600 s was the factory budget (default and every step) before unlimited
+    // (0). Only a built-in row still exactly at those factory values is
+    // lifted; a row with any other budget carries a person's deliberate caps.
+    sqlx::query(
+        "UPDATE thread_flow_presets SET config_json = json_set(config_json,
+             '$.default_step_budget_secs', 0,
+             '$.steps', json((SELECT json_group_array(json(json_set(step.value, '$.budget_secs', 0))
+                 ORDER BY step.key) FROM json_each(config_json, '$.steps') AS step)))
+         WHERE builtin = 1 AND json_extract(config_json, '$.default_step_budget_secs') = 600
+         AND NOT EXISTS (SELECT 1 FROM json_each(config_json, '$.steps') AS step
+             WHERE json_extract(step.value, '$.budget_secs') IS NOT 600)",
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
+async fn record(conn: &mut SqliteConnection, run: &str, payloads: &mut Payloads) -> Result<()> {
     if payloads.is_empty() {
         return Ok(());
     }
     let now = Utc::now().to_rfc3339();
     let mut events = Vec::with_capacity(payloads.len());
-    for (kind, value) in payloads {
-        let data = value.to_string();
-        let limit = if *kind == "checkpoint" {
-            128 * 1024
-        } else {
-            64 * 1024
-        };
-        if data.len() > limit {
-            return Err(Error::PayloadTooLarge(format!(
-                "Thread Flow {kind} exceeds {limit} bytes"
-            )));
+    let mut keys = Vec::new();
+    for (kind, value) in payloads.iter_mut() {
+        let checkpoint = *kind == "checkpoint";
+        let limit = if checkpoint { 128 * 1024 } else { 64 * 1024 };
+        if value.to_string().len() > limit {
+            // Never fail a commit on one oversized text: clip it, keeping
+            // a checkpoint's key intact (the envelope is well under 1 KiB).
+            tracing::warn!(%run, %kind, "clipping an oversized Thread Flow audit payload");
+            let target = if checkpoint {
+                &mut value["value"]
+            } else {
+                &mut *value
+            };
+            if !fit(target, limit - 1024) {
+                if checkpoint {
+                    tracing::warn!(%run, "keeping an oversized Thread Flow checkpoint");
+                } else if let Value::Object(map) = value {
+                    map.retain(|_, v| !v.is_array() && !v.is_object());
+                }
+            }
+            // The live event is incomplete: clients refetch the snapshot.
+            if !checkpoint && let Value::Object(map) = value {
+                map.insert("_clipped".into(), Value::Bool(true));
+            }
         }
-        events.push((kind, data));
+        if checkpoint && let Some(key) = value["key"].as_str() {
+            keys.push(key.to_string());
+        }
+        events.push((*kind, value.to_string()));
     }
     sqlx::query(
         "INSERT INTO thread_flow_events (run_id, kind, payload_json, created_at)
@@ -509,5 +630,21 @@ async fn record(conn: &mut SqliteConnection, run: &str, payloads: &Payloads) -> 
     .execute(&mut *conn)
     .await
     .map_err(db)?;
+    if !keys.is_empty() {
+        // Only the newest checkpoint per key is ever read; drop superseded rows.
+        sqlx::query(
+            "DELETE FROM thread_flow_events WHERE run_id = ?1 AND kind = 'checkpoint'
+             AND json_extract(payload_json, '$.key') IN (SELECT value FROM json_each(?2))
+             AND seq < (SELECT max(newer.seq) FROM thread_flow_events AS newer
+                 WHERE newer.run_id = ?1 AND newer.kind = 'checkpoint'
+                 AND json_extract(newer.payload_json, '$.key')
+                     = json_extract(thread_flow_events.payload_json, '$.key'))",
+        )
+        .bind(run)
+        .bind(serde_json::to_string(&keys)?)
+        .execute(&mut *conn)
+        .await
+        .map_err(db)?;
+    }
     Ok(())
 }

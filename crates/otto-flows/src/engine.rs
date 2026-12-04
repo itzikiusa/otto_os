@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -6,10 +6,9 @@ use otto_core::{Error, Id, Result, cancel_signal::CancelSignal, new_id};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::service::{FlowsService, checkpoint, park};
-use crate::token_opt::{build_context_digest, clip, git_root, tree};
+use crate::service::{FlowsService, checkpoint};
+use crate::token_opt::{build_context_digest, clip, git_root, is_owned, tree};
 use crate::types::*;
-use crate::watchdog;
 
 mod agents;
 mod review;
@@ -56,7 +55,7 @@ pub(crate) struct TaskDraft {
     #[serde(
         alias = "owned_paths",
         alias = "files",
-        deserialize_with = "null_as_default"
+        deserialize_with = "crate::types::lenient_strings"
     )]
     pub(crate) owned_files: Vec<String>,
 }
@@ -66,7 +65,7 @@ pub(crate) struct QuestionDraft {
     pub(crate) question: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub(crate) context: String,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "crate::types::lenient_strings")]
     pub(crate) options: Vec<String>,
 }
 
@@ -144,23 +143,7 @@ pub(crate) async fn drive(
             "stored steps do not match the flow configuration".into(),
         ));
     }
-    let resources =
-        watchdog::sample(&initial.run.cwd, &service.worktrees, &initial.run.config).await?;
-    let dispatch = service
-        .store
-        .change(id, |snap, _| {
-            if snap.run.status != RunStatus::Running || cancel.is_cancelled() {
-                return Ok(false);
-            }
-            snap.run.metrics.resources = Some(resources.clone());
-            if resources.warning.is_some() {
-                park(snap, RunStatus::Paused, resources.warning);
-                return Ok(false);
-            }
-            Ok(true)
-        })
-        .await?;
-    if !dispatch {
+    if !service.admit(id, cancel).await? {
         return Ok(());
     }
     let repo = prepare(service, &initial.run, cancel).await?;
@@ -175,17 +158,13 @@ pub(crate) async fn drive(
         ) {
             continue;
         }
-        let resources =
-            watchdog::sample(&snap.run.cwd, &service.worktrees, &snap.run.config).await?;
+        if !service.admit(id, cancel).await? {
+            return Ok(());
+        }
         let running = service
             .store
             .change(id, |s, _| {
                 if s.run.status != RunStatus::Running || cancel.is_cancelled() {
-                    return Ok(false);
-                }
-                s.run.metrics.resources = Some(resources.clone());
-                if resources.warning.is_some() {
-                    park(s, RunStatus::Paused, resources.warning);
                     return Ok(false);
                 }
                 let step = &mut s.steps[index];
@@ -216,7 +195,12 @@ pub(crate) async fn drive(
         let Some(summary) = stage.run().await? else {
             return Ok(());
         };
-        service
+        let note = format!(
+            "✓ {} done.\n{}",
+            snap.steps[index].title,
+            clip(&summary, 1_500)
+        );
+        let completed = service
             .store
             .change(id, |s, _| {
                 if stage.live(s) && s.run.status == RunStatus::Running {
@@ -224,10 +208,14 @@ pub(crate) async fn drive(
                     step.status = StepStatus::Completed;
                     step.output_summary = Some(summary);
                     step.finished_at = Some(Utc::now());
+                    return Ok(true);
                 }
-                Ok(())
+                Ok(false)
             })
             .await?;
+        if completed {
+            service.notify_root(&snap.run, &note).await;
+        }
     }
     service
         .store
@@ -363,7 +351,8 @@ impl Stage<'_> {
                     self.mark("full-review-round", json!(round)).await?;
                     round
                 };
-                if !self.review_round(round, self.run.config.require_build_gate_before_review).await? {
+                let steps = self.service.store.snapshot(&self.run.id).await?.steps;
+                if !self.review_round(round, self.need_gate(&steps)).await? {
                     return Ok(None);
                 }
                 let has_skeptic_step = self.run.config.steps.iter().skip(self.step.step_order + 1)
@@ -385,6 +374,9 @@ impl Stage<'_> {
                 review::GateOutcome::SkippedNoCheckout => Ok(Some(
                     "Build/test gate skipped (read-only flow outside a Git checkout).".into(),
                 )),
+                review::GateOutcome::PreExisting(reason) => Ok(Some(format!(
+                    "Build/test gate: checks already fail on the working copy this flow started from; continuing. {reason}"
+                ))),
                 review::GateOutcome::Cancelled => Ok(None),
             },
         }
@@ -422,6 +414,13 @@ impl Stage<'_> {
         } else {
             self.parallel_agents()
         };
+        let scan_path = |n: usize| {
+            self.service
+                .worktrees
+                .join(&self.run.id)
+                .join(format!("scan-{}-{n}", self.spec.key))
+        };
+        let planner_count = planners.len();
         let replies = stream::iter(planners.into_iter().enumerate().map(
             |(n, assignment)| async move {
                 let key = format!("planner-{n}");
@@ -429,27 +428,18 @@ impl Stage<'_> {
                     && let (Some(root), Some(stamp)) =
                         (self.repo.root.as_deref(), self.repo.baseline.as_deref())
                 {
-                    let root_path = Path::new(root);
-                    let path = self
-                        .service
-                        .worktrees
-                        .join(&self.run.id)
-                        .join(format!("scan-{}-{n}", self.spec.key));
+                    let path = scan_path(n);
                     if !path.is_dir() {
-                        crate::token_opt::prepare_worktree(root_path, &path, stamp).await?;
+                        crate::token_opt::prepare_worktree(Path::new(root), &path, stamp).await?;
                     }
-                    // Preserve the relative subdirectory when the flow was
-                    // launched inside a subfolder of the repo (e.g. `ui/`).
-                    let rel = Path::new(&self.run.cwd)
-                        .strip_prefix(root_path)
-                        .ok()
-                        .filter(|p| !p.as_os_str().is_empty());
-                    let target = rel.map_or_else(|| path.clone(), |r| path.join(r));
-                    Some(if target.is_dir() { target } else { path })
+                    Some(self.subdir(&path))
                 } else {
                     None
                 };
-                let mut call = agents::Call::new(role, &key, prompt).assignment(assignment);
+                // Baseline measurements compete for the machine like builds.
+                let mut call = agents::Call::new(role, &key, prompt)
+                    .assignment(assignment)
+                    .heavy(self.spec.key == "perf_scan");
                 // In a Git repo, require an isolated worktree before granting
                 // shell/write access so measurements never mutate the live tree.
                 if needs_shell && (isolated_cwd.is_some() || self.repo.root.is_none()) {
@@ -465,6 +455,15 @@ impl Stage<'_> {
         .collect::<Result<Vec<_>>>()?;
         if replies.iter().any(Option::is_none) {
             return Ok(None);
+        }
+        // Every planner reply is checkpointed, so the scan checkouts are done.
+        if needs_shell && let Some(root) = self.repo.root.as_deref() {
+            for n in 0..planner_count {
+                let path = scan_path(n);
+                if path.is_dir() {
+                    self.service.remove_checkout(Path::new(root), &path).await;
+                }
+            }
         }
         let replies: Vec<_> = replies.into_iter().flatten().collect();
         let mut summary = replies
@@ -525,7 +524,11 @@ impl Stage<'_> {
             .map(|r| r.report.summary))
     }
 
+    /// Earlier phases' summaries in order, within about 24 000 bytes. The
+    /// first phase (usually the plan) anchors the rest, so it keeps at least
+    /// a third of the budget; the others share what remains evenly.
     async fn prior_summaries(&self) -> Result<String> {
+        const BUDGET: usize = 24_000;
         let snap = self.service.store.snapshot(&self.run.id).await?;
         let items: Vec<(&str, &str)> = snap
             .steps
@@ -537,13 +540,70 @@ impl Stage<'_> {
                     .map(|v| (s.title.as_str(), v))
             })
             .collect();
-        let per_step = (24_000 / items.len().max(1)).clamp(4_000, 16_000);
-        let mut reports: Vec<String> = items
-            .into_iter()
-            .map(|(title, summary)| format!("{title}: {}", clip(summary, per_step)))
-            .collect();
-        reports.reverse();
-        Ok(clip(&reports.join("\n"), 24_000).to_string())
+        let Some(((title, first), rest)) = items.split_first() else {
+            return Ok(String::new());
+        };
+        let head = format!(
+            "{title}: {}",
+            clip(first, (BUDGET / items.len()).max(BUDGET / 3))
+        );
+        let share = BUDGET.saturating_sub(head.len()) / rest.len().max(1);
+        let mut reports = vec![head];
+        reports.extend(rest.iter().map(|(title, summary)| {
+            format!(
+                "{title}: {}",
+                clip(summary, share.saturating_sub(title.len() + 3))
+            )
+        }));
+        Ok(reports.join("\n"))
+    }
+
+    /// Steps whose only durable output is their summary.
+    fn summary_only(&self) -> bool {
+        summary_only(self.spec.kind, &self.spec.key)
+    }
+
+    /// The flow folder relative to the Git root (empty at the root).
+    fn rel(&self) -> &Path {
+        self.repo
+            .root
+            .as_deref()
+            .and_then(|root| Path::new(&self.run.cwd).strip_prefix(root).ok())
+            .unwrap_or(Path::new(""))
+    }
+
+    /// The flow folder inside a checkout of its repository.
+    fn subdir(&self, checkout: &Path) -> PathBuf {
+        let rel = self.rel();
+        let target = checkout.join(rel);
+        if rel.as_os_str().is_empty() || !target.is_dir() {
+            checkout.to_path_buf()
+        } else {
+            target
+        }
+    }
+
+    /// Task ownership (relative to the flow folder) as repository paths. A
+    /// path an agent already wrote from the repository root (`ui/src/app.ts`
+    /// in a `ui` flow) is kept, never prefixed twice.
+    fn repo_paths(&self, files: &[String]) -> Vec<String> {
+        repo_paths(&self.rel().to_string_lossy(), files)
+    }
+
+    /// Earlier steps of `kind` exist and every one of them was skipped.
+    fn skipped_before(&self, steps: &[ThreadFlowStep], kind: StepKind) -> bool {
+        let mut earlier = steps
+            .iter()
+            .take(self.step.step_order)
+            .filter(|s| self.run.config.steps[s.step_order].kind == kind)
+            .peekable();
+        earlier.peek().is_some() && earlier.all(|s| s.status == StepStatus::Skipped)
+    }
+
+    /// Reviews wait for a build gate unless the flow's gate step was skipped.
+    fn need_gate(&self, steps: &[ThreadFlowStep]) -> bool {
+        self.run.config.require_build_gate_before_review
+            && !self.skipped_before(steps, StepKind::VerifyGate)
     }
 
     async fn final_summary(&self) -> Result<Option<String>> {
@@ -566,21 +626,15 @@ impl Stage<'_> {
             && let Some(root) = self.repo.root.as_deref()
             && let Ok(stamp) = crate::token_opt::tree(Path::new(root)).await
         {
-            let root_path = Path::new(root);
             let path = self
                 .service
                 .worktrees
                 .join(&self.run.id)
                 .join(format!("final-measure-{stamp}"));
             if !path.is_dir() {
-                crate::token_opt::prepare_worktree(root_path, &path, &stamp).await?;
+                crate::token_opt::prepare_worktree(Path::new(root), &path, &stamp).await?;
             }
-            let rel = Path::new(&self.run.cwd)
-                .strip_prefix(root_path)
-                .ok()
-                .filter(|p| !p.as_os_str().is_empty());
-            let target = rel.map_or_else(|| path.clone(), |r| path.join(r));
-            Some(if target.is_dir() { target } else { path })
+            Some(self.subdir(&path))
         } else {
             None
         };
@@ -650,6 +704,29 @@ impl Stage<'_> {
     }
 }
 
+/// Flow-folder paths (`rel` from the repository root) as repository paths.
+pub(crate) fn repo_paths(rel: &str, files: &[String]) -> Vec<String> {
+    files
+        .iter()
+        .map(|file| match file.as_str() {
+            _ if rel.is_empty() => file.clone(),
+            "." => rel.to_string(),
+            _ if is_owned(file, &[rel.to_string()]) => file.clone(),
+            _ => format!("{rel}/{file}"),
+        })
+        .collect()
+}
+
+/// Steps whose only durable output is their summary: a prose reply can
+/// stand in for the JSON report, and Resume can adopt a thread reply.
+pub(crate) fn summary_only(kind: StepKind, key: &str) -> bool {
+    match kind {
+        StepKind::Plan | StepKind::PlanReview | StepKind::Summary | StepKind::FinalSummary => true,
+        StepKind::Scan => key != "security_scan",
+        _ => false,
+    }
+}
+
 pub(crate) fn sanitize_llm_finding(mut f: ReportFlowFindingReq) -> Option<ReportFlowFindingReq> {
     if !f.file_path.trim().is_empty() {
         f.file_path = crate::token_opt::normalize_owned_path(&f.file_path);
@@ -716,9 +793,6 @@ fn has_report_keys(v: &Value) -> bool {
             "answer",
             "approved",
             "skill_checks",
-            "baseline",
-            "after",
-            "metrics",
         ]
         .iter()
         .any(|k| obj.contains_key(*k))
@@ -726,8 +800,60 @@ fn has_report_keys(v: &Value) -> bool {
 }
 
 fn extract_report_value(trimmed: &str, allow_prose_fallback: bool) -> Option<Value> {
+    find_report(trimmed, allow_prose_fallback).or_else(|| {
+        let repaired = repair_json(trimmed);
+        if repaired == trimmed {
+            return None;
+        }
+        find_report(&repaired, allow_prose_fallback)
+    })
+}
+
+/// Fix the slips models make most in hand-written JSON: raw newlines or
+/// tabs inside strings and trailing commas before `}` or `]`.
+fn repair_json(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let (mut in_string, mut escaped) = (false, false);
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if in_string {
+            match c {
+                _ if escaped => {
+                    escaped = false;
+                    out.push(c);
+                }
+                '\\' => {
+                    escaped = true;
+                    out.push(c);
+                }
+                '"' => {
+                    in_string = false;
+                    out.push(c);
+                }
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                _ => out.push(c),
+            }
+        } else if c == '"' {
+            in_string = true;
+            out.push(c);
+        } else if c != ','
+            || !matches!(
+                chars.clone().find(|next| !next.is_whitespace()),
+                Some('}' | ']')
+            )
+        {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn find_report(trimmed: &str, allow_prose_fallback: bool) -> Option<Value> {
+    // A bare object must look like a report; `{}` is an empty report.
     if let Ok(v) = serde_json::from_str::<Value>(trimmed)
-        && v.is_object()
+        && (has_report_keys(&v) || v.as_object().is_some_and(serde_json::Map::is_empty))
     {
         return Some(v);
     }
@@ -758,21 +884,12 @@ fn extract_report_value(trimmed: &str, allow_prose_fallback: bool) -> Option<Val
         fence_candidates.push(body[..close].trim());
         rest = &body[close + 3..];
     }
-    let mut fallback_fence_obj: Option<Value> = None;
     for cand in fence_candidates.into_iter().rev() {
         if let Ok(v) = serde_json::from_str::<Value>(cand)
-            && v.is_object()
+            && has_report_keys(&v)
         {
-            if has_report_keys(&v) {
-                return Some(v);
-            }
-            if allow_prose_fallback && fallback_fence_obj.is_none() {
-                fallback_fence_obj = Some(v);
-            }
+            return Some(v);
         }
-    }
-    if let Some(v) = fallback_fence_obj {
-        return Some(v);
     }
     if !allow_prose_fallback {
         return None;

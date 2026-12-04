@@ -306,13 +306,15 @@ pub fn builtins() -> Vec<FlowPreset> {
                     skippable: kind != FinalSummary,
                     delegate_to_ai: false,
                     multi_model: kind == Plan || matches!(key, "perf_scan" | "security_scan"),
-                    budget_secs: 600,
+                    // 0 = unlimited (no hard active-time kill while the agent is working).
+                    budget_secs: 0,
                     description: description.into(),
                 })
                 .collect();
             let read_only = b.id == "pr-review-readonly";
+            // Only a fix loop spends fix iterations.
             let review_fix_iterations = match b.id {
-                "pr-review-readonly" => 0,
+                _ if !b.steps.iter().any(|step| step.2 == FixLoop) => 0,
                 "review-fix-loop" => 3,
                 _ => 2,
             };
@@ -358,7 +360,7 @@ pub(crate) fn validate(config: &FlowPresetConfig) -> Result<()> {
         || config.review_fix_iterations > 20
         || config.extra_planners.len() > 16
         || config.review_lenses.len() > 32
-        || !(1..=86_400).contains(&config.default_step_budget_secs)
+        || config.default_step_budget_secs > 86_400 * 7
         || config.min_free_disk_gb < 0.0
         || !(1.0..=100.0).contains(&config.max_ram_percent)
         || config.max_total_tokens == Some(0)
@@ -372,7 +374,7 @@ pub(crate) fn validate(config: &FlowPresetConfig) -> Result<()> {
         if !key_valid(&step.key)
             || step.title.trim().is_empty()
             || !keys.insert(&step.key)
-            || step.budget_secs > 86_400
+            || step.budget_secs > 86_400 * 7
         {
             return Err(Error::Invalid(format!(
                 "invalid or duplicate flow step '{}'",

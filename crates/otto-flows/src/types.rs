@@ -88,13 +88,12 @@ impl<'de> Deserialize<'de> for Severity {
             "" | "minor" | "medium" | "moderate" | "warning" | "warn" | "p2" => Ok(Self::Minor),
             "blocker" | "critical" | "p0" | "fatal" => Ok(Self::Blocker),
             "major" | "high" | "error" | "p1" => Ok(Self::Major),
-            "note" | "low" | "info" | "informational" | "nit" | "suggestion" | "p3" => {
-                Ok(Self::Note)
-            }
-            other => Err(serde::de::Error::unknown_variant(
-                other,
-                &["blocker", "major", "minor", "note"],
-            )),
+            "note" | "low" | "info" | "informational" | "nit" | "suggestion" | "p3" | "p4"
+            | "trivial" | "style" => Ok(Self::Note),
+            "showstopper" | "severe" | "sev0" | "sev1" => Ok(Self::Blocker),
+            "important" | "sev2" => Ok(Self::Major),
+            // An unfamiliar label must not discard the whole agent report.
+            _ => Ok(Self::Minor),
         }
     }
 }
@@ -114,14 +113,21 @@ pub enum FindingStatus {
 impl<'de> Deserialize<'de> for FindingStatus {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let raw = String::deserialize(d)?;
-        match raw.trim().to_ascii_lowercase().as_str() {
+        match raw
+            .trim()
+            .to_ascii_lowercase()
+            .replace([' ', '-'], "_")
+            .as_str()
+        {
             "unverified" => Ok(Self::Unverified),
-            "verified" | "confirmed" => Ok(Self::Verified),
-            "refuted" | "false_positive" | "invalid" | "rejected" => Ok(Self::Refuted),
-            "deduped" | "duplicate" => Ok(Self::Deduped),
+            "verified" | "confirmed" | "valid" | "true_positive" | "real" | "accepted"
+            | "still_present" | "unresolved" | "not_fixed" | "open" => Ok(Self::Verified),
+            "refuted" | "false_positive" | "invalid" | "rejected" | "not_a_bug"
+            | "not_an_issue" | "wont_fix" => Ok(Self::Refuted),
+            "deduped" | "duplicate" | "dup" => Ok(Self::Deduped),
             "assigned" => Ok(Self::Assigned),
             "fixed" => Ok(Self::Fixed),
-            "reverified" | "resolved" => Ok(Self::Reverified),
+            "reverified" | "resolved" | "fix_verified" | "closed" => Ok(Self::Reverified),
             other => Err(serde::de::Error::unknown_variant(
                 other,
                 &[
@@ -273,7 +279,8 @@ impl Default for FlowPresetConfig {
             shared_context_digest: true,
             enforce_skill_evals: true,
             use_heavy_lock: true,
-            default_step_budget_secs: 600,
+            // 0 = unlimited: never kill an actively working step on wall-clock time.
+            default_step_budget_secs: 0,
             max_total_tokens: None,
             min_free_disk_gb: 20.0,
             max_ram_percent: 92.0,
@@ -332,6 +339,39 @@ where
     T: Default + Deserialize<'de>,
 {
     Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+/// A line as an integer, a numeric string, `"L12"` or a range like `"12-15"`.
+fn lenient_line<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    Ok(match Option::<Value>::deserialize(d)? {
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .or_else(|| n.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
+            .and_then(|n| u32::try_from(n).ok()),
+        Some(Value::String(s)) => s
+            .trim()
+            .trim_start_matches(['L', 'l'])
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .and_then(|n| n.parse().ok()),
+        _ => None,
+    })
+}
+
+/// A string list that also accepts a single string or scalar items.
+pub(crate) fn lenient_strings<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<String>, D::Error> {
+    let text = |v: Value| match v {
+        Value::String(s) => Some(s),
+        Value::Null => None,
+        other => Some(other.to_string()),
+    };
+    Ok(match Option::<Value>::deserialize(d)? {
+        Some(Value::Array(items)) => items.into_iter().filter_map(text).collect(),
+        Some(value) => text(value).into_iter().collect(),
+        None => Vec::new(),
+    })
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -583,6 +623,8 @@ pub struct ControlFlowReq {
 
 #[derive(Debug, Deserialize)]
 pub struct AnswerFlowQuestionReq {
+    /// Optional when `dismiss` is true.
+    #[serde(default)]
     pub answer: String,
     #[serde(default)]
     pub dismiss: bool,
@@ -609,7 +651,7 @@ pub struct ReportFlowFindingReq {
     pub title: String,
     #[serde(alias = "file", alias = "path", deserialize_with = "null_or_default")]
     pub file_path: String,
-    #[serde(alias = "line")]
+    #[serde(alias = "line", deserialize_with = "lenient_line")]
     pub line_start: Option<u32>,
     pub symbol: Option<String>,
     #[serde(alias = "description", deserialize_with = "null_or_default")]

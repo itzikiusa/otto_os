@@ -216,7 +216,10 @@ impl Ticket {
         self.enqueued.elapsed().as_secs()
     }
 
-    pub(crate) async fn acquire(&mut self, lease_for: Duration) -> Result<HeavyLockLease> {
+    /// Wait for the lock. `lease_for` bounds an HTTP caller's lease; the
+    /// engine passes `None` and releases through `remove_agent` when its
+    /// agent settles, so a long build is never cut off mid-command.
+    pub(crate) async fn acquire(&mut self, lease_for: Option<Duration>) -> Result<HeavyLockLease> {
         loop {
             let lock = &self.lock;
             let notified = lock.changed.notified();
@@ -241,15 +244,17 @@ impl Ticket {
                         acquired_at: Utc::now(),
                     });
                     self.granted = true;
-                    let id = self.id.clone();
-                    let weak = Arc::downgrade(lock);
-                    let expiry = tokio::spawn(async move {
-                        tokio::time::sleep(lease_for).await;
-                        if let Some(lock) = weak.upgrade() {
-                            lock.release(&id);
-                        }
-                    });
-                    st.expiry = Some(expiry.abort_handle());
+                    if let Some(lease_for) = lease_for {
+                        let id = self.id.clone();
+                        let weak = Arc::downgrade(lock);
+                        let expiry = tokio::spawn(async move {
+                            tokio::time::sleep(lease_for).await;
+                            if let Some(lock) = weak.upgrade() {
+                                lock.release(&id);
+                            }
+                        });
+                        st.expiry = Some(expiry.abort_handle());
+                    }
                     lock.notify();
                     return Ok(HeavyLockLease {
                         lease_id: self.id.clone(),
@@ -280,10 +285,10 @@ mod tests {
     async fn an_undelivered_grant_releases_immediately() {
         let lock = Arc::new(HeavyLockManager::default());
         let mut dropped = queue(&lock, "abandoned during admission");
-        dropped.acquire(Duration::from_secs(3600)).await.unwrap();
+        dropped.acquire(None).await.unwrap();
         drop(dropped);
         let mut next = queue(&lock, "next");
-        tokio::time::timeout(Duration::from_secs(1), next.acquire(Duration::from_secs(5)))
+        tokio::time::timeout(Duration::from_secs(1), next.acquire(None))
             .await
             .unwrap()
             .unwrap();
@@ -298,20 +303,44 @@ mod tests {
         let mut c = queue(&lock, "c");
         let mut d = queue(&lock, "d");
         drop(abandoned);
-        a.acquire(Duration::from_millis(25)).await.unwrap();
+        a.acquire(Some(Duration::from_millis(25))).await.unwrap();
         a.deliver();
         assert_eq!(lock.status().queue_depth, 2);
         let d = tokio::spawn(async move {
-            d.acquire(Duration::from_secs(2)).await.unwrap();
+            d.acquire(Some(Duration::from_secs(2))).await.unwrap();
             d.deliver();
         });
-        let c = tokio::time::timeout(Duration::from_secs(2), c.acquire(Duration::from_secs(2)))
-            .await
-            .unwrap()
-            .unwrap();
+        let c = tokio::time::timeout(
+            Duration::from_secs(2),
+            c.acquire(Some(Duration::from_secs(2))),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert!(!d.is_finished());
         assert!(lock.release(&c.lease_id));
         d.await.unwrap();
         assert_eq!(lock.status().holder.unwrap().agent_id, "d");
+    }
+
+    #[tokio::test]
+    async fn an_engine_lease_never_expires_and_ends_with_its_agent() {
+        let lock = Arc::new(HeavyLockManager::default());
+        let mut build = queue(&lock, "builder");
+        build.acquire(None).await.unwrap();
+        build.deliver();
+        let mut next = queue(&lock, "next");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), next.acquire(None))
+                .await
+                .is_err(),
+            "an engine lease has no expiry"
+        );
+        lock.remove_agent("builder");
+        tokio::time::timeout(Duration::from_secs(1), next.acquire(None))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lock.status().holder.unwrap().agent_id, "next");
     }
 }
