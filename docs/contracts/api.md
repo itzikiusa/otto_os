@@ -7683,8 +7683,10 @@ Local container console backed by any Docker Engine API v1.47 Unix socket (Docke
 Thread Flows run independent orchestration in Threads. They use the ordinary
 bearer credential and the `Agents` feature. GET requires `View` and workspace
 Viewer access. Mutations require `Edit` and workspace Editor access. Global
-preset writes require root. The workspace of a stored run or preset determines
-access on ID-based routes.
+preset writes require a root credential with global scope. The workspace of
+a stored run or preset determines access on ID-based routes. Non-root callers
+use a project workspace for flows because the system Scratch workspace
+gives every user implicit membership.
 
 | Method | Path relative to `/api/v1` | Request and response |
 |---|---|---|
@@ -7717,8 +7719,18 @@ Start takes `{preset_id, root_session_id?, title?, prompt, cwd, skills?,
 external_links?, instructions?, config_override?}`. `preset_id` can be a slug,
 custom ID, or shortcut. A missing `root_session_id` creates a Threads runtime
 session. An attached thread must belong to the caller and workspace. The
-resolved config and provider choices are persisted with the run. On restart,
-stale queued or running runs become paused.
+absolute `cwd` and its Git checkout root must resolve within the workspace.
+The daemon rechecks the directory on resume. The resolved config and provider
+choices are persisted with the run. On restart, stale queued or running runs
+become paused. Runs already awaiting answers retain their open questions.
+
+Git write tasks use independent worktrees, including when `max_worktrees`
+is 1. Integration requires the original Git branch and HEAD. An integration
+that overlaps pre-existing dirty files or newer changes to the same files
+fails with the user checkout and index intact. Paused runs
+retain unfinished checkouts. Integrated and terminal worktrees are cleaned
+up by the daemon. A later delta review starts a fresh session and requires
+the preceding Git source checkpoint.
 
 `FlowPresetConfig` contains ordered `steps`, `roles`, `extra_planners`,
 `review_lenses`, `max_parallel_agents`, `max_worktrees`, `session_mode`,
@@ -7744,7 +7756,22 @@ include `tokens_in`, `tokens_out`, `tokens_cached`, `tokens_saved_estimate`,
 `free_disk_gb`, `cpu_load_pct`, `ram_used_pct`, `warning`, and `sampled_at`.
 Comparison rows contain `metric`, `baseline`, `after`, `delta`, `improved`,
 and `unit`. Skill check rows contain `skill`, `kind`, `passed`, and `detail`.
-A null pass value marks a pending check.
+A null pass value marks a pending check. Task completion requires this attempt's
+skill evidence and, when enabled, its evaluation evidence. The engine assigns
+`ready_for_review` and `done` after integration and validation. A task PATCH can
+record notes and checks while it runs.
+
+When `max_total_tokens` is configured, utilization measures reported input
+plus output against the cap. Cached tokens are a subset of input. The daemon
+allows one turn with unsettled usage at a time and stops dispatching at the
+cap. The final reported usage may exceed the cap by one turn. Without a cap,
+utilization measures active worker time against the step budgets. Token savings
+are estimates based on omitted prompt bytes.
+
+The daemon retains the latest 256 ordinary audit events per run alongside
+restart checkpoints. An individual live row payload is capped at 64 KiB.
+Oversized writes return 413. Snapshots allow up to 400 tasks, 200 questions,
+800 findings and 1,200 agents.
 
 | Entity | Status values |
 |---|---|
@@ -7765,7 +7792,9 @@ symbol?, claim, evidence?, reviewer_session_id?}`. Severity is `blocker`,
 `major`, `minor`, or `note`. A heavy-lock holder identifies the `lease_id`,
 `run_id`, `agent_id`, `command_label`, and `acquired_at`. A waiter identifies
 the run and agent, command label, and `enqueued_at`. Lock time counts toward
-`lock_wait_secs` and extends the active-time deadline.
+`lock_wait_secs` and extends the active-time deadline. The run metrics count
+its own queued waiters. The status endpoint counts all waiters visible to
+the caller.
 
 The outward MCP read tools are `otto.list_thread_flow_presets`,
 `otto.list_thread_flows`, and `otto.get_thread_flow`. Governed mutations are

@@ -2,9 +2,9 @@
   // The picked preset's one-glance launch config: who runs it, what it will
   // do, skills, links (pprof / OTel / trace URLs stand out for Performance
   // Optimization), the four knobs people change most, Edit preset and Launch.
-  import type { FlowPreset } from '../../../lib/api/types';
+  import type { FlowPreset, FlowRoleAssignment } from '../../../lib/api/types';
   import Icon from '../../../lib/components/Icon.svelte';
-  import { clampInt, presetIcon, presetSummary } from './flowModel';
+  import { clampInt, presetIcon, presetSummary, shortcutLabel } from './flowModel';
   import { roleLabel } from './flowProviders';
 
   interface Quick {
@@ -29,20 +29,22 @@
   const c = $derived(preset.config);
   const perf = $derived(c.capture_before_after || preset.category === 'performance');
   const summary = $derived(presetSummary({ ...c, ...quick, skills: c.skills }));
+  // An unset role inherits: say so, so "Claude · Opus" is never mistaken for a pin.
+  const who = (a: FlowRoleAssignment | null | undefined): string => `${roleLabel(a)}${a?.provider ? '' : ' (default)'}`;
 </script>
 
 <section class="fqc" aria-label="{preset.name} launch settings" data-testid="flow-quick-config">
   <header class="fqc-head">
     <Icon name={presetIcon(preset.icon)} size={14} />
     <strong class="ellipsis">{preset.name}</strong>
-    {#if viaShortcut && preset.shortcut}<span class="fqc-via">via {preset.shortcut}</span>{/if}
+    {#if viaShortcut && preset.shortcut}<span class="fqc-via">via {shortcutLabel(preset.shortcut)}</span>{/if}
     <span class="fqc-grow"></span>
     <button type="button" class="btn small ghost" data-testid="flow-quick-edit" onclick={onedit}>Edit preset</button>
     <button type="button" class="icon-btn" aria-label="Clear flow preset" title="Clear flow preset" onclick={onclear}><Icon name="x" size={12} /></button>
   </header>
   <p class="fqc-sum" data-testid="flow-quick-summary">{summary}</p>
-  <p class="fqc-models" title="Unset roles run your default agent on its most capable model">
-    Plan · {roleLabel(c.roles.planner)} &nbsp;·&nbsp; Build · {roleLabel(c.roles.implementer)} &nbsp;·&nbsp; Review · {roleLabel(c.roles.lens_reviewer)}
+  <p class="fqc-models" title="(default) = your default agent on its most capable model — never a cheaper one. Change it in Edit preset › Advanced." data-testid="flow-quick-models">
+    Plan · {who(c.roles.planner)} &nbsp;·&nbsp; Build · {who(c.roles.implementer)} &nbsp;·&nbsp; Review · {who(c.roles.lens_reviewer)}
   </p>
   <div class="fqc-grid">
     <label class="fqc-field">

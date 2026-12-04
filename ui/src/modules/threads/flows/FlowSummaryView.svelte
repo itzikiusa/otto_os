@@ -4,12 +4,19 @@
   // delta re-reviews / dedup saved, the heavy-lock state and machine health.
   import type { FlowRunSnapshot } from '../../../lib/api/types';
   import Markdown from '../../agents/conversation/Markdown.svelte'; // ui-guards: allow — shared chat markdown
-  import { compactNumber, durationLabel } from './flowModel';
-
+  import FlowBadge from './FlowBadge.svelte';
+  import { TREND, comparisonTrend, compactNumber, durationLabel } from './flowModel';
   let { snap }: { snap: FlowRunSnapshot } = $props();
   const run = $derived(snap.run);
   const m = $derived(run.metrics ?? {});
   const res = $derived(m.resources ?? null);
+  const trends = $derived((run.comparison ?? []).map((c) => ({ c, t: comparisonTrend(c) })));
+  const trendLine = $derived((['improved', 'unchanged', 'regressed'] as const).map((t) => `${trends.filter((x) => x.t === t).length} ${t}`).join(' · '));
+  // What the run spent vs what the shared digest, dedup and delta re-reviews saved.
+  const spent = $derived((m.tokens_in ?? 0) + (m.tokens_out ?? 0));
+  const savedPct = $derived(m.tokens_saved_estimate ? Math.round((100 * m.tokens_saved_estimate) / (spent + m.tokens_saved_estimate)) : 0);
+  const cachedPct = $derived(m.tokens_in ? Math.round((100 * (m.tokens_cached ?? 0)) / m.tokens_in) : 0);
+  const efficiency = $derived([savedPct && `${savedPct}% saved by the shared digest, finding dedup and delta-only re-reviews`, `${cachedPct}% of input served from cache`].filter(Boolean).join(' · '));
   const gauges = $derived(
     res
       ? [
@@ -30,19 +37,20 @@
     {/if}
   </section>
 
-  {#if run.comparison && run.comparison.length > 0}
+  {#if trends.length > 0}
     <section>
       <h4>Before / after</h4>
+      <p class="fsv-dim" data-testid="flow-comparison-trend">{trendLine}</p>
       <div class="fsv-scroll">
         <table class="fsv-table" data-testid="flow-comparison">
           <thead><tr><th scope="col">Metric</th><th scope="col">Baseline</th><th scope="col">After</th><th scope="col">Change</th></tr></thead>
           <tbody>
-            {#each run.comparison as c (c.metric)}
+            {#each trends as { c, t } (c.metric)}
               <tr>
                 <th scope="row">{c.metric}</th>
                 <td>{c.baseline}{c.unit ?? ''}</td>
                 <td>{c.after}{c.unit ?? ''}</td>
-                <td><span class="fsv-delta" class:up={c.improved} class:down={!c.improved}>{c.delta} {c.improved ? 'better' : 'worse'}</span></td>
+                <td class="fsv-change">{c.delta}{c.unit && typeof c.delta === 'number' ? c.unit : ''} <FlowBadge meta={TREND[t]} testid="flow-trend-{c.metric}" /></td>
               </tr>
             {/each}
           </tbody>
@@ -59,6 +67,7 @@
       <div><dt>Cached</dt><dd>{compactNumber(m.tokens_cached)}</dd></div>
       <div class="ok"><dt>Saved (est.)</dt><dd>{compactNumber(m.tokens_saved_estimate)}</dd></div>
     </dl>
+    <p class="fsv-dim" data-testid="flow-token-efficiency">{efficiency}</p>
     {#if run.config.max_total_tokens}<p class="fsv-dim">Budget used: {Math.round(m.budget_utilization_pct ?? 0)}% of {compactNumber(run.config.max_total_tokens)}</p>{/if}
   </section>
 
@@ -133,18 +142,8 @@
     color: var(--text-dim);
     font-weight: 500;
   }
-  .fsv-delta {
-    padding: 1px 6px;
-    border-radius: 999px;
-    font-size: var(--fs-xs);
-  }
-  .fsv-delta.up {
-    background: var(--success-soft);
-    color: var(--success);
-  }
-  .fsv-delta.down {
-    background: var(--danger-soft);
-    color: var(--danger);
+  .fsv-change {
+    white-space: nowrap;
   }
   .fsv-stats {
     display: grid;

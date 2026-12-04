@@ -7,7 +7,7 @@
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import FlowBadge from './FlowBadge.svelte';
   import { FINDING_STATUS, SEVERITY, agentMeta, durationLabel, findingMeta, severityMeta } from './flowModel';
-  import { harnessLabel } from './flowProviders';
+  import { harnessLabel, modelLabel } from './flowProviders';
 
   let { snap }: { snap: FlowRunSnapshot } = $props();
   const REVIEW_ROLES = new Set(['task_reviewer', 'lens_reviewer', 'skeptic', 'fixer', 'plan_reviewer']);
@@ -19,6 +19,7 @@
   const agents = $derived(snap.agents.filter((a) => REVIEW_ROLES.has(a.role)));
   const lenses = $derived([...new Set(snap.findings.map((f) => f.lens))].sort());
   const byId = $derived(new Map(snap.findings.map((f) => [f.id, f])));
+  const count = (key: 'severity' | 'status', v: string): number => snap.findings.filter((f) => f[key] === v).length;
   const findings = $derived(
     snap.findings
       .filter((f) => (!sev || f.severity === sev) && (!lens || f.lens === lens) && (!status || f.status === status))
@@ -35,9 +36,9 @@
           <FlowBadge meta={agentMeta(a.status)} testid="flow-agent-status-{a.id}" />
         </div>
         <div class="ffv-meta">
-          <span>{harnessLabel(a.provider)}{a.model ? ` · ${a.model}` : ''}</span>
+          <span>{harnessLabel(a.provider)}{a.model ? ` · ${modelLabel(a.provider, a.model)}` : ''}</span>
           {#if a.lens}<span>{a.lens}</span>{/if}
-          <span title="Active time vs heavy-lock wait">{durationLabel(a.active_secs)} active{a.lock_wait_secs ? ` · ${durationLabel(a.lock_wait_secs)} lock wait` : ''}</span>
+          <span title="Active time vs heavy-lock wait">{durationLabel(a.active_secs)} active{a.lock_wait_secs || a.status === 'waiting_lock' ? ` · ${durationLabel(a.lock_wait_secs)} lock wait` : ''}</span>
         </div>
         {#if a.activity}<p class="ffv-act ellipsis" title={a.activity}>{a.activity}</p>{/if}
       </li>
@@ -51,15 +52,15 @@
   <div class="ffv-filters">
     <select class="input" aria-label="Severity" bind:value={sev} data-testid="flow-findings-severity">
       <option value="">All severities</option>
-      {#each Object.entries(SEVERITY) as [k, m] (k)}<option value={k}>{m.label}</option>{/each}
+      {#each Object.entries(SEVERITY) as [k, m] (k)}<option value={k}>{m.label} ({count('severity', k)})</option>{/each}
     </select>
     <select class="input" aria-label="Lens" bind:value={lens}>
       <option value="">All lenses</option>
       {#each lenses as l (l)}<option value={l}>{l}</option>{/each}
     </select>
-    <select class="input" aria-label="Status" bind:value={status}>
+    <select class="input" aria-label="Status" bind:value={status} data-testid="flow-findings-status">
       <option value="">All statuses</option>
-      {#each Object.entries(FINDING_STATUS) as [k, m] (k)}<option value={k}>{m.label}</option>{/each}
+      {#each Object.entries(FINDING_STATUS) as [k, m] (k)}<option value={k}>{m.label} ({count('status', k)})</option>{/each}
     </select>
   </div>
   <ul class="ffv" data-testid="flow-findings">

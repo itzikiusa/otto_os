@@ -469,7 +469,6 @@ enum Scope<'a> {
     /// user (root sees all), mirroring the REST `NoticeAccess` policy.
     User(&'a Option<Id>),
     /// Workspace-scoped, delivered to any member with viewer+ on `workspace_id`
-    /// (Improvement + Swarm events). No owner axis.
     Workspace(&'a Id),
     /// Session-family event: viewer membership on `workspace_id` is required AND
     /// the recipient must be the session's `owner`, a workspace Admin, or root.
@@ -633,11 +632,8 @@ fn scope_of(event: &Event) -> Scope<'_> {
         // Budget-exceeded alerts are scoped to the workspace that crossed the cap
         // (it carries `workspace_id`), so they go to that workspace's members.
         | Event::BudgetExceeded { workspace_id, .. }
-        // Scheduled-task run updates go to the task's workspace members.
         | Event::ScheduledTaskRunUpdated { workspace_id, .. }
         | Event::ThreadFlowUpdated { workspace_id, .. }
-        // Personal-agent run updates + room messages go to the workspace members
-        // (rooms are always fully user-visible by design).
         | Event::PersonalAgentRunUpdated { workspace_id, .. }
         | Event::PersonalAgentActivity { workspace_id, .. }
         | Event::PersonalAgentChanged { workspace_id, .. }
@@ -832,7 +828,12 @@ async fn allowed(ctx: &ServerCtx, user: &User, event: &Event, caches: &mut AuthC
     };
 
     let Some((session_id, owner)) = session else {
-        return true;
+        return otto_flows::can_view_event(
+            event,
+            user,
+            crate::feature_guard::HasGrants::grants(ctx),
+        )
+        .await;
     };
     let owner = match owner {
         Some(owner) => owner.clone(),

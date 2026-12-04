@@ -11,8 +11,13 @@ use crate::types::{FlowPresetConfig, ResourceSnapshot};
 pub(crate) const LIVE_TICK: Duration = Duration::from_secs(5);
 pub(crate) const RESOURCE_TICK: Duration = Duration::from_secs(15);
 
-pub(crate) async fn sample(cwd: &str, config: &FlowPresetConfig) -> Result<ResourceSnapshot> {
+pub(crate) async fn sample(
+    cwd: &str,
+    scratch: &Path,
+    config: &FlowPresetConfig,
+) -> Result<ResourceSnapshot> {
     let cwd = cwd.to_string();
+    let scratch = scratch.to_path_buf();
     let disk_floor = config.min_free_disk_gb;
     let ram_ceiling = config.max_ram_percent;
     tokio::task::spawn_blocking(move || {
@@ -25,14 +30,20 @@ pub(crate) async fn sample(cwd: &str, config: &FlowPresetConfig) -> Result<Resou
         let system = shared
             .as_mut()
             .map_err(|e| Error::Internal(format!("resource sampling: {e}")))?;
-        system.refresh_cpu_usage();
         system.refresh_memory();
-        let cpu_load_pct = system.global_cpu_usage();
+        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let cpu_load_pct = System::load_average()
+            .map(|load| (100.0 * load.one / cpus as f64).clamp(0.0, 100.0) as f32)
+            .unwrap_or_default();
         let ram_used_pct =
             100.0 * system.used_memory() as f64 / system.total_memory().max(1) as f64;
         drop(shared);
 
-        let free_disk_gb = free_space(Path::new(&cwd))?;
+        let scratch_disk = scratch
+            .ancestors()
+            .find(|path| path.is_dir())
+            .ok_or_else(|| Error::Internal("cannot locate the flow scratch disk".into()))?;
+        let free_disk_gb = free_space(Path::new(&cwd))?.min(free_space(scratch_disk)?);
         let warning = if free_disk_gb < disk_floor {
             Some(format!(
                 "Only {free_disk_gb:.1} GB free (minimum {disk_floor:.1} GB)"

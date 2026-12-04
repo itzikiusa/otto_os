@@ -121,8 +121,9 @@
   }
   .tfb-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 6px;
+    gap: 4px 6px;
     min-inline-size: 0;
   }
   .tfb-row > :global(svg) {
@@ -130,7 +131,8 @@
     color: var(--accent-text);
   }
   .tfb-name {
-    flex: 0 0 auto;
+    flex: 0 1 auto;
+    min-inline-size: 0;
     max-inline-size: 180px;
     color: var(--text);
   }

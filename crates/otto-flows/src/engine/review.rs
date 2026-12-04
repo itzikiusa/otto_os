@@ -47,7 +47,10 @@ impl Stage<'_> {
             "with the executed command verbatim, exit status and concise output. ",
             "Include at least one executed check. Report failures as passed:false."
         );
-        let mut call = Call::new(AgentRole::Scanner, key, prompt)
+        let gate_job = stamp
+            .as_ref()
+            .map_or_else(|| key.to_string(), |stamp| format!("{key}-{stamp}"));
+        let mut call = Call::new(AgentRole::Scanner, &gate_job, prompt)
             .heavy(true)
             .gate(checkout.as_deref());
         if checkout.is_some() || !self.run.config.read_only {
@@ -61,10 +64,10 @@ impl Stage<'_> {
                 !check.passed
                     || check.command.trim().is_empty()
                     || check.evidence.trim().is_empty()
-                    || !result.completed_commands.iter().any(|command| {
-                        command.trim() == check.command.trim()
-                            || command.contains(check.command.trim())
-                    })
+                    || !result
+                        .completed_commands
+                        .iter()
+                        .any(|command| command.trim() == check.command.trim())
             })
         {
             let evidence = result
@@ -96,15 +99,13 @@ impl Stage<'_> {
                 Ok(())
             })
             .await?;
+        if let (Some(root), Some(path)) = (self.repo.root.as_deref(), checkout.as_deref()) {
+            self.service.remove_checkout(Path::new(root), path).await;
+        }
         Ok(true)
     }
 
-    pub(super) async fn review_round(
-        &self,
-        round: u32,
-        delta: bool,
-        need_gate: bool,
-    ) -> Result<bool> {
+    pub(super) async fn review_round(&self, round: u32, need_gate: bool) -> Result<bool> {
         let done_key = format!("review-{round}-recorded");
         if self.prior(&done_key).await?.is_some() {
             return Ok(true);
@@ -121,19 +122,50 @@ impl Stage<'_> {
         {
             let root = Path::new(root);
             let current = tree(root).await?;
-            if delta
-                && self.run.config.delta_only_rereviews
-                && round > 1
-                && let Some(prior) = self
+            if need_gate
+                && self
+                    .service
+                    .store
+                    .checkpoint(&self.run.id, "build-gate")
+                    .await?
+                    != Some(json!(current))
+            {
+                return Err(Error::Conflict(
+                    "the checkout changed after the build gate".into(),
+                ));
+            }
+            if self.run.config.delta_only_rereviews && round > 1 {
+                let prior = self
                     .service
                     .store
                     .checkpoint(&self.run.id, &format!("review:{}:tree", round - 1))
-                    .await?
-                && let Some(prior) = prior.as_str()
-            {
+                    .await?;
+                let prior = prior
+                    .as_ref()
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| {
+                        Error::Conflict(
+                            "the preceding review has no source checkpoint for delta review".into(),
+                        )
+                    })?;
                 (scope, saved) = delta_review(root, prior, &current, base).await?;
             }
             review_tree = Some(current);
+        } else if self.run.config.delta_only_rereviews && round > 1 {
+            return Err(Error::Conflict(
+                "delta re-review requires a Git checkout".into(),
+            ));
+        }
+        let checkpoint_tree = self.prior(&format!("review-{round}-source")).await?;
+        if let Some(previous) = checkpoint_tree {
+            if previous != json!(review_tree) {
+                return Err(Error::Conflict(
+                    "the checkout changed since this review started".into(),
+                ));
+            }
+        } else {
+            self.mark(&format!("review-{round}-source"), json!(review_tree))
+                .await?;
         }
         self.service
             .store
@@ -147,6 +179,7 @@ impl Stage<'_> {
                 Ok(())
             })
             .await?;
+        let delta_only = self.run.config.delta_only_rereviews && round > 1;
         let lens_count = self.run.config.review_lenses.len() as u64;
         let receipts = stream::iter(self.run.config.review_lenses.clone().into_iter().map(|lens| {
             let scope = &scope;
@@ -155,13 +188,18 @@ impl Stage<'_> {
                     "Review only the {lens} lens. {scope}\nReturn findings: [{{severity, title, file_path, line_start, symbol, claim, evidence, lens}}].                      Severity is blocker, major, minor or note. Include concrete evidence or return an empty array.",
                 );
                 let key = format!("lens-{round}-{lens}");
-                self.call(Call::new(AgentRole::LensReviewer, &key, &prompt).lens(&lens)).await
+                self.call(Call::new(AgentRole::LensReviewer, &key, &prompt).lens(&lens).delta(delta_only)).await
                     .map(|receipt| (lens, receipt))
             }
-        })).buffered(self.run.config.max_parallel_agents).collect::<Vec<_>>().await
+        })).buffered(self.parallel_agents()).collect::<Vec<_>>().await
             .into_iter().collect::<Result<Vec<_>>>()?;
         if receipts.iter().any(|(_, r)| r.is_none()) {
             return Ok(false);
+        }
+        if let (Some(root), Some(expected)) = (&self.repo.root, &review_tree)
+            && tree(Path::new(root)).await? != *expected
+        {
+            return Err(Error::Conflict("the checkout changed during review".into()));
         }
         self.service
             .store
@@ -184,6 +222,7 @@ impl Stage<'_> {
                     m.tokens_saved_estimate = m
                         .tokens_saved_estimate
                         .saturating_add(saved.saturating_mul(lens_count));
+                    checkpoint(out, &format!("review:{round}:recorded"), true);
                     checkpoint(out, &self.key(&done_key), true);
                 }
                 Ok(())
@@ -213,9 +252,13 @@ impl Stage<'_> {
                 "Independently validate each claim against the implementation. Return verifications: [{{id,status,note}}].                  For unverified claims use verified for a real issue or refuted for a false claim.                  For fixed or previously verified claims use reverified only if the issue is now resolved, or verified if it still stands.                  Include specific code evidence in each note. Provide every id exactly once.\n{}",
                 json!(findings),
             );
-            let job = format!("{key}-{chunk}");
-            self.call(Call::new(AgentRole::Skeptic, &job, &prompt)).await.map(|r| (findings, r))
-        })).buffered(self.run.config.max_parallel_agents).collect::<Vec<_>>().await
+            // Reuse the receipt only for the same batch and input states.
+            use sha2::{Digest, Sha256};
+            let batch = Sha256::digest(serde_json::to_vec(&findings)?);
+            let batch: String = batch.iter().map(|byte| format!("{byte:02x}")).collect();
+            let job = format!("{key}-{chunk}-{batch}");
+            self.call(Call::new(AgentRole::Skeptic, &job, &prompt).delta(round > 1 && self.run.config.delta_only_rereviews)).await.map(|r| (findings, r))
+        })).buffered(self.parallel_agents()).collect::<Vec<_>>().await
             .into_iter().collect::<Result<Vec<_>>>()?;
         if results.iter().any(|(_, r)| r.is_none()) {
             return Ok(false);
@@ -228,12 +271,18 @@ impl Stage<'_> {
                 }
                 for (findings, result) in results {
                     let Some(result) = result else { continue };
+                    let count = result.report.verifications.len();
                     let mut verified: HashMap<_, _> = result
                         .report
                         .verifications
                         .into_iter()
                         .map(|r| (r.id.clone(), r))
                         .collect();
+                    if verified.len() != count {
+                        return Err(Error::Upstream(
+                            "skeptic returned a duplicate finding id".into(),
+                        ));
+                    }
                     for original in findings {
                         let v = verified.remove(&original.id).ok_or_else(|| {
                             Error::Upstream(format!("skeptic omitted finding {}", original.id))
@@ -289,26 +338,21 @@ impl Stage<'_> {
             self.mark("fix-start-round", json!(round)).await?;
             round
         };
+        let prior_steps = self.service.store.snapshot(&self.run.id).await?.steps;
         let has_review = self
             .service
             .store
-            .checkpoint(&self.run.id, &format!("review:{round}:tree"))
+            .checkpoint(&self.run.id, &format!("review:{round}:recorded"))
             .await?
             .is_some()
-            || self
-                .run
-                .config
-                .steps
-                .iter()
-                .take(self.step.step_order)
-                .any(|s| s.enabled && s.kind == StepKind::FullReview);
+            || prior_steps.iter().take(self.step.step_order).any(|step| {
+                step.status == StepStatus::Completed
+                    && step.iteration == round
+                    && self.run.config.steps[step.step_order].kind == StepKind::FullReview
+            });
         if !has_review
             && !self
-                .review_round(
-                    round,
-                    false,
-                    self.run.config.require_build_gate_before_review,
-                )
+                .review_round(round, self.run.config.require_build_gate_before_review)
                 .await?
         {
             return Ok(None);
@@ -338,11 +382,7 @@ impl Stage<'_> {
             }
             round += 1;
             if !self
-                .review_round(
-                    round,
-                    true,
-                    self.run.config.require_build_gate_before_review,
-                )
+                .review_round(round, self.run.config.require_build_gate_before_review)
                 .await?
                 || !self.verify(round, &format!("verify-{round}")).await?
             {
@@ -414,10 +454,7 @@ impl Stage<'_> {
 
     async fn fix_batch(&self, tasks: Vec<ThreadFlowTask>) -> Result<bool> {
         let capacity = if self.repo.root.is_some() && self.run.config.max_worktrees > 1 {
-            self.run
-                .config
-                .max_worktrees
-                .min(self.run.config.max_parallel_agents)
+            self.run.config.max_worktrees.min(self.parallel_agents())
         } else {
             1
         };

@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { loadSource } from './sourceHarness.ts';
+import { componentFunctions } from './componentFunctions.ts';
 
 // Thread Flows (v0.7.7): semantic status maps, shortcut matching, the live
 // event patcher + store (zero polling; resync refetches), preset helpers, and
@@ -148,7 +149,7 @@ test('flowCounts, presetSummary and quickOverride', () => {
   assert.equal(model.presetIcon('nope'), 'split');
 });
 
-function makeStore() {
+function makeStore(overrides: Record<string, unknown> = {}) {
   const handlers = new Map<string, (ev: unknown) => void>();
   const resyncs: (() => void)[] = [];
   const calls: string[] = [];
@@ -160,6 +161,7 @@ function makeStore() {
     controlFlowRun: async (id: string, req: { action: string }) => { calls.push(`control:${req.action}`); const s = snapshot(id); s.run.status = 'paused'; return s; },
     answerFlowQuestion: async (_id: string, qid: string, req: { answer: string }) => ({ id: qid, status: 'answered_user', answer: req.answer }),
     listFlowPresets: async () => ({ presets: [preset('feature-implementation', '/feat')] }),
+    ...overrides,
   };
   const mod = loadSource(new URL('../src/modules/threads/flows/threadFlowsStore.svelte.ts', import.meta.url), {
     '../../../lib/live': {
@@ -236,4 +238,158 @@ test('IDE is GA: no "(Beta)" in its user-facing labels', () => {
     assert.ok(!/IDE \(Beta\)/.test(read(p)), `${p} still says IDE (Beta)`);
   }
   assert.match(read('../src/lib/sidebar.ts'), /\{ id: 'ide', icon: 'ide', label: 'IDE',/);
+});
+
+// ── Round 1 review fixes ─────────────────────────────────────────────────
+
+const key = (k: string, mods: Partial<Record<'alt' | 'shift' | 'ctrl' | 'meta', boolean>> = {}) => ({
+  key: k.length === 1 ? k : 'x', code: /^[a-z]$/i.test(k) ? `Key${k.toUpperCase()}` : /^\d$/.test(k) ? `Digit${k}` : k,
+  altKey: !!mods.alt, shiftKey: !!mods.shift, ctrlKey: !!mods.ctrl, metaKey: !!mods.meta,
+});
+
+test('keyboard chord shortcuts: canonical form, event reading, labels, validation and matching', () => {
+  assert.equal(model.normalizeShortcut('Shift+Option+F'), 'alt+shift+f', 'modifiers canonicalize (option → alt, fixed order)');
+  assert.equal(model.normalizeShortcut('cmd+shift+1'), 'shift+meta+1');
+  // ⌥⇧F types "Ï" on a Mac: the chord reads the physical key.
+  assert.equal(model.chordFromEvent({ ...key('f', { alt: true, shift: true }), key: 'Ï' }), 'alt+shift+f');
+  assert.equal(model.chordFromEvent(key('c', { meta: true })), null, '⌘C stays the editor\'s');
+  assert.equal(model.chordFromEvent(key('k', { meta: true })), null, '⌘K stays the app\'s');
+  assert.equal(model.chordFromEvent(key('f')), null, 'plain typing is never a chord');
+  assert.equal(model.chordFromEvent({ ...key('Backspace', { alt: true }), code: 'Backspace' }), null, '⌥⌫ deletes a word');
+  assert.equal(model.chordFromEvent(key('p', { ctrl: true, shift: true })), 'ctrl+shift+p');
+  assert.equal(model.shortcutLabel('alt+shift+f'), '⌥⇧F');
+  assert.equal(model.shortcutLabel('/feat'), '/feat');
+  const presets = [preset('feature-implementation', '/feat'), preset('mine', 'alt+shift+s', { builtin: false })];
+  assert.equal(model.shortcutProblem('alt+shift+f', presets, null), null);
+  assert.match(model.shortcutProblem('meta+c', presets, null), /key combo/, 'a bare ⌘ combo is refused');
+  assert.match(model.shortcutProblem('alt+shift+tab', presets, null), /letter or digit/);
+  assert.match(model.shortcutProblem('Shift+Alt+S', presets, 'feature-implementation'), /mine/, 'chord clashes are caught after canonicalizing');
+  assert.equal(model.matchChord(model.chordFromEvent(key('s', { alt: true, shift: true })), presets)?.id, 'mine');
+  assert.equal(model.matchChord(model.chordFromEvent(key('f', { alt: true, shift: true })), presets), null, 'a slash shortcut is not a chord');
+  assert.equal(model.matchShortcut('alt+shift+s do it', presets), null, 'a chord is never typed as text');
+});
+
+test('/review disambiguation: flow presets lead the slash popup, built-in words are reserved', () => {
+  const presets = [preset('pr-review-readonly', '/review'), preset('feature-implementation', '/feat'), preset('chord', 'alt+shift+c'), preset('none', null)];
+  const cmds = plainOf(model.flowSlashCommands(presets));
+  assert.deepEqual(cmds.map((c: { name: string }) => c.name), ['review', 'feat'], 'slash shortcuts only (no chords, no blanks)');
+  assert.equal(cmds[0].group, 'Flow presets');
+  assert.match(model.shortcutProblem('/plan', [], null), /built-in composer command/, '/plan would switch mode instead of launching');
+  assert.match(model.shortcutProblem('/model', [], null), /built-in/);
+  assert.equal(model.shortcutProblem('/review', [], null), null, '/review belongs to the PR review flow');
+});
+
+test('/review disambiguation in the composer: a flow token is sent as typed, and picking it from the popup waits for the task', async () => {
+  const flowSlash = plainOf(model.flowSlashCommands([preset('pr-review-readonly', '/review')]));
+  const runs: string[] = [];
+  const parsed: string[] = [];
+  const c = componentFunctions(new URL('../src/modules/threads/RuntimeStartComposer.svelte', import.meta.url), ['launch', 'acceptStageCmd'], {
+    busy: false, cmdDismissed: false, prompt: '/review the auth module', flowSlash, files: { list: [] }, stageContext: [], councilOn: false, councilReady: false, composerEl: null,
+    parseInteractiveSlashInput: (raw: string) => { parsed.push(raw); return { kind: 'send-prompt', prompt: 'Inspect git status…' }; },
+    isImmediateSlashCommand: (name: string) => name === 'review',
+    assembleComposerMessage: (s: string) => s,
+    run: async (o: { message: string }) => { runs.push(o.message); return true; },
+    focus() {},
+  });
+  await c.launch(true);
+  assert.deepEqual(parsed, [], 'the built-in /review parser never sees a flow token');
+  assert.deepEqual(runs, ['/review the auth module'], 'sent as typed: the stage strips the token and starts the flow');
+  // A plain built-in still parses.
+  c.prompt = '/model opus';
+  await c.launch(true);
+  assert.deepEqual(parsed, ['/model opus']);
+  // Accepting the flow's /review from the popup fills the box instead of firing the built-in review.
+  runs.length = 0;
+  c.prompt = '/review';
+  c.acceptStageCmd(c.flowSlash[0]);
+  assert.equal(c.prompt, '/review ');
+  assert.deepEqual(runs, [], 'nothing launches until the task is typed');
+});
+
+function stage(flowBar: unknown, calls: string[]) {
+  return componentFunctions(new URL('../src/modules/threads/NewThreadStage.svelte', import.meta.url), ['launch'], {
+    targetWs: 'ws-A', scratchActive: false, stageDraftKey: 'k', cwd: '/repo', homePath: '/Users/me',
+    newWt: { repo: { id: 'r' }, base: 'main', branch: null }, flowBar, cwdError: '', openInBeside: false,
+    auth: { meta: null }, ws: { currentId: 'ws-A' }, api: { get: async () => ({}) },
+    makeWorktree: async () => { calls.push('worktree'); return '/repo-wt'; },
+    checkFolder: async (dir: string) => { calls.push(`folder:${dir}`); return { ok: true }; },
+    placeholderTitle: (s: string) => s, harnessLabel: (p: string) => p, isRuntimeProvider: () => true,
+    runtimeThreads: { start: async () => { calls.push('plain-thread'); return { id: 't' }; } },
+    threads: { draftCwd: null, draftWorkspaceId: null, paneIds: [], rememberProject() {}, selectThread() {}, openBeside() {} },
+    threadsChrome: { rememberProject() {} }, saveTransientComposerDraft() {}, toastError() {},
+  });
+}
+const REQ = { provider: 'claude', runtime: true, council: false, background: false, model: null, effort: null, interactionMode: 'full', plan: false, attachments: [], accessMode: null, raw: false, withPrompt: true };
+
+test('unified launch: a flow goes through the stage\'s worktree + folder checks, and an empty flow prompt makes no worktree', async () => {
+  const calls: string[] = [];
+  let ready = false;
+  const bar = {
+    active: () => true,
+    check: (msg: string) => { calls.push(`check:${msg}`); return ready; },
+    launch: async (msg: string, dir: string) => { calls.push(`flow:${msg}@${dir}`); return true; },
+  };
+  const s = stage(bar, calls);
+  assert.equal(await s.launch({ ...REQ, message: '/feat', titleSeed: '/feat' }), false);
+  assert.deepEqual(calls, ['check:/feat'], 'nothing is created for a shortcut with no task');
+  calls.length = 0;
+  ready = true;
+  assert.equal(await s.launch({ ...REQ, message: '/feat add SSO', titleSeed: '/feat add SSO' }), true);
+  assert.deepEqual(calls, ['check:/feat add SSO', 'worktree', 'folder:/repo-wt', 'flow:/feat add SSO@/repo-wt'], 'same order as a plain send; the flow gets the made worktree');
+});
+
+test('store: events that land while a run is being fetched are replayed onto the fetched snapshot', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const { store, emit } = makeStore({ getFlowRun: async (id: string) => { await gate; return snapshot(id); } });
+  await store.ensureForSession('ws1', 'sess1');
+  const loading = store.loadRun('run1');
+  emit({ run_id: 'run1', root_session_id: 'sess1', kind: 'task', payload: { id: 't2', status: 'done' } });
+  emit({ run_id: 'run1', root_session_id: 'sess1', kind: 'question', payload: { id: 'q1', status: 'open' } });
+  release();
+  await loading;
+  const s = store.snapshotFor('sess1');
+  assert.equal(s.tasks[0].status, 'done', 'the older fetched row does not undo a live update');
+  assert.equal(s.questions.length, 1);
+});
+
+test('store: a failing preset load is not retried in a loop (only Retry forces it)', async () => {
+  let n = 0;
+  const { store } = makeStore({ listFlowPresets: async () => { n++; throw new Error('500'); } });
+  await store.loadPresets('ws1');
+  await store.loadPresets('ws1');
+  assert.equal(n, 1);
+  assert.equal(store.presetsError, 'Error: 500');
+  await store.loadPresets('ws1', true);
+  assert.equal(n, 2);
+  await store.loadPresets('ws2');
+  assert.equal(n, 3, 'another workspace loads its own');
+});
+
+test('store + monitorAlerts: live tab alerts and thread isolation', async () => {
+  const { store, emit } = makeStore({ getFlowRun: async (id: string) => snapshot(id, id.slice(4)), listFlowRuns: async (_w: string, q: { session_id: string }) => ({ runs: [snapshot(`run-${q.session_id}`, q.session_id).run] }) });
+  await store.ensureForSession('ws1', 'A');
+  await store.ensureForSession('ws1', 'B');
+  assert.equal(store.snapshotFor('A').run.id, 'run-A');
+  assert.equal(store.snapshotFor('B').run.id, 'run-B');
+  store.markFindingsSeen('run-A', 0);
+  emit({ run_id: 'run-B', root_session_id: 'B', kind: 'question', payload: { id: 'qb', status: 'open' } });
+  emit({ run_id: 'run-A', root_session_id: 'A', kind: 'finding', payload: { id: 'fa', status: 'unverified' } });
+  const a = model.monitorAlerts(store.snapshotFor('A'), store.seenFindings['run-A']);
+  const b = model.monitorAlerts(store.snapshotFor('B'), store.seenFindings['run-B']);
+  assert.deepEqual(plainOf(a), { questions: 0, newFindings: 1, ended: false }, "B's question never shows on A");
+  assert.deepEqual(plainOf(b), { questions: 1, newFindings: 0, ended: false });
+  store.markFindingsSeen('run-A', 1);
+  assert.equal(model.monitorAlerts(store.snapshotFor('A'), store.seenFindings['run-A']).newFindings, 0, 'looking at Review clears it');
+  emit({ run_id: 'run-A', root_session_id: 'A', kind: 'run', payload: { status: 'completed' } });
+  assert.equal(model.monitorAlerts(store.snapshotFor('A'), 1).ended, true);
+});
+
+test('comparisonTrend: improved / unchanged / regressed', () => {
+  const t = (c: Record<string, unknown>) => model.comparisonTrend({ metric: 'm', baseline: 10, after: 8, delta: '-20%', improved: true, ...c });
+  assert.equal(t({}), 'improved');
+  assert.equal(t({ improved: false, delta: '+20%' }), 'regressed');
+  assert.equal(t({ delta: '0%', improved: false }), 'unchanged', 'a zero delta is unchanged');
+  assert.equal(t({ baseline: 'n/a', after: 'n/a', delta: '—' }), 'unchanged');
+  assert.equal(model.TREND.regressed.tone, 'danger');
 });

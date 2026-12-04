@@ -109,6 +109,18 @@ async fn workspace(
     id: &Id,
     role: WorkspaceRole,
 ) -> Result<()> {
+    // Scratch has implicit membership for every account. Its interactive
+    // Threads enforce creator ownership, whereas flows have workspace visibility.
+    if id == otto_core::domain::SCRATCH_WORKSPACE_ID && !user.is_root {
+        return Err(Error::Forbidden(
+            "Thread Flows require a project workspace".into(),
+        ));
+    }
+    if auth.is_some_and(AuthContext::is_scoped) {
+        return Err(Error::Forbidden(
+            "session share credentials cannot access Thread Flows".into(),
+        ));
+    }
     if auth
         .and_then(|a| a.mcp_scope.as_ref())
         .and_then(|s| s.workspace_id.as_ref())
@@ -130,9 +142,9 @@ async fn run_access(
 ) -> Result<Id> {
     let service = ctx.flows();
     service.initialize().await?;
-    let run = service.store.run(id).await?;
-    workspace(ctx, user, auth, &run.workspace_id, role).await?;
-    Ok(run.workspace_id)
+    let wid = service.store.workspace_for_run(id).await?;
+    workspace(ctx, user, auth, &wid, role).await?;
+    Ok(wid)
 }
 
 async fn scoped_run_access(
@@ -162,9 +174,12 @@ async fn write_preset(
         Some(wid) => workspace(ctx, user, auth, wid, WorkspaceRole::Editor).await,
         None if user.is_root
             && auth.is_none_or(|a| {
-                a.mcp_scope
-                    .as_ref()
-                    .is_none_or(|s| s.workspace_id.is_none())
+                !a.is_scoped()
+                    && a.managed_session_id.is_none()
+                    && !a.mcp_internal
+                    && a.mcp_scope
+                        .as_ref()
+                        .is_none_or(|s| s.workspace_id.is_none())
             }) =>
         {
             Ok(())
@@ -181,13 +196,23 @@ async fn list_presets(
     auth: Option<Extension<AuthContext>>,
     Query(q): Query<WorkspaceQuery>,
 ) -> ApiResult<Json<Value>> {
-    if let Some(wid) = &q.workspace_id {
+    if auth.as_deref().is_some_and(AuthContext::is_scoped) {
+        return Err(Error::Forbidden(
+            "session share credentials cannot access Thread Flows".into(),
+        )
+        .into());
+    }
+    let wid = q
+        .workspace_id
+        .as_ref()
+        .or_else(|| auth.as_ref()?.mcp_scope.as_ref()?.workspace_id.as_ref());
+    if let Some(wid) = wid {
         workspace(&*ctx, &user, auth.as_deref(), wid, WorkspaceRole::Viewer).await?;
     }
     let service = ctx.flows();
     service.initialize().await?;
     Ok(Json(
-        json!({"presets": presets::list(&service.store, q.workspace_id.as_deref()).await?}),
+        json!({"presets": presets::list(&service.store, wid.map(String::as_str)).await?}),
     ))
 }
 
@@ -288,31 +313,54 @@ async fn start(
     Json(mut req): Json<StartThreadFlowReq>,
 ) -> ApiResult<(StatusCode, Json<FlowRunSnapshot>)> {
     workspace(&*ctx, &user, auth.as_deref(), &wid, WorkspaceRole::Editor).await?;
-    if !user.is_root
-        || auth
-            .as_ref()
-            .is_some_and(|a| a.managed_session_id.is_some() || a.mcp_internal)
-    {
-        let ws = otto_state::WorkspacesRepo::new(ctx.flows().store.pool.clone())
-            .get(&wid)
-            .await?;
-        let root = tokio::fs::canonicalize(&ws.root_path)
-            .await
-            .map_err(|_| Error::Invalid("workspace directory is unavailable".into()))?;
-        let cwd = tokio::fs::canonicalize(&req.cwd)
-            .await
-            .map_err(|_| Error::Invalid("flow directory is unavailable".into()))?;
-        if !cwd.starts_with(root) {
-            return Err(
-                Error::Forbidden("flow directory must be within the workspace".into()).into(),
-            );
-        }
-        req.cwd = cwd.to_string_lossy().into_owned();
-    }
+    req.cwd = checkout_scope(&ctx.flows().store.pool, &wid, &req.cwd).await?;
     Ok((
         StatusCode::CREATED,
         Json(ctx.flows().start(wid, user.id, req).await?),
     ))
+}
+
+async fn checkout_scope(pool: &otto_state::DbPool, wid: &Id, cwd: &str) -> Result<String> {
+    let ws = otto_state::WorkspacesRepo::new(pool.clone())
+        .get(wid)
+        .await?;
+    let root = tokio::fs::canonicalize(&ws.root_path)
+        .await
+        .map_err(|_| Error::Invalid("workspace directory is unavailable".into()))?;
+    confined_checkout(&root, cwd).await
+}
+
+pub(crate) async fn confined_checkout(root: &std::path::Path, cwd: &str) -> Result<String> {
+    if !std::path::Path::new(cwd).is_absolute() {
+        return Err(Error::Invalid(
+            "flow directory must be an absolute path".into(),
+        ));
+    }
+    let cwd = tokio::fs::canonicalize(cwd)
+        .await
+        .map_err(|_| Error::Invalid("flow directory is unavailable".into()))?;
+    if !cwd.is_dir() {
+        return Err(Error::Invalid("flow directory must be a directory".into()));
+    }
+    if !cwd.starts_with(root)
+        || cwd.strip_prefix(root).is_ok_and(|relative| {
+            relative.components().any(|part| {
+                part.as_os_str()
+                    .to_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+            })
+        })
+        || crate::token_opt::git_root(&cwd)
+            .await?
+            .is_some_and(|git| !std::path::Path::new(&git).starts_with(root))
+    {
+        return Err(Error::Forbidden(
+            "flow checkout must be within the workspace".into(),
+        ));
+    }
+    cwd.into_os_string()
+        .into_string()
+        .map_err(|_| Error::Invalid("flow directory must be UTF-8".into()))
 }
 
 async fn snapshot(
@@ -351,6 +399,16 @@ async fn control(
         scope.workspace_id.as_ref(),
     )
     .await?;
+    if req.action == ControlAction::Resume {
+        let stored = ctx.flows().store.run(&run).await?;
+        let cwd =
+            checkout_scope(&ctx.flows().store.pool, &stored.workspace_id, &stored.cwd).await?;
+        if cwd != stored.cwd {
+            return Err(
+                Error::Conflict("the flow directory changed since it was selected".into()).into(),
+            );
+        }
+    }
     Ok(Json(ctx.flows().control(&run, req).await?))
 }
 
@@ -481,35 +539,36 @@ async fn heavy_status(
     auth: Option<Extension<AuthContext>>,
 ) -> ApiResult<Json<HeavyLockStatus>> {
     let mut status = ctx.flows().heavy_status();
-    if let Some(holder) = &status.holder
-        && run_access(
-            &*ctx,
-            &user,
-            auth.as_deref(),
-            &holder.run_id,
-            WorkspaceRole::Viewer,
-        )
-        .await
-        .is_err()
-    {
-        status.holder = None;
-    }
-    let mut visible = Vec::new();
-    for waiter in status.waiting {
-        if run_access(
-            &*ctx,
-            &user,
-            auth.as_deref(),
-            &waiter.run_id,
-            WorkspaceRole::Viewer,
-        )
-        .await
-        .is_ok()
-        {
-            visible.push(waiter);
-        }
-    }
-    status.queue_depth = visible.len();
-    status.waiting = visible;
+    let ids: std::collections::HashSet<_> = status
+        .holder
+        .iter()
+        .map(|holder| &holder.run_id)
+        .chain(status.waiting.iter().map(|waiter| &waiter.run_id))
+        .collect();
+    let by_run = ctx.flows().store.workspaces_for_runs(ids).await?;
+    let shared = auth.as_deref().is_some_and(AuthContext::is_scoped);
+    let pin = auth
+        .as_ref()
+        .and_then(|auth| auth.mcp_scope.as_ref())
+        .and_then(|scope| scope.workspace_id.as_ref());
+    let visible: std::collections::HashSet<_> = if user.is_root || shared {
+        Default::default()
+    } else {
+        otto_state::WorkspacesRepo::new(ctx.flows().store.pool.clone())
+            .list_user_for_user(&user.id)
+            .await?
+            .into_iter()
+            .map(|(workspace, _)| workspace.id)
+            .collect()
+    };
+    let allowed = |run: &Id| {
+        !shared
+            && by_run.get(run).is_some_and(|wid| {
+                pin.is_none_or(|pin| pin == wid) && (user.is_root || visible.contains(wid))
+            })
+    };
+    status.holder = status.holder.filter(|holder| allowed(&holder.run_id));
+    status.waiting.retain(|waiter| allowed(&waiter.run_id));
+    status.queue_depth = status.waiting.len();
     Ok(Json(status))
 }

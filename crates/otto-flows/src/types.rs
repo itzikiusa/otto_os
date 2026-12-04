@@ -476,7 +476,7 @@ where
     Option::deserialize(d).map(Some)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct StartThreadFlowReq {
     pub preset_id: Id,
     pub root_session_id: Option<Id>,

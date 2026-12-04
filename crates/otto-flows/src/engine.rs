@@ -73,6 +73,10 @@ struct Receipt {
 struct RepoCheckpoint {
     root: Option<String>,
     baseline: Option<String>,
+    #[serde(default)]
+    clean_head: Option<String>,
+    #[serde(default)]
+    head_ref: Option<String>,
 }
 
 pub(crate) async fn drive(
@@ -93,7 +97,8 @@ pub(crate) async fn drive(
     if initial.run.status != RunStatus::Running || cancel.is_cancelled() {
         return Ok(());
     }
-    let resources = watchdog::sample(&initial.run.cwd, &initial.run.config).await?;
+    let resources =
+        watchdog::sample(&initial.run.cwd, &service.worktrees, &initial.run.config).await?;
     let dispatch = service
         .store
         .change(id, |snap, _| {
@@ -123,14 +128,12 @@ pub(crate) async fn drive(
         ) {
             continue;
         }
-        let resources = watchdog::sample(&snap.run.cwd, &snap.run.config).await?;
+        let resources =
+            watchdog::sample(&snap.run.cwd, &service.worktrees, &snap.run.config).await?;
         let running = service
             .store
             .change(id, |s, _| {
-                if s.run.status != RunStatus::Running
-                    || cancel.is_cancelled()
-                    || s.steps[index].status == StepStatus::Skipped
-                {
+                if s.run.status != RunStatus::Running || cancel.is_cancelled() {
                     return Ok(false);
                 }
                 s.run.metrics.resources = Some(resources.clone());
@@ -139,6 +142,9 @@ pub(crate) async fn drive(
                     return Ok(false);
                 }
                 let step = &mut s.steps[index];
+                if step.status == StepStatus::Skipped {
+                    return Ok(false);
+                }
                 step.status = StepStatus::Running;
                 step.started_at.get_or_insert_with(Utc::now);
                 s.run.current_step_id = Some(step.id.clone());
@@ -146,6 +152,10 @@ pub(crate) async fn drive(
             })
             .await?;
         if !running {
+            let latest = service.store.run(id).await?;
+            if latest.status == RunStatus::Running && !cancel.is_cancelled() {
+                continue;
+            }
             return Ok(());
         }
         let stage = Stage {
@@ -196,21 +206,46 @@ async fn prepare(
     run: &ThreadFlowRun,
     cancel: &CancelSignal,
 ) -> Result<RepoCheckpoint> {
-    if let Some(check) = service.store.checkpoint(&run.id, "repo").await? {
-        return Ok(serde_json::from_value(check)?);
+    let cwd = tokio::fs::canonicalize(&run.cwd)
+        .await
+        .map_err(|e| Error::Conflict(format!("flow checkout is unavailable: {e}")))?;
+    if cwd != Path::new(&run.cwd) {
+        return Err(Error::Conflict(
+            "the flow directory changed after admission".into(),
+        ));
     }
-    let root = git_root(Path::new(&run.cwd)).await?;
-    let baseline = if let Some(root) = &root {
-        Some(tree(Path::new(root)).await?)
+    let root = git_root(&cwd).await?;
+    if let Some(check) = service.store.checkpoint(&run.id, "repo").await? {
+        let saved: RepoCheckpoint = serde_json::from_value(check)?;
+        if saved.root != root {
+            return Err(Error::Conflict(
+                "the Git checkout root changed after admission".into(),
+            ));
+        }
+        return Ok(saved);
+    }
+    let (clean_head, baseline, head_ref) = if let Some(root) = &root {
+        let path = Path::new(root);
+        let (head, snapshot, head_ref) = tokio::try_join!(
+            crate::token_opt::head_tree(path),
+            tree(path),
+            crate::token_opt::head_ref(path)
+        )?;
+        (Some(head), Some(snapshot), Some(head_ref))
     } else {
-        None
+        (None, None, None)
     };
     let digest = if run.config.shared_context_digest {
         Some(build_context_digest(&run.cwd, root.as_deref()).await?)
     } else {
         None
     };
-    let repo = RepoCheckpoint { root, baseline };
+    let repo = RepoCheckpoint {
+        root,
+        baseline,
+        clean_head,
+        head_ref,
+    };
     service
         .store
         .change(&run.id, |snap, out| {
@@ -247,6 +282,16 @@ impl Stage<'_> {
             })
     }
 
+    fn parallel_agents(&self) -> usize {
+        // Providers report complete usage at turn settlement. When a cap is
+        // configured, keep at most one in-flight turn with unreported usage.
+        if self.run.config.max_total_tokens.is_some() {
+            1
+        } else {
+            self.run.config.max_parallel_agents
+        }
+    }
+
     fn key(&self, job: &str) -> String {
         format!("{}:{job}", self.step.id)
     }
@@ -271,7 +316,7 @@ impl Stage<'_> {
                     self.mark("full-review-round", json!(round)).await?;
                     round
                 };
-                if !self.review_round(round, false, self.run.config.require_build_gate_before_review).await? {
+                if !self.review_round(round, self.run.config.require_build_gate_before_review).await? {
                     return Ok(None);
                 }
                 let has_skeptic_step = self.run.config.steps.iter().skip(self.step.step_order + 1)
@@ -318,7 +363,7 @@ impl Stage<'_> {
                     .await
             },
         ))
-        .buffered(self.run.config.max_parallel_agents)
+        .buffered(self.parallel_agents())
         .collect::<Vec<_>>()
         .await
         .into_iter()
@@ -352,8 +397,11 @@ impl Stage<'_> {
         if self.spec.key == "security_scan" {
             self.service
                 .store
-                .change(&self.run.id, |snap, _| {
+                .change(&self.run.id, |snap, out| {
                     if self.live(snap) {
+                        if let Some(tree) = &self.repo.baseline {
+                            checkpoint(out, "review:1:tree", tree);
+                        }
                         for r in replies {
                             for mut f in r.report.findings {
                                 f.lens = "security".into();
@@ -472,6 +520,11 @@ impl Stage<'_> {
 }
 
 fn parse_report(text: &str) -> Result<Report> {
+    if text.len() > 120 * 1024 {
+        return Err(Error::PayloadTooLarge(
+            "Thread Flow agent report exceeds 120 KiB".into(),
+        ));
+    }
     let trimmed = text.trim();
     let object = if let Some((_, fenced)) = trimmed.split_once("```json") {
         fenced.split("```").next().unwrap_or_default().trim()

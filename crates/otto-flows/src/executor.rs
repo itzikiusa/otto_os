@@ -78,8 +78,14 @@ pub trait FlowAgentExecutor: Send + Sync + 'static {
         cancel: CancelSignal,
     ) -> Result<AgentOutput>;
 
+    async fn discard_root(&self, _id: &Id) {}
+
     async fn stop(&self, _id: &Id) -> Result<()> {
         Ok(())
+    }
+
+    async fn command_running(&self, _id: &Id) -> bool {
+        false
     }
 
     async fn nudge(&self, _id: &Id) -> Result<()> {
@@ -87,9 +93,10 @@ pub trait FlowAgentExecutor: Send + Sync + 'static {
     }
 }
 
+#[derive(Clone)]
 pub struct RuntimeFlowExecutor {
     runtime: AgentRuntime,
-    runner: ThreadStepRunner,
+    runner: Arc<ThreadStepRunner>,
     manager: Arc<SessionManager>,
     pool: DbPool,
 }
@@ -109,7 +116,7 @@ impl RuntimeFlowExecutor {
         let runner = ThreadStepRunner::new(runtime.clone(), Arc::new(host));
         Self {
             runtime,
-            runner,
+            runner: Arc::new(runner),
             manager,
             pool,
         }
@@ -194,14 +201,22 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
                 "structured provider '{provider}' is unavailable"
             )));
         }
-        let model = if let Some(model) = &role.model {
+        let model = if let Some(model) =
+            role.model.as_ref().filter(|model| !model.trim().is_empty())
+        {
             Some(model.clone())
         } else {
             let catalog = probe_provider_models_cached(&ModelProbe::for_registry(registry)).await;
-            catalog
-                .get(&provider)
-                .and_then(|list| list.first())
-                .map(|m| m.id.clone())
+            match catalog.get(&provider) {
+                Some(list) if !list.is_empty() => {
+                    let ids = list.iter().map(|option| option.id.as_str());
+                    Some(flagship_model(ids).ok_or_else(|| {
+                        Error::Invalid(format!("no flagship model found for '{provider}'; choose a model in this flow's roles"))
+                    })?.to_string())
+                }
+                // A provider without a catalog keeps its configured native default.
+                _ => None,
+            }
         };
         Ok(FlowRoleAssignment {
             provider: Some(provider),
@@ -216,6 +231,13 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
             if s.workspace_id != run.workspace_id || s.created_by != run.created_by {
                 return Err(Error::Forbidden(
                     "the root thread must belong to the flow creator and workspace".into(),
+                ));
+            }
+            if s.status == otto_core::agent_runtime::RuntimeSessionStatus::Closed
+                || (s.meta_flag("read_only") && !run.config.read_only)
+            {
+                return Err(Error::Conflict(
+                    "the root thread cannot host this flow".into(),
                 ));
             }
             return Ok(Some(id.clone()));
@@ -240,7 +262,17 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
                 },
             )
             .await?;
+        // The automatically created thread anchors the board and the child group.
+        // Release its idle process so it cannot hold a slot needed by its children.
+        if let Err(error) = self.runtime.release_process(&s.id).await {
+            let _ = self.runtime.delete(&s.id).await;
+            return Err(error);
+        }
         Ok(Some(s.id))
+    }
+
+    async fn discard_root(&self, id: &Id) {
+        let _ = self.runtime.delete(id).await;
     }
 
     async fn execute(
@@ -250,8 +282,47 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
         cancel: CancelSignal,
     ) -> Result<AgentOutput> {
         let slug = t.assignment.provider.as_deref().unwrap_or("claude");
-        let thread = self.worker(&t, slug).await?;
-        let (start_sequence, start_ordinal) = if let Some(id) = &thread {
+        if let Some(id) = &t.thread {
+            let session = self.runtime.get(id).await?;
+            if session.workspace_id != t.run.workspace_id
+                || session.created_by != t.run.created_by
+                || session.cwd != t.cwd.to_string_lossy()
+                || session.meta_flag("read_only") != t.read_only
+                || session
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta["run_id"].as_str())
+                    != Some(t.run.id.as_str())
+            {
+                return Err(Error::Conflict(
+                    "flow worker thread no longer matches its assignment".into(),
+                ));
+            }
+        }
+        let mut new_peer = if t.thread.is_some() || t.detached {
+            None
+        } else {
+            let owner = self.clone();
+            let next = t.clone();
+            let slug = slug.to_string();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let result = owner.worker(&next, &slug).await.map(|id| {
+                    id.map(|id| PeerCleanup {
+                        runtime: owner.runtime.clone(),
+                        id,
+                    })
+                });
+                let _ = tx.send(result);
+            });
+            rx.await
+                .map_err(|e| Error::Internal(format!("opening flow child: {e}")))??
+        };
+        let thread = new_peer
+            .as_ref()
+            .map(|peer| peer.id.clone())
+            .or_else(|| t.thread.clone());
+        let (start_sequence, mut start_ordinal) = if let Some(id) = &thread {
             let _ = progress.send(AgentProgress::Started(id.clone()));
             if t.collect_commands {
                 (
@@ -293,7 +364,10 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
                 () = cancel.cancelled(), if !turn_cancel.is_cancelled() => turn_cancel.cancel(),
                 event = rx.recv(), if stream_open => {
                     match event {
-                        Some(StepEvent::Started { thread_id, .. }) => { let _ = progress.send(AgentProgress::Started(thread_id)); }
+                        Some(StepEvent::Started { thread_id, start_ordinal: ordinal }) => {
+                            start_ordinal = ordinal;
+                            let _ = progress.send(AgentProgress::Started(thread_id));
+                        }
                         Some(StepEvent::NeedsYou(att)) if att.kind == AttentionKind::Question => {
                             native_question = Some(att.text);
                             turn_cancel.cancel();
@@ -330,6 +404,9 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
             self.runner
                 .close(id, chrono::Utc::now() + chrono::Duration::days(365))
                 .await;
+            if let Some(peer) = &mut new_peer {
+                peer.id.clear();
+            }
         }
         let outcome = outcome?;
         Ok(AgentOutput {
@@ -352,6 +429,15 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
         self.runtime.close(id).await.map(|_| ())
     }
 
+    async fn command_running(&self, id: &Id) -> bool {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            self.runtime.foreground_command_running(id),
+        )
+        .await
+        .is_ok_and(|result| result.unwrap_or(false))
+    }
+
     async fn nudge(&self, id: &Id) -> Result<()> {
         tokio::time::timeout(
             Duration::from_secs(3),
@@ -361,6 +447,49 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
         .await
         .map_err(|_| Error::Upstream("thread progress check timed out".into()))?
     }
+}
+
+struct PeerCleanup {
+    runtime: AgentRuntime,
+    id: Id,
+}
+
+impl Drop for PeerCleanup {
+    fn drop(&mut self) {
+        if !self.id.is_empty() {
+            let runtime = self.runtime.clone();
+            let id = std::mem::take(&mut self.id);
+            tokio::spawn(async move {
+                let _ = runtime.interrupt(&id).await;
+                let _ = runtime
+                    .close_retained(&id, chrono::Utc::now() + chrono::Duration::days(365))
+                    .await;
+            });
+        }
+    }
+}
+
+fn flagship_model<'a>(models: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    models.into_iter().find(|id| {
+        let lower = id.to_ascii_lowercase();
+        !lower.split(['-', '/', '.', '_']).any(|part| {
+            matches!(
+                part,
+                "mini"
+                    | "nano"
+                    | "haiku"
+                    | "sonnet"
+                    | "flash"
+                    | "lite"
+                    | "free"
+                    | "fast"
+                    | "sparks"
+                    | "spark"
+                    | "small"
+                    | "oss"
+            )
+        })
+    })
 }
 
 fn commands(replay: RuntimeReplay, start_ordinal: u32) -> Vec<String> {
@@ -398,5 +527,26 @@ fn commands(replay: RuntimeReplay, start_ordinal: u32) -> Vec<String> {
                 .filter_map(completed)
                 .collect()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::flagship_model;
+
+    #[test]
+    fn default_selection_skips_lower_tiers_in_catalog_order() {
+        assert_eq!(
+            flagship_model(["claude-haiku", "claude-sonnet", "claude-opus"].into_iter()),
+            Some("claude-opus")
+        );
+        assert_eq!(
+            flagship_model(["gpt-5.4-mini", "gpt-5.4"].into_iter()),
+            Some("gpt-5.4")
+        );
+        assert_eq!(
+            flagship_model(["gemini-3-flash", "gemini-3-lite"].into_iter()),
+            None
+        );
     }
 }

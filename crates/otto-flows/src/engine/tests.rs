@@ -324,7 +324,12 @@ async fn build_gate_precedes_lenses_dedup_fixes_and_a_second_verified_review() {
             json!({"summary":"updated it"})
         }
         AgentRole::LensReviewer => {
+            assert!(
+                t.thread.is_none(),
+                "a delta turn must have a fresh conversation"
+            );
             assert!(t.prompt.contains("Changes since the preceding review:"));
+            assert!(!t.prompt.contains("Repository digest:"));
             assert!(t.prompt.contains("+fixed by worker"));
             assert!(!t.prompt.contains("diff --git a/user.txt"));
             json!({"summary":"delta checked"})
@@ -342,7 +347,7 @@ async fn build_gate_precedes_lenses_dedup_fixes_and_a_second_verified_review() {
             step("summary", StepKind::FinalSummary),
         ],
         json!({"require_build_gate_before_review":true,"review_fix_iterations":1,"max_worktrees":2,
-        "review_lenses":["correctness","tests"]}),
+        "review_lenses":["correctness","tests"],"session_mode":"reuse"}),
     );
     let start = svc.start("w".into(), "u".into(), req).await.unwrap();
     let end = until(&svc, &start.run.id, RunStatus::Completed).await;
@@ -566,6 +571,7 @@ async fn worktree_tasks_integrate_disjoint_changes_and_keep_the_callers_index() 
                 "caller also has unstaged changes\n"
             );
             std::fs::write(turn.cwd.join(file), "worker change\n").unwrap();
+            std::fs::write(turn.cwd.join(".mcp.json"), "fixture launcher secret").unwrap();
             json!({"summary":"integrated","skill_checks":[
                 {"skill":"integration-skill","kind":"skill","passed":true,"detail":"Followed the skill's task checklist"},
                 {"skill":"integration-skill","kind":"eval","passed":true,"detail":"Ran the requested assertion"}
@@ -616,6 +622,10 @@ async fn worktree_tasks_integrate_disjoint_changes_and_keep_the_callers_index() 
             .all(|t| t.status == TaskStatus::Done && t.skill_checks.len() == 2)
     );
     assert_ne!(end.tasks[0].worktree_path, end.tasks[1].worktree_path);
+    assert!(!repo.join(".mcp.json").exists());
+    for task in &end.tasks {
+        assert!(!Path::new(task.worktree_path.as_deref().unwrap()).exists());
+    }
     assert!(end.run.metrics.tokens_saved_estimate > 0);
     assert!(
         executor
@@ -666,7 +676,7 @@ async fn gate_rejects_a_success_claim_for_a_command_the_agent_did_not_run() {
             AgentRole::Scanner,
             "a failed gate must prevent review dispatch"
         );
-        json!({"checks":[{"command":"unobserved build","passed":true,"evidence":"reported exit 0"}]})
+        json!({"checks":[{"command":"he","passed":true,"evidence":"reported exit 0"}]})
     });
     let (svc, _, fs) = setup(executor.clone()).await;
     let req = request(
@@ -938,4 +948,503 @@ async fn lock_wait_extends_the_budget_and_pause_releases_the_holder() {
     assert_eq!(stopped.run.status, RunStatus::Paused);
     assert_eq!(stopped.agents[0].status, AgentStatus::Cancelled);
     assert_eq!(executor.calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn skipping_a_future_phase_while_sampling_does_not_stop_the_run() {
+    let executor = MockFlowExecutor::new(|_, _| json!({"summary":"finished"}));
+    let (svc, _, fs) = setup(executor).await;
+    let run = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            request(
+                fs.path(),
+                vec![
+                    step("plan", StepKind::Plan),
+                    step("skip", StepKind::Summary),
+                    step("final", StepKind::FinalSummary),
+                ],
+                json!({}),
+            ),
+        )
+        .await
+        .unwrap();
+    svc.control(
+        &run.run.id,
+        ControlFlowReq {
+            action: ControlAction::SkipStep,
+            step_key: Some("skip".into()),
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+    let end = until(&svc, &run.run.id, RunStatus::Completed).await;
+    assert_eq!(end.steps[1].status, StepStatus::Skipped);
+    assert_eq!(end.steps[2].status, StepStatus::Completed);
+}
+
+#[tokio::test]
+async fn fix_loop_runs_initial_review_when_earlier_review_was_disabled() {
+    let executor = MockFlowExecutor::new(|_, _| json!({"findings":[]}));
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let run = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            request(
+                fs.path(),
+                vec![
+                    step("review", StepKind::FullReview),
+                    step("fix", StepKind::FixLoop),
+                ],
+                json!({}),
+            ),
+        )
+        .await
+        .unwrap();
+    svc.control(
+        &run.run.id,
+        ControlFlowReq {
+            action: ControlAction::SkipStep,
+            step_key: Some("review".into()),
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+    until(&svc, &run.run.id, RunStatus::Completed).await;
+    assert!(
+        executor
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|turn| turn.role == AgentRole::LensReviewer)
+    );
+}
+
+#[tokio::test]
+async fn a_single_worktree_cannot_replace_preexisting_dirty_files() {
+    let executor = MockFlowExecutor::new(|turn, _| {
+        if turn.role == AgentRole::Planner {
+            return json!({"tasks":[{"title":"Update settings","owned_files":["user.txt"]}]});
+        }
+        std::fs::write(turn.cwd.join("user.txt"), "worker overwrote this\n").unwrap();
+        json!({"summary":"updated"})
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let run = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            request(
+                &repo,
+                vec![
+                    step("tasks", StepKind::TaskList),
+                    step("implement", StepKind::Implement),
+                ],
+                json!({"max_worktrees":1}),
+            ),
+        )
+        .await
+        .unwrap();
+    let failed = until(&svc, &run.run.id, RunStatus::Failed).await;
+    assert!(
+        failed
+            .run
+            .error_message
+            .unwrap()
+            .contains("pre-existing uncommitted")
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("user.txt")).unwrap(),
+        "caller also has unstaged changes\n"
+    );
+    assert_ne!(executor.calls.lock().unwrap()[1].cwd, repo);
+}
+
+#[tokio::test]
+async fn a_failed_fix_cannot_inherit_passing_skill_evidence_from_an_earlier_attempt() {
+    let executor = MockFlowExecutor::new(|turn, _| match turn.role {
+        AgentRole::Planner => json!({"tasks":[{"title":"Update A","owned_files":["a.txt"]}]}),
+        AgentRole::Implementer => json!({"skill_checks":[
+            {"skill":"skill-a","kind":"skill","passed":true,"detail":"read skill"},
+            {"skill":"skill-a","kind":"eval","passed":true,"detail":"ran eval"},
+        ]}),
+        AgentRole::TaskReviewer => json!({"approved":false,"summary":"needs a fix"}),
+        AgentRole::Fixer => json!({"summary":"claimed a fix without rerunning checks"}),
+        role => panic!("unexpected role: {role:?}"),
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let mut req = request(
+        &repo,
+        vec![
+            step("tasks", StepKind::TaskList),
+            step("implement", StepKind::Implement),
+            step("review", StepKind::TaskReview),
+        ],
+        json!({}),
+    );
+    req.skills = vec!["skill-a".into()];
+    let run = svc.start("w".into(), "u".into(), req).await.unwrap();
+    let failed = until(&svc, &run.run.id, RunStatus::Failed).await;
+    assert_eq!(failed.tasks[0].status, TaskStatus::NeedsFixes);
+    assert!(!crate::service::skills_passed(&failed.tasks[0], true));
+    assert_eq!(executor.calls.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn hitting_the_token_cap_stops_new_turns_and_reports_the_token_percentage() {
+    let executor = MockFlowExecutor::new(|_, _| json!({"summary":"ok"}));
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let run = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            request(
+                fs.path(),
+                vec![
+                    step("plan", StepKind::Plan),
+                    step("final", StepKind::FinalSummary),
+                ],
+                json!({"max_total_tokens":10}),
+            ),
+        )
+        .await
+        .unwrap();
+    let failed = until(&svc, &run.run.id, RunStatus::Failed).await;
+    assert_eq!(executor.calls.lock().unwrap().len(), 1);
+    assert_eq!(failed.run.metrics.tokens_in, 10);
+    assert_eq!(failed.run.metrics.tokens_out, 5);
+    assert_eq!(failed.run.metrics.tokens_cached, 8);
+    assert_eq!(failed.run.metrics.budget_utilization_pct, 150.0);
+    assert!(
+        failed
+            .run
+            .error_message
+            .unwrap()
+            .contains("token budget exceeded")
+    );
+}
+
+#[tokio::test]
+async fn closed_findings_dedup_across_line_buckets_and_rounds() {
+    let executor = MockFlowExecutor::with_held_first_turn();
+    let (svc, _, fs) = setup(executor).await;
+    let run = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            request(fs.path(), vec![step("plan", StepKind::Plan)], json!({})),
+        )
+        .await
+        .unwrap();
+    let id = &run.run.id;
+    let claim = ReportFlowFindingReq {
+        id: None,
+        round: Some(1),
+        lens: "correctness".into(),
+        severity: Severity::Major,
+        title: "Worker loses task progress".into(),
+        file_path: "./a.txt".into(),
+        line_start: Some(20),
+        symbol: None,
+        claim: "The completion update is lost.".into(),
+        evidence: "Observed state in the task row".into(),
+        reviewer_session_id: None,
+    };
+    let original = svc.report_finding(id, claim.clone()).await.unwrap();
+    svc.update_finding(
+        id,
+        &original.id,
+        UpdateFlowFindingReq {
+            status: FindingStatus::Refuted,
+            verifier_note: Some(Some("Update is durable".into())),
+            assigned_task_id: None,
+            duplicate_of: None,
+        },
+    )
+    .await
+    .unwrap();
+    let duplicate = svc
+        .report_finding(
+            id,
+            ReportFlowFindingReq {
+                round: Some(2),
+                lens: "tests".into(),
+                line_start: Some(21),
+                file_path: "a.txt".into(),
+                ..claim
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(duplicate.status, FindingStatus::Deduped);
+    assert_eq!(
+        duplicate.duplicate_of.as_deref(),
+        Some(original.id.as_str())
+    );
+    svc.control(
+        id,
+        ControlFlowReq {
+            action: ControlAction::Cancel,
+            step_key: None,
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn failed_conductor_hands_the_question_to_a_person() {
+    let executor = MockFlowExecutor::new(|turn, n| {
+        if turn.role == AgentRole::Conductor {
+            return json!("invalid report");
+        }
+        if n == 1 {
+            return json!({"questions":[{"question":"Which option?"}]});
+        }
+        assert!(turn.prompt.contains("Option A"));
+        json!({"summary":"done"})
+    });
+    let (svc, _, fs) = setup(executor).await;
+    let run = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            request(
+                fs.path(),
+                vec![step("plan", StepKind::Plan)],
+                json!({"delegate_questions_to_ai":true}),
+            ),
+        )
+        .await
+        .unwrap();
+    let waiting = until(&svc, &run.run.id, RunStatus::WaitingInput).await;
+    assert!(waiting.questions[0].blocking);
+    svc.answer(
+        &run.run.id,
+        &waiting.questions[0].id,
+        "u",
+        AnswerFlowQuestionReq {
+            answer: "Option A".into(),
+            dismiss: false,
+        },
+    )
+    .await
+    .unwrap();
+    until(&svc, &run.run.id, RunStatus::Completed).await;
+}
+
+#[tokio::test]
+async fn old_live_audit_rows_are_pruned_and_checkpoints_survive() {
+    let (svc, _, fs) = setup(MockFlowExecutor::new(|_, _| json!({}))).await;
+    let run = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            request(fs.path(), vec![step("plan", StepKind::Plan)], json!({})),
+        )
+        .await
+        .unwrap();
+    let id = &run.run.id;
+    until(&svc, id, RunStatus::Completed).await;
+    let latest = svc.store.checkpoint(id, "repo").await.unwrap().unwrap();
+    svc.store
+        .change(id, |_, out| {
+            out.extend((0..300).map(|n| ("metrics", json!({"test_event":n}))));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM thread_flow_events WHERE run_id = ? AND kind <> 'checkpoint'",
+    )
+    .bind(id)
+    .fetch_one(&svc.store.pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 256);
+    assert_eq!(
+        svc.store.checkpoint(id, "repo").await.unwrap(),
+        Some(latest)
+    );
+}
+
+#[tokio::test]
+async fn answering_wakes_the_questioning_worker_while_a_peer_is_busy() {
+    let executor = Arc::new(MockFlowExecutor {
+        calls: Mutex::new(Vec::new()),
+        script: Box::new(|turn, n| {
+            if n == 2 {
+                return json!({"questions":[{"question":"Which option?"}]});
+            }
+            if n == 3 {
+                assert!(turn.prompt.contains("Proceed with A"));
+            }
+            json!({"summary":"ready"})
+        }),
+        hold_first: true,
+    });
+    let (svc, mut events, fs) = setup(executor.clone()).await;
+    let mut plan = step("plan", StepKind::Plan);
+    plan.multi_model = true;
+    let run = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            request(
+                fs.path(),
+                vec![plan],
+                json!({"extra_planners":[{"provider":"fake","model":"extra"}]}),
+            ),
+        )
+        .await
+        .unwrap();
+    let pending = until(&svc, &run.run.id, RunStatus::WaitingInput).await;
+    svc.answer(
+        &run.run.id,
+        &pending.questions[0].id,
+        "u",
+        AnswerFlowQuestionReq {
+            answer: "Proceed with A".into(),
+            dismiss: false,
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Event::ThreadFlowUpdated {
+                run_id,
+                kind,
+                payload,
+                ..
+            } = events.recv().await.unwrap()
+                && run_id == run.run.id
+                && kind == "agent"
+                && payload["session_id"] == "worker-3"
+                && payload["status"] == "done"
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the answered worker resumes before the held peer settles");
+    let current = svc.snapshot(&run.run.id).await.unwrap();
+    assert!(
+        current
+            .agents
+            .iter()
+            .any(|a| a.session_id.as_deref() == Some("worker-1") && a.finished_at.is_none())
+    );
+    svc.control(
+        &run.run.id,
+        ControlFlowReq {
+            action: ControlAction::Cancel,
+            step_key: None,
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn integration_rejects_a_branch_switch_even_with_identical_source() {
+    let executor = Arc::new(MockFlowExecutor {
+        calls: Mutex::new(Vec::new()),
+        script: Box::new(|turn, _| {
+            if turn.role == AgentRole::Planner {
+                return json!({"tasks":[{"title":"Update A","owned_files":["a.txt"]}]});
+            }
+            std::fs::write(turn.cwd.join("a.txt"), "worker change\n").unwrap();
+            json!({"summary":"updated"})
+        }),
+        hold_first: true,
+    });
+    let (svc, mut events, fs) = setup(executor).await;
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let run = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            request(
+                &repo,
+                vec![
+                    step("tasks", StepKind::TaskList),
+                    step("work", StepKind::Implement),
+                ],
+                json!({}),
+            ),
+        )
+        .await
+        .unwrap();
+    let id = &run.run.id;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Event::ThreadFlowUpdated {
+                run_id,
+                kind,
+                payload,
+                ..
+            } = events.recv().await.unwrap()
+                && run_id == *id
+                && kind == "agent"
+                && payload["session_id"] == "worker-1"
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    svc.control(
+        id,
+        ControlFlowReq {
+            action: ControlAction::Pause,
+            step_key: None,
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+    let switched = otto_git_cmd::hardened_command()
+        .current_dir(&repo)
+        .args(["switch", "-c", "another-branch"])
+        .output()
+        .await
+        .unwrap();
+    assert!(switched.status.success(), "{switched:?}");
+    svc.control(
+        id,
+        ControlFlowReq {
+            action: ControlAction::Resume,
+            step_key: None,
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+    let failed = until(&svc, id, RunStatus::Failed).await;
+    assert!(
+        failed
+            .run
+            .error_message
+            .unwrap()
+            .contains("branch or HEAD changed")
+    );
+    assert_ne!(
+        std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+        "worker change\n"
+    );
 }

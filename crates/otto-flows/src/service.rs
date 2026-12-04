@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
+use futures_util::FutureExt;
 use otto_agent_protocol::AgentRuntime;
 use otto_core::{Error, Id, Result, cancel_signal::CancelSignal, event::Event, new_id};
 use otto_sessions::SessionManager;
@@ -121,11 +122,20 @@ impl FlowsService {
                                 .filter(|a| a.finished_at.is_none())
                                 .filter_map(|a| a.session_id.clone())
                                 .collect();
-                            park(
-                                snap,
-                                RunStatus::Paused,
-                                Some("Daemon restarted. Resume when ready.".into()),
-                            );
+                            if snap.run.status == RunStatus::WaitingInput {
+                                park(snap, RunStatus::WaitingInput, None);
+                                for step in &mut snap.steps {
+                                    if Some(&step.id) == snap.run.current_step_id.as_ref() {
+                                        step.status = StepStatus::WaitingInput;
+                                    }
+                                }
+                            } else {
+                                park(
+                                    snap,
+                                    RunStatus::Paused,
+                                    Some("Daemon restarted. Resume when ready.".into()),
+                                );
+                            }
                             Ok(stale)
                         })
                         .await?;
@@ -135,6 +145,21 @@ impl FlowsService {
                             self.executor.stop(&thread),
                         )
                         .await;
+                    }
+                }
+                // Retry cleanup if the daemon stopped after committing a terminal status.
+                if let Ok(mut dirs) = tokio::fs::read_dir(&self.worktrees).await {
+                    while let Ok(Some(dir)) = dirs.next_entry().await {
+                        if let Some(id) = dir.file_name().to_str()
+                            && self
+                                .store
+                                .run(id)
+                                .await
+                                .is_ok_and(|run| run.status.terminal())
+                            && let Err(error) = self.cleanup_worktrees(id).await
+                        {
+                            tracing::warn!(%id, %error, "recovering Thread Flow worktrees");
+                        }
                     }
                 }
                 Ok(())
@@ -160,6 +185,11 @@ impl FlowsService {
                 "a prompt and repository directory are required".into(),
             ));
         }
+        if serde_json::to_vec(&req)?.len() > 40 * 1024 {
+            return Err(Error::PayloadTooLarge(
+                "Thread Flow start request exceeds 40 KiB".into(),
+            ));
+        }
         let cwd = tokio::fs::canonicalize(&req.cwd)
             .await
             .map_err(|e| Error::Invalid(format!("cwd: {e}")))?;
@@ -168,6 +198,9 @@ impl FlowsService {
         }
         let preset = presets::resolve(&self.store, Some(&workspace), &req.preset_id).await?;
         let mut config = presets::apply_override(&preset.config, req.config_override)?;
+        if preset.id == "pr-review-readonly" {
+            config.read_only = true;
+        }
         let mut resolved = HashMap::new();
         for role in [
             &mut config.roles.planner,
@@ -201,7 +234,7 @@ impl FlowsService {
             .collect::<Vec<_>>()
             .join("\n");
         let now = Utc::now();
-        let mut run = ThreadFlowRun {
+        let run = ThreadFlowRun {
             id: new_id(),
             workspace_id: workspace,
             root_session_id: req.root_session_id,
@@ -230,6 +263,17 @@ impl FlowsService {
             updated_at: now,
             finished_at: None,
         };
+        // Once session creation begins, the run and its thread must settle
+        // together even if the HTTP caller disconnects.
+        let service = self.clone();
+        tokio::spawn(async move { service.persist_start(run).await })
+            .await
+            .map_err(|error| Error::Internal(format!("starting Thread Flow: {error}")))?
+    }
+
+    async fn persist_start(self: &Arc<Self>, mut run: ThreadFlowRun) -> Result<FlowRunSnapshot> {
+        let now = run.created_at;
+        let created_root = run.root_session_id.is_none();
         run.root_session_id = self.executor.root(&run).await?;
         let steps = run
             .config
@@ -269,9 +313,86 @@ impl FlowsService {
             questions: Vec::new(),
             agents: Vec::new(),
         };
-        self.store.insert(&snap).await?;
+        if let Err(error) = self.store.insert(&snap).await {
+            if created_root && let Some(id) = &snap.run.root_session_id {
+                self.executor.discard_root(id).await;
+            }
+            return Err(error);
+        }
         self.launch(&snap.run.id).await;
         Ok(snap)
+    }
+
+    pub(crate) async fn resources(&self, id: &str) -> Result<ResourceSnapshot> {
+        let run = self.store.run(id).await?;
+        if let Some(sample) = run.metrics.resources
+            && Utc::now()
+                .signed_duration_since(sample.sampled_at)
+                .num_seconds()
+                < crate::watchdog::RESOURCE_TICK.as_secs() as i64
+        {
+            return Ok(sample);
+        }
+        let sample = crate::watchdog::sample(&run.cwd, &self.worktrees, &run.config).await?;
+        let _integration = if sample.warning.is_some() {
+            Some(self.integration.lock().await)
+        } else {
+            None
+        };
+        let paused = self
+            .store
+            .change(id, |snap, _| {
+                if snap.run.status != RunStatus::Running {
+                    return Ok(false);
+                }
+                snap.run.metrics.resources = Some(sample.clone());
+                if let Some(warning) = &sample.warning {
+                    park(snap, RunStatus::Paused, Some(warning.clone()));
+                    return Ok(true);
+                }
+                Ok(false)
+            })
+            .await?;
+        if paused && let Some(signal) = self.jobs.lock().await.get(id) {
+            signal.cancel();
+        }
+        Ok(sample)
+    }
+
+    pub(crate) async fn remove_checkout(&self, root: &Path, path: &Path) {
+        if let Err(error) = crate::token_opt::remove_worktree(root, path).await {
+            tracing::warn!(?path, %error, "removing Thread Flow worktree");
+        }
+    }
+
+    async fn cleanup_worktrees(&self, id: &str) -> Result<()> {
+        let directory = self.worktrees.join(id);
+        let mut entries = match tokio::fs::read_dir(&directory).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(Error::Internal(error.to_string())),
+        };
+        let repo = self.store.checkpoint(id, "repo").await?;
+        let Some(root) = repo
+            .as_ref()
+            .and_then(|r| r["root"].as_str())
+            .map(Path::new)
+        else {
+            return Ok(());
+        };
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|e| Error::Internal(e.to_string()))?
+        {
+            if entry.file_type().await.is_ok_and(|kind| kind.is_dir()) {
+                self.remove_checkout(root, &entry.path()).await;
+            }
+        }
+        // Remove the run's empty container. A failed Git cleanup leaves the
+        // checkout registered and visible for diagnosis.
+        let _ = tokio::fs::remove_dir(directory).await;
+        Ok(())
     }
 
     async fn launch(self: &Arc<Self>, id: &str) {
@@ -290,13 +411,19 @@ impl FlowsService {
 
     async fn supervise(self: Arc<Self>, id: Id, mut signal: CancelSignal) {
         loop {
-            let driven = crate::engine::drive(&self, &id, &signal).await;
+            let driven = std::panic::AssertUnwindSafe(crate::engine::drive(&self, &id, &signal))
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| Err(Error::Internal("Thread Flow worker panicked".into())));
             if let Err(error) = driven
                 && !signal.is_cancelled()
                 && let Err(write_error) = self
                     .store
                     .change(&id, |snap, _| {
-                        if matches!(snap.run.status, RunStatus::Running | RunStatus::Queued) {
+                        if matches!(
+                            snap.run.status,
+                            RunStatus::Running | RunStatus::Queued | RunStatus::WaitingInput
+                        ) {
                             park(snap, RunStatus::Failed, Some(error.public_message()));
                         }
                         Ok(())
@@ -307,6 +434,15 @@ impl FlowsService {
             }
             self.lock.remove_run(&id);
             let _ = self.lock_metrics(&id).await;
+            if self
+                .store
+                .run(&id)
+                .await
+                .is_ok_and(|run| run.status.terminal())
+                && let Err(error) = self.cleanup_worktrees(&id).await
+            {
+                tracing::warn!(%id, %error, "cleaning up Thread Flow worktrees");
+            }
             let mut jobs = self.jobs.lock().await;
             let state = self.store.run(&id).await;
             if state.is_ok_and(|run| run.status == RunStatus::Running) {
@@ -327,6 +463,7 @@ impl FlowsService {
         self.initialize().await?;
         // Order the durable transition and its cancellation against the loop
         // that hands a stopped attempt to its replacement.
+        let integration = self.integration.lock().await;
         let jobs = self.jobs.lock().await;
         let restart = self
             .store
@@ -414,7 +551,9 @@ impl FlowsService {
             signal.cancel();
         }
         drop(jobs);
-        if self.store.run(id).await?.status == RunStatus::Running {
+        drop(integration);
+        let status = self.store.run(id).await?.status;
+        if matches!(status, RunStatus::Running | RunStatus::Cancelled) {
             self.launch(id).await;
         }
         self.snapshot(id).await
@@ -457,13 +596,31 @@ impl FlowsService {
                         q.task_id == task_id && q.status == QuestionStatus::Open && q.blocking
                     })
                 {
-                    task.status = TaskStatus::Pending;
+                    let was_review = snap
+                        .steps
+                        .iter()
+                        .find(|step| result.step_key.as_ref() == Some(&step.step_key))
+                        .is_some_and(|step| {
+                            snap.run.config.steps[step.step_order].kind == StepKind::TaskReview
+                        });
+                    task.status = if was_review {
+                        TaskStatus::ReadyForReview
+                    } else {
+                        TaskStatus::Pending
+                    };
                     task.updated_at = Utc::now();
                 }
                 let resume =
                     snap.run.status == RunStatus::WaitingInput && !blocking_questions(snap);
                 if resume {
                     snap.run.status = RunStatus::Running;
+                    if let Some(step) = snap
+                        .steps
+                        .iter_mut()
+                        .find(|step| Some(&step.id) == snap.run.current_step_id.as_ref())
+                    {
+                        step.status = StepStatus::Running;
+                    }
                 }
                 Ok((result, resume))
             })
@@ -495,14 +652,23 @@ impl FlowsService {
                     task.review_notes = notes;
                 }
                 if let Some(status) = req.status {
-                    if matches!(status, TaskStatus::Done | TaskStatus::ReadyForReview)
-                        && !skills_passed(task, snap.run.config.enforce_skill_evals)
+                    if status != task.status
+                        && (matches!(task.status, TaskStatus::InProgress | TaskStatus::InReview)
+                            || matches!(status, TaskStatus::Done | TaskStatus::ReadyForReview))
                     {
                         return Err(Error::Conflict(
-                            "the task is missing required skill checks".into(),
+                            "the engine owns active task status and completion after integration"
+                                .into(),
                         ));
                     }
                     task.status = status;
+                }
+                if matches!(task.status, TaskStatus::Done | TaskStatus::ReadyForReview)
+                    && !skills_passed(task, snap.run.config.enforce_skill_evals)
+                {
+                    return Err(Error::Conflict(
+                        "the task is missing required skill checks".into(),
+                    ));
                 }
                 task.updated_at = Utc::now();
                 Ok(task.clone())
@@ -627,16 +793,22 @@ impl FlowsService {
             base,
             charged: 0,
         };
-        admission.progress(0, true).await?;
+        if !admission.progress(0, true).await? {
+            return Err(Error::Conflict(
+                "the flow agent stopped before heavy lock admission".into(),
+            ));
+        }
         let deadline = tokio::time::Instant::now() + wait;
         let result = loop {
-            let waited = ticket.wait_secs();
             tokio::select! {
-                result = ticket.acquire(lease_for) => break result,
+                biased;
                 () = cancel.cancelled() => break Err(Error::Conflict("heavy lock wait cancelled".into())),
                 () = tokio::time::sleep_until(deadline) => break Err(Error::Conflict("heavy lock wait timed out".into())),
+                result = ticket.acquire(lease_for) => break result,
                 () = tokio::time::sleep(Duration::from_secs(1)) => {
-                    admission.progress(waited.saturating_add(1), true).await?;
+                    if !admission.progress(ticket.wait_secs(), true).await? {
+                        break Err(Error::Conflict("the flow agent stopped while waiting for the heavy lock".into()));
+                    }
                 }
             }
         };
@@ -644,12 +816,14 @@ impl FlowsService {
             .as_ref()
             .map(|l| l.wait_secs)
             .unwrap_or_else(|_| ticket.wait_secs());
-        drop(ticket);
-        if let Err(err) = admission.progress(waited, false).await {
-            if let Ok(lease) = &result {
-                self.lock.release(&lease.lease_id);
-            }
-            return Err(err);
+        let active = admission.progress(waited, false).await?;
+        if !active || cancel.is_cancelled() {
+            return Err(Error::Conflict(
+                "the flow agent stopped during heavy lock admission".into(),
+            ));
+        }
+        if result.is_ok() {
+            ticket.deliver();
         }
         result
     }
@@ -667,14 +841,34 @@ impl FlowsService {
     }
 
     pub(crate) async fn lock_metrics(&self, run: &str) -> Result<()> {
-        let state = self.lock.status();
         self.store
             .change(run, |snap, _| {
+                let state = self.lock.status();
+                for agent in &mut snap.agents {
+                    if agent.status == AgentStatus::WaitingLock
+                        && !state
+                            .waiting
+                            .iter()
+                            .any(|waiter| waiter.agent_id == agent.id)
+                        && state
+                            .holder
+                            .as_ref()
+                            .is_none_or(|holder| holder.agent_id != agent.id)
+                    {
+                        agent.status = AgentStatus::Running;
+                        agent.activity = "Running".into();
+                        agent.last_heartbeat_at = Utc::now();
+                    }
+                }
                 snap.run.metrics.heavy_lock_holder = state
                     .holder
                     .filter(|h| h.run_id == snap.run.id)
                     .map(|h| h.agent_id);
-                snap.run.metrics.heavy_lock_queue_depth = state.queue_depth;
+                snap.run.metrics.heavy_lock_queue_depth = state
+                    .waiting
+                    .iter()
+                    .filter(|waiter| waiter.run_id == snap.run.id)
+                    .count();
                 Ok(())
             })
             .await
@@ -691,15 +885,23 @@ struct LockAdmission<'a> {
 }
 
 impl LockAdmission<'_> {
-    async fn progress(&mut self, waited: u64, waiting: bool) -> Result<()> {
-        let state = self.service.lock.status();
+    async fn progress(&mut self, waited: u64, waiting: bool) -> Result<bool> {
+        let waited = waited.max(self.charged);
         let increment = waited.saturating_sub(self.charged);
-        self.service
+        let active = self
+            .service
             .store
             .change(&self.run, |snap, _| {
+                let state = self.service.lock.status();
                 let Some(agent) = snap.agents.iter_mut().find(|a| a.id == self.agent) else {
-                    return Ok(());
+                    return Ok(false);
                 };
+                if snap.run.status != RunStatus::Running
+                    || agent.finished_at.is_some()
+                    || snap.run.current_step_id != self.step
+                {
+                    return Ok(false);
+                }
                 if matches!(
                     agent.status,
                     AgentStatus::Queued | AgentStatus::Running | AgentStatus::WaitingLock
@@ -716,7 +918,7 @@ impl LockAdmission<'_> {
                     }
                     .into();
                 }
-                agent.lock_wait_secs = self.base + waited;
+                agent.lock_wait_secs = self.base.saturating_add(waited);
                 agent.last_heartbeat_at = Utc::now();
                 if let Some(step) = snap
                     .steps
@@ -730,12 +932,16 @@ impl LockAdmission<'_> {
                     .holder
                     .filter(|h| h.run_id == snap.run.id)
                     .map(|h| h.agent_id);
-                snap.run.metrics.heavy_lock_queue_depth = state.queue_depth;
-                Ok(())
+                snap.run.metrics.heavy_lock_queue_depth = state
+                    .waiting
+                    .iter()
+                    .filter(|waiter| waiter.run_id == snap.run.id)
+                    .count();
+                Ok(true)
             })
             .await?;
         self.charged = waited;
-        Ok(())
+        Ok(active)
     }
 }
 
@@ -836,15 +1042,16 @@ pub(crate) fn answer_question(
 
 pub(crate) fn skills_passed(task: &ThreadFlowTask, enforce: bool) -> bool {
     let passed = |skill: &str, kind: &str| {
-        task.skill_checks.iter().any(|check| {
-            check.skill == skill
-                && check.kind.as_deref().unwrap_or("skill") == kind
-                && check.passed == Some(true)
+        let mut checks = task.skill_checks.iter().filter(|check| {
+            check.skill == skill && check.kind.as_deref().unwrap_or("skill") == kind
+        });
+        checks.next().is_some_and(|check| {
+            check.passed == Some(true)
                 && check
                     .detail
                     .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty())
-        })
+                    .is_some_and(|detail| !detail.trim().is_empty())
+        }) && checks.next().is_none()
     };
     task.required_skills
         .iter()
@@ -893,7 +1100,7 @@ pub(crate) fn record_finding(
         .findings
         .iter()
         .find(|f| {
-            f.round == round
+            f.round <= round
                 && f.duplicate_of.is_none()
                 && (f.fingerprint == key || near_duplicate(f, &req))
         })

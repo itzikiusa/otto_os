@@ -4,7 +4,6 @@ use chrono::Utc;
 use futures_util::{StreamExt, stream};
 use otto_core::{Error, Id, Result, new_id};
 use serde_json::json;
-use tokio::sync::Semaphore;
 
 use super::{Stage, TaskDraft, agents::Call};
 use crate::service::{checkpoint, skills_passed};
@@ -165,18 +164,13 @@ impl Stage<'_> {
         review: bool,
         reviews_later: bool,
     ) -> Result<bool> {
-        let worktrees = if self.repo.root.is_some() && self.run.config.max_worktrees > 1 {
+        let worktrees = if self.repo.root.is_some() {
             self.run.config.max_worktrees
         } else {
             1
         };
-        let concurrent = self.run.config.max_parallel_agents.min(worktrees);
-        let slots = &Semaphore::new(concurrent);
+        let concurrent = self.parallel_agents().min(worktrees.max(1));
         let results = stream::iter(tasks.into_iter().map(|task| async move {
-            let _slot = slots
-                .acquire()
-                .await
-                .map_err(|_| Error::Internal("task slots closed".into()))?;
             if review {
                 self.review_task(&task.id).await
             } else {
@@ -249,10 +243,11 @@ impl Stage<'_> {
             .find(|t| t.id == *id)
             .ok_or_else(|| Error::NotFound("flow task".into()))?;
         let mut checks = current.clone();
+        checks.skill_checks.clear();
         merge_checks(&mut checks, receipt.report.skill_checks.clone());
         if !skills_passed(&checks, self.run.config.enforce_skill_evals) {
             self.edit_task(id, |row| {
-                merge_checks(row, receipt.report.skill_checks);
+                row.skill_checks = checks.skill_checks;
                 row.status = TaskStatus::NeedsFixes;
                 row.review_notes =
                     Some("Required skill or evaluation evidence is missing or failed.".into());
@@ -263,6 +258,18 @@ impl Stage<'_> {
                 task.seq
             )));
         }
+        let _integrate = self.service.integration.lock().await;
+        let latest = self.service.store.snapshot(&self.run.id).await?;
+        if !self.live(&latest) {
+            return Ok(false);
+        }
+        if latest
+            .tasks
+            .iter()
+            .any(|t| t.id == *id && t.status == TaskStatus::Skipped)
+        {
+            return Ok(true);
+        }
         if let (Some(root), Some(worker), Some(base)) = (
             self.repo.root.as_deref(),
             worktree.as_deref(),
@@ -271,16 +278,31 @@ impl Stage<'_> {
             // A private index and atomic git apply preserve the user's existing
             // staging area. Apply while holding the per-service integration lock
             // so disjoint workers cannot race Git's worktree validation.
-            let _integrate = self.service.integration.lock().await;
             if self.prior(&format!("{key}-integrated")).await?.is_none() {
-                let integrated =
-                    apply_slice(Path::new(root), worker, base, &task.owned_files).await?;
+                if let Some(expected) = &self.repo.head_ref
+                    && crate::token_opt::head_ref(Path::new(root)).await? != *expected
+                {
+                    return Err(Error::Conflict(
+                        "the caller's Git branch or HEAD changed during this flow".into(),
+                    ));
+                }
+                let integrated = apply_slice(
+                    Path::new(root),
+                    worker,
+                    base,
+                    &task.owned_files,
+                    self.repo
+                        .clean_head
+                        .as_deref()
+                        .zip(self.repo.baseline.as_deref()),
+                )
+                .await?;
                 self.mark(&format!("{key}-integrated"), json!(integrated))
                     .await?;
             }
         }
         self.edit_task(id, |row| {
-            merge_checks(row, receipt.report.skill_checks);
+            row.skill_checks = checks.skill_checks;
             row.status = if review_later {
                 TaskStatus::ReadyForReview
             } else {
@@ -289,6 +311,9 @@ impl Stage<'_> {
             row.review_notes = Some(receipt.report.summary);
         })
         .await?;
+        if let (Some(root), Some(path)) = (self.repo.root.as_deref(), worktree.as_deref()) {
+            self.service.remove_checkout(Path::new(root), path).await;
+        }
         Ok(true)
     }
 
@@ -300,9 +325,6 @@ impl Stage<'_> {
         let Some(root) = self.repo.root.as_deref() else {
             return Ok((None, None));
         };
-        if self.run.config.max_worktrees <= 1 {
-            return Ok((None, None));
-        }
         // Store the private tree identity before creating or touching the
         // worktree. On resume the same checkout is retained for the same
         // attempt. A new fix attempt gets fresh source.
@@ -341,6 +363,17 @@ impl Stage<'_> {
                 return Ok(true);
             }
             if task.status == TaskStatus::NeedsFixes {
+                if task.fix_attempts >= MAX_TASK_FIXES
+                    && self
+                        .prior(&format!("review-{}-{}", task.id, task.fix_attempts))
+                        .await?
+                        .is_some()
+                {
+                    return Err(Error::Conflict(format!(
+                        "task {} still needs fixes after {MAX_TASK_FIXES} attempts",
+                        task.seq
+                    )));
+                }
                 // The attempt number was persisted by the review below.
                 if !self.run_task(id, true, true).await? {
                     return Ok(false);
@@ -364,19 +397,26 @@ impl Stage<'_> {
                 .report
                 .approved
                 .ok_or_else(|| Error::Upstream("task review omitted approved verdict".into()))?;
-            self.edit_task(id, |row| {
-                row.review_notes = Some(receipt.report.summary);
-                row.status = if approved {
-                    TaskStatus::Done
-                } else {
-                    TaskStatus::NeedsFixes
-                };
-                if !approved && task.fix_attempts < MAX_TASK_FIXES {
-                    row.fix_attempts += 1;
-                }
-            })
-            .await?;
+            let (reviewed, ()) = self
+                .edit_task(id, |row| {
+                    row.review_notes = Some(receipt.report.summary);
+                    row.status =
+                        if approved && skills_passed(row, self.run.config.enforce_skill_evals) {
+                            TaskStatus::Done
+                        } else {
+                            TaskStatus::NeedsFixes
+                        };
+                    if !approved && task.fix_attempts < MAX_TASK_FIXES {
+                        row.fix_attempts += 1;
+                    }
+                })
+                .await?;
             if approved {
+                if reviewed.status != TaskStatus::Done {
+                    return Err(Error::Conflict(
+                        "task review cannot approve missing skill checks".into(),
+                    ));
+                }
                 return Ok(true);
             }
             if task.fix_attempts >= MAX_TASK_FIXES {

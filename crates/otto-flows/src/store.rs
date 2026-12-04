@@ -142,6 +142,13 @@ fn decode<T: Row>(s: &str) -> Result<T> {
 }
 
 async fn put<T: Row>(conn: &mut SqliteConnection, row: &T) -> Result<()> {
+    put_rows(conn, &[row]).await
+}
+
+async fn put_rows<T: Row>(conn: &mut SqliteConnection, rows: &[&T]) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
     let cols = T::COLUMNS;
     let names = cols.iter().map(|c| c.name).collect::<Vec<_>>().join(", ");
     let values = cols
@@ -149,8 +156,8 @@ async fn put<T: Row>(conn: &mut SqliteConnection, row: &T) -> Result<()> {
         .map(|c| {
             let path = format!("'$.{}'", c.field);
             match c.encoding {
-                Encoding::Json => format!("NULLIF(?1 -> {path}, 'null')"),
-                _ => format!("json_extract(?1, {path})"),
+                Encoding::Json => format!("NULLIF(value -> {path}, 'null')"),
+                _ => format!("json_extract(value, {path})"),
             }
         })
         .collect::<Vec<_>>()
@@ -162,10 +169,12 @@ async fn put<T: Row>(conn: &mut SqliteConnection, row: &T) -> Result<()> {
         .collect::<Vec<_>>()
         .join(", ");
     let table = T::TABLE;
+    let data: Vec<_> = rows.iter().map(|row| row.encode()).collect::<Result<_>>()?;
     sqlx::query(AssertSqlSafe(format!(
-        "INSERT INTO {table} ({names}) VALUES ({values}) ON CONFLICT(id) DO UPDATE SET {update}"
+        "INSERT INTO {table} ({names}) SELECT {values} FROM json_each(?) WHERE true
+         ON CONFLICT(id) DO UPDATE SET {update}"
     )))
-    .bind(row.encode()?.to_string())
+    .bind(serde_json::to_string(&data)?)
     .execute(conn)
     .await
     .map_err(db)?;
@@ -221,6 +230,10 @@ impl Store {
         }
     }
 
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.events.subscribe()
+    }
+
     pub async fn snapshot(&self, id: &str) -> Result<FlowRunSnapshot> {
         let mut tx = self.pool.begin_read().await.map_err(db)?;
         let snap = snapshot(&mut tx, id).await?;
@@ -228,9 +241,28 @@ impl Store {
         Ok(snap)
     }
 
+    pub async fn workspace_for_run(&self, id: &str) -> Result<Id> {
+        sqlx::query_scalar("SELECT workspace_id FROM thread_flow_runs WHERE id = ?")
+            .bind(id)
+            .fetch_optional(self.pool.reader())
+            .await
+            .map_err(db)?
+            .ok_or_else(|| Error::NotFound("Thread Flow".into()))
+    }
+
     pub async fn run(&self, id: &str) -> Result<ThreadFlowRun> {
         let mut conn = self.pool.reader().acquire().await.map_err(db)?;
         get(&mut conn, id).await
+    }
+
+    pub async fn workspaces_for_runs(
+        &self,
+        ids: std::collections::HashSet<&Id>,
+    ) -> Result<HashMap<Id, Id>> {
+        let pairs: Vec<_> = sqlx::query_as(
+            "SELECT id, workspace_id FROM thread_flow_runs WHERE id IN (SELECT value FROM json_each(?))",
+        ).bind(serde_json::to_string(&ids)?).fetch_all(self.pool.reader()).await.map_err(db)?;
+        Ok(pairs.into_iter().collect())
     }
 
     pub async fn runs(&self, ws: &str, filters: ListRuns) -> Result<Vec<ThreadFlowRun>> {
@@ -252,10 +284,12 @@ impl Store {
     }
 
     pub async fn stale_runs(&self) -> Result<Vec<Id>> {
-        sqlx::query_scalar("SELECT id FROM thread_flow_runs WHERE status IN ('running','queued')")
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db)
+        sqlx::query_scalar(
+            "SELECT id FROM thread_flow_runs WHERE status IN ('running','queued','waiting_input')",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)
     }
 
     pub async fn preset(&self, id: &str) -> Result<FlowPreset> {
@@ -311,10 +345,8 @@ impl Store {
         let mut tx = self.pool.begin().await.map_err(db)?;
         put(&mut tx, &snap.run).await?;
         let mut payloads = vec![("run", json!(snap.run))];
-        for step in &snap.steps {
-            put(&mut tx, step).await?;
-            payloads.push(("step", json!(step)));
-        }
+        put_rows(&mut tx, &snap.steps.iter().collect::<Vec<_>>()).await?;
+        payloads.extend(snap.steps.iter().map(|step| ("step", json!(step))));
         record(&mut tx, &snap.run.id, &payloads).await?;
         tx.commit().await.map_err(db)?;
         self.publish(&snap.run, payloads);
@@ -332,6 +364,15 @@ impl Store {
         let mut after = before.clone();
         let mut payloads = Vec::new();
         let result = f(&mut after, &mut payloads)?;
+        if after.agents.len() > 1200
+            || after.tasks.len() > 400
+            || after.questions.len() > 200
+            || after.findings.len() > 800
+        {
+            return Err(Error::Conflict(
+                "Thread Flow exceeded its snapshot row limits".into(),
+            ));
+        }
         if after != before {
             after.run.updated_at = Utc::now();
             if after.run != before.run {
@@ -417,22 +458,56 @@ async fn changed<T: Row + PartialEq>(
     id: impl Fn(&T) -> &Id,
 ) -> Result<()> {
     let old: HashMap<_, _> = before.iter().map(|row| (id(row), row)).collect();
-    for row in after {
-        if old.get(id(row)).copied() != Some(row) {
-            put(conn, row).await?;
-            out.push((kind, serde_json::to_value(row)?));
-        }
+    let changed: Vec<_> = after
+        .iter()
+        .filter(|row| old.get(id(row)).copied() != Some(*row))
+        .collect();
+    put_rows(conn, &changed).await?;
+    for row in changed {
+        out.push((kind, serde_json::to_value(row)?));
     }
     Ok(())
 }
 
 async fn record(conn: &mut SqliteConnection, run: &str, payloads: &Payloads) -> Result<()> {
-    let now = Utc::now().to_rfc3339();
-    for (kind, value) in payloads {
-        sqlx::query(
-            "INSERT INTO thread_flow_events (run_id, kind, payload_json, created_at) VALUES (?, ?, ?, ?)",
-        ).bind(run).bind(*kind).bind(value.to_string()).bind(&now)
-          .execute(&mut *conn).await.map_err(db)?;
+    if payloads.is_empty() {
+        return Ok(());
     }
+    let now = Utc::now().to_rfc3339();
+    let mut events = Vec::with_capacity(payloads.len());
+    for (kind, value) in payloads {
+        let data = value.to_string();
+        let limit = if *kind == "checkpoint" {
+            128 * 1024
+        } else {
+            64 * 1024
+        };
+        if data.len() > limit {
+            return Err(Error::PayloadTooLarge(format!(
+                "Thread Flow {kind} exceeds {limit} bytes"
+            )));
+        }
+        events.push((kind, data));
+    }
+    sqlx::query(
+        "INSERT INTO thread_flow_events (run_id, kind, payload_json, created_at)
+         SELECT ?1, value ->> 0, value ->> 1, ?2 FROM json_each(?3)",
+    )
+    .bind(run)
+    .bind(&now)
+    .bind(serde_json::to_string(&events)?)
+    .execute(&mut *conn)
+    .await
+    .map_err(db)?;
+    sqlx::query(
+        "DELETE FROM thread_flow_events WHERE run_id = ?1 AND kind <> 'checkpoint' AND seq <= (
+            SELECT seq FROM thread_flow_events WHERE run_id = ?1 AND kind <> 'checkpoint'
+            ORDER BY seq DESC LIMIT 1 OFFSET 256
+        )",
+    )
+    .bind(run)
+    .execute(&mut *conn)
+    .await
+    .map_err(db)?;
     Ok(())
 }

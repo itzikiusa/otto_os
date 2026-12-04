@@ -53,7 +53,17 @@ pub struct HeavyLockLease {
 #[derive(Default)]
 struct State {
     holder: Option<HeavyLockHolder>,
+    expiry: Option<tokio::task::AbortHandle>,
     waiting: VecDeque<(Id, HeavyLockWaiter)>,
+}
+
+impl State {
+    fn clear_holder(&mut self) {
+        self.holder = None;
+        if let Some(expiry) = self.expiry.take() {
+            expiry.abort();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -68,11 +78,16 @@ pub(crate) struct Ticket {
     id: Id,
     enqueued: Instant,
     granted: bool,
+    delivered: bool,
 }
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        if !self.granted {
+        if self.granted {
+            if !self.delivered {
+                self.lock.release(&self.id);
+            }
+        } else {
             self.lock.state().waiting.retain(|(id, _)| id != &self.id);
             self.lock.notify();
         }
@@ -141,6 +156,7 @@ impl HeavyLockManager {
             id,
             enqueued: Instant::now(),
             granted: false,
+            delivered: false,
         })
     }
 
@@ -153,7 +169,7 @@ impl HeavyLockManager {
         {
             return false;
         }
-        st.holder = None;
+        st.clear_holder();
         self.notify();
         true
     }
@@ -162,13 +178,33 @@ impl HeavyLockManager {
         let mut st = self.state();
         st.waiting.retain(|(_, w)| w.run_id != id);
         if st.holder.as_ref().is_some_and(|h| h.run_id == id) {
-            st.holder = None;
+            st.clear_holder();
         }
         self.notify();
+    }
+
+    pub(crate) fn remove_agent(&self, agent: &str) {
+        let mut state = self.state();
+        let before = state.waiting.len();
+        state.waiting.retain(|(_, waiter)| waiter.agent_id != agent);
+        let was_holder = state
+            .holder
+            .as_ref()
+            .is_some_and(|holder| holder.agent_id == agent);
+        if was_holder {
+            state.clear_holder();
+        }
+        if was_holder || state.waiting.len() != before {
+            self.notify();
+        }
     }
 }
 
 impl Ticket {
+    pub(crate) fn deliver(&mut self) {
+        self.delivered = true;
+    }
+
     pub(crate) fn wait_secs(&self) -> u64 {
         self.enqueued.elapsed().as_secs()
     }
@@ -198,12 +234,13 @@ impl Ticket {
                     self.granted = true;
                     let id = self.id.clone();
                     let weak = Arc::downgrade(lock);
-                    tokio::spawn(async move {
+                    let expiry = tokio::spawn(async move {
                         tokio::time::sleep(lease_for).await;
                         if let Some(lock) = weak.upgrade() {
                             lock.release(&id);
                         }
                     });
+                    st.expiry = Some(expiry.abort_handle());
                     lock.notify();
                     return Ok(HeavyLockLease {
                         lease_id: self.id.clone(),
@@ -231,6 +268,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_undelivered_grant_releases_immediately() {
+        let lock = Arc::new(HeavyLockManager::default());
+        let mut dropped = queue(&lock, "abandoned during admission");
+        dropped.acquire(Duration::from_secs(3600)).await.unwrap();
+        drop(dropped);
+        let mut next = queue(&lock, "next");
+        tokio::time::timeout(Duration::from_secs(1), next.acquire(Duration::from_secs(5)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lock.status().holder.unwrap().agent_id, "next");
+    }
+
+    #[tokio::test]
     async fn fifo_survives_cancelled_waiters_and_expired_holders() {
         let lock = Arc::new(HeavyLockManager::default());
         let mut a = queue(&lock, "a");
@@ -239,8 +290,12 @@ mod tests {
         let mut d = queue(&lock, "d");
         drop(abandoned);
         a.acquire(Duration::from_millis(25)).await.unwrap();
+        a.deliver();
         assert_eq!(lock.status().queue_depth, 2);
-        let d = tokio::spawn(async move { d.acquire(Duration::from_secs(2)).await.unwrap() });
+        let d = tokio::spawn(async move {
+            d.acquire(Duration::from_secs(2)).await.unwrap();
+            d.deliver();
+        });
         let c = tokio::time::timeout(Duration::from_secs(2), c.acquire(Duration::from_secs(2)))
             .await
             .unwrap()

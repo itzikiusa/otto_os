@@ -7,12 +7,21 @@
   import { threads } from '../threadsStore.svelte';
   import FlowBadge from './FlowBadge.svelte';
   import { TASK_STATUS, compactNumber, taskMeta } from './flowModel';
-  import { harnessLabel } from './flowProviders';
+  import { harnessLabel, modelLabel } from './flowProviders';
+  import { runtimeThreads } from '../runtime/runtimeThreads.svelte';
   import { plural } from '../../../lib/plural';
 
   let { snap }: { snap: FlowRunSnapshot } = $props();
   let filter = $state<FlowTaskStatus | ''>('');
   const tasks = $derived(filter ? snap.tasks.filter((t) => t.status === filter) : snap.tasks);
+  // Per-status counts, so the filter says where the work is before it's opened.
+  const byStatus = $derived(snap.tasks.reduce<Record<string, number>>((n, t) => ((n[t.status] = (n[t.status] ?? 0) + 1), n), {}));
+
+  /** A worker thread may not be in the list yet (a flow spawns it): load, then open. */
+  async function openWorker(sid: string): Promise<void> {
+    await runtimeThreads.loadOne(sid).catch(() => undefined);
+    threads.selectThread(sid);
+  }
 </script>
 
 {#if snap.tasks.length === 0}
@@ -22,7 +31,7 @@
     <span>Status</span>
     <select class="input" bind:value={filter} data-testid="flow-tasks-filter">
       <option value="">All ({snap.tasks.length})</option>
-      {#each Object.entries(TASK_STATUS) as [k, m] (k)}<option value={k}>{m.label}</option>{/each}
+      {#each Object.entries(TASK_STATUS) as [k, m] (k)}<option value={k}>{m.label}{byStatus[k] ? ` (${byStatus[k]})` : ''}</option>{/each}
     </select>
   </label>
   <ul class="ftv" data-testid="flow-tasks">
@@ -40,12 +49,12 @@
           </div>
         {/if}
         <div class="ftv-meta">
-          {#if t.assigned_provider}<span>{harnessLabel(t.assigned_provider)}{t.assigned_model ? ` · ${t.assigned_model}` : ''}</span>{/if}
+          {#if t.assigned_provider}<span>{harnessLabel(t.assigned_provider)}{t.assigned_model ? ` · ${modelLabel(t.assigned_provider, t.assigned_model)}` : ''}</span>{/if}
           {#if t.fix_attempts > 0}<span>{plural(t.fix_attempts, 'fix attempt')}</span>{/if}
           {#if t.tokens_used}<span>{compactNumber(t.tokens_used)} tokens</span>{/if}
           {#if t.assigned_session_id}
             {@const sid = t.assigned_session_id}
-            <button type="button" class="ftv-link" data-testid="flow-task-open-{t.id}" onclick={() => threads.selectThread(sid)}>
+            <button type="button" class="ftv-link" data-testid="flow-task-open-{t.id}" onclick={() => void openWorker(sid)}>
               <Icon name="external" size={12} />Open worker thread
             </button>
           {/if}
@@ -53,7 +62,7 @@
         {#if t.skill_checks.length > 0 || t.required_skills.length > 0}
           <div class="ftv-checks" aria-label="Skill and eval checks">
             {#each t.skill_checks as c (c.skill + (c.kind ?? ''))}
-              <span class="ftv-check" class:pass={c.passed === true} class:fail={c.passed === false} title={c.detail ?? ''}>
+              <span class="ftv-check" class:pass={c.passed === true} class:fail={c.passed === false} title="{c.passed === true ? 'Passed' : c.passed === false ? 'Failed' : 'Pending'}{c.detail ? ` — ${c.detail}` : ''}" data-state={c.passed === true ? 'passed' : c.passed === false ? 'failed' : 'pending'}>
                 <Icon name={c.passed === true ? 'check' : c.passed === false ? 'x' : 'clock'} size={12} />{c.kind === 'eval' ? 'eval · ' : ''}{c.skill}
               </span>
             {/each}

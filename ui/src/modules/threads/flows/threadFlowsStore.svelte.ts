@@ -20,10 +20,15 @@ class ThreadFlowsStore {
   bySession = $state.raw<Record<string, string>>({});
   /** The Flow Monitor's open view (the banner's badges jump to one). */
   monitorTab = $state<'tasks' | 'questions' | 'review' | 'summary'>('tasks');
+  /** runId → how many findings the Review tab showed last (its "new" count). */
+  seenFindings = $state.raw<Record<string, number>>({});
   private presetsFor: string | null | undefined = undefined;
   /** Sessions whose runs were looked up (sessionId → workspaceId). */
   private watched = new Map<string, string>();
   private loading = new Map<string, Promise<FlowRunSnapshot | null>>();
+  /** Events that arrived while their run was being (re)fetched: replayed in
+   *  order onto the fetched snapshot, which may predate them. */
+  private pending = new Map<string, FlowEvent[]>();
   private offs: (() => void)[] = [];
 
   /** Subscribe once, on first use. */
@@ -44,6 +49,7 @@ class ThreadFlowsStore {
   onEvent(raw: LiveEvent): void {
     const ev = raw as unknown as FlowEvent;
     if (typeof ev.run_id !== 'string') return;
+    this.pending.get(ev.run_id)?.push(ev);
     const cur = this.snapshots[ev.run_id];
     if (!cur) {
       // A run we don't hold yet: fetch it when it belongs to a thread on screen.
@@ -70,14 +76,20 @@ class ThreadFlowsStore {
     this.live();
     const busy = this.loading.get(id);
     if (busy) return busy;
+    this.pending.set(id, []);
     const p = flowsApi
       .getFlowRun(id)
-      .then((s) => {
+      .then((fetched) => {
+        let s = fetched;
+        for (const ev of this.pending.get(id) ?? []) s = applyFlowEvent(s, ev) ?? s;
         this.put(s);
         return s;
       })
       .catch(() => null)
-      .finally(() => this.loading.delete(id));
+      .finally(() => {
+        this.loading.delete(id);
+        this.pending.delete(id);
+      });
     this.loading.set(id, p);
     return p;
   }
@@ -104,7 +116,10 @@ class ThreadFlowsStore {
 
   async loadPresets(workspaceId: string | null, force = false): Promise<void> {
     this.live();
-    if (!force && this.presetsFor === workspaceId && (this.presets.length || this.presetsLoading)) return;
+    // Once per workspace unless forced (Retry, a reset): callers are $effects,
+    // and re-checking presets/presetsLoading here re-ran them into a request
+    // loop whenever the load failed.
+    if (!force && this.presetsFor === workspaceId) return;
     this.presetsFor = workspaceId;
     this.presetsLoading = true;
     this.presetsError = null;
@@ -142,6 +157,11 @@ class ThreadFlowsStore {
     if (r.reset_builtin) await this.loadPresets(this.presetsFor ?? null, true);
     else this.presets = this.presets.filter((p) => p.id !== id);
     return r.reset_builtin;
+  }
+
+  /** The Review tab is on screen: its findings are no longer new. */
+  markFindingsSeen(runId: string, count: number): void {
+    if (this.seenFindings[runId] !== count) this.seenFindings = { ...this.seenFindings, [runId]: count };
   }
 
   async start(workspaceId: string, req: StartThreadFlowReq): Promise<FlowRunSnapshot> {

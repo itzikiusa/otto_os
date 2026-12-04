@@ -9,7 +9,8 @@
   import FlowQuestionsView from './FlowQuestionsView.svelte';
   import FlowSummaryView from './FlowSummaryView.svelte';
   import FlowTasksView from './FlowTasksView.svelte';
-  import { flowCounts, runMeta } from './flowModel';
+  import Icon from '../../../lib/components/Icon.svelte';
+  import { monitorAlerts, runMeta } from './flowModel';
   import { threadFlows } from './threadFlowsStore.svelte';
 
   let { sessionId, workspaceId }: { sessionId: string | null; workspaceId: string | null } = $props();
@@ -19,12 +20,19 @@
   });
 
   const snap = $derived(threadFlows.snapshotFor(sessionId));
-  const counts = $derived(snap ? flowCounts(snap) : null);
+  const runId = $derived(snap?.run.id ?? null);
+  const alerts = $derived(snap ? monitorAlerts(snap, threadFlows.seenFindings[snap.run.id]) : null);
+  // Findings already there when a run is first shown are a baseline, not news;
+  // the Review tab on screen keeps every arriving finding seen.
+  $effect(() => {
+    if (!snap) return;
+    if (threadFlows.monitorTab === 'review' || threadFlows.seenFindings[snap.run.id] === undefined) threadFlows.markFindingsSeen(snap.run.id, snap.findings.length);
+  });
   const tabs = $derived([
-    { id: 'tasks' as const, label: 'Tasks', count: snap?.tasks.length || undefined },
-    { id: 'questions' as const, label: 'Questions', count: counts?.openQuestions || undefined },
-    { id: 'review' as const, label: 'Review & findings', count: snap?.findings.length || undefined },
-    { id: 'summary' as const, label: 'Summary & health' },
+    { id: 'tasks' as const, label: 'Tasks', count: snap?.tasks.length || undefined, testid: 'flow-tab-tasks' },
+    { id: 'questions' as const, label: 'Questions', count: alerts?.questions ? `${alerts.questions} open` : undefined, title: alerts?.questions ? 'Waiting for your answer' : undefined, testid: 'flow-tab-questions' },
+    { id: 'review' as const, label: 'Findings', title: 'Review agents & findings', count: alerts?.newFindings ? `${alerts.newFindings} new` : snap?.findings.length || undefined, testid: 'flow-tab-review' },
+    { id: 'summary' as const, label: 'Summary', title: 'Summary, before/after, tokens & machine health', count: alerts?.ended && snap?.run.summary_markdown ? 'ready' : undefined, testid: 'flow-tab-summary' },
   ]);
   const tabIndex = $derived(Math.max(0, tabs.findIndex((t) => t.id === threadFlows.monitorTab)));
   const uid = $props.id();
@@ -40,21 +48,29 @@
   {:else}
     <header class="tfm-head">
       <strong class="ellipsis" title={snap.run.title}>{snap.run.title}</strong>
-      <FlowBadge meta={runMeta(snap.run.status)} />
+      <FlowBadge meta={runMeta(snap.run.status)} testid="flow-monitor-status" />
+      {#if alerts?.questions && threadFlows.monitorTab !== 'questions'}
+        <button type="button" class="tfm-alert" data-testid="flow-monitor-questions-alert" onclick={() => (threadFlows.monitorTab = 'questions')}>
+          <Icon name="help" size={12} />{alerts.questions} waiting
+        </button>
+      {/if}
     </header>
     <div class="tfm-tabs">
       <Tabs {tabs} value={threadFlows.monitorTab} onchange={(id) => (threadFlows.monitorTab = id)} label="Flow views" idBase={uid} size="s" testid="flow-monitor-tabs" />
     </div>
     <div class="tfm-body" role="tabpanel" id="{uid}-panel-{tabIndex}" aria-labelledby="{uid}-tab-{tabIndex}">
-      {#if threadFlows.monitorTab === 'tasks'}
-        <FlowTasksView {snap} />
-      {:else if threadFlows.monitorTab === 'questions'}
-        <FlowQuestionsView {snap} />
-      {:else if threadFlows.monitorTab === 'review'}
-        <FlowFindingsView {snap} />
-      {:else}
-        <FlowSummaryView {snap} />
-      {/if}
+      <!-- Keyed by run: filters, open findings and half-typed answers never carry from one thread's flow to another's. -->
+      {#key runId}
+        {#if threadFlows.monitorTab === 'tasks'}
+          <FlowTasksView {snap} />
+        {:else if threadFlows.monitorTab === 'questions'}
+          <FlowQuestionsView {snap} />
+        {:else if threadFlows.monitorTab === 'review'}
+          <FlowFindingsView {snap} />
+        {:else}
+          <FlowSummaryView {snap} />
+        {/if}
+      {/key}
     </div>
   {/if}
 </div>
@@ -73,6 +89,22 @@
     padding: 8px 12px 4px;
     font-size: var(--fs-s);
     color: var(--text);
+  }
+  .tfm-alert {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-inline-start: auto;
+    flex: none;
+    block-size: 20px;
+    padding-inline: 8px;
+    border: 1px solid var(--warning);
+    border-radius: 999px;
+    background: var(--warning-soft);
+    color: var(--warning);
+    font: inherit;
+    font-size: var(--fs-xs);
+    cursor: pointer;
   }
   .tfm-tabs {
     padding-inline: 8px;

@@ -16,6 +16,7 @@ import type {
   ThreadFlowRun,
 } from '../../../lib/api/types';
 import type { IconName } from '../../../lib/components/Icon.svelte';
+import type { ComposerSlashCommand } from '../../../lib/slashActions';
 import { plural } from '../../../lib/plural';
 
 /** A badge tone; each maps to one token pair in FlowBadge.svelte. */
@@ -127,30 +128,85 @@ export function presetIcon(icon: string | null | undefined): IconName {
   return ICONS[icon ?? ''] ?? 'split';
 }
 
-/** What the new-thread strip hands the stage (FlowPresetBar.svelte). */
+/** What the new-thread strip hands the stage (FlowPresetBar.svelte). The
+ *  stage's ONE send path runs `check` first (before a worktree is made), then
+ *  its worktree + folder checks, then `launch` with the checked folder. */
 export interface FlowBarHandle {
   /** A preset is picked: the stage's send launches it. */
   active(): boolean;
+  /** The message has work in it beyond the shortcut (else it says so). */
+  check(message: string): boolean;
   launch(message: string, dir: string): Promise<boolean>;
 }
 
 // ── Shortcuts ────────────────────────────────────────────────────────────
 
-/** `feat` / `/Feat ` → `/feat`; '' stays ''. Chords (`alt+shift+f`) keep their form. */
+const MODS = ['ctrl', 'alt', 'shift', 'meta'] as const;
+const MOD_ALIAS: Record<string, (typeof MODS)[number]> = { control: 'ctrl', ctrl: 'ctrl', alt: 'alt', option: 'alt', opt: 'alt', shift: 'shift', meta: 'meta', cmd: 'meta', command: 'meta' };
+const MOD_GLYPH: Record<string, string> = { ctrl: '⌃', alt: '⌥', shift: '⇧', meta: '⌘' };
+/** Slash words the composer itself acts on (slashActions.parseInteractiveSlashInput) —
+ *  a preset can't take them. `/review` is the one a flow owns (the built-in PR review). */
+const RESERVED = new Set(['model', 'effort', 'thinking', 'plan', 'code', 'mode', 'permissions', 'status', 'cost', 'usage', 'stats', 'diff', 'changes', 'files', 'terminal', 'new', 'clear', 'new-beside', 'btw']);
+
+export const isChord = (s: string | null | undefined): boolean => !!s && s.includes('+');
+
+/** `feat` / `/Feat ` → `/feat`; '' stays ''. Chords canonicalize their
+ *  modifier order: `Shift+Option+F` → `alt+shift+f`. */
 export function normalizeShortcut(raw: string | null | undefined): string {
   const s = (raw ?? '').trim().toLowerCase();
   if (!s) return '';
-  if (s.includes('+')) return s;
+  if (s.includes('+') && s.length > 1) {
+    const parts = s.split('+').map((p) => p.trim()).filter(Boolean);
+    const mods = new Set(parts.map((p) => MOD_ALIAS[p]).filter(Boolean));
+    const keys = parts.filter((p) => !MOD_ALIAS[p]);
+    return [...MODS.filter((m) => mods.has(m)), ...keys].join('+');
+  }
   return `/${s.replace(/^\/+/, '').replace(/\s+/g, '-')}`;
+}
+
+/** A key event as a canonical chord (`alt+shift+f`), or null unless it is ⌥,
+ *  or ⇧ with ⌃/⌘, plus a letter or digit — so ⌘C/⌘V/⌘A/⌘K and ⌥⌫ stay the
+ *  editor's and the app's. Keys come from `code`, so ⌥F (types “ƒ” on a Mac) reads `f`. */
+export function chordFromEvent(e: { key: string; code?: string; ctrlKey: boolean; altKey: boolean; shiftKey: boolean; metaKey: boolean }): string | null {
+  const code = /^(?:Key([A-Z])|Digit(\d))$/.exec(e.code ?? '');
+  if (!code || !(e.altKey || (e.shiftKey && (e.ctrlKey || e.metaKey)))) return null;
+  return [e.ctrlKey && 'ctrl', e.altKey && 'alt', e.shiftKey && 'shift', e.metaKey && 'meta', (code[1] ?? code[2]).toLowerCase()].filter(Boolean).join('+');
+}
+
+/** How a shortcut reads on a pill: `/feat` stays, `alt+shift+f` → `⌥⇧F`. */
+export function shortcutLabel(s: string | null | undefined): string {
+  const n = normalizeShortcut(s);
+  if (!isChord(n)) return n;
+  return n.split('+').map((p) => MOD_GLYPH[p] ?? p.toUpperCase()).join('');
 }
 
 /** Why a shortcut can't be saved, or null. `selfId` is the preset being edited. */
 export function shortcutProblem(raw: string, presets: readonly FlowPreset[], selfId: string | null): string | null {
   const s = normalizeShortcut(raw);
   if (!s) return null;
-  if (!s.includes('+') && !/^\/[a-z0-9][a-z0-9_-]{0,23}$/.test(s)) return 'Use / plus up to 24 letters, digits, - or _.';
+  if (isChord(s)) {
+    const parts = s.split('+');
+    const keys = parts.filter((p) => !(MODS as readonly string[]).includes(p));
+    const mods = parts.includes('alt') || (parts.includes('shift') && (parts.includes('ctrl') || parts.includes('meta')));
+    if (!mods || keys.length !== 1 || !/^[a-z0-9]$/.test(keys[0])) return 'A key combo is ⌥ (or ⇧ with ⌃/⌘) plus a letter or digit, like alt+shift+f.';
+  } else if (!/^\/[a-z0-9][a-z0-9_-]{0,23}$/.test(s)) return 'Use / plus up to 24 letters, digits, - or _, or a key combo like alt+shift+f.';
+  else if (RESERVED.has(s.slice(1))) return `${s} is a built-in composer command.`;
   const clash = presets.find((p) => p.id !== selfId && normalizeShortcut(p.shortcut) === s);
   return clash ? `${s} already opens “${clash.name}”.` : null;
+}
+
+/** The preset a pressed key combo opens, else null. */
+export function matchChord(chord: string | null, presets: readonly FlowPreset[]): FlowPreset | null {
+  return chord ? (presets.find((p) => isChord(p.shortcut) && normalizeShortcut(p.shortcut) === chord) ?? null) : null;
+}
+
+/** The presets' slash shortcuts as composer `/` commands: listed FIRST in the
+ *  popup (a built-in with the same name drops out), and the composer leaves
+ *  their token alone on send, so `/review …` always starts the flow. */
+export function flowSlashCommands(presets: readonly FlowPreset[]): ComposerSlashCommand[] {
+  return presets
+    .filter((p) => p.shortcut && !isChord(p.shortcut))
+    .map((p) => ({ name: normalizeShortcut(p.shortcut).slice(1), description: `${p.name} flow`, hint: '[what to do]', source: 'interactive' as const, group: 'Flow presets' }));
 }
 
 /** The preset whose slash shortcut opens the draft (`/feat add x`), else null. */
@@ -310,3 +366,30 @@ export function clampInt(v: unknown, min: number, max: number, fallback: number)
   const n = Math.round(Number(v));
   return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
 }
+
+// ── Flow Monitor alerts ──────────────────────────────────────────────────
+
+/** What the Flow Monitor's tabs flag: open questions, findings posted since
+ *  the Review tab was last looked at (`seen` = the count then), and whether
+ *  the run has ended (the Summary is ready). */
+export function monitorAlerts(s: FlowRunSnapshot, seen: number | undefined): { questions: number; newFindings: number; ended: boolean } {
+  return {
+    questions: s.questions.filter((q) => q.status === 'open').length,
+    newFindings: Math.max(0, s.findings.length - (seen ?? 0)),
+    ended: !runIsLive(s.run.status),
+  };
+}
+
+export type Trend = 'improved' | 'unchanged' | 'regressed';
+export const TREND: Record<Trend, StatusMeta> = {
+  improved: { label: 'Improved', tone: 'success' },
+  unchanged: { label: 'Unchanged', tone: 'neutral' },
+  regressed: { label: 'Regressed', tone: 'danger' },
+};
+/** A before/after row's verdict: a zero delta is unchanged whatever `improved` says. */
+export function comparisonTrend(c: ThreadFlowComparison): Trend {
+  const d = typeof c.delta === 'number' ? c.delta : Number.parseFloat(String(c.delta).replace(/[^\d.+-]/g, ''));
+  if (d === 0 || String(c.baseline) === String(c.after)) return 'unchanged';
+  return c.improved ? 'improved' : 'regressed';
+}
+type ThreadFlowComparison = NonNullable<ThreadFlowRun['comparison']>[number];

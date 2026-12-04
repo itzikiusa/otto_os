@@ -95,11 +95,13 @@
     targetLabel?: string;
     targetTitle?: string;
     ontargetclick?: (anchor: HTMLElement) => void;
+    /** Flow preset shortcuts: first in the `/` popup (shadowing same-name built-ins), sent as typed. */
+    flowSlash?: readonly ComposerSlashCommand[];
   }
   let {
     cwd, pickerStart = '', draftKey, compact = false, hideCalmAccess = false, runtimeOnly = false, allowCouncil = true, defaultProvider, rememberScope,
     accessMode = null, onaccess, placeholder, inputLabel = 'Opening prompt for new thread', error = '', onlaunch, onescape, below, prefill = null, onprefilled, onpromptchange,
-    targetLabel = '', targetTitle = '', ontargetclick,
+    targetLabel = '', targetTitle = '', ontargetclick, flowSlash = [],
   }: Props = $props();
 
   const ready = (p: string): boolean => providerReadiness(p).available;
@@ -327,7 +329,7 @@
   async function launch(withPrompt: boolean, overridePrompt?: string, background = false): Promise<void> {
     if (busy) return;
     const rawPrompt = overridePrompt ?? (withPrompt ? prompt.trim() : '');
-    if (withPrompt && overridePrompt === undefined) {
+    if (withPrompt && overridePrompt === undefined && !flowSlash.some((c) => `/${c.name}` === rawPrompt.split(/\s/)[0].toLowerCase())) {
       const slash = parseInteractiveSlashInput(rawPrompt);
       if (slash) {
         switch (slash.kind) {
@@ -384,10 +386,7 @@
     const m = /^\/([\w:-]*)$/.exec(prompt);
     return m ? m[1].toLowerCase() : null;
   });
-  const slashSuggestions = $derived.by(() => {
-    if (cmdPrefix == null || cmdDismissed) return [] as ComposerSlashCommand[];
-    return STAGE_SLASH_COMMANDS.filter((c) => c.name.toLowerCase().includes(cmdPrefix));
-  });
+  const slashSuggestions = $derived(cmdPrefix == null || cmdDismissed ? [] : [...flowSlash, ...STAGE_SLASH_COMMANDS.filter((c) => !flowSlash.some((f) => f.name === c.name))].filter((c) => c.name.toLowerCase().includes(cmdPrefix)));
   const cmdOpen = $derived(slashSuggestions.length > 0);
   $effect(() => {
     void slashSuggestions.length;
@@ -399,7 +398,7 @@
   });
 
   function acceptStageCmd(c: ComposerSlashCommand): void {
-    if (isImmediateSlashCommand(c.name)) {
+    if (isImmediateSlashCommand(c.name) && !flowSlash.includes(c)) {
       prompt = `/${c.name}`;
       cmdDismissed = true;
       void launch(true);

@@ -40,7 +40,7 @@ pub fn specs() -> [Value; 8] {
                     "skill":{"type":"string"},"kind":{"type":["string","null"]},"passed":{"type":["boolean","null"]},"detail":{"type":["string","null"]}}}}}}}),
         json!({"name":"otto.report_flow_finding","mutating":true,"category":"Agents",
             "description":"Report a review finding for fingerprint deduplication, or transition an existing finding and attach verifier evidence.",
-            "inputSchema":{"type":"object","required":["run_id"],"anyOf":[{"required":["lens","severity","title","claim"]},{"required":["finding_id","status"]}],
+            "inputSchema":{"type":"object","required":["run_id"],"oneOf":[{"required":["lens","severity","title","claim"],"not":{"anyOf":[{"required":["finding_id"]},{"required":["status"]}]}},{"required":["finding_id","status"]}],
                 "properties":{"run_id":{"type":"string"},"workspace_id":{"type":"string","description":"Workspace constraint. Required for workspace-pinned MCP tokens."},"finding_id":{"type":"string"},"round":{"type":"integer","minimum":1},
                 "lens":{"type":"string"},"severity":{"type":"string","enum":["blocker","major","minor","note"]},
                 "title":{"type":"string"},"file_path":{"type":"string"},"line_start":{"type":["integer","null"]},"symbol":{"type":["string","null"]},
@@ -134,19 +134,27 @@ fn build_route(tool: &str, args: &Value) -> Result<SelfCall, Error> {
             )),
             body(&["status", "review_notes", "skill_checks"]),
         ),
-        "report_flow_finding" if args.get("finding_id").is_some() => SelfCall::patch(
-            in_workspace(format!(
-                "{ROOT}/{}/findings/{}",
-                field("run_id")?,
-                field("finding_id")?
-            )),
-            body(&[
-                "status",
-                "verifier_note",
-                "assigned_task_id",
-                "duplicate_of",
-            ]),
-        ),
+        "report_flow_finding" if args.get("finding_id").is_some() => {
+            arg_str(args, "status")?;
+            SelfCall::patch(
+                in_workspace(format!(
+                    "{ROOT}/{}/findings/{}",
+                    field("run_id")?,
+                    field("finding_id")?
+                )),
+                body(&[
+                    "status",
+                    "verifier_note",
+                    "assigned_task_id",
+                    "duplicate_of",
+                ]),
+            )
+        }
+        "report_flow_finding" if args.get("status").is_some() => {
+            return Err(Error::Invalid(
+                "finding_id is required when changing finding status".into(),
+            ));
+        }
         "report_flow_finding" => SelfCall::post(
             in_workspace(format!("{ROOT}/{}/findings", field("run_id")?)),
             body(&[

@@ -25,4 +25,9 @@ export function roleLabel(a: FlowRoleAssignment | null | undefined): string {
   return m ? `${harnessLabel(provider)} · ${m}` : harnessLabel(provider);
 }
 
+/** A model id as people read it (`claude-opus-4-6` → `Claude Opus 4.6`). */
+export function modelLabel(provider: string, model: string): string {
+  return formatModelLabel(provider, model, auth.meta);
+}
+
 export { harnessLabel };

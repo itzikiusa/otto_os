@@ -14,3 +14,21 @@ mod watchdog;
 pub use api::{FlowsCtx, api_router};
 pub use executor::{FlowAgentExecutor, RuntimeFlowExecutor};
 pub use service::FlowsService;
+
+/// Apply the Agents feature grant before distributing flow row bodies on WS.
+pub async fn can_view_event(
+    event: &otto_core::event::Event,
+    user: &otto_core::domain::User,
+    grants: otto_state::GrantsRepo,
+) -> bool {
+    use otto_core::domain::{Capability, Feature, SCRATCH_WORKSPACE_ID};
+    let otto_core::event::Event::ThreadFlowUpdated { workspace_id, .. } = event else {
+        return true;
+    };
+    user.is_root
+        || (workspace_id != SCRATCH_WORKSPACE_ID
+            && grants
+                .capability_of(user, Feature::Agents)
+                .await
+                .is_ok_and(|cap| cap >= Capability::View))
+}

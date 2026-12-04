@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 use super::{QuestionDraft, Receipt, Report, Stage, parse_report};
 use crate::executor::{AgentOutput, AgentProgress, FlowTurn};
 use crate::heavy_lock::AcquireHeavyLockReq;
-use crate::service::{answer_question, checkpoint, park};
+use crate::service::{answer_question, checkpoint};
 use crate::token_opt::clip;
 use crate::types::*;
 use crate::watchdog;
@@ -26,6 +26,7 @@ pub(super) struct Call<'a> {
     write: bool,
     detached: bool,
     collect_commands: bool,
+    delta_only: bool,
 }
 
 impl<'a> Call<'a> {
@@ -42,6 +43,7 @@ impl<'a> Call<'a> {
             write: false,
             detached: false,
             collect_commands: false,
+            delta_only: false,
         }
     }
 
@@ -73,6 +75,11 @@ impl<'a> Call<'a> {
         self
     }
 
+    pub(super) fn delta(mut self, delta_only: bool) -> Self {
+        self.delta_only = delta_only;
+        self
+    }
+
     pub(super) fn write(mut self) -> Self {
         self.write = true;
         self
@@ -86,10 +93,9 @@ impl Stage<'_> {
             return Ok(Some(serde_json::from_value(value)?));
         }
         for _ in 0..5 {
-            let snap = self.service.store.snapshot(&self.run.id).await?;
-            if !self.live(&snap) || snap.run.status != RunStatus::Running {
+            let Some(snap) = self.when_runnable().await? else {
                 return Ok(None);
-            }
+            };
             let delegated: Vec<_> = snap
                 .questions
                 .iter()
@@ -102,9 +108,7 @@ impl Stage<'_> {
                 .cloned()
                 .collect();
             if !delegated.is_empty() {
-                if !self.answer_delegated(delegated).await? {
-                    return Ok(None);
-                }
+                self.answer_delegated(delegated).await?;
                 continue;
             }
             let prompt = self.prompt(&job, &snap);
@@ -124,12 +128,8 @@ impl Stage<'_> {
                 parse_report(&output.reply)?
             };
             if !report.questions.is_empty() {
-                if !self
-                    .resolve_questions(&job, std::mem::take(&mut report.questions))
-                    .await?
-                {
-                    return Ok(None);
-                }
+                self.resolve_questions(&job, std::mem::take(&mut report.questions))
+                    .await?;
                 continue;
             }
             let receipt = Receipt {
@@ -156,6 +156,37 @@ impl Stage<'_> {
         ))
     }
 
+    async fn when_runnable(&self) -> Result<Option<FlowRunSnapshot>> {
+        let mut events = self.service.store.subscribe();
+        loop {
+            let snap = self.service.store.snapshot(&self.run.id).await?;
+            if !self.live(&snap) {
+                return Ok(None);
+            }
+            if snap.run.status == RunStatus::Running {
+                return Ok(Some(snap));
+            }
+            loop {
+                use otto_core::event::Event;
+                use tokio::sync::broadcast::error::RecvError;
+                let event = tokio::select! {
+                    () = self.cancel.cancelled() => return Ok(None),
+                    event = events.recv() => event,
+                };
+                match event {
+                    Ok(Event::ThreadFlowUpdated { run_id, kind, .. })
+                        if run_id == self.run.id && kind == "run" =>
+                    {
+                        break;
+                    }
+                    Err(RecvError::Lagged(_)) => break,
+                    Err(RecvError::Closed) => return Ok(None),
+                    _ => {}
+                }
+            }
+        }
+    }
+
     fn prompt(&self, job: &Call<'_>, snap: &FlowRunSnapshot) -> String {
         let answers = snap
             .questions
@@ -168,8 +199,19 @@ impl Stage<'_> {
             .map(|q| json!({"question": q.question, "answer": q.answer, "status": q.status}))
             .collect::<Vec<_>>();
         let task_scoped = job.task.is_some();
-        let digest = if task_scoped {
+        let digest = if job.delta_only {
             String::new()
+        } else if task_scoped {
+            snap.run
+                .context_digest
+                .as_ref()
+                .map(|digest| {
+                    format!(
+                        "Shared repository context: {}\n",
+                        crate::token_opt::task_digest(digest)
+                    )
+                })
+                .unwrap_or_default()
         } else {
             snap.run
                 .context_digest
@@ -179,6 +221,11 @@ impl Stage<'_> {
         };
         let scope = if task_scoped {
             String::new()
+        } else if job.delta_only {
+            format!(
+                "Instructions: {}\nReview only the supplied changes or claims and their direct callers.\n",
+                self.run.instructions
+            )
         } else {
             format!(
                 "Request: {}\nInstructions: {}\nExternal evidence links: {}\n",
@@ -273,12 +320,18 @@ impl Stage<'_> {
                 continue;
             }
             let conductor = Call::new(AgentRole::Conductor, "clarification", &prompt);
-            let Some(output) = self.execute(&conductor, prompt.clone(), snap).await? else {
-                return Ok(false);
+            let (answer, session) = match self.execute(&conductor, prompt.clone(), snap).await {
+                Ok(Some(output)) => (
+                    parse_report(&output.reply)
+                        .ok()
+                        .and_then(|report| report.answer)
+                        .filter(|answer| !answer.trim().is_empty()),
+                    output.session_id,
+                ),
+                Ok(None) => return Ok(false),
+                Err(Error::Upstream(_)) => (None, None),
+                Err(error) => return Err(error),
             };
-            let answer = parse_report(&output.reply)?
-                .answer
-                .filter(|s| !s.trim().is_empty());
             let answered = self
                 .service
                 .store
@@ -294,7 +347,7 @@ impl Stage<'_> {
                         {
                             answer_question(
                                 stored,
-                                output.session_id.as_deref().unwrap_or("conductor"),
+                                session.as_deref().unwrap_or("conductor"),
                                 &answer,
                                 QuestionStatus::AnsweredAi,
                             )?;
@@ -325,6 +378,15 @@ impl Stage<'_> {
         snap: FlowRunSnapshot,
     ) -> Result<Option<AgentOutput>> {
         if !self.live(&snap) || snap.run.status != RunStatus::Running {
+            return Ok(None);
+        }
+        if self
+            .service
+            .resources(&self.run.id)
+            .await?
+            .warning
+            .is_some()
+        {
             return Ok(None);
         }
         let assignment = job
@@ -387,7 +449,7 @@ impl Stage<'_> {
                     return Err(Error::Conflict("Thread Flow token budget reached".into()));
                 }
                 let mut agent = agent;
-                if self.run.config.session_mode == SessionMode::Reuse {
+                if self.run.config.session_mode == SessionMode::Reuse && !job.delta_only {
                     agent.session_id = reusable_thread(&agent, &s.agents);
                 }
                 s.agents.push(agent.clone());
@@ -433,9 +495,9 @@ impl Stage<'_> {
         };
         let initial_wait = lease.as_ref().map_or(0, |l| l.wait_secs);
         let result = self.monitor(turn, &agent, initial_wait).await;
-        if let Some(lease) = lease {
-            let _ = self.service.release(&lease.lease_id).await;
-        }
+        // A worker can hold a lease acquired through the HTTP route, even
+        // when the engine did not acquire one for its turn.
+        self.service.lock.remove_agent(&agent.id);
         result
     }
 
@@ -452,31 +514,35 @@ impl Stage<'_> {
             .executor
             .execute(turn, tx, child_cancel.clone());
         tokio::pin!(running);
-        let started = Instant::now()
-            .checked_sub(Duration::from_secs(initial_wait))
-            .unwrap_or_else(Instant::now);
+        let started = Instant::now();
+        let elapsed = || {
+            started
+                .elapsed()
+                .saturating_add(Duration::from_secs(initial_wait))
+        };
         let mut session = agent.session_id.clone();
         let mut heartbeat = Instant::now();
         let mut nudge = None;
         let mut exit_error = None;
         let mut last_resource = Instant::now();
+        let mut last_progress = Instant::now();
         let mut stop_deadline = None;
         let mut stream_open = true;
-        let mut clock = tokio::time::interval_at(
-            tokio::time::Instant::now() + watchdog::LIVE_TICK,
-            watchdog::LIVE_TICK,
-        );
+        let period = watchdog::LIVE_TICK.min(Duration::from_secs(agent.budget_secs.max(1)));
+        let mut clock = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         self.progress(
             &agent.id,
             &session,
             Some("Starting agent".into()),
             AgentStatus::Running,
             true,
-            started.elapsed(),
+            elapsed(),
         )
         .await?;
-        let output = loop {
-            tokio::select! {
+        let output = async {
+            let result = loop {
+                tokio::select! {
                 output = &mut running => break output,
                 () = async {
                     if let Some(deadline) = stop_deadline { tokio::time::sleep_until(deadline).await; }
@@ -492,6 +558,7 @@ impl Stage<'_> {
                     stop_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(15));
                 },
                 event = rx.recv(), if stream_open => {
+                    let state_change = !matches!(&event, Some(AgentProgress::Activity(_)));
                     let (status, text) = match event {
                         Some(AgentProgress::Started(id)) => {
                             session = Some(id);
@@ -503,7 +570,10 @@ impl Stage<'_> {
                     };
                     heartbeat = Instant::now();
                     nudge = None;
-                    self.progress(&agent.id, &session, Some(text), status, true, started.elapsed()).await?;
+                    if state_change || last_progress.elapsed() >= Duration::from_millis(250) {
+                        self.progress(&agent.id, &session, Some(text), status, true, elapsed()).await?;
+                        last_progress = Instant::now();
+                    }
                 }
                 _ = clock.tick() => {
                     let state = self.service.store.snapshot(&self.run.id).await?;
@@ -513,7 +583,7 @@ impl Stage<'_> {
                         continue;
                     }
                     let current = state.agents.iter().find(|a| a.id == agent.id).unwrap_or(agent);
-                    let elapsed = started.elapsed();
+                    let elapsed = elapsed();
                     let active = watchdog::active_secs(elapsed, current.lock_wait_secs);
                     let step_active = state.steps[self.step.step_order].active_secs
                         .saturating_add(active.saturating_sub(current.active_secs));
@@ -525,6 +595,12 @@ impl Stage<'_> {
                         heartbeat = Instant::now();
                         nudge = None;
                     } else if current.status != AgentStatus::WaitingInput && heartbeat.elapsed() > watchdog::stall_after(agent.budget_secs) {
+                        if let Some(thread) = &session && self.service.executor.command_running(thread).await {
+                            heartbeat = Instant::now();
+                            nudge = None;
+                            self.progress(&agent.id, &session, Some("Command running".into()), current.status, true, elapsed).await?;
+                            continue;
+                        }
                         match nudge {
                             None => {
                                 if let Some(thread) = &session { let _ = self.service.executor.nudge(thread).await; }
@@ -544,18 +620,29 @@ impl Stage<'_> {
                     }
                     if last_resource.elapsed() >= watchdog::RESOURCE_TICK {
                         last_resource = Instant::now();
-                        let resource = watchdog::sample(&self.run.cwd, &self.run.config).await?;
-                        self.service.store.change(&self.run.id, |snap, _| {
-                            if self.live(snap) {
-                                snap.run.metrics.resources = Some(resource.clone());
-                                if resource.warning.is_some() {
-                                    park(snap, RunStatus::Paused, resource.warning);
-                                }
-                            }
-                            Ok(())
-                        }).await?;
+                        self.service.resources(&self.run.id).await?;
                     }
                 }
+                }
+            };
+            Ok::<_, Error>(result)
+        }.await;
+        let output = match output {
+            Ok(result) => result,
+            Err(error) => {
+                child_cancel.cancel();
+                if tokio::time::timeout(Duration::from_secs(15), &mut running)
+                    .await
+                    .is_err()
+                    && let Some(id) = &session
+                {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        self.service.executor.stop(id),
+                    )
+                    .await;
+                }
+                return Err(error);
             }
         };
         let mut output = match output {
@@ -569,12 +656,18 @@ impl Stage<'_> {
         if exit_error.is_some() {
             output.error = exit_error;
         }
-        let accepted = self.settle(agent, &output, started.elapsed()).await?;
+        let accepted = self.settle(agent, &output, elapsed()).await?;
         if !accepted {
             return Ok(None);
         }
         if let Some(error) = output.error.as_ref() {
             return Err(Error::Upstream(format!("{}: {error}", agent.label)));
+        }
+        if let Some(cap) = self.run.config.max_total_tokens {
+            let metrics = self.service.store.run(&self.run.id).await?.metrics;
+            if metrics.tokens_in.saturating_add(metrics.tokens_out) > cap {
+                return Err(Error::Conflict("Thread Flow token budget exceeded".into()));
+            }
         }
         Ok(Some(output))
     }
@@ -649,7 +742,11 @@ impl Stage<'_> {
                 a.finished_at = Some(Utc::now());
                 a.last_heartbeat_at = Utc::now();
                 a.session_id.clone_from(&output.session_id);
-                a.model = output.model.clone().or_else(|| a.model.clone());
+                // Keep the pinned assignment for reuse matching. Record the
+                // provider's resolved model only when the assignment was open.
+                if a.model.is_none() {
+                    a.model.clone_from(&output.model);
+                }
                 if accepted {
                     a.status = if a.status == AgentStatus::Stalled {
                         AgentStatus::Stalled
@@ -666,16 +763,24 @@ impl Stage<'_> {
                         .unwrap_or_else(|| "Turn settled".into());
                 }
                 let m = &mut snap.run.metrics;
+                let prior_tokens = m.tokens_in.saturating_add(m.tokens_out);
                 m.tokens_in = m.tokens_in.saturating_add(a.tokens_in);
                 m.tokens_out = m.tokens_out.saturating_add(a.tokens_out);
                 m.tokens_cached = m.tokens_cached.saturating_add(a.tokens_cached);
+                if let Some(cap) = snap.run.config.max_total_tokens {
+                    let used = m.tokens_in.saturating_add(m.tokens_out);
+                    let threshold = cap.saturating_sub(cap / 5);
+                    if prior_tokens < threshold && used >= threshold {
+                        tracing::warn!(run_id = %snap.run.id, used, cap, "Thread Flow reached its token budget warning threshold");
+                    }
+                }
                 if a.task_id.is_some()
                     && let Some(digest) = &snap.run.context_digest
                 {
                     // Compare the slice prompt with sending the full digest again.
                     m.tokens_saved_estimate = m
                         .tokens_saved_estimate
-                        .saturating_add((digest.to_string().len() / 4) as u64);
+                        .saturating_add((digest.to_string().len().saturating_sub(crate::token_opt::task_digest(digest).len()) / 4) as u64);
                 }
                 if let Some(task) = snap
                     .tasks
@@ -710,7 +815,11 @@ fn update_time(snap: &mut FlowRunSnapshot, step: &str, delta: u64) {
         .sum();
     let metrics = &mut snap.run.metrics;
     metrics.active_secs = metrics.active_secs.saturating_add(delta);
-    metrics.budget_utilization_pct = 100.0 * metrics.active_secs as f64 / budget.max(1) as f64;
+    metrics.budget_utilization_pct = if let Some(cap) = snap.run.config.max_total_tokens {
+        100.0 * metrics.tokens_in.saturating_add(metrics.tokens_out) as f64 / cap.max(1) as f64
+    } else {
+        100.0 * metrics.active_secs as f64 / budget.max(1) as f64
+    };
 }
 
 fn reusable_thread(agent: &ThreadFlowAgent, history: &[ThreadFlowAgent]) -> Option<Id> {

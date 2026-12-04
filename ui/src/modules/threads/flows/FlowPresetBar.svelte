@@ -1,11 +1,14 @@
 <script lang="ts">
   // The new-thread stage's Flow strip (lazy): a calm row of quick presets and
   // their shortcuts, "All presets & shortcuts…", and — once a preset is picked
-  // (a click, or typing its shortcut: `/feat …`) — the inline quick config.
-  // While a preset is active the stage's send starts the flow instead of a
-  // plain thread (`onready` hands the stage this strip's launch).
+  // (a click, typing its slash shortcut `/feat …`, or pressing its key combo
+  // ⌥⇧F) — the inline quick config. While a preset is active the stage's ONE
+  // send path starts the flow (`onready` hands it this strip's check/launch);
+  // "Launch flow" submits through that same path (`onsubmit`), so worktree
+  // creation and the folder check always run first.
   import { onMount } from 'svelte';
   import type { FlowPreset } from '../../../lib/api/types';
+  import type { ComposerSlashCommand } from '../../../lib/slashActions';
   import Icon from '../../../lib/components/Icon.svelte';
   import LazyMount from '../../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
@@ -14,18 +17,19 @@
   import { runtimeThreads } from '../runtime/runtimeThreads.svelte';
   import { threads } from '../threadsStore.svelte';
   import FlowQuickConfig from './FlowQuickConfig.svelte';
-  import { matchShortcut, presetIcon, quickOverride, splitList, stripShortcut, type FlowBarHandle } from './flowModel';
+  import { chordFromEvent, flowSlashCommands, matchChord, matchShortcut, presetIcon, quickOverride, shortcutLabel, splitList, stripShortcut, type FlowBarHandle } from './flowModel';
   import { threadFlows } from './threadFlowsStore.svelte';
 
   interface Props {
     draft: string;
     workspaceId: string;
-    cwd: string;
     onready?: (h: FlowBarHandle | null) => void;
-    /** A flow started: the stage clears its draft. */
-    onlaunched?: () => void;
+    /** The presets' slash shortcuts, for the composer's `/` popup. */
+    onslash?: (cmds: ComposerSlashCommand[]) => void;
+    /** Send the composer (the stage's launch path) — "Launch flow". */
+    onsubmit?: () => void;
   }
-  let { draft, workspaceId, cwd, onready, onlaunched }: Props = $props();
+  let { draft, workspaceId, onready, onslash, onsubmit }: Props = $props();
 
   const PresetModal = lazyComponent(() => import('./FlowPresetModal.svelte'));
   const QUICK = ['feature-implementation', 'performance-optimization', 'pr-review-readonly', 'review-fix-loop'];
@@ -44,6 +48,7 @@
   ]);
 
   $effect(() => void threadFlows.loadPresets(workspaceId));
+  $effect(() => onslash?.(flowSlashCommands(presets)));
 
   // Typing a shortcut picks its preset; deleting it lets go (a clicked pick stays).
   $effect(() => {
@@ -70,14 +75,27 @@
     };
   }
 
-  async function launch(message: string, dir: string): Promise<boolean> {
+  function check(message: string): boolean {
     const p = selected;
     if (!p || busy) return false;
+    if (stripShortcut(message, p.shortcut)) return true;
+    toasts.info('Describe the work first', `Type what ${p.name} should do, then launch.`);
+    return false;
+  }
+
+  /** A preset's key combo (anywhere on the stage) picks it, or lets it go. */
+  function onKey(e: KeyboardEvent): void {
+    if (modal || e.defaultPrevented || e.isComposing) return;
+    const hit = matchChord(chordFromEvent(e), presets);
+    if (!hit) return;
+    e.preventDefault();
+    pick(selectedId === hit.id ? null : hit);
+  }
+
+  async function launch(message: string, dir: string): Promise<boolean> {
+    const p = selected;
+    if (!p || !check(message)) return false;
     const prompt = stripShortcut(message, p.shortcut);
-    if (!prompt) {
-      toasts.info('Describe the work first', `Type what ${p.name} should do, then launch.`);
-      return false;
-    }
     busy = true;
     try {
       const snap = await threadFlows.start(workspaceId, {
@@ -88,15 +106,16 @@
         external_links: splitList(quick.links),
         config_override: quickOverride(p.config, quick),
       });
-      // Clear the stage (draft + pick) before it gives way to the flow's thread.
+      // Let go of the pick before the stage gives way (the composer clears its draft).
       pick(null);
-      onlaunched?.();
       const sid = snap.run.root_session_id;
-      if (sid) {
-        await runtimeThreads.loadOne(sid).catch(() => undefined);
-        threads.selectThread(sid);
-      }
-      threads.setInspectorTab('flow');
+      if (sid) await runtimeThreads.loadOne(sid).catch(() => undefined);
+      // Opening the thread unmounts the stage: do it after the composer has
+      // finished this send (it still reads its props when `launch` resolves).
+      setTimeout(() => {
+        if (sid) threads.selectThread(sid);
+        threads.setInspectorTab('flow');
+      });
       toasts.success(`${p.name} started`, 'Follow it live in the Flow Monitor.');
       return true;
     } catch (e) {
@@ -108,10 +127,12 @@
   }
 
   onMount(() => {
-    onready?.({ active: () => selected !== null, launch });
+    onready?.({ active: () => selected !== null, check, launch });
     return () => onready?.(null);
   });
 </script>
+
+<svelte:window onkeydown={onKey} />
 
 {#if presets.length > 0}
   <div class="fpb" data-testid="flow-preset-bar">
@@ -123,12 +144,12 @@
           class="fpb-pill"
           class:on={selectedId === p.id}
           aria-pressed={selectedId === p.id}
-          title={p.description}
+          title="{p.description}{p.shortcut ? ` — ${shortcutLabel(p.shortcut)}` : ''}"
           data-testid="flow-preset-{p.id}"
           onclick={() => pick(selectedId === p.id ? null : p)}
         >
           <Icon name={presetIcon(p.icon)} size={12} /><span class="ellipsis">{p.name}</span>
-          {#if p.shortcut}<kbd class="fpb-key">{p.shortcut}</kbd>{/if}
+          {#if p.shortcut}<kbd class="fpb-key">{shortcutLabel(p.shortcut)}</kbd>{/if}
         </button>
       {/each}
       <button type="button" class="fpb-pill fpb-all" data-testid="flow-presets-all" onclick={() => (modal = { id: null })}>
@@ -143,7 +164,7 @@
         {viaShortcut}
         onedit={() => (modal = { id: selected.id })}
         onclear={() => pick(null)}
-        onlaunch={() => void launch(draft, cwd)}
+        onlaunch={() => onsubmit?.()}
       />
     {/if}
   </div>

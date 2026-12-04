@@ -354,7 +354,7 @@ pub(crate) fn validate(config: &FlowPresetConfig) -> Result<()> {
         ));
     }
     if !(1..=32).contains(&config.max_parallel_agents)
-        || config.max_worktrees > 32
+        || !(1..=32).contains(&config.max_worktrees)
         || config.review_fix_iterations > 20
         || config.extra_planners.len() > 16
         || config.review_lenses.len() > 32
@@ -440,7 +440,8 @@ pub(crate) fn apply_override(
         }
         merge(&mut config, patch);
     }
-    let config = serde_json::from_value(config)?;
+    let config = serde_json::from_value(config)
+        .map_err(|error| Error::Invalid(format!("invalid flow settings: {error}")))?;
     validate(&config)?;
     Ok(config)
 }
@@ -484,15 +485,24 @@ pub(crate) async fn list(store: &Store, ws: Option<&str>) -> Result<Vec<FlowPres
 }
 
 pub(crate) async fn resolve(store: &Store, ws: Option<&str>, id: &str) -> Result<FlowPreset> {
-    list(store, ws)
-        .await?
-        .into_iter()
-        .find(|p| {
-            p.id == id
-                || p.shortcut
-                    .as_deref()
-                    .is_some_and(|key| key.eq_ignore_ascii_case(id))
+    let presets = list(store, ws).await?;
+    let matches_shortcut = |preset: &&FlowPreset| {
+        preset
+            .shortcut
+            .as_deref()
+            .is_some_and(|key| key.eq_ignore_ascii_case(id))
+    };
+    presets
+        .iter()
+        .find(|preset| preset.id == id)
+        .or_else(|| {
+            presets
+                .iter()
+                .filter(|preset| preset.workspace_id.is_some())
+                .find(matches_shortcut)
         })
+        .or_else(|| presets.iter().find(matches_shortcut))
+        .cloned()
         .ok_or_else(|| Error::NotFound(format!("thread flow preset {id}")))
 }
 

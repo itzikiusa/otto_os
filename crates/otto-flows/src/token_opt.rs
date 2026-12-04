@@ -7,13 +7,19 @@ use std::time::Duration;
 use otto_core::{Error, Result};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::types::{ReportFlowFindingReq, ThreadFlowFinding, ThreadFlowRun, ThreadFlowTask};
 
 fn command(cwd: &Path) -> tokio::process::Command {
     let mut cmd = otto_git_cmd::hardened_command();
-    cmd.current_dir(cwd).env("GIT_LITERAL_PATHSPECS", "1");
+    cmd.current_dir(cwd)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env("GIT_LITERAL_PATHSPECS", "1");
     cmd
 }
 
@@ -45,31 +51,98 @@ pub(crate) async fn git_root(cwd: &Path) -> Result<Option<String>> {
     if !out.status.success() {
         return Ok(None);
     }
-    Ok(Some(String::from_utf8_lossy(&out.stdout).trim().into()))
+    let root = String::from_utf8(out.stdout)
+        .map_err(|_| Error::Invalid("Git root must be UTF-8".into()))?;
+    Ok(Some(root.strip_suffix('\n').unwrap_or(&root).to_string()))
 }
 
-pub(crate) async fn build_context_digest(cwd: &str, git_cwd: Option<&str>) -> Result<Value> {
-    let cwd_path = Path::new(cwd);
-    let entries = if let Some(root) = git_cwd {
-        let root = Path::new(root);
-        let branch = git(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+/// Bound retained output even for repositories with very large path lists or diffs.
+async fn git_prefix(cwd: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>> {
+    let mut cmd = command(cwd);
+    if args[0] == "status" {
+        cmd.env_remove("GIT_LITERAL_PATHSPECS");
+    }
+    let mut child = cmd
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| Error::Upstream(format!("flow git command: {e}")))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::Internal("no git output pipe".into()))?;
+    tokio::time::timeout(Duration::from_secs(45), async {
+        let mut bytes = Vec::new();
+        (&mut stdout)
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)
             .await
-            .unwrap_or_default();
-        let status = git(root, &["status", "--short"]).await?;
-        let tree = git(
-            root,
-            &[
-                "ls-files",
-                "-z",
-                "--cached",
-                "--others",
-                "--exclude-standard",
-            ],
-        )
-        .await?;
-        let tree = String::from_utf8_lossy(&tree);
-        let manifests: Vec<_> = tree
-            .split_terminator('\0')
+            .map_err(|e| Error::Upstream(format!("reading flow git: {e}")))?;
+        if bytes.len() > limit {
+            bytes.truncate(limit);
+            return Ok(bytes);
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| Error::Upstream(format!("waiting for flow git: {e}")))?;
+        if status.success() || (args[0] == "grep" && status.code() == Some(1)) {
+            Ok(bytes)
+        } else {
+            Err(Error::Conflict(format!(
+                "flow git {} returned {status}",
+                args[0]
+            )))
+        }
+    })
+    .await
+    .map_err(|_| Error::Upstream("flow git command timed out".into()))?
+}
+
+fn digest_path(path: &str) -> bool {
+    !private_artifact(path)
+        && !path
+            .split('/')
+            .any(|part| matches!(part, "node_modules" | "target" | ".git" | "vendor"))
+}
+
+const DIGEST_MAX_BYTES: usize = 8_192;
+
+pub(crate) async fn build_context_digest(cwd: &str, git_cwd: Option<&str>) -> Result<Value> {
+    let mut digest = json!({"cwd":clip(cwd, 768), "branch":null, "repo_tree":[], "manifests":[]});
+    if let Some(root) = git_cwd {
+        let path = Path::new(root);
+        let excludes = private_excludes();
+        let mut status_args = vec!["status", "--short", "--", "."];
+        status_args.extend(excludes.iter().map(String::as_str));
+        let (branch, status, paths) = tokio::try_join!(
+            git_prefix(path, &["rev-parse", "--abbrev-ref", "HEAD"], 512),
+            git_prefix(path, &status_args, 2_000),
+            git_prefix(
+                path,
+                &[
+                    "ls-files",
+                    "-z",
+                    "--cached",
+                    "--others",
+                    "--exclude-standard"
+                ],
+                64_000
+            ),
+        )?;
+        digest["branch"] = json!(clip(String::from_utf8_lossy(&branch).trim(), 160));
+        digest["git_root"] = json!(clip(root, 768));
+        digest["status"] = json!(clip(&String::from_utf8_lossy(&status), 2_000));
+        let paths = String::from_utf8_lossy(&paths);
+        let paths: Vec<_> = paths
+            .split_inclusive('\0')
+            .filter_map(|p| p.strip_suffix('\0'))
+            .filter(|p| digest_path(p))
+            .collect();
+        for path in paths
+            .iter()
+            .copied()
             .filter(|p| {
                 matches!(
                     Path::new(p).file_name().and_then(OsStr::to_str),
@@ -87,32 +160,59 @@ pub(crate) async fn build_context_digest(cwd: &str, git_cwd: Option<&str>) -> Re
                 )
             })
             .take(40)
-            .collect();
-        json!({
-            "cwd": cwd, "git_root": root, "branch": String::from_utf8_lossy(&branch).trim(),
-            "status": clip(&String::from_utf8_lossy(&status), 4000),
-            "repo_tree": tree.split_terminator('\0').take(160).collect::<Vec<_>>(),
-            "manifests": manifests,
-        })
+        {
+            push_digest(&mut digest, "manifests", path);
+        }
+        for path in paths.into_iter().take(160) {
+            push_digest(&mut digest, "repo_tree", path);
+        }
     } else {
-        let mut dirs = tokio::fs::read_dir(cwd_path)
+        let mut dirs = tokio::fs::read_dir(cwd)
             .await
             .map_err(|e| Error::Invalid(format!("cwd: {e}")))?;
         let mut names = Vec::new();
-        while let Some(item) = dirs
-            .next_entry()
-            .await
-            .map_err(|e| Error::Internal(e.to_string()))?
-        {
-            names.push(item.file_name().to_string_lossy().into_owned());
-            if names.len() == 160 {
+        for _ in 0..160 {
+            let Some(item) = dirs
+                .next_entry()
+                .await
+                .map_err(|e| Error::Internal(e.to_string()))?
+            else {
                 break;
+            };
+            let name = item.file_name().to_string_lossy().into_owned();
+            if digest_path(&name) {
+                names.push(name);
             }
         }
         names.sort_unstable();
-        json!({"cwd": cwd, "repo_tree": names})
-    };
-    Ok(entries)
+        for name in names {
+            push_digest(&mut digest, "repo_tree", &name);
+        }
+    }
+    Ok(digest)
+}
+
+fn push_digest(digest: &mut Value, field: &str, value: &str) {
+    let item = json!(clip(value, 240));
+    if digest.to_string().len() + item.to_string().len() < DIGEST_MAX_BYTES {
+        digest[field]
+            .as_array_mut()
+            .expect("digest path array")
+            .push(item);
+    }
+}
+
+pub(crate) fn task_digest(digest: &Value) -> String {
+    let mut compact = json!({"branch":digest["branch"], "manifests":[]});
+    if let Some(manifests) = digest["manifests"].as_array() {
+        for manifest in manifests.iter().take(5).filter_map(Value::as_str) {
+            compact["manifests"]
+                .as_array_mut()
+                .expect("manifest array")
+                .push(json!(clip(manifest, 100)));
+        }
+    }
+    compact.to_string()
 }
 
 pub(crate) fn slice_brief(run: &ThreadFlowRun, task: &ThreadFlowTask) -> String {
@@ -142,11 +242,19 @@ pub(crate) fn fingerprint(report: &ReportFlowFindingReq) -> String {
 }
 
 pub(crate) fn near_duplicate(finding: &ThreadFlowFinding, report: &ReportFlowFindingReq) -> bool {
-    let report_location = location(report.symbol.as_deref(), report.line_start);
+    let same_symbol = finding
+        .symbol
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .zip(report.symbol.as_deref().filter(|s| !s.is_empty()))
+        .map(|(a, b)| a.eq_ignore_ascii_case(b));
+    let near_line = finding
+        .line_start
+        .zip(report.line_start)
+        .is_some_and(|(a, b)| a.abs_diff(b) <= 8);
     if report.file_path.is_empty()
-        || report_location.is_empty()
         || normalized_path(&finding.file_path) != normalized_path(&report.file_path)
-        || location(finding.symbol.as_deref(), finding.line_start) != report_location
+        || !same_symbol.unwrap_or(near_line)
         || lens_group(&finding.lens) != lens_group(&report.lens)
     {
         return false;
@@ -158,7 +266,7 @@ pub(crate) fn near_duplicate(finding: &ThreadFlowFinding, report: &ReportFlowFin
         .filter(|word| right.binary_search(word).is_ok())
         .count();
     let union = left.len() + right.len() - overlap;
-    overlap >= 3 && overlap * 5 >= union * 4
+    (!left.is_empty() && left == right) || (overlap >= 3 && overlap * 5 >= union * 4)
 }
 
 fn lens_group(lens: &str) -> &str {
@@ -200,8 +308,41 @@ fn title_words(title: &str) -> Vec<String> {
     words
 }
 
+fn private_excludes() -> Vec<String> {
+    otto_core::paths::LAUNCHER_ARTIFACTS
+        .iter()
+        .chain(&[
+            "[.]env",
+            "[.]env.*",
+            "*.pem",
+            "*.key",
+            "*.p12",
+            "[.]DS_Store",
+        ])
+        .map(|path| format!(":(exclude,glob)**/{path}"))
+        .collect()
+}
+
+fn private_artifact(path: &str) -> bool {
+    let leaf = path.rsplit('/').next().unwrap_or_default();
+    leaf == ".env"
+        || leaf.starts_with(".env.")
+        || leaf == ".DS_Store"
+        || Path::new(leaf)
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|ext| matches!(ext, "pem" | "key" | "p12"))
+        || otto_core::paths::LAUNCHER_ARTIFACTS.iter().any(|name| {
+            path == *name
+                || path
+                    .strip_suffix(name)
+                    .is_some_and(|prefix| prefix.ends_with('/'))
+        })
+}
+
 pub(crate) fn owned_path(s: &str) -> bool {
     !s.is_empty()
+        && !private_artifact(s)
         && !s.contains(['\0', '\\', '\n', '\r'])
         && s.split('/')
             .all(|p| !p.is_empty() && p != "." && p != ".." && !p.eq_ignore_ascii_case(".git"))
@@ -219,15 +360,40 @@ pub(crate) fn is_owned(path: &str, files: &[String]) -> bool {
     })
 }
 
+pub(crate) async fn head_ref(cwd: &Path) -> Result<String> {
+    let result = git(cwd, &["rev-parse", "HEAD", "--abbrev-ref", "HEAD"]).await?;
+    Ok(String::from_utf8_lossy(&result).trim_end().to_string())
+}
+
+pub(crate) async fn head_tree(cwd: &Path) -> Result<String> {
+    let result = git(cwd, &["rev-parse", "--verify", "HEAD^{tree}"]).await?;
+    Ok(String::from_utf8_lossy(&result).trim().to_string())
+}
+
 /// Snapshot the working copy into a Git tree using a private index. This
 /// captures staged, unstaged and untracked source without moving refs or
 /// changing the user's index. Tree IDs make restart checkpoints portable.
 pub(crate) async fn tree(cwd: &Path) -> Result<String> {
     let tmp = tempfile::tempdir().map_err(|e| Error::Internal(e.to_string()))?;
     let index = tmp.path().join("index");
-    for args in [&["read-tree", "HEAD"][..], &["add", "-A", "--"][..]] {
-        checked(output(command(cwd).env("GIT_INDEX_FILE", &index).args(args)).await?)?;
-    }
+    checked(
+        output(
+            command(cwd)
+                .env("GIT_INDEX_FILE", &index)
+                .args(["read-tree", "HEAD"]),
+        )
+        .await?,
+    )?;
+    checked(
+        output(
+            command(cwd)
+                .env("GIT_INDEX_FILE", &index)
+                .env_remove("GIT_LITERAL_PATHSPECS")
+                .args(["add", "-A", "--", "."])
+                .args(private_excludes()),
+        )
+        .await?,
+    )?;
     let result =
         checked(output(command(cwd).env("GIT_INDEX_FILE", &index).arg("write-tree")).await?)?;
     Ok(String::from_utf8_lossy(&result).trim().into())
@@ -254,11 +420,24 @@ pub(crate) async fn prepare_worktree(cwd: &Path, target: &Path, base: &str) -> R
     Ok(())
 }
 
+pub(crate) async fn remove_worktree(root: &Path, target: &Path) -> Result<()> {
+    checked(
+        output(
+            command(root)
+                .args(["worktree", "remove", "--force", "--"])
+                .arg(target),
+        )
+        .await?,
+    )?;
+    Ok(())
+}
+
 pub(crate) async fn apply_slice(
     cwd: &Path,
     worker: &Path,
     base: &str,
     paths: &[String],
+    initial: Option<(&str, &str)>,
 ) -> Result<String> {
     let end = tree(worker).await?;
     let changed = git(
@@ -274,7 +453,9 @@ pub(crate) async fn apply_slice(
         ],
     )
     .await?;
-    let changed = String::from_utf8_lossy(&changed);
+    let changed = std::str::from_utf8(&changed).map_err(|_| {
+        Error::Conflict("worktree contains a changed path that is not UTF-8".into())
+    })?;
     let paths_changed: Vec<_> = changed.split_terminator('\0').collect();
     for &path in &paths_changed {
         if !is_owned(path, paths) {
@@ -285,6 +466,24 @@ pub(crate) async fn apply_slice(
     }
     if end == base {
         return Ok(end);
+    }
+    // Ignore index-only changes, but preserve all caller edits made after checkout.
+    // An already integrated slice can be replayed after a crash before checkpoint.
+    let current = tree(cwd).await?;
+    if matching_paths(cwd, &current, &end, &paths_changed).await? {
+        return Ok(end);
+    }
+    if let Some((clean, initial)) = initial
+        && !matching_paths(cwd, clean, initial, &paths_changed).await?
+    {
+        return Err(Error::Conflict(
+            "the flow cannot replace files with pre-existing uncommitted changes".into(),
+        ));
+    }
+    if !matching_paths(cwd, &current, base, &paths_changed).await? {
+        return Err(Error::Conflict(
+            "the checkout changed in the task's owned files since dispatch".into(),
+        ));
     }
     let patch = git(
         worker,
@@ -326,16 +525,22 @@ pub(crate) async fn apply_slice(
     let applied = tokio::time::timeout(Duration::from_secs(45), apply)
         .await
         .map_err(|_| Error::Upstream("integrating flow slice timed out".into()))?;
-    if let Err(error) = applied {
-        let current = tree(cwd).await?;
-        let mut diff = command(cwd);
-        diff.args(["diff", "--quiet", "--no-ext-diff", &current, &end, "--"])
-            .args(paths_changed);
-        if !output(&mut diff).await?.status.success() {
-            return Err(error);
-        }
-    }
+    applied?;
     Ok(end)
+}
+
+async fn matching_paths(cwd: &Path, a: &str, b: &str, paths: &[&str]) -> Result<bool> {
+    let out = output(
+        command(cwd)
+            .args(["diff", "--quiet", "--no-ext-diff", a, b, "--"])
+            .args(paths),
+    )
+    .await?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => checked(out).map(|_| false),
+    }
 }
 
 pub(crate) async fn delta_review(
@@ -344,7 +549,7 @@ pub(crate) async fn delta_review(
     now: &str,
     full_base: &str,
 ) -> Result<(String, u64)> {
-    let delta = git(
+    let delta = git_prefix(
         cwd,
         &[
             "diff",
@@ -355,28 +560,33 @@ pub(crate) async fn delta_review(
             now,
             "--",
         ],
+        20_000,
     )
     .await?;
-    let paths = git(cwd, &["diff", "--name-only", "-z", prior, now, "--"]).await?;
+    let paths = git_prefix(cwd, &["diff", "--name-only", "-z", prior, now, "--"], 4_000).await?;
     let paths = String::from_utf8_lossy(&paths);
     let mut callers = HashSet::new();
     for stem in paths
-        .split_terminator('\0')
+        .split_inclusive('\0')
+        .filter_map(|p| p.strip_suffix('\0'))
+        .filter(|p| digest_path(p))
         .filter_map(|p| Path::new(p).file_stem().and_then(OsStr::to_str))
         .filter(|s| s.len() > 3)
         .take(10)
     {
-        // A grep exit of 1 means no direct references.
-        let refs = output(command(cwd).args(["grep", "-l", "-F", "-e", stem, now, "--"])).await?;
-        if refs.status.success() {
-            for line in String::from_utf8_lossy(&refs.stdout).lines().take(20) {
-                if let Some((_, path)) = line.split_once(':') {
-                    callers.insert(path.to_string());
+        // Some touched files have no textual references. Limit retained paths.
+        let refs = git_prefix(cwd, &["grep", "-l", "-F", "-e", stem, now, "--"], 4_000).await?;
+        {
+            for line in String::from_utf8_lossy(&refs).lines().take(5) {
+                if let Some((_, path)) = line.split_once(':')
+                    && digest_path(path)
+                {
+                    callers.insert(clip(path, 160).to_string());
                 }
             }
         }
     }
-    let full = git(
+    let full = git_prefix(
         cwd,
         &[
             "diff",
@@ -386,13 +596,20 @@ pub(crate) async fn delta_review(
             now,
             "--",
         ],
+        20_000,
     )
     .await?;
     let mut callers: Vec<_> = callers.into_iter().collect();
     callers.sort_unstable();
     let brief = format!(
-        "Changes since the preceding review:\n{}\nDirect reference candidates: {}",
+        "Changes since the preceding review:\n{}\nChanged paths: {}\nDirect reference candidates: {}",
         clip(&String::from_utf8_lossy(&delta), 20_000),
+        json!(
+            paths
+                .split_inclusive('\0')
+                .filter_map(|p| p.strip_suffix('\0'))
+                .collect::<Vec<_>>()
+        ),
         json!(callers)
     );
     Ok((
@@ -413,6 +630,23 @@ pub(crate) fn clip(s: &str, max: usize) -> &str {
 mod tests {
     use super::*;
     use crate::types::Severity;
+
+    #[tokio::test]
+    async fn digest_caps_serialized_names_and_excludes_private_artifacts() {
+        let cwd = tempfile::tempdir().unwrap();
+        for n in 0..100 {
+            std::fs::write(cwd.path().join(format!("{n:03}{}", "\"".repeat(100))), "").unwrap();
+        }
+        std::fs::write(cwd.path().join(".mcp.json"), "launcher secret").unwrap();
+        std::fs::write(cwd.path().join(".env"), "fixture secret").unwrap();
+        let digest = build_context_digest(cwd.path().to_str().unwrap(), None)
+            .await
+            .unwrap()
+            .to_string();
+        assert!(digest.len() <= DIGEST_MAX_BYTES);
+        assert!(!digest.contains(".mcp.json"));
+        assert!(!digest.contains(".env"));
+    }
 
     #[test]
     fn fingerprint_merges_equivalent_cross_lens_claims() {
