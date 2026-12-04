@@ -40,6 +40,7 @@
     "k8s_pod_http",
     "k8s_top",
     "otto_add_personal_agent_schedule",
+    "otto_answer_flow_question",
     "otto_api_execute",
     "otto_api_get_request",
     "otto_api_history",
@@ -58,6 +59,7 @@
     "otto_comment_issue",
     "otto_comment_pr",
     "otto_consume_broker_messages",
+    "otto_control_thread_flow",
     "otto_control_workflow_run",
     "otto_create_confluence_page",
     "otto_create_issue",
@@ -96,6 +98,7 @@
     "otto_get_scheduled_task_report",
     "otto_get_self_improvement_config",
     "otto_get_session",
+    "otto_get_thread_flow",
     "otto_get_workflow",
     "otto_get_workflow_run",
     "otto_git_pr_review",
@@ -137,6 +140,8 @@
     "otto_list_scheduled_task_runs",
     "otto_list_scheduled_tasks",
     "otto_list_sessions",
+    "otto_list_thread_flow_presets",
+    "otto_list_thread_flows",
     "otto_list_tts_providers",
     "otto_list_tts_voices",
     "otto_list_voice_clips",
@@ -157,6 +162,7 @@
     "otto_redraw_production_item",
     "otto_reject_improvement_edit",
     "otto_remove_personal_agent_schedule",
+    "otto_report_flow_finding",
     "otto_request_secret",
     "otto_revert_production",
     "otto_rollback_improvement_edit",
@@ -197,6 +203,7 @@
     "otto_start_pr_review",
     "otto_start_production",
     "otto_start_sound",
+    "otto_start_thread_flow",
     "otto_steer_production",
     "otto_synthesize_voice",
     "otto_test_integration",
@@ -210,6 +217,7 @@
     "otto_transition_issue",
     "otto_ui_request_control",
     "otto_update_confluence_page",
+    "otto_update_flow_task",
     "otto_update_issue",
     "otto_update_personal_agent",
     "otto_update_personal_agent_schedule",
@@ -238,6 +246,7 @@
     "design_links",
     "design_list",
     "design_search",
+    "otto_answer_flow_question",
     "otto_api_execute",
     "otto_api_get_request",
     "otto_api_history",
@@ -252,6 +261,7 @@
     "otto_comment_confluence_page",
     "otto_comment_issue",
     "otto_comment_pr",
+    "otto_control_thread_flow",
     "otto_create_confluence_page",
     "otto_create_issue",
     "otto_create_pr",
@@ -275,6 +285,7 @@
     "otto_get_scheduled_task_report",
     "otto_get_self_improvement_config",
     "otto_get_session",
+    "otto_get_thread_flow",
     "otto_get_workflow",
     "otto_get_workflow_run",
     "otto_git_pr_review",
@@ -299,6 +310,8 @@
     "otto_list_scheduled_task_runs",
     "otto_list_scheduled_tasks",
     "otto_list_sessions",
+    "otto_list_thread_flow_presets",
+    "otto_list_thread_flows",
     "otto_list_workflow_runs",
     "otto_list_workflows",
     "otto_list_workspaces",
@@ -311,6 +324,7 @@
     "otto_product_story",
     "otto_query_db",
     "otto_reject_improvement_edit",
+    "otto_report_flow_finding",
     "otto_request_secret",
     "otto_rollback_improvement_edit",
     "otto_room_post",
@@ -325,6 +339,7 @@
     "otto_send_message",
     "otto_set_scheduled_task_enabled",
     "otto_start_pr_review",
+    "otto_start_thread_flow",
     "otto_test_integration",
     "otto_thread_answer",
     "otto_thread_capabilities",
@@ -336,6 +351,7 @@
     "otto_transition_issue",
     "otto_ui_request_control",
     "otto_update_confluence_page",
+    "otto_update_flow_task",
     "otto_update_issue",
     "otto_update_pr",
     "otto_update_scheduled_task",
@@ -395,6 +411,7 @@
     "k8s_pod_http",
     "k8s_top",
     "otto_add_personal_agent_schedule",
+    "otto_answer_flow_question",
     "otto_api_execute",
     "otto_api_get_request",
     "otto_api_history",
@@ -413,6 +430,7 @@
     "otto_comment_issue",
     "otto_comment_pr",
     "otto_consume_broker_messages",
+    "otto_control_thread_flow",
     "otto_control_workflow_run",
     "otto_create_confluence_page",
     "otto_create_issue",
@@ -451,6 +469,7 @@
     "otto_get_scheduled_task_report",
     "otto_get_self_improvement_config",
     "otto_get_session",
+    "otto_get_thread_flow",
     "otto_get_workflow",
     "otto_get_workflow_run",
     "otto_git_pr_review",
@@ -492,6 +511,8 @@
     "otto_list_scheduled_task_runs",
     "otto_list_scheduled_tasks",
     "otto_list_sessions",
+    "otto_list_thread_flow_presets",
+    "otto_list_thread_flows",
     "otto_list_tts_providers",
     "otto_list_tts_voices",
     "otto_list_voice_clips",
@@ -512,6 +533,7 @@
     "otto_redraw_production_item",
     "otto_reject_improvement_edit",
     "otto_remove_personal_agent_schedule",
+    "otto_report_flow_finding",
     "otto_request_secret",
     "otto_revert_production",
     "otto_rollback_improvement_edit",
@@ -552,6 +574,7 @@
     "otto_start_pr_review",
     "otto_start_production",
     "otto_start_sound",
+    "otto_start_thread_flow",
     "otto_steer_production",
     "otto_synthesize_voice",
     "otto_test_integration",
@@ -565,6 +588,7 @@
     "otto_transition_issue",
     "otto_ui_request_control",
     "otto_update_confluence_page",
+    "otto_update_flow_task",
     "otto_update_issue",
     "otto_update_personal_agent",
     "otto_update_personal_agent_schedule",
@@ -590,6 +614,7 @@
   ],
   "names:vault-docs-review": [
     "otto_add_personal_agent_schedule",
+    "otto_answer_flow_question",
     "otto_approve_improvement_edit",
     "otto_ask_human_approval",
     "otto_broadcast_message",
@@ -600,6 +625,7 @@
     "otto_comment_confluence_page",
     "otto_comment_issue",
     "otto_consume_broker_messages",
+    "otto_control_thread_flow",
     "otto_control_workflow_run",
     "otto_create_confluence_page",
     "otto_create_issue",
@@ -632,6 +658,7 @@
     "otto_get_scheduled_task",
     "otto_get_scheduled_task_report",
     "otto_get_self_improvement_config",
+    "otto_get_thread_flow",
     "otto_get_workflow",
     "otto_git_status",
     "otto_jenkins_build_log",
@@ -656,6 +683,8 @@
     "otto_list_productions",
     "otto_list_scheduled_task_runs",
     "otto_list_scheduled_tasks",
+    "otto_list_thread_flow_presets",
+    "otto_list_thread_flows",
     "otto_list_tts_providers",
     "otto_list_tts_voices",
     "otto_list_voice_clips",
@@ -667,6 +696,7 @@
     "otto_redraw_production_item",
     "otto_reject_improvement_edit",
     "otto_remove_personal_agent_schedule",
+    "otto_report_flow_finding",
     "otto_request_secret",
     "otto_revert_production",
     "otto_rollback_improvement_edit",
@@ -698,12 +728,14 @@
     "otto_start_pr_review",
     "otto_start_production",
     "otto_start_sound",
+    "otto_start_thread_flow",
     "otto_steer_production",
     "otto_synthesize_voice",
     "otto_test_integration",
     "otto_transition_issue",
     "otto_ui_request_control",
     "otto_update_confluence_page",
+    "otto_update_flow_task",
     "otto_update_issue",
     "otto_update_personal_agent",
     "otto_update_personal_agent_schedule",
@@ -723,6 +755,7 @@
     "design_links",
     "design_list",
     "design_search",
+    "otto_answer_flow_question",
     "otto_api_execute",
     "otto_api_get_request",
     "otto_api_history",
@@ -737,6 +770,7 @@
     "otto_comment_confluence_page",
     "otto_comment_issue",
     "otto_comment_pr",
+    "otto_control_thread_flow",
     "otto_create_confluence_page",
     "otto_create_issue",
     "otto_create_pr",
@@ -760,6 +794,7 @@
     "otto_get_scheduled_task_report",
     "otto_get_self_improvement_config",
     "otto_get_session",
+    "otto_get_thread_flow",
     "otto_get_workflow",
     "otto_get_workflow_run",
     "otto_git_pr_review",
@@ -784,6 +819,8 @@
     "otto_list_scheduled_task_runs",
     "otto_list_scheduled_tasks",
     "otto_list_sessions",
+    "otto_list_thread_flow_presets",
+    "otto_list_thread_flows",
     "otto_list_workflow_runs",
     "otto_list_workflows",
     "otto_list_workspaces",
@@ -796,6 +833,7 @@
     "otto_product_story",
     "otto_query_db",
     "otto_reject_improvement_edit",
+    "otto_report_flow_finding",
     "otto_request_secret",
     "otto_rollback_improvement_edit",
     "otto_room_post",
@@ -810,6 +848,7 @@
     "otto_send_message",
     "otto_set_scheduled_task_enabled",
     "otto_start_pr_review",
+    "otto_start_thread_flow",
     "otto_test_integration",
     "otto_thread_answer",
     "otto_thread_capabilities",
@@ -821,6 +860,7 @@
     "otto_transition_issue",
     "otto_ui_request_control",
     "otto_update_confluence_page",
+    "otto_update_flow_task",
     "otto_update_issue",
     "otto_update_pr",
     "otto_update_scheduled_task",
@@ -5102,6 +5142,361 @@
         },
         "schedule_id": {
           "type": "string"
+        }
+      }
+    },
+    "otto_list_thread_flow_presets": {
+      "type": "object",
+      "properties": {
+        "workspace_id": {
+          "type": "string"
+        }
+      }
+    },
+    "otto_list_thread_flows": {
+      "type": "object",
+      "required": [
+        "workspace_id"
+      ],
+      "properties": {
+        "workspace_id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "queued",
+            "running",
+            "waiting_input",
+            "paused",
+            "completed",
+            "failed",
+            "cancelled"
+          ]
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 500
+        }
+      }
+    },
+    "otto_get_thread_flow": {
+      "type": "object",
+      "required": [
+        "run_id"
+      ],
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string",
+          "description": "Workspace constraint. Required for workspace-pinned MCP tokens."
+        }
+      }
+    },
+    "otto_start_thread_flow": {
+      "type": "object",
+      "required": [
+        "workspace_id",
+        "preset_id",
+        "prompt",
+        "cwd"
+      ],
+      "properties": {
+        "workspace_id": {
+          "type": "string"
+        },
+        "preset_id": {
+          "type": "string"
+        },
+        "root_session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "skills": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "external_links": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "instructions": {
+          "type": "string"
+        },
+        "config_override": {
+          "type": "object"
+        }
+      }
+    },
+    "otto_control_thread_flow": {
+      "type": "object",
+      "required": [
+        "run_id",
+        "action"
+      ],
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string",
+          "description": "Workspace constraint. Required for workspace-pinned MCP tokens."
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "pause",
+            "resume",
+            "cancel",
+            "skip_step"
+          ]
+        },
+        "step_key": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      }
+    },
+    "otto_answer_flow_question": {
+      "type": "object",
+      "required": [
+        "run_id",
+        "question_id",
+        "answer"
+      ],
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string",
+          "description": "Workspace constraint. Required for workspace-pinned MCP tokens."
+        },
+        "question_id": {
+          "type": "string"
+        },
+        "answer": {
+          "type": "string"
+        },
+        "dismiss": {
+          "type": "boolean"
+        }
+      }
+    },
+    "otto_update_flow_task": {
+      "type": "object",
+      "required": [
+        "run_id",
+        "task_id"
+      ],
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string",
+          "description": "Workspace constraint. Required for workspace-pinned MCP tokens."
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "needs_fixes",
+            "skipped"
+          ]
+        },
+        "review_notes": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "skill_checks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "skill",
+              "passed"
+            ],
+            "properties": {
+              "skill": {
+                "type": "string"
+              },
+              "kind": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "passed": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "detail": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "otto_report_flow_finding": {
+      "type": "object",
+      "required": [
+        "run_id"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "lens",
+            "severity",
+            "title",
+            "claim"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "finding_id"
+                ]
+              },
+              {
+                "required": [
+                  "status"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "required": [
+            "finding_id",
+            "status"
+          ]
+        }
+      ],
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string",
+          "description": "Workspace constraint. Required for workspace-pinned MCP tokens."
+        },
+        "finding_id": {
+          "type": "string"
+        },
+        "round": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "lens": {
+          "type": "string"
+        },
+        "severity": {
+          "type": "string",
+          "enum": [
+            "blocker",
+            "major",
+            "minor",
+            "note"
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "file_path": {
+          "type": "string"
+        },
+        "line_start": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "symbol": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "claim": {
+          "type": "string"
+        },
+        "evidence": {
+          "type": "string"
+        },
+        "reviewer_session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "verified",
+            "refuted",
+            "deduped",
+            "assigned",
+            "fixed",
+            "reverified"
+          ]
+        },
+        "verifier_note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "assigned_task_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Required when assigning a finding. Must be a task in this run."
+        },
+        "duplicate_of": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Required for deduped status. Must be a primary finding in this run."
         }
       }
     },

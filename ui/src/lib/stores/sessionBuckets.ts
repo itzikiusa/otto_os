@@ -43,6 +43,7 @@ export const BACKGROUND_SOURCES = new Set([
   'design_assist',
   'browser_summarize',
   'production_plan',
+  'thread_flow',
 ]);
 
 /** A user-facing foreground session (sidebar-listable). */
