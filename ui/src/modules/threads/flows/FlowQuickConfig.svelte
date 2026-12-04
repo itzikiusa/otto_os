@@ -208,4 +208,9 @@
   .fqc-num {
     inline-size: 52px;
   }
+  @media (max-width: 1024px) {
+    .fqc input {
+      font-size: 16px; /* ui-guards: allow — 16px stops iOS zoom-on-focus */
+    }
+  }
 </style>

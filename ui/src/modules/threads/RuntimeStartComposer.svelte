@@ -756,8 +756,27 @@
     --spinner-size: 14px;
   }
   @media (max-width: 1024px) {
-    .nt-composer.compact textarea {
+    .nt-composer textarea {
       font-size: 16px; /* ui-guards: allow — 16px stops iOS zoom-on-focus */
+    }
+  }
+  @media (max-width: 640px) {
+    .nt-composer {
+      padding: 10px 10px 8px;
+      gap: 6px;
+    }
+    .nt-foot {
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .nt-target {
+      max-inline-size: 100%;
+    }
+    .nt-agent {
+      max-inline-size: 100%;
+    }
+    .nt-send {
+      margin-inline-start: auto;
     }
   }
 </style>

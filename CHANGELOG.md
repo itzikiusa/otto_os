@@ -5,6 +5,16 @@ What changed in each Otto release, newest first. A release candidate
 release's notes are the whole section. The release workflow reads its notes
 from this file (`packaging/release-manifest.py notes`).
 
+### What's new in 0.7.9
+
+- **Thread Flows — end-to-end reliability across all 10 presets.**
+  - *Resilient LLM report parsing & self-healing retries:* accepted case-insensitive severity/status aliases (`high`/`critical`/`medium`/`low`, `Refuted`/`Verified`, `owned_paths`/`files`), handled `null` comparison/finding fields, added automatic single-turn JSON format repair for prose replies, and added self-healing validation retries for task lists, per-task reviews, and skeptic verifications without leaving poisoned checkpoints behind on **Continue**.
+  - *Strict read-only planning & accurate Build Gate verification:* enforced explicit read-only instructions on planning/review steps (preventing premature edits during `Task List`), instructed Build Gate to test the current isolated working copy instead of re-reproducing bugs against `HEAD`, hardened Build Gate command attestation (unwrap clean `env`/shell `-c` wrappers, backslash-newlines, benign redirections, and canonicalized checkout-confined `cd ./<subdir> && <cmd>` while rejecting pipes, `;`, `||`, control builtins, and symlink escapes), reset dirty gate checkouts before every retry, truthfully reported read-only non-Git gate skips, and expanded the prior-summary budget to 24 KiB so large baseline tables are not cut off at 4 KiB.
+  - *Ownership safety & recovery:* normalized leading `./` and trailing `/` in `owned_files`, enforced workspace-relative ownership for writable flows while allowing read-only external-repo scopes (`~/...`), and preserved finished worker checkouts on user-side integration conflicts while cleaning unowned-path violations cleanly on retry.
+- **Mobile Threads & Flows UX overhaul.**
+  - *Always-reachable composer & navigation:* fixed the phone `#/threads/new` push race so the New Thread composer never stays hidden behind the thread list, fixed flex top-clipping on short viewports, set 16 px font sizes on mobile text inputs to stop iOS Safari auto-zoom, right-aligned the wrapped Send button on narrow screens, fixed Back navigation on history-only lists, and prevented launching a flow on phones (portrait or landscape) from hijacking the screen with a full-screen Flow Monitor sheet.
+  - *Readable Threads list & compact Flow banner:* stamped `flow_preset` metadata onto Flow threads and surfaced preset badges (`Performance Optimization`, `Bug Hunt & Fix`, etc.) plus `Flow step` badges in the sidebar, enabled 2-line wrapping titles and tinted status pills on phones, defaulted the Flow banner to collapsed on phones while keeping the 2-line error summary visible, and captured the target run ID before async Cancel confirmation dialogs.
+
 ### What's new in 0.7.8
 
 - **Kubernetes — Argo Rollouts, Deployment pod discovery, Rancher URL prefixes & Monitoring without proxy/port-forward.**

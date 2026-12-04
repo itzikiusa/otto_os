@@ -48,8 +48,8 @@ const SESSION_STATUS: Record<ProviderSessionStatus, RuntimeSessionStatus> = {
   starting: 'starting', ready: 'idle', running: 'working', waiting: 'awaiting_permission', stopped: 'dormant', error: 'dormant',
 };
 const ROW_META_KEYS = [
-  'source', 'provider_slug', 'personal_agent', 'personal_agent_name', 'personal_agent_chat',
-  'trigger', 'routine', 'agent_mode', 'run_id', 'read_only', 'delegated_by_agent', 'delegated_by_name', 'last_turn_started_at',
+  'source', 'provider_slug', 'personal_agent', 'personal_agent_name', 'personal_agent_chat', 'flow_root', 'flow_preset',
+  'trigger', 'routine', 'agent_mode', 'run_id', 'read_only', 'delegated_by_agent', 'delegated_by_name', 'last_turn_started_at', 'root_session_id',
 ] as const;
 const threadSessionRowCache = new WeakMap<RuntimeSession, Session>();
 

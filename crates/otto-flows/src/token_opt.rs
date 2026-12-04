@@ -358,8 +358,22 @@ fn private_artifact(path: &str) -> bool {
         })
 }
 
+/// Normalize common LLM path formatting (whitespace, leading `./`, trailing `/`)
+/// without altering traversal segments (`..`), backslashes, or root prefixes.
+pub(crate) fn normalize_owned_path(raw: &str) -> String {
+    let mut s = raw.trim();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    while s.len() > 1 && s.ends_with('/') {
+        s = &s[..s.len() - 1];
+    }
+    s.to_string()
+}
+
 pub(crate) fn owned_path(s: &str) -> bool {
     !s.is_empty()
+        && !s.starts_with('~')
         && !private_artifact(s)
         && !s.contains(['\0', '\\', '\n', '\r'])
         && s.split('/')
@@ -367,6 +381,31 @@ pub(crate) fn owned_path(s: &str) -> bool {
         && Path::new(s)
             .components()
             .all(|c| matches!(c, Component::Normal(_)))
+}
+
+/// Validates a task's `owned_files` entry: accepts repo-relative paths (`owned_path`)
+/// as well as safe external-repo scope paths (`~/repo`, `/Users/…`, `/home/…`, `/tmp/…`)
+/// used by multi-repo or cross-service analysis flows while preserving strict bans
+/// on traversal (`..`), `.git`, private artifacts, and system paths.
+pub(crate) fn task_owned_path(s: &str) -> bool {
+    if owned_path(s) {
+        return true;
+    }
+    if let Some(rest) = s.strip_prefix("~/") {
+        return owned_path(rest);
+    }
+    for prefix in [
+        "/Users/",
+        "/home/",
+        "/tmp/",
+        "/private/tmp/",
+        "/var/folders/",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            return rest.contains('/') && owned_path(rest);
+        }
+    }
+    false
 }
 
 pub(crate) fn is_owned(path: &str, files: &[String]) -> bool {

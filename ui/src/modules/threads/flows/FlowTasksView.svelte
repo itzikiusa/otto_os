@@ -45,7 +45,7 @@
         {#if t.description}<p class="ftv-desc">{t.description}</p>{/if}
         {#if t.owned_files.length > 0}
           <div class="ftv-files">
-            {#each t.owned_files as f (f)}<code class="ftv-file" title={f}>{f.split('/').pop()}</code>{/each}
+            {#each t.owned_files as f (f)}<code class="ftv-file" title={f}>{f.replace(/\/+$/, '').split('/').pop() || f}</code>{/each}
           </div>
         {/if}
         <div class="ftv-meta">

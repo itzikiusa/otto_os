@@ -178,6 +178,7 @@
     const routeSessionId = router.parts[1] ?? null;
     if (routeSessionId === 'new') {
       lastRoutedId = null;
+      draftPushed = true;
       untrack(() => {
         threads.startNewThread({ workspaceId: ws.currentId });
         router.replace('threads');
@@ -477,12 +478,14 @@
   let draftPushed = $state(false);
   $effect(() => {
     const on = threads.newDraftMode;
-    untrack(() => (draftPushed = on && (draftPushed || liveThreadIds.length > 0)));
+    const hasThreads = liveThreadIds.length > 0;
+    untrack(() => (draftPushed = on && (draftPushed || hasThreads)));
   });
   const phoneOpen = $derived(!!router.parts[1] || draftPushed || !!threadsChrome.stageView);
   function backToList(): void {
     threadsChrome.stageView = null;
-    if (threads.newDraftMode && liveThreadIds.length > 0) threads.newDraftMode = false;
+    draftPushed = false;
+    if (threads.newDraftMode && (liveThreadIds.length > 0 || !listEmpty)) threads.newDraftMode = false;
     router.go('threads');
   }
   // The empty rule: no thread anywhere (live, closed or in History) → no list
@@ -736,7 +739,9 @@
   }
   .th-page.kb-nobanners :global(.rt-dock [data-banner='plan']),
   .th-page.kb-nobanners :global(.rt-dock [data-banner='queue']),
-  .th-page.kb-nobanners :global(.rt-dock [data-testid='runtime-banners-more']) {
+  .th-page.kb-nobanners :global(.rt-dock [data-testid='runtime-banners-more']),
+  .th-page.kb-nobanners :global(.tfb :is(.tfb-steps, .tfb-health, .tfb-err-bar)),
+  .th-page.kb-tight :global(.tfb :is(.tfb-steps, .tfb-health, .tfb-err-bar)) {
     display: none;
   }
   .th-page.kb-noterm :global(:is([data-testid='threads-terminal-dock'], [data-testid^='thread-terminal-drawer-'])) {

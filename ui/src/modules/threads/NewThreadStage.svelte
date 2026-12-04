@@ -543,8 +543,8 @@
     min-block-size: 0;
     overflow-y: auto;
     display: flex;
+    flex-direction: column;
     align-items: center;
-    justify-content: center;
     padding: 24px 16px;
     background: var(--bg);
   }
@@ -585,6 +585,7 @@
   .nt-inner {
     inline-size: 100%;
     max-inline-size: var(--read-col);
+    margin-block: auto;
     display: flex;
     flex-direction: column;
     gap: 14px;
@@ -656,9 +657,26 @@
   .nt-link:hover {
     text-decoration: underline;
   }
-  @media (max-width: 640px) {
+  @media (max-width: 640px), (max-height: 540px) {
+    .nt-stage {
+      padding: 12px;
+    }
+    .nt-back {
+      position: static;
+      align-self: flex-start;
+      margin-block-end: 8px;
+    }
+    .nt-inner {
+      margin-block: 0;
+      gap: 10px;
+    }
     .nt-title {
-      font-size: var(--fs-2xl);
+      font-size: var(--fs-xl);
+      text-align: start;
+      margin-block: 0 2px;
+    }
+    .nt-starters {
+      justify-content: flex-start;
     }
   }
 </style>

@@ -88,6 +88,9 @@
   const project = $derived(agentName ?? projectName(s.cwd));
   /** A personal agent's thread says what started it (lib/personalAgentBadges.ts). */
   const badge = $derived(agentThreadBadge(meta));
+  const isFlowRoot = $derived(meta?.flow_root === true);
+  const flowPresetLabel = $derived(typeof meta?.flow_preset === 'string' && meta.flow_preset.trim() ? meta.flow_preset.trim() : 'Flow');
+  const isFlowWorker = $derived(!isFlowRoot && meta?.source === 'thread_flow');
   // The branch: the thread's own (a worktree's), else its repo's checked-out
   // one. History rows ask for nothing.
   // A worktree (worktreeProjects) says its branch with the worktree icon.
@@ -137,6 +140,7 @@
 >
   {#snippet context()}
     {#if badge}<span class="tr-badge tr-badge-{badge.kind} ellipsis" title={badge.title} data-testid="thread-badge-{s.id}">{badge.label}</span>{/if}
+    {#if isFlowRoot}<span class="tr-badge tr-badge-flow ellipsis" title="Thread Flow: {flowPresetLabel}" data-testid="thread-flow-badge-{s.id}">{flowPresetLabel}</span>{/if}
     {#if family?.detached}<span class="tr-badge" title="The thread that started it is closed or archived" data-testid="thread-detached-{s.id}">detached</span>{/if}
   {/snippet}
   {#snippet titleEnd()}
@@ -144,7 +148,7 @@
   {/snippet}
   {#snippet line3()}
     {#if child}
-      <!-- (the word leads a child row's line 3: InboxRow) -->
+      {#if isFlowWorker}<span class="tr-badge tr-badge-worker">Flow step</span>{/if}
     {:else if branch}
       <Icon name={worktreeBranch ? 'worktree' : 'branch'} size={12} />
       <span class="tr-branch ellipsis" dir="ltr" data-worktree={worktreeBranch ? '' : undefined}>{branch}</span>
@@ -239,6 +243,16 @@
   }
   .tr-badge-delegated {
     color: var(--success);
+  }
+  .tr-badge-flow {
+    color: var(--accent-text);
+    background: var(--accent-soft);
+    border-color: var(--accent-line);
+    font-weight: 500;
+  }
+  .tr-badge-worker {
+    flex-shrink: 0;
+    max-inline-size: none;
   }
   .tr-kids {
     flex: none;

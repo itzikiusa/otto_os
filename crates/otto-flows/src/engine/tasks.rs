@@ -8,7 +8,8 @@ use serde_json::json;
 use super::{Stage, TaskDraft, agents::Call};
 use crate::service::{checkpoint, skills_passed};
 use crate::token_opt::{
-    apply_slice, clip, is_owned, owned_path, prepare_worktree, slice_brief, tree,
+    apply_slice, clip, is_owned, normalize_owned_path, owned_path, prepare_worktree, slice_brief,
+    task_owned_path, tree,
 };
 use crate::types::*;
 
@@ -29,17 +30,68 @@ impl Stage<'_> {
             .iter()
             .filter(|f| f.status == FindingStatus::Verified)
             .collect::<Vec<_>>();
-        let prompt = format!(
-            "Return tasks: [{{title,description,owned_files:[string]}}]. Every task needs precise repository-relative ownership.              A file or subtree can be assigned to only one task. Scope prerequisite and shared work to the same owner.              If there is no work, set tasks to []. Include test steps in each description.\n{previous}\nVerified findings: {}",
+        let allow_empty_paths = self.run.config.read_only;
+        let allow_external_paths = self.run.config.read_only;
+        let path_rule = if allow_external_paths {
+            "Every task needs precise, disjoint ownership (no trailing slash or leading './', e.g. 'crates/foo' or 'src/app.ts'; for read-only multi-repo scope outside this checkout, use '~/repo-name')."
+        } else {
+            "Every task needs precise, disjoint workspace-relative ownership inside this assigned folder (no '~/' or absolute paths, no trailing slash or leading './', e.g. 'crates/foo' or 'src/app.ts')."
+        };
+        let base_prompt = format!(
+            "PLANNING ONLY — DO NOT edit, create, or delete any files. Break the requested work into concrete tasks for downstream implementer agents. \
+             Return tasks: [{{title,description,owned_files:[string]}}]. {path_rule} \
+             A file or subtree can be assigned to only one task. Scope prerequisite and shared work to the same owner. \
+             Only set tasks to [] if there is genuinely no remaining work to implement. Include test steps in each description.\n{previous}\nVerified findings: {}",
             clip(&json!(findings).to_string(), 10000),
         );
-        let Some(receipt) = self
-            .call(Call::new(AgentRole::Planner, "task-list", &prompt))
-            .await?
-        else {
-            return Ok(None);
-        };
-        let drafts = valid_drafts(receipt.report.tasks)?;
+        let mut drafts = None;
+        let mut repair_error: Option<String> = None;
+        for attempt in 0..2 {
+            let call_key = if attempt == 0 {
+                "task-list"
+            } else {
+                "task-list-repair"
+            };
+            let prompt = if let Some(err) = repair_error.as_deref() {
+                let extra = if allow_external_paths {
+                    "paths have no trailing '/' or '..' or '.git'"
+                } else {
+                    "every path is repository-relative inside this Git checkout (no '~/' or absolute paths, no trailing '/' or '..' or '.git'; if external-repo findings have no in-repo edits, omit them or set tasks to [])"
+                };
+                format!(
+                    "{base_prompt}\n\nVALIDATION CORRECTION: Your previous task list was rejected ({err}). Fix every task so titles are non-empty, {extra}, and no two tasks own overlapping files or subtrees. Return ONLY the corrected JSON object."
+                )
+            } else {
+                base_prompt.clone()
+            };
+            let Some(receipt) = self
+                .call(Call::new(AgentRole::Planner, call_key, &prompt))
+                .await?
+            else {
+                return Ok(None);
+            };
+            match valid_drafts(
+                receipt.report.tasks,
+                allow_empty_paths,
+                allow_external_paths,
+            ) {
+                Ok(valid) => {
+                    drafts = Some(valid);
+                    break;
+                }
+                Err(err) => {
+                    // Never leave a rejected task list cached in checkpoints so
+                    // a retry or Continue runs fresh instead of replaying it.
+                    self.mark(call_key, serde_json::Value::Null).await?;
+                    if attempt == 0 {
+                        repair_error = Some(err.public_message());
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        let drafts = drafts.unwrap_or_default();
         let count = drafts.len();
         self.service
             .store
@@ -290,7 +342,7 @@ impl Stage<'_> {
                         "the caller's Git branch or HEAD changed during this flow".into(),
                     ));
                 }
-                let integrated = apply_slice(
+                let integrated = match apply_slice(
                     Path::new(root),
                     worker,
                     base,
@@ -300,7 +352,31 @@ impl Stage<'_> {
                         .as_deref()
                         .zip(self.repo.baseline.as_deref()),
                 )
-                .await?;
+                .await
+                {
+                    Ok(integrated) => integrated,
+                    Err(err) => {
+                        // Only discard the worker's receipt & worktree when the worker
+                        // itself violated ownership; preserve finished work for user-side
+                        // checkout conflicts so Continue can retry integration after cleanup.
+                        if err.public_message().contains("unowned path") {
+                            self.mark(&key, serde_json::Value::Null).await?;
+                            self.mark(&format!("{key}-checkout-ready"), serde_json::Value::Null)
+                                .await?;
+                            self.service.remove_checkout(Path::new(root), worker).await;
+                            let note = format!(
+                                "Previous integration failed: {}. Keep all edits strictly inside your owned_files.",
+                                err.public_message()
+                            );
+                            let _ = self
+                                .edit_task(id, |row| {
+                                    row.review_notes = Some(note.clone());
+                                })
+                                .await;
+                        }
+                        return Err(err);
+                    }
+                };
                 self.mark(&format!("{key}-integrated"), json!(integrated))
                     .await?;
             }
@@ -343,7 +419,8 @@ impl Stage<'_> {
             base
         };
         let ready = format!("{key}-checkout-ready");
-        if self.prior(&ready).await?.is_none() || !path.is_dir() {
+        let ready_ok = self.prior(&ready).await?.is_some_and(|v| !v.is_null());
+        if !ready_ok || !path.is_dir() {
             prepare_worktree(Path::new(root), &path, &baseline).await?;
             self.mark(&ready, json!(true)).await?;
         }
@@ -385,25 +462,46 @@ impl Stage<'_> {
                 continue;
             }
             let key = format!("review-{}-{}", task.id, task.fix_attempts);
-            let prompt = format!(
-                "Review implementation against the task and skill eval evidence. Return approved: true only if requirements and validation are met.                  For rejection return approved: false and concrete fixes in summary.\n{}\nExisting checks and implementation report: {} {}",
+            let base_prompt = format!(
+                "Review implementation against the task and skill eval evidence. Return approved: true only if requirements and validation are met. For rejection return approved: false and concrete fixes in summary.\n{}\nExisting checks and implementation report: {} {}",
                 slice_brief(self.run, &task),
                 json!(task.skill_checks),
                 task.review_notes.as_deref().unwrap_or_default(),
             );
-            let Some(receipt) = self
-                .call(Call::new(AgentRole::TaskReviewer, &key, &prompt).task(id, None))
-                .await?
-            else {
-                return Ok(false);
+            let mut settled_review = None;
+            for attempt in 0..2 {
+                let call_key = if attempt == 0 {
+                    key.clone()
+                } else {
+                    format!("{key}-repair")
+                };
+                let prompt = if attempt == 0 {
+                    base_prompt.clone()
+                } else {
+                    format!(
+                        "{base_prompt}\n\nVALIDATION CORRECTION: Your previous review omitted the boolean `approved` field. Return ONLY one JSON object with `approved` set to `true` or `false` and `summary`."
+                    )
+                };
+                let Some(receipt) = self
+                    .call(Call::new(AgentRole::TaskReviewer, &call_key, &prompt).task(id, None))
+                    .await?
+                else {
+                    return Ok(false);
+                };
+                if let Some(approved) = receipt.report.approved {
+                    settled_review = Some((approved, receipt.report.summary));
+                    break;
+                }
+                self.mark(&call_key, serde_json::Value::Null).await?;
+            }
+            let Some((approved, summary)) = settled_review else {
+                return Err(Error::Upstream(
+                    "task review omitted approved verdict".into(),
+                ));
             };
-            let approved = receipt
-                .report
-                .approved
-                .ok_or_else(|| Error::Upstream("task review omitted approved verdict".into()))?;
             let (reviewed, ()) = self
                 .edit_task(id, |row| {
-                    row.review_notes = Some(receipt.report.summary);
+                    row.review_notes = Some(summary);
                     row.status =
                         if approved && skills_passed(row, self.run.config.enforce_skill_evals) {
                             TaskStatus::Done
@@ -469,21 +567,38 @@ fn merge_checks(task: &mut ThreadFlowTask, checks: Vec<SkillCheckResult>) {
     }
 }
 
-fn valid_drafts(drafts: Vec<TaskDraft>) -> Result<Vec<TaskDraft>> {
+fn valid_drafts(
+    mut drafts: Vec<TaskDraft>,
+    allow_empty_paths: bool,
+    allow_external_paths: bool,
+) -> Result<Vec<TaskDraft>> {
     if drafts.len() > 100 {
         return Err(Error::Invalid(
             "a flow step can create at most 100 tasks".into(),
         ));
     }
     let mut prior: Vec<String> = Vec::new();
-    for task in &drafts {
-        if task.title.trim().is_empty() || task.owned_files.is_empty() {
+    for task in &mut drafts {
+        let mut normalized = Vec::with_capacity(task.owned_files.len());
+        for raw in &task.owned_files {
+            let clean = normalize_owned_path(raw);
+            if !normalized.contains(&clean) {
+                normalized.push(clean);
+            }
+        }
+        task.owned_files = normalized;
+        if task.title.trim().is_empty() || (!allow_empty_paths && task.owned_files.is_empty()) {
             return Err(Error::Invalid(
                 "each task needs a title and owned files".into(),
             ));
         }
         for path in &task.owned_files {
-            if !owned_path(path) {
+            let path_ok = if allow_external_paths {
+                task_owned_path(path)
+            } else {
+                owned_path(path)
+            };
+            if !path_ok {
                 return Err(Error::Invalid(format!("invalid owned path '{path}'")));
             }
             if is_owned(path, &prior) || prior.iter().any(|p| is_owned(p, &task.owned_files)) {
