@@ -37,6 +37,29 @@ export const ACTUATOR_PRESETS: readonly PodHttpPreset[] = [
   { id: 'threaddump', name: 'Thread dump', method: 'GET', path: '/actuator/threaddump', headers: { Accept: 'text/plain' }, hint: 'Plain-text thread dump' },
 ];
 
+const SENSITIVE_SEGMENTS = new Set(['env', 'heapdump', 'configprops', 'jolokia']);
+
+/** Mirrors `crates/otto-k8s/src/pod_http.rs::is_sensitive_path`: segment-based
+ *  check (case-insensitive, `%xx`-decoded, ignoring `;matrix` and `.ext`) so
+ *  `/manage/env`, `/actuator/env`, `/env`, `/actuator/configprops.json`, etc.
+ *  require `exec` while `/actuator/beans` and `/actuator/health` remain view-only. */
+export function isSensitivePodHttpPath(path: string): boolean {
+  const pathOnly = path.split('?')[0] ?? path;
+  let decoded = pathOnly;
+  try {
+    decoded = decodeURIComponent(pathOnly);
+  } catch {
+    decoded = pathOnly.replace(/%([0-9a-fA-F]{2})/g, (_, h: string) => String.fromCharCode(parseInt(h, 16)));
+  }
+  return decoded
+    .toLowerCase()
+    .split('/')
+    .some((raw) => {
+      const seg = (raw.split(';')[0] ?? raw).split('.')[0] ?? raw;
+      return SENSITIVE_SEGMENTS.has(seg);
+    });
+}
+
 /** The `{{name}}` placeholders in the given texts, in first-seen order. */
 export function templateVars(...texts: (string | null | undefined)[]): string[] {
   const out: string[] = [];

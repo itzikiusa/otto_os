@@ -189,6 +189,24 @@ impl FlowsService {
             .map(|_| ())
     }
 
+    /// Seed built-in presets on boot, logging any error instead of aborting startup.
+    pub async fn seed_presets_logged(&self) {
+        if let Err(e) = self.seed_presets().await {
+            tracing::warn!("thread-flows preset seeding: {e}");
+        }
+    }
+
+    /// Spawn [`Self::recover_stale_runs`] in the background after session
+    /// adoption completes so boot never blocks on per-worker stop timeouts.
+    pub fn spawn_recover_stale_runs(self: &Arc<Self>) {
+        let flows = Arc::clone(self);
+        tokio::spawn(async move {
+            if let Err(e) = flows.recover_stale_runs().await {
+                tracing::warn!("thread-flows recovery: {e}");
+            }
+        });
+    }
+
     pub async fn initialize(&self) -> Result<()> {
         self.recover_stale_runs().await
     }

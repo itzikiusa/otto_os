@@ -1625,17 +1625,24 @@ pub fn sanitize_manifest(mut manifest: Value) -> Value {
     manifest
 }
 
-/// Events for one object, newest first.
+/// Events for one object, newest first (by parsed RFC 3339 timestamp when
+/// available, preferring `series.lastObservedTime` over the initial `eventTime`).
 pub fn parse_events(list: &Value) -> Vec<EventRow> {
-    let mut evs: Vec<(String, EventRow)> = arr(list, "/items")
+    let mut evs: Vec<(i64, String, EventRow)> = arr(list, "/items")
         .iter()
         .map(|e| {
             let last = s(e, "/lastTimestamp")
-                .or_else(|| s(e, "/eventTime"))
                 .or_else(|| s(e, "/series/lastObservedTime"))
+                .or_else(|| s(e, "/eventTime"))
                 .or_else(|| s(e, "/metadata/creationTimestamp"))
                 .map(str::to_string);
+            let ts = last
+                .as_deref()
+                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                .map(|t| t.timestamp_millis())
+                .unwrap_or(i64::MIN);
             (
+                ts,
                 last.clone().unwrap_or_default(),
                 EventRow {
                     kind: s(e, "/type").unwrap_or("Normal").to_string(),
@@ -1649,8 +1656,8 @@ pub fn parse_events(list: &Value) -> Vec<EventRow> {
             )
         })
         .collect();
-    evs.sort_by(|a, b| b.0.cmp(&a.0));
-    evs.into_iter().map(|(_, e)| e).collect()
+    evs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    evs.into_iter().map(|(_, _, e)| e).collect()
 }
 
 /// Zero-allocation ASCII case-insensitive substring check (`needle` is ASCII

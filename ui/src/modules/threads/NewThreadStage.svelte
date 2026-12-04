@@ -333,8 +333,11 @@
     const launchScratch = scratchActive;
     const submittedDraftKey = stageDraftKey;
     // A picked flow preset takes this send (composer Enter and its own Launch alike).
+    // Capture its workspace, preset, and quick overrides BEFORE any await so
+    // switching workspaces during worktree/folder checks cannot retarget the flow.
     const flow = flowBar?.active() && req.withPrompt ? flowBar : null;
-    if (flow && !flow.check(req.message)) return false;
+    const runFlow = flow ? (flow.prepare ? flow.prepare(req.message, launchWs) : flow.check(req.message) ? (d: string) => flow.launch(req.message, d) : null) : null;
+    if (flow && !runFlow) return false;
     let dir = cwd.trim();
     if (homePath !== '~' && (dir === '~' || dir.startsWith('~/'))) dir = homePath + dir.slice(1);
     // Every provider starts after this: the worktree comes first.
@@ -351,7 +354,7 @@
         return false;
       }
     }
-    if (flow) return flow.launch(req.message, dir);
+    if (runFlow) return runFlow(dir);
     const firstMsg = req.message;
     try {
       const meta: Record<string, unknown> = {

@@ -463,26 +463,15 @@ async fn apply_rows(
                 result.skipped += 1;
                 continue;
             }
-            if table == "mcp_profiles" {
-                if schema::truthy(original, "is_default") {
-                    default_profile = original.get("id").and_then(Value::as_str);
-                }
-                if let schema::ProfileRestore::MergedBuiltin =
-                    schema::restore_mcp_profile(conn, &mut row).await?
-                {
-                    signature.update(table.as_bytes());
-                    signature.update(row_key(&row, spec).as_bytes());
-                    continue;
-                }
+            if table == "mcp_profiles" && schema::truthy(original, "is_default") {
+                default_profile = original.get("id").and_then(Value::as_str);
             }
-            if table == "thread_flow_presets" {
-                if let schema::ProfileRestore::MergedBuiltin =
-                    schema::restore_thread_flow_preset(conn, &row).await?
-                {
-                    signature.update(table.as_bytes());
-                    signature.update(row_key(&row, spec).as_bytes());
-                    continue;
-                }
+            if let schema::ProfileRestore::MergedBuiltin =
+                schema::restore_seeded_builtin(conn, table, &mut row).await?
+            {
+                signature.update(table.as_bytes());
+                signature.update(row_key(&row, spec).as_bytes());
+                continue;
             }
             let mut reconnect = BTreeSet::new();
             schema::sanitize_with(

@@ -2,20 +2,16 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { componentFunctions } from './componentFunctions.ts';
 import { deferred } from './sourceHarness.ts';
+import { splitSelectorTerms } from '../src/modules/kubernetes/podDiagnostics.ts';
 
 describe('ResourceDrawer selector chip splitting', () => {
   it('splits only on top-level commas so matchExpressions stay intact', () => {
-    const mod = componentFunctions(
-      new URL('../src/modules/kubernetes/ResourceDrawer.svelte', import.meta.url),
-      ['splitSelectorTerms'],
-      {},
-    );
     assert.deepEqual(
-      Array.from(mod.splitSelectorTerms('app=web,tier in (front,back),env notin (dev,qa),!canary')),
+      splitSelectorTerms('app=web,tier in (front,back),env notin (dev,qa),!canary'),
       ['app=web', 'tier in (front,back)', 'env notin (dev,qa)', '!canary'],
     );
-    assert.deepEqual(Array.from(mod.splitSelectorTerms('app=api,env=prod')), ['app=api', 'env=prod']);
-    assert.deepEqual(Array.from(mod.splitSelectorTerms('tier in (a, b, c)')), ['tier in (a, b, c)']);
+    assert.deepEqual(splitSelectorTerms('app=api,env=prod'), ['app=api', 'env=prod']);
+    assert.deepEqual(splitSelectorTerms('tier in (a, b, c)'), ['tier in (a, b, c)']);
   });
 });
 

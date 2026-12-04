@@ -3,6 +3,7 @@
   // phase stepper, task counts, open-question alert, tokens / savings / heavy-
   // lock wait / disk·CPU·RAM health, Pause · Resume · Skip step · Cancel, and
   // Open Flow Monitor. Renders nothing for a thread with no flow.
+  import { untrack } from 'svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { confirmer } from '../../../lib/confirm.svelte';
   import { toastError } from '../../../lib/toastError';
@@ -15,7 +16,11 @@
 
   let { sessionId, workspaceId }: { sessionId: string; workspaceId: string } = $props();
 
-  $effect(() => void threadFlows.ensureForSession(workspaceId, sessionId));
+  $effect(() => {
+    const wid = workspaceId;
+    const sid = sessionId;
+    untrack(() => void threadFlows.ensureForSession(wid, sid));
+  });
 
   const snap = $derived(threadFlows.snapshotFor(sessionId));
   const run = $derived(snap?.run ?? null);

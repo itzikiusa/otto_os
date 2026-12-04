@@ -107,42 +107,49 @@
     pick(selectedId === hit.id ? null : hit);
   }
 
-  async function launch(message: string, dir: string): Promise<boolean> {
+  function prepare(message: string, targetWorkspaceId: string): ((dir: string) => Promise<boolean>) | null {
     const p = selected;
-    if (!p || !check(message)) return false;
+    if (!p || !check(message)) return null;
     const prompt = stripShortcut(message, p.shortcut);
-    busy = true;
-    try {
-      const snap = await threadFlows.start(workspaceId, {
-        preset_id: p.id,
-        prompt,
-        cwd: dir,
-        skills: splitList(quick.skills),
-        external_links: splitList(quick.links),
-        config_override: quickOverride(p.config, quick),
-      });
-      // Let go of the pick before the stage gives way (the composer clears its draft).
-      pick(null);
-      const sid = snap.run.root_session_id;
-      if (sid) await runtimeThreads.loadOne(sid).catch(() => undefined);
-      // Opening the thread unmounts the stage: do it after the composer has
-      // finished this send (it still reads its props when `launch` resolves).
-      setTimeout(() => {
-        if (sid) threads.selectThread(sid);
-        threads.setInspectorTab('flow');
-      });
-      toasts.success(`${p.name} started`, 'Follow it live in the Flow Monitor.');
-      return true;
-    } catch (e) {
-      toastError('Couldn’t start the flow', e);
-      return false;
-    } finally {
-      busy = false;
-    }
+    const skills = splitList(quick.skills);
+    const external_links = splitList(quick.links);
+    const config_override = quickOverride(p.config, quick);
+    return async (dir: string): Promise<boolean> => {
+      busy = true;
+      try {
+        const snap = await threadFlows.start(targetWorkspaceId, {
+          preset_id: p.id,
+          prompt,
+          cwd: dir,
+          skills,
+          external_links,
+          config_override,
+        });
+        if (selectedId === p.id) pick(null);
+        const sid = snap.run.root_session_id;
+        if (sid) await runtimeThreads.loadOne(sid).catch(() => undefined);
+        setTimeout(() => {
+          if (sid) threads.selectThread(sid);
+          threads.setInspectorTab('flow');
+        });
+        toasts.success(`${p.name} started`, 'Follow it live in the Flow Monitor.');
+        return true;
+      } catch (e) {
+        toastError('Couldn’t start the flow', e);
+        return false;
+      } finally {
+        busy = false;
+      }
+    };
+  }
+
+  async function launch(message: string, dir: string): Promise<boolean> {
+    const run = prepare(message, workspaceId);
+    return run ? run(dir) : false;
   }
 
   onMount(() => {
-    onready?.({ active: () => selected !== null, check, launch });
+    onready?.({ active: () => selected !== null, check, prepare, launch });
     return () => onready?.(null);
   });
 </script>

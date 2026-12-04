@@ -15,7 +15,7 @@
   import { k8sApi } from '../../lib/api/k8s';
   import { resourcesPollMs, resourcesValidator } from '../../lib/k8s/resourcePoll';
   import type { K8sRow } from '../../lib/api/types';
-  import type { K8sDrawerTab } from '../../lib/stores/k8s.svelte';
+  import { k8s, type K8sDrawerTab } from '../../lib/stores/k8s.svelte';
   import { formatAge, formatBytes, formatMillicores, healthTone, rowAge } from './k8s-util';
   import { reuseByKey } from './monitor/monitor-util';
 
@@ -78,17 +78,17 @@
     void ns;
     void selector;
     // A different cluster/namespace/selector must not show the previous one's pods.
-    untrack(() => {
+    const t = untrack(() => {
       pods = [];
       validator = null;
       lastLoadMs = 0;
       void load();
-    });
-    const t = pollWhileVisible(() => load(true), {
-      get ms() {
-        return resourcesPollMs(pods.length, lastLoadMs);
-      },
-      immediate: false,
+      return pollWhileVisible(() => load(true), {
+        get ms() {
+          return resourcesPollMs(pods.length, lastLoadMs);
+        },
+        immediate: false,
+      });
     });
     return () => {
       t.stop();
@@ -130,6 +130,8 @@
     {#snippet emptyView()}
       <div class="dim pad">No pods match <code class="mono">{selector}</code>.</div>
     {/snippet}
+      <div class="wp-scroll">
+      <div class="wp-grid" class:metrics={hasMetrics}>
       <div class="wp-head" class:metrics={hasMetrics}>
         <span>Pod</span><span class="num">Ready</span><span>Status</span><span class="num" title="Restarts"><Icon name="refresh" size={12} /><span class="sr-only">Restarts</span></span>
         {#if hasMetrics}<span class="num">CPU</span><span class="num">MEM</span>{/if}
@@ -143,9 +145,9 @@
                  real <button>, Enter + Space), and Logs / Shell are its siblings —
                  never nested inside another interactive element. -->
             <div class="wp-row" class:metrics={hasMetrics} style="height:{ROW_H}px">
-              <button type="button" class="wp-name mono ell" title="Open {p.name}" onclick={() => onopenpod(p.name)}>{p.name}</button>
+              <button type="button" class="wp-name mono ell" title={p.extra?.message ? `${p.name}\n${p.extra.message}` : `Open ${p.name}`} onclick={() => onopenpod(p.name, 'overview')}>{p.name}</button>
               <span class="num mono">{p.ready ?? ''}</span>
-              <span class="wp-status"><Badge {tone} dot live={tone === 'info'}><span class="ell">{p.status}</span></Badge></span>
+              <span class="wp-status" title={p.extra?.message || p.status}><Badge {tone} dot live={tone === 'info'}><span class="ell">{p.status}</span></Badge></span>
               <span class="num mono" class:warn={(p.restarts ?? 0) > 0}>{p.restarts ?? ''}</span>
               {#if hasMetrics}
                 <span class="num mono">{p.cpu == null ? '' : formatMillicores(p.cpu)}</span>
@@ -153,12 +155,17 @@
               {/if}
               <span class="num mono">{formatAge(rowAge(p))}</span>
               <span class="acts">
+                {#if (p.restarts ?? 0) > 0}
+                  <button class="icon-btn warn" onclick={() => { k8s.setTransientTab('logs', { ns: p.namespace || ns, name: p.name }, { ns: p.namespace || ns, pod: p.name, previous: true }); onopenpod(p.name, 'logs'); }} title="Previous (crashed) logs of {p.name}" aria-label="Previous logs of {p.name}"><Icon name="clock" size={12} /></button>
+                {/if}
                 <button class="icon-btn" onclick={() => onopenpod(p.name, 'logs')} title="Logs of {p.name}" aria-label="Logs of {p.name}"><Icon name="file" size={12} /></button>
                 {#if canEdit}<button class="icon-btn" onclick={() => onopenpod(p.name, 'terminal')} title="Shell into {p.name}" aria-label="Shell into {p.name}"><Icon name="terminal" size={12} /></button>{/if}
               </span>
             </div>
           {/snippet}
         </VirtualList>
+      </div>
+      </div>
       </div>
   
   </LoadState>
@@ -173,6 +180,24 @@
     min-height: 0;
     overflow: hidden;
     font-size: var(--fs-s);
+  }
+  .wp-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-x: auto;
+    overflow-y: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .wp-grid {
+    flex: 1;
+    min-height: 0;
+    min-width: 460px;
+    display: flex;
+    flex-direction: column;
+  }
+  .wp-grid.metrics {
+    min-width: 590px;
   }
   .wp-body {
     flex: 1;

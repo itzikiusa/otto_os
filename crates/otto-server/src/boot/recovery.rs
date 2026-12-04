@@ -59,13 +59,7 @@ pub async fn recover_before_serve(ctx: &ServerCtx, boot: &mut BootPhases) -> Res
             sess_res?;
             spawn_resumed_reviews(ctx, settled_reviews);
             recover_goal_loops(ctx).await;
-            // Run stale Thread Flow worker teardown & worktree cleanup AFTER
-            // session adoption completes, in the background so boot never
-            // waits on per-worker stop timeouts.
-            let flows = ctx.flows.clone();
-            tokio::spawn(async move {
-                warn_on_err("thread-flows recovery", flows.recover_stale_runs().await);
-            });
+            ctx.flows.spawn_recover_stale_runs();
             Ok::<_, String>(())
         },
         fail_orphaned_skill_evals(ctx),
@@ -96,12 +90,7 @@ pub async fn recover_before_serve(ctx: &ServerCtx, boot: &mut BootPhases) -> Res
         },
         crate::scheduled_tasks_scheduler::reap_interrupted(ctx),
         otto_product::run::reap_orphaned_agents_on_startup(ctx.clone()),
-        async {
-            warn_on_err(
-                "thread-flows preset seeding",
-                ctx.flows.seed_presets().await,
-            );
-        },
+        ctx.flows.seed_presets_logged(),
     );
     boot.mark("restore");
     restore_res?;

@@ -61,5 +61,5 @@ test('autoExec is consumed once the Terminal acts on it (S16-306)', () => {
   // The Terminal tab is lazy: the flag travels in its LazyMount props.
   assert.match(drawer, /autoOpen: autoExec, onautoopened: onautoexec/);
   const ws = readFileSync(new URL('../src/modules/kubernetes/ClusterWorkspace.svelte', import.meta.url), 'utf8');
-  assert.match(ws, /\{autoExec\}\s*onautoexec=\{\(\) => \(autoExec = false\)\}/);
+  assert.match(ws, /autoExec,\s*onautoexec:\s*\(\) => \(autoExec = false\)/);
 });

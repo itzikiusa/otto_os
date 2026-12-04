@@ -43,13 +43,14 @@ pub const STATUS_METRICS: [&str; 6] = [
 ];
 
 /// Event reasons kept from `kubectl get events` (spec step 2).
-const EVENT_REASONS: [&str; 10] = [
+const EVENT_REASONS: [&str; 11] = [
     "OOMKilling",
     "Killing",
     "Unhealthy",
     "BackOff",
     "Evicted",
     "Preempted",
+    "DisruptionTarget",
     "ScalingReplicaSet",
     "SuccessfulCreate",
     "SuccessfulDelete",
@@ -314,12 +315,28 @@ struct EventRow<'a> {
     actor: &'a str,
 }
 
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+
 #[derive(serde::Serialize)]
 struct ClassifiedDetail<'a> {
     planned_by: &'a str,
     workload_kind: &'a str,
     prev_restarts: i64,
     next_restarts: i64,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    termination_message: &'a str,
+    #[serde(skip_serializing_if = "is_zero_i32")]
+    signal: i32,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    waiting_reason: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    waiting_message: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pod_uid: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    churn_action: &'a str,
 }
 
 #[derive(serde::Serialize)]
@@ -346,6 +363,12 @@ pub fn events_ndjson(
             workload_kind: &r.workload_kind,
             prev_restarts: r.prev_restarts,
             next_restarts: r.next_restarts,
+            termination_message: &r.termination_message,
+            signal: r.signal,
+            waiting_reason: &r.waiting_reason,
+            waiting_message: &r.waiting_message,
+            pod_uid: &r.pod_uid,
+            churn_action: &r.churn_action,
         }) {
             detail_buf = s;
         }
@@ -482,6 +505,10 @@ pub fn parse_event_hints(list: &Value, since: Option<DateTime<Utc>>) -> Vec<Even
                 at,
                 involved_kind: s(e, "/involvedObject/kind").unwrap_or("").to_string(),
                 involved_name: s(e, "/involvedObject/name").unwrap_or("").to_string(),
+                involved_uid: s(e, "/involvedObject/uid").unwrap_or("").to_string(),
+                involved_container: classify::parse_field_path_container(
+                    s(e, "/involvedObject/fieldPath").unwrap_or(""),
+                ),
             })
         })
         .collect()
@@ -1028,6 +1055,131 @@ fn drop_rejected_gateway(slot: &mut Option<KubeProxy>, rejected: bool) {
     }
 }
 
+/// Result of per-namespace probe transport resolution for one monitor cycle.
+struct ResolvedTransports {
+    by_ns: std::collections::HashMap<String, TransportUsed>,
+    denied_namespaces: Vec<String>,
+    summary: TransportUsed,
+    any_pf: bool,
+    all_none: bool,
+}
+
+/// Resolve probe transport per namespace so an RBAC denial on one namespace
+/// never suppresses scraping in sibling namespaces where proxy or port-forward
+/// is allowed.
+async fn resolve_namespace_transports(
+    k: &Kubectl,
+    proxy_gw: Option<&KubeProxy>,
+    want: Transport,
+    probe0: &probes::Probe,
+    targets: &[&PodSnap],
+    state_transport: &mut std::collections::HashMap<String, CachedTransport>,
+) -> ResolvedTransports {
+    let mut by_ns: std::collections::BTreeMap<&str, Vec<&PodSnap>> =
+        std::collections::BTreeMap::new();
+    for p in targets {
+        by_ns.entry(p.namespace.as_str()).or_default().push(*p);
+    }
+    let mut ns_transports = std::collections::HashMap::with_capacity(by_ns.len());
+    let mut to_sniff: Vec<(String, Vec<ScrapeTarget>)> = Vec::new();
+    let now_instant = Instant::now();
+    for (ns, ns_pods) in &by_ns {
+        if let Some(t) = cached_transport(state_transport, ns, want, now_instant) {
+            ns_transports.insert((*ns).to_string(), t);
+        } else {
+            let samples: Vec<ScrapeTarget> = scrape::sniff_sample(ns_pods)
+                .into_iter()
+                .map(|p| ScrapeTarget {
+                    namespace: p.namespace.clone(),
+                    pod: p.name.clone(),
+                    port: probe0.port.or(p.first_port).unwrap_or(80),
+                })
+                .collect();
+            to_sniff.push(((*ns).to_string(), samples));
+        }
+    }
+    if !to_sniff.is_empty() {
+        let sniffed: Vec<(String, TransportUsed, bool)> = stream::iter(to_sniff)
+            .map(|(ns, samples)| {
+                let path = probe0.path.as_str();
+                async move {
+                    let (t, conclusive) =
+                        scrape::pick_transport_multi(k, proxy_gw, want, &samples, path).await;
+                    (ns, t, conclusive)
+                }
+            })
+            .buffer_unordered(4)
+            .collect()
+            .await;
+        let sniff_at = Instant::now();
+        for (ns, t, conclusive) in sniffed {
+            if conclusive {
+                remember_transport(state_transport, &ns, want, t, sniff_at);
+            }
+            ns_transports.insert(ns, t);
+        }
+    }
+    let (mut any_proxy, mut any_pf, mut all_none) = (false, false, true);
+    let mut denied_namespaces = Vec::new();
+    for (ns, t) in &ns_transports {
+        match t {
+            TransportUsed::Proxy => {
+                any_proxy = true;
+                all_none = false;
+            }
+            TransportUsed::PortForward => {
+                any_pf = true;
+                all_none = false;
+            }
+            TransportUsed::None => denied_namespaces.push(ns.clone()),
+        }
+    }
+    denied_namespaces.sort();
+    let summary = if all_none {
+        TransportUsed::None
+    } else if any_pf {
+        TransportUsed::PortForward
+    } else if any_proxy {
+        TransportUsed::Proxy
+    } else {
+        TransportUsed::None
+    };
+    ResolvedTransports {
+        by_ns: ns_transports,
+        denied_namespaces,
+        summary,
+        any_pf,
+        all_none,
+    }
+}
+
+/// Populate each pod's display version from (1) this cycle's probe labels,
+/// (2) the previous cycle's probe-derived version for the exact same pod
+/// instance (matching `created` + `images`), or (3) pod labels / image tag.
+fn apply_pod_versions(
+    cur: &mut Snapshot,
+    prev: &Snapshot,
+    scraped_versions: Vec<(String, String)>,
+) {
+    for (key, version) in scraped_versions {
+        if let Some(p) = cur.get_mut(&key) {
+            p.version = version;
+        }
+    }
+    for (key, p) in cur.iter_mut() {
+        if p.version.is_empty() {
+            if let Some(old) = prev.get(key) {
+                if !old.version.is_empty() && old.created == p.created && old.images == p.images {
+                    p.version = old.version.clone();
+                }
+            }
+        }
+        if p.version.is_empty() {
+            p.version = classify::fallback_version(p);
+        }
+    }
+}
+
 /// [`run_cycle`] reusing the loop's [`LoopState`]: the cluster's `kubectl
 /// proxy` gateway (probe scrapes, events and metrics are pooled HTTP requests
 /// instead of processes — r3-08-02), the cached transport decision and the
@@ -1219,85 +1371,21 @@ pub async fn run_cycle_with(
         } else {
             gw
         };
-        // Resolve transport per namespace so an RBAC denial on one namespace
-        // does not suppress scraping in sibling namespaces where proxy or
-        // port-forward is allowed.
-        let mut by_ns: std::collections::BTreeMap<&str, Vec<&PodSnap>> =
-            std::collections::BTreeMap::new();
-        for p in &targets {
-            by_ns.entry(p.namespace.as_str()).or_default().push(*p);
-        }
-        let mut ns_transports: std::collections::HashMap<String, TransportUsed> =
-            std::collections::HashMap::with_capacity(by_ns.len());
-        let mut to_sniff: Vec<(String, Vec<ScrapeTarget>)> = Vec::new();
-        let now_instant = Instant::now();
-        for (ns, ns_pods) in &by_ns {
-            if let Some(t) = cached_transport(state_transport, ns, cfg.transport, now_instant) {
-                ns_transports.insert((*ns).to_string(), t);
-            } else {
-                let samples: Vec<ScrapeTarget> = scrape::sniff_sample(ns_pods)
-                    .into_iter()
-                    .map(|p| ScrapeTarget {
-                        namespace: p.namespace.clone(),
-                        pod: p.name.clone(),
-                        port: probe0.port.or(p.first_port).unwrap_or(80),
-                    })
-                    .collect();
-                to_sniff.push(((*ns).to_string(), samples));
-            }
-        }
-        if !to_sniff.is_empty() {
-            let sniffed: Vec<(String, TransportUsed, bool)> = stream::iter(to_sniff)
-                .map(|(ns, samples)| {
-                    let (k, want, path) = (&k, cfg.transport, probe0.path.as_str());
-                    async move {
-                        let (t, conclusive) =
-                            scrape::pick_transport_multi(k, proxy_gw, want, &samples, path).await;
-                        (ns, t, conclusive)
-                    }
-                })
-                .buffer_unordered(4)
-                .collect()
-                .await;
-            let sniff_at = Instant::now();
-            for (ns, t, conclusive) in sniffed {
-                if conclusive {
-                    remember_transport(state_transport, &ns, cfg.transport, t, sniff_at);
-                }
-                ns_transports.insert(ns, t);
-            }
-        }
-        let mut any_proxy = false;
-        let mut any_pf = false;
-        let mut all_none = true;
-        for (ns, t) in &ns_transports {
-            match t {
-                TransportUsed::Proxy => {
-                    any_proxy = true;
-                    all_none = false;
-                }
-                TransportUsed::PortForward => {
-                    any_pf = true;
-                    all_none = false;
-                }
-                TransportUsed::None => {
-                    denied_namespaces.push(ns.clone());
-                }
-            }
-        }
-        denied_namespaces.sort();
-        let summary_transport = if all_none {
-            TransportUsed::None
-        } else if any_pf {
-            TransportUsed::PortForward
-        } else if any_proxy {
-            TransportUsed::Proxy
-        } else {
-            TransportUsed::None
-        };
-        transport_used = Some(summary_transport);
-        status.transport_used = summary_transport.as_str().into();
-        if all_none {
+        let resolved = resolve_namespace_transports(
+            &k,
+            proxy_gw,
+            cfg.transport,
+            probe0,
+            &targets,
+            state_transport,
+        )
+        .await;
+        denied_namespaces = resolved.denied_namespaces;
+        let ns_transports = resolved.by_ns;
+        let any_pf = resolved.any_pf;
+        transport_used = Some(resolved.summary);
+        status.transport_used = resolved.summary.as_str().into();
+        if resolved.all_none {
             probes_rbac_denied = true;
             return;
         }
@@ -1402,27 +1490,7 @@ pub async fn run_cycle_with(
     state.event_rv = event_rv;
     // Past the gateway's last use: a rejected credential restarts it next cycle.
     drop_rejected_gateway(&mut state.gateway, gateway_rejected);
-    // Versions: what the probes reported this cycle, else carry forward the
-    // previous probe-derived version ONLY for the same pod instance (matching
-    // creationTimestamp + images so recreated StatefulSet pods never keep an
-    // old image version), else derive from current pod labels/images.
-    for (key, version) in scraped_versions {
-        if let Some(p) = cur.get_mut(&key) {
-            p.version = version;
-        }
-    }
-    for (key, p) in cur.iter_mut() {
-        if p.version.is_empty() {
-            if let Some(old) = prev.get(key) {
-                if !old.version.is_empty() && old.created == p.created && old.images == p.images {
-                    p.version = old.version.clone();
-                }
-            }
-        }
-        if p.version.is_empty() {
-            p.version = classify::fallback_version(p);
-        }
-    }
+    apply_pod_versions(&mut cur, prev, scraped_versions);
 
     // Fold any remaining unscraped pods that had metrics-server samples into
     // wide rows and prune vanished pods from the cluster's counter map.
@@ -1988,7 +2056,13 @@ mod tests {
             container: "frb".into(),
             reason: "OOMKilled".into(),
             exit_code: 137,
+            signal: 9,
+            termination_message: "fatal: heap exhausted".into(),
+            waiting_reason: String::new(),
+            waiting_message: String::new(),
+            pod_uid: "uid-1".into(),
             planned_by: String::new(),
+            churn_action: String::new(),
             prev_restarts: 0,
             next_restarts: 1,
             at: "2026-09-05T08:00:00Z".into(),
@@ -2000,6 +2074,8 @@ mod tests {
             at: Utc::now(),
             involved_kind: "Pod".into(),
             involved_name: "frb-1".into(),
+            involved_uid: "uid-1".into(),
+            involved_container: "frb".into(),
         };
         let nd = events_ndjson("c1", Utc::now(), &[c], &[ev], &Snapshot::new());
         let lines: Vec<Value> = nd

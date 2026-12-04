@@ -33,10 +33,15 @@ const WORKLOAD: ActionDef[] = [
 
 export const ACTIONS: Partial<Record<K8sResourceKind, ActionDef[]>> = {
   pods: [{ id: 'delete_pod', label: 'Delete pod…', icon: 'trash', danger: true, confirm: true }],
+  // Deployments managed by an Argo Rollout (workloadRef) stay scaled to 0; their
+  // live traffic & replicas belong to the Rollout, so hide Deployment scaling/rollout
+  // mutations and guide the operator to the Rollout instead.
   deployments: [
-    ...WORKLOAD,
-    { id: 'rollout_pause', label: 'Pause rollout', icon: 'square' },
-    { id: 'rollout_resume', label: 'Resume rollout', icon: 'play' },
+    ...WORKLOAD.map((a) =>
+      a.id === 'rollout_status' ? a : { ...a, when: (r: K8sRow) => !r.extra?.managed_by_rollout },
+    ),
+    { id: 'rollout_pause', label: 'Pause rollout', icon: 'square', when: (r) => !r.extra?.managed_by_rollout },
+    { id: 'rollout_resume', label: 'Resume rollout', icon: 'play', when: (r) => !r.extra?.managed_by_rollout },
   ],
   statefulsets: WORKLOAD,
   daemonsets: WORKLOAD.filter((a) => a.id !== 'scale'),

@@ -303,6 +303,20 @@ pub async fn restore_thread_flow_preset(
     Ok(ProfileRestore::MergedBuiltin)
 }
 
+/// Dispatch built-in seed merges for tables that pre-seed factory rows on boot
+/// (`mcp_profiles`, `thread_flow_presets`).
+pub async fn restore_seeded_builtin(
+    conn: &mut SqliteConnection,
+    table: &str,
+    row: &mut ArchiveRow,
+) -> Result<ProfileRestore> {
+    match table {
+        "mcp_profiles" => restore_mcp_profile(conn, row).await,
+        "thread_flow_presets" => restore_thread_flow_preset(conn, row).await,
+        _ => Ok(ProfileRestore::Insert),
+    }
+}
+
 /// Re-apply the archive's default profile through the repo's one-default
 /// switch — only onto an install still on the initial default (`full`), so
 /// a default chosen here is kept, and only when the profile was restored.

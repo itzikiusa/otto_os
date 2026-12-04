@@ -39,27 +39,7 @@
   import { clipLongScalars, formatAge, formatBytes, formatMillicores, healthTone, kindDef, podContainers, rowAge } from './k8s-util';
   import { workloadKindFor } from './podHttp';
   import { resolveHttpWorkload, resolveRelatedResource, resolveWorkloadSelector } from './resourceRelations';
-
-  /** Split a Kubernetes label selector on top-level commas only so set-based
-   *  expressions like `tier in (front,back)` remain intact as one chip. */
-  function splitSelectorTerms(expr: string): string[] {
-    const out: string[] = [];
-    let depth = 0;
-    let start = 0;
-    for (let i = 0; i < expr.length; i++) {
-      const ch = expr[i];
-      if (ch === '(') depth++;
-      else if (ch === ')') depth = Math.max(0, depth - 1);
-      else if (ch === ',' && depth === 0) {
-        const part = expr.slice(start, i).trim();
-        if (part) out.push(part);
-        start = i + 1;
-      }
-    }
-    const tail = expr.slice(start).trim();
-    if (tail) out.push(tail);
-    return out;
-  }
+  import { logsInstanceMismatchNote, parsePodDiagnostics, splitSelectorTerms } from './podDiagnostics';
 
   interface Props {
     clusterId: string;
@@ -163,7 +143,54 @@
   // Derived from the pod manifest `/resource` already returns (was a second
   // `/containers` call → another `kubectl get pod -o json` per open).
   const containers = $derived<K8sContainer[]>(isPod && detail ? podContainers(detail.manifest) : []);
+  const podDiag = $derived(isPod && detail ? parsePodDiagnostics(detail.manifest) : null);
   const objectUid = $derived((detail?.manifest as { metadata?: { uid?: string } } | null)?.metadata?.uid ?? '');
+
+  // One-shot Logs tab seed (from Monitor / WorkloadPods cross-links or Overview crash callout).
+  const initialIntent = untrack(() => (isPod ? k8s.consumeLogsIntent(ns, name) : null));
+  let logsSeed = $state<{ container: string; previous: boolean; expectedPodUid: string; expectedFinishedAt: string; seq: number }>({
+    container: initialIntent?.container ?? '',
+    previous: initialIntent?.previous === true,
+    expectedPodUid: initialIntent?.expectedPodUid ?? '',
+    expectedFinishedAt: initialIntent?.expectedFinishedAt ?? '',
+    seq: 0,
+  });
+  function openPodLogs(container: string, previous: boolean): void {
+    logsSeed = { container, previous, expectedPodUid: '', expectedFinishedAt: '', seq: logsSeed.seq + 1 };
+    ontab('logs');
+  }
+  // Reset one-shot Previous-logs seed only after leaving Logs (or once access
+  // confirms Logs is unavailable), never during the brief pre-RBAC Overview render.
+  let sawLogsTab = false;
+  $effect(() => {
+    if (activeTab === 'logs') {
+      sawLogsTab = true;
+      return;
+    }
+    if ((sawLogsTab || (tab !== 'logs' && accessSettled)) && (logsSeed.previous || logsSeed.expectedPodUid || logsSeed.expectedFinishedAt)) {
+      sawLogsTab = false;
+      untrack(() => {
+        logsSeed = { container: '', previous: false, expectedPodUid: '', expectedFinishedAt: '', seq: logsSeed.seq };
+      });
+    }
+  });
+  const waitingForPrevContainer = $derived(isPod && logsSeed.previous && !logsSeed.container && detailLoading);
+  const resolvedLogsContainer = $derived(
+    logsSeed.container || (logsSeed.previous ? (podDiag?.primaryPreviousIssue?.name ?? '') : ''),
+  );
+  const noPreviousLogsAvailable = $derived(
+    isPod && logsSeed.previous && !logsSeed.container && !detailLoading && !!detail && !podDiag?.primaryPreviousIssue,
+  );
+  const logsInstanceNote = $derived.by((): string => {
+    if (!isPod || !detail || !logsSeed.previous) return '';
+    const target = resolvedLogsContainer ? podDiag?.containers.find((c) => c.name === resolvedLogsContainer) : podDiag?.primaryPreviousIssue;
+    return logsInstanceMismatchNote({
+      expectedPodUid: logsSeed.expectedPodUid,
+      actualPodUid: objectUid,
+      expectedFinishedAt: logsSeed.expectedFinishedAt,
+      actualFinishedAt: target?.lastTerminated?.finishedAt ?? '',
+    });
+  });
 
   function applyLegacySections(d: K8sResourceDetail): void {
     // Backwards-compatible with older daemons that ignore `?sections=` and return all three.
@@ -338,9 +365,12 @@
     else if (t === 'events') untrack(() => void loadEvents());
   });
 
-  // Keep the parent's remembered tab valid once the target's capabilities/manifest settle.
+  // Keep the parent's remembered tab valid once both the manifest and the exact
+  // RBAC scope used by canOperation() settle (legacy and enforced modes alike).
+  const accessScope = $derived(ns ? `namespace:${ns}` : undefined);
+  const accessSettled = $derived(!!resourceAccess.get('k8s_cluster', clusterId, accessScope));
   $effect(() => {
-    if (activeTab !== tab && !detailLoading) {
+    if (activeTab !== tab && !detailLoading && accessSettled) {
       untrack(() => ontab(activeTab));
     }
   });
@@ -353,6 +383,8 @@
   const MetricsLazy = lazyComponent(() => import('./MetricsView.svelte'));
   const PodsLazy = lazyComponent(() => import('./WorkloadPods.svelte'));
   const HttpLazy = lazyComponent(() => import('./PodHttpPanel.svelte'));
+  const PodDiagLazy = lazyComponent(() => import('./PodDiagnostics.svelte'));
+  const EventsLazy = lazyComponent(() => import('./ResourceEventsList.svelte'));
   let toYaml = $state.raw<((v: unknown, o: { lineWidth: number }) => string) | null>(null);
   $effect(() => {
     // A chunk that won't load (offline, a deploy replaced it) shows JSON — valid YAML too — not an endless skeleton.
@@ -455,9 +487,6 @@
   });
 
   const statusTone = $derived(row ? healthTone(row.health, row.status) : 'neutral');
-  let eventsWarnOnly = $state(false);
-  const warningEventsCount = $derived(eventsList.filter((e) => e.type !== 'Normal').length);
-  const visibleEvents = $derived(eventsWarnOnly ? eventsList.filter((e) => e.type !== 'Normal') : eventsList);
 
 </script>
 
@@ -481,6 +510,18 @@
   <div class="dr-body" role="tabpanel" id="k8s-panel-{activeTab}" aria-labelledby="k8s-tab-{activeTab}">
     {#if activeTab === 'overview'}
       <div class="ov">
+        {#if isPod && podDiag}
+          <LazyMount lazy={PodDiagLazy} what="pod diagnostics" variant="panel" props={{
+            diag: podDiag, canLogs, onopenlogs: openPodLogs,
+            onopenwarnings: () => ontab('events'), oncopy: (text: string, what: string) => void copyOrSay(text, what),
+          }} />
+        {/if}
+        {#if kind === 'deployments' && row?.extra?.managed_by_rollout}
+          <div class="ro-note" data-testid="k8s-rollout-managed-note">
+            <Icon name="info" size={13} />
+            <span>Controlled by Argo Rollout <b class="mono">{row.extra.managed_by_rollout}</b> — scale and restart on the Rollout.</span>
+          </div>
+        {/if}
         {#if row}
           {#if isPod || selector || relatedResource || (canEdit && actions.length)}
             <div class="ov-actions">
@@ -544,7 +585,7 @@
           <Skeleton rows={4} height={22} />
         {:else if detailError}
           <LoadState what="this object" variant="compact" error={detailError} empty={true} onretry={retry} />
-        {:else}
+        {:else if !podDiag}
           <div class="dim">This object isn’t in the current list any more. The manifest / describe tabs show its last known state, if the API still has it.</div>
         {/if}
       </div>
@@ -575,39 +616,30 @@
     {:else if activeTab === 'events'}
       {#if eventsLoading}<div class="pad"><Skeleton rows={4} height={22} /></div>
       {:else if eventsError}<div class="pad"><LoadState what="events" variant="compact" error={eventsError} empty={true} onretry={() => void loadEvents(true)} /></div>
-      {:else if !eventsList.length}<div class="dim pad">No events for this object.</div>
       {:else}
-        <div class="code-tools">
-          <span class="dim">{visibleEvents.length} of {eventsList.length} events</span>
-          <button type="button" class="pill-toggle" class:on={eventsWarnOnly} aria-pressed={eventsWarnOnly} onclick={() => (eventsWarnOnly = !eventsWarnOnly)}>
-            Warnings only{#if warningEventsCount} ({warningEventsCount}){/if}
-          </button>
-        </div>
-        {#if !visibleEvents.length}
-          <div class="dim pad">No warning events for this object.</div>
-        {:else}
-        <table class="events">
-          <thead><tr><th>Type</th><th>Reason</th><th class="num">Count</th><th>Last seen</th><th>Message</th></tr></thead>
-          <tbody>
-            {#each visibleEvents as ev, i (i)}
-              <tr class:warn={ev.type !== 'Normal'}>
-                <td>{ev.type}</td>
-                <td class="mono">{ev.reason}</td>
-                <td class="num mono">{ev.count}</td>
-                <td class="mono nowrap">{ev.last_seen}</td>
-                <td class="msg">{ev.message}</td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-        {/if}
+        <LazyMount lazy={EventsLazy} what="events" variant="panel" props={{
+          events: eventsList, isWorkload: !isPod && !!selector, podIssue: podDiag?.primaryIssue ?? null, canLogs,
+          onopenprevlogs: (ctr: string) => openPodLogs(ctr, true), onopenpods: selector ? () => ontab('pods') : undefined,
+          oncopy: (text: string, what: string) => void copyOrSay(text, what),
+        }} />
       {/if}
     {:else if activeTab === 'pods'}
       <LazyMount lazy={PodsLazy} what="the pods" variant="panel" props={{ clusterId, ns, selector, canEdit: canExec, onopenpod: (pod: string, t?: K8sDrawerTab) => onopenpod?.(ns, pod, t), onshowinpods: onshowinpods ? () => onshowinpods(ns, selector, name) : undefined }} />
     {:else if activeTab === 'logs' && !isPod && canLogs}
       <LazyMount lazy={LogsLazy} what="the logs" variant="panel" props={{ clusterId, ns, selector, title: name, containers: templateContainers, onopenpod: (pod: string) => onopenpod?.(ns, pod, 'logs') }} />
     {:else if activeTab === 'logs' && canLogs}
-      <LazyMount lazy={LogsLazy} what="the logs" variant="panel" props={{ clusterId, ns, pod: name, containers }} />
+      {#if waitingForPrevContainer}
+        <div class="pad"><Skeleton rows={4} height={22} /></div>
+      {:else if noPreviousLogsAvailable}
+        <div class="pad">
+          <div class="dim">No previous terminated container logs are available for this pod yet (no container has a recorded restart or termination).</div>
+          <div class="ov-actions"><button class="btn small" onclick={() => openPodLogs(podDiag?.primaryIssue?.name ?? '', false)}>View current logs</button></div>
+        </div>
+      {:else}
+        {#key logsSeed.seq}
+          <LazyMount lazy={LogsLazy} what="the logs" variant="panel" props={{ clusterId, ns, pod: name, containers, initialContainer: resolvedLogsContainer, initialPrevious: logsSeed.previous, instanceNote: logsInstanceNote }} />
+        {/key}
+      {/if}
     {:else if activeTab === 'terminal' && canExec}
       <LazyMount lazy={ExecLazy} what="the terminal" variant="panel" props={{ clusterId, ns, pod: name, containers, autoOpen: autoExec, onautoopened: onautoexec }} />
     {:else if activeTab === 'metrics' && canOperation('metrics')}
@@ -729,40 +761,16 @@
     overflow: auto;
     flex: 1;
   }
-  .events {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: var(--fs-s);
-  }
-  .events th {
-    position: sticky;
-    top: 0;
-    background: var(--surface);
-    text-align: start;
+  .ro-note {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px;
+    border-radius: var(--radius-s);
+    background: var(--info-soft);
+    border: 1px solid color-mix(in srgb, var(--info) 35%, var(--border));
     font-size: var(--fs-xs);
-    text-transform: uppercase;
-    letter-spacing: .06em;
-    color: var(--text-dim);
-    padding: 6px 8px;
-    border-bottom: 1px solid var(--border);
-  }
-  .events td {
-    padding: 4px 8px;
-    border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
-    vertical-align: top;
-  }
-  .events tr.warn td:first-child {
-    color: var(--danger);
-  }
-  .events .msg {
-    white-space: pre-wrap;
-    word-break: break-word;
-  }
-  .num {
-    text-align: end;
-  }
-  .nowrap {
-    white-space: nowrap;
+    color: var(--text);
   }
   .pad {
     padding: 12px 14px;

@@ -28,15 +28,25 @@ pub struct ContainerSnap {
     /// `lastState.terminated.reason` (`OOMKilled`, `Error`, `Completed`…).
     pub last_reason: String,
     pub last_exit: i32,
+    #[serde(default)]
+    pub last_signal: i32,
+    /// First ~512 chars of `lastState.terminated.message`, when Kubernetes recorded one.
+    #[serde(default)]
+    pub last_message: String,
     pub last_finished: Option<String>,
     /// `state.waiting.reason` (`CrashLoopBackOff`…) when not running.
     pub waiting_reason: String,
+    /// First ~512 chars of `state.waiting.message`, when waiting.
+    #[serde(default)]
+    pub waiting_message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct PodSnap {
     pub namespace: String,
     pub name: String,
+    #[serde(default)]
+    pub uid: String,
     pub phase: String,
     pub ready: bool,
     /// Direct owner (`ReplicaSet` `frb-769767cc74`, `Job`, `StatefulSet`…).
@@ -127,6 +137,21 @@ fn workload_of(
     }
 }
 
+fn clip_message(raw: Option<&str>) -> String {
+    let trimmed = raw.unwrap_or("").trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    const MAX_CHARS: usize = 512;
+    let mut chars = trimmed.chars();
+    let head: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
 fn container_snap(st: &Value) -> ContainerSnap {
     ContainerSnap {
         restarts: i(st, "/restartCount").unwrap_or(0),
@@ -134,8 +159,11 @@ fn container_snap(st: &Value) -> ContainerSnap {
             .unwrap_or("")
             .to_string(),
         last_exit: i(st, "/lastState/terminated/exitCode").unwrap_or(0) as i32,
+        last_signal: i(st, "/lastState/terminated/signal").unwrap_or(0) as i32,
+        last_message: clip_message(s(st, "/lastState/terminated/message")),
         last_finished: s(st, "/lastState/terminated/finishedAt").map(str::to_string),
         waiting_reason: s(st, "/state/waiting/reason").unwrap_or("").to_string(),
+        waiting_message: clip_message(s(st, "/state/waiting/message")),
     }
 }
 
@@ -180,6 +208,7 @@ pub fn snapshot_pod(item: &Value) -> PodSnap {
     PodSnap {
         namespace: s(item, "/metadata/namespace").unwrap_or("").to_string(),
         name,
+        uid: s(item, "/metadata/uid").unwrap_or("").to_string(),
         phase: s(item, "/status/phase").unwrap_or("Unknown").to_string(),
         ready,
         owner_kind,
@@ -339,8 +368,15 @@ pub struct Classified {
     pub container: String,
     pub reason: String,
     pub exit_code: i32,
+    pub signal: i32,
+    pub termination_message: String,
+    pub waiting_reason: String,
+    pub waiting_message: String,
+    pub pod_uid: String,
     /// `rollout` | `scale` | `drain` | `otto:<user>` | `` for planned churn.
     pub planned_by: String,
+    /// For churn: `removed` | `added` | `` (legacy).
+    pub churn_action: String,
     pub prev_restarts: i64,
     pub next_restarts: i64,
     pub at: String,
@@ -355,6 +391,21 @@ pub struct EventHint {
     pub at: DateTime<Utc>,
     pub involved_kind: String,
     pub involved_name: String,
+    pub involved_uid: String,
+    pub involved_container: String,
+}
+
+/// Extract the container name from a Kubernetes `involvedObject.fieldPath`
+/// such as `spec.containers{app}` or `spec.initContainers{migrate}`.
+pub fn parse_field_path_container(field_path: &str) -> String {
+    let Some(start) = field_path.find('{') else {
+        return String::new();
+    };
+    let rest = &field_path[start + 1..];
+    let Some(end) = rest.find('}') else {
+        return String::new();
+    };
+    rest[..end].trim().to_string()
 }
 
 /// An Otto `k8s.action.*` audit row (scale / restart / rollout…) on a workload.
@@ -366,33 +417,68 @@ pub struct ActionHint {
     pub actor: String,
 }
 
-/// Events on a pod within `window` before `at`.
+/// Events on a pod within `window` before `at`, scoped to `pod_uid` and
+/// `container` whenever those fields are present on the event.
 fn events_for<'a>(
     events: &'a [EventHint],
     ns: &str,
     name: &str,
+    pod_uid: &str,
+    container: Option<&str>,
     at: DateTime<Utc>,
     window: Duration,
 ) -> impl Iterator<Item = &'a EventHint> + 'a {
-    let (ns, name) = (ns.to_string(), name.to_string());
+    let (ns, name, pod_uid) = (ns.to_string(), name.to_string(), pod_uid.to_string());
+    let container = container.map(str::to_string);
     events.iter().filter(move |e| {
-        e.namespace == ns
-            && e.involved_kind == "Pod"
-            && e.involved_name == name
-            && e.at <= at + Duration::minutes(1)
-            && e.at >= at - window
+        if e.namespace != ns
+            || e.involved_kind != "Pod"
+            || e.involved_name != name
+            || e.at > at + Duration::minutes(1)
+            || e.at < at - window
+        {
+            return false;
+        }
+        if !pod_uid.is_empty() && !e.involved_uid.is_empty() && e.involved_uid != pod_uid {
+            return false;
+        }
+        if let Some(cname) = container.as_deref() {
+            if !e.involved_container.is_empty() {
+                if e.involved_container != cname {
+                    return false;
+                }
+            } else if let Some(rest) = e.message.strip_prefix("Container ") {
+                if let Some(mentioned) = rest.split_whitespace().next() {
+                    if mentioned != cname {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     })
 }
 
 fn classify_restart(
+    cname: &str,
     c: &ContainerSnap,
     events: &[EventHint],
     ns: &str,
     pod: &str,
+    pod_uid: &str,
     now: DateTime<Utc>,
 ) -> Class {
     if c.last_reason == "OOMKilled"
-        || events_for(events, ns, pod, now, Duration::minutes(10)).any(|e| e.reason == "OOMKilling")
+        || events_for(
+            events,
+            ns,
+            pod,
+            pod_uid,
+            Some(cname),
+            now,
+            Duration::minutes(10),
+        )
+        .any(|e| e.reason == "OOMKilling")
     {
         return Class::Oom;
     }
@@ -404,7 +490,15 @@ fn classify_restart(
         .unwrap_or(now);
     let mut unhealthy = false;
     let mut killing = false;
-    for e in events_for(events, ns, pod, at, Duration::minutes(2)) {
+    for e in events_for(
+        events,
+        ns,
+        pod,
+        pod_uid,
+        Some(cname),
+        at,
+        Duration::minutes(2),
+    ) {
         if e.reason == "Unhealthy" && e.message.contains("Liveness") {
             unhealthy = true;
         }
@@ -443,15 +537,20 @@ pub fn classify(
         return out;
     }
 
-    // In-place restarts.
+    // In-place restarts (same pod instance: when both snapshots carry a UID,
+    // a changed UID means a same-named StatefulSet pod was recreated and goes
+    // through churn below instead).
     for (key, p) in cur {
         let Some(old) = prev.get(key) else { continue };
+        if !old.uid.is_empty() && !p.uid.is_empty() && old.uid != p.uid {
+            continue;
+        }
         for (cname, c) in &p.containers {
             let before = old.containers.get(cname).map(|o| o.restarts).unwrap_or(0);
             if c.restarts <= before {
                 continue;
             }
-            let class = classify_restart(c, events, &p.namespace, &p.name, now);
+            let class = classify_restart(cname, c, events, &p.namespace, &p.name, &p.uid, now);
             out.push(Classified {
                 kind: "restart",
                 class,
@@ -462,7 +561,13 @@ pub fn classify(
                 container: cname.clone(),
                 reason: c.last_reason.clone(),
                 exit_code: c.last_exit,
+                signal: c.last_signal,
+                termination_message: c.last_message.clone(),
+                waiting_reason: c.waiting_reason.clone(),
+                waiting_message: c.waiting_message.clone(),
+                pod_uid: p.uid.clone(),
                 planned_by: String::new(),
+                churn_action: String::new(),
                 prev_restarts: before,
                 next_restarts: c.restarts,
                 at: c.last_finished.clone().unwrap_or_else(|| now_s.clone()),
@@ -470,15 +575,22 @@ pub fn classify(
         }
     }
 
-    // Churn: pods gone / new, grouped per (ns, workload).
+    // Churn: pods gone / new (including same-named pods whose UID changed,
+    // e.g. recreated StatefulSet pods), grouped per (ns, workload).
+    let uid_changed = |k: &String, a: &PodSnap, other: &Snapshot| -> bool {
+        match other.get(k) {
+            None => true,
+            Some(b) => !a.uid.is_empty() && !b.uid.is_empty() && a.uid != b.uid,
+        }
+    };
     let gone: Vec<&PodSnap> = prev
         .iter()
-        .filter(|(k, _)| !cur.contains_key(*k))
+        .filter(|(k, p)| uid_changed(k, p, cur))
         .map(|(_, p)| p)
         .collect();
     let new: Vec<&PodSnap> = cur
         .iter()
-        .filter(|(k, _)| !prev.contains_key(*k))
+        .filter(|(k, p)| uid_changed(k, p, prev))
         .map(|(_, p)| p)
         .collect();
     let mut groups: BTreeSet<(String, String)> = BTreeSet::new();
@@ -507,7 +619,14 @@ pub fn classify(
             && n.is_empty()
         {
             for p in &g {
-                out.push(churn(p, Class::Completed, "", &now_s));
+                out.push(churn(
+                    p,
+                    Class::Completed,
+                    "",
+                    "removed",
+                    &p.pod_reason,
+                    &now_s,
+                ));
             }
             continue;
         }
@@ -530,25 +649,61 @@ pub fn classify(
                     || e.message.contains(&format!(" {wl} ")))
         });
 
-        for p in g.iter().chain(n.iter()) {
-            let drained = matches!(p.pod_reason.as_str(), "Evicted" | "Preempted")
-                || events_for(events, &p.namespace, &p.name, now, Duration::minutes(10))
-                    .any(|e| e.reason == "Evicted" || e.reason == "Preempted");
+        for (is_gone, p) in g
+            .iter()
+            .map(|p| (true, *p))
+            .chain(n.iter().map(|p| (false, *p)))
+        {
+            let pod_events: Vec<&EventHint> = events_for(
+                events,
+                &p.namespace,
+                &p.name,
+                &p.uid,
+                None,
+                now,
+                Duration::minutes(10),
+            )
+            .collect();
+            let observed_eviction = if matches!(p.pod_reason.as_str(), "Evicted" | "Preempted") {
+                Some(p.pod_reason.as_str())
+            } else {
+                pod_events
+                    .iter()
+                    .find(|e| e.reason == "Evicted" || e.reason == "Preempted")
+                    .map(|e| e.reason.as_str())
+            };
+            let drain_evidence = pod_events.iter().any(|e| {
+                e.reason == "DisruptionTarget"
+                    || e.reason == "Draining"
+                    || e.message.to_ascii_lowercase().contains("drain")
+            });
             let (class, by) = if let Some(a) = otto {
                 (Class::Planned, format!("otto:{}", a.actor))
             } else if rollout {
                 (Class::Planned, "rollout".to_string())
-            } else if drained {
+            } else if drain_evidence {
                 (Class::Planned, "drain".to_string())
             } else if scaled {
                 (Class::Planned, "scale".to_string())
-            } else if p.deleting && g.iter().any(|x| std::ptr::eq(*x, *p)) {
+            } else if p.deleting && is_gone && observed_eviction.is_none() {
                 // Was already terminating last cycle with nothing replacing it: a scale-down.
                 (Class::Planned, "scale".to_string())
             } else {
                 (Class::Unknown, String::new())
             };
-            out.push(churn(p, class, &by, &now_s));
+            let reason = if !p.pod_reason.is_empty() {
+                p.pod_reason.as_str()
+            } else {
+                observed_eviction.unwrap_or("")
+            };
+            let action = if !g.is_empty() && !n.is_empty() {
+                "replaced"
+            } else if is_gone {
+                "removed"
+            } else {
+                "added"
+            };
+            out.push(churn(p, class, &by, action, reason, &now_s));
         }
     }
     out
@@ -607,7 +762,13 @@ pub fn version_changes(prev: &Snapshot, cur: &Snapshot, now: DateTime<Utc>) -> V
             container: String::new(),
             reason: format!("{before} → {after}"),
             exit_code: 0,
+            signal: 0,
+            termination_message: String::new(),
+            waiting_reason: String::new(),
+            waiting_message: String::new(),
+            pod_uid: String::new(),
             planned_by: "rollout".into(),
+            churn_action: String::new(),
             prev_restarts: 0,
             next_restarts: pods as i64,
             at: now_s.clone(),
@@ -616,7 +777,7 @@ pub fn version_changes(prev: &Snapshot, cur: &Snapshot, now: DateTime<Utc>) -> V
     out
 }
 
-fn churn(p: &PodSnap, class: Class, by: &str, at: &str) -> Classified {
+fn churn(p: &PodSnap, class: Class, by: &str, action: &str, reason: &str, at: &str) -> Classified {
     Classified {
         kind: "churn",
         class,
@@ -625,9 +786,15 @@ fn churn(p: &PodSnap, class: Class, by: &str, at: &str) -> Classified {
         workload: p.workload.clone(),
         pod: p.name.clone(),
         container: String::new(),
-        reason: p.pod_reason.clone(),
+        reason: reason.to_string(),
         exit_code: 0,
+        signal: 0,
+        termination_message: String::new(),
+        waiting_reason: String::new(),
+        waiting_message: String::new(),
+        pod_uid: p.uid.clone(),
         planned_by: by.to_string(),
+        churn_action: action.to_string(),
         prev_restarts: 0,
         next_restarts: 0,
         at: at.to_string(),
@@ -649,6 +816,7 @@ mod tests {
                 last_exit: exit,
                 last_finished: None,
                 waiting_reason: String::new(),
+                ..ContainerSnap::default()
             },
         );
         PodSnap {
@@ -677,6 +845,8 @@ mod tests {
             at,
             involved_kind: "Pod".into(),
             involved_name: name.into(),
+            involved_uid: String::new(),
+            involved_container: String::new(),
         }
     }
 
@@ -766,18 +936,77 @@ mod tests {
     }
 
     #[test]
-    fn evicted_is_drain() {
-        let prev = snaps(vec![snap("x-a", "x-1111111111", 0, "", 0)]);
+    fn evicted_without_drain_is_observed_not_planned() {
         let mut gone = snap("x-a", "x-1111111111", 0, "", 0);
         gone.pod_reason = "Evicted".into();
-        let prev2 = snaps(vec![gone]);
-        // pod present in prev with Evicted reason, absent now
-        let _ = prev;
+        let prev = snaps(vec![gone]);
         let cur = Snapshot::new();
-        let out = classify(&prev2, &cur, &[], &[], Utc::now());
+        let out = classify(&prev, &cur, &[], &[], Utc::now());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].class, Class::Unknown);
+        assert_eq!(out[0].planned_by, "");
+        assert_eq!(out[0].reason, "Evicted");
+    }
+
+    #[test]
+    fn evicted_with_drain_evidence_is_planned_drain() {
+        let now = Utc::now();
+        let mut gone = snap("x-a", "x-1111111111", 0, "", 0);
+        gone.pod_reason = "Evicted".into();
+        let prev = snaps(vec![gone]);
+        let events = vec![ev(
+            "x-a",
+            "DisruptionTarget",
+            "Evicting pod during node drain",
+            now - Duration::seconds(20),
+        )];
+        let out = classify(&prev, &Snapshot::new(), &events, &[], now);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].class, Class::Planned);
         assert_eq!(out[0].planned_by, "drain");
+        assert_eq!(out[0].reason, "Evicted");
+    }
+
+    #[test]
+    fn sibling_container_and_wrong_uid_events_do_not_override_crash() {
+        let now = Utc::now();
+        let mut p_prev = snap("api-a", "api-1111111111", 0, "", 0);
+        p_prev.uid = "uid-current".into();
+        let mut p_cur = snap("api-a", "api-1111111111", 1, "Error", 2);
+        p_cur.uid = "uid-current".into();
+        let mut sibling_oom = ev(
+            "api-a",
+            "OOMKilling",
+            "OOM killed",
+            now - Duration::seconds(10),
+        );
+        sibling_oom.involved_uid = "uid-current".into();
+        sibling_oom.involved_container = "sidecar".into();
+        let mut old_uid_oom = ev(
+            "api-a",
+            "OOMKilling",
+            "OOM killed",
+            now - Duration::seconds(10),
+        );
+        old_uid_oom.involved_uid = "uid-old".into();
+        old_uid_oom.involved_container = "main".into();
+        let out = classify(
+            &snaps(vec![p_prev]),
+            &snaps(vec![p_cur]),
+            &[sibling_oom, old_uid_oom],
+            &[],
+            now,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].class, Class::Crash);
+        assert_eq!(
+            parse_field_path_container("spec.containers{sidecar}"),
+            "sidecar"
+        );
+        assert_eq!(
+            parse_field_path_container("spec.initContainers{init}"),
+            "init"
+        );
     }
 
     #[test]
@@ -871,6 +1100,8 @@ mod tests {
             at: now - Duration::seconds(30),
             involved_kind: "Deployment".into(),
             involved_name: "s".into(),
+            involved_uid: String::new(),
+            involved_container: String::new(),
         }];
         let out = classify(&prev, &cur, &events, &[], now);
         assert_eq!(out.len(), 1);

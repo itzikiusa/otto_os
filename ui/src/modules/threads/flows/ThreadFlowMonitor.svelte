@@ -2,7 +2,10 @@
   // Flow Monitor — the Threads inspector surface 'flow' (lazy): the focused
   // thread's flow in four views (Tasks · Questions · Review & findings ·
   // Summary & health), all patched live from `thread_flow_updated`.
+  import { untrack } from 'svelte';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
+  import LoadState from '../../../lib/components/LoadState.svelte';
+  import Skeleton from '../../../lib/components/Skeleton.svelte';
   import Tabs from '../../../lib/components/Tabs.svelte';
   import FlowBadge from './FlowBadge.svelte';
   import FlowFindingsView from './FlowFindingsView.svelte';
@@ -17,10 +20,13 @@
   let { sessionId, workspaceId }: { sessionId: string | null; workspaceId: string | null } = $props();
 
   $effect(() => {
-    if (sessionId && workspaceId) void threadFlows.ensureForSession(workspaceId, sessionId);
+    const sid = sessionId;
+    const wid = workspaceId;
+    if (sid && wid) untrack(() => void threadFlows.ensureForSession(wid, sid));
   });
 
   const snap = $derived(threadFlows.snapshotFor(sessionId));
+  const lookup = $derived(sessionId ? (threadFlows.sessionLookup[sessionId] ?? null) : null);
   const runId = $derived(snap?.run.id ?? null);
   const alerts = $derived(snap ? monitorAlerts(snap, threadFlows.seenFindings[snap.run.id]) : null);
   let resuming = $state(false);
@@ -65,7 +71,19 @@
 </script>
 
 <div class="tfm" data-testid="thread-flow-monitor">
-  {#if !snap}
+  {#if !snap && lookup?.loading}
+    <div class="tfm-pad"><Skeleton rows={4} height={24} /></div>
+  {:else if !snap && lookup?.error}
+    <div class="tfm-pad">
+      <LoadState
+        what="this thread’s flow"
+        variant="compact"
+        error={lookup.error}
+        empty
+        onretry={() => { if (sessionId && workspaceId) void threadFlows.ensureForSession(workspaceId, sessionId, true); }}
+      />
+    </div>
+  {:else if !snap}
     <EmptyState
       icon="split"
       title="No flow in this thread"
@@ -112,6 +130,9 @@
     min-block-size: 0;
     display: flex;
     flex-direction: column;
+  }
+  .tfm-pad {
+    padding: 12px 14px;
   }
   .tfm-head {
     display: flex;

@@ -181,7 +181,8 @@
     running = true;
     try {
       status = await k8sApi.monitorRun(cluster.id);
-      toasts.success('Cycle finished', collectorLine(status, true, rel));
+      if (status.last_error) toasts.warn('Cycle finished with notes', status.last_error);
+      else toasts.success('Cycle finished', collectorLine(status, true, rel));
       if (cfg) onsaved?.(cfg, status);
     } catch (e) {
       toastError('Couldn’t run the monitor cycle', e);
@@ -459,7 +460,7 @@
     <div class="test">
       <div class="row">
         <input dir="ltr" aria-label="Test pod name" class="input mono" placeholder="pod name (blank = first running pod)" bind:value={testPod} />
-        <button class="btn primary" onclick={() => void runTest()} disabled={testBusy || saving || toggling}>{testBusy ? 'Testing…' : 'Run'}</button>
+        <button class="btn primary" onclick={() => void runTest()} disabled={testBusy || saving || toggling}>{testBusy ? 'Testing…' : 'Save & test'}</button>
       </div>
       <p class="dim help">Saves the current form, then fetches every probe from one pod and shows what parsed. Nothing is written to the metrics store.</p>
       {#if testError}<div class="error">{testError}</div>{/if}

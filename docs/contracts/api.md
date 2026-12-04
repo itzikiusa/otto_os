@@ -6377,6 +6377,9 @@ WorkloadRow { namespace; workload; kind; pods; ready;
               spark: { mem: number[] /* mean workload total per cycle */; rps: number[] } /* per (namespace, workload) */ }
 MonitorEvent { ts; namespace; workload; pod; container; kind: 'restart'|'churn'|'version'|'k8s_event';
                class; reason; exit_code; detail: object; actor }
+               // kind 'restart': detail carries { workload_kind, prev_restarts, next_restarts } plus optional
+               //   termination_message (≤512 chars), signal, waiting_reason, waiting_message, pod_uid
+               // kind 'churn': detail carries { planned_by, workload_kind, churn_action?: 'added'|'removed'|'replaced', pod_uid? }
                // kind 'version' = the workload's dominant build version changed; reason "<from> → <to>",
                // detail.next_restarts = pods already on the new version (class 'planned', planned_by 'rollout')
 Health { cluster; cluster_id; environment; window; collected_at;

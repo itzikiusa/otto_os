@@ -114,6 +114,9 @@ export function loadSource(
         if (key && key in imports) return imports[key];
         if (file) return loadSource(file, imports, globals, options, cache);
       }
+      if (!(name in imports) && name === 'svelte') {
+        return { untrack: <T>(fn: () => T) => fn(), tick: () => Promise.resolve() };
+      }
       if (!(name in imports) && name === 'svelte/reactivity') {
         return { SvelteMap: Map, SvelteSet: Set, SvelteURLSearchParams: URLSearchParams };
       }

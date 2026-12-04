@@ -32,7 +32,6 @@
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import NamespacePicker from './NamespacePicker.svelte';
   import ResourceTable from './ResourceTable.svelte';
-  import ResourceDrawer from './ResourceDrawer.svelte';
   import type { ActionDef } from './actions';
   import { actionsFor, isActionPending, runAction } from './actions';
   import { chooseK9sMode, type K9sMode } from './k9sLaunch';
@@ -53,6 +52,7 @@
   const ScaleDialogLazy = lazyComponent(() => import('./ScaleDialog.svelte'));
   const SyncDialogLazy = lazyComponent(() => import('./SyncDialog.svelte'));
   const InstallPanelLazy = lazyComponent(() => import('./InstallPanel.svelte'));
+  const ResourceDrawerLazy = lazyComponent(() => import('./ResourceDrawer.svelte'));
 
   interface Props {
     cluster: K8sCluster;
@@ -92,8 +92,9 @@
   $effect(() => {
     const access = resourceAccess.get('k8s_cluster', cluster.id);
     if (access?.mode === 'enforced' && !k8s.namespace && k8s.namespaces.length && !can(readOperation(k8s.kind), '')) {
-      const first = k8s.namespaces[0].name;
-      untrack(() => k8s.setNamespace(first));
+      const linked = k8s.selected?.ns;
+      const target = linked && k8s.namespaces.some((n) => n.name === linked) ? linked : k8s.namespaces[0].name;
+      untrack(() => k8s.setNamespace(target, !!linked && linked === target));
     }
   });
   const isAdmin = $derived(auth.can('kubernetes', 'admin'));
@@ -137,6 +138,7 @@
    *  j/k while the drawer sits on Terminal never opens a shell unasked. */
   function openRow(r: K8sRow, tab?: K8sDrawerTab, exec = false): void {
     autoExec = exec;
+    k8s.transientDrawerTab = null;
     if (tab) k8s.drawerTab = tab;
     router.go(`${base}/${kind}/${encodeURIComponent(r.namespace || '-')}/${encodeURIComponent(r.name)}`);
   }
@@ -145,7 +147,7 @@
   }
   function openResource(targetKind: K8sResourceKind, targetNs: string, targetName: string, tab: K8sDrawerTab = 'overview'): void {
     autoExec = false;
-    k8s.drawerTab = tab;
+    k8s.setTransientTab(tab, { ns: targetNs, name: targetName });
     if (targetNs && targetNs !== k8s.namespace && k8s.namespace !== '') k8s.setNamespace(targetNs);
     router.go(`${base}/${targetKind}/${encodeURIComponent(targetNs || '-')}/${encodeURIComponent(targetName)}`);
   }
@@ -203,7 +205,8 @@
     untrack(() => void k8s.loadResources());
   });
   $effect(() => {
-    k8s.startAutoRefresh();
+    void k8s.autoRefresh;
+    untrack(() => k8s.startAutoRefresh());
     return () => k8s.stopAutoRefresh();
   });
   // Kinds that need a capability that's gone (or a CRD kind on a cluster
@@ -484,25 +487,14 @@
       {#snippet detail()}
         {#if drawerOpen && sel}
           {#key `${cluster.id}/${kind}/${sel.ns}/${sel.name}`}
-            <ResourceDrawer
-              clusterId={cluster.id}
-              {kind}
-              ns={sel.ns}
-              name={sel.name}
-              row={selRow}
-              tab={k8s.drawerTab}
-              {canEdit}
-              {autoExec}
-              onautoexec={() => (autoExec = false)}
-              ontab={(t) => (k8s.drawerTab = t)}
-              onclose={closeDrawer}
-              onopenpod={openPod}
-              onopenresource={openResource}
-              onshowinpods={showInPods}
-              onaction={(a, r) => void doAction(a, r)}
-              reloadNonce={drawerNonce}
-              onmonitor={openInMonitor}
-            />
+            <LazyMount lazy={ResourceDrawerLazy} what="resource details" variant="panel" props={{
+              clusterId: cluster.id, kind, ns: sel.ns, name: sel.name, row: selRow,
+              tab: k8s.drawerTabFor(sel), canEdit, autoExec,
+              onautoexec: () => (autoExec = false), onclose: closeDrawer, onopenpod: openPod,
+              ontab: (t: K8sDrawerTab) => { k8s.transientDrawerTab = null; k8s.drawerTab = t; },
+              onopenresource: openResource, onshowinpods: showInPods, reloadNonce: drawerNonce,
+              onaction: (a: ActionDef, r: K8sRow) => void doAction(a, r), onmonitor: openInMonitor,
+            }} />
           {/key}
         {/if}
       {/snippet}
@@ -525,7 +517,7 @@
           loading={k8s.rowsLoading}
           error={k8s.rowsError}
           selected={sel}
-          onselect={(r) => k8s.select({ ns: r.namespace, name: r.name })}
+          onselect={(r) => { k8s.transientDrawerTab = null; k8s.select({ ns: r.namespace, name: r.name }); }}
           onopen={(r) => openRow(r)}
           onmenu={rowMenu}
           onretry={() => void k8s.loadResources()} filter={k8s.filter} onclearfilter={() => { k8s.filter = ''; filterEl?.focus(); }}
