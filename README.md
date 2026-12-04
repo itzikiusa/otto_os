@@ -7,7 +7,7 @@ multi-agent code review, Jira/Confluence product workflows, SSH/database
 connections, an HTTP API client, real token-usage tracking, and Slack/Telegram
 bridges so an agent can work a ticket from a chat thread.
 
-**Version 0.7.6** · macOS (Apple Silicon; Intel from source) · actively developed, so
+**Version 0.7.7** · macOS (Apple Silicon; Intel from source) · actively developed, so
 expect rough edges. Prebuilt builds: see [Download](#download-prebuilt-dmg).
 
 🎬 **[Watch the product tour](https://github.com/itzikiusa/otto_os/releases/download/walkthroughs/otto-tour-20261128.mp4)**
@@ -15,20 +15,20 @@ expect rough edges. Prebuilt builds: see [Download](#download-prebuilt-dmg).
 
 ## Latest release
 
-**0.7.6** — download it from
-[Releases](https://github.com/itzikiusa/otto_os/releases). Cuts long-running
-daemon RAM by up to **86.8%** (**1,045 → 138 MiB** post-commit RSS / **59 MiB**
-macOS physical footprint on a 991k-row live usage journal) with **115×** faster
-usage commits, **2.08×** faster journal restore, **8.26×** faster cold thread
-tool-item expansion, and pre-warmed update restarts (`ottod prewarm-exec`
-before `bootout`); adds live Codex `app-server` limit polling, partial vs. full
-usage-limit breakdowns across providers and model groups, GoLand-compact 22 px
-collapsed-by-default IDE project trees, a global header toggle replacing the
-permanent right icon rail, Agents' persisted **Hide threads** toggle, fixed
-Split/Tiled terminal scrolling, end-to-end remote browser-in-browser upgrades
-(system Chrome detection, `localhost`/LAN dev server access with Admin toggle,
-clipboard copy-out, hidden-tab pause), Personal Agents & Workflows/Loops
-hardening, and the **`otto_close_session`** (`archive` | `delete`) MCP tool.
+**0.7.7** — download it from
+[Releases](https://github.com/itzikiusa/otto_os/releases). Introduces
+**Thread Flows**, a native multi-agent orchestrator built directly into
+Threads with **10 editable presets** (Feature Implementation, Performance
+Optimization with Before/After comparisons, PR Review, Test Coverage, Bug
+Hunt, Refactor, Security Audit, Review & Fix Loop, Architecture & Docs, and
+Release Readiness), custom presets with `/slash` and keyboard-chord shortcuts,
+auto-discovered flagship provider/model defaults, zero-delay live WebSocket
+**Tasks**, **Questions**, **Findings & Live Agents**, and **Summary & Health**
+monitoring, structural token-efficiency optimizations (shared Context Digest,
+disjoint file slices, build gates before review, finding deduplication, and
+delta-only re-reviews without downgrading models), a shared heavy-command lock
+with dynamic budget extension, Disk/CPU/RAM & stuck-process watchdogs, 8
+governed MCP tools, and graduates the **IDE** out of Beta.
 What changed in this and every earlier version:
 **[CHANGELOG.md](./CHANGELOG.md)**.
 
