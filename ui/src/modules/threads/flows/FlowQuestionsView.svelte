@@ -115,7 +115,19 @@
     flex-wrap: wrap;
     gap: 6px;
   }
+  .fqv-opts :global(.btn) {
+    white-space: normal;
+    text-align: start;
+    block-size: auto;
+    min-block-size: 28px;
+    padding-block: 4px;
+  }
   .fqv-input {
     flex: 1 1 160px;
+  }
+  @media (max-width: 1024px) {
+    .fqv-input {
+      font-size: 16px; /* ui-guards: allow — 16px stops iOS zoom-on-focus */
+    }
   }
 </style>

@@ -9,6 +9,7 @@
   import { toastError } from '../../../lib/toastError';
   import type { FlowControlAction } from '../../../lib/api/types';
   import { plural } from '../../../lib/plural';
+  import { viewport } from '../../../lib/stores/viewport.svelte';
   import { threads } from '../threadsStore.svelte';
   import FlowBadge from './FlowBadge.svelte';
   import { compactNumber, durationLabel, flowCounts, runIsLive, runMeta, stepMeta } from './flowModel';
@@ -36,7 +37,9 @@
   const m = $derived(run?.metrics ?? {});
   const res = $derived(m.resources ?? null);
   const tokens = $derived((m.tokens_in ?? 0) + (m.tokens_out ?? 0));
-  let collapsed = $state(false);
+  // On phones (portrait or landscape), start collapsed so the Flow header
+  // stays one crisp row and never pushes the thread's composer off-screen.
+  let collapsed = $state(untrack(() => viewport.isPhone || viewport.isShort));
   let busy = $state(false);
 
   function openMonitor(tab: typeof threadFlows.monitorTab = 'tasks'): void {
@@ -46,13 +49,19 @@
 
   async function control(action: FlowControlAction, adoptReply = false): Promise<void> {
     if (!run || busy) return;
+    // Snapshot the run identity before any async confirmation dialog so a run
+    // switch on this thread cannot redirect Cancel/Resume to a different run.
+    const runId = run.id;
+    const runTitle = run.title;
+    const runStatus = run.status;
+    const stepKey = action === 'skip_step' ? current?.step_key : undefined;
     if (action === 'cancel') {
-      const failed = run.status === 'failed';
+      const failed = runStatus === 'failed';
       const body = failed
         ? 'Deletes this flow’s worktrees, including any uncommitted agent changes.'
         : 'Running agents stop and this flow’s worktrees are removed; already-integrated changes in your checkout stay.';
       const ok = await confirmer.ask(body, {
-        title: failed ? `Discard “${run.title}”?` : `Cancel “${run.title}”?`,
+        title: failed ? `Discard “${runTitle}”?` : `Cancel “${runTitle}”?`,
         confirmLabel: failed ? 'Discard flow' : 'Cancel flow',
         danger: true,
       });
@@ -60,7 +69,7 @@
     }
     busy = true;
     try {
-      await threadFlows.control(run.id, action, action === 'skip_step' ? current?.step_key : undefined, adoptReply);
+      await threadFlows.control(runId, action, stepKey, adoptReply);
     } catch (e) {
       toastError('Couldn’t change the flow', e);
     } finally {
@@ -109,8 +118,13 @@
         {/if}
         <button type="button" class="icon-btn" disabled={busy} aria-label="Discard failed flow" title="Discard failed flow and clean up worktrees" data-testid="thread-flow-discard" onclick={() => void control('cancel')}><Icon name="stop" size={13} /></button>
       {/if}
-      <button type="button" class="btn small ghost" data-testid="thread-flow-open-monitor" onclick={() => openMonitor()}>Open Flow Monitor</button>
+      <button type="button" class="btn small ghost" data-testid="thread-flow-open-monitor" onclick={() => openMonitor()}>
+        <span class="tfb-mon-full">Open Flow Monitor</span><span class="tfb-mon-short">Monitor</span>
+      </button>
     </div>
+    {#if run.error_message}
+      <p class="tfb-err-bar" data-testid="thread-flow-error" title={run.error_message}>{run.error_message}</p>
+    {/if}
     {#if !collapsed}
       <ol class="tfb-steps" aria-label="Phases">
         {#each snap.steps as s (s.id)}
@@ -131,7 +145,6 @@
             <Icon name="gauge" size={12} />Disk {res.free_disk_gb != null ? `${Math.round(res.free_disk_gb)} GB` : '—'} · CPU {res.cpu_load_pct != null ? `${Math.round(res.cpu_load_pct)}%` : '—'} · RAM {res.ram_used_pct != null ? `${Math.round(res.ram_used_pct)}%` : '—'}
           </span>
         {/if}
-        {#if run.error_message}<span class="warn" title={run.error_message}>{run.error_message}</span>{/if}
       </div>
     {/if}
   </section>
@@ -257,6 +270,38 @@
     font-size: var(--fs-xs);
     color: var(--text-dim);
   }
+  .tfb-mon-short {
+    display: none;
+  }
+  .tfb-err-bar {
+    margin: 0;
+    font-size: var(--fs-xs);
+    line-height: 1.35;
+    color: var(--danger);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+  }
+  @media (max-width: 640px) {
+    .tfb {
+      margin: 4px 8px 0;
+      padding: 6px 8px;
+      gap: 4px;
+    }
+    .tfb-counts,
+    .tfb-mon-full {
+      display: none;
+    }
+    .tfb-mon-short {
+      display: inline;
+    }
+    .tfb-name {
+      max-inline-size: 130px;
+    }
+  }
   .tfb-health span {
     display: inline-flex;
     align-items: center;
@@ -267,10 +312,5 @@
   }
   .tfb-health .warn {
     color: var(--warning);
-  }
-  @media (max-width: 640px) {
-    .tfb-counts {
-      display: none;
-    }
   }
 </style>

@@ -16,6 +16,7 @@
   import { toasts } from '../../../lib/toast.svelte';
   import { toastError } from '../../../lib/toastError';
   import { runtimeThreads } from '../runtime/runtimeThreads.svelte';
+  import { viewport } from '../../../lib/stores/viewport.svelte';
   import { threads } from '../threadsStore.svelte';
   import FlowQuickConfig from './FlowQuickConfig.svelte';
   import { chordFromEvent, flowSlashCommands, matchChord, matchShortcut, presetIcon, quickOverride, shortcutLabel, splitList, stripShortcut, type FlowBarHandle } from './flowModel';
@@ -39,6 +40,7 @@
   let selectedId = $state<string | null>(null);
   let viaShortcut = $state(false);
   let busy = $state(false);
+  let mounted = true;
   let modal = $state<{ id: string | null } | null>(null);
   let quick = $state({ skills: '', links: '', max_parallel_agents: 3, max_worktrees: 3, review_fix_iterations: 2, delegate_questions_to_ai: false });
 
@@ -128,11 +130,21 @@
         if (selectedId === p.id) pick(null);
         const sid = snap.run.root_session_id;
         if (sid) await runtimeThreads.loadOne(sid).catch(() => undefined);
+        const phone = viewport.isPhone || viewport.isShort;
+        const startWs = targetWorkspaceId;
+        const startCwd = dir.trim().replace(/\/+$/, '');
         setTimeout(() => {
+          // Only take over navigation if this draft stage is still mounted,
+          // active, and pointing at the same workspace and folder.
+          const currentCwd = (threads.stageCwd ?? '').trim().replace(/\/+$/, '');
+          if (!mounted || !threads.newDraftMode || workspaceId !== startWs || (currentCwd && currentCwd !== startCwd)) return;
           if (sid) threads.selectThread(sid);
-          threads.setInspectorTab('flow');
+          if (!phone) threads.setInspectorTab('flow');
         });
-        toasts.success(`${p.name} started`, 'Follow it live in the Flow Monitor.');
+        toasts.success(
+          `${p.name} started`,
+          phone ? 'Tap Monitor in the flow bar to follow tasks and progress.' : 'Follow it live in the Flow Monitor.',
+        );
         return true;
       } catch (e) {
         toastError('Couldn’t start the flow', e);
@@ -149,8 +161,12 @@
   }
 
   onMount(() => {
+    mounted = true;
     onready?.({ active: () => selected !== null, check, prepare, launch });
-    return () => onready?.(null);
+    return () => {
+      mounted = false;
+      onready?.(null);
+    };
   });
 </script>
 

@@ -790,4 +790,8 @@
   .th-empty-row { margin: 0; padding-block: 4px; padding-inline: 28px 8px; font-size: var(--fs-s); color: var(--text-dim); }
   .th-history-scope { margin: 4px 8px 0; font-size: var(--fs-xs); color: var(--text-dim); }
   .th-more { margin: 6px 8px; }
+  @media (max-width: 640px) {
+    .th-list > :global(.tsr-wrap:not(:last-child)) { border-block-end: 1px solid var(--separator); }
+    .th-folds { max-block-size: 32%; }
+  }
 </style>

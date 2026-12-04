@@ -792,4 +792,6 @@
   .rt-foot { display: flex; align-items: center; gap: var(--sp-2); min-inline-size: 0; margin-inline-start: calc(-1 * var(--sp-2)); }
   .rt-grow { flex: 1; min-inline-size: 0; }
   @container (max-inline-size: 380px) { .rt-foot { flex-wrap: wrap; row-gap: 4px; } }
+  @media (max-width: 640px) { .rt-col, .rt-dock { padding-inline: 10px; } }
+  @media (max-width: 1024px) and (pointer: coarse) { .rt-composer textarea { font-size: 16px; /* ui-guards: allow — 16px stops iOS zoom-on-focus */ } }
 </style>

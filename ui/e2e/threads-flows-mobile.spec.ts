@@ -1,0 +1,411 @@
+import { test, expect, type Page, type Route } from '@playwright/test';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { apiCtx, seedWorkspace } from './seed';
+import { expectFullyInViewport, expectNoHorizontalOverflow, showThreadList } from './helpers';
+
+// Mobile Thread Flows & Threads list readability on phones (iPhone 14 Pro Max,
+// iPhone SE, landscape, Android):
+//   1. Threads list clearly distinguishes Flow threads (preset badge), wraps
+//      long titles across two lines, and renders clear status pills.
+//   2. New Thread stage + Flow Quick Config (even with Options expanded on
+//      iPhone SE) keeps the composer textarea & Launch button inside the
+//      viewport with >= 16px input font-size (preventing iOS auto-zoom).
+//   3. Launching a flow on a phone lands on the conversation (not hijacked by
+//      a full-screen inspector sheet), keeps the flow banner collapsed by
+//      default, keeps the composer visible and on-top even with the virtual
+//      keyboard up, and makes the Flow Monitor sheet (all 4 tabs) reachable
+//      with zero horizontal overflow.
+
+test.use({ serviceWorkers: 'block' });
+
+const PHONES = /^(iphone-portrait|iphone-se|iphone-landscape|android-phone)$/;
+const TS = '2026-12-04T09:00:00Z';
+const role = { provider: null, model: null, effort: null };
+
+function flowConfig() {
+  return {
+    steps: [
+      { key: 'baseline', title: 'Baseline & Scope Scan', kind: 'plan', enabled: true, skippable: false, delegate_to_ai: false, multi_model: false, budget_secs: 600, description: 'Measure' },
+      { key: 'task_list', title: 'Task List', kind: 'task_list', enabled: true, skippable: false, delegate_to_ai: false, multi_model: false, budget_secs: 600, description: 'Tasks' },
+      { key: 'implement', title: 'Implement', kind: 'implement', enabled: true, skippable: false, delegate_to_ai: false, multi_model: false, budget_secs: 900, description: 'Build' },
+      { key: 'build_gate', title: 'Build Gate', kind: 'build_gate', enabled: true, skippable: false, delegate_to_ai: false, multi_model: false, budget_secs: 600, description: 'Verify' },
+    ],
+    roles: Object.fromEntries(['planner', 'plan_reviewer', 'implementer', 'task_reviewer', 'lens_reviewer', 'skeptic', 'fixer', 'summarizer'].map((r) => [r, role])),
+    extra_planners: [],
+    review_lenses: ['correctness', 'performance'],
+    max_parallel_agents: 2,
+    max_worktrees: 2,
+    session_mode: 'new',
+    review_fix_iterations: 1,
+    delegate_questions_to_ai: false,
+    require_build_gate_before_review: true,
+    delta_only_rereviews: true,
+    shared_context_digest: true,
+    enforce_skill_evals: true,
+    use_heavy_lock: true,
+    default_step_budget_secs: 600,
+    max_total_tokens: null,
+    min_free_disk_gb: 20,
+    max_ram_percent: 92,
+    read_only: false,
+    capture_before_after: true,
+    skills: [],
+    instructions: '',
+  };
+}
+
+async function shot(page: Page, name: string): Promise<void> {
+  const dir = process.env.OTTO_MOBILE_SHOTS;
+  if (!dir) return;
+  mkdirSync(dir, { recursive: true });
+  await page.screenshot({ path: join(dir, `${test.info().project.name}-${name}.png`), animations: 'disabled' });
+}
+
+async function onTop(page: Page, locator: ReturnType<Page['locator']>): Promise<boolean> {
+  const box = await locator.boundingBox();
+  if (!box) return false;
+  return locator.evaluate(
+    (el, p) => {
+      const hit = document.elementFromPoint(p.x, p.y);
+      return !!hit && (hit === el || el.contains(hit));
+    },
+    { x: box.x + box.width / 2, y: box.y + box.height / 2 },
+  );
+}
+
+interface Fixture {
+  workspaceId: string;
+  setStatus: (status: 'running' | 'failed') => void;
+}
+
+async function setupMobileFlows(page: Page): Promise<Fixture> {
+  const { ctx, base } = await apiCtx();
+  const workspaceId = await seedWorkspace(ctx, base);
+  await ctx.dispose();
+
+  let runStatus: 'running' | 'failed' = 'running';
+  let questionAnswered = false;
+
+  const presets = [
+    {
+      id: 'performance-optimization',
+      workspace_id: null,
+      name: 'Performance Optimization',
+      description: 'Measure, optimize, verify',
+      category: 'performance',
+      icon: 'zap',
+      shortcut: '/perf',
+      builtin: true,
+      config: flowConfig(),
+      created_at: TS,
+      updated_at: TS,
+    },
+    {
+      id: 'bug-hunt-fix',
+      workspace_id: null,
+      name: 'Bug Hunt & Fix',
+      description: 'Repro, fix, test',
+      category: 'bugfix',
+      icon: 'bug',
+      shortcut: '/bugfix',
+      builtin: true,
+      config: { ...flowConfig(), capture_before_after: false },
+      created_at: TS,
+      updated_at: TS,
+    },
+  ];
+
+  const sessions = () => [
+    {
+      id: 'flow-perf-root',
+      workspace_id: workspaceId,
+      provider: 'claude',
+      title: 'Analyze prod AWS Go services latency and memory bottlenecks across core APIs',
+      cwd: '/tmp/flows-mobile',
+      status: runStatus === 'failed' ? 'idle' : 'working',
+      last_turn_status: runStatus === 'failed' ? 'failed' : undefined,
+      access_mode: 'approval-required',
+      created_by: 'root',
+      created_at: TS,
+      last_active_at: TS,
+      last_sequence: 3,
+      parent_id: null,
+      meta: { source: 'thread_flow', flow_root: true, flow_preset: 'Performance Optimization', run_id: 'run-mob-1', working_since: TS },
+      model: 'claude-opus-4-6',
+    },
+    {
+      id: 'flow-perf-child',
+      workspace_id: workspaceId,
+      provider: 'claude',
+      title: 'Baseline & Scope Scan',
+      cwd: '/tmp/flows-mobile',
+      status: 'idle',
+      access_mode: 'approval-required',
+      created_by: 'root',
+      created_at: TS,
+      last_active_at: TS,
+      last_sequence: 1,
+      parent_id: 'flow-perf-root',
+      meta: { source: 'thread_flow', flow_root: false, root_session_id: 'flow-perf-root', run_id: 'run-mob-1' },
+      model: 'claude-opus-4-6',
+    },
+    {
+      id: 'plain-thread-1',
+      workspace_id: workspaceId,
+      provider: 'codex',
+      title: 'Investigate checkout webhook retry backoff edge case in staging',
+      cwd: '/tmp/flows-mobile',
+      status: 'idle',
+      access_mode: 'approval-required',
+      created_by: 'root',
+      created_at: TS,
+      last_active_at: TS,
+      last_sequence: 1,
+      parent_id: null,
+      meta: {},
+      model: null,
+    },
+  ];
+
+  const snapshot = () => ({
+    run: {
+      id: 'run-mob-1',
+      workspace_id: workspaceId,
+      root_session_id: 'flow-perf-root',
+      preset_id: 'performance-optimization',
+      preset_name: 'Performance Optimization',
+      title: 'Analyze prod AWS Go services latency and memory bottlenecks across core APIs',
+      prompt: 'Analyze prod AWS services and optimize hotspots',
+      cwd: '/tmp/flows-mobile',
+      status: runStatus,
+      current_step_id: 's4',
+      current_iteration: 0,
+      config: flowConfig(),
+      external_links: [],
+      skills: [],
+      instructions: '',
+      metrics: {
+        tokens_in: 18400,
+        tokens_out: 3100,
+        tokens_cached: 9200,
+        tokens_saved_estimate: 4100,
+        lock_wait_secs: 3,
+        heavy_lock_holder: null,
+        heavy_lock_queue_depth: 0,
+        resources: { free_disk_gb: 112, cpu_load_pct: 38, ram_used_pct: 61, warning: null, sampled_at: TS },
+      },
+      summary_markdown: '### Summary\nBaseline captured and 2 hot paths optimized.',
+      comparison: [
+        { metric: 'p99 latency (ms)', baseline: 420, after: 190, delta: '-54.8%', improved: true, unit: 'ms' },
+      ],
+      error_message: runStatus === 'failed' ? 'build/test gate failed: `go test ./...` exited with status 1 in services/wallet' : null,
+      created_by: 'root',
+      created_at: TS,
+      updated_at: TS,
+      finished_at: null,
+    },
+    steps: [
+      { id: 's1', run_id: 'run-mob-1', step_key: 'baseline', title: 'Baseline & Scope Scan', step_order: 1, status: 'completed', delegated_to_ai: false, iteration: 0, budget_secs: 600, active_secs: 45, lock_wait_secs: 0, output_summary: 'Captured p99 metrics', started_at: TS, finished_at: TS },
+      { id: 's2', run_id: 'run-mob-1', step_key: 'task_list', title: 'Task List', step_order: 2, status: 'completed', delegated_to_ai: false, iteration: 0, budget_secs: 600, active_secs: 20, lock_wait_secs: 0, output_summary: '2 tasks planned', started_at: TS, finished_at: TS },
+      { id: 's3', run_id: 'run-mob-1', step_key: 'implement', title: 'Implement', step_order: 3, status: 'completed', delegated_to_ai: false, iteration: 0, budget_secs: 900, active_secs: 90, lock_wait_secs: 0, output_summary: 'Applied fixes', started_at: TS, finished_at: TS },
+      { id: 's4', run_id: 'run-mob-1', step_key: 'build_gate', title: 'Build Gate', step_order: 4, status: runStatus === 'failed' ? 'failed' : 'running', delegated_to_ai: false, iteration: 0, budget_secs: 600, active_secs: 15, lock_wait_secs: 0, output_summary: null, started_at: TS, finished_at: null },
+    ],
+    tasks: [
+      { id: 't1', run_id: 'run-mob-1', seq: 1, title: 'Pool HTTP transport connections in wallet client', description: 'Avoid per-call TLS handshakes', owned_files: ['internal/http/client.go'], status: 'done', assigned_provider: 'claude', assigned_model: 'opus', assigned_session_id: 'flow-perf-child', worktree_path: null, required_skills: [], skill_checks: [], review_notes: null, fix_attempts: 0, tokens_used: 4200, created_at: TS, updated_at: TS },
+    ],
+    questions: [
+      { id: 'q1', run_id: 'run-mob-1', task_id: null, step_key: 'baseline', question: 'Should we include staging clusters or production only?', context: 'Found both prod and staging profiles', options: ['Production only (recommended for clean baseline)', 'Both prod and staging'], status: questionAnswered ? 'answered_user' : 'open', answer: questionAnswered ? 'Production only' : null, answered_by: questionAnswered ? 'You' : null, blocking: true, created_at: TS, answered_at: questionAnswered ? TS : null },
+    ],
+    findings: [
+      { id: 'f1', run_id: 'run-mob-1', task_id: 't1', lens: 'performance', reviewer_provider: 'claude', severity: 'major', title: 'Unbounded slice allocation in hot parser loop', file_path: 'internal/parser.go', line_start: 88, claim: 'Re-allocates on every event', evidence: 'pprof alloc_space 34%', suggested_fix: 'Pre-allocate capacity', status: 'verified', skeptic_reason: 'Confirmed in benchmark', created_at: TS, updated_at: TS },
+    ],
+    agents: [],
+  });
+
+  const json = (r: Route, body: unknown, status = 200) =>
+    r.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+
+  await page.routeWebSocket('**/ws/events*', () => {});
+  await page.route(/\/api\/v1\/thread-flows\/presets(\?.*)?$/, (r) => json(r, { presets }));
+  await page.route(/\/api\/v1\/workspaces\/[^/]+\/thread-flows\/start$/, (r) => json(r, snapshot(), 201));
+  await page.route(/\/api\/v1\/workspaces\/[^/]+\/thread-flows(\?.*)?$/, (r) => json(r, { runs: [snapshot().run] }));
+  await page.route(/\/api\/v1\/thread-flows\/run-mob-1$/, (r) => json(r, snapshot()));
+  await page.route(/\/api\/v1\/thread-flows\/run-mob-1\/questions\/q1\/answer$/, (r) => {
+    questionAnswered = true;
+    return json(r, snapshot().questions[0]);
+  });
+  await page.route(`**/api/v1/workspaces/${workspaceId}/runtime-sessions`, (r) => json(r, sessions()));
+  await page.route('**/api/v1/runtime-sessions', (r) => json(r, sessions()));
+  await page.route('**/api/v1/runtime-sessions/flow-perf-root', (r) => json(r, sessions()[0]));
+  await page.route('**/api/v1/runtime-sessions/flow-perf-root/events**', (r) =>
+    json(r, {
+      kind: 'snapshot',
+      snapshot_sequence: 3,
+      snapshot: {
+        provider_session: { status: 'ready', cwd: '/tmp/flows-mobile', model: 'claude-opus-4-6', updated_at: TS, last_error: null },
+        provider_thread: null,
+        turns: [
+          {
+            id: 'turn-1',
+            sequence: 1,
+            role: 'user',
+            status: 'completed',
+            text: 'Analyze prod AWS services and optimize latency bottlenecks',
+            created_at: TS,
+            updated_at: TS,
+          },
+          {
+            id: 'turn-2',
+            sequence: 2,
+            role: 'assistant',
+            status: 'completed',
+            text: 'Baseline scan complete. Found two allocation and connection-pool bottlenecks across the wallet and provider services.',
+            created_at: TS,
+            updated_at: TS,
+          },
+        ],
+        turn_items: [],
+        runtime_requests: [],
+        plans: [],
+      },
+    }),
+  );
+  await page.route('**/api/v1/runtime-sessions/flow-perf-root/draft', (r) => json(r, { revision: 0, draft: null }));
+  await page.route('**/api/v1/runtime-sessions/plain-thread-1', (r) => json(r, sessions()[2]));
+  await page.route('**/api/v1/runtime-sessions/plain-thread-1/events**', (r) =>
+    json(r, {
+      kind: 'snapshot',
+      snapshot_sequence: 1,
+      snapshot: { provider_session: { status: 'ready', cwd: '/tmp/flows-mobile', model: null, updated_at: TS, last_error: null }, provider_thread: null, turns: [], turn_items: [], runtime_requests: [], plans: [] },
+    }),
+  );
+  await page.route('**/api/v1/runtime-sessions/plain-thread-1/draft', (r) => json(r, { revision: 0, draft: null }));
+
+  await page.addInitScript((id) => {
+    localStorage.setItem('otto_workspace', id);
+    localStorage.setItem('otto_firstrun_dismissed', '1');
+    if (!sessionStorage.getItem('flows-mobile-init')) {
+      sessionStorage.setItem('flows-mobile-init', '1');
+      localStorage.setItem('otto_threads_v1', JSON.stringify({ paneIds: [], focusedSessionId: null, rightOpen: false }));
+    }
+  }, workspaceId);
+
+  return {
+    workspaceId,
+    setStatus: (s) => {
+      runStatus = s;
+    },
+  };
+}
+
+test('phone: threads list shows Flow badges, clear titles, and zero overflow', async ({ page }, info) => {
+  test.skip(!PHONES.test(info.project.name), 'phones only');
+  await setupMobileFlows(page);
+  await page.goto('/#/threads/flow-perf-root');
+  await expect(page.getByTestId('runtime-thread-flow-perf-root')).toBeVisible({ timeout: 20_000 });
+
+  await showThreadList(page);
+  const side = page.getByTestId('threads-sidebar');
+  await expect(side).toBeVisible();
+  await expect(side.getByTestId('thread-flow-badge-flow-perf-root')).toHaveText('Performance Optimization');
+  await expect(side.getByTestId('thread-row-plain-thread-1')).toBeVisible();
+  await expectNoHorizontalOverflow(page);
+  await shot(page, 'threads-list');
+});
+
+test('phone: New Thread stage + Flow Quick Config keeps composer visible & >=16px font', async ({ page }, info) => {
+  test.skip(!PHONES.test(info.project.name), 'phones only');
+  await setupMobileFlows(page);
+  await page.goto('/#/threads/new');
+  const stage = page.getByTestId('new-thread-stage');
+  await expect(stage).toBeVisible({ timeout: 20_000 });
+
+  const composer = stage.getByTestId('new-thread-input');
+  await expect(composer).toBeVisible();
+  await expectFullyInViewport(page, composer, 'new-thread composer');
+  const fontSize = await composer.evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
+  expect(fontSize, 'composer font-size avoids iOS Safari auto-zoom').toBeGreaterThanOrEqual(16);
+
+  // Pick Performance Optimization flow and expand Options
+  await stage.getByTestId('flow-picker').click();
+  await page.locator('.ctx-menu').getByRole('menuitem', { name: /Performance Optimization/ }).click();
+  await expect(stage.getByTestId('flow-quick-config')).toBeVisible();
+  await stage.getByTestId('flow-quick-options-toggle').click();
+  await expect(stage.getByTestId('flow-quick-skills')).toBeVisible();
+  await expectNoHorizontalOverflow(page);
+  await shot(page, 'new-thread-flow-config');
+
+  // Scroll composer into view if needed (on short screens with Options open) and verify it is reachable and interactive
+  await composer.scrollIntoViewIfNeeded();
+  await expectFullyInViewport(page, composer, 'composer with flow options open');
+  await composer.fill('Optimize wallet p99 latency');
+  await expect(stage.getByTestId('flow-launch')).toBeVisible();
+
+  // Launch flow on phone: must NOT open full-screen inspector over the conversation
+  await stage.getByTestId('flow-launch').click();
+  await expect(page.getByTestId('runtime-thread-flow-perf-root')).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByTestId('thread-flow-monitor')).toBeHidden();
+});
+
+test('phone: active & failed Flow thread keeps composer visible (incl. keyboard up) and Monitor sheet works', async ({ page }, info) => {
+  test.skip(!PHONES.test(info.project.name), 'phones only');
+  const fx = await setupMobileFlows(page);
+  fx.setStatus('failed');
+  await page.goto('/#/threads/flow-perf-root');
+  const thread = page.getByTestId('runtime-thread-flow-perf-root');
+  await expect(thread).toBeVisible({ timeout: 20_000 });
+
+  // Flow banner renders collapsed by default on phones, with error reason + Continue + Monitor
+  const banner = page.getByTestId('thread-flow-banner');
+  await expect(banner).toBeVisible();
+  await expect(banner.getByTestId('thread-flow-error')).toContainText('go test');
+  await expect(banner.getByTestId('thread-flow-retry')).toBeVisible();
+  await expect(banner.getByTestId('thread-flow-open-monitor')).toBeVisible();
+  const bannerBox = (await banner.boundingBox())!;
+  expect(bannerBox.height, 'collapsed flow banner stays compact on phone').toBeLessThan(200);
+
+  // Composer and Send button stay fully visible and clickable on top
+  const composer = thread.getByTestId('runtime-composer');
+  const send = thread.getByTestId('runtime-send');
+  await expectFullyInViewport(page, composer, 'flow thread composer');
+  await expectFullyInViewport(page, send, 'flow thread send');
+  expect(await onTop(page, composer), 'composer is not covered by another layer').toBe(true);
+  await expectNoHorizontalOverflow(page);
+  await shot(page, 'failed-flow-thread');
+
+  // Simulate virtual keyboard open (portrait phones shrink height to ~48%)
+  const vp = page.viewportSize()!;
+  if (vp.height > vp.width) {
+    await composer.click();
+    await page.setViewportSize({ width: vp.width, height: Math.round(vp.height * 0.48) });
+    await expect(page.locator('html[data-kb="open"]')).toHaveCount(1);
+    await page.waitForFunction(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true)))));
+    await expectFullyInViewport(page, composer, 'composer with keyboard up');
+    await expectFullyInViewport(page, send, 'send with keyboard up');
+    expect(await onTop(page, composer), 'composer stays on top with keyboard up').toBe(true);
+    await shot(page, 'failed-flow-keyboard');
+    await page.setViewportSize(vp);
+  }
+
+  // Open Flow Monitor sheet and verify all 4 tabs have zero horizontal overflow
+  await banner.getByTestId('thread-flow-open-monitor').click();
+  const mon = page.getByTestId('thread-flow-monitor');
+  await expect(mon).toBeVisible();
+  await expectNoHorizontalOverflow(page);
+  await shot(page, 'flow-monitor-tasks');
+
+  for (const tabId of ['flow-tab-questions', 'flow-tab-review', 'flow-tab-summary', 'flow-tab-tasks']) {
+    await mon.getByTestId(tabId).click();
+    await expectNoHorizontalOverflow(page);
+    if (tabId === 'flow-tab-questions') {
+      const qInput = mon.getByTestId('flow-question-input-q1');
+      await expect(qInput).toBeVisible();
+      const qFont = await qInput.evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
+      expect(qFont, 'question answer input avoids iOS Safari auto-zoom').toBeGreaterThanOrEqual(16);
+      await mon.getByRole('button', { name: /Production only/ }).click();
+      await expect(qInput).toBeHidden();
+      await expect(mon.locator('.fqv-answer')).toContainText('Production only');
+    }
+  }
+});
