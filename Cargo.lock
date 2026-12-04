@@ -5288,7 +5288,7 @@ dependencies = [
 
 [[package]]
 name = "ottod"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "axum",
  "axum-server",

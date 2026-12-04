@@ -5,6 +5,26 @@ What changed in each Otto release, newest first. A release candidate
 release's notes are the whole section. The release workflow reads its notes
 from this file (`packaging/release-manifest.py notes`).
 
+### What's new in 0.7.6
+
+- **Major daemon RAM & hot-path reductions (measured `--profile dist` vs `v0.7.5` on a real 991k-row live usage journal).**
+  - *Usage journal streaming & SQLite-indexed native baselines:* replaced the full in-memory native ledger & serialized mirror with indexed SQLite lookups and transactional incremental delta commits (backward-compatible with `v0.7.5` journal rollback). On a cloned 991,029-row live journal, daemon RSS at 35 s dropped **550.6 → 133.7 MiB (-75.7%, 59.0 MiB macOS physical footprint)**, RSS after native commits dropped **1,045.1 → 138.3 MiB (-86.8% / -907 MiB)**, peak RSS dropped **1,045.1 → 339.5 MiB (-67.5%)**, tailer ready time fell **1.98 → 0.95 s (2.08×)**, and native delta commits fell **4,234 → 36.9 ms (115×)**.
+  - *Cold tool-item expansion & fast update restarts:* primary-key SQLite lookups cut cold thread tool-item expansion **1.86 → 0.22 ms (8.26×)** on 300-item threads (and **14.0 → 0.88 ms / 8.48 MB → 676 KB** on the largest live thread). Added `ottod prewarm-exec` before `bootout` to absorb macOS AMFI first-exec validation outside downtime (eliminating the ~2 s fresh-inode stall during update restarts), deferred `PRAGMA quick_check`, parallelized 7-subsystem shutdown, and eliminated idle ClickHouse wakes on shutdown.
+- **Usage limits clarity & live Codex polling.**
+  - *Live Codex limits:* added live `codex app-server` `account/rateLimits/read` polling so Codex logins stay fresh while logged in and idle instead of flipping falsely to `Stale`.
+  - *Partial vs. full limit breakdown:* grouped windows by model family (e.g. Antigravity's `Gemini Models` vs `Claude and GPT models`) so one exhausted bucket shows a warning partial banner naming what is blocked (with reset countdown) and what still has quota instead of a blanket red `Limit reached` / `100%`. The footer meter shows the tightest runnable window tagged `partial` and opens a full `At limit` / `Available` / `Older readings` breakdown across all logins.
+- **UI ergonomics, terminal stability & P0 runtime fixes.**
+  - *IDE Project Tree:* GoLand-compact `22 px` rows with left chevrons, inline `~/path`, indent guides, and collapsed-by-default roots/folders for new projects with persisted collapse state across page and project switches.
+  - *Clean inspector toggle:* removed the permanent right icon rail globally in favor of a minimal top-right header toggle + tabbed inspector drawer with an aggregated live attention badge when closed.
+  - *Agents sidebar:* added a persisted **Hide threads** toggle (which also skips loading the Threads runtime chunk and `/runtime-sessions` until turned back off).
+  - *Split / Tiled terminal scrolling:* fixed WebKit diagonal wheel hijack on narrow panes, clipped scrollbars, scroll chaining, xterm 6 viewport desync on park/adopt, and window-blur drag lock.
+  - *Critical runtime fixes:* fixed the Vault `rune_outside_svelte` crash on browser load, fixed three Svelte 5 `$state.raw` in-place mutations on `runtimeThreads.byId` (restoring live `resume-at`, pin, History, and seen sync), hardened `resume-at` daemon recovery/close/prompt-lock races, and gated cold-boot `activity/summary` fetches on non-empty workspaces.
+- **Remote browser-in-browser, Personal Agents, Workflows & MCP `otto_close_session`.**
+  - *Browser & remote live view:* unified Chromium resolution across `chrome`, `chrome-headless-shell`, and auto-detected system Chrome/Chromium/Edge/Brave (including unpinned platforms); enabled `localhost`/LAN dev servers by default with an Admin `allow_local` toggle while keeping metadata and daemon ports blocked; gated installs via `install_allowed` (preventing 403s on paired phones); added remote live page text extraction for Ask, per-viewer `clipboard` copy-out, adaptive frame pacing with hidden-tab pause, explicit-navigation cancellation of background initial navs, and decluttered toolbar overflow.
+  - *Personal Agents & Scheduled Tasks:* wired `?include_details=true` single-request workspace hydration (eliminating 2N cold-open requests), bounded memory inspector RAM, enforced routine outward/Slack-as-me confirmation and owner/reset guards, fixed DST cadence preview, and bounded room feeds to 1,000 rows.
+  - *Workflows & Goal Loops:* fixed cross-run chat `abort`/`skip`, editor-gated webhook secrets, pinned admission/triggers to workflow revision, serialized parallel approval gates, indexed chat/checkpoint queries, added SQLite-maintained loop active-time counters, preserved timed-out `verify_command` output, and trimmed `page:workflows` by 6 KB gzip.
+  - *MCP `otto_close_session`:* added `otto_close_session` supporting both `mode: "archive"` (default) and `mode: "delete"` with full catalog, dispatch, routing, approval, and sibling-denial coverage.
+
 ### What's new in 0.7.5
 
 - **Instant startup, instant post-restart operational readiness & RAM/CPU tightening.**

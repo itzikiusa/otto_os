@@ -32,18 +32,22 @@
     if (onopen) onopen();
     else threadsChrome.sheet = 'usage';
   }
-  /** Hover text: the same breakdown as the click menu, in lines. */
+  const hasBreakdown = $derived(
+    !!breakdown && (breakdown.atLimit.length > 0 || breakdown.stale.length > 0 || breakdown.available.length > 1),
+  );
+  /** Hover text: focused provider windows (with reset times) + cross-provider breakdown when multiple/partial. */
   const tooltip = $derived.by(() => {
     if (!meter) return '';
     const b = breakdown;
+    if (!hasBreakdown || !b) return [...meter.lines, 'Click to open Usage'].join('\n');
     const part = (head: string, rows: { who: string; detail: string }[]): string[] =>
       rows.length ? [head, ...rows.map((r) => `  ${r.who} — ${r.detail}`)] : [];
-    const rows = b ? [...part('At limit', b.atLimit), ...part('Available', b.available), ...part('Older readings', b.stale)] : [];
-    return [...(rows.length ? rows : meter.lines), 'Click for the breakdown'].join('\n');
+    const rows = [...part('At limit', b.atLimit), ...part('Available', b.available), ...part('Older readings', b.stale)];
+    return [...meter.lines, '', ...rows, 'Click for the breakdown'].join('\n');
   });
   function showBreakdown(e: MouseEvent): void {
     const b = breakdown;
-    if (!b || (b.atLimit.length === 0 && b.available.length === 0 && b.stale.length === 0)) return openUsage();
+    if (!hasBreakdown || !b) return openUsage();
     const items: MenuItem[] = [];
     const section = (head: string, icon: string, rows: { who: string; detail: string }[]): void => {
       if (!rows.length) return;
