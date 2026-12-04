@@ -34,6 +34,7 @@
   let cx = $state(0);
   let cy = $state(0);
   let maxH = $state(0);
+  let maxW = $state(260);
   let ready = $state(false);
 
   // Cascading 1-level flyout submenu (`item.children`).
@@ -84,10 +85,30 @@
     return Boolean(item && !item.disabled && item.children && item.children.length > 0);
   }
 
+  function viewportBounds() {
+    const viewport = window.visualViewport;
+    const x = viewport?.offsetLeft ?? 0;
+    const y = viewport?.offsetTop ?? 0;
+    const width = viewport?.width ?? window.innerWidth;
+    const height = viewport?.height ?? window.innerHeight;
+    return { left: x + PAD, top: y + PAD, right: x + width - PAD, bottom: y + height - PAD, width, height };
+  }
+
+  function sizeToViewport(): void {
+    const { width, height } = viewportBounds();
+    maxH = Math.max(0, height - PAD * 2);
+    maxW = Math.max(0, width - PAD * 2);
+  }
+
+  // While the keyboard is open, #app follows the visual viewport using a
+  // transform. Fixed menus inside it are positioned from that translated origin.
+  function fixedOrigin(el: HTMLElement): { x: number; y: number } {
+    const { left, top } = el.getBoundingClientRect();
+    return { x: left - Number.parseFloat(el.style.left), y: top - Number.parseFloat(el.style.top) };
+  }
+
   function placeSub(): void {
-    const vw = window.visualViewport?.width ?? window.innerWidth;
-    const vh = window.visualViewport?.height ?? window.innerHeight;
-    maxH = Math.max(80, Math.round(vh) - PAD * 2);
+    const { left, top, right, bottom } = viewportBounds();
     if (!subEl || !subAnchorRect) return;
     const w = subEl.offsetWidth;
     const h = Math.min(subEl.offsetHeight, maxH);
@@ -96,13 +117,14 @@
     const leftX = subAnchorRect.left - 2 - w;
     let x: number;
     if (!rtl) {
-      x = rightX + w <= vw - PAD || leftX < PAD ? rightX : leftX;
+      x = rightX + w <= right || leftX < left ? rightX : leftX;
     } else {
-      x = leftX >= PAD || rightX + w > vw - PAD ? leftX : rightX;
+      x = leftX >= left || rightX + w > right ? leftX : rightX;
     }
     const y = subAnchorRect.top - 4;
-    subX = Math.max(PAD, Math.min(x, vw - w - PAD));
-    subY = Math.max(PAD, Math.min(y, vh - h - PAD));
+    const origin = fixedOrigin(subEl);
+    subX = Math.max(left, Math.min(x, right - w)) - origin.x;
+    subY = Math.max(top, Math.min(y, bottom - h)) - origin.y;
   }
 
   function openSubmenuAt(index: number, rowEl: HTMLElement | null, focusFirst = false): void {
@@ -163,13 +185,11 @@
   }
 
   function place(): void {
-    const vw = window.visualViewport?.width ?? window.innerWidth;
-    const vh = window.visualViewport?.height ?? window.innerHeight;
-    maxH = Math.max(80, Math.round(vh) - PAD * 2);
+    const { left, top, right, bottom } = viewportBounds();
     if (!menuEl) return;
     const w = menuEl.offsetWidth;
     const h = Math.min(menuEl.offsetHeight, maxH);
-    const a = ctxMenu.anchor;
+    const a = ctxMenu.anchorRect();
     let x: number;
     let y: number;
     if (a) {
@@ -179,15 +199,16 @@
       const below = a.bottom + GAP;
       const above = a.top - GAP - h;
       // Prefer below; flip above only when it fits there entirely.
-      y = below + h > vh - PAD && above >= PAD ? above : below;
+      y = below + h > bottom && above >= top ? above : below;
     } else {
       x = isRtl() ? ctxMenu.x - w : ctxMenu.x;
       y = ctxMenu.y;
     }
     // Clamp INSIDE the viewport rather than flipping without a floor: a menu
     // taller than the window would flip to a negative top and be unreachable.
-    cx = Math.max(PAD, Math.min(x, vw - w - PAD));
-    cy = Math.max(PAD, Math.min(y, vh - h - PAD));
+    const origin = fixedOrigin(menuEl);
+    cx = Math.max(left, Math.min(x, right - w)) - origin.x;
+    cy = Math.max(top, Math.min(y, bottom - h)) - origin.y;
   }
 
   $effect(() => {
@@ -207,14 +228,23 @@
     openSubIndex = -1;
     subAnchorRect = null;
     subReady = false;
-    maxH = Math.max(80, Math.round(window.visualViewport?.height ?? window.innerHeight) - PAD * 2);
+    sizeToViewport();
     // Attach window listeners ONLY while open (zero cost when closed).
-    const onResize = () => {
+    const onResize = async (): Promise<void> => {
+      sizeToViewport();
+      await tick();
+      if (!ctxMenu.open) return;
       place();
-      if (openSubIndex >= 0) placeSub();
+      if (openSubIndex >= 0) {
+        await tick();
+        onMenuScroll();
+      }
     };
     window.addEventListener('keydown', onWindowKey, true);
     window.addEventListener('resize', onResize);
+    const viewport = window.visualViewport;
+    viewport?.addEventListener('resize', onResize);
+    viewport?.addEventListener('scroll', onResize);
     // Defer one frame so the menu has rendered and can be measured.
     const raf = requestAnimationFrame(async () => {
       place();
@@ -229,6 +259,8 @@
       resetTypeAhead();
       window.removeEventListener('keydown', onWindowKey, true);
       window.removeEventListener('resize', onResize);
+      viewport?.removeEventListener('resize', onResize);
+      viewport?.removeEventListener('scroll', onResize);
     };
   });
 
@@ -517,7 +549,7 @@
     class="ctx-menu glass-raised"
     class:ctx-ready={ready}
     class:ctx-filterable={ctxMenu.filter}
-    style="left:{cx}px;top:{cy}px;max-height:{maxH}px"
+    style="left:{cx}px;top:{cy}px;max-height:{maxH}px;--ctx-max-width:{maxW}px"
     role="menu"
     aria-label="Context menu"
     tabindex="-1"
@@ -611,7 +643,7 @@
       bind:this={subEl}
       class="ctx-menu ctx-submenu glass-raised"
       class:ctx-ready={subReady}
-      style="left:{subX}px;top:{subY}px;max-height:{maxH}px"
+      style="left:{subX}px;top:{subY}px;max-height:{maxH}px;--ctx-max-width:{maxW}px"
       role="menu"
       aria-label={view.items[openSubIndex]?.label ?? 'Submenu'}
       tabindex="-1"
@@ -673,17 +705,15 @@
   .ctx-menu {
     position: fixed;
     z-index: var(--z-popover);
-    min-width: 160px;
-    max-width: 260px;
+    min-inline-size: min(160px, var(--ctx-max-width));
+    max-inline-size: min(260px, var(--ctx-max-width));
     /* Raised glass (tokens.css .glass-raised): tint, blur, --glass-border
        hairline, --glass-shadow. */
     border-radius: var(--radius-m);
     padding: 4px;
     display: flex;
     flex-direction: column;
-    /* Long menus (e.g. the git "+" picker listing every registered repo) must
-       scroll internally, never grow past the window: max-height is set inline
-       from window.innerHeight. */
+    /* Scroll long menus within the visible viewport, including above the keyboard. */
     overflow-y: auto;
     overscroll-behavior: contain;
     outline: none;
@@ -732,7 +762,7 @@
   .ctx-icon { display: flex; align-items: center; color: var(--text-dim); flex-shrink: 0; }
   .ctx-check { color: var(--accent-text); }
   @media (pointer: coarse), (max-width: 1024px) {
-    .ctx-menu { background: var(--surface); backdrop-filter: none; -webkit-backdrop-filter: none; max-width: min(300px, calc(100vw - 16px)); }
+    .ctx-menu { background: var(--surface); backdrop-filter: none; -webkit-backdrop-filter: none; max-inline-size: min(300px, var(--ctx-max-width)); }
   }
   @media (pointer: coarse) {
     .ctx-keys { display: none; }
@@ -747,6 +777,9 @@
   .ctx-search { position: sticky; top: -4px; z-index: 1; display: flex; align-items: center; gap: 6px; margin: -4px -4px 4px; padding: 8px 12px; background: var(--surface); border-bottom: 1px solid var(--border); color: var(--text-dim); flex-shrink: 0; }
   .ctx-search-input { flex: 1; min-width: 0; border: none; background: transparent; color: var(--text); font-size: var(--fs-m); outline: none; }
   .ctx-search-clear { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; padding: 0; border: none; border-radius: var(--radius-s); background: transparent; color: var(--text-dim); cursor: pointer; flex-shrink: 0; }
+  @media (pointer: coarse) {
+    .ctx-search-clear { min-inline-size: var(--hit-min); min-block-size: var(--hit-min); }
+  }
   .ctx-search-clear:hover { background: var(--hover); color: var(--text); }
   .ctx-empty { padding: 10px 8px; text-align: center; font-size: var(--fs-s); color: var(--text-dim); }
   .ctx-search:focus-within { box-shadow: inset 0 -2px 0 var(--accent-text); }

@@ -26,11 +26,13 @@
   import { ws } from '../../lib/stores/workspace.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { sharedAgentTasks, taskElapsed } from './runtime/agentTasks';
-  import { openChildThread } from './runtime/childNav';
+  import { withSwarm } from './runtime/swarmTasks';
+  import { loadSwarmRoster, swarmRoster } from './runtime/swarmRoster.svelte';
+  import { mainViewKey, openChildThread } from './runtime/childNav';
   import { councilOf, linkedChildren } from './runtime/council';
   import { mapChildThreadSummaries } from './runtime/runtimeComposer';
   import RuntimeTaskStop from './runtime/RuntimeTaskStop.svelte';
-  import { runtimeThreads } from './runtime/runtimeThreads.svelte';
+  import { asThreadSession, runtimeThreads } from './runtime/runtimeThreads.svelte';
   import { runtimeViews } from './runtime/runtimeView.svelte';
   import { contextMeter } from './runtime/contextMeter';
   import { toastError } from '../../lib/toastError';
@@ -40,8 +42,10 @@
   import { perfCount } from '../../lib/perfCount';
   import { anyThread } from './threadRelay';
   import { subagentSection, subagentTally, type ChildTone, type SubagentRow, type SubagentWord } from './runtime/childThreads';
+  import { threadParentId } from './threadOrigins';
   import { delegatedParentId } from './threadsHelpers';
   import { openBranchMenu, openOpenInMenu } from './threadGitMenus';
+  import { threadsChrome } from './threadsChrome.svelte';
   import { branchPrs as threadPrs } from '../../lib/stores/branchPrs.svelte';
   import { compactPath, forgeLabel } from './threadsHelpers';
   import { threadRepos } from './threadRepos.svelte';
@@ -188,7 +192,7 @@
     if (!threadId) return null;
     const rt = runtimeThreads.get(threadId);
     const all = Object.values(runtimeThreads.byId);
-    const parent = anyThread(rt?.parent_id ?? delegatedParentId(ws.getSession(threadId)));
+    const parent = anyThread(threadParentId(rt ? asThreadSession(rt) : ws.getSession(threadId)));
     const value: Relatives = {
       children: rt ? mapChildThreadSummaries(linkedChildren(all, threadId)) : [],
       parent: parent ? { id: parent.id, title: parent.title } : null,
@@ -207,11 +211,18 @@
   });
   // The same object the conversation reads (sharedAgentTasks), kept while a
   // streamed chunk changes no task: the section below then does not rerun.
+  const taskSession = $derived(runtimeThreads.get(threadId));
+  const taskProjection = $derived(threadId ? runtimeViews.projections[threadId] : undefined);
+  $effect(() => {
+    void loadSwarmRoster(taskSession, taskProjection?.turns.at(-1)?.id);
+  });
   const tasks = $derived.by(() => {
-    const rt = threadId ? runtimeThreads.get(threadId) : undefined;
+    const rt = taskSession;
     if (!rt || !relatives) return NO_TASKS;
-    const p = runtimeViews.projections[rt.id] ?? null;
-    return sharedAgentTasks(rt.id, p?.items ?? [], p?.session?.background_tasks ?? rt.background_tasks ?? [], { output: p?.output, childThreads: relatives.children });
+    const p = taskProjection;
+    const items = p?.items ?? [];
+    const tasks = sharedAgentTasks(rt.id, items, p?.session?.background_tasks ?? rt.background_tasks ?? [], { output: p?.output, childThreads: relatives.children });
+    return rt.provider === 'agy' ? withSwarm(tasks, swarmRoster(rt.id), items) : tasks;
   });
   // Recomputed only when the tasks or the relatives are new objects (a
   // streamed chunk that changes neither keeps the same section).
@@ -251,22 +262,36 @@
   const nowMs = $derived(subagents?.running.length ? now() : Date.now());
 
   /** Opens a thread from the card; on a phone the details drawer gives way to it. */
-  function openThread(id: string): void {
+  function openThread(id: string, inMain = false): void {
     if (agents) {
       if (runtimeThreads.get(id)) ws.openSession(id, 'thread');
       ws.navigateToSession(id);
       return;
     }
     if (threads.inspectorCompact) threads.setInspectorOpen(false);
-    openChildThread(id);
+    openChildThread(id, inMain);
   }
 
   /** A subagent with its own thread opens it; a provider's own subagent
-   *  lives in its turn's row in the timeline, so the card just opens the
-   *  right panel it heads. */
-  function openSubagent(r: SubagentRow): void {
-    if (r.threadId) openThread(r.threadId);
-    else if (!agents) threads.setInspectorOpen(true);
+   *  opens its live activity & result pane in the right panel's Subagent tab. */
+  const canOpenSubagent = (r: SubagentRow): boolean => !!(r.threadId || (r.task && threadId && !agents));
+
+  function openSubagent(r: SubagentRow, e: MouseEvent): void {
+    if (r.threadId) {
+      openThread(r.threadId, mainViewKey(e));
+      return;
+    }
+    if (r.task && threadId && !agents) {
+      threadsChrome.selectSubagentTask(threadId, r.task.itemId ?? r.task.id, r.title);
+      threads.setInspectorTab('subagent');
+    }
+  }
+
+  const runningCount = $derived(subagents?.running.length ?? 0);
+  const runningSubagent = $derived(subagents?.running.find(canOpenSubagent));
+  function showRunning(e: MouseEvent): void {
+    if (runningCount === 1 && runningSubagent) openSubagent(runningSubagent, e);
+    else expanded = true;
   }
 
   // Compact past 10k (T3: "1m", not "1000k") so huge diffs keep the row calm.
@@ -349,11 +374,18 @@
 
 <DetailsCard label="Thread details" {floating} testid="thread-details-card">
   {#if short}
-    <button type="button" class="dc-row dc-summary" aria-expanded={expanded} title={expanded ? 'Fold the thread details' : 'Show the thread details'} data-testid="details-summary" onclick={() => (expanded = !expanded)}>
+    <div class="dc-line">
+    <button type="button" class="dc-row dc-grow dc-summary" aria-expanded={expanded} title={expanded ? 'Fold the thread details' : 'Show the thread details'} data-testid="details-summary" onclick={() => (expanded = !expanded)}>
       <Icon name="folder" size={14} />
       <span class="dc-label" dir="auto">{[project.split('/').pop(), branch, totals ? (totals.added + totals.deleted ? `+${fmt(totals.added)} −${fmt(totals.deleted)}` : 'No changes') : null].filter(Boolean).join(' · ')}</span>
       <Icon name={expanded ? 'chevronDown' : 'chevronRight'} size={12} />
     </button>
+      {#if summary && runningCount > 0}
+        <button type="button" class="dc-running" title="Show running subagents" onclick={showRunning}>
+          <Icon name="assistant" size={12} />{runningCount} working
+        </button>
+      {/if}
+    </div>
   {/if}
   {#if !short || expanded}
   <div class="dc-group">
@@ -505,9 +537,7 @@
   {/if}
 </DetailsCard>
 
-{#snippet subagent(r: SubagentRow)}
-  <div class="dc-line" data-testid="details-subagent" data-word={r.word}>
-    <button type="button" class="dc-row dc-grow" title={r.threadId ? `Open ${r.title}` : r.title} onclick={() => openSubagent(r)}>
+{#snippet subagentLabel(r: SubagentRow)}
       {#if r.provider && hasProviderIcon(r.provider)}
         <ProviderIcon provider={r.provider} size={14} />
       {:else}
@@ -518,7 +548,18 @@
       {#if r.word === 'Working' || r.word === 'Needs you'}
         <span class="dc-end mono">{taskElapsed(r, nowMs) ?? ''}</span>
       {/if}
-    </button>
+{/snippet}
+
+{#snippet subagent(r: SubagentRow)}
+  <div class="dc-line" data-testid="details-subagent" data-word={r.word}>
+    {#if canOpenSubagent(r)}
+      <button type="button" class="dc-row dc-grow" title={`Open ${r.title}`} onclick={(e) => openSubagent(r, e)}>
+        {@render subagentLabel(r)}
+        <Icon name="chevronRight" size={12} />
+      </button>
+    {:else}
+      <div class="dc-row dc-grow dc-static" title={r.title}>{@render subagentLabel(r)}</div>
+    {/if}
     {#if r.task && threadId && runtimeThreads.get(threadId)}<RuntimeTaskStop part="button" sessionId={threadId} task={r.task} />{/if}
   </div>
 {/snippet}
@@ -543,6 +584,24 @@
 {/if}
 
 <style>
+  .dc-running {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 8px;
+    border: 0;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    font: inherit;
+    font-size: var(--fs-xs);
+    cursor: pointer;
+  }
+  @media (pointer: coarse) {
+    .dc-running { min-block-size: var(--hit-min); }
+  }
+
 
   .dc-copy {
     flex: none;

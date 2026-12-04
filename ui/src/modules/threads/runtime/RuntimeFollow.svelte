@@ -3,10 +3,8 @@
   // there (T3's scroll anchoring); scrolled up, new messages are counted
   // into a "N new messages" pill that jumps back down — the terminal
   // conversation view's pill (agents/conversation/ConversationView.svelte),
-  // ported for the runtime timeline. Rendered between the scroller and the
-  // composer, in the flow: it takes its own short row at the timeline's
-  // bottom edge instead of floating over the text it would cover. A request
-  // waiting on the person names itself ("Approval needed").
+  // ported for the runtime timeline. The pill overlays the scroller so its
+  // appearance leaves the timeline's height and visible lines in place.
   import { untrack } from 'svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { didScrollUpByUser, END_BAND, followAfterScroll, followPillText, unreadSince } from './follow';
@@ -136,6 +134,7 @@
     // The reader's input; a scroll within this window of it is theirs
     // (iOS momentum keeps scrolling after the finger lifts).
     let gestureAt = -Infinity;
+    let scrollbarPointer: number | null = null;
     const gesture = (): void => {
       gestureAt = performance.now();
       pendingRestore = null;
@@ -146,7 +145,7 @@
     const onScroll = (): void => {
       // Ignore synthetic scroll=0 events emitted while detached or hidden (`display: none`).
       if (!el.isConnected || el.clientHeight === 0) return;
-      const byUser = performance.now() - gestureAt < 600;
+      const byUser = scrollbarPointer !== null || performance.now() - gestureAt < 600;
       if (pendingRestore !== null && !byUser) {
         if (applyPendingRestore()) {
           lastTop = el.scrollTop;
@@ -177,7 +176,7 @@
       const changed = sh !== lastScrollHeight || ch !== lastClientHeight;
       lastScrollHeight = sh;
       lastClientHeight = ch;
-      if (performance.now() - gestureAt < 600) {
+      if (scrollbarPointer !== null || performance.now() - gestureAt < 600) {
         onScroll();
       } else if (pendingRestore !== null && applyPendingRestore()) {
         lastTop = el.scrollTop;
@@ -192,14 +191,30 @@
     grown.observe(el);
     const stream = el.querySelector('[data-runtime-stream]') ?? el.firstElementChild;
     if (stream) grown.observe(stream);
+    const pointerDown = (e: PointerEvent): void => {
+      if (e.target !== el || e.pointerType === 'touch' || el.scrollHeight <= el.clientHeight) return;
+      const x = e.clientX - el.getBoundingClientRect().left;
+      if (x >= el.clientLeft && x < el.clientLeft + el.clientWidth) return;
+      scrollbarPointer = e.pointerId;
+      gesture();
+    };
+    const endDrag = (e: PointerEvent): void => {
+      if (e.pointerId !== scrollbarPointer) return;
+      scrollbarPointer = null;
+      gesture();
+    };
     const keys = (e: KeyboardEvent): void => {
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.target instanceof Element && e.target.closest('button, a, input, textarea, select, summary, [contenteditable]')) return;
       if (['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown', ' '].includes(e.key)) gesture();
     };
     const opts = { passive: true } as const;
     el.addEventListener('scroll', onScroll, opts);
     el.addEventListener('wheel', gesture, opts);
     el.addEventListener('touchmove', gesture, opts);
-    el.addEventListener('pointerdown', gesture, opts);
+    el.addEventListener('pointerdown', pointerDown, opts);
+    window.addEventListener('pointerup', endDrag, opts);
+    window.addEventListener('pointercancel', endDrag, opts);
     el.addEventListener('keydown', keys);
     return () => {
       flushSave();
@@ -207,7 +222,9 @@
       el.removeEventListener('scroll', onScroll);
       el.removeEventListener('wheel', gesture);
       el.removeEventListener('touchmove', gesture);
-      el.removeEventListener('pointerdown', gesture);
+      el.removeEventListener('pointerdown', pointerDown);
+      window.removeEventListener('pointerup', endDrag);
+      window.removeEventListener('pointercancel', endDrag);
       el.removeEventListener('keydown', keys);
     };
   });
@@ -230,6 +247,28 @@
       if (!scroller.hasAttribute('tabindex')) scroller.setAttribute('tabindex', '-1');
       scroller.focus({ preventScroll: true });
     }
+  }
+
+  /** Preserve the first retained visible message when paging newer rows. */
+  export function capturePageAnchor(keep: ReadonlySet<string>): () => void {
+    const el = scroller;
+    if (!el) return () => {};
+    const top = el.getBoundingClientRect().top;
+    let anchor: { id: string; offset: number } | undefined;
+    for (const node of el.querySelectorAll<HTMLElement>('[data-rt-msg]')) {
+      const id = node.dataset.rtMsg;
+      if (!id || !keep.has(id)) continue;
+      const rect = node.getBoundingClientRect();
+      anchor = { id, offset: rect.top - top };
+      if (rect.bottom >= top) break;
+    }
+    return () => {
+      if (!el.isConnected || !anchor) return;
+      const target = el.querySelector<HTMLElement>(`[data-rt-msg="${CSS.escape(anchor.id)}"]`);
+      if (!target) return;
+      const delta = target.getBoundingClientRect().top - el.getBoundingClientRect().top - anchor.offset;
+      if (Math.abs(delta) >= 0.5) el.scrollTop += delta;
+    };
   }
 
   /** Jump straight to the latest message (⌘↓ shortcut). */
@@ -257,9 +296,22 @@
   .rt-follow {
     display: flex;
     justify-content: center;
-    flex: none;
+    position: absolute;
+    inset-inline: 0;
+    inset-block-end: 4px;
+    z-index: var(--z-sticky);
+    pointer-events: none;
     padding-block: 4px;
-    padding-inline: 12px;
+    padding-inline: max(12px, env(safe-area-inset-left), env(safe-area-inset-right));
+  }
+  @container (max-width: 640px) {
+    /* Reserve a row for the pill so even a full-width reply's actions stay clickable. */
+    .rt-follow {
+      position: relative;
+      flex: none;
+      inset: auto;
+      justify-content: flex-end;
+    }
   }
   .rt-pill {
     inline-size: max-content;
@@ -278,7 +330,7 @@
     white-space: nowrap;
     box-shadow: var(--glass-shadow);
     cursor: pointer;
-    z-index: var(--z-sticky);
+    pointer-events: auto;
   }
   .rt-pill:hover {
     background: var(--hover);

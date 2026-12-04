@@ -14,19 +14,23 @@
   let { threadId }: { threadId: string } = $props();
 
   const me = $derived(runtimeThreads.get(threadId));
-  const seatParent = $derived.by(() => {
-    if (childOf(me) || !councilOf(me) || !me?.parent_id) return null;
-    const p = runtimeThreads.get(me.parent_id);
-    return p && !threads.paneIds.includes(p.id) ? p : null;
+  const backParent = $derived.by(() => {
+    if (!me || childOf(me)) return null;
+    const root = me.meta?.root_session_id;
+    const flowParent = typeof root === 'string' && root && root !== me.id
+      ? root : me.meta?.source === 'thread_flow' ? me.parent_id : null;
+    const id = flowParent ?? (councilOf(me) ? me.parent_id : null);
+    if (!id || id === me.id || (!flowParent && threads.paneIds.includes(id))) return null;
+    return { id, title: runtimeThreads.get(id)?.title ?? 'Parent', label: flowParent ? 'Parent' : null };
   });
 </script>
 
 {#if childOf(me)}
   <RuntimeSubagentOf {threadId} />
-{:else if seatParent}
-  {@const id = seatParent.id}
-  <button type="button" class="tp-back" title="Back to {seatParent.title}" data-testid="threads-back-to-parent" onclick={() => threads.selectThread(id)}>
-    <Icon name="chevronLeft" size={12} /><span class="ellipsis" dir="auto">{seatParent.title}</span>
+{:else if backParent}
+  {@const id = backParent.id}
+  <button type="button" class="tp-back" title="Back to {backParent.title}" data-testid="threads-back-to-parent" onclick={() => threads.selectThread(id)}>
+    <Icon name="chevronLeft" size={12} /><span class="ellipsis" dir="auto">{backParent.label ?? backParent.title}</span>
   </button>
 {/if}
 

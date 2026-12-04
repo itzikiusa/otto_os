@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { loadSource } from './sourceHarness.ts';
+import { deferred, loadSource } from './sourceHarness.ts';
 import { componentFunctions } from './componentFunctions.ts';
 
 // Thread Flows (v0.7.7): semantic status maps, shortcut matching, the live
@@ -115,10 +115,40 @@ test('applyFlowEvent upserts entities into a NEW snapshot, ordered, without touc
   const moved = model.applyFlowEvent(added, { run_id: 'run1', kind: 'task', payload: { id: 't2', status: 'in_review' } });
   assert.equal(moved.tasks[1].status, 'in_review');
   assert.equal(moved.tasks[1].title, 'B', 'a partial row merges over the held one');
-  const q = model.applyFlowEvent(s, { run_id: 'run1', kind: 'question', payload: { id: 'q1', question: 'Which DB?', status: 'open' } });
+  const q = model.applyFlowEvent(s, { run_id: 'run1', kind: 'question', payload: { id: 'q1', question: 'Which DB?', status: 'open', options: [] } });
   assert.equal(q.questions.length, 1);
-  const f = model.applyFlowEvent(s, { run_id: 'run1', kind: 'finding', payload: { id: 'f1', status: 'verified' } });
+  const f = model.applyFlowEvent(s, { run_id: 'run1', kind: 'finding', payload: { id: 'f1', title: 'Leak', severity: 'major', status: 'verified' } });
   assert.equal(f.findings[0].status, 'verified');
+});
+
+test('applyFlowEvent: a NEW row missing what the views read unguarded asks for a refetch (null)', () => {
+  const s = snapshot();
+  const partial = (kind: string, payload: Record<string, unknown>) => model.applyFlowEvent(s, { run_id: 'run1', kind, payload });
+  assert.equal(partial('task', { id: 'tN', seq: 3, title: 'C', status: 'pending' }), null, 'a task without owned_files / required_skills / skill_checks');
+  assert.equal(partial('question', { id: 'qN', question: 'Which DB?', status: 'open' }), null, 'a question without options');
+  assert.equal(partial('finding', { id: 'fN', status: 'verified' }), null, 'a finding without severity / title');
+  assert.equal(partial('agent', { id: 'aN', label: 'Reviewer' }), null, 'an agent without status / role');
+  assert.equal(partial('task', { id: 'tN', seq: 3, title: 'C', status: 'pending', owned_files: null, required_skills: [], skill_checks: [] }), null, 'arrays must be arrays');
+  // An UPDATE to a held row may be partial: it merges.
+  assert.equal(partial('task', { id: 't2', status: 'done' })!.tasks[0].status, 'done');
+});
+
+test('applyFlowEvent: stale events never roll a run or an answered question backwards', () => {
+  const s = snapshot();
+  s.run.updated_at = '2026-12-01T00:00:10Z';
+  assert.equal(model.applyFlowEvent(s, { run_id: 'run1', kind: 'run', payload: { status: 'running', updated_at: '2026-12-01T00:00:05Z' } }), s, 'an older run header is ignored');
+  const done = model.applyFlowEvent(s, { run_id: 'run1', kind: 'run', payload: { status: 'completed', updated_at: '2026-12-01T00:00:20Z' } })!;
+  assert.equal(done.run.status, 'completed');
+  const late = model.applyFlowEvent(done, { run_id: 'run1', kind: 'run', payload: { status: 'running', title: 'Renamed' } })!;
+  assert.equal(late.run.status, 'completed', 'a finished run stays finished');
+  assert.equal(late.run.title, 'Renamed', 'its other fields still update');
+  const failed = { ...s, run: { ...s.run, status: 'failed' } };
+  assert.equal(model.applyFlowEvent(failed, { run_id: 'run1', kind: 'run', payload: { status: 'running', updated_at: '2026-12-01T00:00:30Z' } })!.run.status, 'running', 'Continue resumes a failed run');
+  const asked = model.applyFlowEvent(s, { run_id: 'run1', kind: 'question', payload: { id: 'q1', question: 'Which DB?', status: 'open', options: [] } })!;
+  const answered = model.applyFlowEvent(asked, { run_id: 'run1', kind: 'question', payload: { id: 'q1', status: 'answered_user', answer: 'Postgres' } })!;
+  assert.equal(model.applyFlowEvent(answered, { run_id: 'run1', kind: 'question', payload: { id: 'q1', status: 'open' } }), answered, 'an answered question never reopens');
+  const t = { ...s, tasks: [{ ...s.tasks[0], updated_at: '2026-12-01T00:00:10Z', status: 'done' }] };
+  assert.equal(model.applyFlowEvent(t, { run_id: 'run1', kind: 'task', payload: { id: 't2', status: 'in_progress', updated_at: '2026-12-01T00:00:01Z' } }), t, 'an older task row is ignored');
 });
 
 test('applyFlowEvent merges run / metrics / summary, ignores other runs and asks for a refetch on a bad payload', () => {
@@ -159,17 +189,24 @@ test('flowCounts, presetSummary and quickOverride', () => {
   assert.equal(model.presetIcon('nope'), 'split');
 });
 
-function makeStore(overrides: Record<string, unknown> = {}) {
+function makeStore(overrides: Record<string, unknown> = {}, rows: Record<string, { meta?: Record<string, unknown> }> = {}) {
   const handlers = new Map<string, (ev: unknown) => void>();
   const resyncs: (() => void)[] = [];
   const calls: string[] = [];
+  const synced: string[] = [];
+  const { flowRunState } = loadSource(new URL('../src/modules/threads/flows/flowRunState.svelte.ts', import.meta.url), {});
+  const sync = flowRunState.sync.bind(flowRunState);
+  flowRunState.sync = (sid: string, ref: { runId: string; status: string }, live?: boolean) => {
+    synced.push(`${sid}=${ref.runId}:${ref.status}`);
+    sync(sid, ref, live);
+  };
   const snaps = new Map<string, ReturnType<typeof snapshot>>();
   const api = {
     getFlowRun: async (id: string) => { calls.push(`get:${id}`); return snaps.get(id) ?? snapshot(id, id === 'run1' ? 'sess1' : `sess${id.slice(3)}`); },
     listFlowRuns: async (_ws: string, q: { session_id: string }) => { calls.push(`list:${q.session_id}`); return { runs: q.session_id === 'sess9' ? [snapshot('run9', 'sess9').run] : [] }; },
     startFlowRun: async (_ws: string, req: { preset_id: string }) => { calls.push(`start:${req.preset_id}`); return snapshot('run1', 'sess1'); },
     controlFlowRun: async (id: string, req: { action: string }) => { calls.push(`control:${req.action}`); const s = snapshot(id); s.run.status = 'paused'; return s; },
-    answerFlowQuestion: async (_id: string, qid: string, req: { answer: string }) => ({ id: qid, status: 'answered_user', answer: req.answer }),
+    answerFlowQuestion: async (_id: string, qid: string, req: { answer: string }) => ({ id: qid, question: 'Which DB?', options: [], status: 'answered_user', answer: req.answer }),
     listFlowPresets: async () => ({ presets: [preset('feature-implementation', '/feat')] }),
     ...overrides,
   };
@@ -180,12 +217,65 @@ function makeStore(overrides: Record<string, unknown> = {}) {
     },
     '../../../lib/loadError': { loadErrorText: (e: unknown) => String(e) },
     '../../../lib/api/thread-flows': api,
+    '../runtime/runtimeThreads.svelte': { runtimeThreads: { get: (id: string) => rows[id] ?? null } },
     './flowModel': model,
+    './flowRunState.svelte': { flowRunState },
   });
   const emit = (ev: Record<string, unknown>) => handlers.get('thread_flow_updated')!({ type: 'thread_flow_updated', workspace_id: 'ws1', ...ev });
-  return { store: mod.threadFlows, emit, resync: () => resyncs.forEach((f) => f()), calls, snaps };
+  return { store: mod.threadFlows, flowRunState, emit, resync: () => resyncs.forEach((f) => f()), calls, snaps, synced };
 }
 const tick = () => new Promise((r) => setTimeout(r, 0));
+
+test('store: a run event received during seeding wins over the in-flight list', async () => {
+  const list = deferred<{ runs: ReturnType<typeof snapshot>['run'][] }>();
+  const { store, flowRunState, emit } = makeStore({ listFlowRuns: () => list.promise });
+  // Even a repeated run event outranks the in-flight seed, including legacy
+  // events with no revision timestamp.
+  const live = { run_id: 'run1', root_session_id: 'sess1', kind: 'run', payload: { status: 'waiting_input' } };
+  store.onEvent(live);
+  const seeding = store.seedActiveRuns('ws1');
+  emit(live);
+  list.resolve({ runs: [snapshot().run] });
+  await seeding;
+  assert.equal(flowRunState.forSession('sess1').status, 'waiting_input');
+});
+
+test('store: a late run status cannot move the sidebar mirror backward', async () => {
+  const { store, flowRunState, emit } = makeStore();
+  await store.seedActiveRuns('ws1');
+  const run = { run_id: 'run1', root_session_id: 'sess1', kind: 'run' };
+  emit({ ...run, payload: { status: 'waiting_input', updated_at: '2026-12-01T00:00:00.150Z' } });
+  emit({ ...run, payload: { status: 'running', updated_at: '2026-12-01T00:00:00Z' } });
+  assert.equal(flowRunState.forSession('sess1').status, 'waiting_input');
+});
+
+test('store: the newest run owns a thread status even when the older run updates later', async () => {
+  const { store, flowRunState, emit } = makeStore();
+  await store.seedActiveRuns('ws1');
+  const older = { status: 'completed', created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:03:00Z' };
+  const newer = { status: 'running', created_at: '2026-12-01T00:01:00Z', updated_at: '2026-12-01T00:02:00Z' };
+  const event = { root_session_id: 'sess1', kind: 'run' };
+  emit({ ...event, run_id: 'old', payload: older });
+  emit({ ...event, run_id: 'new', payload: newer });
+  emit({ ...event, run_id: 'old', payload: older });
+  assert.equal(flowRunState.forSession('sess1').runId, 'new');
+});
+
+test('store: multiple unpatchable events during a load trigger one follow-up', async () => {
+  const pending = deferred<ReturnType<typeof snapshot>>();
+  const fresh = snapshot();
+  fresh.tasks[0].status = 'done';
+  let reads = 0;
+  const { store, emit } = makeStore({ getFlowRun: () => ++reads === 1 ? pending.promise : Promise.resolve(fresh) });
+  const first = store.loadRun('run1');
+  emit({ run_id: 'run1', kind: 'task', payload: { id: 't2', _clipped: true } });
+  emit({ run_id: 'run1', kind: 'task', payload: { id: 'new', status: 'pending' } });
+  pending.resolve(snapshot());
+  await first;
+  await tick();
+  assert.equal(reads, 2);
+  assert.equal(store.snapshotFor('sess1').tasks[0].status, 'done');
+});
 
 test('store: a started flow is held and every WS event patches it live with zero refetches', async () => {
   const { store, emit, calls } = makeStore();
@@ -194,7 +284,7 @@ test('store: a started flow is held and every WS event patches it live with zero
   const before = store.snapshots;
   emit({ run_id: 'run1', root_session_id: 'sess1', kind: 'task', payload: { id: 't2', status: 'in_progress' } });
   emit({ run_id: 'run1', root_session_id: 'sess1', kind: 'question', payload: { id: 'q1', question: 'Which DB?', status: 'open', options: [] } });
-  emit({ run_id: 'run1', root_session_id: 'sess1', kind: 'finding', payload: { id: 'f1', title: 'Leak', status: 'unverified' } });
+  emit({ run_id: 'run1', root_session_id: 'sess1', kind: 'finding', payload: { id: 'f1', title: 'Leak', severity: 'major', status: 'unverified' } });
   emit({ run_id: 'run1', root_session_id: 'sess1', kind: 'metrics', payload: { tokens_saved_estimate: 900 } });
   const s = store.snapshotFor('sess1');
   assert.equal(s.tasks[0].status, 'in_progress');
@@ -214,7 +304,7 @@ test('store: an unappliable event and a socket resync refetch the snapshot', asy
   calls.length = 0;
   resync();
   await tick();
-  assert.deepEqual(calls, ['get:run1'], 'resync refetches every held run');
+  assert.deepEqual([...calls].sort(), ['get:run1', 'list:sess1'], 'resync refetches every held run and re-checks the watched thread for a newer run');
 });
 
 test('store: a thread finds its latest run once, and events for an unseen run of a watched thread load it', async () => {
@@ -294,7 +384,7 @@ test('/review disambiguation in the composer: a flow token is sent as typed, and
   const runs: string[] = [];
   const parsed: string[] = [];
   const c = componentFunctions(new URL('../src/modules/threads/RuntimeStartComposer.svelte', import.meta.url), ['launch', 'acceptStageCmd'], {
-    busy: false, cmdDismissed: false, prompt: '/review the auth module', flowSlash, isFlowCommand: startComposer.isFlowCommand, files: { list: [] }, stageContext: [], councilOn: false, councilReady: false, composerEl: null,
+    busy: false, cmdDismissed: false, prompt: '/review the auth module', flowSlash, flowActive: false, isFlowCommand: startComposer.isFlowCommand, files: { list: [] }, stageContext: [], councilOn: false, councilReady: false, composerEl: null,
     parseInteractiveSlashInput: (raw: string) => { parsed.push(raw); return { kind: 'send-prompt', prompt: 'Inspect git status…' }; },
     isImmediateSlashCommand: (name: string) => name === 'review',
     assembleComposerMessage: (s: string) => s,
@@ -317,8 +407,8 @@ test('/review disambiguation in the composer: a flow token is sent as typed, and
 });
 
 function stage(flowBar: unknown, calls: string[]) {
-  return componentFunctions(new URL('../src/modules/threads/NewThreadStage.svelte', import.meta.url), ['launch'], {
-    targetWs: 'ws-A', scratchActive: false, stageDraftKey: 'k', cwd: '/repo', homePath: '/Users/me',
+  return componentFunctions(new URL('../src/modules/threads/NewThreadStage.svelte', import.meta.url), ['launch', 'started'], {
+    targetWs: 'ws-A', scratchActive: false, stageDraftKey: 'k', cwd: '/repo', homePath: '/Users/me', composer: null,
     newWt: { repo: { id: 'r' }, base: 'main', branch: null }, flowBar, cwdError: '', openInBeside: false,
     auth: { meta: null }, ws: { currentId: 'ws-A' }, api: { get: async () => ({}) },
     makeWorktree: async () => { calls.push('worktree'); return '/repo-wt'; },
@@ -355,7 +445,7 @@ test('store: events that land while a run is being fetched are replayed onto the
   await store.ensureForSession('ws1', 'sess1');
   const loading = store.loadRun('run1');
   emit({ run_id: 'run1', root_session_id: 'sess1', kind: 'task', payload: { id: 't2', status: 'done' } });
-  emit({ run_id: 'run1', root_session_id: 'sess1', kind: 'question', payload: { id: 'q1', status: 'open' } });
+  emit({ run_id: 'run1', root_session_id: 'sess1', kind: 'question', payload: { id: 'q1', question: 'Which DB?', status: 'open', options: [] } });
   release();
   await loading;
   const s = store.snapshotFor('sess1');
@@ -383,8 +473,8 @@ test('store + monitorAlerts: live tab alerts and thread isolation', async () => 
   assert.equal(store.snapshotFor('A').run.id, 'run-A');
   assert.equal(store.snapshotFor('B').run.id, 'run-B');
   store.markFindingsSeen('run-A', 0);
-  emit({ run_id: 'run-B', root_session_id: 'B', kind: 'question', payload: { id: 'qb', status: 'open' } });
-  emit({ run_id: 'run-A', root_session_id: 'A', kind: 'finding', payload: { id: 'fa', status: 'unverified' } });
+  emit({ run_id: 'run-B', root_session_id: 'B', kind: 'question', payload: { id: 'qb', question: 'Which DB?', status: 'open', options: [] } });
+  emit({ run_id: 'run-A', root_session_id: 'A', kind: 'finding', payload: { id: 'fa', title: 'Leak', severity: 'minor', status: 'unverified' } });
   const a = model.monitorAlerts(store.snapshotFor('A'), store.seenFindings['run-A']);
   const b = model.monitorAlerts(store.snapshotFor('B'), store.seenFindings['run-B']);
   assert.deepEqual(plainOf(a), { questions: 0, newFindings: 1, ended: false }, "B's question never shows on A");
@@ -434,4 +524,318 @@ test('store: a built-in override is saved and reset in the open workspace; a cus
     ['del', 'feature-implementation', 'ws1'],
     ['del', 'custom-1', null],
   ]);
+});
+
+// ── Round 1 audit fixes (Fixer C) ────────────────────────────────────────
+
+const settle = async () => { for (let i = 0; i < 8; i++) await tick(); };
+
+function bar(state: Record<string, unknown> = {}) {
+  const p = preset('feature-implementation', '/feat');
+  const opened: string[] = [];
+  const c = componentFunctions(new URL('../src/modules/threads/flows/FlowPresetBar.svelte', import.meta.url), ['prepare', 'check', 'pick'], {
+    selected: p, selectedId: p.id, busy: false, viaShortcut: false, quick: model.quickFrom(p.config), quickBase: p.config,
+    draftKey: 'threads-stage:ws1:/repo', workspaceId: 'ws1', mounted: true,
+    stripShortcut: model.stripShortcut, splitList: model.splitList, quickOverride: model.quickOverride, quickFrom: model.quickFrom,
+    toasts: { info() {}, success() {} }, toastError() {},
+    threadFlows: { start: async () => snapshot('run1', 'sess1') },
+    runtimeThreads: { loadOne: async () => ({}) },
+    viewport: { isPhone: false, isShort: false },
+    threads: { newDraftMode: true, stageCwd: '/repo', selectThread: (id: string) => opened.push(id), setInspectorTab() {} },
+    ...state,
+  });
+  return { c, opened };
+}
+
+test('flow launch: the launch\'s OWN new worktree (which moves the stage onto it) still opens the flow thread', async () => {
+  const { c, opened } = bar();
+  const run = c.prepare('/feat add SSO', 'ws1');
+  // NewThreadStage.makeWorktree → pickWorktree: the stage now sits on the worktree.
+  c.draftKey = 'threads-stage:ws1:/repo-wt';
+  assert.equal(await run('/repo-wt'), true);
+  await tick();
+  assert.deepEqual(opened, ['sess1'], 'not stuck on the composer');
+});
+
+test('flow launch: a folder / workspace change the person makes while the flow starts cancels the jump', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const { c, opened } = bar({ threadFlows: { start: async () => { await gate; return snapshot('run1', 'sess1'); } } });
+  const p = c.prepare('/feat add SSO', 'ws1')('/repo');
+  c.draftKey = 'threads-stage:ws1:/elsewhere';
+  release();
+  assert.equal(await p, true);
+  await tick();
+  assert.deepEqual(opened, [], 'they moved on: no yank back');
+  const other = bar({ threadFlows: { start: async () => { await gate; return snapshot('run1', 'sess1'); } } });
+  const q = other.c.prepare('/feat add SSO', 'ws1')('/repo');
+  other.c.workspaceId = 'ws2';
+  await q;
+  await tick();
+  assert.deepEqual(other.opened, []);
+});
+
+test('flow launch: Launch with no task says so (no worktree, no start)', () => {
+  const said: string[] = [];
+  const { c } = bar({ toasts: { info: (t: string) => said.push(t), success() {} } });
+  assert.equal(c.prepare('/feat', 'ws1'), null);
+  assert.equal(c.check('  '), false);
+  assert.deepEqual(said, ['Describe the work first', 'Describe the work first']);
+});
+
+test('store: resync re-checks a watched thread and moves to its NEW run (phone reconnect)', async () => {
+  let latest = 'run1';
+  const { store, resync } = makeStore({
+    listFlowRuns: async () => ({ runs: [{ ...snapshot(latest, 'sess1').run }] }),
+    getFlowRun: async (id: string) => {
+      const s = snapshot(id, 'sess1');
+      s.run.created_at = id === 'run2' ? '2026-12-02T00:00:00Z' : '2026-12-01T00:00:00Z';
+      return s;
+    },
+  });
+  await store.ensureForSession('ws1', 'sess1');
+  assert.equal(store.snapshotFor('sess1').run.id, 'run1');
+  latest = 'run2'; // started while the socket was down: no event ever arrived
+  resync();
+  await settle();
+  assert.equal(store.snapshotFor('sess1').run.id, 'run2', 'not stuck on the old run');
+});
+
+test('store: a flow WORKER thread resolves its run from meta (no "No flow in this thread")', async () => {
+  const { store, calls } = makeStore({}, {
+    worker1: { meta: { run_id: 'run9', root_session_id: 'sess9', flow_root: false } },
+    sess9: { meta: { run_id: 'run9', flow_root: true } },
+  });
+  await store.ensureForSession('ws1', 'worker1');
+  assert.equal(store.snapshotFor('worker1')?.run.id, 'run9');
+  assert.ok(!calls.includes('list:worker1'), 'loaded straight from meta.run_id');
+  assert.equal(store.snapshotFor('sess9')?.run.id, 'run9', 'its root maps to the same run');
+  await store.ensureForSession('ws1', 'sess9');
+  assert.ok(calls.includes('list:sess9'), 'a ROOT still looks up its latest run (a newer one may exist)');
+});
+
+test('store: the watched thread is registered before the lookup resolves (a run event meanwhile loads it)', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const { store, emit, calls } = makeStore({ listFlowRuns: async () => { await gate; return { runs: [] }; } });
+  const lookup = store.ensureForSession('ws1', 'sess7');
+  emit({ run_id: 'run7', root_session_id: 'sess7', kind: 'run', payload: { status: 'running' } });
+  release();
+  await lookup;
+  await settle();
+  assert.ok(calls.includes('get:run7'));
+  assert.equal(store.snapshotFor('sess7')?.run.id, 'run7');
+});
+
+test('store: a partial insert over the socket refetches; a failed refetch is reported per run; Retry clears it', async () => {
+  let fail = false;
+  const { store, emit, calls } = makeStore({ getFlowRun: async (id: string) => { calls.push(`get:${id}`); if (fail) throw new Error('503'); return snapshot(id); } });
+  await store.start('ws1', { preset_id: 'feature-implementation', prompt: 'Add X', cwd: '/r' });
+  fail = true;
+  emit({ run_id: 'run1', root_session_id: 'sess1', kind: 'question', payload: { id: 'qX', status: 'open' } });
+  await settle();
+  assert.ok(calls.includes('get:run1'), 'no options: refetch instead of a crashing row');
+  assert.equal(store.errorFor('run1'), 'Error: 503');
+  assert.equal(store.snapshotFor('sess1').run.id, 'run1', 'the last good snapshot stays');
+  fail = false;
+  await store.loadRun('run1');
+  assert.equal(store.errorFor('run1'), null);
+});
+
+test('store: a failed preset load retries on resync; another workspace never shows the last one\'s presets', async () => {
+  let n = 0;
+  const { store, resync } = makeStore({ listFlowPresets: async (wid: string) => { n++; if (n === 2) throw new Error('500'); return { presets: [preset(`p-${wid}`, '/feat')] }; } });
+  await store.loadPresets('ws1');
+  assert.equal(store.presets[0].id, 'p-ws1');
+  await store.loadPresets('ws2');
+  assert.equal(store.presetsError, 'Error: 500');
+  assert.equal(store.presets.length, 0, 'ws1\'s presets (and shortcuts) are not offered in ws2');
+  resync();
+  await settle();
+  assert.equal(store.presetsError, null);
+  assert.equal(store.presets[0].id, 'p-ws2');
+});
+
+test('store: the Flow Monitor tab and half-typed answers are kept per run', () => {
+  const { store } = makeStore();
+  assert.equal(store.tabFor('run-A'), 'tasks');
+  store.setTab('run-A', 'review');
+  assert.equal(store.tabFor('run-A'), 'review');
+  assert.equal(store.tabFor('run-B'), 'tasks', 'another thread\'s flow opens on its own tab');
+  store.setAnswerDraft('run-A', 'q1', 'Postg');
+  assert.equal(store.answerDraft('run-A', 'q1'), 'Postg');
+  assert.equal(store.answerDraft('run-B', 'q1'), '', 'keyed by run AND question');
+  store.setAnswerDraft('run-A', 'q1', '');
+  assert.deepEqual(plainOf(store.answerDrafts), {});
+});
+
+test('quick launch: saving the picked preset updates the fields the person left alone, keeps the ones they changed', () => {
+  const prev = config();
+  const next = config({ max_parallel_agents: 6, max_worktrees: 2, review_fix_iterations: 4, skills: ['golang-testing'] });
+  const q = { ...model.quickFrom(prev), max_worktrees: 5, links: 'https://x' };
+  assert.deepEqual(plainOf(model.resyncQuick(q, prev, next)), {
+    skills: 'golang-testing', links: 'https://x', max_parallel_agents: 6, max_worktrees: 5, review_fix_iterations: 4, delegate_questions_to_ai: false,
+  });
+  assert.deepEqual(plainOf(model.quickFrom(next)), { skills: 'golang-testing', links: '', max_parallel_agents: 6, max_worktrees: 2, review_fix_iterations: 4, delegate_questions_to_ai: false });
+});
+
+test('preset editor: Token cap blank or 0 is No cap (null), never clamped to 1000', () => {
+  assert.equal(model.tokenCap(''), null);
+  assert.equal(model.tokenCap('0'), null);
+  assert.equal(model.tokenCap('-5'), null);
+  assert.equal(model.tokenCap('500'), 1000);
+  assert.equal(model.tokenCap('250000'), 250000);
+  const draft = { config: config({ max_total_tokens: 50000 }) };
+  const ed = componentFunctions(new URL('../src/modules/threads/flows/FlowPresetEditor.svelte', import.meta.url), ['cap', 'num'], { draft, tokenCap: model.tokenCap, clampInt: model.clampInt });
+  const box = (v: string, type = 'input') => ({ type, currentTarget: { value: v } });
+  ed.cap(box('0'));
+  assert.equal(draft.config.max_total_tokens, null, 'typing 0 means no cap at once (Save lights up)');
+  const b = box('0', 'blur');
+  ed.cap(b);
+  assert.equal(b.currentTarget.value, '', 'the box shows "No cap"');
+  ed.num(box('9'), 'max_ram_percent', 50, 99);
+  assert.equal(draft.config.max_ram_percent, 92, 'an out-of-range keystroke (on the way to 95) leaves the draft');
+  ed.num(box('95'), 'max_ram_percent', 50, 99);
+  assert.equal(draft.config.max_ram_percent, 95, 'an in-range keystroke edits the draft at once');
+  const r = box('5', 'blur');
+  ed.num(r, 'max_ram_percent', 50, 99);
+  assert.equal(draft.config.max_ram_percent, 50);
+  assert.equal(r.currentTarget.value, '50', 'leaving the box shows the clamped value');
+  ed.num(box('15'), 'default_step_budget_secs', 0, 10080, 60);
+  assert.equal(draft.config.default_step_budget_secs, 900, 'minutes in the box, seconds in the preset');
+});
+
+test('composer with a flow picked: empty Launch says so, attachments are kept and block it, Ask several never blocks it', async () => {
+  const said: string[] = [];
+  const runs: string[] = [];
+  const c = componentFunctions(new URL('../src/modules/threads/RuntimeStartComposer.svelte', import.meta.url), ['launch'], {
+    busy: false, cmdDismissed: false, prompt: '', flowSlash: [], flowActive: true, isFlowCommand: startComposer.isFlowCommand,
+    files: { list: [] }, stageContext: [], councilOn: true, councilReady: false, composerEl: { focus() {} }, ownError: '',
+    parseInteractiveSlashInput: () => null, assembleComposerMessage: (s: string) => s,
+    run: async (o: { message: string }) => { runs.push(o.message); return true; },
+    toasts: { info: (t: string) => said.push(t) },
+  });
+  await c.launch(true);
+  assert.deepEqual(said, ['Describe the work first']);
+  c.prompt = 'add SSO';
+  c.files = { list: [{ name: 'shot.png' }] };
+  await c.launch(true);
+  assert.equal(said[1], 'A flow takes text only');
+  assert.equal(c.files.list.length, 1, 'the attachment is kept, never silently dropped');
+  assert.deepEqual(runs, []);
+  c.files = { list: [] };
+  await c.launch(true);
+  assert.deepEqual(runs, ['add SSO'], 'Ask several (not ready) does not block a flow');
+  assert.equal(c.ownError, '');
+});
+
+test('new-thread stage: Back to thread restores the retained thread (and its route), not the bare list', () => {
+  const focused: string[] = [];
+  const threadsMock = { focusedSessionId: 'thr-1', paneIds: ['thr-1'], newDraftMode: true, focusPane: (id: string) => focused.push(id) };
+  const st = componentFunctions(new URL('../src/modules/threads/NewThreadStage.svelte', import.meta.url), ['backToThread', 'escape'], { threads: threadsMock });
+  assert.equal(st.escape(), true);
+  assert.deepEqual(focused, ['thr-1'], 'focusPane syncs #/threads/thr-1');
+  threadsMock.focusedSessionId = null as unknown as string;
+  st.backToThread();
+  assert.equal(threadsMock.newDraftMode, false, 'no retained thread: just leave the draft');
+  threadsMock.paneIds = [];
+  assert.equal(st.escape(), false);
+});
+
+
+// ── Round 2 audit fixes (Fixer C) ────────────────────────────────────────
+
+test('older(): timestamps compare as instants — a sub-second event after an exact-second one is NOT dropped', () => {
+  assert.equal(model.older('2026-12-01T00:00:00.150Z', '2026-12-01T00:00:00Z'), false, 'as text ".150Z" < "Z", but it is 150 ms newer');
+  assert.equal(model.older('2026-12-01T00:00:00Z', '2026-12-01T00:00:00.150Z'), true);
+  assert.equal(model.older('2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'), false, 'equal is not older');
+  assert.equal(model.older('t', '2026-12-01T00:00:00Z'), false, 'unparsable never counts as older');
+  assert.equal(model.older(undefined, '2026-12-01T00:00:00Z'), false);
+  const s = snapshot();
+  s.run.updated_at = '2026-12-01T00:00:00Z';
+  s.tasks[0].updated_at = '2026-12-01T00:00:00Z';
+  const t = model.applyFlowEvent(s, { run_id: 'run1', kind: 'task', payload: { id: 't2', status: 'in_progress', updated_at: '2026-12-01T00:00:00.150Z' } })!;
+  assert.equal(t.tasks[0].status, 'in_progress', 'the newer task row applies');
+  const r = model.applyFlowEvent(s, { run_id: 'run1', kind: 'run', payload: { status: 'paused', updated_at: '2026-12-01T00:00:00.150Z' } })!;
+  assert.equal(r.run.status, 'paused', 'the newer run header applies');
+});
+
+test('_clipped payloads are never patched in: applyFlowEvent asks for a refetch and the store refetches', async () => {
+  const s = snapshot();
+  assert.equal(model.applyFlowEvent(s, { run_id: 'run1', kind: 'task', payload: { id: 't2', status: 'done', _clipped: true } }), null);
+  assert.equal(model.applyFlowEvent(s, { run_id: 'run1', kind: 'run', payload: { status: 'running', _clipped: true } }), null);
+  assert.equal(model.applyFlowEvent(s, { run_id: 'other', kind: 'run', payload: { _clipped: true } }), s, 'another run is still ignored');
+  const { store, emit, calls } = makeStore();
+  await store.start('ws1', { preset_id: 'feature-implementation', prompt: 'Add X', cwd: '/r' });
+  emit({ run_id: 'run1', root_session_id: 'sess1', kind: 'summary', payload: { summary_markdown: '# cut…', _clipped: true } });
+  await settle();
+  assert.ok(calls.includes('get:run1'), 'the full snapshot is fetched instead');
+  assert.equal(store.snapshotFor('sess1').run.summary_markdown, null, 'the clipped text never landed');
+});
+
+test('quickOverride: a preset skill removed in the strip goes as config_override.skills (the request adds none)', () => {
+  const base = config({ skills: ['golang-testing', 'svelte-component'] });
+  const knobs = { max_parallel_agents: 3, max_worktrees: 3, review_fix_iterations: 2, delegate_questions_to_ai: false };
+  assert.equal(model.quickOverride(base, { ...knobs, skills: 'golang-testing, svelte-component' }), undefined, 'unchanged skills: no override');
+  assert.deepEqual(plainOf(model.quickOverride(base, { ...knobs, skills: 'golang-testing' })), { skills: ['golang-testing'] });
+  assert.deepEqual(plainOf(model.quickOverride(base, { ...knobs, skills: '' })), { skills: [] }, 'all removed');
+  assert.deepEqual(plainOf(model.quickOverride(base, { ...knobs, skills: 'golang-testing, svelte-component, otto-canvas' })), { skills: ['golang-testing', 'svelte-component', 'otto-canvas'] });
+  const reqs: Record<string, unknown>[] = [];
+  const p = preset('feature-implementation', '/feat', { config: base });
+  const { c } = bar({
+    selected: p, selectedId: p.id, quick: { ...model.quickFrom(base), skills: 'golang-testing' }, quickBase: base,
+    threadFlows: { start: async (_w: string, req: Record<string, unknown>) => { reqs.push(plainOf(req)); return snapshot('run1', 'sess1'); } },
+  });
+  return c.prepare('/feat add SSO', 'ws1')('/repo').then((ok: boolean) => {
+    assert.equal(ok, true);
+    assert.deepEqual(reqs[0].config_override, { skills: ['golang-testing'] });
+    assert.equal(reqs[0].skills, undefined, 'no request skills: the server would ADD them back to the preset\'s');
+  });
+});
+
+test('new worktree + failed flow start: the prompt comes back to the box; a good start clears the seed and remembers the project', async () => {
+  const calls: string[] = [];
+  let box = '/feat add SSO';
+  const composer = { draftText: () => box, setDraft: (t: string) => { box = t; } };
+  let ok = false;
+  const flowBar = { active: () => true, check: () => true, launch: async () => ok };
+  const s = stage(flowBar, calls);
+  s.composer = composer;
+  // makeWorktree moves the stage onto the worktree: its draft is empty.
+  const cleared: string[] = [];
+  s.saveTransientComposerDraft = (key: string, text: string) => { if (!text) cleared.push(key); };
+  s.makeWorktree = async () => { box = ''; s.stageDraftKey = 'worktree-draft'; return '/repo-wt'; };
+  assert.equal(await s.launch({ ...REQ, message: '/feat add SSO', titleSeed: '/feat add SSO' }), false);
+  assert.equal(box, '/feat add SSO', 'never vanishes');
+  assert.deepEqual(cleared, ['k'], 'the draft moves to the worktree');
+  const remembered: string[] = [];
+  s.threads = { draftCwd: '/seed', draftWorkspaceId: 'ws-A', rememberProject: (d: string) => remembered.push(d) };
+  s.threadsChrome = { rememberProject: (w: string, d: string) => remembered.push(`${w}:${d}`) };
+  ok = true;
+  assert.equal(await s.launch({ ...REQ, message: '/feat add SSO', titleSeed: '/feat add SSO' }), true);
+  assert.equal(s.threads.draftCwd, null);
+  assert.equal(s.threads.draftWorkspaceId, null);
+  assert.deepEqual(remembered, ['/repo-wt', 'ws-A:/repo-wt'], 'like a plain thread start');
+});
+
+test('store: a run event of an unheld run still updates its thread\'s flow status; seedActiveRuns lists once per workspace', async () => {
+  const lists: string[] = [];
+  const { store, emit, synced, resync } = makeStore({
+    listFlowRuns: async (ws: string, q: { limit?: number; session_id?: string }) => {
+      lists.push(`${ws}:${q.session_id ?? ''}:${q.limit}`);
+      const older = { ...snapshot('runOld', 'sessA').run, status: 'completed' };
+      return { runs: [{ ...snapshot('runA', 'sessA').run, status: 'running' }, older, { ...snapshot('runB', null).run }] };
+    },
+  });
+  await store.seedActiveRuns('ws1');
+  await store.seedActiveRuns('ws1');
+  assert.deepEqual(lists, ['ws1::20'], 'one lean list per workspace');
+  assert.deepEqual(synced, ['sessA=runA:running'], 'a thread\'s newest run wins; runs with no thread are skipped');
+  synced.length = 0;
+  emit({ run_id: 'runZ', root_session_id: 'sessZ', kind: 'run', payload: { status: 'waiting_input' } });
+  emit({ run_id: 'runZ', root_session_id: 'sessZ', kind: 'task', payload: { id: 'x', status: 'done' } });
+  assert.deepEqual(synced, ['sessZ=runZ:waiting_input'], 'an unwatched thread\'s row learns the live status; other kinds carry none');
+  resync();
+  await settle();
+  assert.deepEqual(lists, ['ws1::20', 'ws1::20'], 'a reconnect re-seeds');
 });

@@ -97,17 +97,22 @@
     ontargetclick?: (anchor: HTMLElement) => void;
     /** Flow preset shortcuts: first in the `/` popup (shadowing same-name built-ins), sent as typed. */
     flowSlash?: readonly ComposerSlashCommand[];
+    /** A flow preset is picked: send launches it — a text prompt only, the
+     *  preset picks every role's agent, and Ask several doesn't apply. */
+    flowActive?: boolean;
   }
   let {
     cwd, pickerStart = '', draftKey, compact = false, hideCalmAccess = false, runtimeOnly = false, allowCouncil = true, defaultProvider, rememberScope,
     accessMode = null, onaccess, placeholder, inputLabel = 'Opening prompt for new thread', error = '', onlaunch, onescape, below, prefill = null, onprefilled, onpromptchange,
-    targetLabel = '', targetTitle = '', ontargetclick, flowSlash = [],
+    targetLabel = '', targetTitle = '', ontargetclick, flowSlash = [], flowActive = false,
   }: Props = $props();
 
   const ready = (p: string): boolean => providerReadiness(p).available;
   const harnesses = $derived(startHarnesses(orderThreadHarnesses(agentProviders()), runtimeOnly, (p) => isRuntimeProvider(p, auth.meta), ready));
   const councilOn = $derived(allowCouncil && council.on);
   const councilReady = $derived(allowCouncil && council.ready);
+  /** Send asks several agents (never while a flow takes the send). */
+  const asking = $derived(councilReady && !flowActive);
 
   let provider = $state('');
   let selectedModel = $state<string | null>(null);
@@ -352,9 +357,15 @@
     const rawTrimmed = rawPrompt.trim();
     if (withPrompt && !rawTrimmed && files.list.length === 0 && stageContext.length === 0) {
       composerEl?.focus();
+      if (flowActive) toasts.info('Describe the work first', 'Type what the flow should do, then launch.');
       return;
     }
-    if (withPrompt && councilOn && !councilReady) {
+    if (withPrompt && flowActive && files.list.length > 0) {
+      // Kept attached (never dropped): the person removes them or clears the preset.
+      toasts.info('A flow takes text only', 'Remove the attached files to launch the flow, or clear the preset to send them to one agent.');
+      return;
+    }
+    if (withPrompt && councilOn && !councilReady && !flowActive) {
       ownError = 'Pick at least two agents to ask, or turn Ask several off.';
       return;
     }
@@ -553,16 +564,17 @@
       {/if}
     {/if}
     <span class="nt-spacer"></span>
-    {#if allowCouncil}
+    {#if allowCouncil && !flowActive}
       <CouncilStagePicker part="toggle" {provider} model={selectedModel} effort={selectedEffort} disabled={busy} />
     {/if}
     <button
       bind:this={agentEl}
       type="button"
       class="nt-agent"
+      class:nt-flow-off={flowActive}
       aria-haspopup="menu"
-      aria-label="Agent: {harnessLabel(provider)}, {agentLabel}"
-      title="Harness, model and effort (/model · /effort)"
+      aria-label="Agent: {harnessLabel(provider)}, {agentLabel}{flowActive ? ' (not used by the flow)' : ''}"
+      title={flowActive ? 'The flow preset picks each role’s agent and model (Options › Edit preset); this agent isn’t used' : 'Harness, model and effort (/model · /effort)'}
       data-testid="picker-agent"
       onpointerenter={() => ModelPicker.prefetch()}
       disabled={busy}
@@ -584,16 +596,16 @@
     <button
       type="button"
       class="nt-send"
-      class:ask={councilReady}
-      aria-label={busy ? 'Starting thread' : councilReady ? `Ask ${council.seats.length} agents` : 'Start thread'}
-      title={councilReady ? 'Ask every agent (↵) — ⌘↵ starts them in the background' : 'Start thread (↵) — ⌘↵ with no text opens an empty one'}
+      class:ask={asking}
+      aria-label={busy ? 'Starting thread' : flowActive ? 'Launch flow' : asking ? `Ask ${council.seats.length} agents` : 'Start thread'}
+      title={flowActive ? 'Launch the flow (↵)' : asking ? 'Ask every agent (↵) — ⌘↵ starts them in the background' : 'Start thread (↵) — ⌘↵ with no text opens an empty one'}
       data-testid="new-thread-send-btn"
       disabled={busy || (!prompt.trim() && stageContext.length === 0 && files.list.length === 0)}
       onclick={() => void launch(true)}
     >
       {#if busy}
         <span class="spinner" aria-hidden="true"></span>
-      {:else if councilReady}
+      {:else if asking}
         Ask {council.seats.length}
       {:else}
         <Icon name="arrowUp" size={16} />
@@ -716,6 +728,11 @@
   }
   .nt-agent:hover:not(:disabled) {
     background: var(--hover);
+  }
+  /* A picked flow preset chooses its own agents: this one reads as set aside. */
+  .nt-agent.nt-flow-off {
+    color: var(--text-dim);
+    text-decoration: line-through;
   }
   .nt-access {
     display: inline-flex;

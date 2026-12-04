@@ -7,7 +7,7 @@
   // sheet (a phone, a tablet): there the card folds to one line and the key
   // badges and Widen go. Every surface is its own lazy chunk, prefetched on
   // hover, so the panel itself stays light.
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { runtimeDrafts } from '../../lib/stores/runtimeDrafts.svelte';
   import { addComposerContext, type ComposerContext } from './runtime/composerContext';
   import Icon from '../../lib/components/Icon.svelte';
@@ -37,6 +37,7 @@
   const ConnectionsView = lazyComponent(() => import('./ThreadConnectionsTab.svelte'));
   const ThreadAgentsTasksView = lazyComponent(() => import('./runtime/ThreadAgentsTasks.svelte'));
   const RuntimeSubagentPaneView = lazyComponent(() => import('./runtime/RuntimeSubagentPane.svelte'));
+  const RuntimeSubagentTaskPaneView = lazyComponent(() => import('./runtime/RuntimeSubagentTaskPane.svelte'));
   const FlowMonitorView = lazyComponent(() => import('./flows/ThreadFlowMonitor.svelte'));
   // The Browser opens HERE, as an inspector tab — never the shell's Side
   // panel, which Threads hides (it would be a second right column).
@@ -61,6 +62,14 @@
   const canSide = $derived(!!focusedSession && !isPlainShellSession(focusedSession));
 
   const contextThreadId = $derived(focusedSession && isRuntimeThread(focusedSession) ? focusedSession.id : null);
+
+  $effect(() => {
+    const task = threadsChrome.subagentTask;
+    if (task && task.sessionId !== contextThreadId) untrack(() => {
+      threadsChrome.subagentTask = null;
+      if (!threadsChrome.subagentId) closeSurface('subagent');
+    });
+  });
 
   function addContext(context: ComposerContext, ownerId: string): void {
     if (contextThreadId !== ownerId || threads.focusedSessionId !== ownerId) return;
@@ -119,7 +128,7 @@
   const tabs = $derived(
     open.map((id) => ({
       id,
-      label: id === 'subagent' ? (runtimeThreads.get(threadsChrome.subagentId)?.title ?? 'Subagent') : SURFACE_LABEL[id],
+      label: id === 'subagent' ? (threadsChrome.subagentTask?.title ?? runtimeThreads.get(threadsChrome.subagentId)?.title ?? 'Subagent') : SURFACE_LABEL[id],
       count: tabCount(id),
       testid: `threads-tab-${id}`,
     })),
@@ -154,13 +163,14 @@
   }
 
   function closeOtherSurfaces(keep: ThreadsInspectorTab): void {
-    if (keep !== 'subagent') threadsChrome.subagentId = null;
+    if (keep !== 'subagent') { threadsChrome.subagentId = null; threadsChrome.subagentTask = null; }
     threadsChrome.closeOtherSurfaces(keep);
     threads.setInspectorTab(keep);
   }
 
   function closeAllSurfaces(): void {
     threadsChrome.subagentId = null;
+    threadsChrome.subagentTask = null;
     threadsChrome.closeAllSurfaces();
   }
 
@@ -186,7 +196,7 @@
   function closeSurface(id: ThreadsInspectorTab): void {
     const wasActive = active === id;
     const next = threadsChrome.closeSurface(id);
-    if (id === 'subagent') threadsChrome.subagentId = null;
+    if (id === 'subagent') { threadsChrome.subagentId = null; threadsChrome.subagentTask = null; }
     if (wasActive && next) threads.setInspectorTab(next);
     void tick().then(() => {
       const focusId = wasActive ? next : active;
@@ -213,7 +223,7 @@
       title: s.disabled ?? undefined,
       action: () => launch(s),
     }));
-    ctxMenu.show(e, items);
+    ctxMenu.showAt(e.currentTarget as HTMLElement, items);
   }
 
   // Single-key surface shortcuts only while the empty launcher is shown
@@ -308,10 +318,14 @@
   <!-- Thread details head the panel (they float beside the conversation
        only while this panel is closed). -->
   <!-- On a phone a subagent's tab is a full-height sheet: the card gives way. -->
-  {#if contextCwd && !(threads.inspectorCompact && active === 'subagent')}
-    <div class="ti-card"><ThreadDetailsCard cwd={contextCwd} threadId={focusedSession?.id ?? null} summary={active !== null} /></div>
+  {#if !(threads.inspectorCompact && active === 'subagent') && (contextCwd || contextThreadId)}
+    <div class="ti-overview">
+      {#if contextCwd}
+        <div class="ti-card"><ThreadDetailsCard cwd={contextCwd} threadId={focusedSession?.id ?? null} summary={active !== null} /></div>
+      {/if}
+      {#if contextThreadId}<LazyMount lazy={ThreadAgentsTasksView} what="background tasks" variant="compact" quiet props={{ sessionId: contextThreadId }} />{/if}
+    </div>
   {/if}
-  {#if contextThreadId}<LazyMount lazy={ThreadAgentsTasksView} what="background tasks" variant="compact" quiet props={{ sessionId: contextThreadId }} />{/if}
 
   <div class="ti-panel">
     {#if open.length > 0}
@@ -342,12 +356,16 @@
       {/if}
       {#if open.includes('flow')}
         <div class="ti-surface" hidden={active !== 'flow'} role="tabpanel" id="threads-insp-panel-flow" aria-labelledby="threads-insp-tab-flow">
-          <LazyMount lazy={FlowMonitorView} what="the flow monitor" variant="panel" props={{ sessionId: contextThreadId, workspaceId }} />
+          <LazyMount lazy={FlowMonitorView} what="the flow monitor" variant="panel" props={{ sessionId: contextThreadId, workspaceId, visible: active === 'flow' && threads.inspectorVisible }} />
         </div>
       {/if}
-      {#if open.includes('subagent') && threadsChrome.subagentId}
+      {#if open.includes('subagent') && (threadsChrome.subagentId || threadsChrome.subagentTask)}
         <div class="ti-surface" hidden={active !== 'subagent'} role="tabpanel" id="threads-insp-panel-subagent" aria-labelledby="threads-insp-tab-subagent">
-          <LazyMount lazy={RuntimeSubagentPaneView} what="subagent" variant="panel" props={{ id: threadsChrome.subagentId }} />
+          {#if threadsChrome.subagentId}
+            <LazyMount lazy={RuntimeSubagentPaneView} what="subagent" variant="panel" props={{ id: threadsChrome.subagentId }} />
+          {:else if threadsChrome.subagentTask}
+            <LazyMount lazy={RuntimeSubagentTaskPaneView} what="subagent" variant="panel" props={{ sessionId: threadsChrome.subagentTask.sessionId, itemId: threadsChrome.subagentTask.itemId, title: threadsChrome.subagentTask.title }} />
+          {/if}
         </div>
       {/if}
       {#if open.includes('browser')}
@@ -358,7 +376,7 @@
         </div>
       {/if}
     {:else}
-      <ul class="ti-launch" data-testid="threads-surface-launcher">
+      <ul class="ti-launcher" data-testid="threads-surface-launcher">
         {#each launcher as s (s.id)}
           <li>
             <button
@@ -391,12 +409,15 @@
     min-width: 0;
     min-height: 0;
   }
-  /* The card never takes more than half the panel: the surface below keeps a usable height. */
+  /* Bound the overview as a whole so the surface or launcher has room. */
+  .ti-overview {
+    flex: 0 1 auto;
+    min-block-size: 0;
+    max-block-size: 45%;
+    overflow-y: auto;
+  }
   .ti-card {
     padding: 10px 10px 6px;
-    flex-shrink: 0;
-    max-block-size: 50%;
-    overflow-y: auto;
   }
   .ti-title {
     flex: 1;
@@ -485,7 +506,9 @@
   .ti-surface[hidden] {
     display: none;
   }
-  .ti-launch {
+  .ti-launcher {
+    min-block-size: 0;
+    overflow-y: auto;
     list-style: none;
     margin: 0;
     padding: 8px;

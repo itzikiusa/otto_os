@@ -291,7 +291,8 @@ export interface FlowControlReq {
 }
 
 export interface AnswerFlowQuestionReq {
-  answer: string;
+  /** Optional when `dismiss` is true. */
+  answer?: string;
   dismiss?: boolean;
 }
 

@@ -30,11 +30,17 @@ export function lazyComponent<T extends Component<any>>(loader: () => Promise<{ 
   let mod = $state.raw<T | null>(null);
   let error = $state<string | null>(null);
   let pending: Promise<void> | null = null;
+  let foreground = false;
   /** `silent` (a hover/idle prefetch): a failure is forgotten instead of
    *  surfacing — the first real open then retries rather than showing an
    *  error nobody asked to load yet. */
   function load(silent = false): void {
-    if (mod || pending) return;
+    if (mod) return;
+    if (pending) {
+      if (!silent) foreground = true;
+      return;
+    }
+    foreground = !silent;
     pending = loader().then(
       (m) => {
         pending = null;
@@ -43,7 +49,7 @@ export function lazyComponent<T extends Component<any>>(loader: () => Promise<{ 
       },
       (e: unknown) => {
         pending = null;
-        if (!silent) error = e instanceof Error ? e.message : String(e);
+        if (foreground) error = e instanceof Error ? e.message : String(e);
       },
     );
   }
@@ -51,7 +57,8 @@ export function lazyComponent<T extends Component<any>>(loader: () => Promise<{ 
     get component() {
       // Starting a load from a template read is safe: the state writes land in a
       // later microtask, never during the render that read it.
-      if (!mod && !pending && error === null) queueMicrotask(() => load());
+      if (pending) foreground = true;
+      else if (!mod && error === null) queueMicrotask(() => load());
       return mod;
     },
     get error() {

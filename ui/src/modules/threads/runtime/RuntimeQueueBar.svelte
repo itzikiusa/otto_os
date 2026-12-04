@@ -5,6 +5,7 @@
   // takes it; it never stops the turn), Edit, Remove — and, on a closed thread, the
   // "Revive" line for a closed or dormant agent. The background line has
   // "Stop all" (confirmed, naming how many): the composer's Stop ends only a turn.
+  import { SvelteSet } from 'svelte/reactivity';
   import { announceShown } from '../../../lib/announce.svelte';
   import { copyWithToast } from '../../../lib/clipboard';
   import { viewport } from '../../../lib/stores/viewport.svelte';
@@ -48,6 +49,7 @@
   const bgTitle = $derived(background.map((b) => b.label).join('\n'));
   /** The tasks the daemon can stop one by one (not a swarm member or a turn's own subagent). */
   const stoppable = $derived(background.filter((b) => b.stopId));
+  const busyIds = new SvelteSet<string>();
   let stoppingAll = $state(false);
   // A phone (or one on its side) folds several queued messages into one line.
   const small = $derived(viewport.navDrawer);
@@ -77,20 +79,29 @@
   }
 
   async function deliver(q: QueuedPrompt, delivery: PromptDelivery): Promise<void> {
+    if (busyIds.has(q.id)) return;
+    busyIds.add(q.id);
     const targetSessionId = sessionId;
     try {
-      await runtimeThreads.deliverQueued(targetSessionId, q.id, delivery);
+      const result = await runtimeThreads.deliverQueued(targetSessionId, q.id, delivery);
+      if (delivery === 'steer' && result.queued_id) toasts.info('Queued instead');
     } catch (e) {
       toastError(delivery === 'steer' ? 'Couldn’t send it into the turn' : delivery === 'queue' ? 'Couldn’t retry the queued message' : 'Couldn’t send it now', e);
+    } finally {
+      busyIds.delete(q.id);
     }
   }
   async function edit(q: QueuedPrompt): Promise<void> {
+    if (busyIds.has(q.id)) return;
+    busyIds.add(q.id);
     const targetSessionId = sessionId;
     try {
       const popped = await runtimeThreads.unqueue(targetSessionId, q.id);
       onedit(popped.text ?? q.text, popped.attachments, targetSessionId, popped.settings);
     } catch (e) {
       toastError('Couldn’t edit the queued message', e);
+    } finally {
+      busyIds.delete(q.id);
     }
   }
   async function requeueEntry(
@@ -115,6 +126,8 @@
   }
 
   async function remove(q: QueuedPrompt): Promise<void> {
+    if (busyIds.has(q.id)) return;
+    busyIds.add(q.id);
     const targetSessionId = sessionId;
     try {
       const popped = await runtimeThreads.unqueue(targetSessionId, q.id);
@@ -153,6 +166,8 @@
       showUndoToast(false);
     } catch (e) {
       toastError('Couldn’t remove the queued message', e);
+    } finally {
+      busyIds.delete(q.id);
     }
   }
 </script>
@@ -193,13 +208,14 @@
   </button>
 {/if}
 {#each foldQueued ? [] : queued as q, i (q.id)}
+  {@const busy = busyIds.has(q.id)}
   {@const v = queuedRow(q, { running, canSteer })}
   {@const truncated = q.text.length > 100 || q.text.includes('\n')}
   <div class="qb" class:qb-failed={v.error} data-testid="runtime-queued" data-failed={v.error ? 'true' : undefined}>
     {#if queued.length > 1}<span class="qb-idx">#{i + 1}</span>{/if}
     <span class="qb-text">
       {#if truncated}
-        <button type="button" class="qb-preview ellipsis" dir="auto" title="View full queued message" onclick={() => (viewingQueued = q)}>
+        <button type="button" class="qb-preview ellipsis" disabled={busy} dir="auto" title="View full queued message" onclick={() => (viewingQueued = q)}>
           {queuedLabel(q.text)}{q.attachments ? ` (+${q.attachments})` : ''}
         </button>
       {:else}
@@ -209,13 +225,13 @@
     </span>
     <!-- Send now steers into the running turn; it never stops it (Stop does that). -->
     {#if v.actions.includes('steer')}
-      <button type="button" class="btn small qb-act" title="Send it into the running turn — the agent reads it at its next step" onclick={() => void deliver(q, 'steer')}>Send now</button>
+      <button type="button" class="btn small qb-act" disabled={busy} title="Send it into the running turn — the agent reads it at its next step" onclick={() => void deliver(q, 'steer')}>Send now</button>
     {/if}
     {#if v.actions.includes('retry')}
-      <button type="button" class="btn small qb-act" title="Put it back in line — it is sent after the messages ahead of it" data-testid="runtime-queued-retry" onclick={() => void deliver(q, 'queue')}>Send again</button>
+      <button type="button" class="btn small qb-act" disabled={busy} title="Put it back in line — it is sent after the messages ahead of it" data-testid="runtime-queued-retry" onclick={() => void deliver(q, 'queue')}>Send again</button>
     {/if}
-    <button type="button" class="btn small qb-act" onclick={() => void edit(q)}>Edit</button>
-    <button type="button" class="icon-btn qb-act" aria-label="Remove queued message" title="Remove" onclick={() => void remove(q)}>
+    <button type="button" class="btn small qb-act" disabled={busy} onclick={() => void edit(q)}>Edit</button>
+    <button type="button" class="icon-btn qb-act" disabled={busy} aria-label="Remove queued message" title="Remove" onclick={() => void remove(q)}>
       <Icon name="x" size={12} />
     </button>
   </div>
@@ -235,7 +251,7 @@
       <button type="button" class="btn small ghost" onclick={() => void copyWithToast(full.text, 'Copied message')}>
         <Icon name="copy" size={12} />Copy
       </button>
-      <button type="button" class="btn small" onclick={() => { viewingQueued = null; void edit(full); }}>Edit in composer</button>
+      <button type="button" class="btn small" disabled={busyIds.has(full.id)} onclick={() => { viewingQueued = null; void edit(full); }}>Edit in composer</button>
       <button type="button" class="btn small primary" onclick={() => (viewingQueued = null)}>Close</button>
     {/snippet}
   </Modal>

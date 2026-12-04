@@ -13,4 +13,6 @@ class RelatedPopover {
   }
 }
 
+export const RELATED_LABEL = 'Send to another thread…';
+
 export const relatedPopover = new RelatedPopover();

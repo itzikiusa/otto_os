@@ -1,13 +1,16 @@
 <script lang="ts">
-  // Flow Monitor › Review & findings: every reviewer / skeptic / fixer agent's
-  // live state (lens, status incl. waiting for the heavy lock or stalled,
-  // activity, active vs lock-wait time), then the findings — filter by
-  // severity, lens and status; open one for its claim, evidence and verdict.
-  import type { FlowRunSnapshot } from '../../../lib/api/types';
+  // Flow Monitor › Review & findings: every review agent — and any other agent
+  // that reported or fixed a finding — with its live state and thread, then the
+  // findings: filter by severity, lens and status; open one for its claim,
+  // evidence and verdict, its file, and the reviewer's / fixer's thread.
+  import type { FlowRunSnapshot, ThreadFlowFinding } from '../../../lib/api/types';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
+  import Icon from '../../../lib/components/Icon.svelte';
+  import { activatePathLink } from '../../../lib/pathLinks/open';
+  import FlowAgentCard from './FlowAgentCard.svelte';
   import FlowBadge from './FlowBadge.svelte';
-  import { FINDING_STATUS, SEVERITY, agentMeta, durationLabel, findingMeta, severityMeta } from './flowModel';
-  import { harnessLabel, modelLabel } from './flowProviders';
+  import { FINDING_STATUS, SEVERITY, findingMeta, severityMeta } from './flowModel';
+  import { openFlowThread } from './flowNav';
 
   let { snap }: { snap: FlowRunSnapshot } = $props();
   const REVIEW_ROLES = new Set(['task_reviewer', 'lens_reviewer', 'skeptic', 'fixer', 'plan_reviewer']);
@@ -16,7 +19,8 @@
   let sev = $state('');
   let lens = $state('');
   let status = $state('');
-  const agents = $derived(snap.agents.filter((a) => REVIEW_ROLES.has(a.role)));
+  const findingSessions = $derived(new Set(snap.findings.flatMap((f) => [f.reviewer_session_id, f.fixer_session_id]).filter(Boolean)));
+  const agents = $derived(snap.agents.filter((a) => REVIEW_ROLES.has(a.role) || (a.session_id && findingSessions.has(a.session_id))));
   const lenses = $derived([...new Set(snap.findings.map((f) => f.lens))].sort());
   const byId = $derived(new Map(snap.findings.map((f) => [f.id, f])));
   const count = (key: 'severity' | 'status', v: string): number => snap.findings.filter((f) => f[key] === v).length;
@@ -25,24 +29,16 @@
       .filter((f) => (!sev || f.severity === sev) && (!lens || f.lens === lens) && (!status || f.status === status))
       .sort((a, b) => (SEV_ORDER[a.severity] ?? 9) - (SEV_ORDER[b.severity] ?? 9) || b.round - a.round),
   );
+
+  /** A finding's file, resolved against the flow's checkout (its worktree when the reviewer's thread knows it). */
+  function openFile(f: ThreadFlowFinding): void {
+    void activatePathLink({ path: f.file_path, line: f.line_start ?? undefined }, { sessionId: f.reviewer_session_id ?? snap.run.root_session_id, cwd: snap.run.cwd, workspaceId: snap.run.workspace_id });
+  }
 </script>
 
 {#if agents.length > 0}
   <ul class="ffv-agents" aria-label="Review agents" data-testid="flow-review-agents">
-    {#each agents as a (a.id)}
-      <li class="ffv-agent">
-        <div class="ffv-row">
-          <strong class="ellipsis">{a.label}</strong>
-          <FlowBadge meta={agentMeta(a.status)} testid="flow-agent-status-{a.id}" />
-        </div>
-        <div class="ffv-meta">
-          <span>{harnessLabel(a.provider)}{a.model ? ` · ${modelLabel(a.provider, a.model)}` : ''}</span>
-          {#if a.lens}<span>{a.lens}</span>{/if}
-          <span title="Active time vs heavy-lock wait">{durationLabel(a.active_secs)} active{a.lock_wait_secs || a.status === 'waiting_lock' ? ` · ${durationLabel(a.lock_wait_secs)} lock wait` : ''}</span>
-        </div>
-        {#if a.activity}<p class="ffv-act ellipsis" title={a.activity}>{a.activity}</p>{/if}
-      </li>
-    {/each}
+    {#each agents as a (a.id)}<FlowAgentCard {a} />{/each}
   </ul>
 {/if}
 
@@ -75,12 +71,22 @@
           <div class="ffv-body">
             <p class="ffv-meta">
               <span>{f.lens}</span><span>round {f.round}</span>
-              {#if f.file_path}<code>{f.file_path}{f.line_start ? `:${f.line_start}` : ''}</code>{/if}
+              {#if f.file_path}
+                <button type="button" class="ffv-path" title="Open {f.file_path}" data-testid="flow-finding-file-{f.id}" onclick={() => openFile(f)}>
+                  <code>{f.file_path}{f.line_start ? `:${f.line_start}` : ''}</code>
+                </button>
+              {/if}
               {#if f.duplicate_of}<span>duplicate of “{byId.get(f.duplicate_of)?.title ?? f.duplicate_of}”</span>{/if}
             </p>
             <p dir="auto"><strong>Claim</strong> {f.claim}</p>
             {#if f.evidence}<p dir="auto"><strong>Evidence</strong> {f.evidence}</p>{/if}
             {#if f.verifier_note}<p dir="auto"><strong>Verifier</strong> {f.verifier_note}</p>{/if}
+            {#if f.reviewer_session_id || f.fixer_session_id}
+              <p class="ffv-meta">
+                {#if f.reviewer_session_id}{@const sid = f.reviewer_session_id}<button type="button" class="ffv-link" onclick={() => void openFlowThread(sid)}><Icon name="external" size={12} />Reviewer’s thread</button>{/if}
+                {#if f.fixer_session_id}{@const sid = f.fixer_session_id}<button type="button" class="ffv-link" onclick={() => void openFlowThread(sid)}><Icon name="external" size={12} />Fixer’s thread</button>{/if}
+              </p>
+            {/if}
           </div>
         </details>
       </li>
@@ -99,24 +105,6 @@
     grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
     gap: 6px;
   }
-  .ffv-agent {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    min-inline-size: 0;
-    padding: 6px 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    background: var(--surface);
-    font-size: var(--fs-s);
-  }
-  .ffv-row {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    justify-content: space-between;
-    min-inline-size: 0;
-  }
   .ffv-meta {
     display: flex;
     flex-wrap: wrap;
@@ -125,10 +113,30 @@
     font-size: var(--fs-xs);
     color: var(--text-dim);
   }
-  .ffv-act {
-    margin: 0;
-    font-size: var(--fs-xs);
-    color: var(--text);
+  .ffv-path,
+  .ffv-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-inline-size: 0;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--accent-text);
+    font: inherit;
+    text-align: start;
+    overflow-wrap: anywhere;
+    cursor: pointer;
+  }
+  .ffv-path:hover,
+  .ffv-link:hover {
+    text-decoration: underline;
+  }
+  @media (pointer: coarse) {
+    .ffv-path,
+    .ffv-link {
+      min-block-size: 44px;
+    }
   }
   .ffv-filters {
     display: flex;

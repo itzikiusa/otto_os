@@ -1,6 +1,7 @@
 import { test, expect, type Page, type Route } from '@playwright/test';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import type { ThreadFlowAgent, ThreadFlowFinding } from '../src/lib/api/types';
 import { apiCtx, seedWorkspace } from './seed';
 import { expectFullyInViewport, expectNoHorizontalOverflow, showThreadList } from './helpers';
 
@@ -14,7 +15,7 @@ import { expectFullyInViewport, expectNoHorizontalOverflow, showThreadList } fro
 //   3. Launching a flow on a phone lands on the conversation (not hijacked by
 //      a full-screen inspector sheet), keeps the flow banner collapsed by
 //      default, keeps the composer visible and on-top even with the virtual
-//      keyboard up, and makes the Flow Monitor sheet (all 4 tabs) reachable
+//      keyboard up, and makes the Flow Monitor sheet (all five tabs) reachable
 //      with zero horizontal overflow.
 
 test.use({ serviceWorkers: 'block' });
@@ -29,7 +30,7 @@ function flowConfig() {
       { key: 'baseline', title: 'Baseline & Scope Scan', kind: 'plan', enabled: true, skippable: false, delegate_to_ai: false, multi_model: false, budget_secs: 600, description: 'Measure' },
       { key: 'task_list', title: 'Task List', kind: 'task_list', enabled: true, skippable: false, delegate_to_ai: false, multi_model: false, budget_secs: 600, description: 'Tasks' },
       { key: 'implement', title: 'Implement', kind: 'implement', enabled: true, skippable: false, delegate_to_ai: false, multi_model: false, budget_secs: 900, description: 'Build' },
-      { key: 'build_gate', title: 'Build Gate', kind: 'build_gate', enabled: true, skippable: false, delegate_to_ai: false, multi_model: false, budget_secs: 600, description: 'Verify' },
+      { key: 'verify_gate', title: 'Build Gate', kind: 'verify_gate', enabled: true, skippable: false, delegate_to_ai: false, multi_model: false, budget_secs: 0, description: 'Verify' },
     ],
     roles: Object.fromEntries(['planner', 'plan_reviewer', 'implementer', 'task_reviewer', 'lens_reviewer', 'skeptic', 'fixer', 'summarizer'].map((r) => [r, role])),
     extra_planners: [],
@@ -222,7 +223,7 @@ async function setupMobileFlows(page: Page): Promise<Fixture> {
       { id: 's1', run_id: 'run-mob-1', step_key: 'baseline', title: 'Baseline & Scope Scan', step_order: 1, status: 'completed', delegated_to_ai: false, iteration: 0, budget_secs: 600, active_secs: 45, lock_wait_secs: 0, output_summary: 'Captured p99 metrics', started_at: TS, finished_at: TS },
       { id: 's2', run_id: 'run-mob-1', step_key: 'task_list', title: 'Task List', step_order: 2, status: 'completed', delegated_to_ai: false, iteration: 0, budget_secs: 600, active_secs: 20, lock_wait_secs: 0, output_summary: '2 tasks planned', started_at: TS, finished_at: TS },
       { id: 's3', run_id: 'run-mob-1', step_key: 'implement', title: 'Implement', step_order: 3, status: 'completed', delegated_to_ai: false, iteration: 0, budget_secs: 900, active_secs: 90, lock_wait_secs: 0, output_summary: 'Applied fixes', started_at: TS, finished_at: TS },
-      { id: 's4', run_id: 'run-mob-1', step_key: 'build_gate', title: 'Build Gate', step_order: 4, status: runStatus === 'failed' ? 'failed' : 'running', delegated_to_ai: false, iteration: 0, budget_secs: 600, active_secs: 15, lock_wait_secs: 0, output_summary: null, started_at: TS, finished_at: null },
+      { id: 's4', run_id: 'run-mob-1', step_key: 'verify_gate', title: 'Build Gate', step_order: 4, status: runStatus === 'failed' ? 'failed' : 'running', delegated_to_ai: false, iteration: 0, budget_secs: 0, active_secs: 15, lock_wait_secs: 0, output_summary: null, started_at: TS, finished_at: null },
     ],
     tasks: [
       { id: 't1', run_id: 'run-mob-1', seq: 1, title: 'Pool HTTP transport connections in wallet client', description: 'Avoid per-call TLS handshakes', owned_files: ['internal/http/client.go'], status: 'done', assigned_provider: 'claude', assigned_model: 'opus', assigned_session_id: 'flow-perf-child', worktree_path: null, required_skills: [], skill_checks: [], review_notes: null, fix_attempts: 0, tokens_used: 4200, created_at: TS, updated_at: TS },
@@ -231,9 +232,23 @@ async function setupMobileFlows(page: Page): Promise<Fixture> {
       { id: 'q1', run_id: 'run-mob-1', task_id: null, step_key: 'baseline', question: 'Should we include staging clusters or production only?', context: 'Found both prod and staging profiles', options: ['Production only (recommended for clean baseline)', 'Both prod and staging'], status: questionAnswered ? 'answered_user' : 'open', answer: questionAnswered ? 'Production only' : null, answered_by: questionAnswered ? 'You' : null, blocking: true, created_at: TS, answered_at: questionAnswered ? TS : null },
     ],
     findings: [
-      { id: 'f1', run_id: 'run-mob-1', task_id: 't1', lens: 'performance', reviewer_provider: 'claude', severity: 'major', title: 'Unbounded slice allocation in hot parser loop', file_path: 'internal/parser.go', line_start: 88, claim: 'Re-allocates on every event', evidence: 'pprof alloc_space 34%', suggested_fix: 'Pre-allocate capacity', status: 'verified', skeptic_reason: 'Confirmed in benchmark', created_at: TS, updated_at: TS },
-    ],
-    agents: [],
+      {
+        id: 'f1', run_id: 'run-mob-1', round: 1, lens: 'performance', severity: 'major',
+        title: 'Unbounded slice allocation in hot parser loop', file_path: 'internal/parser.go', line_start: 88,
+        symbol: 'parseEvent', claim: 'Re-allocates on every event', evidence: 'pprof alloc_space 34%',
+        fingerprint: 'parser:88:allocation', duplicate_of: null, status: 'verified',
+        verifier_note: 'Confirmed in benchmark', assigned_task_id: 't1', reviewer_session_id: null,
+        fixer_session_id: null, created_at: TS, updated_at: TS,
+      },
+    ] satisfies ThreadFlowFinding[],
+    agents: [
+      {
+        id: 'baseline-agent', run_id: 'run-mob-1', role: 'planner', label: 'Baseline scan', provider: 'claude',
+        model: 'claude-opus-4-6', session_id: 'flow-perf-child', task_id: null, lens: null, worktree_path: null,
+        status: 'done', activity: 'Captured p99 metrics', budget_secs: 600, active_secs: 45, lock_wait_secs: 0,
+        tokens_in: 4000, tokens_out: 1200, tokens_cached: 2000, last_heartbeat_at: TS, started_at: TS, finished_at: TS,
+      },
+    ] satisfies ThreadFlowAgent[],
   });
 
   const json = (r: Route, body: unknown, status = 200) =>
@@ -285,15 +300,17 @@ async function setupMobileFlows(page: Page): Promise<Fixture> {
     }),
   );
   await page.route('**/api/v1/runtime-sessions/flow-perf-root/draft', (r) => json(r, { revision: 0, draft: null }));
-  await page.route('**/api/v1/runtime-sessions/plain-thread-1', (r) => json(r, sessions()[2]));
-  await page.route('**/api/v1/runtime-sessions/plain-thread-1/events**', (r) =>
-    json(r, {
-      kind: 'snapshot',
-      snapshot_sequence: 1,
-      snapshot: { provider_session: { status: 'ready', cwd: '/tmp/flows-mobile', model: null, updated_at: TS, last_error: null }, provider_thread: null, turns: [], turn_items: [], runtime_requests: [], plans: [] },
-    }),
-  );
-  await page.route('**/api/v1/runtime-sessions/plain-thread-1/draft', (r) => json(r, { revision: 0, draft: null }));
+  for (const [index, id] of [[1, 'flow-perf-child'], [2, 'plain-thread-1']] as const) {
+    await page.route(`**/api/v1/runtime-sessions/${id}`, (r) => json(r, sessions()[index]));
+    await page.route(`**/api/v1/runtime-sessions/${id}/events**`, (r) =>
+      json(r, {
+        kind: 'snapshot',
+        snapshot_sequence: 1,
+        snapshot: { provider_session: { status: 'ready', cwd: '/tmp/flows-mobile', model: null, updated_at: TS, last_error: null }, provider_thread: null, turns: [], turn_items: [], runtime_requests: [], plans: [] },
+      }),
+    );
+    await page.route(`**/api/v1/runtime-sessions/${id}/draft`, (r) => json(r, { revision: 0, draft: null }));
+  }
 
   await page.addInitScript((id) => {
     localStorage.setItem('otto_workspace', id);
@@ -323,6 +340,10 @@ test('phone: threads list shows Flow badges, clear titles, and zero overflow', a
   await expect(side).toBeVisible();
   await expect(side.getByTestId('thread-flow-badge-flow-perf-root')).toHaveText('Performance Optimization');
   await expect(side.getByTestId('thread-row-plain-thread-1')).toBeVisible();
+  // Working flow thread stays at the top of the Threads list (above idle threads, never dropped to the bottom).
+  const workingY = (await side.getByTestId('thread-row-flow-perf-root').boundingBox())!.y;
+  const idleY = (await side.getByTestId('thread-row-plain-thread-1').boundingBox())!.y;
+  expect(workingY, 'working threads must render above idle threads').toBeLessThan(idleY);
   await expectNoHorizontalOverflow(page);
   await shot(page, 'threads-list');
 });
@@ -401,26 +422,43 @@ test('phone: active & failed Flow thread keeps composer visible (incl. keyboard 
     await page.setViewportSize(vp);
   }
 
-  // Open Flow Monitor sheet and verify all 4 tabs have zero horizontal overflow
-  await banner.getByTestId('thread-flow-open-monitor').click();
-  const mon = page.getByTestId('thread-flow-monitor');
+  // Drive each tab by touch and check the sheet itself as well as the page.
+  await banner.getByTestId('thread-flow-open-monitor').tap();
+  const inspector = page.getByTestId('threads-inspector');
+  const mon = inspector.getByTestId('thread-flow-monitor');
   await expect(mon).toBeVisible();
-  await expectNoHorizontalOverflow(page);
-  await shot(page, 'flow-monitor-tasks');
+  const panel = mon.getByRole('tabpanel');
 
-  for (const tabId of ['flow-tab-questions', 'flow-tab-review', 'flow-tab-summary', 'flow-tab-tasks']) {
-    await mon.getByTestId(tabId).click();
+  const tabs = [
+    ['tasks', 'Pool HTTP transport connections in wallet client'],
+    ['questions', 'Should we include staging clusters or production only?'],
+    ['review', 'Unbounded slice allocation in hot parser loop'],
+    ['summary', 'Baseline captured and 2 hot paths optimized.'],
+    ['agents', 'Baseline scan'],
+  ] as const;
+  for (const [tab, text] of tabs) {
+    await mon.getByTestId(`flow-tab-${tab}`).tap();
+    await expect(panel.getByText(text, { exact: true })).toBeVisible();
     await expectNoHorizontalOverflow(page);
-    if (tabId === 'flow-tab-questions') {
-      const qInput = mon.getByTestId('flow-question-input-q1');
+    expect(await panel.evaluate((el) => el.scrollWidth - el.clientWidth), `${tab} panel overflow`).toBeLessThanOrEqual(1);
+    if (tab === 'questions') {
+      const qInput = panel.getByTestId('flow-question-input-q1');
       await expect(qInput).toBeVisible();
       const qFont = await qInput.evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
       expect(qFont, 'question answer input avoids iOS Safari auto-zoom').toBeGreaterThanOrEqual(16);
-      await mon.getByRole('button', { name: /Production only/ }).click();
+      await panel.getByRole('button', { name: /Production only/ }).tap();
       await expect(qInput).toBeHidden();
-      await expect(mon.locator('.fqv-answer')).toContainText('Production only');
+      await expect(panel.locator('.fqv-answer')).toContainText('Production only');
     }
   }
+  await shot(page, 'flow-monitor-agents');
+  await panel.getByTestId('flow-agent-open-baseline-agent').tap();
+  await expect(inspector).toBeHidden();
+  await expect(page.getByTestId('runtime-thread-flow-perf-child')).toBeVisible();
+  const back = page.getByTestId('threads-back-to-parent');
+  await expect(back).toBeVisible();
+  await back.tap();
+  await expect(thread).toBeVisible();
 });
 
 test('phone: tapping + from Threads with an open thread lets user tap Run a flow and composer (nt-back never intercepts)', async ({ page }, info) => {

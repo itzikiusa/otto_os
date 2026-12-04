@@ -86,3 +86,19 @@ test('lazyComponent: a failed prefetch stays silent and the first open retries',
   assert.equal(calls, 2);
   assert.equal(lc.component, 'Comp');
 });
+
+test('lazyComponent: opening during a prefetch exposes its failure and allows retry', async () => {
+  const { lazyComponent } = loadSource(new URL('../src/lib/lazy-component.svelte.ts', import.meta.url), {}, { Error });
+  const prefetch = deferred<{ default: string }>();
+  let calls = 0;
+  const lc = lazyComponent(() => ++calls === 1 ? prefetch.promise : Promise.resolve({ default: 'Comp' }));
+  lc.prefetch();
+  assert.equal(lc.component, null);
+  prefetch.reject(new Error('offline'));
+  await prefetch.promise.catch(() => {});
+  assert.equal(calls, 1);
+  assert.equal(lc.error, 'offline');
+  lc.retry();
+  await Promise.resolve();
+  assert.equal(lc.component, 'Comp');
+});

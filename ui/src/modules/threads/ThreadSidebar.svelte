@@ -1,12 +1,11 @@
 <script lang="ts">
   // The Threads list pane (a ListPane, design.md §3): "Threads N" with New
   // thread and ⋯ (Hide · Add project · Pull requests · Settings · Refresh),
-  // one search row (search · project filter), Pinned when there are pins,
-  // then ONE list across projects — needs you, failed, finished unread, then
+  // one search row (search · project filter), then Working and Pinned,
+  // then one list across projects — needs you, failed, finished unread, then
   // the most recent (threadInbox.ts) — with workers nested under their lead;
   // "Group by project" (filter menu) brings back the per-project folders.
-  // Below: the other modules' groups, "Working N" (open) and "History N"
-  // (folded), and the footer (usage meter; Back while a stage view is open).
+  // Below: the other modules' groups, folded History, and the footer (usage meter; Back while a stage view is open).
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
@@ -31,15 +30,16 @@
   import { threadRepos } from './threadRepos.svelte';
   import { registry } from '../../lib/commands.svelte';
   import { openAdjacentThread, openNextNeedsYou, THREAD_KEYS, threadNav, threadNeedsYou } from './threadNav.svelte';
-  import { sidebarOrder } from './threadSidebarNav';
-  import { originGroups, threadOrigin } from './threadOrigins';
+  import { isFlowRootSession, originGroups, threadAncestors, threadOrigin, threadParentId } from './threadOrigins';
   import { inboxOrder, type FamilyRow } from './threadFamilies';
-  import { inboxClass, inboxScore, inboxSections } from './threadInbox';
+  import { filterFolded, inboxClass, inboxScore, inboxSections, observeThreadRows, splitPinnedFamilies, threadInboxClass } from './threadInbox';
+  import { flowRunState } from './flows/flowRunState.svelte';
+  import { untrack } from 'svelte';
+  import { mapLimit } from '../../lib/poll';
   import { inboxLive } from './threadInbox.svelte';
   import { threadMeta } from './threadMeta.svelte';
   import { threadClass, threadRowState } from './threadNav.svelte';
   import {
-    delegatedParentId,
     isThreadSession,
     projectName,
     projectNameFromCwd,
@@ -50,7 +50,6 @@
   import { threadsChrome } from './threadsChrome.svelte';
   import { buildSidebarLegacyThreadMenu, reviveLegacyThread } from './threadMenu';
   import { asThreadSession, isRuntimeThread, runtimeThreads } from './runtime/runtimeThreads.svelte';
-  import { bulkArchiveOrCloseThreads, bulkDeleteThreads, bulkHistoryThreads, bulkPinThreads } from './threadBulkActions';
   import { threads } from './threadsStore.svelte';
 
   interface Props {
@@ -120,12 +119,27 @@
   // Id index over live + archived sessions: a delegated worker's parent
   // lookup is O(1) instead of a scan of every session per row.
   const allPool = $derived(new Map([...ws.archivedSessions, ...ws.otherWsSessions, ...ws.sessions].map((s) => [s.id, s] as const)));
-  // Every workspace's threads (the desktop and the phone may have different
-  // workspaces open; the same person sees the same threads on both).
   const allLiveThreads = $derived([
     ...[...ws.sessions, ...ws.otherWsSessions].filter((s) => !s.archived && isThreadSession(s, allPool)),
     ...runtimeThreads.rows(),
   ]);
+
+  $effect(() => {
+    const id = ws.currentId;
+    if (id) void import('./flows/threadFlowsStore.svelte').then(({ threadFlows }) => threadFlows.seedActiveRuns?.(id));
+  });
+
+  $effect(() => {
+    const roots = allLiveThreads.filter(isFlowRootSession);
+    if (roots.length === 0) return;
+    const controller = new AbortController();
+    untrack(() => void import('./flows/threadFlowsStore.svelte').then(({ threadFlows }) =>
+      mapLimit(roots, 3, async (s) => {
+        if (!controller.signal.aborted) await threadFlows.ensureForSession(s.workspace_id, s.id);
+      }),
+    ));
+    return () => controller.abort();
+  });
 
   // A worktree thread files under its main checkout (worktreeProjects): learn
   // the worktrees of each repo a thread works in, once per repo.
@@ -171,7 +185,7 @@
 
   function matchesFilters(s: Session): boolean {
     if (!threads.inProjectFilter(s.cwd)) return false;
-    if (onlyNeedsYou && !threadNeedsYou(s.id) && inboxLive.kindsOf(s.id).length === 0) return false;
+    if (onlyNeedsYou && classOf(s) !== 'needs' && !threadNeedsYou(s.id)) return false;
     const q = search.trim().toLowerCase();
     if (!q) return true;
     const br = sessionBranch(s, git.repos, git.statusById) ?? '';
@@ -189,7 +203,9 @@
   // (threadOrigins.ts), out of the projects and History.
   const isMain = (s: Session): boolean => threadOrigin(s) === 'main' && matchesFilters(s);
   const filteredLive = $derived(allLiveThreads.filter(isMain));
-  const sideGroups = $derived(originGroups([...allLiveThreads, ...runtimeThreads.rows(true)].filter(matchesFilters)));
+  const sideGroups = $derived(originGroups(
+    [...allLiveThreads, ...runtimeThreads.rows(true)].filter((s) => !workingIds.has(s.id) && matchesFilters(s)),
+  ));
 
   // Pinned on the thread itself (threadMeta): every device shows the same.
   const pinnedThreads = $derived.by(() => {
@@ -197,49 +213,42 @@
     for (const s of allLiveThreads) byId.set(s.id, s);
     for (const s of ws.archivedSessions) if (isThreadSession(s, allPool)) byId.set(s.id, s);
     return [...byId.values()]
-      .filter((s) => threadMeta.pinned(s.id) && matchesFilters(s))
-      .sort((a, b) => threadMeta.cameBackAt(b).localeCompare(threadMeta.cameBackAt(a)));
+      .filter((s) => !workingIds.has(s.id) && threadMeta.pinned(s.id) && matchesFilters(s));
   });
 
-  // The inbox (threadInbox.ts): every live thread that is not pinned or in
-  // History, split into the main list and "Working"; a family moves together
-  // and its children nest under it, foldable.
   /** The focused thread's parents: their subagents open, so it stays in view. */
-  const focusedParents = $derived.by(() => {
-    const out = new Set<string>();
-    // One row by id (`rows()` sorts every thread per call).
-    const live = (id: string) => { const r = runtimeThreads.get(id); return r && r.status !== 'closed' ? asThreadSession(r) : undefined; };
-    let cur = threads.focusedSessionId ? allPool.get(threads.focusedSessionId) ?? live(threads.focusedSessionId) : undefined;
-    for (let p = cur ? delegatedParentId(cur) : null; p && !out.has(p); p = cur ? delegatedParentId(cur) : null) {
-      out.add(p);
-      cur = allPool.get(p) ?? live(p);
-    }
-    return out;
-  });
+  const focusedParents = $derived(threadAncestors(threads.focusedSessionId, (id) => allPool.get(id) ?? liveThread(id)));
+  function liveThread(id: string): Session | undefined {
+    const row = runtimeThreads.get(id);
+    return row && row.status !== 'closed' ? asThreadSession(row) : undefined;
+  }
   const isFolded = (id: string): boolean => foldedFamilies[id] !== false && !focusedParents.has(id);
   /** The class a row shows (ThreadSidebarRow derives the same). Decoupled from `focusedSessionId` so clicking does not re-sort. */
   function classOf(s: Session): ReturnType<typeof inboxClass> {
     const st = threadRowState(s);
-    return threadClass(s, st.key !== 'needs-you' && threadMeta.unread(s.id, ws.unread[s.id] === true || runtimeThreads.unread[s.id] === true));
+    const cls = threadClass(s, st.key !== 'needs-you' && threadMeta.unread(s.id, ws.unread[s.id] === true || runtimeThreads.unread[s.id] === true), st);
+    const run = flowRunState.forSession(s.id);
+    const flowStatus = run?.rootSessionId === s.id ? run?.status : undefined;
+    const hasAgentWork = runtimeThreads.get(s.id)?.background_tasks?.some((t) => t.kind === 'agent' || t.kind === 'swarm') ?? false;
+    return threadInboxClass(cls, flowStatus, hasAgentWork);
   }
   const score = (s: Session): number => inboxScore(classOf(s));
-  function filterFolded(rows: readonly FamilyRow[], folded: (id: string) => boolean): FamilyRow[] {
-    const hidden = new Set<string>(), out: FamilyRow[] = [];
-    for (const row of rows) {
-      if (hidden.has(row.session.id)) { for (const k of row.kids) hidden.add(k); continue; }
-      out.push(row);
-      if (row.kids.length > 0 && folded(row.session.id)) for (const k of row.kids) hidden.add(k);
-    }
-    return out;
-  }
-  const unsettledLive = $derived(filteredLive.filter((s) => !threads.isSettled(s.id) && !threads.isPinned(s.id)));
+  const inboxThreads = $derived(allLiveThreads.filter((s) =>
+    matchesFilters(s) && (threadOrigin(s) === 'main' || classOf(s) === 'working'),
+  ));
   const cameBack = (s: Session): string => threadMeta.cameBackAt(s);
-  const allSections = $derived(inboxSections(unsettledLive, classOf, delegatedParentId, undefined, cameBack));
-  const sections = $derived({ main: filterFolded(allSections.main, isFolded), working: filterFolded(allSections.working, isFolded) });
-  const mainPool = $derived.by(() => {
-    const workingIds = new Set(allSections.working.map((r) => r.session.id));
-    return unsettledLive.filter((s) => !workingIds.has(s.id));
+  const workingRows = $derived(inboxSections(inboxThreads, classOf, threadParentId, undefined, cameBack).working);
+  const workingIds = $derived(new Set(workingRows.map((r) => r.session.id)));
+  const visibleFamilies = $derived(splitPinnedFamilies(filteredLive.filter((s) => !workingIds.has(s.id) && !threads.isSettled(s.id)), pinnedThreads, threadParentId));
+  const pinnedRows = $derived(inboxOrder(visibleFamilies.pinned, () => 0, threadParentId, isFolded, cameBack));
+  const mainPool = $derived(visibleFamilies.main);
+  const sections = $derived({
+    main: inboxOrder(mainPool, score, threadParentId, isFolded, cameBack),
+    working: filterFolded(workingRows, isFolded),
   });
+  const visibleWorking = $derived(workingExpanded
+    ? sections.working
+    : sections.working.filter((r) => r.session.id === threads.focusedSessionId));
   const grouped = $derived(threads.groupByProject);
   const ideDiscoveredProjects = $derived(ideProjects.projectsFor(allLiveThreads));
   const ideGrouping = $derived(groupThreadsByIdeProject(ideDiscoveredProjects, grouped ? mainPool : []));
@@ -266,7 +275,7 @@
       })
       .map((grp) => ({
         ...grp,
-        ordered: inboxOrder(grp.items, score, delegatedParentId, isFolded, cameBack),
+        ordered: inboxOrder(grp.items, score, threadParentId, isFolded, cameBack),
       }));
   });
 
@@ -306,13 +315,13 @@
     };
     return [...groups.values()]
       .sort((a, b) => pinRank(a.key) - pinRank(b.key) || a.label.localeCompare(b.label) || a.key.localeCompare(b.key))
-      .map((g) => ({ ...g, ordered: inboxOrder(g.items, score, delegatedParentId, isFolded, cameBack) }));
+      .map((g) => ({ ...g, ordered: inboxOrder(g.items, score, threadParentId, isFolded, cameBack) }));
   });
 
   // History combines settled + archived daemon threads; build full array only when expanded.
   function visitHistory(fn: (s: Session, kind: 'settled' | 'archived') => void): void {
     const seen = new Set<string>();
-    for (const s of filteredLive) if (threads.isSettled(s.id)) { seen.add(s.id); fn(s, 'settled'); }
+    for (const s of filteredLive) if (threads.isSettled(s.id) && !workingIds.has(s.id)) { seen.add(s.id); fn(s, 'settled'); }
     for (const s of ws.archivedSessions) if (!seen.has(s.id) && isThreadSession(s, allPool) && isMain(s)) { seen.add(s.id); fn(s, 'archived'); }
     for (const s of runtimeThreads.rows(true)) if (!seen.has(s.id) && isMain(s)) fn(s, 'archived');
   }
@@ -320,7 +329,7 @@
     if (!historyExpanded) {
       const fid = threads.focusedSessionId;
       if (!fid) return [] as { session: Session; kind: 'settled' | 'archived' }[];
-      const liveHit = filteredLive.find((s) => s.id === fid && threads.isSettled(s.id));
+      const liveHit = filteredLive.find((s) => s.id === fid && threads.isSettled(s.id) && !workingIds.has(s.id));
       if (liveHit) return [{ session: liveHit, kind: 'settled' as const }];
       const archHit = ws.archivedSessions.find((s) => s.id === fid && isThreadSession(s, allPool) && isMain(s))
         ?? runtimeThreads.rows(true).find((s) => s.id === fid && isMain(s));
@@ -345,11 +354,7 @@
     return seen.size;
   });
 
-  // The order next / previous thread and "Next that needs you" walk (threadNav).
-  $effect(() => {
-    const lists = grouped ? [...ideProjectGroups.map((g) => ({ items: g.ordered })), ...projectGroups.map((g) => ({ items: g.ordered }))] : [{ items: allSections.main }];
-    threadNav.order = sidebarOrder(pinnedThreads, [...lists, { items: allSections.working }], sideGroups);
-  });
+  $effect(() => sidebarBodyEl ? observeThreadRows(sidebarBodyEl, (ids) => { threadNav.order = ids; }) : undefined);
   $effect(() =>
     registry.register('threads-nav', [
       { id: 'threads.next-needs-you', title: 'Next thread that needs you', group: 'Threads', shortcut: THREAD_KEYS.needsYou, keywords: 'waiting approval question attention', run: () => void openNextNeedsYou({ notify: true }) },
@@ -426,7 +431,7 @@
   const selectable = $derived.by(() => {
     const seen = new Set<string>();
     const out: Session[] = [];
-    for (const s of [...pinnedThreads, ...sections.main.map((r) => r.session), ...(workingExpanded ? sections.working.map((r) => r.session) : [])]) {
+    for (const s of [...visibleWorking, ...pinnedRows, ...sections.main].map((r) => r.session)) {
       if (!seen.has(s.id) && canSelect(s)) { seen.add(s.id); out.push(s); }
     }
     return out;
@@ -441,10 +446,10 @@
     selectMode = on;
     if (!on) sel = new Set();
   }
-  async function archiveSelected(): Promise<void> { if (await bulkArchiveOrCloseThreads(selRows)) setSelectMode(false); }
-  async function pinSelected(): Promise<void> { if (await bulkPinThreads(selRows)) setSelectMode(false); }
-  async function historySelected(): Promise<void> { if (await bulkHistoryThreads(selRows)) setSelectMode(false); }
-  async function deleteSelected(): Promise<void> { if (await bulkDeleteThreads(selRows)) setSelectMode(false); }
+  async function archiveSelected(): Promise<void> { if (await (await import('./threadBulkActions')).bulkArchiveOrCloseThreads(selRows)) setSelectMode(false); }
+  async function pinSelected(): Promise<void> { if (await (await import('./threadBulkActions')).bulkPinThreads(selRows)) setSelectMode(false); }
+  async function historySelected(): Promise<void> { if (await (await import('./threadBulkActions')).bulkHistoryThreads(selRows)) setSelectMode(false); }
+  async function deleteSelected(): Promise<void> { if (await (await import('./threadBulkActions')).bulkDeleteThreads(selRows)) setSelectMode(false); }
 
   function handleRowClick(e: MouseEvent, s: Session): void {
     if (selectMode && canSelect(s)) return toggleSel(s.id);
@@ -533,11 +538,11 @@
   }
 </script>
 
-{#snippet familyRows(rows: readonly { session: Session; child: boolean; kids: string[]; detached: boolean }[])}
+{#snippet familyRows(rows: readonly FamilyRow[], pinned = false)}
   {#each rows as item (item.session.id)}
     <ThreadSidebarRow
       session={item.session}
-      variant="active"
+      variant={pinned && threads.isPinned(item.session.id) ? 'pinned' : 'active'}
       child={item.child}
       select={selectMode && canSelect(item.session) ? { on: true, checked: sel.has(item.session.id), ontoggle: () => toggleSel(item.session.id) } : null}
       family={{ kids: item.kids, detached: item.detached, folded: isFolded(item.session.id), ontoggle: () => toggleFamily(item.session.id) }}
@@ -618,15 +623,21 @@
     </div>
   {/if}
 
-  <!-- The list scrolls; Working and History stay pinned above the footer. -->
+  <!-- Working and Pinned sit right at the top of the list; History stays pinned above the footer. -->
   <div class="th-body" bind:this={sidebarBodyEl}>
   <div class="th-scroll">
+    {#if sections.working.length > 0}
+      <InboxFold label="Working" ariaLabel="Working threads" count={workingRows.filter((r) => !r.child).length} expanded={workingExpanded} testid="threads-working-toggle" ontoggle={() => threads.setWorkingExpanded(!workingExpanded)}>
+        <div class="th-list" data-testid="threads-working-list">
+          {@render familyRows(visibleWorking)}
+        </div>
+      </InboxFold>
+    {/if}
+
     {#if pinnedThreads.length > 0}
       <InboxFold label="Pinned" ariaLabel="Pinned threads">
         <div class="th-list" data-testid="threads-pinned-list">
-          {#each pinnedThreads as s (s.id)}
-            <ThreadSidebarRow session={s} variant="pinned" select={selectMode && canSelect(s) ? { on: true, checked: sel.has(s.id), ontoggle: () => toggleSel(s.id) } : null} onrowclick={handleRowClick} onreopen={(sess, beside) => void reopenArchived(sess, beside)} onmenu={showThreadMenu} {onselect} />
-          {/each}
+          {@render familyRows(pinnedRows, true)}
         </div>
       </InboxFold>
     {/if}
@@ -684,16 +695,7 @@
     {/if}
 
   </div>
-  <!-- Nothing above (every live thread is working): the fold takes the room, no cramped inner scroll. -->
-  <div class="th-folds" class:fill={sections.working.length > 0 && mainPool.length === 0 && pinnedThreads.length === 0}>
-    {#if sections.working.length > 0}
-      <InboxFold label="Working" ariaLabel="Working threads" count={sections.working.filter((r) => !r.child).length} expanded={workingExpanded} testid="threads-working-toggle" ontoggle={() => threads.setWorkingExpanded(!workingExpanded)}>
-        <div class="th-list" data-testid="threads-working-list">
-          {@render familyRows(workingExpanded ? sections.working : sections.working.filter((r) => r.session.id === threads.focusedSessionId))}
-        </div>
-      </InboxFold>
-    {/if}
-
+  <div class="th-folds">
     <InboxFold label="History" ariaLabel="History and archived threads" count={historyCount} expanded={historyExpanded} testid="threads-history-toggle" ontoggle={() => threads.setHistoryExpanded(!historyExpanded)}>
       {#if historyExpanded && archivedError && historyItems.length === 0}
         <LoadState what="archived threads" variant="compact" error={archivedError} empty onretry={() => void loadArchived(false)} />
@@ -774,12 +776,10 @@
   .th-sel-count { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; flex: 1; padding-inline-start: 8px; font-size: var(--fs-s); color: var(--text-dim); white-space: nowrap; }
   .th-sel-bar :global(.btn) { flex: none; }
   .th-filter-note { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-inline: 14px 8px; font-size: var(--fs-s); color: var(--text-dim); flex-shrink: 0; }
-  /* The pane body scrolls nothing itself: the inbox scrolls, Working and History stay pinned. */
+  /* The pane body scrolls nothing itself: the inbox (with Pinned & Working at the top) scrolls, History stays pinned at the bottom. */
   .th-body { block-size: 100%; min-height: 0; display: flex; flex-direction: column; }
-  /* At most ~40 % of the sidebar; an open fold scrolls inside, its header stays. */
+  /* At most ~40 % of the sidebar; an open History fold scrolls inside, its header stays. */
   .th-folds { flex-shrink: 0; max-block-size: 40%; display: flex; flex-direction: column; padding-block: var(--sp-2); border-block-start: 1px solid var(--separator); }
-  .th-folds.fill { flex: 1 1 auto; max-block-size: none; }
-  .th-body:has(.th-folds.fill) .th-scroll { flex: 0 1 auto; }
   .th-folds :global(.if-group) { flex: 0 1 auto; min-height: 0; }
   .th-folds .th-list { min-height: 0; overflow-y: auto; overflow-anchor: none; scrollbar-gutter: stable; }
   .th-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; scrollbar-gutter: stable; padding-block: var(--sp-2) var(--sp-4); display: flex; flex-direction: column; gap: var(--sp-5); }

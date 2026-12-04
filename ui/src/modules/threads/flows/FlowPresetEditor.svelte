@@ -6,7 +6,7 @@
   import type { FlowCategory, FlowPreset } from '../../../lib/api/types';
   import FlowPresetRoles from './FlowPresetRoles.svelte';
   import FlowPresetSteps from './FlowPresetSteps.svelte';
-  import { chordFromEvent, clampInt, normalizeShortcut, splitList } from './flowModel';
+  import { chordFromEvent, clampInt, normalizeShortcut, splitList, tokenCap } from './flowModel';
 
   interface Props {
     draft: FlowPreset;
@@ -48,8 +48,28 @@
     draft.shortcut = normalizeShortcut(chord);
   }
 
-  function num(key: 'max_parallel_agents' | 'max_worktrees' | 'review_fix_iterations' | 'min_free_disk_gb' | 'max_ram_percent', v: string, min: number, max: number): void {
-    draft.config[key] = clampInt(v, min, max, draft.config[key]);
+  type NumKey = 'max_parallel_agents' | 'max_worktrees' | 'review_fix_iterations' | 'min_free_disk_gb' | 'max_ram_percent' | 'default_step_budget_secs';
+  type Box = Event & { currentTarget: HTMLInputElement };
+  /** A number box: an in-range keystroke edits the draft at once (Save and the
+   *  unsaved-changes prompt see it); leaving the box clamps what is left and
+   *  shows the clamped value. `scale` = draft units per box unit (min → s). */
+  function num(e: Box, key: NumKey, min: number, max: number, scale = 1): void {
+    const box = e.currentTarget;
+    const v = box.value.trim();
+    const n = Number(v);
+    if (e.type === 'blur') {
+      draft.config[key] = clampInt(v, min, max, Math.round(draft.config[key] / scale)) * scale;
+      box.value = String(Math.round(draft.config[key] / scale));
+    } else if (v !== '' && Number.isInteger(n) && n >= min && n <= max) draft.config[key] = n * scale;
+  }
+  /** Token cap: blank or 0 is No cap (null), never 1000. */
+  function cap(e: Box): void {
+    const box = e.currentTarget;
+    const n = Number(box.value.trim() || 0);
+    if (e.type === 'blur') {
+      draft.config.max_total_tokens = tokenCap(box.value);
+      box.value = draft.config.max_total_tokens == null ? '' : String(draft.config.max_total_tokens);
+    } else if (n === 0 || (Number.isInteger(n) && n >= 1000 && n <= 1e9)) draft.config.max_total_tokens = tokenCap(box.value);
   }
 </script>
 
@@ -76,11 +96,11 @@
     <textarea class="input" rows="2" dir="auto" bind:value={draft.description}></textarea>
   </label>
 
-  <FlowPresetSteps bind:steps={draft.config.steps} />
+  <FlowPresetSteps bind:steps={draft.config.steps} defaultBudgetSecs={c.default_step_budget_secs} />
 
   <label class="fpe-field">
     <span>Skills every task uses</span>
-    <input class="input" dir="ltr" placeholder="golang-testing, svelte-component" bind:value={skillsText} onchange={() => (draft.config.skills = splitList(skillsText))} />
+    <input class="input" dir="ltr" placeholder="golang-testing, svelte-component" value={skillsText} oninput={(e) => { skillsText = e.currentTarget.value; draft.config.skills = splitList(skillsText); }} />
   </label>
   <label class="fpe-field" for="{id}-instr">
     <span>Standing instructions</span>
@@ -95,9 +115,9 @@
       <fieldset class="fpe-set">
         <legend>Run limits</legend>
         <div class="fpe-grid">
-          <label class="fpe-field"><span>Parallel agents</span><input class="input" type="number" min="1" max="12" value={c.max_parallel_agents} onchange={(e) => num('max_parallel_agents', e.currentTarget.value, 1, 12)} data-testid="flow-edit-parallel" /></label>
-          <label class="fpe-field"><span>Worktrees</span><input class="input" type="number" min="1" max="12" value={c.max_worktrees} onchange={(e) => num('max_worktrees', e.currentTarget.value, 1, 12)} /></label>
-          <label class="fpe-field"><span>Review + fix rounds</span><input class="input" type="number" min="0" max="10" value={c.review_fix_iterations} onchange={(e) => num('review_fix_iterations', e.currentTarget.value, 0, 10)} /></label>
+          <label class="fpe-field"><span>Parallel agents</span><input class="input" type="number" min="1" max="12" value={c.max_parallel_agents} oninput={(e) => num(e, 'max_parallel_agents', 1, 12)} onblur={(e) => num(e, 'max_parallel_agents', 1, 12)} data-testid="flow-edit-parallel" /></label>
+          <label class="fpe-field"><span>Worktrees</span><input class="input" type="number" min="1" max="12" value={c.max_worktrees} oninput={(e) => num(e, 'max_worktrees', 1, 12)} onblur={(e) => num(e, 'max_worktrees', 1, 12)} /></label>
+          <label class="fpe-field"><span>Review + fix rounds</span><input class="input" type="number" min="0" max="10" value={c.review_fix_iterations} oninput={(e) => num(e, 'review_fix_iterations', 0, 10)} onblur={(e) => num(e, 'review_fix_iterations', 0, 10)} /></label>
           <label class="fpe-field">
             <span>Sessions</span>
             <select class="input" bind:value={draft.config.session_mode}>
@@ -105,10 +125,10 @@
               <option value="reuse">Reuse sessions</option>
             </select>
           </label>
-          <label class="fpe-field"><span>Step budget (min)</span><input class="input" type="number" min="1" max="240" value={Math.round(c.default_step_budget_secs / 60)} onchange={(e) => (draft.config.default_step_budget_secs = clampInt(e.currentTarget.value, 1, 240, 10) * 60)} /></label>
-          <label class="fpe-field"><span>Token cap (blank = none)</span><input class="input" type="number" min="0" placeholder="No cap" value={c.max_total_tokens ?? ''} onchange={(e) => (draft.config.max_total_tokens = e.currentTarget.value ? clampInt(e.currentTarget.value, 1000, 1e9, 1000) : null)} /></label>
-          <label class="fpe-field"><span>Min free disk (GB)</span><input class="input" type="number" min="1" max="2000" value={c.min_free_disk_gb} onchange={(e) => num('min_free_disk_gb', e.currentTarget.value, 1, 2000)} /></label>
-          <label class="fpe-field"><span>Max RAM use (%)</span><input class="input" type="number" min="50" max="99" value={c.max_ram_percent} onchange={(e) => num('max_ram_percent', e.currentTarget.value, 50, 99)} /></label>
+          <label class="fpe-field" title="Each step’s time budget unless the step sets its own; 0 = no time limit"><span>Step budget (min, 0 = none)</span><input class="input" type="number" min="0" max="10080" value={Math.round(c.default_step_budget_secs / 60)} oninput={(e) => num(e, 'default_step_budget_secs', 0, 10080, 60)} onblur={(e) => num(e, 'default_step_budget_secs', 0, 10080, 60)} data-testid="flow-edit-step-budget" /></label>
+          <label class="fpe-field" title="Blank or 0 = no cap; otherwise at least 1,000"><span>Token cap (blank = none)</span><input class="input" type="number" min="0" placeholder="No cap" value={c.max_total_tokens ?? ''} oninput={cap} onblur={cap} data-testid="flow-edit-token-cap" /></label>
+          <label class="fpe-field"><span>Min free disk (GB)</span><input class="input" type="number" min="1" max="2000" value={c.min_free_disk_gb} oninput={(e) => num(e, 'min_free_disk_gb', 1, 2000)} onblur={(e) => num(e, 'min_free_disk_gb', 1, 2000)} /></label>
+          <label class="fpe-field"><span>Max RAM use (%)</span><input class="input" type="number" min="50" max="99" value={c.max_ram_percent} oninput={(e) => num(e, 'max_ram_percent', 50, 99)} onblur={(e) => num(e, 'max_ram_percent', 50, 99)} /></label>
         </div>
       </fieldset>
 
@@ -126,7 +146,7 @@
 
       <label class="fpe-field">
         <span>Review lenses</span>
-        <input class="input" dir="ltr" placeholder="correctness, security, performance" bind:value={lensesText} onchange={() => (draft.config.review_lenses = splitList(lensesText))} />
+        <input class="input" dir="ltr" placeholder="correctness, security, performance" value={lensesText} oninput={(e) => { lensesText = e.currentTarget.value; draft.config.review_lenses = splitList(lensesText); }} />
       </label>
     </div>
   </details>
@@ -211,5 +231,10 @@
   }
   .mono {
     font-family: var(--font-mono);
+  }
+  @media (max-width: 1024px) {
+    .fpe :global(.input) {
+      font-size: 16px; /* ui-guards: allow — 16px stops iOS zoom-on-focus */
+    }
   }
 </style>

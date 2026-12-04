@@ -6,7 +6,7 @@
 // diagnosis, a DB assist…) fold into their own group. Pure — unit-tested in
 // unit/threadsOrigins.test.ts.
 import type { Session } from '../../lib/api/types';
-import { BACKGROUND_SOURCES } from '../../lib/stores/sessionBuckets';
+import { BACKGROUND_SOURCES, delegatedParentId } from '../../lib/stores/sessionBuckets';
 
 /** `meta.source` of threads embedded in another module (lib/runtimeThreadPort.ts):
  *  they belong to that module, not the Threads list. Together with
@@ -31,19 +31,32 @@ const sourceOf = (s: Session): string | null => {
   return typeof v === 'string' && v !== '' ? v : null;
 };
 
+/** Flow workers may carry their root link without a delegated-thread parent. */
+export function threadParentId(s: (Session & { parent_id?: string | null }) | null | undefined): string | null {
+  if (!s) return null;
+  const root = s.meta?.root_session_id;
+  if (s.meta?.source === 'thread_flow' && typeof root === 'string' && root && root !== s.id) return root;
+  return delegatedParentId(s) ?? s.parent_id ?? null;
+}
+
+/** The focused thread's parents stay open so the selected row is visible. */
+export function threadAncestors(id: string | null, lookup: (id: string) => Session | undefined): Set<string> {
+  const out = new Set<string>();
+  for (let parent = id ? threadParentId(lookup(id)) : null; parent && !out.has(parent); parent = threadParentId(lookup(parent))) {
+    out.add(parent);
+  }
+  return out;
+}
+
+export function isFlowRootSession(s: Pick<Session, 'id' | 'meta'> & { parent_id?: string | null }): boolean {
+  const root = s.meta?.root_session_id;
+  return s.meta?.flow_root === true ||
+    (s.meta?.source === 'thread_flow' && s.meta?.flow_root !== false && (root === s.id || (!root && !s.parent_id && !s.meta?.parent_session_id)));
+}
+
 export function threadOrigin(s: Session): ThreadOrigin {
   const src = sourceOf(s);
-  // A Thread Flow's main root thread belongs in the main Threads list (both
-  // new roots stamped with `flow_root: true` and legacy roots that carried
-  // `source: "thread_flow"` with no distinct `root_session_id`). Its child
-  // stage workers stay grouped under "Flow workers".
-  const rootSid = typeof s.meta?.root_session_id === 'string' ? s.meta.root_session_id : null;
-  if (
-    s.meta?.flow_root === true ||
-    (src === 'thread_flow' && s.meta?.flow_root !== false && (rootSid === null || rootSid === s.id))
-  ) {
-    return 'main';
-  }
+  if (isFlowRootSession(s) || (src === 'thread_flow' && !s.archived && threadParentId(s))) return 'main';
   if (src && (EMBEDDED_THREAD_SOURCES.has(src) || BACKGROUND_SOURCES.has(src))) return 'helper';
   // A personal agent's thread that is not its chat: a routine / manual /
   // proactive run, or work another agent delegated to it.

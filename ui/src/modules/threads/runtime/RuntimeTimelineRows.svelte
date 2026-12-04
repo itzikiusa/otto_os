@@ -12,6 +12,7 @@
   import Icon, { type IconName } from '../../../lib/components/Icon.svelte';
   import { activatePathLink } from '../../../lib/pathLinks/open';
   import Markdown from '../../agents/conversation/Markdown.svelte'; // ui-guards: allow — shared chat markdown
+  import { formatStructuredReply } from './formatStructuredReply';
   import { threadCall } from './agentRows';
   import { parseUserMessageItemWithBadges, type ParsedContextBadge } from './mentionMatcher';
   import { getItemsSubagentRev, type RuntimeProjection } from './projection';
@@ -76,6 +77,7 @@
     /** Keyed streaming message overlay (`itemId -> TurnItem`) from `runtimeViews.liveItems.get(sessionId)`. */
     liveItems?: Record<string, TurnItem>;
     agentName: string;
+    isFlowSession?: boolean;
     agentChatId?: string | null;
     cwd?: string | null;
     workspaceId?: string | null;
@@ -98,6 +100,7 @@
     rows: providedRows,
     liveItems,
     agentName,
+    isFlowSession = false,
     agentChatId = null,
     cwd = null,
     workspaceId = null,
@@ -402,7 +405,8 @@
   {:else if row.kind === 'message' && row.item.type === 'assistant_message'}
     {@const liveItem = liveItems?.[row.item.id]}
     {@const msgItem = liveItem?.type === 'assistant_message' ? liveItem : row.item}
-    {@const mdText = formatAssistantText ? formatAssistantText(msgItem) : msgItem.text}
+    {@const assistantText = formatAssistantText?.(msgItem) ?? msgItem.text}
+    {@const mdText = formatStructuredReply(assistantText, isFlowSession, msgItem.streaming)}
     {@const startIso = msgItem.started_at ?? msgItem.updated_at}
     {@const endIso = msgItem.completed_at ?? msgItem.updated_at}
     {@const activeIso = msgItem.streaming ? startIso : endIso}
@@ -410,6 +414,9 @@
     {@const elapsedMs = !msgItem.streaming && msgItem.started_at && msgItem.completed_at ? Date.parse(msgItem.completed_at) - Date.parse(msgItem.started_at) : 0}
     <div class="rt-assistant" class:streaming={msgItem.streaming} dir="auto" data-rt-msg={msgItem.id} use:tapMeta>
       {#if mdText || !assistantFooter}<Markdown md={mdText} streaming={msgItem.streaming} />{/if}
+      {#if !msgItem.streaming && mdText !== assistantText}
+        <details class="rt-raw-json"><summary>Raw JSON</summary><pre dir="ltr">{msgItem.text}</pre></details>
+      {/if}
       {#if assistantFooter}{@render assistantFooter(msgItem)}{/if}
       <div class="rt-msg-foot">
         {#if assistantClock && activeIso}
@@ -420,9 +427,8 @@
             data-testid="runtime-assistant-time"
           >{msgItem.streaming ? `Started ${assistantClock}` : elapsedMs >= 1000 ? `${assistantClock} · ${formatDuration(elapsedMs)}` : assistantClock}</time>
         {/if}
-        {#if !msgItem.streaming && mdText}
-          {@const copyText = mdText}
-          <button type="button" class="rt-msg-act" aria-label="Copy reply" title="Copy reply" data-testid="runtime-copy-reply" onclick={() => void copyWithToast(copyText, 'reply')}>
+        {#if !msgItem.streaming && msgItem.text}
+          <button type="button" class="rt-msg-act" aria-label="Copy reply" title="Copy reply" data-testid="runtime-copy-reply" onclick={() => void copyWithToast(msgItem.text, 'reply')}>
             <Icon name="copy" size={12} /><span>Copy</span>
           </button>
         {/if}
@@ -460,6 +466,9 @@
 {/each}
 
 <style>
+  .rt-raw-json { margin-block-start: 8px; color: var(--text-dim); font-size: var(--fs-xs); }
+  .rt-raw-json summary { cursor: pointer; }
+  .rt-raw-json pre { overflow: auto; max-block-size: 20rem; }
   .rt-user {
     display: flex;
     flex-direction: column;

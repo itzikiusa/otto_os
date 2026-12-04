@@ -1,10 +1,23 @@
 <script lang="ts">
   // A preset's steps: run or skip each, hand its questions to AI, use several
-  // models, and its time budget (lock waits extend it at run time).
+  // models, and its time budget (lock waits extend it at run time; 0 = the
+  // preset's step budget, which itself may be 0 = no limit).
   import type { FlowStepSpec } from '../../../lib/api/types';
   import { clampInt } from './flowModel';
 
-  let { steps = $bindable() }: { steps: FlowStepSpec[] } = $props();
+  let { steps = $bindable(), defaultBudgetSecs = 0 }: { steps: FlowStepSpec[]; defaultBudgetSecs?: number } = $props();
+  const fallback = $derived(defaultBudgetSecs > 0 ? `${Math.round(defaultBudgetSecs / 60)} min default` : 'No limit');
+
+  /** In-range keystrokes edit the step at once; leaving the box clamps and shows it. */
+  function budget(e: Event & { currentTarget: HTMLInputElement }, i: number): void {
+    const box = e.currentTarget;
+    const v = box.value.trim();
+    const n = Number(v);
+    if (e.type === 'blur') {
+      steps[i].budget_secs = clampInt(v, 0, 10080, Math.round(steps[i].budget_secs / 60)) * 60;
+      box.value = String(Math.round(steps[i].budget_secs / 60));
+    } else if (v !== '' && Number.isInteger(n) && n >= 0 && n <= 10080) steps[i].budget_secs = n * 60;
+  }
 </script>
 
 <fieldset class="fps">
@@ -19,8 +32,9 @@
         </label>
         <label class="fps-opt" title="The conductor answers this step’s questions"><input type="checkbox" bind:checked={steps[i].delegate_to_ai} disabled={!s.enabled} />AI answers</label>
         <label class="fps-opt" title="Run this step with several models and merge"><input type="checkbox" bind:checked={steps[i].multi_model} disabled={!s.enabled} />Multi-model</label>
-        <label class="fps-opt" title="Time budget in minutes">
-          <input class="input fps-min" type="number" min="1" max="240" value={Math.round(s.budget_secs / 60)} disabled={!s.enabled} aria-label="{s.title} budget in minutes" onchange={(e) => (steps[i].budget_secs = clampInt(e.currentTarget.value, 1, 240, 10) * 60)} />min
+        <label class="fps-opt" title="Time budget in minutes (0 = use the run’s step budget: {fallback})">
+          <input class="input fps-min" type="number" min="0" max="10080" value={Math.round(s.budget_secs / 60)} disabled={!s.enabled} aria-label="{s.title} budget in minutes (0 = use the run default)" oninput={(e) => budget(e, i)} onblur={(e) => budget(e, i)} />min
+          {#if s.budget_secs === 0}<span class="fps-hint">· {fallback}</span>{/if}
         </label>
       </li>
     {/each}
@@ -89,5 +103,13 @@
   }
   .fps-min {
     inline-size: 52px;
+  }
+  .fps-hint {
+    color: var(--text-dim);
+  }
+  @media (max-width: 1024px) {
+    .fps-min {
+      font-size: 16px; /* ui-guards: allow — 16px stops iOS zoom-on-focus */
+    }
   }
 </style>

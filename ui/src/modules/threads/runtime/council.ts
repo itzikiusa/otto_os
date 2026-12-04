@@ -59,5 +59,10 @@ export function councilMembers(
  *  seats and syntheses sit under seat 1 as its peers, never as its
  *  background tasks: they are left out. */
 export function linkedChildren(all: readonly RuntimeSession[], parentId: string): RuntimeSession[] {
-  return all.filter((s) => s.parent_id === parentId && !councilOf(s));
+  return all.filter((s) => {
+    const root = s.meta?.root_session_id;
+    const parent = s.meta?.source === 'thread_flow' && typeof root === 'string' && root && root !== s.id
+      ? root : s.parent_id;
+    return parent === parentId && s.id !== parentId && !councilOf(s);
+  });
 }

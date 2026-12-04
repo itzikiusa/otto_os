@@ -19,6 +19,7 @@ test('HIGH #6 RuntimeQueueBar Undo re-enqueues removed prompt without unqueuing 
 
   const s = componentFunctions(threads('runtime/RuntimeQueueBar.svelte'), ['requeueEntry', 'remove'], {
     sessionId: 'sess-1',
+    busyIds: new Set<string>(),
     queued: [
       { id: 'q-a', text: 'Prompt A', attachments: 0, created_at: '2026-12-01T00:00:00Z' },
       { id: 'q-b', text: 'Prompt B', attachments: 0, created_at: '2026-12-01T00:00:01Z' },
@@ -85,7 +86,7 @@ test('HIGH #7 NewThreadStage captures destination workspace & draftKey before ch
   const remembered: { wsId: string; dir: string | null }[] = [];
   const clearedDrafts: { key: string; val: string }[] = [];
 
-  const s = componentFunctions(threads('NewThreadStage.svelte'), ['launch'], {
+  const s = componentFunctions(threads('NewThreadStage.svelte'), ['launch', 'started'], {
     targetWs: 'ws-A',
     scratchActive: false,
     stageDraftKey: 'threads-stage:ws-A:/repo-a',
@@ -93,6 +94,7 @@ test('HIGH #7 NewThreadStage captures destination workspace & draftKey before ch
     homePath: '/Users/me',
     newWt: null,
     flowBar: null,
+    composer: null,
     cwdError: '',
     openInBeside: false,
     auth: { meta: null },

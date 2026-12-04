@@ -113,6 +113,7 @@ export function pollWhileVisible(run: PollRun, opts: PollOptions): Poller {
   let stopped = false;
   let failures = 0;
   let handle: ReturnType<typeof setTimeout> | undefined;
+  let deadline = Infinity;
   let inFlight: AbortController | null = null;
   let rerun = false;
   /** The lane the queued rerun asked for (interactive wins a tie). */
@@ -135,10 +136,17 @@ export function pollWhileVisible(run: PollRun, opts: PollOptions): Poller {
     return jitter > 0 ? Math.round(d * (1 - jitter + Math.random() * 2 * jitter)) : d;
   };
 
-  const schedule = (): void => {
+  const schedule = (keepEarlier = false): void => {
     if (stopped) return;
+    const wait = delay();
+    const nextDeadline = Date.now() + wait;
+    if (keepEarlier && handle !== undefined && deadline <= nextDeadline) return;
     if (handle !== undefined) clearTimeout(handle);
-    handle = setTimeout(() => void tick(true), delay());
+    deadline = nextDeadline;
+    handle = setTimeout(() => {
+      deadline = Infinity;
+      void tick(true);
+    }, wait);
   };
 
   const tick = async (background: boolean): Promise<void> => {
@@ -182,8 +190,9 @@ export function pollWhileVisible(run: PollRun, opts: PollOptions): Poller {
       if (jitter > 0) {
         // Stagger owed wakeups over 50–450 ms to avoid a tab-switch thundering herd.
         const stagger = WAKE_STAGGER_MIN_MS + Math.round(Math.random() * WAKE_STAGGER_SPAN_MS);
+        deadline = Date.now() + stagger;
         handle = setTimeout(() => {
-          handle = undefined;
+          deadline = Infinity;
           void tick(true);
         }, stagger);
       } else {
@@ -197,12 +206,13 @@ export function pollWhileVisible(run: PollRun, opts: PollOptions): Poller {
 
   const onFocusSnap = (): void => {
     if (stopped || docHidden() || inFlight || owed) return;
-    schedule();
+    schedule(true);
   };
 
   const stop = (): void => {
     if (stopped) return;
     stopped = true;
+    deadline = Infinity;
     if (handle !== undefined) clearTimeout(handle);
     inFlight?.abort();
     inFlight = null;

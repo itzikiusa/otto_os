@@ -121,7 +121,7 @@
       revealId: null,
       openPreview: (req: PreviewReq) => openPreview(req),
       openUrl: (url: string, inApp?: boolean) => openUrl(url, inApp),
-      issueUrl: (n: number) => issueUrl(n),
+      issueUrl: (n: number, kind?: 'pr' | 'issue') => issueUrl(n, kind),
       reusePrompt: null,
     })),
   );
@@ -314,9 +314,10 @@
     let best: Repo | null = null;
     for (const r of repos) if (r.remote_url && (cwd === r.path || cwd.startsWith(`${r.path.replace(/\/$/, '')}/`)) && (!best || r.path.length > best.path.length)) best = r;
     const m = best?.remote_url ? GITHUB_REMOTE_RE.exec(best.remote_url) : null;
-    return m ? `https://github.com/${m[1]}/${m[2]}/pull/` : null;
+    return m ? `https://github.com/${m[1]}/${m[2]}` : null;
   });
-  const issueUrl = (n: number): string | null => (issueBaseUrl ? `${issueBaseUrl}${n}` : null);
+  const issueUrl = (n: number, kind: 'pr' | 'issue' = 'pr'): string | null =>
+    issueBaseUrl ? `${issueBaseUrl}/${kind === 'pr' ? 'pull' : 'issues'}/${n}` : null;
   function reusePrompt(text: string): void {
     if (!sessionId) return;
     const sid = sessionId;

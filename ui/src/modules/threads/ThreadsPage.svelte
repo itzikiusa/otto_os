@@ -27,6 +27,7 @@
   import ThreadCanvas from './ThreadCanvas.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   const ThreadInspector = lazyComponent(() => import('./ThreadInspector.svelte'));
+  const ThreadPopoverView = lazyComponent(() => import('./ThreadPopover.svelte'));
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { DetailsCardView, NewThreadStageView, RelatedListView, PullRequestsView, StartRoomView, TerminalDock, ThreadSheetsView } from './threadLazy.svelte';
   import { threadRepos } from './threadRepos.svelte';
@@ -35,10 +36,8 @@
   import { buildThreadMenu } from './threadMenu';
   import ThreadParentChip from './runtime/ThreadParentChip.svelte';
   import ProjectBadge from '../../lib/components/ProjectBadge.svelte';
-  import ThreadPopover from './ThreadPopover.svelte';
   import { CARD_RESERVE, cardFloats } from './threadDetails';
   import { relatedPopover } from './relatedPopover.svelte';
-  import { threadsPageMenu } from './threadsPageMenu';
   import { threadPrefs } from './runtime/threadPrefs.svelte';
   import { prepareDeepLink } from '../../lib/deepLinkOpen';
   import { asThreadSession, isRuntimeThread, runtimeThreads } from './runtime/runtimeThreads.svelte';
@@ -440,9 +439,12 @@
     e.preventDefault();
     e.stopPropagation();
     const target = focused;
-    const threadItems: MenuItem[] = !target ? []
-      : isRuntimeThread(target) ? (await import('./runtime/runtimeMenu')).runtimeThreadMenu(target.id)
-      : buildThreadMenu(target);
+    const [{ threadsPageMenu }, threadItems] = await Promise.all([
+      import('./threadsPageMenu'),
+      !target ? Promise.resolve<MenuItem[]>([])
+        : isRuntimeThread(target) ? import('./runtime/runtimeMenu').then((m) => m.runtimeThreadMenu(target.id))
+        : Promise.resolve(buildThreadMenu(target)),
+    ]);
     ctxMenu.show(ev, threadsPageMenu(
       {
         threadItems,
@@ -565,7 +567,7 @@
         data-icon="more" data-keep
         data-testid="threads-thread-menu"
         bind:this={menuBtn}
-        onpointerenter={() => { TerminalDock.prefetch(); RelatedListView.prefetch(); }}
+        onpointerenter={() => { TerminalDock.prefetch(); RelatedListView.prefetch(); ThreadPopoverView.prefetch(); }}
         onclick={openThreadMenu}
       >
         <Icon name="more" size={14} />
@@ -589,6 +591,13 @@
         <div class="th-center-col" bind:clientWidth={centerWidth}>
           {#if threadListError && !(liveThreadIds.length === 0 && showWelcomeStage)}
             <LoadState what="threads" variant="compact" error={threadListError} onretry={retryThreads} />
+          {/if}
+          {#if relatedPopover.openFor}
+            {@const missing = [ThreadPopoverView, RelatedListView].filter((view) => !view.component)}
+            {@const pending = missing.find((view) => view.error) ?? missing[0]}
+            {#if pending}
+              <LoadState what="the related threads menu" variant="compact" loading={!pending.error} error={pending.error} empty onretry={() => pending.retry()} />
+            {/if}
           {/if}
           <div class="th-stage" style:--thread-card-reserve={cardShown ? `${CARD_RESERVE}px` : '0px'}>
             {#if threadListError && liveThreadIds.length === 0 && showWelcomeStage}
@@ -627,13 +636,11 @@
   <ThreadSheetsView.component />
 {/if}
 
-<!-- ⋯ › Send to another thread…: message a thread, open one beside, start a
-     room — under the toolbar's ⋯ (the details card lists the subagents). -->
-{#if relatedPopover.openFor && menuBtn && RelatedListView.component}
-  {@const relatedId = relatedPopover.openFor}
-  <ThreadPopover anchor={menuBtn} label="Send to another thread" testid="threads-related-popover" onclose={() => relatedPopover.close()}>
-    <RelatedListView.component threadId={relatedId} onstartroom={(sid: string) => (roomSessionId = sid)} ondone={() => relatedPopover.close()} />
-  </ThreadPopover>
+<!-- ⋯ › Send to another thread… -->
+{#if relatedPopover.openFor && menuBtn && ThreadPopoverView.component && RelatedListView.component}
+  <ThreadPopoverView.component anchor={menuBtn} label="Send to another thread" testid="threads-related-popover" onclose={() => relatedPopover.close()}>
+    <RelatedListView.component threadId={relatedPopover.openFor} onstartroom={(sid: string) => (roomSessionId = sid)} ondone={() => relatedPopover.close()} />
+  </ThreadPopoverView.component>
 {/if}
 
 {#if roomSessionId && StartRoomView.component}

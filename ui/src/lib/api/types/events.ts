@@ -648,8 +648,11 @@ export type OttoEvent =
   | {
       /** A Thread Flow run changed (run, step, task, question, finding, agent,
        *  metrics or summary) — workspace-scoped; `payload` is that entity's
-       *  new row (`metrics`: FlowRunMetrics; `summary`: summary_markdown +
-       *  comparison). Patched in place by the Threads flow store. */
+       *  new row (`run`: a lean header — status, timestamps, error, current
+       *  step — merged over the held run; `metrics`: FlowRunMetrics;
+       *  `summary`: summary_markdown + comparison). `_clipped: true` marks a
+       *  payload the daemon cut to size: the store refetches the snapshot
+       *  instead of patching it in. Patched in place by the Threads flow store. */
       type: 'thread_flow_updated';
       workspace_id: Id;
       run_id: Id;

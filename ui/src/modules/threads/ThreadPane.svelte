@@ -429,7 +429,8 @@
     </header>
   {/if}
 
-  {#if runtime}<LazyMount lazy={FlowBanner} what="the flow" variant="compact" quiet props={{ sessionId: paneId, workspaceId: runtime.workspace_id }} />{/if}
+  <!-- Keyed by thread: the bar's collapsed / busy / error-open state never carries to another thread. -->
+  {#if runtime}{#key paneId}<LazyMount lazy={FlowBanner} what="the flow" variant="compact" quiet props={{ sessionId: paneId, workspaceId: runtime.workspace_id }} />{/key}{/if}
   <div class="tp-body">
     {#if !session}
       <EmptyState

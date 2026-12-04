@@ -144,13 +144,36 @@ export function mergeHistoryPage(p: RuntimeProjection, page: RuntimeSnapshot): R
 
 /** Trim older history turns from a live projection when returning to the live tail
  *  or exceeding the active-view byte ceiling, preserving `hasOlder` and cursor. */
-export function trimProjectionToTail(p: RuntimeProjection, keepTurns: number): RuntimeProjection {
+export function trimProjectionToTail(p: RuntimeProjection, keepTurns: number, selectedItemId?: string): RuntimeProjection {
   if (p.turns.length <= keepTurns) return p;
   const dropCount = p.turns.length - keepTurns;
   const keptTurns = p.turns.slice(dropCount);
   const keptTurnIds = new Set(keptTurns.map((t) => t.id));
   const minOrd = minTurnOrdinal(keptTurns);
-  const keptItems = p.items.filter((it) => !it.turn_id || keptTurnIds.has(it.turn_id));
+  // Keep old live cards and the inspected subagent together with their activity.
+  const byId = getItemIndex(p.items);
+  const active = new Set(p.session?.background_tasks?.flatMap((task) => task.item_id ? [task.item_id] : []) ?? []);
+  if (selectedItemId) active.add(selectedItemId);
+  const children = new Map<string, string[]>();
+  for (const item of p.items) {
+    if (!isTerminalItem(item.status)) active.add(item.id);
+    if (item.parent_item_id) {
+      const siblings = children.get(item.parent_item_id);
+      if (siblings) siblings.push(item.id);
+      else children.set(item.parent_item_id, [item.id]);
+    }
+  }
+  // Iterating a Set visits the children added during iteration, once each.
+  for (const id of active) for (const child of children.get(id) ?? []) active.add(child);
+  const protectedItems = new Set<string>();
+  for (const id of active) {
+    let cur: TurnItem | undefined = p.items[byId.get(id) ?? -1];
+    while (cur && !protectedItems.has(cur.id)) {
+      protectedItems.add(cur.id);
+      cur = p.items[byId.get(cur.parent_item_id ?? '') ?? -1];
+    }
+  }
+  const keptItems = p.items.filter((it) => !it.turn_id || keptTurnIds.has(it.turn_id) || protectedItems.has(it.id));
   const keptRequests = p.requests.filter((r) => r.status === 'pending' || !r.turn_id || keptTurnIds.has(r.turn_id));
   const keptPlans = p.plans.filter((pl) => !pl.turn_id || keptTurnIds.has(pl.turn_id));
   return {
@@ -292,13 +315,44 @@ function getTurnIndex(turns: readonly ProviderTurn[]): Map<string, number> {
   return map;
 }
 
+function isTerminalItem(status: TurnItem['status']): boolean {
+  return status === 'completed' || status === 'failed' || status === 'cancelled' || status === 'interrupted';
+}
+
+const IMMUTABLE_DETAIL_FIELDS = ['prompt', 'input'] as const;
+
+function mergeMissingDetail(prev: TurnItem, detail: TurnItem): TurnItem {
+  if (prev.type !== detail.type) return prev;
+  const old = prev as TurnItem & Partial<Record<typeof IMMUTABLE_DETAIL_FIELDS[number], unknown>>;
+  const incoming = detail as typeof old;
+  const missing = IMMUTABLE_DETAIL_FIELDS.filter((key) => old[key] == null && incoming[key] != null);
+  return missing.length
+    ? { ...prev, ...Object.fromEntries(missing.map((key) => [key, incoming[key]])) }
+    : prev;
+}
+
+function isLaterTimestamp(a: string, b: string): boolean {
+  const aMs = Date.parse(a);
+  const bMs = Date.parse(b);
+  if (aMs !== bMs) return aMs > bMs;
+  // Provider events can differ within one millisecond. Date.parse truncates
+  // that precision, so compare fractional seconds when it reports a tie.
+  const fraction = (value: string): number => Number(/:\d{2}(\.\d+)/.exec(value)?.[1] ?? 0);
+  return fraction(a) > fraction(b);
+}
+
 export function replaceHydratedItem(p: RuntimeProjection, item: TurnItem): RuntimeProjection {
   let mergedItem = item;
   const baseIndex = getItemIndex(p.items);
   const prevIdx = baseIndex.get(item.id);
-  if (item.type === 'file_change' && !item.diff_str && prevIdx !== undefined) {
-    const prev = p.items[prevIdx];
-    if (prev?.type === 'file_change' && prev.diff_str) {
+  const prev = prevIdx === undefined ? undefined : p.items[prevIdx];
+  if (prev) {
+    const newer = isLaterTimestamp(prev.updated_at, item.updated_at);
+    const regressed = isTerminalItem(prev.status) && !isTerminalItem(item.status);
+    if (newer || regressed) {
+      mergedItem = mergeMissingDetail(prev, item);
+      if (mergedItem === prev) return p;
+    } else if (item.type === 'file_change' && prev.type === 'file_change' && !item.diff_str && prev.diff_str) {
       mergedItem = { ...item, diff_str: prev.diff_str };
     }
   }

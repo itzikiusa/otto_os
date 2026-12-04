@@ -4,11 +4,10 @@
   import type { FlowRunSnapshot, FlowTaskStatus } from '../../../lib/api/types';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
-  import { threads } from '../threadsStore.svelte';
   import FlowBadge from './FlowBadge.svelte';
   import { TASK_STATUS, compactNumber, taskMeta } from './flowModel';
+  import { openFlowThread } from './flowNav';
   import { harnessLabel, modelLabel } from './flowProviders';
-  import { runtimeThreads } from '../runtime/runtimeThreads.svelte';
   import { plural } from '../../../lib/plural';
 
   let { snap }: { snap: FlowRunSnapshot } = $props();
@@ -16,12 +15,6 @@
   const tasks = $derived(filter ? snap.tasks.filter((t) => t.status === filter) : snap.tasks);
   // Per-status counts, so the filter says where the work is before it's opened.
   const byStatus = $derived(snap.tasks.reduce<Record<string, number>>((n, t) => ((n[t.status] = (n[t.status] ?? 0) + 1), n), {}));
-
-  /** A worker thread may not be in the list yet (a flow spawns it): load, then open. */
-  async function openWorker(sid: string): Promise<void> {
-    await runtimeThreads.loadOne(sid).catch(() => undefined);
-    threads.selectThread(sid);
-  }
 </script>
 
 {#if snap.tasks.length === 0}
@@ -54,14 +47,15 @@
           {#if t.tokens_used}<span>{compactNumber(t.tokens_used)} tokens</span>{/if}
           {#if t.assigned_session_id}
             {@const sid = t.assigned_session_id}
-            <button type="button" class="ftv-link" data-testid="flow-task-open-{t.id}" onclick={() => void openWorker(sid)}>
+            <button type="button" class="ftv-link" data-testid="flow-task-open-{t.id}" onclick={() => void openFlowThread(sid)}>
               <Icon name="external" size={12} />Open worker thread
             </button>
           {/if}
         </div>
         {#if t.skill_checks.length > 0 || t.required_skills.length > 0}
           <div class="ftv-checks" aria-label="Skill and eval checks">
-            {#each t.skill_checks as c (c.skill + (c.kind ?? ''))}
+            <!-- By position: a PATCHed task may list one skill twice (a key clash crashes the board). -->
+            {#each t.skill_checks as c, i (i)}
               <span class="ftv-check" class:pass={c.passed === true} class:fail={c.passed === false} title="{c.passed === true ? 'Passed' : c.passed === false ? 'Failed' : 'Pending'}{c.detail ? ` — ${c.detail}` : ''}" data-state={c.passed === true ? 'passed' : c.passed === false ? 'failed' : 'pending'}>
                 <Icon name={c.passed === true ? 'check' : c.passed === false ? 'x' : 'clock'} size={12} />{c.kind === 'eval' ? 'eval · ' : ''}{c.skill}
               </span>
@@ -170,6 +164,11 @@
   }
   .ftv-link:hover {
     text-decoration: underline;
+  }
+  @media (pointer: coarse) {
+    .ftv-link {
+      min-block-size: 44px;
+    }
   }
   .ftv-check {
     display: inline-flex;

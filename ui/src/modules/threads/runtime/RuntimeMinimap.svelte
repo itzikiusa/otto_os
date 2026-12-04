@@ -24,12 +24,13 @@
     /** The timeline's message ids (memoized: changes only when one is added). */
     messageIds: readonly string[];
     scroller: HTMLElement | null;
+    paneEl: HTMLElement | null;
     /** Render the target row (or full window) and stop following the bottom, before a jump. */
     onexpand: (targetId?: string) => void;
     /** This pane is the focused one (⌥↑ / ⌥↓ with focus on the page body). */
     focused?: boolean;
   }
-  let { sessionId, items, turns, messageIds, scroller, onexpand, focused = false }: Props = $props();
+  let { sessionId, items, turns, messageIds, scroller, paneEl, onexpand, focused = false }: Props = $props();
 
   const turnsKey = $derived(turns.map((t) => t.status).join());
   const ticks = $derived.by((): MinimapTick[] => {
@@ -202,7 +203,7 @@
   $effect(() => {
     const onKey = (e: KeyboardEvent): void => {
       if (!e.altKey || e.metaKey || e.ctrlKey || e.shiftKey || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
-      const pane = scroller?.parentElement;
+      const pane = paneEl;
       const t = e.target as Element | null;
       // Inside this pane (not while typing), or outside every thread pane —
       // the page after clicking the conversation text — while it is the focused one.
@@ -222,7 +223,7 @@
     };
     const onJumpChord = (e: KeyboardEvent): void => {
       if (!((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'j')) return;
-      const pane = scroller?.parentElement;
+      const pane = paneEl;
       const t = e.target as Element | null;
       const here = !!t && (pane?.contains(t) || (untrack(() => focused) && !t.closest('section.rt')));
       if (!pane || !here || !untrack(() => ticks.length)) return;
