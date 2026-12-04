@@ -12,6 +12,7 @@ import {
 } from '../db-view-prefs';
 import { insertFavorite, loadReconciledSidebarStorage, mergeSavedOrder, persistKnownSidebarModules, reorderAmong } from '../sidebar';
 import { newId } from '../id';
+import { isEmbedded } from '../desktop';
 
 export type ThemeName = 'native' | 'pro-dark' | 'warm';
 export type SchemePref = 'auto' | 'light' | 'dark';
@@ -171,10 +172,12 @@ class UiStore {
   rightWidth = $state(clampRight(Number(lsGet(LS.rightWidth)) || 300));
   railWidth = $state(clampRail(Number(lsGet(LS.railWidth)) || 240));
   /** Agent-mode right panel: which Browser implementation to show (Settings →
-   *  Browser). The Browser module (v2) by default; a device that explicitly
-   *  chose the classic per-session panel (a stored 'v1') keeps it. */
+   *  Browser). The Browser module (v2) by default; a desktop app that
+   *  explicitly chose the classic per-session panel (a stored 'v1') keeps it.
+   *  Off the desktop app classic would be a third-party iframe most sites
+   *  refuse, so the web always gets v2 (Otto's streamed Chromium). */
   browserPanelVersion: BrowserPanelVersion = $state(
-    lsGet(LS.browserPanelVersion) === 'v1' ? 'v1' : 'v2',
+    lsGet(LS.browserPanelVersion) === 'v1' && isTauri && !isEmbedded ? 'v1' : 'v2',
   );
   /** Browser page: the agent (terminal + ask bar, the Detail pane's Agent view) is shown. */
   browserAgentOpen = $state(lsGet(LS.browserAgentOpen) !== '0'); // default open
@@ -546,7 +549,7 @@ class UiStore {
     lsSet(LS.apiBuilderH, '0');
   }
   setBrowserPanelVersion(v: BrowserPanelVersion): void {
-    this.browserPanelVersion = v;
+    this.browserPanelVersion = isTauri && !isEmbedded ? v : 'v2';
     lsSet(LS.browserPanelVersion, v);
   }
   setBrowserAgentOpen(on: boolean): void {

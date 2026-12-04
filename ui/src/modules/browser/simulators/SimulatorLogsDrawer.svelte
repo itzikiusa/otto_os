@@ -4,6 +4,7 @@
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { announceShown } from '../../../lib/announce.svelte';
   import type { SimLogServerMsg } from '../../../lib/api/types';
+  import { followTail } from '../live/liveHelpers';
 
   export type SimLogEntry = Extract<SimLogServerMsg, { type: 'log' }> & { id: number };
   export type SimLogStatus = 'idle' | 'connecting' | 'live' | 'disconnected' | 'error';
@@ -53,7 +54,7 @@
       </button>
     </div>
   </div>
-  <div class="simv-logs-body scroll-thin" dir="ltr">
+  <div class="simv-logs-body scroll-thin" dir="ltr" use:followTail={logs}>
     {#if logs.length === 0 && (status === 'error' || status === 'disconnected')}
       <LoadState
         what="device logs"
@@ -90,6 +91,12 @@
   .simv-icon {
     width: 26px;
     height: 26px;
+  }
+  @media (pointer: coarse) {
+    .simv-icon {
+      min-width: var(--hit-min);
+      min-height: var(--hit-min);
+    }
   }
   .simv-logs {
     display: flex;

@@ -30,6 +30,8 @@
   let cardEl = $state<HTMLElement | null>(null);
   let inputEl = $state<HTMLInputElement | null>(null);
   let primaryBtnEl = $state<HTMLButtonElement | null>(null);
+  let stayBtnEl = $state<HTMLButtonElement | null>(null);
+  const msgId = $props.id();
   $effect(() => {
     const _m = message;
     const _k = kind;
@@ -38,6 +40,9 @@
     if (_c && _k === 'prompt' && inputEl) {
       inputEl.focus({ preventScroll: true });
       inputEl.select();
+    } else if (_c && _k === 'beforeunload' && stayBtnEl) {
+      // Leaving discards the page's work: the safe answer takes focus.
+      stayBtnEl.focus({ preventScroll: true });
     } else if (_c && primaryBtnEl) {
       primaryBtnEl.focus({ preventScroll: true });
     } else {
@@ -62,6 +67,7 @@
   role="alertdialog"
   aria-modal="false"
   aria-label={`${host} says`}
+  aria-describedby={msgId}
   tabindex="-1"
   bind:this={cardEl}
   {onkeydown}
@@ -69,9 +75,9 @@
 >
   <p class="from"><span dir="ltr">{host}</span> says</p>
   {#if kind === 'beforeunload'}
-    <p class="msg">Leave this page? Changes you made may not be saved.</p>
+    <p class="msg" id={msgId}>Leave this page? Changes you made may not be saved.</p>
   {:else}
-    <p class="msg">{message}</p>
+    <p class="msg" id={msgId}>{message}</p>
   {/if}
   {#if kind === 'prompt'}
     <input dir="auto" class="input answer" bind:this={inputEl} bind:value={text} aria-label="Answer to the page" disabled={!canAnswer} />
@@ -82,7 +88,7 @@
     {:else if kind === 'alert'}
       <button class="btn primary" bind:this={primaryBtnEl} onclick={() => onanswer(true)}>Close</button>
     {:else if kind === 'beforeunload'}
-      <button class="btn" onclick={() => onanswer(false)}>Stay</button>
+      <button class="btn" bind:this={stayBtnEl} onclick={() => onanswer(false)}>Stay</button>
       <button class="btn primary" bind:this={primaryBtnEl} onclick={() => onanswer(true)}>Leave</button>
     {:else if kind === 'prompt'}
       <button class="btn" onclick={() => onanswer(false)}>Cancel</button>

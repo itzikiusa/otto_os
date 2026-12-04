@@ -72,6 +72,10 @@ pub struct LiveAudit {
 
 #[async_trait::async_trait]
 pub trait LiveHooks: Send + Sync {
+    /// Confirm a persistent tab still exists before committing a live open.
+    async fn tab_exists(&self, _tab_id: &str) -> bool {
+        true
+    }
     /// Best-effort; must never fail the action being audited.
     async fn audit(&self, entry: LiveAudit);
     /// A session opened / became ready / crashed / closed.

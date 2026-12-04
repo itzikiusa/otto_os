@@ -13,6 +13,7 @@
   import { isAbortError } from '../../lib/api/client';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { registry } from '../../lib/commands.svelte';
+  import { keyContext } from '../../lib/keys';
   import { nativeBrowser, nativeBrowserAvailable, type Rect } from '../../lib/nativeBrowser';
   import * as browserApi from '../../lib/api/browser';
   import type { BrowserCredential, BrowserInspectedElement, SimDevice } from '../../lib/api/types';
@@ -42,13 +43,13 @@
   import BrowserUrlBar from './BrowserUrlBar.svelte';
   import type LiveBrowserStageView from './live/LiveBrowserStage.svelte';
   import type { LiveViewState } from './live/protocol';
-  import LiveEngineSetup from './live/LiveEngineSetup.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   const AgentDockChunk = lazyComponent(() => import('./AgentDock.svelte'));
   const BrowserSummaryChunk = lazyComponent(() => import('./BrowserSummary.svelte'));
   import LazyMount from '../../lib/components/LazyMount.svelte';
   // The live (remote engine) stage loads with the first live tab.
   const LiveBrowserStage = lazyComponent(() => import('./live/LiveBrowserStage.svelte'));
+  const LiveEngineSetup = lazyComponent(() => import('./live/LiveEngineSetup.svelte')); // only before the engine is ready
   const SimulatorView = lazyComponent(() => import('./simulators/SimulatorView.svelte')); // rare: loads on first use
   import {
     DEFAULT_EMULATION_STATE,
@@ -175,11 +176,12 @@
       : null,
   );
 
-  // Learn whether the daemon engine exists (and is installed) once a live
-  // tab needs it. Never installs anything — that's an explicit click.
+  // Learn whether the daemon engine exists once a live tab needs it — on the
+  // web at once, so a first address can open live. Never installs anything;
+  // after a failed read only the setup pane's Retry asks again (no loop).
   $effect(() => {
-    if (!activeRemote) return;
-    if (browserLive.status || browserLive.loading || browserLive.supported === false) return;
+    if (!activeRemote && nativeBrowserAvailable) return;
+    if (browserLive.status || browserLive.loading || browserLive.loadError || browserLive.supported === false) return;
     void browserLive.load();
   });
 
@@ -334,10 +336,8 @@
     void nativeBrowser.eval(active.id, `window.__ottoOverlay && window.__ottoOverlay.setPicking(${pickMode})`);
   }
 
-  // Pick mode is per-tab-load, not per-tab — reset it when the active LIVE
-  // TAB actually changes (not on every `activeLive` object identity change,
-  // which happens on every annotation-list update too and would otherwise
-  // flip picking back off right after a mark round-trips).
+  // Reset picking when the active live TAB changes — by id, not object
+  // identity (every annotation update replaces the object).
   let lastLiveId: string | null = null;
   $effect(() => {
     const id = activeLive?.id ?? null;
@@ -358,13 +358,11 @@
     }
   }
 
-  // Poll while a live tab is active — even outside pick mode, so marks made
-  // just before switching tabs still drain, and existing marks stay
-  // highlighted across scroll/DOM changes.
+  // Poll while picking or while this page has marks to keep highlighted.
   $effect(() => {
-    if (!nativeBrowserAvailable) return;
     const active = activeLive;
-    if (!active) return;
+    // Idle (not picking, no marks on this page): nothing to drain or draw.
+    if (!active || !(pickMode || browser.annotations.some((a) => a.url === active.url))) return;
     const id = active.id;
     const url = active.url;
     // Shared poll chain: never overlaps a stalled `browser_eval`, and pauses
@@ -374,24 +372,15 @@
   });
 
   // ── Live tab: credential autofill (user-triggered, key icon) ───────────
-  // Distinct from `browser_login` (the governed AGENT tool, `crates/otto-
-  // server/src/routes/browser.rs`'s `/browser/login` route) — that drives an
-  // off-screen CDP session server-side and never touches a visible tab. This
-  // fills the credential straight into the tab the user is looking at, via
-  // `browser_eval`, and NEVER submits the form — the user reviews and
-  // submits it themselves. The key icon only appears when ALL of: a live
-  // tab is active, its host matches a stored credential's domain, the
-  // CURRENT page actually has a password field right now (not just "this
-  // domain has one somewhere"), and the page isn't plain `http:` on a
-  // non-loopback host (credentials over unencrypted transport is the one
-  // case this refuses outright, loopback dev servers excepted).
+  // Not the agent's `browser_login` (off-screen CDP): this fills the visible
+  // native tab via `browser_eval` and NEVER submits. The key shows only when a
+  // stored credential matches the host, the page has a password field now,
+  // and it isn't plain http on a non-loopback host.
   let credentials: BrowserCredential[] = $state([]);
   $effect(() => {
     const id = ws.currentId;
-    if (!id) {
-      credentials = [];
-      return;
-    }
+    credentials = []; // never a previous workspace's accounts; autofill is native-only
+    if (!id || !nativeBrowserAvailable) return;
     let aborted = false;
     void browserApi
       .listCredentials(id)
@@ -415,10 +404,8 @@
   });
   const matchedCredential = $derived(matchedCredentials[0] ?? null);
 
-  // Whether the CURRENT page (not just the domain) actually has a password
-  // field right now — polled only while a domain match exists, so a normal
-  // browsing session with no matching credential never pays for the extra
-  // `browser_eval` round-trip.
+  // Whether the CURRENT page has a password field — polled only while a
+  // stored credential matches the domain.
   let hasLoginForm = $state(false);
   $effect(() => {
     if (!nativeBrowserAvailable) return;
@@ -475,10 +462,8 @@
     }
   }
 
-  // Reflect live-tab in-page navigations and `window.open()` through a single
-  // ref-counted native event hub so multiple mounted BrowserView instances
-  // (e.g. Browser page + embedded panels / split ThreadInspector) never open
-  // duplicate tabs or double-inject the overlay.
+  // In-page navigations and `window.open()` via one ref-counted native event
+  // hub, so several mounted BrowserViews never duplicate tabs or overlays.
   $effect(() => {
     if (!nativeBrowserAvailable) return;
     return nativeEventHub.attach(nativeBrowser, {
@@ -496,11 +481,8 @@
     });
   });
 
-  // Destroy the native webview for any live tab this view previously knew
-  // about that's no longer in the tab list (closed via TabStrip's ✕). Never
-  // closeAll()/hideAll() here — this component may share the window with
-  // another native-browser host (e.g. the right-panel Browser tab), and those
-  // commands aren't scoped past the window, so they'd tear down its tabs too.
+  // Destroy the native webview of a live tab closed via ✕. Never closeAll()/
+  // hideAll(): another native-browser host (right panel) shares the window.
   let knownLiveIds = new Set<string>();
   $effect(() => {
     if (!nativeBrowserAvailable) return;
@@ -514,11 +496,8 @@
     knownLiveIds = current;
   });
 
-  // Cap live native webviews (perf SB-14): every live tab kept a hidden
-  // WKWebView — its own WebContent process, JS timers and media — for as long
-  // as the tab existed. Keep the MAX_LIVE_WEBVIEWS most recently shown; close
-  // older hidden ones. Re-activating one re-opens it at the tab's current URL
-  // — in-page state (scroll, form input) is lost, like Safari's tab discarding.
+  // Cap live native webviews (perf SB-14): keep the most recently shown few;
+  // a closed one re-opens at the tab's URL (in-page state lost, like Safari).
   const MAX_LIVE_WEBVIEWS = 4;
   $effect(() => {
     if (!nativeBrowserAvailable) return;
@@ -547,17 +526,20 @@
     return !t ? t : /^[a-z][a-z0-9+.-]*:\/\//i.test(t) ? t : `https://${t}`;
   }
   async function go(): Promise<void> {
+    if (/\s/.test(urlInput.trim())) { toasts.warn('Enter a web address', 'For example example.com/docs'); return; }
     const url = normalize(urlInput);
     if (!url) return;
     urlInput = url;
     try {
+      // On the web a first address opens live when the engine is ready (Reader otherwise).
+      if (!browser.activeTab && !nativeBrowserAvailable && browserLive.ready) { await browser.openLiveTab(url); return; }
       await browser.navigate(url);
       const tab = browser.activeTab;
       if (tab && tab.mode === 'reader') recordReaderVisit(tab.id, tab.url || url);
       browser.summary = '';
     } catch (e) { if (!browser.pageError) toastError('Couldn’t load page', e); }
   }
-  function newTab(): void { urlInput = ''; browser.deselect(); }
+  function newTab(): void { urlInput = ''; browser.deselect(); requestAnimationFrame(focusUrl); }
 
   const liveUnavailable = $derived(browser.activeTab?.mode === 'live' && !activeLive && !activeRemote);
   const liveCapable = $derived(nativeBrowserAvailable || browserLive.supported !== false);
@@ -584,16 +566,14 @@
     }
   }
 
-  async function saveToVault(vaultId: number): Promise<void> {
-    const url = browser.activeTab?.url;
-    if (!url || vaultSaving) return;
+  async function saveToVault(vaultId: number, url: string, derived: string): Promise<void> {
+    if (vaultSaving) return;
     vaultSaving = true;
     try {
       // Always pass a summary — the prior /summarize output when present,
       // else a slice of the already-fetched page markdown. Either way this
       // keeps the daemon on the caller-supplied-summary path (no second page
       // fetch); omitting it would make vault-save re-fetch the URL server-side.
-      const derived = browser.summary || browser.page?.markdown?.slice(0, 4000) || '';
       const resp = await browser.vaultSave(url, vaultId, derived);
       toasts.success('Saved to vault', resp.note_path);
     } catch (e) {
@@ -604,7 +584,10 @@
   }
 
   async function doVaultSave(e: MouseEvent): Promise<void> {
-    if (!browser.activeTab?.url) return;
+    // Snapshot the page now: picking a vault must not save a tab switched to meanwhile.
+    const url = browser.activeTab?.url;
+    if (!url) return;
+    const derived = browser.summary || browser.page?.markdown?.slice(0, 4000) || '';
     const { vault } = await import('../vault/vault.svelte'); // rare: loads on first use
     if (vault.vaults.length === 0) await vault.load();
     if (vault.vaults.length === 0) {
@@ -612,22 +595,20 @@
       return;
     }
     if (vault.vaults.length === 1) {
-      await saveToVault(vault.vaults[0].id);
+      await saveToVault(vault.vaults[0].id, url, derived);
       return;
     }
     const items: MenuItem[] = vault.vaults.map((v) => ({
       label: v.name,
       icon: 'note',
-      action: () => void saveToVault(v.id),
+      action: () => void saveToVault(v.id, url, derived),
     }));
     ctxMenu.show(e, items);
   }
 
   function toggleDevicePreview(): void {
     if (!emulation.enabled) {
-      if (nativeBrowserAvailable && browserLive.renderer === 'native') {
-        browserLive.setPref('remote');
-      }
+      browserLive.override = 'remote'; // for this preview only (cleared below)
       if (browser.activeTab && browser.activeTab.mode !== 'live') {
         void browser.setMode(browser.activeTab.id, 'live');
       }
@@ -638,11 +619,11 @@
   }
 
   function toggleInspector(): void {
-    if (!inspectorOpen && nativeBrowserAvailable && browserLive.renderer === 'native') {
-      browserLive.setPref('remote');
-    }
+    if (!inspectorOpen) browserLive.override = 'remote';
     inspectorOpen = !inspectorOpen;
   }
+  // Preview and inspector borrow Otto's Chromium; the saved engine comes back when both are off.
+  $effect(() => { if (!emulation.enabled && !inspectorOpen) browserLive.override = null; });
 
   async function markInspectedElement(el: BrowserInspectedElement): Promise<void> {
     const url = browser.activeTab?.url;
@@ -669,6 +650,22 @@
 
   const isBookmarked = $derived(browserBookmarks.has(browser.activeTab?.url));
 
+  // ⌘L → address, ⌘R → reload the live or Reader page. The streamed page's own
+  // key sink handles both itself while it has focus.
+  $effect(() => {
+    if (embedded) return;
+    const claim = (e: KeyboardEvent): boolean => {
+      const k = e.key.toLowerCase();
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || (k !== 'l' && k !== 'r') || ui.overlayOpen) return false;
+      if ((document.activeElement as HTMLElement | null)?.matches('.web-pane textarea.sink')) return false;
+      e.preventDefault();
+      if (k === 'l') focusUrl(); else if (activeLive || activeRemote) liveNav('reload'); else void readerNav('reload');
+      return true;
+    };
+    keyContext.pageChords = claim;
+    return () => { if (keyContext.pageChords === claim) keyContext.pageChords = null; };
+  });
+
   // ⌘K: the page's verbs (the module page only — the docked panel copy of this
   // view would register the same commands twice).
   $effect(() => {
@@ -676,7 +673,7 @@
     const tab = browser.activeTab;
     const hasUrl = !!tab?.url;
     return registry.register('browser', [
-      { id: 'browser.newTab', title: 'New browser tab', group: 'Browser', keywords: 'open url page', run: () => { newTab(); requestAnimationFrame(focusUrl); } },
+      { id: 'browser.newTab', title: 'New browser tab', group: 'Browser', keywords: 'open url page', run: newTab },
       { id: 'browser.address', title: 'Go to an address…', group: 'Browser', keywords: 'url location bar navigate', run: focusUrl },
       { id: 'browser.summarize', title: 'Summarize this page', group: 'Browser', keywords: 'tl;dr digest ai', disabled: !hasUrl, run: () => void doSummarize() },
       { id: 'browser.reader', title: 'Use Reader view', group: 'Browser', keywords: 'markdown text mode', disabled: !tab || tab.mode === 'reader', run: () => toggleMode('reader') },
@@ -750,7 +747,7 @@
       toggleDevice: toggleDevicePreview,
       toggleInspector,
       screenshot: () => void remoteView?.captureScreenshot('viewport'),
-      simulators: openSimulators,
+      simulators: embedded ? openSimulators : undefined,
       summarize: () => void doSummarize(),
       vaultSave: (e) => void doVaultSave(e),
       toggleMarksRail: () => toggleView('marks'),
@@ -762,7 +759,7 @@
 
   <div class="body" class:sim-split={!!mirroredSim && simSplit}>
     {#if !fullSimActive}
-      <div class="web-pane">
+      <div class="web-pane" class:stack={liveUnavailable} id="browser-tabpanel" role="tabpanel">
         {#if browser.tabsError || (browser.loadingTabs && !browser.tabs.length)}
           <LoadState what="browser tabs" variant="page" loading={browser.loadingTabs} error={browser.tabsError} empty
             onretry={() => ws.currentId && void browser.loadTabs(ws.currentId)} />
@@ -790,7 +787,7 @@
             onreader={() => toggleMode('reader')}
           />
         {:else if activeRemote}
-          <LiveEngineSetup onreader={() => toggleMode('reader')} />
+          <LazyMount lazy={LiveEngineSetup} what="live browsing setup" variant="panel" props={{ onreader: () => toggleMode('reader') }} />
         {:else}
           {#if liveUnavailable}
             <div class="live-note">
@@ -827,7 +824,7 @@
           <Tabs label="Marks or agent" value={view} onchange={(v) => showView(v)} idBase="brw-pane"
             tabs={[...(canShowMarksRail ? [{ id: 'marks' as const, label: 'Marks', count: browser.annotations.length }] : []), ...(embedded ? [] : [{ id: 'agent' as const, label: 'Agent' }])]} />
         {/snippet}
-        <div class="pane-view" hidden={view !== 'marks'}><NotesRail annotations={browser.annotations} liveMode={!!activeLive || !!activeRemote}
+        <div class="pane-view" hidden={view !== 'marks'}><NotesRail annotations={browser.annotations} liveMode={!!activeLive || !!activeRemote} remote={!!activeRemote}
           onfocusmark={!activeLive && !activeRemote && browser.page ? (sel) => readerView?.scrollToMark(sel) : undefined} /></div>
         {#if !embedded && view === 'agent'}<div class="pane-view"><LazyMount lazy={AgentDockChunk} what="browser agent" quiet /></div>{/if}
       </DetailPane>
@@ -873,9 +870,10 @@
   .body, .web-pane { flex: 1; display: flex; min-height: 0; min-width: 0; position: relative; }
   @media (max-width: 640px) { .body.sim-split { flex-direction: column; } }
   @media (max-width: 640px), (max-height: 500px) { .web-pane { flex-direction: column; } }
+  .web-pane.stack { flex-direction: column; }
   .pane-view { flex: 1; display: flex; flex-direction: column; min-height: 0; }
   .pane-view[hidden] { display: none; }
-  .live-note { position: absolute; inset-inline: 12px; inset-block-start: 8px; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-block: 6px; padding-inline: 10px 8px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--info-soft); color: var(--text); font-size: var(--fs-s); }
+  .live-note { margin-block: 8px 0; margin-inline: 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-block: 6px; padding-inline: 10px 8px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--info-soft); color: var(--text); font-size: var(--fs-s); }
   .live-note .grow { flex: 1; }
   .live-host { flex: 1; min-width: 0; min-height: 0; }
 </style>

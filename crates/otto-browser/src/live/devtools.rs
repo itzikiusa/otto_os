@@ -114,25 +114,20 @@ pub fn redact_network_url(raw: &str) -> String {
         .collect()
 }
 
-fn format_remote_object(arg: &Value) -> String {
-    if let Some(s) = arg.get("value").and_then(Value::as_str) {
-        return s.to_string();
+fn format_remote_object(arg: &Value, cap: usize) -> String {
+    let value = &arg["value"];
+    if let Some(text) = value.as_str() {
+        return cap_chars(text, cap);
     }
-    if let Some(v) = arg.get("value") {
-        if !v.is_null() {
-            return v.to_string();
-        }
+    if value.is_boolean() || value.is_number() {
+        return cap_chars(&value.to_string(), cap);
     }
-    if let Some(d) = arg.get("description").and_then(Value::as_str) {
-        return d.to_string();
-    }
-    if let Some(u) = arg.get("unserializableValue").and_then(Value::as_str) {
-        return u.to_string();
-    }
-    arg.get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown")
-        .to_string()
+    let preview = arg["description"]
+        .as_str()
+        .or_else(|| arg["unserializableValue"].as_str())
+        .or_else(|| arg["type"].as_str())
+        .unwrap_or("unknown");
+    cap_chars(preview, cap)
 }
 
 fn cap_chars(s: &str, max: usize) -> String {
@@ -157,11 +152,25 @@ pub fn parse_console_event(params: &Value, seq: u64) -> Option<ConsoleEntry> {
         _ => "log",
     };
     let args = params.get("args").and_then(Value::as_array)?;
-    let joined = args
-        .iter()
-        .map(format_remote_object)
-        .collect::<Vec<_>>()
-        .join(" ");
+    let mut joined = String::new();
+    let mut remaining = MAX_CONSOLE_TEXT_CHARS;
+    for (i, arg) in args.iter().enumerate() {
+        if remaining == 0 {
+            joined.push('…');
+            break;
+        }
+        if i > 0 {
+            joined.push(' ');
+            remaining -= 1;
+        }
+        let value = format_remote_object(arg, remaining);
+        let length = value.chars().count();
+        joined.push_str(&value);
+        if length > remaining {
+            break;
+        }
+        remaining -= length;
+    }
     let source = params.pointer("/stackTrace/callFrames/0").and_then(|f| {
         let url = f.get("url").and_then(Value::as_str).unwrap_or("");
         if url.is_empty() {
@@ -351,12 +360,12 @@ impl DevtoolsBuffer {
             .unwrap_or(0.0);
         let duration_ms = self
             .in_flight
-            .remove(req_id)
+            .get(req_id)
             .map(|start| ((ts - start).max(0.0) * 1000.0).round());
         if let Some(existing) = self.network_entry_mut(req_id) {
             existing.status = status;
             existing.status_text = status_text;
-            existing.duration_ms = duration_ms;
+            existing.duration_ms = duration_ms.or(existing.duration_ms);
             return Some(existing.clone());
         }
         let entry = NetworkEntry {
@@ -384,6 +393,15 @@ impl DevtoolsBuffer {
         Some(entry)
     }
 
+    pub fn on_loading_finished(&mut self, params: &Value) -> Option<NetworkEntry> {
+        let req_id = params["requestId"].as_str()?;
+        let end = params["timestamp"].as_f64()?;
+        let start = self.in_flight.remove(req_id)?;
+        let entry = self.network_entry_mut(req_id)?;
+        entry.duration_ms = Some(((end - start).max(0.0) * 1000.0).round());
+        Some(entry.clone())
+    }
+
     pub fn on_loading_failed(&mut self, params: &Value) -> Option<NetworkEntry> {
         if !self.enabled {
             return None;
@@ -404,7 +422,7 @@ impl DevtoolsBuffer {
         if let Some(existing) = self.network_entry_mut(req_id) {
             existing.failed = true;
             existing.error_text = Some(cap_chars(err, 200));
-            existing.duration_ms = duration_ms;
+            existing.duration_ms = duration_ms.or(existing.duration_ms);
             return Some(existing.clone());
         }
         None

@@ -31,7 +31,7 @@ impl Links {
     /// The absolute http(s) URL an `href` points to, or `None`: empty or
     /// fragment-only (`#top`), a non-web scheme (`javascript:`, `data:`,
     /// `file:`, `mailto:`…), unparseable, or the page's cap already reached.
-    fn resolve(&mut self, href: &str) -> Option<String> {
+    fn resolve(&self, href: &str) -> Option<String> {
         let href = href.trim();
         if href.is_empty() || href.starts_with('#') || self.kept >= MAX_LINKS {
             return None;
@@ -40,7 +40,6 @@ impl Links {
         if !matches!(url.scheme(), "http" | "https") {
             return None;
         }
-        self.kept += 1;
         Some(url.into())
     }
 }
@@ -181,13 +180,19 @@ fn walk_markdown(
             if skip.contains(&tag) {
                 return;
             }
+            if tag == "img" {
+                if let Some(alt) = el.attr("alt").filter(|alt| !alt.trim().is_empty()) {
+                    out.push_str(alt);
+                }
+                return;
+            }
             let href = match (tag, links.as_mut()) {
                 ("a", Some(links)) => el.attr("href").and_then(|h| links.resolve(h)),
                 _ => None,
             };
             if let Some(href) = href {
                 // `[text](<url>)`: the text on one line, its brackets escaped;
-                // a link with no text (an image-only link) is dropped.
+                // an image's alternative text can label the link.
                 let mut inner = MarkdownWriter::with_capacity(64);
                 for child in node.children() {
                     walk_markdown(child, &mut inner, skip, depth + 1, links);
@@ -195,6 +200,9 @@ fn walk_markdown(
                 let raw = inner.finish();
                 let mut words = raw.split_whitespace();
                 if let Some(first) = words.next() {
+                    if let Some(links) = links.as_mut() {
+                        links.kept += 1;
+                    }
                     out.push_char('[');
                     push_escaped_link_word(out, first);
                     for w in words {

@@ -20,8 +20,9 @@
     SimStreamClientMsg,
   } from '../../../lib/api/types';
   import { drawContainBitmap } from '../live/canvasDraw';
+  import { watchOnScreen } from '../live/liveHelpers';
   import { buildSimMoreMenuItems, isSwipeGesture, mapStageKeyToInput } from '../../../lib/simulators/simStageControls';
-  import { clientToSimNormalized, simDeviceSubtitle } from './simGeometry';
+  import { clientToSimNormalized, simDeviceSubtitle, simStateLabel } from './simGeometry';
   import SimulatorLogsDrawer, { type SimLogEntry } from './SimulatorLogsDrawer.svelte';
 
   interface Props {
@@ -87,6 +88,8 @@
   let decoding = false;
   let gen = 0;
   let logSeq = 0;
+  /** Hidden tab / off-screen stage: frames are held, not decoded or acked. */
+  let paused = false;
 
   let pointerStart: { clientX: number; clientY: number; norm: { x: number; y: number }; t: number } | null = null;
 
@@ -100,7 +103,7 @@
 
   async function pump(): Promise<void> {
     decoding = true;
-    while (pendingFrame) {
+    while (pendingFrame && !paused) { // hidden: hold the latest frame un-acked until shown
       const f = pendingFrame;
       pendingFrame = null;
       if (f.gen !== gen) continue;
@@ -116,6 +119,8 @@
           imageSize = { width: bmp.width, height: bmp.height };
         }
         draw();
+        // Input re-enables only once a frame of THIS connection is on screen.
+        if (streamState !== 'live') streamState = 'live';
       } catch {
         /* skip corrupt frame */
       }
@@ -142,10 +147,6 @@
       id,
       { fps, format: 'jpeg', autoAck: false },
       {
-        onOpen: () => {
-          if (mine !== gen) return;
-          streamState = 'live';
-        },
         onHello: (d, drive) => {
           if (mine !== gen) return;
           liveDevice = d;
@@ -160,7 +161,6 @@
         onFrame: (blob, header) => {
           if (mine !== gen) return;
           streamError = '';
-          if (streamState !== 'live') streamState = 'live';
           pendingFrame = { blob, seq: header.seq, gen: mine };
           if (!decoding) void pump();
         },
@@ -236,6 +236,16 @@
     };
   });
 
+  // Off-screen (hidden tab, scrolled away, kept-alive hidden panel): stop decoding/acking.
+  $effect(() => {
+    const c = canvasEl;
+    if (!c) return;
+    return watchOnScreen(c, (on) => {
+      paused = !on;
+      if (on && !decoding) void pump();
+    });
+  });
+
   function flushPendingLogs(): void {
     logFlushRaf = null;
     if (pendingLogs.length === 0) return;
@@ -288,6 +298,8 @@
         const msg = JSON.parse(ev.data) as SimLogServerMsg;
         if (msg.type === 'log') {
           pendingLogs.push({ ...msg, id: ++logSeq });
+          // rAF doesn't run while hidden: cap the queue at the drawer's own limit.
+          if (pendingLogs.length > MAX_LOG_ENTRIES) pendingLogs.shift();
           if (logFlushRaf === null) {
             logFlushRaf = requestAnimationFrame(flushPendingLogs);
           }
@@ -393,8 +405,8 @@
     if (busy) return;
     busy = true;
     try {
-      disconnectStream();
       const updated = await simulatorsApi.restart(dev.id, { wait: true });
+      disconnectStream(); // only now: a failed restart keeps the still-running device's stream
       liveDevice = updated;
       ondevicechange?.(updated);
       if (updated.state === 'booted' && updated.capabilities.stream) connectStream(updated.id);
@@ -630,7 +642,7 @@
     {#if !booted}
       <div class="simv-center">
         <Icon name="phone" size={24} />
-        <p class="simv-msg">{dev.name} is {dev.state.replace('_', ' ')}.</p>
+        <p class="simv-msg">{dev.name} is {simStateLabel(dev.state).toLowerCase()}.</p>
         {#if caps.boot}
           <button class="btn primary" onclick={() => void doBoot()} disabled={busy}>
             <Icon name="play" size={13} /> {busy ? 'Booting…' : 'Boot simulator'}
@@ -705,6 +717,7 @@
   .simv-sub { font-size: var(--fs-xs); color: var(--text-dim); white-space: nowrap; }
   .simv-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
   .simv-icon { width: 26px; height: 26px; }
+  @media (pointer: coarse) { .simv-icon { min-width: var(--hit-min); min-height: var(--hit-min); } }
   .simv-textbar { display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--border); background: var(--surface); }
   .simv-input { flex: 1; min-width: 0; height: 28px; padding: 0 8px; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--bg); color: var(--text); font: inherit; font-size: var(--fs-s); }
   .simv-input:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 1px; }

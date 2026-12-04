@@ -26,6 +26,21 @@ export function clientToSimNormalized(
   };
 }
 
+/** A device state in words (`booted` → Running …); an unknown state is
+ *  shown capitalised with every underscore as a space. */
+export function simStateLabel(state: string): string {
+  switch (state) {
+    case 'booted': return 'Running';
+    case 'shutdown': return 'Off';
+    case 'booting': return 'Starting';
+    case 'shutting_down': return 'Stopping';
+    default: {
+      const s = state.replace(/_/g, ' ');
+      return s.charAt(0).toUpperCase() + s.slice(1);
+    }
+  }
+}
+
 /** Human subtitle for a simulator/emulator row. */
 export function simDeviceSubtitle(d: SimDevice): string {
   const parts: string[] = [];

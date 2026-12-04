@@ -180,6 +180,9 @@ impl BrowserEngineHandle {
         url: &str,
         fresh: bool,
     ) -> Result<std::sync::Arc<otto_browser::Page>, otto_browser::EngineError> {
+        if let Some(page) = (!fresh).then(|| self.pages.get(scope, url)).flatten() {
+            return Ok(page);
+        }
         self.service().await.page_shared(scope, url, fresh).await
     }
 
@@ -782,17 +785,18 @@ async fn update_tab(
         None => supplied_title.map(|title| (tab.url.clone(), title)),
     };
 
-    if let Some(mode) = req.mode.as_deref() {
-        ctx.browser_tabs
-            .set_mode(&id, mode)
-            .await
-            .map_err(ApiError)?;
-    }
-    if let Some((url, title)) = nav {
-        ctx.browser_tabs
-            .update_nav(&id, &url, &title)
-            .await
-            .map_err(ApiError)?;
+    ctx.browser_tabs
+        .patch(
+            &id,
+            req.mode.as_deref(),
+            nav.as_ref().map(|(u, t)| (u.as_str(), t.as_str())),
+        )
+        .await
+        .map_err(ApiError)?;
+    if req.mode.as_deref() == Some("reader") {
+        if let Some(rt) = ctx.browser.live_if_started() {
+            rt.close(&id, "closed").await;
+        }
     }
 
     let updated = ctx
@@ -1272,8 +1276,15 @@ async fn ask_session(
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| req.url.clone());
 
+    let (title, page_text) = match (req.page_text, ctx.browser.live_if_started()) {
+        (None, Some(rt)) => match rt.page_text_for(&wid, &user.id, &req.url).await {
+            Some(page) => (page.title, Some(page.text)),
+            None => (title, None),
+        },
+        (page_text, _) => (title, page_text),
+    };
     let nonce = otto_core::new_id();
-    let block = build_ask_block(&req.url, &title, &marks, req.page_text, text, &nonce);
+    let block = build_ask_block(&req.url, &title, &marks, page_text, text, &nonce);
     ctx.manager
         .human_input(
             &req.session_id,
@@ -1579,8 +1590,7 @@ fn build_vault_note(
 // in tests/dev, see `otto_keychain::from_env`); the DB row (`otto_state::
 // BrowserCredential`) stores only an opaque `keychain_ref` and has no password
 // field at all, so it can never be accidentally serialized into a list/get
-// response. `GET`/list and `PATCH` never touch the keychain (no secret lookup,
-// no secret in the response). `POST .../reveal` is the ONLY route that returns
+// response. `POST .../reveal` is the ONLY route that returns
 // the password, requires the caller to explicitly pass `{"confirm": true}`
 // (else 400 — a client-side "are you sure" dialog isn't enough on its own; the
 // server enforces the deliberate-action shape too), requires the same Editor
@@ -1617,9 +1627,7 @@ struct PatchCredentialReq {
     allow_agent_use: Option<bool>,
     #[serde(default)]
     notes: Option<String>,
-    /// Optional password rotation — when present, replaces the Keychain
-    /// value at the SAME `keychain_ref` (the DB row's `keychain_ref` never
-    /// changes after creation).
+    /// Optional password rotation published atomically with the row patch.
     #[serde(default)]
     password: Option<String>,
 }
@@ -1720,24 +1728,17 @@ async fn update_credential(
         .ok_or_else(|| ApiError(Error::NotFound(format!("browser credential {id}"))))?;
     require_ws_role(&ctx, &user, &existing.workspace_id, WorkspaceRole::Editor).await?;
 
-    if let Some(password) = &req.password {
-        if password.is_empty() {
-            return Err(ApiError(Error::Invalid("password cannot be empty".into())));
-        }
-        otto_core::secrets::put_async(&ctx.secrets, &existing.keychain_ref, password)
-            .await
-            .map_err(ApiError)?;
-    }
-
     let updated = ctx
         .browser_credentials
-        .update(
-            &id,
+        .update_with_password(
+            existing,
             otto_state::BrowserCredentialPatch {
                 username: req.username,
                 allow_agent_use: req.allow_agent_use,
                 notes: req.notes,
             },
+            req.password,
+            ctx.secrets.clone(),
         )
         .await
         .map_err(ApiError)?;
@@ -1757,13 +1758,16 @@ async fn delete_credential(
         .map_err(ApiError)?
         .ok_or_else(|| ApiError(Error::NotFound(format!("browser credential {id}"))))?;
     require_ws_role(&ctx, &user, &existing.workspace_id, WorkspaceRole::Editor).await?;
-    if let Err(e) = otto_core::secrets::delete_async(&ctx.secrets, &existing.keychain_ref).await {
-        tracing::warn!(credential = %id, "failed to delete browser credential secret: {e}");
-    }
-    ctx.browser_credentials
-        .delete(&id)
+    if let Some(secret) = ctx
+        .browser_credentials
+        .delete_returning_secret(&id)
         .await
-        .map_err(ApiError)?;
+        .map_err(ApiError)?
+    {
+        if let Err(e) = otto_core::secrets::delete_async(&ctx.secrets, &secret).await {
+            tracing::warn!(credential = %id, "failed to delete browser credential secret: {e}");
+        }
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1896,11 +1900,18 @@ async fn login_credential(
         )))
         .into_response();
     }
-    let Some(cred) = matching.into_iter().find(|c| c.allow_agent_use) else {
+    let mut eligible = matching.into_iter().filter(|c| c.allow_agent_use);
+    let Some(cred) = eligible.next() else {
         return ApiError(Error::Forbidden("credential not enabled for agents".into()))
             .into_response();
     };
 
+    if eligible.next().is_some() {
+        return ApiError(Error::Conflict(
+            "multiple agent-enabled credentials match this domain".into(),
+        ))
+        .into_response();
+    }
     let password = match otto_core::secrets::get_async(&ctx.secrets, &cred.keychain_ref).await {
         Ok(Some(p)) => p,
         Ok(None) => {

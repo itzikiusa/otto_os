@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -25,7 +25,7 @@ use super::flow::{Adaptive, ViewerFlow};
 use super::guard::{self, Paused};
 use super::hooks::{LiveAudit, LiveHooks, OutwardAction};
 use super::input;
-use super::process::{download_behavior, ephemeral_downloads_dir, ChromeProcess, ProcessKey};
+use super::process::{download_behavior, ephemeral_downloads_dir, ChromeProcess};
 use super::protocol::{
     encode_frame, jpeg_size, ClientMsg, ControlAction, FrameHeader, NavAction, ServerMsg,
     FRAME_VERSION,
@@ -50,6 +50,7 @@ pub const OUTWARD_APPROVAL_TIMEOUT: Duration = Duration::from_secs(600);
 const VIEWER_QUEUE: usize = 64;
 /// Full-page captures are clipped to this many CSS px per side.
 pub const MAX_CAPTURE_PX: f64 = 16_384.0;
+const MAX_CAPTURE_AREA: f64 = 12_000_000.0;
 
 /// What a viewer's WebSocket task sends.
 #[derive(Debug, Clone)]
@@ -64,6 +65,7 @@ struct Viewer {
     warned: bool,
     tx: mpsc::Sender<ViewerOut>,
     flow: ViewerFlow<Arc<Bytes>>,
+    visible: bool,
 }
 
 struct Inner {
@@ -83,10 +85,13 @@ struct Inner {
     screencast_on: bool,
     adaptive: Adaptive,
     pending_cdp_ack: Option<i64>,
+    latest_frame: Option<(u64, Arc<Bytes>)>,
+    initial_error: Option<ServerMsg>,
     last_move: Option<Instant>,
     last_probe: Option<Instant>,
     cursor: String,
     dialog_seq: u64,
+    pending_dialog: Option<ServerMsg>,
     guard_spa_mutations: bool,
 }
 
@@ -146,6 +151,13 @@ pub struct Screenshot {
     pub url: String,
 }
 
+#[derive(Deserialize)]
+pub struct PageText {
+    pub url: String,
+    pub title: String,
+    pub text: String,
+}
+
 /// A clip rectangle in CSS px.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Clip {
@@ -201,9 +213,12 @@ pub struct LiveSession {
     emulation_lock: AsyncMutex<()>,
     devtools_lock: AsyncMutex<()>,
     viewers: StdMutex<HashMap<u64, Viewer>>,
+    input_budget: Arc<tokio::sync::Semaphore>,
     next_viewer: AtomicU64,
     frame_seq: AtomicU64,
+    history_refresh: AtomicU8,
     closed: AtomicBool,
+    close_done: tokio::sync::watch::Sender<bool>,
     event_task: StdMutex<Option<JoinHandle<()>>>,
 }
 
@@ -221,7 +236,7 @@ impl LiveSession {
     ) -> Result<Arc<Self>, LiveError> {
         let conn = proc.conn.clone();
         let vp = p.viewport.clamped();
-        let ephemeral = proc.key == ProcessKey::Ephemeral;
+        let ephemeral = proc.key.is_ephemeral();
 
         let context_id = if ephemeral {
             let r = conn
@@ -296,18 +311,24 @@ impl LiveSession {
                 screencast_on: false,
                 adaptive: Adaptive::new(now),
                 pending_cdp_ack: None,
+                latest_frame: None,
+                initial_error: None,
                 last_move: None,
                 last_probe: None,
                 cursor: "default".into(),
                 dialog_seq: 0,
+                pending_dialog: None,
                 guard_spa_mutations: false,
             }),
             emulation_lock: AsyncMutex::new(()),
             devtools_lock: AsyncMutex::new(()),
             viewers: StdMutex::new(HashMap::new()),
+            input_budget: Arc::new(tokio::sync::Semaphore::new(2 * 1024 * 1024)),
             next_viewer: AtomicU64::new(1),
             frame_seq: AtomicU64::new(0),
+            history_refresh: AtomicU8::new(0),
             closed: AtomicBool::new(false),
+            close_done: tokio::sync::watch::channel(false).0,
             event_task: StdMutex::new(None),
         });
         proc.register(&target_id, &session);
@@ -358,19 +379,27 @@ impl LiveSession {
             .as_str()
             .ok_or_else(|| LiveError::Engine("Target.createTarget: no targetId".into()))?
             .to_string();
-        let r = conn
+        let attached = conn
             .call(
                 "Target.attachToTarget",
                 json!({"targetId": target_id, "flatten": true}),
                 None,
             )
             .await
-            .map_err(cdp_live)?;
-        let sid = r["sessionId"]
-            .as_str()
-            .ok_or_else(|| LiveError::Engine("Target.attachToTarget: no sessionId".into()))?
-            .to_string();
-        Ok((target_id, sid))
+            .map_err(cdp_live)
+            .and_then(|r| {
+                r["sessionId"]
+                    .as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| LiveError::Engine("Target.attachToTarget: no sessionId".into()))
+            });
+        match attached {
+            Ok(sid) => Ok((target_id, sid)),
+            Err(e) => {
+                conn.send("Target.closeTarget", json!({"targetId": target_id}), None);
+                Err(e)
+            }
+        }
     }
 
     async fn enable_domains(&self, vp: Viewport) -> Result<(), LiveError> {
@@ -507,9 +536,42 @@ impl LiveSession {
         self.viewers.lock().map(|v| v.len()).unwrap_or(0)
     }
 
+    pub fn headed(&self) -> bool {
+        self.proc.headed
+    }
+
+    /// Snapshot the visible document and its identity in the same evaluation.
+    pub async fn page_text(&self) -> Result<PageText, LiveError> {
+        let reply = self
+            .proc
+            .conn
+            .call_with_timeout(
+                "Runtime.evaluate",
+                json!({
+                    "expression": r#"({url: location.href, title: document.title.slice(0, 1024),
+                       text: (document.body?.innerText ?? "").slice(0, 30000).toWellFormed()})"#,
+                    "returnByValue": true,
+                }),
+                Some(&self.sid),
+                INPUT_TIMEOUT,
+            )
+            .await
+            .map_err(cdp_live)?;
+        let page: PageText = serde_json::from_value(reply["result"]["value"].clone())
+            .map_err(|_| LiveError::Engine("could not read the live page".into()))?;
+        if !page.url.starts_with("http://") && !page.url.starts_with("https://") {
+            return Err(LiveError::NotFound);
+        }
+        Ok(page)
+    }
+
     /// Idle time — `None` while a viewer is attached.
     pub fn idle_for(&self, now: Instant) -> Option<Duration> {
-        if self.viewer_count() > 0 {
+        if self
+            .viewers
+            .lock()
+            .is_ok_and(|vs| vs.values().any(|v| v.visible))
+        {
             return None;
         }
         self.inner
@@ -546,10 +608,14 @@ impl LiveSession {
     }
 
     fn broadcast_msg(&self, msg: ServerMsg) {
+        let telemetry = matches!(msg, ServerMsg::Console { .. } | ServerMsg::Network { .. });
         let text = msg.to_json();
         let mut dead = Vec::new();
         if let Ok(vs) = self.viewers.lock() {
             for (id, v) in vs.iter() {
+                if telemetry && v.tx.capacity() <= 16 {
+                    continue;
+                }
                 if v.tx.try_send(ViewerOut::Text(text.clone())).is_err() {
                     dead.push(*id);
                 }
@@ -614,15 +680,25 @@ impl LiveSession {
                     warned: false,
                     tx,
                     flow: ViewerFlow::default(),
+                    visible: true,
                 },
             );
         }
         self.touch();
         self.broadcast_state();
-        // (Re)start: a fresh screencast emits the current frame immediately,
-        // so the new viewer isn't blank until the page next repaints.
-        self.stop_screencast();
-        self.start_screencast();
+        let error = self.inner.lock().ok().and_then(|i| i.initial_error.clone());
+        if let Some(error) = error {
+            self.send_to(id, error);
+        }
+        let dialog = self
+            .inner
+            .lock()
+            .ok()
+            .and_then(|i| i.pending_dialog.clone());
+        if let Some(dialog) = dialog {
+            self.send_to(id, dialog);
+        }
+        self.sync_screencast(Some(id));
         Ok(ViewerHandle {
             id,
             rx,
@@ -639,7 +715,7 @@ impl LiveSession {
         if viewer_ids.is_empty() {
             return;
         }
-        let (departed_drivers, remaining) = match self.viewers.lock() {
+        let departed_drivers = match self.viewers.lock() {
             Ok(mut vs) => {
                 let mut removed_users = Vec::new();
                 for id in viewer_ids {
@@ -652,11 +728,13 @@ impl LiveSession {
                 if removed_users.is_empty() {
                     return;
                 }
-                let departed_drivers: Vec<String> = removed_users
+                removed_users
                     .into_iter()
-                    .filter(|u| !vs.values().any(|v| v.user_id == *u && v.can_drive))
-                    .collect();
-                (departed_drivers, vs.len())
+                    .filter(|u| {
+                        !vs.values()
+                            .any(|v| v.user_id == *u && v.can_drive && v.visible)
+                    })
+                    .collect::<Vec<_>>()
             }
             Err(_) => return,
         };
@@ -667,15 +745,42 @@ impl LiveSession {
                 }
             }
         }
-        if remaining == 0 {
-            self.stop_screencast();
-        }
+        self.sync_screencast(None);
         self.touch();
         self.broadcast_state();
     }
 
     fn detach(&self, viewer_id: u64) {
         self.remove_viewers(&[viewer_id]);
+    }
+
+    fn set_visible(&self, id: u64, visible: bool) {
+        let release = if let Ok(mut viewers) = self.viewers.lock() {
+            let Some(viewer) = viewers.get_mut(&id) else {
+                return;
+            };
+            if viewer.visible == visible {
+                return;
+            }
+            viewer.visible = visible;
+            viewer.flow = ViewerFlow::default();
+            let user = viewer.user_id.clone();
+            (!visible
+                && !viewers
+                    .values()
+                    .any(|v| v.visible && v.can_drive && v.user_id == user))
+            .then_some(user)
+        } else {
+            return;
+        };
+        if let Some(user) = release {
+            if let Ok(mut inner) = self.inner.lock() {
+                inner.control.human_left(&user);
+            }
+            self.broadcast_state();
+        }
+        self.touch();
+        self.sync_screencast(visible.then_some(id));
     }
 
     fn set_can_drive(&self, viewer_id: u64, can_drive: bool) {
@@ -689,7 +794,7 @@ impl LiveSession {
                     let user = v.user_id.clone();
                     let still_driving = vs
                         .values()
-                        .any(|other| other.user_id == user && other.can_drive);
+                        .any(|other| other.user_id == user && other.can_drive && other.visible);
                     (!still_driving).then_some(user)
                 } else {
                     None
@@ -712,16 +817,43 @@ impl LiveSession {
 
     // ------------------------------------------------------------ screencast
 
-    fn start_screencast(&self) {
-        let (quality, nth, vp) = match self.inner.lock() {
-            Ok(mut i) => {
-                i.screencast_on = true;
-                let (q, n) = i.adaptive.params();
-                (q, n, i.viewport)
-            }
-            Err(_) => return,
+    /// Stream transitions and Chrome ACKs are serialized under the same
+    /// viewer → session lock order as frame delivery.
+    fn sync_screencast(&self, seed: Option<u64>) {
+        let (Ok(mut viewers), Ok(mut inner)) = (self.viewers.lock(), self.inner.lock()) else {
+            return;
         };
-        let scale = vp.device_scale_factor.min(2.0);
+        let active = viewers.values().any(|v| v.visible);
+        if active && !inner.screencast_on {
+            self.start_screencast(&mut inner);
+        } else if !active && inner.screencast_on {
+            self.stop_screencast(&mut inner);
+        }
+        if let Some((seq, frame)) = &inner.latest_frame {
+            if let Some(viewer) = seed
+                .and_then(|id| viewers.get_mut(&id))
+                .filter(|v| v.visible && v.flow.is_empty())
+            {
+                if let Some(frame) = viewer.flow.offer(*seq, frame.clone(), Instant::now()) {
+                    let _ = viewer.tx.try_send(ViewerOut::Frame(frame));
+                }
+            }
+        }
+        if viewers.values().any(|v| v.visible && v.flow.has_capacity()) {
+            if let Some(ack) = inner.pending_cdp_ack.take() {
+                self.ack_chrome(ack);
+            }
+        }
+    }
+
+    fn start_screencast(&self, inner: &mut Inner) {
+        inner.screencast_on = true;
+        let (quality, nth, max_scale) = inner.adaptive.params();
+        let vp = inner.viewport;
+        let scale = vp
+            .device_scale_factor
+            .min(max_scale)
+            .min((2_073_600.0 / (f64::from(vp.width) * f64::from(vp.height))).sqrt());
         self.proc.conn.send(
             "Page.startScreencast",
             json!({
@@ -735,21 +867,21 @@ impl LiveSession {
         );
     }
 
-    fn stop_screencast(&self) {
-        if let Ok(mut i) = self.inner.lock() {
-            i.screencast_on = false;
-            i.pending_cdp_ack = None;
-        }
+    fn stop_screencast(&self, inner: &mut Inner) {
+        inner.screencast_on = false;
+        inner.pending_cdp_ack = None;
+        inner.latest_frame = None;
         self.proc
             .conn
             .send("Page.stopScreencast", json!({}), Some(&self.sid));
     }
 
     fn restart_screencast(&self) {
-        let on = self.inner.lock().map(|i| i.screencast_on).unwrap_or(false);
-        if on {
-            self.stop_screencast();
-            self.start_screencast();
+        if let Ok(mut i) = self.inner.lock() {
+            if i.screencast_on {
+                self.stop_screencast(&mut i);
+                self.start_screencast(&mut i);
+            }
         }
     }
 
@@ -767,7 +899,11 @@ impl LiveSession {
             return;
         };
         // Fast path: if no viewer is attached, skip base64 decode & frame encoding.
-        if self.viewers.lock().map(|vs| vs.is_empty()).unwrap_or(true) {
+        if !self
+            .viewers
+            .lock()
+            .is_ok_and(|vs| vs.values().any(|v| v.visible))
+        {
             self.ack_chrome(sc_sid);
             return;
         }
@@ -816,8 +952,13 @@ impl LiveSession {
         let mut any_capacity = false;
         let mut none = true;
         let mut dead = Vec::new();
-        if let Ok(mut vs) = self.viewers.lock() {
-            for (id, v) in vs.iter_mut() {
+        if let (Ok(mut vs), Ok(mut inner)) = (self.viewers.lock(), self.inner.lock()) {
+            if !inner.screencast_on {
+                self.ack_chrome(sc_sid);
+                return;
+            }
+            inner.latest_frame = Some((seq, frame.clone()));
+            for (id, v) in vs.iter_mut().filter(|(_, v)| v.visible) {
                 if let Some(fr) = v.flow.offer(seq, frame.clone(), now) {
                     if v.tx.try_send(ViewerOut::Frame(fr)).is_err() {
                         dead.push(*id);
@@ -829,15 +970,14 @@ impl LiveSession {
                     any_capacity = true;
                 }
             }
+            if none || any_capacity {
+                self.ack_chrome(sc_sid);
+            } else {
+                inner.pending_cdp_ack = Some(sc_sid);
+            }
         }
         if !dead.is_empty() {
             self.remove_viewers(&dead);
-        }
-        if none || any_capacity {
-            self.ack_chrome(sc_sid);
-        } else if let Ok(mut i) = self.inner.lock() {
-            // Every viewer is saturated: hold Chrome's ack until one acks us.
-            i.pending_cdp_ack = Some(sc_sid);
         }
     }
 
@@ -847,33 +987,38 @@ impl LiveSession {
         let mut drop_it = false;
         if let Ok(mut vs) = self.viewers.lock() {
             if let Some(v) = vs.get_mut(&viewer_id) {
+                if !v.visible || !v.flow.expects_ack(seq) {
+                    return;
+                }
                 if let Some(fr) = v.flow.ack(seq, now) {
                     drop_it = v.tx.try_send(ViewerOut::Frame(fr)).is_err();
                 }
                 let (sent, dropped) = v.flow.take_counters();
-                sample = Some((v.flow.rtt_ms(), sent, dropped));
+                sample = Some((v.user_id.clone(), v.flow.rtt_ms(), sent, dropped));
             }
+        } else {
+            return;
         }
+        let Some((user, rtt, sent, dropped)) = sample else {
+            return;
+        };
         if drop_it {
             self.remove_viewers(&[viewer_id]);
         }
-        let (pending, change) = match self.inner.lock() {
+        self.sync_screencast(None);
+        let change = match self.inner.lock() {
             Ok(mut i) => {
-                if let Some((rtt, sent, dropped)) = sample {
+                if i.control.human_user().is_none_or(|driver| driver == user) {
                     i.adaptive.observe(rtt, sent, dropped);
                 }
-                let change = if i.screencast_on {
+                if i.screencast_on {
                     i.adaptive.decide(now)
                 } else {
                     None
-                };
-                (i.pending_cdp_ack.take(), change)
+                }
             }
-            Err(_) => (None, None),
+            Err(_) => None,
         };
-        if let Some(sc) = pending {
-            self.ack_chrome(sc);
-        }
         if change.is_some() {
             self.restart_screencast();
         }
@@ -887,8 +1032,12 @@ impl LiveSession {
             self.on_ack(viewer_id, seq);
             return;
         }
+        if let ClientMsg::Visibility { visible } = msg {
+            self.set_visible(viewer_id, visible);
+            return;
+        }
         let who = self.viewers.lock().ok().and_then(|mut vs| {
-            vs.get_mut(&viewer_id).map(|v| {
+            vs.get_mut(&viewer_id).filter(|v| v.visible).map(|v| {
                 let first_refusal = !v.can_drive && !v.warned;
                 if first_refusal {
                     v.warned = true;
@@ -980,15 +1129,67 @@ impl LiveSession {
                     Ok(true) => self.broadcast_state(),
                     Ok(false) => {}
                 }
-                if let Err(e) = self.dispatch_input(other).await {
-                    let code = match e {
-                        LiveError::Blocked(_) | LiveError::Invalid(_) => "nav_failed",
-                        _ => "input_failed",
-                    };
-                    self.send_to(viewer_id, ServerMsg::error(code, e.to_string()));
+                let selection = match &other {
+                    ClientMsg::Key {
+                        action: super::protocol::KeyAction::Down,
+                        code,
+                        modifiers,
+                        ..
+                    } if matches!(
+                        input::editing_command(code, *modifiers),
+                        Some("copy" | "cut")
+                    ) =>
+                    {
+                        self.selected_text().await
+                    }
+                    _ => None,
+                };
+                match self.dispatch_input(other).await {
+                    Ok(()) => {
+                        if let Some(text) = selection {
+                            self.send_to(viewer_id, ServerMsg::Clipboard { text });
+                        }
+                    }
+                    Err(e) => {
+                        let code = match e {
+                            LiveError::Blocked(_) | LiveError::Invalid(_) => "nav_failed",
+                            _ => "input_failed",
+                        };
+                        self.send_to(viewer_id, ServerMsg::error(code, e.to_string()));
+                    }
                 }
             }
         }
+    }
+
+    /// Read the target's selection before a cut can remove it. Never read
+    /// the host clipboard or expose a password field.
+    async fn selected_text(&self) -> Option<String> {
+        let reply = self
+            .proc
+            .conn
+            .call_with_timeout(
+                "Runtime.evaluate",
+                json!({
+                    "expression": r#"(() => {
+                    const e = document.activeElement;
+                    if (e instanceof HTMLInputElement && e.type === "password") return "";
+                    const text = e && typeof e.selectionStart === "number"
+                      ? e.value.slice(e.selectionStart, e.selectionEnd)
+                      : String(window.getSelection() ?? "");
+                    return text.slice(0, 100000).toWellFormed();
+                })()"#,
+                    "returnByValue": true,
+                }),
+                Some(&self.sid),
+                Duration::from_millis(750),
+            )
+            .await
+            .ok()?;
+        reply["result"]["value"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
     }
 
     /// Dispatch one input/nav/resize/dialog frame (human or agent).
@@ -1003,6 +1204,7 @@ impl LiveSession {
         };
         match msg {
             ClientMsg::Ack { .. }
+            | ClientMsg::Visibility { .. }
             | ClientMsg::Control { .. }
             | ClientMsg::Devtools { .. }
             | ClientMsg::ClearDevtools
@@ -1098,12 +1300,10 @@ impl LiveSession {
                 if let Some(t) = prompt_text {
                     p["promptText"] = json!(t.chars().take(10_000).collect::<String>());
                 }
-                if let Ok(mut i) = self.inner.lock() {
-                    i.dialog_seq += 1;
-                }
-                let res = call(("Page.handleJavaScriptDialog", p)).await;
-                self.broadcast_msg(dialog_closed_msg());
-                res
+                let seq = self.inner.lock().map(|i| i.dialog_seq).unwrap_or_default();
+                call(("Page.handleJavaScriptDialog", p)).await?;
+                self.clear_dialog(Some(seq));
+                Ok(())
             }
             ClientMsg::Emulate {
                 viewport,
@@ -1181,14 +1381,39 @@ impl LiveSession {
 
     // ------------------------------------------------------------ navigation
 
+    pub(super) fn start_initial_navigation(self: &Arc<Self>, url: String) {
+        let session = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = session.navigate(NavAction::Goto, Some(url)).await {
+                let msg = match e {
+                    LiveError::Blocked(host) => ServerMsg::Blocked {
+                        host,
+                        reason: "ssrf",
+                    },
+                    other => ServerMsg::error("nav_failed", other.to_string()),
+                };
+                if let Ok(mut i) = session.inner.lock() {
+                    i.initial_error = Some(msg.clone());
+                }
+                session.broadcast_msg(msg);
+            }
+        });
+    }
+
     pub async fn navigate(&self, action: NavAction, url: Option<String>) -> Result<(), LiveError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(LiveError::NotFound);
+        }
+        if let Ok(mut i) = self.inner.lock() {
+            i.initial_error = None;
+        }
         let conn = &self.proc.conn;
         let sid = Some(self.sid.as_str());
         match action {
             NavAction::Goto => {
                 let url =
                     url.ok_or_else(|| LiveError::Invalid("url is required for goto".into()))?;
-                let url = validate_nav_url(&url).await?;
+                let url = validate_nav_url(&url, self.proc.allow_local()).await?;
                 let r = conn
                     .call("Page.navigate", json!({"url": url}), sid)
                     .await
@@ -1242,11 +1467,13 @@ impl LiveSession {
     pub async fn resize(&self, vp: Viewport) -> Result<(), LiveError> {
         let _guard = self.emulation_lock.lock().await;
         let vp = vp.clamped();
-        let emu = self
-            .inner
-            .lock()
-            .map(|i| i.emulation.clone())
-            .unwrap_or_default();
+        let emu = {
+            let inner = self.inner.lock().map_err(|_| LiveError::NotFound)?;
+            if vp == inner.viewport {
+                return Ok(());
+            }
+            inner.emulation.clone()
+        };
         self.proc
             .conn
             .call(
@@ -1435,6 +1662,27 @@ impl LiveSession {
             .map_err(|e| LiveError::Engine(format!("bad inspect payload: {e}")))
     }
 
+    fn schedule_history_refresh(self: &Arc<Self>) {
+        // 0 = idle, 1 = one refresh running, 2 = refresh requested.
+        if self.history_refresh.swap(2, Ordering::AcqRel) != 0 {
+            return;
+        }
+        let session = self.clone();
+        tokio::spawn(async move {
+            loop {
+                session.history_refresh.store(1, Ordering::Release);
+                session.refresh_history().await;
+                if session
+                    .history_refresh
+                    .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+        });
+    }
+
     async fn refresh_history(&self) {
         let Ok(h) = self
             .proc
@@ -1463,6 +1711,10 @@ impl LiveSession {
     // ------------------------------------------------------------ screenshots
 
     pub async fn screenshot(&self, req: &ScreenshotRequest) -> Result<Screenshot, LiveError> {
+        let _capture =
+            self.proc.capture_slots.try_acquire().map_err(|_| {
+                LiveError::Conflict("Chromium is already capturing screenshots".into())
+            })?;
         let conn = &self.proc.conn;
         let sid = Some(self.sid.as_str());
         let clip = match req.mode {
@@ -1516,6 +1768,18 @@ impl LiveSession {
                 })
             }
         };
+        let vp = self.inner.lock().map_err(|_| LiveError::NotFound)?.viewport;
+        let (width, height) = clip.map_or((f64::from(vp.width), f64::from(vp.height)), |clip| {
+            (
+                clip.width.clamp(1.0, MAX_CAPTURE_PX),
+                clip.height.clamp(1.0, MAX_CAPTURE_PX),
+            )
+        });
+        if width * height * vp.device_scale_factor.powi(2) > MAX_CAPTURE_AREA {
+            return Err(LiveError::Invalid(
+                "screenshot exceeds the 12 megapixel limit".into(),
+            ));
+        }
         let r = conn
             .call_with_timeout(
                 "Page.captureScreenshot",
@@ -1614,7 +1878,15 @@ impl LiveSession {
             })
             .await
             .ok();
-        let screenshot_path = shot.and_then(|s| self.store_approval_shot(&s.bytes));
+        let screenshot_path = if let Some(shot) = shot {
+            let session = self.clone();
+            tokio::task::spawn_blocking(move || session.store_approval_shot(&shot.bytes))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         let (page_url, page_title) = self
             .inner
             .lock()
@@ -1644,10 +1916,11 @@ impl LiveSession {
                     resource_type: resource_type.clone(),
                     body_preview: body_preview.clone(),
                 });
-                let decided = self
-                    .hooks
-                    .await_approval(&id, OUTWARD_APPROVAL_TIMEOUT)
-                    .await;
+                let mut closed = self.close_done.subscribe();
+                let decided = tokio::select! {
+                    result = self.hooks.await_approval(&id, OUTWARD_APPROVAL_TIMEOUT) => result,
+                    _ = closed.wait_for(|closed| *closed) => None,
+                };
                 let ok = decided == Some(true) && self.is_live();
                 self.broadcast_msg(ServerMsg::Approval {
                     approval_id: id,
@@ -1707,6 +1980,19 @@ impl LiveSession {
     }
 
     // ---------------------------------------------------------------- events
+
+    fn clear_dialog(&self, expected: Option<u64>) {
+        let cleared = self.inner.lock().is_ok_and(|mut inner| {
+            if expected.is_some_and(|seq| seq != inner.dialog_seq) {
+                return false;
+            }
+            inner.dialog_seq += 1;
+            inner.pending_dialog.take().is_some()
+        });
+        if cleared {
+            self.broadcast_msg(dialog_closed_msg());
+        }
+    }
 
     fn audit(&self, action: &'static str, user_id: Option<String>, mut detail: Value) {
         detail["workspace_id"] = json!(self.workspace_id);
@@ -1794,9 +2080,7 @@ impl LiveSession {
                         json!({"host": guard::host_of(&url), "driver": driver}),
                     );
                 }
-                // Off the event loop: frames and paused requests keep flowing.
-                let me = self.clone();
-                tokio::spawn(async move { me.refresh_history().await });
+                self.schedule_history_refresh();
             }
             "Page.navigatedWithinDocument" => {
                 if p["frameId"].as_str() != Some(self.target_id.as_str()) {
@@ -1808,9 +2092,7 @@ impl LiveSession {
                     }
                 }
                 self.broadcast_state();
-                // Off the event loop: frames and paused requests keep flowing.
-                let me = self.clone();
-                tokio::spawn(async move { me.refresh_history().await });
+                self.schedule_history_refresh();
             }
             "Page.frameStartedLoading" | "Page.frameStoppedLoading" => {
                 if p["frameId"].as_str() != Some(self.target_id.as_str()) {
@@ -1829,53 +2111,37 @@ impl LiveSession {
                 }
             }
             "Page.javascriptDialogOpening" => {
+                let msg = bound_dialog_msg(p);
                 let seq = match self.inner.lock() {
                     Ok(mut i) => {
                         i.dialog_seq += 1;
+                        i.pending_dialog = Some(msg.clone());
                         i.dialog_seq
                     }
                     Err(_) => 0,
                 };
-                self.broadcast_msg(bound_dialog_msg(p));
+                self.broadcast_msg(msg);
                 let me = Arc::downgrade(self);
                 tokio::spawn(async move {
                     tokio::time::sleep(DIALOG_AUTO_DISMISS).await;
                     let Some(s) = me.upgrade() else { return };
                     let still = s.inner.lock().map(|i| i.dialog_seq == seq).unwrap_or(false);
-                    if still {
-                        let _ = s
-                            .proc
+                    if still
+                        && s.proc
                             .conn
                             .call(
                                 "Page.handleJavaScriptDialog",
                                 json!({"accept": false}),
                                 Some(&s.sid),
                             )
-                            .await;
-                        let should_clear = s
-                            .inner
-                            .lock()
-                            .map(|mut i| {
-                                if i.dialog_seq == seq {
-                                    i.dialog_seq += 1;
-                                    true
-                                } else {
-                                    false
-                                }
-                            })
-                            .unwrap_or(false);
-                        if should_clear {
-                            s.broadcast_msg(dialog_closed_msg());
-                        }
+                            .await
+                            .is_ok()
+                    {
+                        s.clear_dialog(Some(seq));
                     }
                 });
             }
-            "Page.javascriptDialogClosed" => {
-                if let Ok(mut i) = self.inner.lock() {
-                    i.dialog_seq += 1;
-                }
-                self.broadcast_msg(dialog_closed_msg());
-            }
+            "Page.javascriptDialogClosed" => self.clear_dialog(None),
             "Page.fileChooserOpened" => {
                 self.broadcast_msg(ServerMsg::error(
                     "input_failed",
@@ -1926,6 +2192,16 @@ impl LiveSession {
                     self.broadcast_msg(ServerMsg::Network { entry });
                 }
             }
+            "Network.loadingFinished" => {
+                let entry = self
+                    .inner
+                    .lock()
+                    .ok()
+                    .and_then(|mut i| i.devtools.on_loading_finished(p));
+                if let Some(entry) = entry {
+                    self.broadcast_msg(ServerMsg::Network { entry });
+                }
+            }
             "Network.loadingFailed" => {
                 let entry = self
                     .inner
@@ -1942,10 +2218,19 @@ impl LiveSession {
 
     /// Tear down: tell viewers, close the target, dispose an ephemeral
     /// context (its cookies go with it), unregister. Idempotent.
-    pub async fn close(&self, reason: &'static str) {
-        if self.closed.swap(true, Ordering::SeqCst) {
-            return;
+    pub async fn close(self: &Arc<Self>, reason: &'static str) {
+        let mut done = self.close_done.subscribe();
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            let session = self.clone();
+            tokio::spawn(async move {
+                session.teardown(reason).await;
+                session.close_done.send_replace(true);
+            });
         }
+        let _ = done.wait_for(|done| *done).await;
+    }
+
+    async fn teardown(&self, reason: &'static str) {
         if let Ok(mut i) = self.inner.lock() {
             if i.state != SessionState::Crashed {
                 i.state = SessionState::Closed;
@@ -2002,14 +2287,14 @@ pub fn metrics_params(vp: Viewport) -> Value {
 
 /// A navigation target must be http(s) and pass the SSRF pre-check (the
 /// Fetch pump + guard proxy re-vet every hop afterwards).
-pub async fn validate_nav_url(raw: &str) -> Result<String, LiveError> {
+pub async fn validate_nav_url(raw: &str, allow_local: bool) -> Result<String, LiveError> {
     let trimmed = raw.trim();
     let parsed =
         reqwest::Url::parse(trimmed).map_err(|_| LiveError::Invalid("not a valid URL".into()))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(LiveError::Invalid("only http(s) URLs can be opened".into()));
     }
-    otto_netguard::check_url(trimmed)
+    super::proxy::check_url(&parsed, allow_local)
         .await
         .map_err(|_| LiveError::Blocked(guard::host_of(trimmed)))?;
     Ok(parsed.to_string())
@@ -2030,6 +2315,22 @@ impl ViewerHandle {
 
     pub async fn handle(&self, msg: ClientMsg) {
         self.session.handle_client(self.id, msg).await;
+    }
+
+    pub fn stalled(&self, limit: Duration) -> bool {
+        self.session.viewers.lock().is_ok_and(|vs| {
+            vs.get(&self.id)
+                .is_some_and(|v| v.visible && v.flow.stalled(Instant::now(), limit))
+        })
+    }
+
+    pub fn reserve_input(&self, bytes: usize) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let charge = u32::try_from(bytes.saturating_add(std::mem::size_of::<ClientMsg>())).ok()?;
+        self.session
+            .input_budget
+            .clone()
+            .try_acquire_many_owned(charge)
+            .ok()
     }
 
     /// Narrow (or restore) the drive right after a periodic re-check.
@@ -2169,22 +2470,22 @@ mod tests {
     #[tokio::test]
     async fn navigation_targets_are_vetted() {
         assert!(matches!(
-            validate_nav_url("file:///etc/passwd").await,
+            validate_nav_url("file:///etc/passwd", false).await,
             Err(LiveError::Invalid(_))
         ));
         assert!(matches!(
-            validate_nav_url("javascript:alert(1)").await,
+            validate_nav_url("javascript:alert(1)", false).await,
             Err(LiveError::Invalid(_))
         ));
         assert!(matches!(
-            validate_nav_url("http://127.0.0.1:7700/api/v1/sessions").await,
+            validate_nav_url("http://127.0.0.1:7700/api/v1/sessions", false).await,
             Err(LiveError::Blocked(_))
         ));
         assert!(matches!(
-            validate_nav_url("http://169.254.169.254/").await,
+            validate_nav_url("http://169.254.169.254/", false).await,
             Err(LiveError::Blocked(_))
         ));
-        assert!(validate_nav_url("https://8.8.8.8/").await.is_ok());
+        assert!(validate_nav_url("https://8.8.8.8/", false).await.is_ok());
     }
 
     #[test]
@@ -2260,18 +2561,24 @@ mod tests {
                 screencast_on: false,
                 adaptive: Adaptive::new(now),
                 pending_cdp_ack: None,
+                latest_frame: None,
+                initial_error: None,
                 last_move: None,
                 last_probe: None,
                 cursor: "default".into(),
                 dialog_seq: 0,
+                pending_dialog: None,
                 guard_spa_mutations: false,
             }),
             emulation_lock: AsyncMutex::new(()),
             devtools_lock: AsyncMutex::new(()),
             viewers: StdMutex::new(HashMap::new()),
+            input_budget: Arc::new(tokio::sync::Semaphore::new(2 * 1024 * 1024)),
             next_viewer: AtomicU64::new(1),
             frame_seq: AtomicU64::new(0),
+            history_refresh: AtomicU8::new(0),
             closed: AtomicBool::new(false),
+            close_done: tokio::sync::watch::channel(false).0,
             event_task: StdMutex::new(None),
         });
         if let Some(rx) = rx {
@@ -2678,6 +2985,39 @@ mod tests {
         assert_eq!(session.info().controller_user_id, None);
         let state = latest_state_msg(&mut bob).expect("peer must receive state broadcast");
         assert_eq!(state["session"]["controller"], "agent");
+    }
+
+    #[tokio::test]
+    async fn capture_pauses_with_no_visible_viewers_and_resumes_after_show() {
+        let (session, mut browser) = test_session();
+        let first = session.attach("alice", true).unwrap();
+        let second = session.attach("bob", false).unwrap();
+        assert_eq!(
+            read_cdp_frame(&mut browser).await["method"],
+            "Page.startScreencast"
+        );
+        first.handle(ClientMsg::Visibility { visible: false }).await;
+        assert!(session.inner.lock().unwrap().screencast_on);
+        second
+            .handle(ClientMsg::Visibility { visible: false })
+            .await;
+        assert_eq!(
+            read_cdp_frame(&mut browser).await["method"],
+            "Page.stopScreencast"
+        );
+        assert!(session.idle_for(Instant::now()).is_some());
+        first.handle(ClientMsg::Visibility { visible: true }).await;
+        assert_eq!(
+            read_cdp_frame(&mut browser).await["method"],
+            "Page.startScreencast"
+        );
+        drop(first);
+        assert_eq!(
+            read_cdp_frame(&mut browser).await["method"],
+            "Page.stopScreencast"
+        );
+        drop(second);
+        assert_eq!(session.viewer_count(), 0);
     }
 
     #[tokio::test]

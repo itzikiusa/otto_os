@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
+use axum::extract::{OriginalUri, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
@@ -47,7 +47,7 @@ use otto_core::event::Event;
 use otto_core::{Error, Id};
 use otto_state::{AuditRepo, BrowserTab, GrantsRepo, NewApproval, NewAuditEntry, SettingsRepo};
 
-use crate::auth::{require_ws_role, CurrentUser};
+use crate::auth::{require_ws_role, CurrentAuthContext, CurrentUser};
 use crate::error::ApiError;
 use crate::fast_routing::{get, post, put, FastRouter};
 use crate::state::ServerCtx;
@@ -105,6 +105,13 @@ impl LiveHooks for ServerLiveHooks {
         {
             tracing::warn!(%action, "audit insert failed (best-effort): {err}");
         }
+    }
+
+    async fn tab_exists(&self, tab_id: &str) -> bool {
+        otto_state::BrowserTabsRepo::new(self.pool.clone())
+            .get(&tab_id.to_string())
+            .await
+            .is_ok_and(|tab| tab.is_some())
     }
 
     fn session_changed(&self, info: &LiveSessionInfo) {
@@ -184,6 +191,7 @@ impl LiveHooks for ServerLiveHooks {
     async fn await_approval(&self, approval_id: &str, timeout: Duration) -> Option<bool> {
         let deadline = tokio::time::Instant::now() + timeout;
         let id: Id = approval_id.to_string();
+        let mut events = self.events.subscribe();
         loop {
             if let Ok(a) = self.mcp.approvals().get(&id).await {
                 match a.status.as_str() {
@@ -196,10 +204,18 @@ impl LiveHooks for ServerLiveHooks {
                     _ => {}
                 }
             }
-            if tokio::time::Instant::now() >= deadline {
-                return None;
+            loop {
+                match tokio::time::timeout_at(deadline, events.recv()).await {
+                    Ok(Ok(Event::McpApprovalChanged { approval_id, .. }))
+                        if approval_id.as_ref().is_none_or(|changed| *changed == id) =>
+                    {
+                        break
+                    }
+                    Ok(Err(broadcast::error::RecvError::Lagged(_))) => break,
+                    Ok(Ok(_)) => {}
+                    _ => return None,
+                }
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
 }
@@ -307,10 +323,17 @@ async fn visible_session(
     let Some(s) = rt.session(tab_id) else {
         return Err(not_found());
     };
-    if !can_see(ctx, user, &s.owner_id, &s.workspace_id).await {
+    if (s.headed() && !local_browser_peer())
+        || !can_see(ctx, user, &s.owner_id, &s.workspace_id).await
+    {
         return Err(not_found());
     }
     Ok(s)
+}
+
+fn local_browser_peer() -> bool {
+    otto_core::auth::request_peer()
+        .is_some_and(|peer| peer.kind == otto_core::peer::PeerKind::Local)
 }
 
 // ---------------------------------------------------------------------------
@@ -318,9 +341,20 @@ async fn visible_session(
 // ---------------------------------------------------------------------------
 
 /// `GET /browser/live/status`
-async fn status(State(ctx): State<ServerCtx>, CurrentUser(_user): CurrentUser) -> Response {
+async fn status(
+    State(ctx): State<ServerCtx>,
+    CurrentAuthContext(auth): CurrentAuthContext,
+) -> Response {
     let rt = runtime(&ctx).await;
-    Json(rt.status().await).into_response()
+    let mut status = rt.status().await;
+    status.install_allowed = status.download_supported
+        && crate::ui_bridge::is_human(&auth)
+        && auth.device_id.is_none()
+        && GrantsRepo::new(ctx.pool.clone())
+            .capability_of(&auth.effective_user, Feature::Browser)
+            .await
+            .is_ok_and(|cap| cap >= Capability::Admin);
+    Json(status).into_response()
 }
 
 /// `PUT /browser/live/settings` — partial `BrowserLiveSettings`.
@@ -330,6 +364,7 @@ async fn put_settings(
     Json(patch): Json<LiveSettingsPatch>,
 ) -> Response {
     let rt = runtime(&ctx).await;
+    let update = rt.lock_settings_update().await;
     let next = match rt.settings().patched(&patch) {
         Ok(s) => s,
         Err(m) => return problem(StatusCode::BAD_REQUEST, "invalid", m),
@@ -342,6 +377,7 @@ async fn put_settings(
         return api(ApiError(e));
     }
     rt.set_settings(next.clone());
+    drop(update);
     ctx.audit(NewAuditEntry {
         user_id: Some(user.id.clone()),
         action: "browser.live.settings".into(),
@@ -460,9 +496,12 @@ struct CreateLiveReq {
 async fn open_live(
     Path(id): Path<Id>,
     State(ctx): State<ServerCtx>,
-    CurrentUser(user): CurrentUser,
+    CurrentAuthContext(auth): CurrentAuthContext,
     body: Bytes,
 ) -> Response {
+    let local_window =
+        local_browser_peer() && auth.device_id.is_none() && crate::ui_bridge::is_human(&auth);
+    let user = auth.effective_user;
     let req: CreateLiveReq = if body.iter().all(u8::is_ascii_whitespace) {
         CreateLiveReq::default()
     } else {
@@ -495,29 +534,22 @@ async fn open_live(
     if let Err(e) = require_ws_role(&ctx, &user, &tab.workspace_id, WorkspaceRole::Editor).await {
         return api(e);
     }
-    // An explicit URL must pass the pre-check (400); the tab's stored URL is
-    // only a best-effort start page for a NEW session (a blocked one just
-    // opens blank) — re-attaching never navigates unless asked to.
-    let explicit = match req.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
-        Some(u) => match validate_nav_url(u).await {
-            Ok(u) => Some(u),
-            Err(e) => return live_err(e),
-        },
-        None => None,
-    };
     let rt = runtime(&ctx).await;
     let reattach = rt
         .session(&tab.id)
         .is_some_and(|s| s.is_live() && s.owner_id == user.id);
-    let url = if explicit.is_some() || reattach {
-        explicit
-    } else {
-        let u = tab.url.trim();
-        if u.starts_with("http://") || u.starts_with("https://") {
-            validate_nav_url(u).await.ok()
-        } else {
-            None
-        }
+    let candidate = req
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .or_else(|| (!reattach && tab.url != "about:blank").then_some(tab.url.as_str()));
+    let url = match candidate {
+        Some(u) => match validate_nav_url(u, rt.settings().allow_local).await {
+            Ok(u) => Some(u),
+            Err(e) => return live_err(e),
+        },
+        None => None,
     };
     let params = OpenParams {
         tab_id: tab.id.clone(),
@@ -527,7 +559,7 @@ async fn open_live(
         viewport: req.viewport.unwrap_or_default(),
         url,
     };
-    let session = match rt.open(params).await {
+    let session = match rt.open_with_local_window(params, local_window).await {
         Ok((s, _created)) => s,
         Err(e) => return live_err(e),
     };
@@ -754,7 +786,12 @@ async fn grant_for(
     };
     let restricted = auth.is_scoped() || auth.mcp_only;
     let user = auth.effective_user;
-    let visible = can_see(ctx, &user, &session.owner_id, &session.workspace_id).await;
+    let visible = ctx
+        .roles
+        .check(&user, &session.workspace_id, WorkspaceRole::Viewer)
+        .await
+        .is_ok()
+        && can_see(ctx, &user, &session.owner_id, &session.workspace_id).await;
     let capability = GrantsRepo::new(ctx.pool.clone())
         .capability_of(&user, Feature::Browser)
         .await
@@ -775,8 +812,32 @@ async fn live_ws(
     ws: WebSocketUpgrade,
     Path(tab_id): Path<String>,
     headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
     State(ctx): State<ServerCtx>,
 ) -> Response {
+    if let Some(origin) = headers.get(axum::http::header::ORIGIN) {
+        let host = crate::host_guard::request_host_raw(&headers, &uri)
+            .ok()
+            .flatten();
+        let allowed = origin.to_str().is_ok_and(|origin| {
+            let same_authority = origin.split_once("://").is_some_and(|(scheme, authority)| {
+                matches!(scheme, "http" | "https")
+                    && host.is_some_and(|h| h.eq_ignore_ascii_case(authority))
+            });
+            same_authority
+                || crate::is_allowed_origin_for(
+                    origin,
+                    host.map(crate::host_guard::host_cow).as_deref(),
+                )
+        });
+        if !allowed {
+            return problem(
+                StatusCode::FORBIDDEN,
+                "origin_denied",
+                "Untrusted browser origin",
+            );
+        }
+    }
     // Bearer only via the `otto-bearer` subprotocol; no `?token=` (S11-312).
     let Some(token) = crate::ws_events::token_from_subprotocol(&headers) else {
         return ApiError(Error::Unauthorized).into_response();
@@ -806,6 +867,9 @@ async fn live_ws(
     let Some(session) = rt.session(&tab_id).filter(|s| s.is_live()) else {
         return not_found();
     };
+    if session.headed() && (!local_browser_peer() || auth.device_id.is_some()) {
+        return not_found();
+    }
     let (grant, user) = grant_for(&ctx, &token, &session).await;
     let Some(user) = user else {
         return ApiError(Error::Unauthorized).into_response();
@@ -827,6 +891,8 @@ enum Recheck {
     Grant(ViewerGrant),
 }
 
+const VIEWER_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 async fn serve_viewer(
     socket: WebSocket,
     ctx: ServerCtx,
@@ -839,25 +905,26 @@ async fn serve_viewer(
     let mut handle = match session.attach(&user.id, grant == ViewerGrant::Drive) {
         Ok(h) => h,
         Err(e) => {
-            let _ = sink
-                .send(Message::Text(
+            let _ = tokio::time::timeout(
+                VIEWER_WRITE_TIMEOUT,
+                sink.send(Message::Text(
                     ServerMsg::error("engine_unavailable", e.to_string())
                         .to_json()
                         .into(),
-                ))
-                .await;
-            let _ = sink.send(Message::Close(None)).await;
+                )),
+            )
+            .await;
             return;
         }
     };
 
     // Input runs in order on its own task: a slow CDP input call (a page
     // stuck in a dialog) never stalls the outbound frame stream.
-    let (in_tx, mut in_rx) = mpsc::channel::<ClientMsg>(256);
+    let (in_tx, mut in_rx) = mpsc::channel::<(ClientMsg, tokio::sync::OwnedSemaphorePermit)>(16);
     let input_session = session.clone();
     let viewer_id = handle.id;
     let input_task = tokio::spawn(async move {
-        while let Some(m) = in_rx.recv().await {
+        while let Some((m, _admitted)) = in_rx.recv().await {
             input_session.handle_client(viewer_id, m).await;
         }
     });
@@ -887,47 +954,39 @@ async fn serve_viewer(
 
     let mut ping = tokio::time::interval(Duration::from_secs(30));
     ping.tick().await;
+    let mut last_pong = tokio::time::Instant::now();
     let mut current = grant;
+    let mut revoked = false;
     loop {
-        tokio::select! {
+        let outgoing = tokio::select! {
             out = handle.recv() => match out {
-                Some(ViewerOut::Text(t)) => {
-                    if sink.send(Message::Text(t.into())).await.is_err() {
-                        break;
-                    }
-                }
-                Some(ViewerOut::Frame(f)) => {
-                    if sink.send(Message::Binary(f.as_ref().clone())).await.is_err() {
-                        break;
-                    }
-                }
-                // The session closed (its `closed` frame was already queued)
-                // or dropped this viewer as wedged.
+                Some(ViewerOut::Text(t)) => Message::Text(t.into()),
+                Some(ViewerOut::Frame(f)) => Message::Binary(f.as_ref().clone()),
                 None => break,
             },
             incoming = stream.next() => match incoming {
                 Some(Ok(Message::Text(t))) => match ClientMsg::parse(t.as_str()) {
-                    Ok(ClientMsg::Ack { seq }) => handle.handle(ClientMsg::Ack { seq }).await,
+                    Ok(m) if !m.is_drive() => { handle.handle(m).await; continue; }
                     Ok(m) => {
-                        // Input flood beyond the queue is dropped, not buffered.
-                        let _ = in_tx.try_send(m);
+                        let motion = m.is_motion();
+                        if let Some(permit) = handle.reserve_input(t.len()) {
+                            if motion {
+                                if in_tx.capacity() > 4 { let _ = in_tx.try_send((m, permit)); }
+                                continue;
+                            }
+                            if matches!(tokio::time::timeout(Duration::from_millis(250), in_tx.send((m, permit))).await, Ok(Ok(()))) { continue; }
+                        }
+                        if motion { continue; }
+                        Message::Text(ServerMsg::error("input_busy", "The browser input queue is busy. Try again.").to_json().into())
                     }
-                    Err(e) => {
-                        let _ = sink
-                            .send(Message::Text(ServerMsg::error("bad_frame", e).to_json().into()))
-                            .await;
-                    }
+                    Err(e) => Message::Text(ServerMsg::error("bad_frame", e).to_json().into()),
                 },
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                Some(Ok(_)) => {}
+                Some(Ok(Message::Pong(_))) => { last_pong = tokio::time::Instant::now(); continue; }
+                Some(Ok(_)) => continue,
             },
             re = re_rx.recv() => match re {
-                Some(Recheck::Revoked) | None => {
-                    let _ = sink
-                        .send(Message::Text(ServerMsg::Closed { reason: "revoked" }.to_json().into()))
-                        .await;
-                    break;
-                }
+                Some(Recheck::Revoked) | None => { revoked = true; break; }
                 Some(Recheck::Grant(g)) => {
                     // A live socket's right only ever narrows (a regained
                     // Edit needs a reconnect), like the terminal stream.
@@ -935,19 +994,36 @@ async fn serve_viewer(
                         current = g;
                         handle.set_can_drive(false);
                     }
+                    continue;
                 }
             },
             _ = ping.tick() => {
-                if sink.send(Message::Ping(Bytes::new())).await.is_err() {
+                if last_pong.elapsed() >= Duration::from_secs(60) || handle.stalled(Duration::from_secs(30)) {
                     break;
                 }
+                Message::Ping(Bytes::new())
             }
+        };
+        if !matches!(
+            tokio::time::timeout(VIEWER_WRITE_TIMEOUT, sink.send(outgoing)).await,
+            Ok(Ok(()))
+        ) {
+            break;
         }
     }
     input_task.abort();
     recheck_task.abort();
-    let _ = sink.send(Message::Close(None)).await;
     drop(handle); // detaches the viewer (releases a human's control)
+    if revoked {
+        let _ = tokio::time::timeout(
+            VIEWER_WRITE_TIMEOUT,
+            sink.send(Message::Text(
+                ServerMsg::Closed { reason: "revoked" }.to_json().into(),
+            )),
+        )
+        .await;
+    }
+    let _ = tokio::time::timeout(VIEWER_WRITE_TIMEOUT, sink.send(Message::Close(None))).await;
 }
 
 #[cfg(test)]

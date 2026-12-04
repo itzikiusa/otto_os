@@ -69,9 +69,7 @@ pub struct NewBrowserCredential {
 }
 
 /// Patch for `PATCH /browser/credentials/{id}`. `None` fields are left
-/// unchanged. The password/`keychain_ref` are intentionally not patchable
-/// here — the route layer rotates the keychain entry in place (same ref) when
-/// the caller supplies a new password, so this repo never needs to touch it.
+/// unchanged. A new password is staged separately through the secret store.
 #[derive(Default)]
 pub struct BrowserCredentialPatch {
     pub username: Option<String>,
@@ -143,29 +141,74 @@ impl BrowserCredentialsRepo {
         id: &Id,
         patch: BrowserCredentialPatch,
     ) -> Result<BrowserCredential> {
-        let existing = self
-            .get(id)
-            .await?
-            .ok_or_else(|| otto_core::Error::NotFound(format!("browser credential {id}")))?;
-        let username = patch.username.unwrap_or(existing.username);
-        let allow_agent_use = patch.allow_agent_use.unwrap_or(existing.allow_agent_use);
-        let notes = patch.notes.unwrap_or(existing.notes);
-        sqlx::query(
-            "UPDATE browser_credentials SET username = ?, allow_agent_use = ?, notes = ? WHERE id = ?",
-        )
-        .bind(&username)
-        .bind(allow_agent_use)
-        .bind(&notes)
+        self.patch_row(id, patch, None).await
+    }
+
+    /// Stage the replacement secret, then atomically publish the new secret
+    /// reference and other changes. Cancellation of an HTTP request leaves
+    /// this operation running through commit or cleanup.
+    pub async fn update_with_password(
+        &self,
+        existing: BrowserCredential,
+        patch: BrowserCredentialPatch,
+        password: Option<String>,
+        store: std::sync::Arc<dyn otto_core::secrets::SecretStore>,
+    ) -> Result<BrowserCredential> {
+        let Some(password) = password else {
+            return self.update(&existing.id, patch).await;
+        };
+        if password.is_empty() {
+            return Err(otto_core::Error::Invalid("password cannot be empty".into()));
+        }
+        let repo = self.clone();
+        tokio::spawn(async move {
+            let new_ref = format!("browser-cred-{}", otto_core::new_id());
+            otto_core::secrets::put_async(&store, &new_ref, &password).await?;
+            drop(password);
+            let updated = repo.patch_row(
+                &existing.id, patch, Some((&existing.keychain_ref, &new_ref)),
+            ).await;
+            let obsolete = if updated.is_ok() { &existing.keychain_ref } else { &new_ref };
+            if let Err(error) = otto_core::secrets::delete_async(&store, obsolete).await {
+                tracing::warn!(credential = %existing.id, %error, "browser credential secret cleanup failed");
+            }
+            updated
+        }).await.map_err(|error| otto_core::Error::Internal(format!("browser credential update: {error}")))?
+    }
+
+    async fn patch_row(
+        &self,
+        id: &Id,
+        patch: BrowserCredentialPatch,
+        secret_rotation: Option<(&str, &str)>,
+    ) -> Result<BrowserCredential> {
+        let (old_ref, new_ref) = secret_rotation.unzip();
+        sqlx::query_as::<_, BrowserCredential>(sqlx::AssertSqlSafe(format!(
+            "UPDATE browser_credentials
+             SET username = COALESCE(?, username), allow_agent_use = COALESCE(?, allow_agent_use),
+                 notes = COALESCE(?, notes), keychain_ref = COALESCE(?, keychain_ref)
+             WHERE id = ? AND keychain_ref = COALESCE(?, keychain_ref)
+             RETURNING {COLUMNS}"
+        )))
+        .bind(patch.username)
+        .bind(patch.allow_agent_use)
+        .bind(patch.notes)
+        .bind(new_ref)
         .bind(id)
-        .execute(&self.pool)
+        .bind(old_ref)
+        .fetch_optional(&self.pool)
         .await
         .map_err(dberr_unique(
             "update browser credential",
             "a credential for this domain and username already exists",
-        ))?;
-        self.get(id)
-            .await?
-            .ok_or_else(|| otto_core::Error::NotFound(format!("browser credential {id}")))
+        ))?
+        .ok_or_else(|| {
+            if old_ref.is_some() {
+                otto_core::Error::Conflict("browser credential changed while updating it".into())
+            } else {
+                otto_core::Error::NotFound(format!("browser credential {id}"))
+            }
+        })
     }
 
     pub async fn touch_last_used(&self, id: &Id) -> Result<()> {
@@ -180,12 +223,15 @@ impl BrowserCredentialsRepo {
     }
 
     pub async fn delete(&self, id: &Id) -> Result<()> {
-        sqlx::query("DELETE FROM browser_credentials WHERE id = ?")
+        self.delete_returning_secret(id).await.map(|_| ())
+    }
+
+    pub async fn delete_returning_secret(&self, id: &Id) -> Result<Option<String>> {
+        sqlx::query_scalar("DELETE FROM browser_credentials WHERE id = ? RETURNING keychain_ref")
             .bind(id)
-            .execute(&self.pool)
+            .fetch_optional(&self.pool)
             .await
-            .map_err(dberr("delete browser credential"))?;
-        Ok(())
+            .map_err(dberr("delete browser credential"))
     }
 }
 

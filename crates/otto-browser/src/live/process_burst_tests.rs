@@ -88,8 +88,13 @@ pub(crate) fn process_fixture(conn: Arc<CdpConn>, cache: VerdictCache) -> Arc<Ch
         targets: StdMutex::new(HashMap::new()),
         popups: StdMutex::new(HashMap::new()),
         downloads: StdMutex::new(HashMap::new()),
+        download_slots: Arc::new(Semaphore::new(8)),
         verdicts: StdMutex::new(cache),
+        network_policy: tokio::sync::watch::channel(false).1,
         guard_slots: Arc::new(Semaphore::new(GUARD_SLOTS)),
+        guard_queue: Arc::new(Semaphore::new(GUARD_SLOTS * 2)),
+        approval_slots: Semaphore::new(8),
+        capture_slots: Semaphore::new(2),
         empty_since: StdMutex::new(None),
         dead: AtomicBool::new(false),
         loop_task: StdMutex::new(None),
@@ -120,9 +125,9 @@ async fn cached_fast_path_preserves_expiry_denial_and_outward_guarding() {
         }
         let proc = process_fixture(conn, cache);
         let _busy = proc
-            .guard_slots
+            .guard_queue
             .clone()
-            .acquire_many_owned(GUARD_SLOTS as u32)
+            .acquire_many_owned((GUARD_SLOTS * 2) as u32)
             .await
             .unwrap();
         let mut event = serde_json::to_vec(&json!({

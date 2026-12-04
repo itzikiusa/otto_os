@@ -140,7 +140,7 @@ pub fn managed_exe(data_dir: &Path, pin: &Pin) -> PathBuf {
 /// Installed = the executable exists AND the verified-install marker is
 /// present (a half-extracted dir from a crash doesn't count).
 pub fn is_installed(data_dir: &Path, pin: &Pin) -> bool {
-    managed_exe(data_dir, pin).is_file()
+    executable(&managed_exe(data_dir, pin))
         && build_dir(data_dir, pin).join(INSTALLED_MARKER).is_file()
 }
 
@@ -150,23 +150,164 @@ pub fn is_installed(data_dir: &Path, pin: &Pin) -> bool {
 pub enum BinarySource {
     Managed,
     Env,
+    System,
 }
 
-/// The executable to launch for `build`: `OTTO_CHROME_BIN` first (when it
-/// names a real file), else the managed install.
-pub fn resolve_binary(data_dir: &Path, build: ChromeBuild) -> Option<(PathBuf, BinarySource)> {
-    if let Some(p) = std::env::var(ENV_BIN)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        let pb = PathBuf::from(p);
-        // An explicit path is authoritative — a wrong one is "not installed",
-        // never a silent fallback (same rule as `Lightpanda::locate`).
-        return pb.is_file().then_some((pb, BinarySource::Env));
+#[derive(Clone)]
+pub(super) struct ResolvedBinary {
+    pub build: ChromeBuild,
+    pub path: PathBuf,
+    pub source: BinarySource,
+    pub version: Option<String>,
+}
+
+pub(super) struct EngineDiscovery {
+    pub platform: Option<&'static str>,
+    pub configured: Option<PathBuf>,
+    pub system: Vec<PathBuf>,
+}
+
+impl EngineDiscovery {
+    pub fn from_host() -> Self {
+        Self {
+            platform: current_platform(),
+            configured: std::env::var_os(ENV_BIN)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+            system: if std::env::var("OTTO_CHROME_AUTO_DETECT").as_deref() == Ok("0") {
+                Vec::new()
+            } else {
+                system_candidates()
+            },
+        }
     }
-    let pin = pin_for(build, current_platform()?)?;
-    is_installed(data_dir, pin).then(|| (managed_exe(data_dir, pin), BinarySource::Managed))
+
+    pub fn available(&self, data_dir: &Path) -> Vec<ResolvedBinary> {
+        if let Some(path) = &self.configured {
+            // The operator's override is authoritative, even on hosts that
+            // have no managed downloads.
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let build = if name.contains("headless-shell") || name.contains("headless_shell") {
+                ChromeBuild::ChromeHeadlessShell
+            } else {
+                ChromeBuild::Chrome
+            };
+            return executable(path)
+                .then(|| ResolvedBinary {
+                    build,
+                    path: path.clone(),
+                    source: BinarySource::Env,
+                    version: None,
+                })
+                .into_iter()
+                .collect();
+        }
+        let managed = self.platform.map_or_else(Vec::new, |platform| {
+            ChromeBuild::ALL
+                .iter()
+                .filter_map(|&build| resolve_managed(data_dir, pin_for(build, platform)?))
+                .collect()
+        });
+        if !managed.is_empty() {
+            return managed;
+        }
+        self.system
+            .iter()
+            .find(|p| executable(p))
+            .map(|p| ResolvedBinary {
+                build: ChromeBuild::Chrome,
+                path: p.clone(),
+                source: BinarySource::System,
+                version: None,
+            })
+            .into_iter()
+            .collect()
+    }
+}
+
+fn executable(path: &Path) -> bool {
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    meta.is_file()
+}
+
+fn resolve_managed(data_dir: &Path, pin: &Pin) -> Option<ResolvedBinary> {
+    let pinned = managed_exe(data_dir, pin);
+    let (path, version) = if is_installed(data_dir, pin) {
+        (pinned, pin.version.to_string())
+    } else {
+        std::fs::read_dir(chromium_root(data_dir))
+            .ok()?
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let version = entry.file_name().into_string().ok()?;
+                let parts = version
+                    .split('.')
+                    .map(str::parse::<u32>)
+                    .collect::<Result<Vec<_>, _>>()
+                    .ok()?;
+                let build = entry.path().join(pin.build.as_str());
+                let path = build.join(pin.exe);
+                (parts.len() == 4
+                    && executable(&path)
+                    && std::fs::read_to_string(build.join(INSTALLED_MARKER))
+                        .is_ok_and(|sha| is_sha256_hex(sha.trim())))
+                .then_some((parts, path, version))
+            })
+            .max_by(|a, b| a.0.cmp(&b.0))
+            .map(|(_, path, version)| (path, version))?
+    };
+    Some(ResolvedBinary {
+        path,
+        build: pin.build,
+        source: BinarySource::Managed,
+        version: Some(version),
+    })
+}
+
+fn system_candidates() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let apps = [
+            "Google Chrome",
+            "Chromium",
+            "Microsoft Edge",
+            "Brave Browser",
+        ];
+        let roots = std::iter::once(PathBuf::from("/Applications"))
+            .chain(dirs::home_dir().map(|home| home.join("Applications")));
+        roots
+            .flat_map(|root| apps.map(|app| root.join(format!("{app}.app/Contents/MacOS/{app}"))))
+            .collect()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Fixed installation directories avoid executing a binary from an
+        // arbitrary PATH entry inherited by the daemon.
+        let names = [
+            "google-chrome-stable",
+            "google-chrome",
+            "chromium",
+            "chromium-browser",
+            "microsoft-edge-stable",
+            "microsoft-edge",
+            "brave-browser",
+        ];
+        ["/usr/bin", "/usr/local/bin", "/snap/bin"]
+            .iter()
+            .flat_map(|root| names.map(|name| Path::new(root).join(name)))
+            .collect()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    Vec::new()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -346,15 +487,18 @@ pub async fn install(
     let mut job = InstallJob::new(pin);
     progress(&job);
     let version_dir = chromium_root(data_dir).join(pin.version);
-    tokio::fs::create_dir_all(&version_dir)
-        .await
-        .map_err(|e| format!("create {}: {e}", version_dir.display()))?;
     let part = version_dir.join(format!("{}.zip.part", pin.build.as_str()));
     let staging = version_dir.join(format!("{}.staging", pin.build.as_str()));
 
-    let result = install_inner(
-        data_dir, pin, sha256, fetcher, extractor, progress, &mut job, &part, &staging,
-    )
+    let result = async {
+        tokio::fs::create_dir_all(&version_dir)
+            .await
+            .map_err(|e| format!("create {}: {e}", version_dir.display()))?;
+        install_inner(
+            data_dir, pin, sha256, fetcher, extractor, progress, &mut job, &part, &staging,
+        )
+        .await
+    }
     .await;
     let _ = tokio::fs::remove_file(&part).await;
     let _ = tokio::fs::remove_dir_all(&staging).await;
@@ -448,7 +592,7 @@ async fn install_inner(
             .await
             .map_err(|e| format!("extract task failed: {e}"))??;
     }
-    if !dest.join(pin.exe).is_file() {
+    if !executable(&dest.join(pin.exe)) {
         return Err("archive does not contain the expected executable".into());
     }
     std::fs::write(dest.join(INSTALLED_MARKER), &digest)
@@ -490,7 +634,14 @@ mod tests {
         fn extract(&self, _archive: &Path, dest: &Path) -> Result<(), String> {
             let exe = dest.join("bin/chrome");
             std::fs::create_dir_all(exe.parent().unwrap()).map_err(|e| e.to_string())?;
-            std::fs::write(&exe, b"#!/bin/sh\n").map_err(|e| e.to_string())
+            std::fs::write(&exe, b"#!/bin/sh\n").map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
         }
     }
 
@@ -669,6 +820,11 @@ mod tests {
         let exe = managed_exe(tmp.path(), &pin);
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         std::fs::write(&exe, b"x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         assert!(!is_installed(tmp.path(), &pin), "no marker yet");
         std::fs::write(build_dir(tmp.path(), &pin).join(INSTALLED_MARKER), b"sha").unwrap();
         assert!(is_installed(tmp.path(), &pin));

@@ -2,7 +2,6 @@
 // `#/browser?url=<encoded>&mode=live|reader&device=<preset_id|simulator:<id>>`
 import { simulatorsApi } from '../../lib/api/simulators';
 import { isHttpUrl, parseBrowserDeepLink } from '../../lib/browserDeepLink';
-import { nativeBrowserAvailable } from '../../lib/nativeBrowser';
 import { router } from '../../lib/router.svelte';
 import { browser } from '../../lib/stores/browser.svelte';
 import { browserLive } from '../../lib/stores/browserLive.svelte';
@@ -39,9 +38,7 @@ export async function consumeBrowserDeepLink(cb: DeepLinkCallbacks): Promise<voi
   }
   const canLive = cb.liveCapable ?? true;
   if (link.presetId) {
-    if (nativeBrowserAvailable && browserLive.renderer === 'native') {
-      browserLive.setPref('remote');
-    }
+    browserLive.override = 'remote'; // device presets need Otto's Chromium; the saved preference stays
     cb.setEmulation(stateForPreset(link.presetId));
   }
   const hasWebUrl = !!link.url && isHttpUrl(link.url);

@@ -160,6 +160,30 @@ impl BrowserTabsRepo {
         Ok(())
     }
 
+    pub async fn patch(
+        &self,
+        id: &Id,
+        mode: Option<&str>,
+        nav: Option<(&str, &str)>,
+    ) -> Result<()> {
+        if mode.is_none() && nav.is_none() {
+            return Ok(());
+        }
+        let (url, title) = nav.unzip();
+        sqlx::query(
+            "UPDATE browser_tabs SET mode = COALESCE(?, mode), url = COALESCE(?, url),
+                title = COALESCE(?, title) WHERE id = ?",
+        )
+        .bind(mode)
+        .bind(url)
+        .bind(title)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(dberr("update browser tab"))?;
+        Ok(())
+    }
+
     pub async fn delete(&self, id: &Id) -> Result<()> {
         sqlx::query("DELETE FROM browser_tabs WHERE id = ?")
             .bind(id)

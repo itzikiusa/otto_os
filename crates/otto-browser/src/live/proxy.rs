@@ -13,11 +13,15 @@
 //! nothing it couldn't dial directly — every target is still netguarded).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::{
+    sync::watch,
+    task::{JoinHandle, JoinSet},
+};
 
 const VER: u8 = 5;
 const CMD_CONNECT: u8 = 1;
@@ -30,6 +34,7 @@ const REP_ATYP_UNSUPPORTED: u8 = 8;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONNECTIONS: usize = 128;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const RELAY_IDLE: Duration = Duration::from_secs(300);
 /// RFC 8305 Happy Eyeballs stagger between alternate address-family dials so
 /// an unreachable IPv6 route never stalls IPv4 for a full `CONNECT_TIMEOUT`.
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
@@ -50,7 +55,12 @@ pub struct GuardProxy {
 impl GuardProxy {
     /// Bind `127.0.0.1:0` and start accepting.
     pub async fn start() -> std::io::Result<Self> {
+        Self::with_policy(watch::channel(false).1).await
+    }
+
+    pub(super) async fn with_policy(policy: watch::Receiver<bool>) -> std::io::Result<Self> {
         Self::start_inner(
+            policy,
             #[cfg(test)]
             None,
         )
@@ -65,10 +75,11 @@ impl GuardProxy {
         local: SocketAddr,
     ) -> std::io::Result<Self> {
         assert!(local.ip().is_loopback());
-        Self::start_inner(Some((public, local))).await
+        Self::start_inner(watch::channel(false).1, Some((public, local))).await
     }
 
     async fn start_inner(
+        mut policy: watch::Receiver<bool>,
         #[cfg(test)] fixture: Option<(SocketAddr, SocketAddr)>,
     ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -79,6 +90,10 @@ impl GuardProxy {
             loop {
                 let accepted = tokio::select! {
                     biased;
+                    Ok(()) = policy.changed() => {
+                        connections.abort_all();
+                        continue;
+                    }
                     Some(_) = connections.join_next(), if !connections.is_empty() => continue,
                     accepted = listener.accept() => accepted,
                 };
@@ -91,9 +106,11 @@ impl GuardProxy {
                 if !peer.ip().is_loopback() || connections.len() >= MAX_CONNECTIONS {
                     continue;
                 }
+                let allow_local = *policy.borrow();
                 connections.spawn(async move {
                     let _ = serve(
                         stream,
+                        allow_local,
                         #[cfg(test)]
                         fixture,
                     )
@@ -126,6 +143,7 @@ impl Drop for GuardProxy {
 
 async fn serve(
     mut client: TcpStream,
+    allow_local: bool,
     #[cfg(test)] fixture: Option<(SocketAddr, SocketAddr)>,
 ) -> std::io::Result<()> {
     let _ = client.set_nodelay(true);
@@ -133,7 +151,7 @@ async fn serve(
         Ok(Ok(t)) => t,
         _ => return Ok(()),
     };
-    let addrs = match tokio::time::timeout(CONNECT_TIMEOUT, vet(&target)).await {
+    let addrs = match tokio::time::timeout(CONNECT_TIMEOUT, vet_for(&target, allow_local)).await {
         Ok(Ok(a)) => a,
         _ => {
             reply(&mut client, REP_NOT_ALLOWED).await?;
@@ -157,8 +175,53 @@ async fn serve(
     };
     let _ = upstream.set_nodelay(true);
     reply(&mut client, REP_OK).await?;
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    relay(&mut client, &mut upstream).await?;
     Ok(())
+}
+
+async fn relay(client: &mut TcpStream, upstream: &mut TcpStream) -> std::io::Result<()> {
+    let (cr, cw) = client.split();
+    let (ur, uw) = upstream.split();
+    let started = tokio::time::Instant::now();
+    let activity = AtomicU64::new(0);
+    let copies = async {
+        tokio::try_join!(
+            relay_direction(cr, uw, started, &activity),
+            relay_direction(ur, cw, started, &activity),
+        )
+        .map(|_| ())
+    };
+    let expire = async {
+        loop {
+            let last = started + Duration::from_millis(activity.load(Ordering::Relaxed));
+            let deadline = last + RELAY_IDLE;
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(());
+            }
+            tokio::time::sleep_until(deadline).await;
+        }
+    };
+    tokio::select! {
+        result = copies => result,
+        result = expire => result,
+    }
+}
+
+async fn relay_direction(
+    mut read: impl AsyncRead + Unpin,
+    mut write: impl AsyncWrite + Unpin,
+    started: tokio::time::Instant,
+    activity: &AtomicU64,
+) -> std::io::Result<()> {
+    let mut buf = [0; 8192];
+    loop {
+        let n = read.read(&mut buf).await?;
+        if n == 0 {
+            return write.shutdown().await;
+        }
+        write.write_all(&buf[..n]).await?;
+        activity.fetch_max(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
 }
 
 /// Interleave IPv6 and IPv4 candidates (RFC 8305 §4) while preserving the
@@ -267,16 +330,56 @@ async fn connect_happy_eyeballs(candidates: Vec<SocketAddr>) -> Option<TcpStream
 
 /// Resolve + vet (pinned addresses) — the netguard rule, applied at dial time.
 pub async fn vet(target: &Target) -> Result<Vec<SocketAddr>, String> {
+    vet_for(target, false).await
+}
+
+async fn vet_for(target: &Target, allow_local: bool) -> Result<Vec<SocketAddr>, String> {
     match target {
         Target::Ip(ip, port) => {
-            if otto_netguard::is_blocked_ip(*ip) {
+            if otto_netguard::is_daemon_port(*port)
+                || otto_netguard::is_blocked_ip_for(*ip, *port, allow_local)
+            {
                 Err(format!("blocked address {ip}"))
             } else {
                 Ok(vec![SocketAddr::new(*ip, *port)])
             }
         }
-        Target::Domain(host, port) => otto_netguard::resolve_host_checked(host, *port).await,
+        Target::Domain(host, port) => {
+            if otto_netguard::is_daemon_port(*port) || otto_netguard::is_metadata_hostname(host) {
+                return Err(format!("blocked address {host}:{port}"));
+            }
+            if !allow_local {
+                return otto_netguard::resolve_host_checked(host, *port).await;
+            }
+            // SOCKS provides host and port as independent fields. Resolve
+            // those exact fields, then connect only to vetted addresses.
+            let addrs: Vec<_> = tokio::net::lookup_host((host.as_str(), *port))
+                .await
+                .map_err(|e| format!("dns resolution failed for {host}: {e}"))?
+                .collect();
+            if addrs.is_empty()
+                || addrs
+                    .iter()
+                    .any(|a| otto_netguard::is_blocked_ip_for(a.ip(), a.port(), allow_local))
+            {
+                return Err(format!("blocked address {host}:{port}"));
+            }
+            Ok(addrs)
+        }
     }
+}
+
+pub(super) async fn check_url(url: &reqwest::Url, allow_local: bool) -> Result<(), String> {
+    let port = url.port_or_known_default().ok_or("URL has no port")?;
+    let host = url
+        .host_str()
+        .ok_or("URL has no host")?
+        .trim_matches(['[', ']']);
+    let target = match host.parse() {
+        Ok(ip) => Target::Ip(ip, port),
+        Err(_) => Target::Domain(host.to_string(), port),
+    };
+    vet_for(&target, allow_local).await.map(|_| ())
 }
 
 /// Method negotiation + the CONNECT request. Unsupported commands / address
@@ -362,6 +465,33 @@ mod tests {
         let mut answered = Vec::new();
         let _ = client.read_to_end(&mut answered).await;
         (r, answered)
+    }
+
+    #[tokio::test]
+    async fn development_policy_allows_lan_but_blocks_metadata_and_daemon_ports() {
+        for url in [
+            "http://localhost:3000/",
+            "http://127.0.0.1:3000/",
+            "http://[::1]:5173/",
+            "http://10.1.2.3:8080/",
+            "https://192.168.0.7/",
+        ] {
+            let parsed = reqwest::Url::parse(url).unwrap();
+            assert!(check_url(&parsed, true).await.is_ok(), "{url}");
+            assert!(check_url(&parsed, false).await.is_err(), "{url}");
+        }
+        let extra_port = 47351;
+        otto_netguard::register_daemon_port(extra_port);
+        for url in [
+            "http://169.254.169.254/",
+            "http://[fd00:ec2::254]/",
+            "http://metadata.google.internal/",
+            "http://127.0.0.1:7700/",
+            "http://192.168.0.7:47351/",
+        ] {
+            let parsed = reqwest::Url::parse(url).unwrap();
+            assert!(check_url(&parsed, true).await.is_err(), "{url}");
+        }
     }
 
     #[tokio::test]

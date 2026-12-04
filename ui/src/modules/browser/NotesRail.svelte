@@ -18,11 +18,14 @@
   let {
     annotations,
     liveMode = false,
+    remote = false,
     onfocusmark,
   }: {
     annotations: BrowserAnnotation[];
     /** True when rendered beside a live tab (tailors the empty-state hint). */
     liveMode?: boolean;
+    /** A streamed (remote Chromium) tab: marks come from the page inspector. */
+    remote?: boolean;
     /** Jump to the marked element in the page. */
     onfocusmark?: (selector: string) => void;
   } = $props();
@@ -96,7 +99,9 @@
 
   {#if annotations.length === 0}
     <p class="empty">
-      {#if liveMode}
+      {#if remote}
+        No marks yet. Open the page inspector from ⋯, pick an element, then choose Mark element.
+      {:else if liveMode}
         No marks yet. Turn on the target picker in the toolbar, then click an element on the page to mark it.
       {:else}
         No marks yet. Turn on Mark passage above the page, then click a passage to mark it.
@@ -126,7 +131,6 @@
                   placeholder="Check this claim against the spec"
                   aria-label="Note for this mark"
                   rows="2"
-                  spellcheck="false"
                   onkeydown={(e) => {
                     if (e.key === 'Escape') { e.preventDefault(); cancelEdit(); }
                     else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); void saveEdit(a.id); }

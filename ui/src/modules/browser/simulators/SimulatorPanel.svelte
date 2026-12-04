@@ -20,7 +20,7 @@
   import SimInstallStatusCard from '../../../lib/simulators/SimInstallStatusCard.svelte';
   import SimReadinessCards from '../../../lib/simulators/SimReadinessCards.svelte';
   import { simInstaller } from '../../../lib/simulators/simInstaller.svelte';
-  import { simDeviceSubtitle } from './simGeometry';
+  import { simDeviceSubtitle, simStateLabel } from './simGeometry';
 
   interface Props {
     currentUrl?: string;
@@ -250,7 +250,7 @@
                   <span class="simp-dot" class:ok={isBooted} class:warn={d.state === 'booting'} aria-hidden="true"></span>
                   <div class="simp-meta">
                     <span class="simp-name">{d.name}</span>
-                    <span class="simp-sub">{simDeviceSubtitle(d)} · {d.state.replace('_', ' ')}</span>
+                    <span class="simp-sub">{simDeviceSubtitle(d)} · {simStateLabel(d.state)}</span>
                   </div>
                   <div class="simp-acts">
                     {#if isBooted}
@@ -410,6 +410,12 @@
     width: 26px;
     height: 26px;
     flex-shrink: 0;
+  }
+  @media (pointer: coarse) {
+    .simp-icon {
+      min-width: var(--hit-min);
+      min-height: var(--hit-min);
+    }
   }
   .simp-list {
     list-style: none;

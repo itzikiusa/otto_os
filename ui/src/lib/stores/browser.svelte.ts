@@ -256,7 +256,7 @@ class BrowserStore {
    *  nav; `navigate()`/PATCH still persists explicit address-bar submits. */
   trackLiveNav(id: string, url: string, title?: string): void {
     this.tabs = this.tabs.map((t) =>
-      t.id === id && t.url !== url ? { ...t, url, title: title || t.title } : t,
+      t.id === id && (t.url !== url || (!!title && title !== t.title)) ? { ...t, url, title: title || t.title } : t,
     );
   }
 
@@ -419,7 +419,7 @@ class BrowserStore {
         this.annotations = [];
         this.annotationsOwner = null;
       }
-      this.pageError = e instanceof Error ? e.message : 'Couldn’t load the page.';
+      this.pageError = loadErrorText(e);
     } finally {
       if (current() && !opts.background) this.loadingPage = false;
     }

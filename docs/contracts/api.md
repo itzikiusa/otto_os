@@ -5622,7 +5622,7 @@ budget is wall-clock for the whole fetch (head + body). Broadcasts `browser_tab_
 | POST /api/v1/workspaces/{wid}/browser/tabs | ws editor · Browser Edit | `{url}` | `BrowserTab` (created in `mode:"reader"`) |
 | PATCH /api/v1/browser/tabs/{id} | ws editor · Browser Edit | `{url?, title?, mode?}` (`mode` ∈ `reader`\|`live`) | `BrowserTab` |
 | DELETE /api/v1/browser/tabs/{id} | ws editor · Browser Edit | — | 204 |
-| GET /api/v1/workspaces/{wid}/browser/page?url=…[&include_html=0][&fresh=1] | ws editor · Browser Edit | — | `{url, title, markdown, html, engine, degraded}` — netguard-checked; `degraded:true` means the plain-fetch fallback ran (no JS). `include_html=0` (or `false`) returns `html: ""` — the reader UI and the `browser_page` MCP tool pass it (raw markup is up to 2 MB); default includes it. Renders are cached per workspace + URL (fragment ignored) for 60 s, concurrent requests share one in-flight render (≤32 pages / 32 MB); `fresh=1` (or `true`) forces a new render. A `/browser/login` drops that host's cached pages |
+| GET /api/v1/workspaces/{wid}/browser/page?url=…[&include_html=0][&fresh=1] | ws editor · Browser Edit | — | `{url, title, markdown, html, engine, degraded}` — netguard-checked; `degraded:true` means the plain-fetch fallback ran (no JS). `include_html=0` (or `false`) returns `html: ""` — the reader UI and the `browser_page` MCP tool pass it (raw markup is up to 2 MB); default includes it. Renders are cached per workspace + URL including the fragment for 60 s, concurrent requests share one in-flight render (≤32 pages / 32 MB); `fresh=1` (or `true`) forces a new render. A `/browser/login` drops that host's cached pages |
 | GET /api/v1/workspaces/{wid}/browser/query?url=…&selector=…[&fresh=1] | ws editor · Browser Edit | — | `{matches: [{selector, outer_html, text}]}` — netguard-checked, same as `/page`; CSS-selector matches against the settled page (served from the same 60 s page cache as `/page`; `fresh=1` re-renders). Bounded: ≤500 matches, `outer_html` ≤16 KB each (`…[truncated]`), ≤1 MB total |
 | GET /api/v1/workspaces/{wid}/browser/annotations | ws viewer · Browser View | query `url?` (filters to one page) | `BrowserAnnotation[]` |
 | POST /api/v1/workspaces/{wid}/browser/annotations | ws editor · Browser Edit | `{url, selector, excerpt?, text?, comment?, color?, tab_id?}` (`excerpt`/`text` default `""`, `color` defaults `"yellow"`) | `BrowserAnnotation`; supplied `tab_id` must exist in `{wid}` (404 otherwise) |
@@ -5630,11 +5630,11 @@ budget is wall-clock for the whole fetch (head + body). Broadcasts `browser_tab_
 | DELETE /api/v1/browser/annotations/{id} | ws editor · Browser Edit | — | 204 |
 | POST /api/v1/workspaces/{wid}/browser/summarize | ws editor · Browser Edit | `{url}` | `{summary, engine, degraded}` |
 | POST /api/v1/workspaces/{wid}/browser/annotations/{id}/send | ws editor · Browser Edit | `{session_id}` | 200 |
-| POST /api/v1/workspaces/{wid}/browser/ask | ws editor · Browser Edit | `{session_id, url, text, annotation_ids?, page_text?}` | 200 — one submitted turn: `[Browser context]` (the page URL + title) + every listed mark (each a fenced `[Browser mark]` block, see below) + `page_text` (a LIVE tab's visible text, sent by the desktop app; capped at 30 000 chars and fenced as untrusted page content under `[Browser page text]`) + `Question from user:` + `text`. `text` is required (trimmed, ≤ 8 000 chars), `url` must parse, ≤ 20 `annotation_ids` — each must belong to `{wid}` (404 otherwise), as must the session |
+| POST /api/v1/workspaces/{wid}/browser/ask | ws editor · Browser Edit | `{session_id, url, text, annotation_ids?, page_text?}` | 200 — submits the URL, title, selected marks, available live page text and question as one turn. If the client omits `page_text`, Otto reads the title and visible text from the caller's unique remote live document matching the workspace and URL. Live text is capped at 30 000 chars and fenced as untrusted page content under `[Browser page text]`. `text` is required (trimmed, ≤ 8 000 chars), `url` must parse, and at most 20 marks may be included. The marks and agent session must belong to `{wid}` (404 otherwise) |
 | POST /api/v1/workspaces/{wid}/browser/vault-save | ws editor · Browser Edit | `{url, vault_id, summary?}` | `{note_path}` |
 | GET /api/v1/workspaces/{wid}/browser/credentials | ws editor · Browser Edit | — | `BrowserCredential[]` — **never includes the password**; listing requires Edit (not View) since credentials are sensitive |
 | POST /api/v1/workspaces/{wid}/browser/credentials | ws editor · Browser Edit | `{domain, username, password, allow_agent_use?, notes?}` | `BrowserCredential` — writes the password to the Keychain (`secrets.put`), stores only the resulting `keychain_ref` |
-| PATCH /api/v1/browser/credentials/{id} | ws editor · Browser Edit | `{username?, allow_agent_use?, notes?, password?}` | `BrowserCredential` — an included `password` rotates the Keychain entry in place (same `keychain_ref`) |
+| PATCH /api/v1/browser/credentials/{id} | ws editor · Browser Edit | `{username?, allow_agent_use?, notes?, password?}` | `BrowserCredential` — an included `password` stages a new secret and commits its reference with the row patch |
 | DELETE /api/v1/browser/credentials/{id} | ws editor · Browser Edit | — | 204 — also deletes the Keychain entry |
 | POST /api/v1/browser/credentials/{id}/reveal | ws editor · Browser Edit | `{confirm: true}` (else 400) | `{password}` — the ONLY route that returns the plaintext password; audit-logs the credential id only (`tracing::info!`, never the domain/username/password) |
 | POST /api/v1/workspaces/{wid}/browser/login | ws editor · Browser Edit | `{domain}` | `{logged_in, engine}` — governed agent sign-in; see below |
@@ -5672,7 +5672,7 @@ the target page. Resolution order: per-domain rate limit
 being over budget) → normalize `domain` → look up a credential for
 `(workspace, domain)` — **404** if none exists at all, **403**
 `"credential not enabled for agents"` if one exists but its
-`allow_agent_use` is `false` → resolve the password from the Keychain →
+`allow_agent_use` is `false`, and **409** if several credentials permit agent use → resolve the password from the Keychain →
 netguard-check `https://{domain}/` (the credential's `domain` is expected to
 be, or redirect to, wherever that site's own login form lives — there is no
 separate stored login-page URL) → drive the engine. `logged_in` is the
@@ -5790,14 +5790,18 @@ cap), its **sha256 verified against the pinned value** (mismatch → deleted,
 pinned in this daemon build refuses to install (fail closed;
 `OTTO_CHROME_SHA256_CHROME` / `OTTO_CHROME_SHA256_HEADLESS_SHELL` may supply the
 64-hex pin for a build that ships without one). `OTTO_CHROME_BIN` points the
-runtime at an existing binary instead (dev/test escape hatch, like
-`OTTO_LIGHTPANDA_BIN`). Progress is broadcast as
-`browser_engine_install_updated` (ws.md). mac-arm64 only for now
-(`platform_supported:false` elsewhere).
+runtime at an existing executable on the host. Otherwise Otto prefers the
+configured managed build, falls back to the alternate managed build, then
+looks for Chrome, Chromium, Edge or Brave in standard macOS/Linux locations.
+Previously verified managed versions remain usable after a pin update.
+Set `OTTO_CHROME_AUTO_DETECT=0` to disable system detection. The managed
+download remains available on Apple silicon. Progress is broadcast as
+`browser_engine_install_updated` (ws.md).
 
 **Headed mode** (`settings.headed`, off by default — "Show the window on this
-Mac"): the same `chrome` build launched with a visible window on the daemon's
-Mac; it is still screencast-streamed. Requires `build == "chrome"`.
+Mac") launches full Chrome with a visible window for a person connecting
+from the Otto host. Remote browsers and paired devices use headless processes
+and cannot attach to headed sessions.
 
 **Process + isolation model.** Chromium is launched by the daemon with
 `--remote-debugging-pipe` (CDP over fds 3/4 — **no TCP debugging port** is ever
@@ -5832,8 +5836,12 @@ These are accounting/admission limits, not an RSS guarantee.
 **SSRF guard for the whole session.** Every request the page makes — each
 navigation, redirect hop, subresource, XHR/fetch, WebSocket and service-worker
 fetch — is paused with CDP `Fetch` interception and vetted through
-`otto-netguard` (same `request_allowed` rule as the reader engine: http(s)/ws(s)
-only, no loopback/private/link-local/metadata; `data:`/`blob:`/`about:` pass)
+`otto-netguard` (http(s)/ws(s); `data:`/`blob:`/`about:` pass). Live Browser
+allows localhost and LAN development sites by default for sessions opened by
+authorized workspace editors. Browser Admin can set `allow_local:false` to
+restrict live browsing to public addresses. Cloud metadata, link-local
+addresses and Otto daemon ports stay blocked in both modes. Reader keeps its
+public-address policy. The live guard applies
 for as long as the session lives, not just until `load`. A refused document
 request surfaces as a WS `blocked` frame; a refused subresource simply fails.
 Every Chromium TCP connection also goes through the shared SOCKS proxy, which
@@ -5858,9 +5866,12 @@ the agent drives is refused (`not_driver`) until the viewer takes over. When the
 last human-driving viewer disconnects, control is released.
 
 **Downloads.** Blocked (`settings.downloads == "block"`) or saved into the
-per-profile quarantine folder `<data>/browser/downloads/<profile-key>/` (never
-opened or executed; `com.apple.quarantine` set) — WS `download` frame either
-way.
+per-profile quarantine folder `<data>/browser/downloads/<profile-key>/` with
+execution permission removed and the macOS quarantine attribute set on macOS.
+Otto reports `quarantined` after the file and its metadata are ready. A
+download is limited to 200 MiB, with eight in-flight downloads per Chromium
+process and 64 files or 1 GiB per quarantine folder. A new download that would
+exceed the quota is refused.
 
 **Audit.** Every main-frame navigation the session commits is written to the
 audit log (`action:"browser.live.navigate"`, target = tab id, detail `{host,
@@ -5877,8 +5888,8 @@ a workspace Admin, or root may see, attach to or drive it; everyone else gets
 | Method & path | Auth | Request | Response |
 |---|---|---|---|
 | POST /api/v1/browser/proxy-ticket | Browser Edit | `{url}` (absolute http(s)) | `BrowserProxyTicket` `{ticket, expires_in_secs}` — single-use ticket for `GET /browser/proxy?url=<same url>&ticket=`; consumed on first redemption (even a URL mismatch burns it); held in daemon memory only |
-| GET /api/v1/browser/live/status | Browser View | — | `BrowserLiveStatus` — per-build install state (+ approximate download size), current settings, the running install job, process/session counts |
-| PUT /api/v1/browser/live/settings | Browser Admin | `BrowserLiveSettings` (partial) | `BrowserLiveSettings` — 400 on `headed:true` with `build:"chrome-headless-shell"`, unknown build, or out-of-range caps. Stored in the settings KV under `browser_live`. Applies to newly started Chromium processes |
+| GET /api/v1/browser/live/status | Browser View | — | `BrowserLiveStatus` — `ready` indicates that an executable was found, `selected_build` is the effective build for a new process (null when missing), `download_supported` indicates a managed download exists, and `install_allowed` indicates the caller can request it. `platform_supported` is true if launch or managed installation is available. Includes per-build install state (source `managed`, `env`, or `system`), settings, install job and process/session counts |
+| PUT /api/v1/browser/live/settings | Browser Admin | `BrowserLiveSettings` (partial, including `allow_local`) | `BrowserLiveSettings` — 400 on `headed:true` with `build:"chrome-headless-shell"`, unknown build, or out-of-range caps. Stored in the settings KV under `browser_live`. Network policy changes also close existing SOCKS connections so their next dial is rechecked |
 | POST /api/v1/browser/live/install | Browser Admin | `{build?}` (default: the configured build) | 202 `BrowserEngineInstallJob` — starts the one-time download (409 while another install runs; 200 with `state:"installed"` when already present; 400 when the build's checksum isn't pinned or the platform is unsupported) |
 | GET /api/v1/workspaces/{wid}/browser/live | ws viewer · Browser View | — | `BrowserLiveSession[]` — the caller's own live sessions in `wid` (all of them for a ws Admin/root) |
 | POST /api/v1/browser/tabs/{id}/live | ws editor · Browser Edit | `BrowserLiveCreateReq` `{engine?:"remote", viewport?, profile?, url?}` | `BrowserLiveSession` — opens (or re-attaches to the caller's existing) remote session for the tab and sets the tab's `mode` to `live`. Navigates to `url` (default: the tab's `url`; netguard-checked → 400). 409 `engine_not_installed` when no Chromium build is installed, 409 when another user owns the tab's live session, 429 at the session cap, 502 when Chromium fails to launch. `engine:"native"` → 400 (a native tab needs no daemon session) |
@@ -5886,7 +5897,7 @@ a workspace Admin, or root may see, attach to or drive it; everyone else gets
 | DELETE /api/v1/browser/tabs/{id}/live | ws editor · Browser Edit | — | 204 — closes the session; an ephemeral context (and its cookies) is disposed |
 | POST /api/v1/browser/tabs/{id}/live/nav | ws editor · Browser Edit | `BrowserLiveNavReq` `{action:"goto"\|"back"\|"forward"\|"reload"\|"stop", url?}` | `BrowserLiveSession` — `goto` requires `url` (netguard-checked → 400) |
 | POST /api/v1/browser/tabs/{id}/live/control | ws editor · Browser Edit | `{action:"take_over"\|"hand_back"}` | `BrowserLiveSession` |
-| POST /api/v1/browser/tabs/{id}/live/screenshot | ws editor · Browser Edit | `BrowserScreenshotReq` `{mode?:"viewport"\|"full_page"\|"element", selector?, format?:"png"\|"jpeg", quality?}` | the image bytes (`image/png` / `image/jpeg`); `X-Otto-Page-Url` header carries the page URL. `element` requires `selector` (404 when it matches nothing). Full-page captures are capped at 16 384 px tall |
+| POST /api/v1/browser/tabs/{id}/live/screenshot | ws editor · Browser Edit | `BrowserScreenshotReq` `{mode?:"viewport"\|"full_page"\|"element", selector?, format?:"png"\|"jpeg", quality?}` | the image bytes (`image/png` / `image/jpeg`); `X-Otto-Page-Url` header carries the page URL. `element` requires `selector` (404 when it matches nothing). Clips are capped at 16 384 CSS px per side and captures above 12 megapixels are rejected before rasterization |
 | POST /api/v1/browser/tabs/{id}/live/emulate | ws editor · Browser Edit | `BrowserLiveEmulateReq` `{viewport?, emulation:{preset_id?, mobile, has_touch, user_agent?, color_scheme?:"light"\|"dark", orientation?:"portrait"\|"landscape"}}` | `BrowserLiveSession` — applies CDP device metrics, touch emulation, User-Agent override, and `prefers-color-scheme` emulation |
 | WS /ws/browser/{tab_id}/live | bearer via `Sec-WebSocket-Protocol: otto-bearer, <token>` only (`?token=` → 401) · Browser View + owner/ws-Admin/root to watch; ws editor · Browser Edit to drive | — | screencast + input channel (ws.md §1b) |
 

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::process::Child;
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 
 use super::chrome::{launch, restrict_dir, LaunchSpec, Launched};
@@ -33,6 +33,8 @@ const GUARD_SLOTS: usize = 64;
 pub enum ProcessKey {
     /// Throwaway: one browser context per session inside it.
     Ephemeral,
+    /// Throwaway contexts using a window on the daemon host.
+    EphemeralHeaded,
     /// Persistent jar scoped to (workspace, owner, name).
     Profile {
         workspace: String,
@@ -42,6 +44,10 @@ pub enum ProcessKey {
 }
 
 impl ProcessKey {
+    pub fn is_ephemeral(&self) -> bool {
+        matches!(self, Self::Ephemeral | Self::EphemeralHeaded)
+    }
+
     pub fn for_profile(workspace: &str, owner: &str, profile: &str) -> Self {
         if profile == EPHEMERAL_PROFILE {
             ProcessKey::Ephemeral
@@ -58,6 +64,7 @@ impl ProcessKey {
         let base = data_dir.join("browser");
         match self {
             ProcessKey::Ephemeral => base.join("ephemeral-udd"),
+            ProcessKey::EphemeralHeaded => base.join("ephemeral-headed-udd"),
             ProcessKey::Profile {
                 workspace,
                 owner,
@@ -75,7 +82,9 @@ impl ProcessKey {
     pub fn downloads_dir(&self, data_dir: &std::path::Path) -> PathBuf {
         let base = data_dir.join("browser").join("downloads");
         match self {
-            ProcessKey::Ephemeral => base.join("ephemeral").join("_default"),
+            ProcessKey::Ephemeral | ProcessKey::EphemeralHeaded => {
+                base.join("ephemeral").join("_default")
+            }
             ProcessKey::Profile {
                 workspace,
                 owner,
@@ -90,6 +99,7 @@ impl ProcessKey {
     pub fn log_name(&self) -> String {
         match self {
             ProcessKey::Ephemeral => "chrome-ephemeral.log".into(),
+            ProcessKey::EphemeralHeaded => "chrome-ephemeral-headed.log".into(),
             ProcessKey::Profile {
                 workspace,
                 owner,
@@ -118,6 +128,7 @@ pub fn ephemeral_downloads_dir(
 }
 
 struct DownloadInfo {
+    _slot: OwnedSemaphorePermit,
     session: Weak<LiveSession>,
     filename: String,
     dir: PathBuf,
@@ -140,8 +151,13 @@ pub struct ChromeProcess {
     targets: StdMutex<HashMap<String, Weak<LiveSession>>>,
     popups: StdMutex<HashMap<String, String>>,
     downloads: StdMutex<HashMap<String, DownloadInfo>>,
+    download_slots: Arc<Semaphore>,
     verdicts: StdMutex<VerdictCache>,
+    network_policy: tokio::sync::watch::Receiver<bool>,
     guard_slots: Arc<Semaphore>,
+    guard_queue: Arc<Semaphore>,
+    approval_slots: Semaphore,
+    pub(super) capture_slots: Semaphore,
     empty_since: StdMutex<Option<Instant>>,
     dead: AtomicBool,
     loop_task: StdMutex<Option<JoinHandle<()>>>,
@@ -154,12 +170,27 @@ impl ChromeProcess {
         spec: LaunchSpec,
         download_policy: DownloadPolicy,
         downloads_dir: PathBuf,
+        network_policy: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Arc<Self>, LiveError> {
-        if key == ProcessKey::Ephemeral {
-            // Nothing from an earlier ephemeral run survives a relaunch. A used
-            // Chromium profile is thousands of cache files: delete it on the
-            // blocking pool, not the worker serving this open.
-            let _ = tokio::fs::remove_dir_all(&spec.user_data_dir).await;
+        if key.is_ephemeral() {
+            // Retire the previous throwaway profile before launch, then
+            // unlink its cache files without delaying the handshake.
+            let retired = spec.user_data_dir.with_extension(otto_core::new_id());
+            match tokio::fs::rename(&spec.user_data_dir, &retired).await {
+                Ok(()) => {
+                    tokio::spawn(async move {
+                        if let Err(error) = tokio::fs::remove_dir_all(&retired).await {
+                            tracing::warn!(%error, "could not remove retired ephemeral browser data");
+                        }
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(LiveError::Engine(format!(
+                        "retire the ephemeral browser profile: {e}"
+                    )))
+                }
+            }
         }
         let Launched {
             child,
@@ -192,8 +223,13 @@ impl ChromeProcess {
             targets: StdMutex::new(HashMap::new()),
             popups: StdMutex::new(HashMap::new()),
             downloads: StdMutex::new(HashMap::new()),
+            download_slots: Arc::new(Semaphore::new(8)),
             verdicts: StdMutex::new(VerdictCache::default()),
+            network_policy,
             guard_slots: Arc::new(Semaphore::new(GUARD_SLOTS)),
+            guard_queue: Arc::new(Semaphore::new(GUARD_SLOTS * 2)),
+            approval_slots: Semaphore::new(8),
+            capture_slots: Semaphore::new(2),
             empty_since: StdMutex::new(Some(Instant::now())),
             dead: AtomicBool::new(false),
             loop_task: StdMutex::new(None),
@@ -227,8 +263,13 @@ impl ChromeProcess {
             targets: StdMutex::new(HashMap::new()),
             popups: StdMutex::new(HashMap::new()),
             downloads: StdMutex::new(HashMap::new()),
+            download_slots: Arc::new(Semaphore::new(8)),
             verdicts: StdMutex::new(VerdictCache::default()),
+            network_policy: tokio::sync::watch::channel(false).1,
             guard_slots: Arc::new(Semaphore::new(GUARD_SLOTS)),
+            guard_queue: Arc::new(Semaphore::new(GUARD_SLOTS * 2)),
+            approval_slots: Semaphore::new(8),
+            capture_slots: Semaphore::new(2),
             empty_since: StdMutex::new(None),
             dead: AtomicBool::new(false),
             loop_task: StdMutex::new(None),
@@ -343,6 +384,10 @@ impl ChromeProcess {
 
     /// Answer one paused request (browser-level, or `via` a page session when
     /// the per-target fallback is in use).
+    pub(super) fn allow_local(&self) -> bool {
+        *self.network_policy.borrow()
+    }
+
     pub fn on_paused(self: &Arc<Self>, event: CdpEvent) {
         let Some(req) = Paused::parse(&event.params) else {
             return;
@@ -353,12 +398,12 @@ impl ChromeProcess {
         // Outward methods still take the approval-aware decision path below;
         // the proxy independently re-vets every network connection.
         if !guard::is_outward_method(&req.method)
-            && self
-                .verdicts
-                .lock()
-                .ok()
-                .and_then(|cache| cache.get(&guard::origin_key(&req.url), Instant::now()))
-                == Some(true)
+            && self.verdicts.lock().ok().and_then(|cache| {
+                cache.get(
+                    &guard::verdict_key(&req.url, self.allow_local()),
+                    Instant::now(),
+                )
+            }) == Some(true)
         {
             self.conn.send(
                 "Fetch.continueRequest",
@@ -367,7 +412,7 @@ impl ChromeProcess {
             );
             return;
         }
-        let Ok(permit) = self.guard_slots.clone().try_acquire_owned() else {
+        let Ok(admission) = self.guard_queue.clone().try_acquire_owned() else {
             // Admission is before spawning: a page cannot retain unbounded
             // request bodies in tasks waiting behind slow DNS. Never continue
             // a request whose guard could not run.
@@ -380,28 +425,49 @@ impl ChromeProcess {
         };
         let me = self.clone();
         tokio::spawn(async move {
-            // Keep the transport byte charge until this worker releases its
-            // event, including any screenshot/approval work.
-            let via = event.session_id.clone();
+            let permit = tokio::select! {
+                _ = me.conn.closed() => return,
+                permit = tokio::time::timeout(Duration::from_secs(2), me.guard_slots.clone().acquire_owned()) => permit,
+            };
+            let Ok(Ok(permit)) = permit else {
+                me.conn.send(
+                    "Fetch.failRequest",
+                    json!({
+                        "requestId": req.request_id, "errorReason": "BlockedByClient",
+                    }),
+                    event.session_id.as_deref(),
+                );
+                return;
+            };
             tokio::select! {
                 _ = me.conn.closed() => {},
-                _ = me.clone().resolve_paused(req, via) => {},
+                _ = me.clone().resolve_paused(req, event, permit, admission) => {},
             }
-            drop(event);
-            drop(permit);
         });
     }
 
-    async fn resolve_paused(self: Arc<Self>, req: Paused, via: Option<String>) {
+    async fn resolve_paused(
+        self: Arc<Self>,
+        req: Paused,
+        event: CdpEvent,
+        permit: OwnedSemaphorePermit,
+        admission: OwnedSemaphorePermit,
+    ) {
         let allowed = tokio::time::timeout(
             Duration::from_secs(15),
-            guard::vet(&req.url, &self.verdicts),
+            guard::vet_for(&req.url, &self.verdicts, self.allow_local()),
         )
         .await
         .unwrap_or(false);
         let session = req.frame_id.as_deref().and_then(|f| self.session(f));
         let agent_drives = session.as_ref().is_some_and(|s| s.agent_drives());
         let guard_spa = session.as_ref().is_some_and(|s| s.guard_spa_mutations());
+        let via = event.session_id.clone();
+        // Ordinary fetches can resume while a separately bounded approval
+        // waits on a person. Retain only the parsed request in that path.
+        drop(event);
+        drop(permit);
+        drop(admission);
         match guard::decide_with_spa_guard(
             allowed,
             &req,
@@ -432,11 +498,11 @@ impl ChromeProcess {
                     );
                 }
             }
-            Decision::HoldOutward => match session {
-                Some(s) => s.hold_outward(req, via).await,
-                None => self.conn.send(
-                    "Fetch.continueRequest",
-                    json!({"requestId": req.request_id}),
+            Decision::HoldOutward => match (session, self.approval_slots.try_acquire()) {
+                (Some(s), Ok(_approval)) => s.hold_outward(req, via).await,
+                _ => self.conn.send(
+                    "Fetch.failRequest",
+                    json!({"requestId": req.request_id, "errorReason": "BlockedByClient"}),
                     via.as_deref(),
                 ),
             },
@@ -531,7 +597,7 @@ impl ChromeProcess {
 
     fn on_download_begin(&self, p: &Value) {
         let guid = p["guid"].as_str().unwrap_or("").to_string();
-        if guid.is_empty() {
+        if !valid_download_guid(&guid) {
             return;
         }
         let filename = sanitize_filename(p["suggestedFilename"].as_str().unwrap_or("download"));
@@ -549,10 +615,18 @@ impl ChromeProcess {
             }
             return;
         }
+        let Ok(slot) = self.download_slots.clone().try_acquire_owned() else {
+            self.cancel_download(&guid, context_id.as_deref());
+            if let Some(s) = session {
+                s.notify_download("blocked", &filename, None);
+            }
+            return;
+        };
         if let Ok(mut d) = self.downloads.lock() {
             d.insert(
                 guid,
                 DownloadInfo {
+                    _slot: slot,
                     session: session.as_ref().map(Arc::downgrade).unwrap_or_default(),
                     filename,
                     dir,
@@ -560,6 +634,14 @@ impl ChromeProcess {
                 },
             );
         }
+    }
+
+    fn cancel_download(&self, guid: &str, context_id: Option<&str>) {
+        let mut params = json!({"guid": guid});
+        if let Some(context) = context_id {
+            params["browserContextId"] = json!(context);
+        }
+        self.conn.send("Browser.cancelDownload", params, None);
     }
 
     fn on_download_progress(&self, p: &Value) {
@@ -570,11 +652,7 @@ impl ChromeProcess {
             "inProgress" if received > MAX_DOWNLOAD_BYTES => {
                 let info = self.downloads.lock().ok().and_then(|mut d| d.remove(&guid));
                 if let Some(info) = info {
-                    let mut params = json!({"guid": guid});
-                    if let Some(ctx) = &info.context_id {
-                        params["browserContextId"] = json!(ctx);
-                    }
-                    self.conn.send("Browser.cancelDownload", params, None);
+                    self.cancel_download(&guid, info.context_id.as_deref());
                     if let Some(s) = info.session.upgrade() {
                         s.notify_download("blocked", &info.filename, Some(received));
                     }
@@ -583,25 +661,18 @@ impl ChromeProcess {
             "completed" => {
                 let info = self.downloads.lock().ok().and_then(|mut d| d.remove(&guid));
                 if let Some(info) = info {
-                    let path = info.dir.join(&guid);
-                    let meta = info.dir.join(format!("{guid}.json"));
-                    let filename = info.filename.clone();
                     tokio::spawn(async move {
-                        quarantine(&path).await;
-                        let _ = tokio::fs::write(
-                            &meta,
-                            serde_json::to_vec(&json!({
-                                "filename": filename,
-                                "bytes": received,
-                                "saved_at": chrono::Utc::now().to_rfc3339(),
-                            }))
-                            .unwrap_or_default(),
-                        )
-                        .await;
+                        let result = quarantine_download(&info, &guid, received).await;
+                        let status = if let Err(error) = result {
+                            tracing::warn!(%error, "browser download could not be quarantined");
+                            "blocked"
+                        } else {
+                            "quarantined"
+                        };
+                        if let Some(s) = info.session.upgrade() {
+                            s.notify_download(status, &info.filename, Some(received));
+                        }
                     });
-                    if let Some(s) = info.session.upgrade() {
-                        s.notify_download("quarantined", &info.filename, Some(received));
-                    }
                 }
             }
             "canceled" => {
@@ -729,21 +800,84 @@ pub fn sanitize_filename(raw: &str) -> String {
     }
 }
 
-/// Mark a saved download as quarantined for Gatekeeper and drop any exec bit
-/// — Otto never opens or runs it.
-async fn quarantine(path: &std::path::Path) {
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+const QUARANTINE_MAX_FILES: usize = 64;
+const QUARANTINE_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+static QUARANTINE_COMMIT: AsyncMutex<()> = AsyncMutex::const_new(());
+
+fn valid_download_guid(guid: &str) -> bool {
+    guid.len() == 36 && guid.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit())
+}
+
+/// Finish a new archive before reporting success. Existing downloads stay
+/// available; a new download is discarded if it would exceed the quota.
+async fn quarantine_download(
+    info: &DownloadInfo,
+    guid: &str,
+    received: u64,
+) -> std::io::Result<()> {
+    let _commit = QUARANTINE_COMMIT.lock().await;
+    let path = info.dir.join(guid);
+    let meta = info.dir.join(format!("{guid}.json"));
+    let result = async {
+        let mut entries = tokio::fs::read_dir(&info.dir).await?;
+        let mut bytes = 0u64;
+        let mut count = 0usize;
+        while let Some(entry) = entries.next_entry().await? {
+            if !entry.file_name().to_str().is_some_and(valid_download_guid) {
+                continue;
+            }
+            let stat = entry.metadata().await?;
+            if stat.is_file() {
+                count += 1;
+                bytes = bytes.saturating_add(stat.len());
+                if count > QUARANTINE_MAX_FILES || bytes > QUARANTINE_MAX_BYTES {
+                    return Err(std::io::Error::other("download quarantine is full"));
+                }
+            }
+        }
+        let stat = tokio::fs::symlink_metadata(&path).await?;
+        if !stat.is_file() || stat.len() > MAX_DOWNLOAD_BYTES {
+            return Err(std::io::Error::other(
+                "download is missing or exceeds its size cap",
+            ));
+        }
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).await?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let value = format!("0081;{:x};Otto;", chrono::Utc::now().timestamp());
+            let status = tokio::process::Command::new("/usr/bin/xattr")
+                .arg("-w")
+                .arg("com.apple.quarantine")
+                .arg(value)
+                .arg(&path)
+                .status()
+                .await?;
+            if !status.success() {
+                return Err(std::io::Error::other(
+                    "could not mark the file as quarantined",
+                ));
+            }
+        }
+        tokio::fs::write(
+            &meta,
+            json!({
+                "filename": info.filename,
+                "bytes": received,
+                "saved_at": chrono::Utc::now().to_rfc3339(),
+            })
+            .to_string(),
+        )
+        .await
     }
-    let value = format!("0081;{:x};Otto;", chrono::Utc::now().timestamp());
-    let _ = tokio::process::Command::new("/usr/bin/xattr")
-        .arg("-w")
-        .arg("com.apple.quarantine")
-        .arg(value)
-        .arg(path)
-        .output()
-        .await;
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&path).await;
+        let _ = tokio::fs::remove_file(&meta).await;
+    }
+    result
 }
 
 #[cfg(test)]
@@ -823,16 +957,21 @@ mod tests {
             targets: StdMutex::new(HashMap::new()),
             popups: StdMutex::new(HashMap::new()),
             downloads: StdMutex::new(HashMap::new()),
+            download_slots: Arc::new(Semaphore::new(8)),
             verdicts: StdMutex::new(VerdictCache::default()),
+            network_policy: tokio::sync::watch::channel(false).1,
             guard_slots: Arc::new(Semaphore::new(GUARD_SLOTS)),
+            guard_queue: Arc::new(Semaphore::new(GUARD_SLOTS * 2)),
+            approval_slots: Semaphore::new(8),
+            capture_slots: Semaphore::new(2),
             empty_since: StdMutex::new(None),
             dead: AtomicBool::new(false),
             loop_task: StdMutex::new(None),
         });
         let _busy = proc
-            .guard_slots
+            .guard_queue
             .clone()
-            .acquire_many_owned(GUARD_SLOTS as u32)
+            .acquire_many_owned((GUARD_SLOTS * 2) as u32)
             .await
             .unwrap();
         browser.write_all(b"{\"method\":\"Fetch.requestPaused\",\"params\":{\"requestId\":\"overflow\",\"request\":{\"url\":\"https://example.com/\"}}}\0").await.unwrap();

@@ -42,7 +42,8 @@
     toggleDevice: () => void;
     toggleInspector: () => void;
     screenshot: () => void;
-    simulators: () => void;
+    /** Offered here only where no page header hosts it (the docked panel). */
+    simulators?: () => void;
     summarize: () => void;
     vaultSave: (e: MouseEvent) => void;
     toggleMarksRail?: () => void;
@@ -52,9 +53,10 @@
 </script>
 
 <script lang="ts">
-  // Address bar & page tools for BrowserView. Keeps a single compact row on
-  // phone and short landscape viewports by collapsing secondary actions into
-  // a `⋯` overflow menu while keeping 1-click icon buttons on desktop.
+  // Address bar & page tools for BrowserView. One calm row: navigation, the
+  // address, mode and the per-page panes stay inline; everything else
+  // (device preview, inspector, screenshot, bookmarks, summarize, vault) lives
+  // in the `⋯` menu. On phone / narrow panes the inline extras fold in too.
   import Icon from '../../lib/components/Icon.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { toasts } from '../../lib/toast.svelte';
@@ -74,6 +76,7 @@
   let { urlInput, live, tools, actions }: Props = $props();
 
   let urlEl = $state<HTMLInputElement | null>(null);
+  let barEl = $state<HTMLDivElement | null>(null);
   let marksBtnEl = $state<HTMLButtonElement | null>(null);
   const isBookmarked = $derived(browserBookmarks.has(browser.activeTab?.url));
 
@@ -95,7 +98,7 @@
     !!browser.activeTab && !((live.activeRemote && browserLive.ready) || live.activeLive),
   );
 
-  function openBookmarksMenu(e: MouseEvent): void {
+  function openBookmarksMenu(anchor: HTMLElement | null): void {
     const tab = browser.activeTab;
     const items: MenuItem[] = [];
     if (tab?.url) {
@@ -122,12 +125,68 @@
       toasts.info('No bookmarks yet', 'Open a page and click the star to save quick dev URLs.');
       return;
     }
-    ctxMenu.show(e, items, { filter: items.length > 8, filterPlaceholder: 'Filter bookmarks…' });
+    ctxMenu.showAt(anchor, items, { filter: items.length > 8, filterPlaceholder: 'Filter bookmarks…' });
   }
 
   function openCompactTools(e: MouseEvent): void {
     const tab = browser.activeTab;
     const items: MenuItem[] = [];
+    const anchor = e.currentTarget as HTMLElement | null;
+    // Compact = the CSS below hid the inline extras (phone, short or narrow bar).
+    const probe = barEl?.querySelector<HTMLElement>('.desktop-tool');
+    const compact = !!probe && getComputedStyle(probe).display === 'none';
+    if (compact) addCompactNav(items);
+    if (live.activeRemote && browserLive.ready) {
+      items.push(
+        {
+          label: tools.emulationEnabled ? 'Exit device preview' : 'Device preview (iPhone / Android / iPad)',
+          icon: 'layout',
+          action: actions.toggleDevice,
+        },
+        {
+          label: tools.inspectorOpen ? 'Hide inspector' : 'Page inspector (Console / Network / Element)',
+          icon: 'bug',
+          action: actions.toggleInspector,
+        },
+        {
+          label: 'Capture screenshot (PNG)',
+          icon: 'image',
+          action: actions.screenshot,
+        },
+      );
+    }
+    if (actions.simulators) {
+      items.push({
+        label: tools.mirroredSim ? `Simulators (${tools.mirroredSim.name})` : 'iOS Simulators & Android Emulators…',
+        icon: 'phone',
+        action: actions.simulators,
+      });
+    }
+    if (tab?.url) {
+      items.push(
+        {
+          label: browser.summarizing ? 'Summarizing…' : 'Summarize this page',
+          icon: 'sparkle',
+          disabled: browser.summarizing,
+          action: actions.summarize,
+        },
+        {
+          label: tools.vaultSaving ? 'Saving to vault…' : 'Save to vault',
+          icon: 'book',
+          disabled: tools.vaultSaving,
+          action: () => actions.vaultSave(e),
+        },
+      );
+    }
+    if (tab?.url || browserBookmarks.items.length > 0) {
+      items.push({ separator: true }, { label: isBookmarked ? 'Bookmarks (page saved)…' : 'Bookmarks…', icon: 'star', action: () => openBookmarksMenu(anchor) });
+    }
+    ctxMenu.show(e, items);
+  }
+
+  /** What the inline row shows on a wide bar: the menu repeats it only when compact. */
+  function addCompactNav(items: MenuItem[]): void {
+    const tab = browser.activeTab;
     if (actions.toggleAgent) items.push({ label: tools.showAgent ? 'Hide agent' : 'Show agent', icon: 'assistant', action: actions.toggleAgent });
     if ((live.activeRemote && browserLive.ready) || live.activeLive) {
       const remote = live.activeRemote ? live.remoteState?.session : undefined;
@@ -174,76 +233,18 @@
         },
       );
     }
-    if (live.activeRemote && browserLive.ready) {
-      items.push(
-        {
-          label: tools.emulationEnabled ? 'Exit device preview' : 'Device preview (iPhone / Android / iPad)',
-          icon: 'phone',
-          action: actions.toggleDevice,
-        },
-        {
-          label: tools.inspectorOpen ? 'Hide inspector' : 'Page inspector (Console / Network / Element)',
-          icon: 'bug',
-          action: actions.toggleInspector,
-        },
-        {
-          label: 'Capture screenshot (PNG)',
-          icon: 'image',
-          action: actions.screenshot,
-        },
-      );
-    }
-    items.push({
-      label: tools.mirroredSim ? `Simulators (${tools.mirroredSim.name})` : 'iOS Simulators & Android Emulators…',
-      icon: 'phone',
-      action: actions.simulators,
-    });
-    if (tab?.url) {
-      items.push(
-        {
-          label: isBookmarked ? 'Remove bookmark' : 'Bookmark this page',
-          icon: 'star',
-          action: () => {
-            const added = browserBookmarks.toggle(tab.url, tab.title);
-            toasts.info(added ? 'Bookmarked' : 'Removed bookmark', tab.title || tab.url);
-          },
-        },
-        {
-          label: browser.summarizing ? 'Summarizing…' : 'Summarize this page',
-          icon: 'sparkle',
-          disabled: browser.summarizing,
-          action: actions.summarize,
-        },
-        {
-          label: 'Save to vault',
-          icon: 'book',
-          disabled: tools.vaultSaving,
-          action: () => actions.vaultSave(e),
-        },
-      );
-      if (tools.canShowMarksRail && actions.toggleMarksRail) {
-        items.push({
-          label: tools.showMarksRail ? 'Hide marks' : `Show marks (${browser.annotations.length})`,
-          icon: 'note',
-          action: actions.toggleMarksRail,
-        });
-      }
-    }
-    for (const bm of browserBookmarks.items.slice(0, 6)) {
+    if (tools.canShowMarksRail && actions.toggleMarksRail && tab) {
       items.push({
-        label: `Open: ${bm.title}`,
-        icon: 'globe',
-        action: () => {
-          actions.onUrlInput(bm.url);
-          actions.go();
-        },
+        label: tools.showMarksRail ? 'Hide marks' : `Show marks (${browser.annotations.length})`,
+        icon: 'note',
+        action: actions.toggleMarksRail,
       });
     }
-    ctxMenu.show(e, items);
+    if (items.length) items.push({ separator: true });
   }
 </script>
 
-<div class="urlbar">
+<div class="urlbar" bind:this={barEl}>
   {#if (live.activeRemote && browserLive.ready) || live.activeLive}
     {@const remote = live.activeRemote ? live.remoteState?.session : undefined}
     <button class="icon-btn tool desktop-tool" onclick={() => actions.liveNav('back')} disabled={live.remoteDown || (!!live.activeRemote && !remote?.can_go_back)} aria-label="Back" title="Back">
@@ -378,64 +379,6 @@
         {#if browser.annotations.length > 0}<span class="marks-count">{browser.annotations.length}</span>{/if}
       </button>
     {/if}
-    {#if live.activeRemote && browserLive.ready}
-      <button
-        class="icon-btn tool desktop-tool"
-        class:active={tools.emulationEnabled}
-        onclick={actions.toggleDevice}
-        aria-label="Toggle device preview"
-        aria-pressed={tools.emulationEnabled}
-        title={tools.emulationEnabled ? 'Exit device preview' : 'Device preview (iPhone, iPad, Android, Responsive)'}
-      >
-        <Icon name="phone" size={14} />
-      </button>
-      <button
-        class="icon-btn tool desktop-tool"
-        class:active={tools.inspectorOpen}
-        onclick={actions.toggleInspector}
-        aria-label="Toggle live page inspector"
-        aria-pressed={tools.inspectorOpen}
-        title={tools.inspectorOpen ? 'Hide page inspector' : 'Page inspector (Console, Network, Element)'}
-      >
-        <Icon name="bug" size={14} />
-      </button>
-    {/if}
-    <button
-      class="icon-btn tool desktop-tool"
-      class:active={isBookmarked}
-      onclick={openBookmarksMenu}
-      aria-label="Bookmarks"
-      title={isBookmarked ? 'Bookmarks (page saved)' : 'Bookmarks & quick URLs'}
-    >
-      <Icon name="star" size={14} />
-    </button>
-    <button
-      class="icon-btn tool desktop-tool"
-      onclick={actions.summarize}
-      disabled={browser.summarizing}
-      aria-label="Summarize this page"
-      title={browser.summarizing ? 'Summarizing…' : 'Summarize this page'}
-    >
-      <Icon name="sparkle" size={14} />
-    </button>
-    <button
-      class="icon-btn tool desktop-tool"
-      onclick={actions.vaultSave}
-      disabled={tools.vaultSaving}
-      aria-label="Save to vault"
-      title={tools.vaultSaving ? 'Saving to vault…' : 'Save to vault'}
-    >
-      <Icon name="book" size={14} />
-    </button>
-  {:else if browserBookmarks.items.length > 0}
-    <button
-      class="icon-btn tool desktop-tool"
-      onclick={openBookmarksMenu}
-      aria-label="Bookmarks"
-      title="Bookmarks & quick URLs"
-    >
-      <Icon name="star" size={14} />
-    </button>
   {/if}
   <button
     class="icon-btn tool compact-more"
@@ -532,9 +475,6 @@
     font-size: var(--fs-xs);
     font-variant-numeric: tabular-nums;
   }
-  .compact-more {
-    display: none;
-  }
   @media (max-width: 640px), (max-height: 500px) {
     .urlbar {
       padding: 6px 8px;
@@ -544,9 +484,6 @@
     .go-btn {
       display: none;
     }
-    .compact-more {
-      display: flex;
-    }
     .tool {
       width: 36px;
       height: 36px;
@@ -554,7 +491,6 @@
   }
   @container (max-width: 560px) {
     .desktop-tool { display: none; }
-    .compact-more { display: flex; }
   }
   @media (pointer: coarse) {
     .urlbar input {

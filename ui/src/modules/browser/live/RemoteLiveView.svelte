@@ -7,7 +7,9 @@
   // keyboard focus; Esc hands it back (⇧Esc forwards Esc); Otto chords (⌘K…)
   // stay with Otto via window-capture in lib/keys.ts.
   import AgentChip from '../../../lib/components/AgentChip.svelte';
+  import EmptyState from '../../../lib/components/EmptyState.svelte';
   import { untrack } from 'svelte';
+  import { copyText } from '../../../lib/clipboard';
   import Icon from '../../../lib/components/Icon.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import { auth } from '../../../lib/stores/auth.svelte';
@@ -30,6 +32,7 @@
   import { approvalWireMeta, blockedCopy, buttonName, closedReason, driverFor, encode, parseBinaryFrame,
     parseServer, safeCursor, type ApprovalWireMeta, type ClientMsg, type FrameHeader, type LiveViewState, type ServerMsg } from './protocol';
   import { makeSetGuardMsg } from './spaGuard';
+  import { armFrameDeadline, clampToFit, FIRST_FRAME_DEADLINE_MS, watchOnScreen } from './liveHelpers';
 
   interface Props {
     tab: BrowserTab;
@@ -93,6 +96,8 @@
   /** Size of the last decoded frame. */
   let imageSize = $state({ width: 0, height: 0 });
   let header: FrameHeader | null = null;
+  /** Hidden tab / off-screen surface (frames held, not decoded); no frame painted by the first-frame deadline. */
+  let paused = $state(false), stalled = $state(false);
 
   let sock: WebSocket | null = null;
   /** Bumped on every (re)connect: late events from an old socket are dropped. */
@@ -104,6 +109,7 @@
   let knownUrl = '';
   const downKeys = new Map<string, { key: string; code: string }>();
   let lastDown = { t: 0, x: 0, y: 0, button: -1, count: 0 };
+  const held = new Set<number>(); // mouse buttons pressed on the surface, released even outside the picture
 
   const dispatch = (ev: ConnEvent) => (conn = reduce(conn, ev, Math.random()));
   /** Effects that only care about the status read this (a derived notifies
@@ -113,9 +119,9 @@
   const stale = $derived(isStale(conn));
   const fps = $derived(meterFps(meter, now));
   const hasFrame = $derived(imageSize.width > 0);
-  /** Input goes out only while live, while this viewer may drive, and while
-   *  no card needs an answer first. */
-  const inputLive = $derived(conn.status === 'live' && driver !== 'agent' && !watchOnly && !pageDialog);
+  /** Input goes out only while live with a frame of THIS connection drawn (never
+   *  against an old screenshot), while this viewer may drive, and no card waits. */
+  const inputLive = $derived(conn.status === 'live' && conn.hasFrame && driver !== 'agent' && !watchOnly && !pageDialog);
 
   function send(msg: ClientMsg): void {
     if (sock && sock.readyState === WebSocket.OPEN) sock.send(encode(msg));
@@ -158,7 +164,7 @@
   async function connect(t: BrowserTab): Promise<void> {
     const mine = ++gen;
     pendingFrame = null; // an old connection's queued frame is never drawn/acked here
-    dispatch({ type: 'connect' });
+    dispatch({ type: 'connect' }); stalled = false;
     try {
       const vp = currentViewport();
       // Opens the session, or re-attaches to this user's existing one.
@@ -191,6 +197,7 @@
       lastEmulationKey = '';
       lastDevtoolsSent = null;
       dispatch({ type: 'open' });
+      if (paused) send({ type: 'visibility', visible: false }); // the daemon assumes a shown viewer
       // Apply active device emulation or sync panel viewport on open.
       if (emulation.enabled) {
         pushEmulation(true);
@@ -325,6 +332,9 @@
       case 'cursor':
         cursor = safeCursor(msg.cursor);
         break;
+      case 'clipboard':
+        if (msg.text) void copyText(msg.text);
+        break;
       case 'dialog':
         pageDialog = (msg.dialog_type as string) === 'closed' ? null : msg;
         break;
@@ -360,7 +370,7 @@
           watchOnly = true;
           releaseKeys();
         } else if (msg.code === 'nav_failed') {
-          toasts.error("Couldn’t open the page", msg.message);
+          toasts.error("Couldn’t open the page", 'Check the address, then press Reload.');
         } else if (msg.code === 'engine_unavailable') {
           errorNote = msg.message;
         }
@@ -433,8 +443,10 @@
     if (!a || deciding) return;
     deciding = true;
     decideError = '';
+    const at = { tab: tab.id, gen };
     const res = await submitApprovalDecision(a.id, choice, reason);
     deciding = false;
+    if (tab.id !== at.tab || gen !== at.gen) return; // another tab/connection now: never take it over
     if (res.status === 'done') {
       if (choice === 'take_over') takeOver();
       if (approval?.id === a.id) approval = null;
@@ -468,7 +480,7 @@
 
   async function pump(): Promise<void> {
     decoding = true;
-    while (pendingFrame) {
+    while (pendingFrame && !paused) { // hidden: hold the latest frame un-acked until shown
       const f = pendingFrame;
       pendingFrame = null;
       if (f.gen !== gen) continue; // an old connection's frame: drop it
@@ -502,6 +514,11 @@
   function draw(): void {
     drawContainBitmap(canvasEl, bitmap, box);
   }
+
+  // Off-screen (hidden tab, scrolled away, kept-alive hidden pane): stop decoding/acking and tell the daemon.
+  $effect(() => { const el = surfaceEl; if (el) return watchOnScreen(el, (on) => { paused = !on; send({ type: 'visibility', visible: on }); if (on && !decoding) void pump(); }); });
+  // An accepted socket that never paints gets a recoverable "stopped streaming" state.
+  $effect(() => { if (!armFrameDeadline(connStatus, conn.hasFrame, paused)) return; const t = setTimeout(() => (stalled = true), FIRST_FRAME_DEADLINE_MS); return () => clearTimeout(t); });
 
   // Keep the canvas matched to the pane and the remote viewport matched to
   // the pane (debounced — a window drag fires dozens of sizes).
@@ -567,6 +584,9 @@
     }
     return clientToPage({ x: clientX, y: clientY }, surfaceRect, imageSize, header);
   }
+  /** A drag released over the letterbox still lifts the button, at the picture's nearest edge. */
+  const edgePage = (e: PointerEvent) => { const c = surfaceRect && clampToFit({ x: e.clientX, y: e.clientY }, surfaceRect, imageSize); return c ? toPage(c.x, c.y) : null; };
+  const releaseHeld = (e: PointerEvent): void => { const p = held.size ? edgePage(e) : null; if (p) for (const b of held) send({ type: 'mouse', action: 'up', ...p, button: buttonName(b), buttons: 0, click_count: 1, modifiers: 0 }); held.clear(); };
 
   function mods(e: MouseEvent | WheelEvent): number {
     return (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
@@ -617,6 +637,7 @@
     moves.flush();
     surfaceEl?.setPointerCapture(e.pointerId);
     act({ type: 'mouse', action: 'down', ...p, button: buttonName(e.button), buttons: e.buttons, click_count: clickCount(e), modifiers: mods(e) });
+    held.add(e.button);
   }
 
   function onPointerMove(e: PointerEvent): void {
@@ -659,7 +680,8 @@
       return;
     }
     if (!inputLive) return;
-    const p = toPage(e.clientX, e.clientY);
+    const wasHeld = held.delete(e.button);
+    const p = toPage(e.clientX, e.clientY) ?? (wasHeld ? edgePage(e) : null);
     if (!p) return;
     moves.flush();
     act({ type: 'mouse', action: 'up', ...p, button: buttonName(e.button), buttons: e.buttons, click_count: lastDown.count || 1, modifiers: mods(e) });
@@ -704,6 +726,7 @@
     el.addEventListener('pointermove', onPointerMove);
     el.addEventListener('pointerup', onPointerUp);
     el.addEventListener('pointercancel', onPointerCancel);
+    el.addEventListener('lostpointercapture', releaseHeld);
     return () => {
       el.removeEventListener('wheel', onWheel);
       el.removeEventListener('contextmenu', onContext);
@@ -711,6 +734,7 @@
       el.removeEventListener('pointermove', onPointerMove);
       el.removeEventListener('pointerup', onPointerUp);
       el.removeEventListener('pointercancel', onPointerCancel);
+      el.removeEventListener('lostpointercapture', releaseHeld);
     };
   });
 
@@ -892,7 +916,7 @@
       <span class="who">You’re watching. Driving this page needs Edit access to Browser in this workspace.</span>
     </div>
   {/if}
-
+  <div class="stage">
   <div class="surface" class:stale class:kbd={kbdFocused} style:cursor={inspectPicking ? 'crosshair' : inputLive ? cursor : 'default'} bind:this={surfaceEl}>
     <canvas bind:this={canvasEl} aria-hidden="true"></canvas>
 
@@ -943,7 +967,12 @@
     </button>
   {/if}
 
-  {#if !hasFrame && conn.status !== 'ended' && conn.status !== 'reconnecting'}
+  {#if stalled && !conn.hasFrame && conn.status === 'live'}
+    <div class="center ended" data-testid="live-stalled">
+      <EmptyState tone="error" icon="globe" title="The page stopped streaming" body="No picture arrived from the live browser." actionLabel="Retry" actionIcon="refresh" onaction={retryNow}
+        >{#if onreader}<button class="btn ghost" onclick={onreader}>Switch to Reader</button>{/if}</EmptyState>
+    </div>
+  {:else if !hasFrame && conn.status !== 'ended' && conn.status !== 'reconnecting'}
     <div class="center">
       <Icon name="globe" size={16} />
       <span>{conn.status === 'live' ? 'Loading the page…' : 'Starting the live browser…'}</span>
@@ -1007,50 +1036,19 @@
       {/if}
     </div>
   {/if}
+  </div>
 </div>
 
 <style>
-  .rlv {
-    position: relative;
-    flex: 1;
-    min-width: 0;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-    background: var(--surface-2);
-  }
-  .drive-bar {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-height: 36px;
-    padding: 4px 12px;
-    border-bottom: 1px solid var(--border);
-    background: var(--warning-soft);
-    color: var(--text);
-    font-size: var(--fs-s);
-  }
-  .drive-bar.mine {
-    background: var(--info-soft);
-  }
-  .drive-bar .who {
-    min-width: 0;
-  }
-  .drive-bar .who :global(.agent-chip) {
-    margin-inline-end: 4px;
-  }
-  .grow {
-    flex: 1;
-  }
-  .surface {
-    position: relative;
-    flex: 1;
-    min-height: 0;
-    overflow: hidden;
-    touch-action: none;
-    user-select: none;
-    -webkit-user-select: none;
-  }
+  .rlv { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--surface-2); }
+  .drive-bar { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 4px 12px; border-bottom: 1px solid var(--border); background: var(--warning-soft); color: var(--text); font-size: var(--fs-s); }
+  .drive-bar.mine { background: var(--info-soft); }
+  .drive-bar .who { min-width: 0; }
+  .drive-bar .who :global(.agent-chip) { margin-inline-end: 4px; }
+  .grow { flex: 1; }
+  /* Overlays are placed against the stage (below the drive bar, however it wraps). */
+  .stage { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  .surface { position: relative; flex: 1; min-height: 0; overflow: hidden; touch-action: none; user-select: none; -webkit-user-select: none; }
   /* Keyboard focus lives in the invisible sink: show it as an inset ring on
      the frame (an outset ring would be clipped by the pane). */
   .surface.kbd {
@@ -1102,10 +1100,6 @@
     font-size: var(--fs-xs);
     pointer-events: none;
   }
-  .drive-bar ~ .kbd-btn,
-  .drive-bar ~ .hint {
-    top: 46px;
-  }
   .live-status .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--status-working); }
   .live-status.warn .dot { background: var(--status-warn); }
   .dim { color: var(--text-dim); }
@@ -1132,7 +1126,6 @@
     border-radius: var(--radius-m); background: var(--surface); color: var(--text); font-size: var(--fs-s);
   }
   .banner.info { border-color: color-mix(in srgb, var(--info) 35%, transparent); }
-  .drive-bar ~ .banner { top: 48px; }
   .banner > :global(svg) { color: var(--warning); flex: none; }
   .banner.info > :global(svg) { color: var(--info); }
   .banner .text { flex: 1; min-width: 0; }
@@ -1141,10 +1134,9 @@
     position: absolute; inset-inline-start: 16px; top: 16px; bottom: 44px;
     max-width: calc(100% - 32px); display: flex; align-items: flex-start; pointer-events: none;
   }
-  .drive-bar ~ .card-host { top: 52px; }
   .card-host > :global(*) { pointer-events: auto; }
   @media (max-width: 640px) {
-    .card-host, .drive-bar ~ .card-host {
+    .card-host {
       inset-inline: 8px; top: 8px; bottom: 40px; max-width: none; align-items: flex-end;
     }
     .drive-bar { flex-wrap: wrap; }

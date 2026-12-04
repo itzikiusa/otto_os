@@ -74,6 +74,9 @@ pub struct LiveSettings {
     pub max_sessions: u32,
     pub idle_timeout_secs: u64,
     pub downloads: DownloadPolicy,
+    /// Permit the live engine to reach development servers on the host and LAN.
+    #[serde(default = "default_allow_local")]
+    pub allow_local: bool,
     /// Opt-in SPA outward mutation guard: when `true`, agent-driven
     /// non-idempotent `Fetch`/`XHR` requests (excluding analytics/beacons)
     /// require human approval alongside form-submit `Document` requests.
@@ -89,6 +92,7 @@ impl Default for LiveSettings {
             max_sessions: 6,
             idle_timeout_secs: 900,
             downloads: DownloadPolicy::Quarantine,
+            allow_local: default_allow_local(),
             guard_spa_mutations: false,
         }
     }
@@ -102,6 +106,7 @@ pub struct LiveSettingsPatch {
     pub max_sessions: Option<u32>,
     pub idle_timeout_secs: Option<u64>,
     pub downloads: Option<DownloadPolicy>,
+    pub allow_local: Option<bool>,
     pub guard_spa_mutations: Option<bool>,
 }
 
@@ -141,6 +146,7 @@ impl LiveSettings {
             max_sessions: patch.max_sessions.unwrap_or(self.max_sessions),
             idle_timeout_secs: patch.idle_timeout_secs.unwrap_or(self.idle_timeout_secs),
             downloads: patch.downloads.unwrap_or(self.downloads),
+            allow_local: patch.allow_local.unwrap_or(self.allow_local),
             guard_spa_mutations: patch
                 .guard_spa_mutations
                 .unwrap_or(self.guard_spa_mutations),
@@ -148,6 +154,10 @@ impl LiveSettings {
         next.validate()?;
         Ok(next)
     }
+}
+
+fn default_allow_local() -> bool {
+    true
 }
 
 /// Viewport in CSS px.

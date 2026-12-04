@@ -351,9 +351,10 @@ upgrade is refused with 404.
 
 **Auth** (validated BEFORE the upgrade): `Sec-WebSocket-Protocol: otto-bearer,
 <token>` (server echoes `otto-bearer`); `?token=` is refused (401).
-Share-scoped and MCP-only tokens → 403. The caller must hold `Feature::Browser`
-≥ View **and** be the session's owner, a workspace Admin of the tab's workspace,
-or root (anyone else → 404, so a session's existence doesn't leak). Driving
+Share-scoped and MCP-only tokens → 403. Browser origins must match the
+request authority or qualify under Otto's desktop and development origin policy.
+The caller must hold `Feature::Browser` ≥ View, have workspace Viewer access,
+and be the session's owner, a workspace Admin or root. Driving
 (every input/nav/resize/control/dialog frame) additionally needs workspace
 **editor** + `Feature::Browser` ≥ Edit; a watch-only viewer's input frames are
 dropped and one `{"type":"error","code":"forbidden"}` is sent. The grant is
@@ -362,6 +363,10 @@ socket closes with `{"type":"closed","reason":"revoked"}`; a lost Edit only
 narrows to watch-only).
 
 Frames are capped at 256 KiB client → server. At most 8 viewers per session.
+Output writes have a 5-second deadline. Input is limited to 16 queued commands
+per viewer and a shared 2 MiB budget per session. The queue prioritizes
+discrete input over motion and replies with `input_busy` if a discrete command
+cannot be accepted. Unresponsive and non-acknowledging connections are detached.
 
 ### Server → client
 
@@ -388,15 +393,17 @@ viewport CSS px as `x = px * device_width / drawn_width`,
 `y = py * device_height / drawn_height`). **Backpressure:** the client acks
 every frame it has DRAWN with `{"type":"ack","seq":42}`; the daemon keeps at
 most 2 un-acked frames in flight per viewer and otherwise holds only the
-**newest** frame (older ones are dropped, never queued). JPEG quality and frame
-rate adapt to each viewer's ack latency (quality 35–80, every 1st–3rd frame);
-a client that never acks gets one frame and then nothing.
+**newest** frame (older ones are dropped, never queued). The stream adapts JPEG
+quality, resolution and frame rate to viewer progress. A newly attached viewer
+can receive the latest frame without restarting capture. Hidden viewers receive
+no frames, and capture stops when the last visible viewer hides or detaches.
 
 **JSON text frames:**
 
 ```json
 {"type":"state","session":{…BrowserLiveSession…}}           // on attach, and on every change (url/title/loading/history/controller/viewers/state)
 {"type":"cursor","cursor":"pointer"}                          // CSS cursor under the pointer (default|pointer|text|move|grab|grabbing|not-allowed|wait|progress|crosshair|help|col-resize|row-resize|ew-resize|ns-resize|…)
+{"type":"clipboard","text":"selected text"}                   // copy or cut selection, only to the initiating viewer; capped at 100 000 characters
 {"type":"dialog","dialog_type":"alert|confirm|prompt|beforeunload","message":"…","default_prompt":"…","url":"…"}   // a JS dialog is blocking the page; answer with a `dialog` frame (auto-dismissed after 60 s)
 {"type":"blocked","host":"10.0.0.1","reason":"ssrf"}          // a navigation/redirect was refused by the SSRF guard (host only)
 {"type":"popup","url":"https://…"}                            // the page tried to open a new window; the popup is closed — the client may open `url` in a new tab
@@ -414,6 +421,7 @@ a client that never acks gets one frame and then nothing.
 
 ```json
 {"type":"ack","seq":42}
+{"type":"visibility","visible":false}
 {"type":"mouse","action":"move|down|up|wheel","x":412.5,"y":88,"button":"left|middle|right|back|forward|none","buttons":1,"click_count":1,"delta_x":0,"delta_y":120,"modifiers":0}
 {"type":"key","action":"down|up","key":"a","code":"KeyA","text":"a","key_code":65,"location":0,"repeat":false,"modifiers":0}
 {"type":"text","text":"日本"}                                    // committed IME / insertText

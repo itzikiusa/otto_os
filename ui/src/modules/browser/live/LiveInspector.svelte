@@ -5,6 +5,7 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import Tabs, { type TabItem } from '../../../lib/components/Tabs.svelte';
   import { copyWithToast } from '../../../lib/clipboard';
+  import { followTail } from './liveHelpers';
   import type {
     BrowserConsoleEntry,
     BrowserInspectedElement,
@@ -39,7 +40,9 @@
 
   let levelFilter = $state<'all' | 'error' | 'warning' | 'info' | 'log'>('all');
   let networkFilter = $state<'all' | 'errors' | 'ok'>('all');
-  let query = $state('');
+  // Each list keeps its own filter text: switching tabs never filters the other list.
+  let consoleQuery = $state('');
+  let networkQuery = $state('');
 
   // Exit inspect mode cleanly on Escape from anywhere in the window.
   $effect(() => {
@@ -61,9 +64,8 @@
     { id: 'element', label: 'Element' },
   ]);
 
-  const trimmedQuery = $derived(query.trim().toLowerCase());
-
   const filteredConsole = $derived.by(() => {
+    const trimmedQuery = consoleQuery.trim().toLowerCase();
     let list = consoleEntries;
     if (levelFilter !== 'all') list = list.filter((e) => e.level === levelFilter);
     if (trimmedQuery) {
@@ -77,6 +79,7 @@
   });
 
   const filteredNetwork = $derived.by(() => {
+    const trimmedQuery = networkQuery.trim().toLowerCase();
     let list = networkEntries;
     if (networkFilter === 'errors') {
       list = list.filter((n) => n.failed || (n.status !== null && n.status !== undefined && n.status >= 400));
@@ -126,17 +129,8 @@
           >
             <Icon name="target" size={13} />
           </button>
-          {#if activeTab !== 'element'}
-            <input
-              type="search"
-              dir="auto"
-              class="insp-search"
-              bind:value={query}
-              placeholder={activeTab === 'console' ? 'Filter logs…' : 'Filter URL / error…'}
-              aria-label={activeTab === 'console' ? 'Filter console messages' : 'Filter network requests'}
-            />
-          {/if}
           {#if activeTab === 'console'}
+            <input type="search" dir="auto" class="insp-search" bind:value={consoleQuery} placeholder="Filter logs…" aria-label="Filter console messages" />
             <select class="insp-filter" bind:value={levelFilter} aria-label="Filter console level">
               <option value="all">All</option>
               <option value="error">Errors</option>
@@ -145,6 +139,7 @@
               <option value="log">Logs</option>
             </select>
           {:else if activeTab === 'network'}
+            <input type="search" dir="auto" class="insp-search" bind:value={networkQuery} placeholder="Filter URL / error…" aria-label="Filter network requests" />
             <select class="insp-filter" bind:value={networkFilter} aria-label="Filter network status">
               <option value="all">All</option>
               <option value="errors">Errors</option>
@@ -174,7 +169,7 @@
     </Tabs>
   </div>
 
-  <div class="insp-body scroll-thin" role="tabpanel" id="browser-insp-panel-{activeTab}" aria-labelledby="browser-insp-tab-{activeTab}">
+  <div class="insp-body scroll-thin" use:followTail={[activeTab, filteredConsole, filteredNetwork]} role="tabpanel" id="browser-insp-panel-{activeTab}" aria-labelledby="browser-insp-tab-{activeTab}">
     {#if activeTab === 'console'}
       {#if filteredConsole.length === 0}
         <p class="insp-empty">No console output yet. Reload or interact with the page to capture logs.</p>
@@ -481,6 +476,13 @@
     -webkit-line-clamp: 2;
     line-clamp: 2;
     -webkit-box-orient: vertical;
+  }
+  @media (pointer: coarse) {
+    .insp-icon,
+    .insp-copy {
+      min-width: var(--hit-min);
+      min-height: var(--hit-min);
+    }
   }
   @media (max-height: 500px) {
     .insp {

@@ -12,6 +12,7 @@
   import PageBody from '../../lib/components/PageBody.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
+  import { phoneDevice } from '../../lib/stores/phoneDevice.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
   import { browserLive } from '../../lib/stores/browserLive.svelte';
   import { nativeBrowserAvailable } from '../../lib/nativeBrowser';
@@ -32,6 +33,8 @@
 
   const st = $derived(browserLive.status);
   const isAdmin = $derived(auth.can('browser', 'admin'));
+  const canInstall = $derived(st?.install_allowed ?? (isAdmin && !phoneDevice.isPairedPhone));
+  $effect(() => void phoneDevice.ensure());
   let saving = $state(false);
   let saveError = $state('');
   let installError = $state('');
@@ -156,8 +159,8 @@
     {:else}
       <section class="card bs-card" aria-labelledby="bs-engine">
         <h2 id="bs-engine" class="row-title">Browser engine</h2>
-        {#if !st.platform_supported}
-          <p class="row-desc">The live browser engine runs on Apple silicon Macs only for now.</p>
+        {#if !st.platform_supported && !st.ready}
+          <p class="row-desc">No Chrome, Chromium, Edge or Brave was found on the Otto host, and managed downloads aren’t supported for this platform yet.</p>
         {:else}
           <p class="row-desc">
             Downloaded once into Otto’s data folder and checked against a pinned checksum. It is never
@@ -184,12 +187,12 @@
                     {#if info?.installed}<span class="chip ok">Installed{info.version ? ` · ${info.version}` : ''}</span>{/if}
                   </span>
                   <!-- The size is on the Download button when there is one; saying it twice read as clutter. -->
-                  <span class="row-desc">{b.blurb}{#if !(isAdmin && info && !info.installed && info.sha256_pinned)}{' '}About {formatBytes(browserLive.downloadBytes(b.build))}.{/if}</span>
+                  <span class="row-desc">{b.blurb}{#if !(canInstall && info && !info.installed && info.sha256_pinned)}{' '}About {formatBytes(browserLive.downloadBytes(b.build))}.{/if}</span>
                   {#if info && !info.sha256_pinned}
                     <span class="row-desc">This Otto build has no checksum for it, so it can’t be downloaded.</span>
                   {/if}
                 </label>
-                {#if isAdmin && info && !info.installed && info.sha256_pinned}
+                {#if canInstall && info && !info.installed && info.sha256_pinned}
                   <button
                     class="btn small"
                     disabled={running || browserLive.starting}
@@ -232,6 +235,17 @@
           disabled={!isAdmin || saving || st.settings.build !== 'chrome'}
           title={!isAdmin ? 'Only a Browser admin can change this' : st.settings.build !== 'chrome' ? 'Needs Chrome for Testing' : undefined}
           onchange={(v) => save({ headed: v })}
+        />
+      </section>
+
+      <section class="card bs-card toggle-card">
+        <SettingToggle
+          label="Allow localhost and LAN dev servers"
+          hint="Lets remote live tabs reach localhost and private-network dev servers running on or near the Otto host. Cloud metadata and Otto’s own port stay blocked."
+          checked={st.settings.allow_local !== false}
+          disabled={!isAdmin || saving}
+          title={!isAdmin ? 'Only a Browser admin can change this' : undefined}
+          onchange={(v) => save({ allow_local: v })}
         />
       </section>
 

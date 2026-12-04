@@ -1,13 +1,16 @@
 <script lang="ts">
   // The footer's Usage button as a meter for the focused thread's agent: its
-  // tightest plan window ("5h 62%" used), warning at ≥ 80 %, danger at ≥ 95 %,
-  // every window and its reset in the tooltip; click opens Usage. No fresh
-  // numbers for that agent: the plain icon. Lazy (threadLazy.svelte.ts): the
-  // Usage wording stays out of the Threads page chunk.
+  // tightest plan window ("5h 62%" used), warning at ≥ 80 %, danger at ≥ 95 %.
+  // When only some model groups are at their limit the meter reads the
+  // tightest window that can still run, tagged "partial" (never a blanket
+  // 100 %). Click (or hover) shows every provider's model groups split into
+  // At limit / Available, with Open Usage. No fresh numbers: the plain icon.
+  // Lazy (threadLazy.svelte.ts): the Usage wording stays out of the Threads chunk.
   import Icon from '../../lib/components/Icon.svelte';
+  import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { limits } from '../../lib/stores/usageLimits.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
-  import { providerMeter } from '../usage/limitsText'; // ui-guards: allow — the Usage page's own wording for the same numbers
+  import { limitsBreakdown, providerMeter } from '../usage/limitsText'; // ui-guards: allow — the Usage page's own wording for the same numbers
   import { runtimeThreads } from './runtime/runtimeThreads.svelte';
   import { UsageView } from './threadLazy.svelte';
   import { threadsChrome } from './threadsChrome.svelte';
@@ -24,21 +27,53 @@
     return runtimeThreads.get(id)?.provider ?? ws.getSession(id)?.provider ?? null;
   });
   const meter = $derived(provider && limits.data ? providerMeter(limits.data.accounts, provider, limits.data.stale_after_secs, limits.now) : null);
+  const breakdown = $derived(limits.data ? limitsBreakdown(limits.data.accounts, limits.data.stale_after_secs, limits.now) : null);
+  function openUsage(): void {
+    if (onopen) onopen();
+    else threadsChrome.sheet = 'usage';
+  }
+  /** Hover text: the same breakdown as the click menu, in lines. */
+  const tooltip = $derived.by(() => {
+    if (!meter) return '';
+    const b = breakdown;
+    const part = (head: string, rows: { who: string; detail: string }[]): string[] =>
+      rows.length ? [head, ...rows.map((r) => `  ${r.who} — ${r.detail}`)] : [];
+    const rows = b ? [...part('At limit', b.atLimit), ...part('Available', b.available)] : [];
+    return [...(rows.length ? rows : meter.lines), 'Click for the breakdown'].join('\n');
+  });
+  function showBreakdown(e: MouseEvent): void {
+    const b = breakdown;
+    if (!b || (b.atLimit.length === 0 && b.available.length === 0)) return openUsage();
+    const items: MenuItem[] = [];
+    const section = (head: string, icon: string, rows: { who: string; detail: string }[]): void => {
+      if (!rows.length) return;
+      if (items.length) items.push({ separator: true });
+      items.push({ label: head, disabled: true });
+      for (const r of rows) items.push({ label: r.who, hint: r.detail, icon, action: openUsage });
+    };
+    section('At limit', 'warning', b.atLimit);
+    section('Available', 'check', b.available);
+    items.push({ separator: true }, { label: 'Open Usage', icon: 'chart', action: openUsage });
+    ctxMenu.showAt(e.currentTarget as HTMLElement, items);
+  }
 </script>
 
 {#if meter}
   <button
     type="button"
     class="th-meter {meter.tone}"
-    aria-label="Usage: {meter.short} window {meter.used}% used. Open Usage"
-    title={[...meter.lines, 'Open Usage'].join('\n')}
+    aria-haspopup="menu"
+    aria-label="Usage: {meter.partial ? `${meter.atLimit.join(', ')} at limit; others available, ` : ''}{meter.short} window {meter.used}% used. Show usage breakdown"
+    title={tooltip}
     data-testid="threads-open-usage"
+    data-partial={meter.partial || undefined}
     onpointerenter={() => UsageView.prefetch()}
-    onclick={() => (onopen ? onopen() : (threadsChrome.sheet = 'usage'))}
+    onclick={showBreakdown}
   >
     <span>{meter.short}</span>
     <span class="th-meter-bar" aria-hidden="true"><span class="th-meter-fill" style:inline-size="{Math.min(100, meter.used)}%"></span></span>
     <span class="th-meter-pct" data-testid="threads-usage-meter">{meter.used}%</span>
+    {#if meter.partial}<span class="th-meter-partial" data-testid="threads-usage-partial">partial</span>{/if}
   </button>
 {:else if !quiet}
   <button
@@ -91,6 +126,12 @@
   }
   .th-meter.warning .th-meter-fill {
     background: var(--warning);
+  }
+  .th-meter-partial {
+    font-size: var(--fs-xs);
+    padding-inline: var(--sp-2);
+    border-radius: var(--radius-s);
+    background: var(--warning-soft);
   }
   .th-meter.danger {
     color: var(--danger);

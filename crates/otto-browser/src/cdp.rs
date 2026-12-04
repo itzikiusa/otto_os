@@ -72,14 +72,13 @@ impl CdpCleanupGuard {
     }
 
     async fn cleanup(mut self) {
+        // The independent cleanup task retains both IDs if the page timeout
+        // or request cancellation drops the caller while teardown is running.
         self.armed = false;
-        if let Some(tid) = self.target_id.take() {
-            let _ = self.client.close_target(&tid).await;
-        }
-        if let Some(cid) = self.ctx_id.take() {
-            let _ = self.client.dispose_browser_context(&cid).await;
-        }
-        self.client.close().await;
+        let client = self.client.clone();
+        let target_id = self.target_id.take();
+        let ctx_id = self.ctx_id.take();
+        let _ = tokio::spawn(cleanup_resources(client, target_id, ctx_id)).await;
     }
 }
 
@@ -93,20 +92,24 @@ impl Drop for CdpCleanupGuard {
         let target_id = self.target_id.take();
         let ctx_id = self.ctx_id.take();
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move {
-                let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                    if let Some(tid) = target_id {
-                        let _ = client.close_target(&tid).await;
-                    }
-                    if let Some(cid) = ctx_id {
-                        let _ = client.dispose_browser_context(&cid).await;
-                    }
-                    client.close().await;
-                })
-                .await;
-            });
+            rt.spawn(cleanup_resources(client, target_id, ctx_id));
         }
     }
+}
+
+async fn cleanup_resources(
+    client: Arc<CdpClient>,
+    target_id: Option<String>,
+    ctx_id: Option<String>,
+) {
+    let limit = Duration::from_secs(2);
+    if let Some(tid) = target_id {
+        let _ = tokio::time::timeout(limit, client.close_target(&tid)).await;
+    }
+    if let Some(cid) = ctx_id {
+        let _ = tokio::time::timeout(limit, client.dispose_browser_context(&cid)).await;
+    }
+    client.close().await;
 }
 
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>;
@@ -150,7 +153,7 @@ impl Drop for PendingGuard {
 pub struct CdpClient {
     next_id: AtomicU64,
     pending: PendingMap,
-    out: mpsc::UnboundedSender<Message>,
+    out: mpsc::Sender<Message>,
     /// Raw CDP events (`method`, `params`), single-consumer — bounded so a
     /// noisy page cannot grow daemon memory without limit.
     events: Mutex<mpsc::Receiver<(String, Value)>>,
@@ -171,7 +174,7 @@ impl CdpClient {
         .map_err(|e| CdpError::Connect(e.to_string()))?;
         let (mut write, mut read) = ws.split();
 
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
+        let (out_tx, mut out_rx) = mpsc::channel::<Message>(64);
         let writer = tokio::spawn(async move {
             while let Some(msg) = out_rx.recv().await {
                 if write.send(msg).await.is_err() {
@@ -186,7 +189,7 @@ impl CdpClient {
         let reader = tokio::spawn(async move {
             while let Some(Ok(msg)) = read.next().await {
                 let Message::Text(text) = msg else { continue };
-                let Ok(v) = serde_json::from_str::<Value>(&text) else {
+                let Ok(mut v) = serde_json::from_str::<Value>(&text) else {
                     continue;
                 };
                 if let Some(id) = v.get("id").and_then(Value::as_u64) {
@@ -194,10 +197,18 @@ impl CdpClient {
                         let _ = tx.send(v);
                     }
                 } else if let Some(method) = v.get("method").and_then(Value::as_str) {
-                    let params = v.get("params").cloned().unwrap_or(Value::Null);
-                    let _ = events_tx.try_send((method.to_string(), params));
+                    let method = method.to_string();
+                    // Only navigation/interception events are consumed.
+                    if matches!(
+                        method.as_str(),
+                        "Fetch.requestPaused" | "Page.loadEventFired"
+                    ) && events_tx.try_send((method, v["params"].take())).is_err()
+                    {
+                        break;
+                    }
                 }
             }
+            pending_reader.lock().await.clear();
         });
 
         Ok(Self {
@@ -214,7 +225,7 @@ impl CdpClient {
     /// background tasks. Safe to call more than once, and safe to skip —
     /// `Drop` aborts both tasks unconditionally as a safety net either way.
     pub async fn close(&self) {
-        let _ = self.out.send(Message::Close(None));
+        let _ = self.out.try_send(Message::Close(None));
         self.reader.abort();
         self.writer.abort();
     }
@@ -237,10 +248,11 @@ impl CdpClient {
         if let Some(sid) = session_id {
             frame["sessionId"] = json!(sid);
         }
-        if self
-            .out
-            .send(Message::Text(frame.to_string().into()))
-            .is_err()
+        if self.reader.is_finished()
+            || self
+                .out
+                .try_send(Message::Text(frame.to_string().into()))
+                .is_err()
         {
             return Err(CdpError::Closed); // `_entry` drops the pending entry
         }
@@ -631,7 +643,7 @@ impl LightpandaEngine {
         client: &CdpClient,
         session_id: &str,
         url: &str,
-    ) -> Result<(), EngineError> {
+    ) -> Result<String, EngineError> {
         if self.guard {
             if !self.interception_ok() {
                 return Err(unsupported_interception());
@@ -669,17 +681,15 @@ impl LightpandaEngine {
                 load.await.map_err(cdp_err)?;
             }
         }
-        if self.guard {
-            let href = client
-                .evaluate(session_id, "location.href")
-                .await
-                .map_err(cdp_err)?;
-            let href = href.as_str().unwrap_or("");
-            if !request_allowed(href).await {
-                return Err(cdp_err(CdpError::Blocked(host_for_error(href))));
-            }
+        let href = client
+            .evaluate(session_id, "location.href")
+            .await
+            .map_err(cdp_err)?;
+        let href = href.as_str().unwrap_or(url);
+        if self.guard && !request_allowed(href).await {
+            return Err(cdp_err(CdpError::Blocked(host_for_error(href))));
         }
-        Ok(())
+        Ok(href.to_string())
     }
 
     /// Caller must netguard-check `url` first — see crate docs.
@@ -689,7 +699,7 @@ impl LightpandaEngine {
     /// as the wall-clock budget for a single `fetch_page`/`query` call,
     /// rather than letting each of the ~6 CDP round trips inside it spend up
     /// to `PAGE_TIMEOUT_SECS` on its own.
-    async fn navigate_and_snapshot(&self, url: &str) -> Result<String, EngineError> {
+    async fn navigate_and_snapshot(&self, url: &str) -> Result<(String, String), EngineError> {
         tokio::time::timeout(
             Duration::from_secs(PAGE_TIMEOUT_SECS),
             self.navigate_and_snapshot_inner(url),
@@ -698,18 +708,21 @@ impl LightpandaEngine {
         .unwrap_or(Err(EngineError::Timeout(PAGE_TIMEOUT_SECS)))
     }
 
-    async fn navigate_and_snapshot_inner(&self, url: &str) -> Result<String, EngineError> {
+    async fn navigate_and_snapshot_inner(
+        &self,
+        url: &str,
+    ) -> Result<(String, String), EngineError> {
         let client = Arc::new(CdpClient::connect(&self.cdp_url).await.map_err(cdp_err)?);
         let mut guard = CdpCleanupGuard::new(client.clone());
         let html = self.drive(&client, url, &mut guard).await;
         // Deterministic cleanup on normal return; if this future is dropped on
         // timeout or cancellation, `CdpCleanupGuard::drop` disposes target + ctx.
         guard.cleanup().await;
-        let html = html?;
+        let (url, html) = html?;
         if html.len() > PAGE_BYTE_CAP {
             return Err(EngineError::TooLarge(PAGE_BYTE_CAP));
         }
-        Ok(html)
+        Ok((url, html))
     }
 
     /// Every page load runs in its OWN browser context, disposed afterwards:
@@ -724,7 +737,7 @@ impl LightpandaEngine {
         client: &CdpClient,
         url: &str,
         guard: &mut CdpCleanupGuard,
-    ) -> Result<String, EngineError> {
+    ) -> Result<(String, String), EngineError> {
         let ctx = match client.create_browser_context().await {
             Ok(id) => {
                 guard.set_ctx(id.clone());
@@ -748,7 +761,7 @@ impl LightpandaEngine {
         url: &str,
         ctx: Option<&str>,
         guard: &mut CdpCleanupGuard,
-    ) -> Result<String, EngineError> {
+    ) -> Result<(String, String), EngineError> {
         let target_id = client
             .create_target_in("about:blank", ctx)
             .await
@@ -756,11 +769,12 @@ impl LightpandaEngine {
         guard.set_target(target_id.clone());
         let session_id = client.attach_to_target(&target_id).await.map_err(cdp_err)?;
         client.enable_page(&session_id).await.map_err(cdp_err)?;
-        self.navigate_guarded(client, &session_id, url).await?;
-        client
+        let url = self.navigate_guarded(client, &session_id, url).await?;
+        let html = client
             .evaluate_outer_html(&session_id)
             .await
-            .map_err(cdp_err)
+            .map_err(cdp_err)?;
+        Ok((url, html))
     }
 
     /// Caller must netguard-check `url` first — see crate docs.
@@ -1016,13 +1030,13 @@ fn fill_and_submit_expr(username: &str, password: &str, expected: &LoginOrigin) 
 impl BrowserEngine for LightpandaEngine {
     /// Caller must netguard-check `url` first — see crate docs.
     async fn fetch_page(&self, url: &str) -> Result<Page, EngineError> {
-        let html = self.navigate_and_snapshot(url).await?;
-        crate::build_page(url, html, false, self.name()).await
+        let (url, html) = self.navigate_and_snapshot(url).await?;
+        crate::build_page(&url, html, false, self.name()).await
     }
 
     /// Caller must netguard-check `url` first — see crate docs.
     async fn query(&self, url: &str, selector: &str) -> Result<Vec<MatchedNode>, EngineError> {
-        let html = self.navigate_and_snapshot(url).await?;
+        let (_, html) = self.navigate_and_snapshot(url).await?;
         crate::select_capped_blocking(html, selector).await
     }
 

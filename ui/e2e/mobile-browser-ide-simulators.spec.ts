@@ -111,15 +111,9 @@ test('Browser opens cleanly, renders Simulators diagnostics, and handles mobile 
   expect(barBox.x + barBox.width, 'URL bar must fit within viewport').toBeLessThanOrEqual(page.viewportSize()!.width + 2);
 
   // Open iOS Simulators & Android Emulators modal via the real Browser UI control.
-  const directSimBtn = page.getByRole('button', { name: 'iOS Simulators and Android Emulators' });
-  const compactMoreBtn = page.getByRole('button', { name: 'More browser tools' });
-  if (await directSimBtn.isVisible()) {
-    await directSimBtn.click();
-  } else {
-    await expect(compactMoreBtn).toBeVisible();
-    await compactMoreBtn.click();
-    await page.getByRole('menuitem', { name: /Simulators/ }).click();
-  }
+  // (the page header's ⋯ — the URL bar's phone-free device preview is a different tool)
+  await page.getByRole('button', { name: 'More browser actions' }).click();
+  await page.getByRole('menuitem', { name: /Simulators/ }).click();
 
   const simDialog = page.getByRole('dialog', { name: 'iOS Simulators & Android Emulators' });
   await expectFullyInViewport(page, simDialog, 'Browser Simulators modal');

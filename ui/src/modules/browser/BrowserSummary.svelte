@@ -6,6 +6,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import { renderNote } from '../../lib/render/markdown';
   import { browser } from '../../lib/stores/browser.svelte';
+  import { rel } from '../../lib/stores/now.svelte';
 
   const summaryHtml = $derived(
     browser.summary ? renderNote(browser.summary, { resolve: () => null, assetUrl: () => null }) : '',
@@ -51,7 +52,7 @@
       </div>
     </div>
     <p class="dim-line">
-      {#if browser.summaryAt}<time datetime={browser.summaryAt}>{new Date(browser.summaryAt).toLocaleTimeString()}</time> · {/if}
+      {#if browser.summaryAt}<time datetime={browser.summaryAt} title={new Date(browser.summaryAt).toLocaleString()}>{rel(browser.summaryAt)}</time> · {/if}
       Fetched with {browser.summaryEngine || 'the browser'}
       {#if browser.summaryDegraded} · No JavaScript ran; dynamic content may be missing.{/if}
     </p>

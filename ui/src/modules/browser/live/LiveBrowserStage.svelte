@@ -13,6 +13,7 @@
   import LiveInspector, { type InspectorTab } from './LiveInspector.svelte';
   import RemoteLiveView from './RemoteLiveView.svelte';
   import { downloadLiveScreenshot } from './screenshotDownload';
+  import { mergeNetwork } from './liveHelpers';
   import {
     DEFAULT_EMULATION_STATE,
     emulatedViewport,
@@ -66,29 +67,51 @@
     return `${name} · ${fixedViewport.width}×${fixedViewport.height} @${fixedViewport.device_scale_factor}×`;
   });
 
-  // Reset inspector buffers when switching tabs.
+  // Console/Network events arrive in bursts: buffer them in plain arrays and
+  // publish once per animation frame (one copy + refilter per frame, not per event).
+  let pendingConsole: BrowserConsoleEntry[] = [];
+  let pendingNetwork: BrowserNetworkEntry[] = [];
+  let flushRaf = 0;
+
+  function flushDevtools(): void {
+    flushRaf = 0;
+    if (pendingConsole.length) consoleEntries = [...consoleEntries, ...pendingConsole].slice(-200);
+    if (pendingNetwork.length) networkEntries = mergeNetwork(networkEntries, pendingNetwork);
+    pendingConsole = [];
+    pendingNetwork = [];
+  }
+
+  function dropPending(): void {
+    if (flushRaf) cancelAnimationFrame(flushRaf);
+    flushRaf = 0;
+    pendingConsole = [];
+    pendingNetwork = [];
+  }
+
+  // Reset inspector buffers when switching tabs (and drop queued events on unmount).
   const tabId = $derived(tab.id);
   $effect(() => {
     void tabId;
+    dropPending();
     consoleEntries = [];
     networkEntries = [];
     inspected = null;
     inspectPicking = false;
+    return dropPending;
   });
 
   function onConsole(entry: BrowserConsoleEntry): void {
-    consoleEntries = [...consoleEntries.slice(-199), entry];
+    pendingConsole.push(entry);
+    if (!flushRaf) flushRaf = requestAnimationFrame(flushDevtools);
   }
 
   function onNetwork(entry: BrowserNetworkEntry): void {
-    const idx = networkEntries.findIndex((n) => n.request_id === entry.request_id);
-    networkEntries =
-      idx >= 0
-        ? networkEntries.map((n, i) => (i === idx ? entry : n))
-        : [...networkEntries.slice(-199), entry];
+    pendingNetwork.push(entry);
+    if (!flushRaf) flushRaf = requestAnimationFrame(flushDevtools);
   }
 
   function onSnapshot(snap: BrowserDevtoolsSnapshot): void {
+    dropPending(); // the snapshot already holds everything queued before it
     consoleEntries = snap.console;
     networkEntries = snap.network;
   }
@@ -174,6 +197,7 @@
       bind:activeTab={inspectorTab}
       ontogglepick={() => (inspectPicking = !inspectPicking)}
       onclear={() => {
+        dropPending();
         consoleEntries = [];
         networkEntries = [];
         remoteView?.clearDevtools();

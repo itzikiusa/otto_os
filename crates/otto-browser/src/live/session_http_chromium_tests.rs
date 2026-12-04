@@ -2,6 +2,7 @@
 //! substituted in a cfg(test) proxy; Fetch and proxy policy remain unchanged.
 use super::super::chrome::LaunchSpec;
 use super::super::hooks::NoopHooks;
+use super::super::process::ProcessKey;
 use super::super::proxy::GuardProxy;
 use super::super::types::{ChromeBuild, DownloadPolicy};
 use super::chromium_tests::evaluate;
@@ -80,6 +81,7 @@ async fn real_chromium_positive_http_bursts_preserve_bodies_input_and_frames() {
         },
         DownloadPolicy::Block,
         data.path().join("downloads"),
+        tokio::sync::watch::channel(false).1,
     )
     .await
     .unwrap();

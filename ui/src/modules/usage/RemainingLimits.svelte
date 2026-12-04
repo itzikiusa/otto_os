@@ -17,7 +17,7 @@
     barTone,
     creditsText,
     isStale,
-    limitReachedShown,
+    limitSummary,
     meterLabel,
     planLabel,
     providerName,
@@ -89,8 +89,12 @@
               <!-- A failed check: the check line below says why (once). -->
               {#if !(a.check?.enabled && a.check.error)}<p class="reason small dim" data-testid="limits-unknown">{a.reason ?? 'Otto has no reading for this login.'}</p>{/if}
             {:else}
-              {#if limitReachedShown(a, stale, now)}
-                <p class="reached small"><Icon name="warning" size={12} /> Limit reached — new turns wait for the reset.</p>
+              {@const summary = limitSummary(a, stale, now)}
+              {#if summary.kind !== 'none'}
+                <!-- Partial: some model groups wait while others still run (warning, not danger). -->
+                <p class="reached small" class:partial={summary.kind === 'partial'} data-testid="limits-reached" data-kind={summary.kind}>
+                  <Icon name="warning" size={12} /> {summary.text}
+                </p>
               {/if}
               <div class="wins">
                 {#each a.windows as w (w.id)}
@@ -207,8 +211,15 @@
   .reached {
     color: var(--danger);
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 6px;
+  }
+  .reached :global(svg) {
+    flex-shrink: 0;
+    margin-block-start: 2px;
+  }
+  .reached.partial {
+    color: var(--warning);
   }
   .wins {
     display: flex;

@@ -158,7 +158,8 @@ test('save to vault writes a note without re-fetching the page', async ({ page }
   const vaultSaveReq = page.waitForRequest(
     (req) => req.url().includes('/vault-save') && req.method() === 'POST',
   );
-  await page.getByTitle('Save to vault').click();
+  await page.getByRole('button', { name: 'More browser tools' }).click();
+  await page.getByRole('menuitem', { name: 'Save to vault' }).click();
   const choice = page.getByRole('menuitem', { name: vaultName });
   const chooser = await Promise.race([
     vaultSaveReq.then(() => false),
