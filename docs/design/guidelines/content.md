@@ -182,14 +182,6 @@ screen.
 Use the shared helpers. Don't write another local `timeAgo` (the audit found 21
 of them).
 
-| Need | Helper | Output |
-|---|---|---|
-| Relative time that ticks | `rel(ts)` from `lib/stores/now.svelte.ts` (reactive; read it in markup or `$derived`) | "now", "12s ago", "3m ago", "in 2h", a date after about 30 days |
-| Byte sizes | `formatBytes(n)` (`lib/metric-format.ts`) | "512 B", "1.2 MB" |
-| Large counts | `formatCount(n)` | "980", "12.4k", "3.1M" |
-| Durations (seconds in) | `formatSeconds(s)` | "38 ms", "4.2 s", "1.5 min", "2.1 h" |
-| Chart values by unit | `formatMetric(v, unit)` / `formatTimeTick` | "—" for null |
-
 - **Relative in lists, absolute on hover:** show `rel(ts)` and put
   `new Date(ts).toLocaleString()` in the `title`.
 - Show absolute dates in the user's locale (`toLocaleDateString()` /
@@ -198,6 +190,3 @@ of them).
   grouping above that. Don't mix mono and sans for money in one row.
 - **Percentages:** whole numbers unless the difference matters ("99.9%").
 - Put units in column headers or labels, not on every cell.
-- **TBD:** the code audit proposes one `lib/format.ts` (relTime, dateTime,
-  duration, bytes, count, usd, pct, with cached `Intl` formatters). Until it
-  exists, the helpers above are the canonical ones.

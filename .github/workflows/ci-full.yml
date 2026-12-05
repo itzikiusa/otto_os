@@ -118,6 +118,7 @@ jobs:
             python3 -B -m unittest discover -s scripts -p 'test_ci_cargo_cache.py'
             python3 -B -m unittest discover -s scripts -p 'test_ci_speed_scripts.py'
             python3 -B -m unittest discover -s scripts -p 'test_repo_guards.py'
+            python3 -B -m unittest discover -s scripts -p 'test_check_branch.py'
             python3 -B -m unittest discover -s scripts -p 'test_scrub_workflow_export.py'
             python3 scripts/repo-guards.py --ui
             python3 scripts/macos-ci-crates.py --check

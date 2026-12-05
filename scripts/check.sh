@@ -64,6 +64,11 @@ else
   CHANGED=""
 fi
 
+if [ "$ALL" = 0 ]; then
+  step "branch policy (SQLite migrations and commit messages)"
+  run python3 scripts/check-branch.py "$mb"
+fi
+
 # Changed .rs files that still exist (deleted files have nothing to format).
 RS_FILES=()
 while IFS= read -r f; do

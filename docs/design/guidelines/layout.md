@@ -98,68 +98,12 @@ Rail, Navigator, BottomNav, the Settings → Appearance customiser, the phone
 title and the ⌘K "Go to" commands all come from it. Don't hand-list modules
 anywhere else.
 
-```ts
-// ui/src/lib/sidebar.ts
-{
-  id: 'scheduled-tasks',      // route id: router.go(id)
-  icon: 'calendar',           // IconName; unique across modules (the Rail is icons-only)
-  label: 'Scheduled Tasks',   // what users see; also the phone title
-  group: 'automate',          // SidebarGroupId
-  feature: 'scheduled_tasks', // RBAC gate at 'view' (omit = ungated); or featureAny: [...]
-  keywords: 'cron recurring job report cadence hourly daily', // ⌘K fuzzy terms
-}
-```
-
-- **Groups** (`SIDEBAR_GROUPS`, rendered in this order by default, macOS
-  source-list style):
-
-  | Group id | Label |
-  |---|---|
-  | `work` | Work |
-  | `automate` | Automate |
-  | `build` | Build |
-  | `infra` | Infrastructure |
-  | `insight` | Insight |
-  | `plugins` | Plugins (runtime plugins only) |
-
   Put a new module in the group whose verb fits it. **A new group needs design
   review.** Five built-in sections (the table above, minus Plugins) is the
   budget; Plugins appears only when a runtime plugin is installed, and
   Favorites (below) only when the user has favorited something.
-- **Favorites** is a user-made section, always rendered **first** (star
-  icon, label "Favorites"), and only while it holds at least one module the
-  user can see. A module is favorited from its row's context menu ("Add to
-  Favorites"), the star toggle in "Customize sidebar", Settings → Appearance,
-  or ⌘K on its page. A favorite is listed **only** in Favorites — it leaves
-  its own section and returns to its saved slot there when unfavorited.
-  Favorites keep RBAC: an id the user can't see is skipped, never shown.
-  Stored per device in `ui.sidebarFavorites`; `sidebarSections()` builds the
-  layout (Navigator, Rail, BottomNav and Settings all use it). Favorites
-  reorder by drag at any time (not only while customizing) and with ⌥↑ / ⌥↓.
-- **Show what is used; the rest is under More.** Outside "Customize sidebar"
-  the sections list only the favorites, the modules used in the last 30 days
-  (`GET /telemetry/navigation`, cached per device — before any usage is known:
-  Agents, Git, Connections, Threads, Home, Usage), any module whose badge needs
-  the person, and the current page. Everything else sits under ONE "More" row
-  that expands in place (remembered per device). The Rail and the phone's
-  BottomNav follow the same rule (`lib/sidebarMore.ts`, `stores/navUsage`).
-  Customize sidebar still lists every module; ⌘K "Go to" is unchanged. Only
-  the root user reads the usage (the telemetry routes are root-only and the
-  counts machine-wide); everyone else keeps the defaults
-  (docs/features/application-telemetry.md).
-- **Section order** is the user's (`ui.sidebarGroupOrder`, resolved by
-  `resolveGroupOrder()`: unknown ids are ignored and new sections append in
-  default order). Sections move with the header's context menu ("Move section
-  up/down") or, while customizing, the header's arrows and grip. Favorites
-  never moves.
-- **Section headers** fold (a chevron on hover, stored per device in
-  `ui.sidebarCollapsedGroups`). The section that holds the active route is
-  pinned open. The Rail draws a thin separator between sections instead.
-- **User order and hiding** only rearrange modules *within* their section
-  (`moveWithinGroup`); the one crossing is favoriting (a drop onto a favorite
-  favorites the dragged module at that slot). Hidden modules stay reachable
-  with ⌘K. "Reset to default" clears order, hiding, folds, favorites and
-  section order.
+Keep saved layout and permissions when changing sidebar organization. Group and favorite behavior is implemented in [sidebar.ts](../../../ui/src/lib/sidebar.ts).
+
 - **Active item** (0.7.1 redesign): ONE selection look everywhere — the
   raised neutral pill (`--sel-fill` + the `--sel-edge` shadow), `--text` at
   weight 600. The Navigator adds a short accent bar inset at the
@@ -181,9 +125,6 @@ anywhere else.
   own); the collapsed strip shows the same number.
 - **The active row stays visible.** The Navigator scrolls it into view on
   every route change.
-- **⌘K "Go to"** commands are generated from `availableModules()`, with the
-  section as dim `detail` text (`Command.detail`).
-  A new module gets its Go-to command for free. Don't register one by hand.
 - **Labels:** as short as possible, one to three words. A module name is a
   proper noun and is written in Title Case everywhere it appears ("Scheduled
   Tasks", "Mission Control"). Acronyms stay as they are (AWS, API, MCP).
@@ -238,31 +179,6 @@ ones fold into a "⋯" menu (the global, viewport-clamped `ctxMenu`):
   still come from the original.
 - A wrapper element (a button group) becomes one menu row per button.
 
-```svelte
-<PageHeader title={pack ? pack.title : 'Proof Packs'}>
-  {#snippet leading()}
-    {#if viewport.isPhone && pack}
-      <button class="icon-btn" onclick={back} aria-label="Back to list" title="Back to list">
-        <Icon name="chevronLeft" size={16} />
-      </button>
-    {/if}
-  {/snippet}
-  {#snippet badge()}
-    {#if pack}<ProofStatusChip status={pack.status} risk={pack.risk_score} />{/if}
-  {/snippet}
-  {#snippet actions()}
-    {#if pack}
-      <button class="btn small" data-icon="plus" onclick={addArtifact}><Icon name="plus" size={12} /> Add artifact</button>
-      <!-- collapses first -->
-      <button class="icon-btn" data-overflow="-2" data-icon="trash" data-label="Delete pack"
-              onclick={removePack} aria-label="Delete pack" title="Delete pack"><Icon name="trash" size={14} /></button>
-      <!-- never collapses -->
-      <button class="btn small primary" onclick={assemble}><Icon name="refresh" size={12} /> Assemble</button>
-    {/if}
-  {/snippet}
-</PageHeader>
-```
-
 Rules:
 
 - **Exactly one `PageHeader` per page**, as the first child of the page root.
@@ -286,18 +202,7 @@ Rules:
 
 ### 3.2 `PageBody`: the one content-width rule
 
-| Prop | Default | Use |
-|---|---|---|
-| `width` | `'full'` | `'full'` for tool, dashboard and list pages. `'readable'` caps the column at `--page-readable` (1200 px), **left-aligned** with the header title. |
-| `padded` | `true` | `false` for pages that manage their own panes (split views). |
-| `fill` | `false` | Pins the content to the pane height with no page scroll. Use it for bodies whose children scroll themselves (split panes, boards, editors). |
-
-```svelte
-<PageHeader title="Daemon" subtitle={`ottod ${version} · API v${apiVersion}`} />
-<PageBody width="readable">
-  …
-</PageBody>
-```
+Use [PageBody](../../../ui/src/lib/components/PageBody.svelte) in full-width tools or with its readable width in document and settings views. Split workbenches can use `fill` and own their internal scrolling.
 
 - **Never centre a narrow island** (a 940 px column with dead space on both
   sides). Readable pages are left-aligned.
@@ -327,9 +232,8 @@ Which one to pick:
 
 ### 4.1 List/detail and the side surfaces
 
-Every side surface is one of four, built from `lib/components/side/`
-(the how-to with examples: `sidebars/MIGRATION.md` in the design notes; the
-blocks' own header comments):
+Choose the side surface by what it owns. The shared components live in
+`lib/components/side/`.
 
 | Surface | What it is | Built with |
 |---|---|---|
@@ -338,30 +242,8 @@ blocks' own header comments):
 | **Detail pane** | a page's RIGHT pane about the thing selected on THIS page | `DetailPane` |
 | **Side panel** | the shell's right panel: tools that follow you across pages | the shell; a page adds a tab with `rightPanel.register` |
 
-There is no fifth kind. `npm run check` fails a NEW hand-rolled one
-(`side-pane` ratchet: a local `.list-pane` / `.side` / `.sidebar`, a private
-width threshold, a module-level `Drawer`).
+- Desktop uses inline panes. On tablet, keep space for detail or use a sheet. On phone, list/detail uses push navigation. Use container queries inside panes.
 
-```
-┌ Threads  12          ＋  ⋯ ┐  header 36 px: name · count · ONE primary · ⋯ (Hide <name> ⌘B first)
-│ 🔍 Filter…                 │  optional, one row
-│ [ All ] [ Mine ]           │  optional, ONE row (Tabs or chips), never two
-├────────────────────────────┤
-│ NEEDS YOU               2 ▾│  section head 22 px, small caps, count, folds
-│ ▸ ◻ Row title      meta  ⋯ │  line row 30 px · two-line 44 px · inbox (InboxRow)
-└ footer (optional, one row) ┘
-```
-
-- **One behaviour per size.**
-
-  | | Desktop | Tablet | Phone |
-  |---|---|---|---|
-  | List pane | inline, resizable, hidden with ⋯ › Hide / ⌘B | the same, clamped so the content keeps 480 px (the divider's range says so) | **push**: the list is the page; an item's content replaces it, `‹ <list name>` in the header |
-  | Detail pane | inline, resizable, closable (⌥⌘B) | inline while the content keeps 480 px, else a right sheet | full-width right sheet |
-  | Side panel | inline (⌘J) | right sheet | full-width right sheet, the header's last icon |
-
-  The signal is `viewport.isPhone` / `isTablet`; layout INSIDE a pane uses
-  container queries. No private `matchMedia`, no width thresholds in script.
 - **Header.** The pane's name (what the phone Back says), an optional count,
   at most ONE primary icon action (the "New"; if the page's primary does the
   same, the pane has none), everything else under ⋯ — "Hide <name> ⌘B" first.
@@ -391,12 +273,6 @@ width threshold, a module-level `Drawer`).
   (desktop and tablet; on a phone the list IS the page and the last item is
   marked):
 
-  ```ts
-  import { initialSelection, rememberSelection } from '../../lib/lastSelection';
-  const id = initialSelection('proof', proof.packs, (p) => p.id);
-  if (id) open(id);
-  $effect(() => { if (detail?.pack.id) rememberSelection('proof', detail.pack.id); });
-  ```
 - **States, inside the pane.** Loading = skeleton rows, error = compact
   `LoadState` with Retry. **Empty = no pane**: `ListDetail empty` drops it and a
   page-variant `EmptyState` owns the page with the one "New …". A list empty
@@ -449,18 +325,6 @@ Home is the one "desktop" in Otto (`modules/home/`). Other modules don't grow
 widget systems of their own; contribute a Home widget kind (`kinds.ts`)
 instead.
 
-```
-PageHeader: Home  [01 Overview][02][03] + ⋯           [30s]  [+ Add widget]
-┌ ambient backdrop, full-bleed ─────────────────────────────────────────────┐
-│ Good afternoon, Dana                                                      │
-│ Thursday 24 September · 1 needs you · 2 running                           │
-│ ┌ Needs you ─┐ ┌ Running ───┐ ┌ Up next ───┐ ┌ Recent ────┐               │
-│ └────────────┘ └────────────┘ └────────────┘ └────────────┘               │
-│ ┌ widget ──────────────┐ ┌ widget ───────────────────────────┐            │
-│ └──────────────────────┘ └───────────────────────────────────┘            │
-└───────────────────────────────────────────────────────────────────────────┘
-```
-
 - **The backdrop** is the ambient image, painted full-bleed and fixed to the
   viewport, so it runs on into the toolbar and sidebar glass. Everything on it
   is an opaque card at elevation 1. Text straight on the backdrop is `--text`
@@ -478,17 +342,8 @@ PageHeader: Home  [01 Overview][02][03] + ⋯           [30s]  [+ Add widget]
   Each card shows at most three rows plus "N more", and has its own loading and
   empty state. An empty card is a centred, one-line "nothing here" with a quiet
   mark, never a blank box. On a phone an empty card collapses to one line.
-- **Widgets** are the existing live boxes on a 12-column grid (`COLS = 12`, row
-  72 px, gap 12 px), up to 8 per space. They keep drag-to-reorder (the grip),
-  resize in grid units (the corner, or arrow keys on it) and zoom to fill. Their
-  header is quiet: icon tile and title; refresh, zoom and the menu surface on
-  hover or focus (always visible without hover).
-- **Spaces 01–04** are Home's views (`MAX_VIEWS = 4`). The toolbar shows them as
-  numbered segmented tabs (the active one also shows its name), then `+` (add)
-  and `⋯` (rename, add, delete). ←/→, swipe and ⌘K "Home: space 01 · …" switch
-  them; they can cycle every 30 s. The active space and the names live in
-  `lib/stores/spaces.svelte.ts`, shared with the floating bar's 01–04 and synced
-  across windows; Home owns what a space contains.
+Shared Home widgets and space switching live in `ui/src/modules/home/` and `ui/src/lib/stores/spaces.svelte.ts`. Preserve keyboard and touch access when changing them.
+
 - **An empty space** invites setup without clutter: one page `EmptyState` with
   the single "Add widget" action and a row of quick-add chips for the first few
   widget kinds. Examples are generic (agents, usage, clusters), never tied to a
@@ -544,22 +399,8 @@ PageHeader: crumbs / title · status pill · version   [device ▢▢▢] [Fit] 
 
 ## 5. Responsive rules
 
-Breakpoints live in `lib/stores/viewport.svelte.ts` (`PHONE_MAX = 640`,
-`TABLET_MAX = 1024`) and are mirrored in `app.css` (`--bp-phone-max`,
-`--bp-tablet-max`):
+Use the shared phone and tablet breakpoints from `lib/stores/viewport.svelte.ts`. Use container queries for dimensions that depend on a split pane.
 
-| Mode | Width | In code |
-|---|---|---|
-| phone | ≤ 640 px | `viewport.isPhone`, `@media (max-width: 640px)` |
-| tablet | 641–1024 px | `viewport.isTablet`, `@media (max-width: 1024px)` |
-| desktop | ≥ 1025 px | `viewport.isDesktop` |
-
-- Use **only these two media-query breakpoints** (`max-width: 640px` /
-  `min-width: 641px`, `max-width: 1024px` / `min-width: 1025px`); `npm run
-  check` fails any other `@media` width (`media-width` ratchet; the tree is at
-  zero). For anything whose width depends on a split pane (Agents splits, right
-  panel, database panes), use a **container query**. Script that mirrors a
-  breakpoint reads `PHONE_MAX` / `TABLET_MAX`, never a literal.
 - **No horizontal page scroll** at any width. Wide content (tables, graphs,
   code) scrolls inside its own container. `expectNoHorizontalOverflow` in
   `ui/e2e/helpers.ts` asserts this.
@@ -611,26 +452,12 @@ title bar of its own, no dragging, no overlap, never more than two panes.
   1px `--separator` hairline with a 9px grab area, a keyboard-operable
   `role="separator"` (←/→, ⇧ for a big step, Home/End, Enter or double-click
   for 50/50), clamped to 25–75% and a 360px floor per pane.
-- **Mechanics.** The side pane is the app in a same-origin iframe
-  (`?embed=1`, `lib/sidePane.ts`): its own router and stores, so any module
-  works there unchanged. Anything that must run once per window (the native
-  menu bridge, native notifications, notice toasts, route restore, window-key
-  GC, the service worker) is skipped in the embedded document. See
-  [multi-window.md → Side by side](../../features/multi-window.md#side-by-side).
+Preserve once-per-window behavior when adding shell effects. See [side-by-side windows](../../features/multi-window.md#side-by-side).
 
 ## 7. Floating command bar
 
 Otto's front door, inspired by cnvs.dev: **one** shared component,
 `lib/components/FloatingBar.svelte`, in two hosts.
-
-```
-            ┌──────────────────────────────────────────────────────────┐
-            │  (results · Ask Otto row · or the space's thread)        │  ← grows UPWARD,
-            ├──────────────────────────────────────────────────────────┤    same glass
-            │ ✦  Type or speak…        ⌘K │ (◉ default ▾) │ 01 02 03 04 │ 🎙 │
-            └──────────────────────────────────────────────────────────┘
-                           (bottom-centre, 16 px above the status bar)
-```
 
 **Anatomy.** One glass surface (`--bg-sidebar` at 78% + blur, `--border`,
 `--glass-shadow`; a pill at rest, `--radius-l` + 6 px once it opens). The panel above
@@ -662,27 +489,7 @@ the pill is drawn in the SAME surface — never a second glass layer.
 5. **Mic** — `aria-disabled` with an honest tooltip until voice ships. Never
    fake it.
 
-**Hosts.**
-
-- **In-app** (`shell/App.svelte`, desktop width, not pop-outs): **⌘K focuses
-  the bar** — it is the desktop command surface. The `Palette` sheet remains
-  for phone/tablet, a hidden bar, and ⌘I (the full plain-English sheet).
-- **⌥Space panel** (`#/bar`, `modules/desktop/BarHost.svelte`): the page is
-  transparent over native HUD glass; it calls `bar.resize(h)` so the window
-  grows upward (cap 560 px), `bar.hide()` on Esc, focuses on
-  `otto://bar-shown`, and "Open in Otto" → `openInOtto(route)`. Its commands
-  come from the API (Go to, sessions, repos) since no shell registers any.
-
-**It never sits on the user's work.** Presence (`barPresence` in
-`lib/floatingBar.ts`, user setting in Settings → Appearance → Floating bar):
-
-| State | When | Looks like |
-|---|---|---|
-| `full` | focused/open, Home, or "Always full" (while no field has focus) | the whole pill |
-| `rest` | "Always full" while a terminal / editor / field has focus | a 260 px "✦ Type or speak… ⌘K" pill |
-| `dock` | Auto on any page but Home, scrolling, a terminal / editor / field has focus, or "Docked" | a 20 px chip *inside the status bar* — covers no content, takes no keys |
-| `away` | a Modal, sheet or the palette is up | hidden and `inert` |
-| `off` | "Hidden" | not mounted; ⌘K opens the palette |
+The shell hosts the in-app bar, and `BarHost` hosts the native panel. Presence is resolved in `lib/floatingBar.ts`.
 
 In Auto the pill floats only on Home; every other page (API responses, result
 grids, diffs) gets the chip. While the bar can rest over content it sets `--fb-clearance` on the content

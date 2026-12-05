@@ -277,12 +277,9 @@ max-one `timing` nextest group, so CPU contention cannot fail them on its own.
 
 ### Everyday command
 
-`scripts/check.sh` (documented in `AGENTS.md`) runs CI's gates only for the
-changed crates (fmt + clippy) and their reverse dependents (nextest + doc-tests),
-plus the UI gates when `ui/` changed. A root build-file change selects the whole
-workspace. For an otto-server edit the loop is dominated by the server's own
-frontend; for a leaf crate (otto-vault, otto-git, …) it is that crate plus
-otto-server and ottod, i.e. still the server.
+Run `scripts/check.sh --dry-run` for the scope of a change. In the October
+measurements, compiling the server dominated verification for both server edits
+and edits to leaf crates that reach it through reverse dependencies.
 
 ### Not changed, and why
 

@@ -4,13 +4,7 @@ When to use each shared building block, and its API. Shared components live in
 `ui/src/lib/components/`, stores in `ui/src/lib/`, and global classes in
 `ui/src/app.css`.
 
-**Reuse first.** The code audit counted 1,040 custom-styled buttons, 358 local
-chip styles, 81 local tab styles and 133 local empty-state styles, and each one
-drifts on its own. If the shared piece is missing something, extend it in
-`lib/` (one PR, used by everyone). Don't fork a local copy.
-
-Planned primitives, not built yet, are listed in [§12](#12-planned-primitives-tbd).
-Until they exist, use the classes and patterns below.
+Extend shared primitives when a new use case needs them.
 
 ---
 
@@ -43,32 +37,7 @@ buttons elsewhere.
 - Two equally weighted buttons that do nearly the same thing means one of them
   should go.
 
-**Anatomy**
-
-```svelte
-<!-- icon + label: icon first, 12px in .small, 13–14px in .btn -->
-<button class="btn small" onclick={refresh}><Icon name="refresh" size={12} /> Refresh</button>
-
-<!-- icon-only: aria-label AND title, same text -->
-<button class="icon-btn" onclick={close} aria-label="Close panel" title="Close panel">
-  <Icon name="x" size={14} />
-</button>
-
-<!-- busy: disable and say what is happening; don't swap in a spinner-only button -->
-<button class="btn" onclick={download} disabled={busy}>
-  <Icon name="download" size={13} /> {busy ? 'Preparing…' : 'Download support bundle'}
-</button>
-```
-
-**Don't**
-
-- Redefine `.btn` inside a component (`.btn { width: 30px }`). The global side
-  padding still applies and squashes the icon. Use `.icon-btn` for icon-only
-  buttons.
-- Invent module button systems (`.p-btn`, `.tb-btn`…).
-- Put `onclick` on a `div` or `span`. Use a `<button>`, which also gets you
-  keyboard access and the focus ring.
-- Write "OK", "Yes" or "Submit". Name the action ([content.md](./content.md#2-verbs)).
+- Busy buttons stay disabled and name the work in progress, such as “Preparing…”. Use an action verb for the normal label.
 
 ## 2. Forms
 
@@ -127,17 +96,7 @@ Rules:
 
 ## 3. Tabs and segmented controls
 
-For 2–5 options that switch a view, use `.segmented`. Give it tab semantics when
-it switches content:
-
-```svelte
-<div class="segmented" role="tablist" aria-label="Insights view">
-  <button role="tab" aria-selected={tab === 'reports'} class:active={tab === 'reports'}
-          onclick={() => router.go('insights')}>Reports</button>
-  <button role="tab" aria-selected={tab === 'health'} class:active={tab === 'health'}
-          onclick={() => router.go('insights/health')}>Health</button>
-</div>
-```
+Use semantic tabs to switch content, and a segmented control to select a value.
 
 - Page-level tabs go in `PageHeader`'s `tabs` snippet (inline, or `below` for
   longer sets). Never put them above the title.
@@ -156,37 +115,7 @@ it switches content:
 - **Keyboard:** tablists support ←/→ (visual direction, so RTL flips) and
   Home/End between tabs, with a roving tabindex (`lib/tabKeys.ts`).
 
-**In-pane tab strips: `Tabs`** (`lib/components/Tabs.svelte`). A strip of
-views inside a pane or drawer (Messages / Send / Attributes, Overview / Logs /
-Manifest) is `<Tabs>`, not a local `.tabs` style. It is the one underline
-look: dim labels, the selected one in `--text` over a 2 px accent underline on
-the strip's hairline, `role="tablist"` / `role="tab"` / `aria-selected`,
-roving focus with arrow keys, disabled tabs skipped. A `DetailPane`'s `views`
-and a list pane's `views` header use the same strip, its underline sitting on
-the pane header's own hairline (no second border).
-
-| Prop | Notes |
-|---|---|
-| `tabs` | `{ id, label, icon?, count?, disabled?, title? }[]`. `count` renders after the label in `--text-dim`; `title` says why a tab is disabled. |
-| `value` + `onchange(id)` | `onchange` is the one place the view switches (pointer and keyboard). |
-| `label` | The tablist's `aria-label`. |
-| `idBase` | Tab ids become `{idBase}-tab-{id}` with `aria-controls="{idBase}-panel-{id}"`; give the panel `role="tabpanel"`, that id and `aria-labelledby`. |
-| `size` | `'m'` (default) or `'s'` for dense drawers. |
-| `activate` | `'focus'` (default), `'click'` when the switch is async or can be refused, `'manual'` (Enter/Space select). |
-| `trailing` | A snippet for controls at the end of the strip (outside the tablist). |
-
-```svelte
-<Tabs label="Queue details" idBase="sqs" value={tab} onchange={(id) => (tab = id)}
-      tabs={[{ id: 'messages', label: 'Messages' }, { id: 'send', label: 'Send', disabled: !canSend, title: 'Needs Edit on SQS' }]} />
-<div role="tabpanel" id="sqs-panel-{tab}" aria-labelledby="sqs-tab-{tab}">…</div>
-```
-
-Document tabs with a close button (open clusters, open notes, query tabs) are
-a different control and keep their own strip. `ui-guards` ratchets every other
-`role="tablist"` outside `lib/components` (`local-tablist`; a `.segmented`
-view switch is exempt only when it wires `lib/tabKeys` — the class alone is
-not): migrate a strip when you touch it. A tablist owns only tabs — put other
-controls in `trailing`.
+Use [Tabs](../../../ui/src/lib/components/Tabs.svelte) for in-pane views. Keep unrelated controls in its trailing slot. Closable document tabs use their own strip.
 
 ## 4. Chips, badges and status
 
@@ -264,38 +193,6 @@ Rules for plain tables and dense lists:
 
 `ui/src/lib/components/Modal.svelte` is the only way to make a sheet.
 
-| Prop | Type | Notes |
-|---|---|---|
-| `title` | `string` | Required. Header text and `aria-label`. |
-| `width` | `number` | Default 460. Clamped to `calc(100vw - 24px)`. |
-| `onclose` | `() => void` | Required. Esc, backdrop click and ✕ all call it. A backdrop click only counts when the press **started** on the backdrop (a text-selection drag that ends there does not close it). |
-| `height` | optional number | Preferred stable height in pixels for changing forms (e.g. New Session); capped to the backdrop height. Omit for content-sized sheets. |
-| `children` | snippet | Body (scrolls; the sheet caps at the window height). |
-| `footer` | snippet | Action row, right-aligned. |
-| `dismissable` | `boolean` | Default `true`. `false` blocks Esc, backdrop click and the ✕ while a form is busy (mid-submit); close it yourself when the work settles. |
-
-```svelte
-{#if open}
-  <Modal title="New scheduled task" width={520} onclose={() => (open = false)}>
-    <div class="field">…</div>
-    {#snippet footer()}
-      <button class="btn" onclick={() => (open = false)}>Cancel</button>
-      <button class="btn primary" onclick={create} disabled={!valid}>Create task</button>
-    {/snippet}
-  </Modal>
-{/if}
-```
-
-What you get for free, and lose if you hand-roll a dialog:
-
-- Focus moves into the sheet on open and back to the trigger on close.
-- Tab is trapped inside the sheet.
-- Esc only closes the **top** sheet.
-- `ui.pushModal()` registration. This hides the native browser webview (which
-  paints above the HTML) and blocks global shortcuts while the sheet is open.
-- Sizing that is safe in WKWebView. `100vh` there is the *screen* height, so
-  tall hand-rolled modals clip their footer.
-
 Rules:
 
 - Use a Modal for short, blocking tasks: create, rename, confirm, pick. If the
@@ -305,55 +202,11 @@ Rules:
 - **Phone decisions** (one Approve / Deny, made with a thumb): `bottom` docks
   the sheet to the bottom edge on a phone, full width, with 44 px actions. Back
   closes it like any Modal.
-- **Side surfaces** are built from `lib/components/side/` and nothing else
-  ([layout.md §4.1](./layout.md#41-listdetail-and-the-side-surfaces)):
-
-  | Block | What it does |
-  |---|---|
-  | `ListDetail` | the page layout: list pane + content (+ `detail`); split, divider, hide / show and ⌘B, tablet clamp, phone push and Back, the empty rule |
-  | `ListPane` | the pane: header (name · count · one primary · ⋯ with "Hide"), `searchRow`, `filterRow`, `views` (the views as the header), `selection`, body (`use:listNav`), `footer`, loading / error. It is a ListDetail's list only in that ListDetail's `list` snippet; elsewhere (a second-level list in the content) it stands alone — pass `name`; nest a ListDetail for a second push |
-  | `SideSection` / `SideRow` | a folding 22 px section head; the one row (line / two-line / tree indent, ⋯ menu, long-press) |
-  | `DetailPane` | the right pane about the selected thing: title or `views`, ONE `action`, ⋯, Close, `footer`; inline and resizable, or a right sheet (full width on a phone); ⌥⌘B with `ontoggle` |
-  | `PhoneBack` | the one phone Back ("‹ Threads"); PageHeader draws it from ListDetail |
-  | `use:listNav` | ↑ / ↓ / Home / End / Enter / Space / → / ← over a list, tree or nav |
-
-- **Drawers:** the shell owns the two that remain — the phone's Navigator
-  drawer and the Side panel sheet — on `shell/Drawer.svelte` (focus trap via
-  `dialogFocus`, Esc, backdrop, `ui.pushModal()`). A module does not mount a
-  Drawer: its right-hand overlay is a `DetailPane`, which brings the same
-  plumbing (the `side-pane` ratchet fails a module `Drawer`).
+- Use the [shared side surfaces](./layout.md#41-listdetail-and-the-side-surfaces) for detail and navigation panes.
 
 ## 8. Confirm, prompt and choose: `confirmer`
 
-Native `confirm()`, `prompt()` and `alert()` **silently return false, null or
-undefined in the Tauri WKWebView**, so a delete guarded by one never runs.
-`npm run check` fails on them. Use the in-app dialog (`lib/confirm.svelte.ts`,
-rendered once by `ConfirmDialog.svelte`):
-
-```ts
-import { confirmer } from '../../lib/confirm.svelte';
-
-// Destructive (the default label is 'Delete'; `danger` is derived from the
-// confirm verb: Delete / Remove / Discard / Drop … paint red, anything else doesn't)
-if (!(await confirmer.ask(`Delete account "${a.label}"? Its token is removed from the Keychain.`,
-                          { title: 'Delete account' }))) return;
-
-// Non-destructive: pass a real confirmLabel (the default is "Delete"). A non-destructive verb is not painted red; pass danger:false to be explicit
-const ok = await confirmer.ask(`Start ${label}?`, { title: 'Start instance', confirmLabel: 'Start', danger: false });
-
-// One line of text: resolves the trimmed value, or null on cancel/empty
-const name = await confirmer.promptText('View name', { title: 'New view', confirmLabel: 'Create', initial: 'View 2' });
-
-// Several labelled outcomes, plus an optional "remember" checkbox
-const { value, remember } = await confirmer.choose('This branch has local changes.', {
-  title: 'Switch branch',
-  options: [
-    { label: 'Stash and switch', value: 'stash', kind: 'primary' },
-    { label: 'Discard and switch', value: 'discard', kind: 'danger' },
-  ],
-  checkboxLabel: 'Remember for this repo',
-});
-```
+Use [confirmer](../../../ui/src/lib/confirm.svelte.ts) for a brief decision, a single text field, or a choice among labeled outcomes. Give a non-destructive action its own confirm label.
 
 - The message states the **consequence**, including the object's name ("Its
   token is removed from the Keychain"), not just "Are you sure?".
@@ -368,33 +221,6 @@ The global `ctxMenu` store (`lib/contextmenu.svelte.ts`) is rendered once by
 `ContextMenu.svelte`. It is **already clamped into the viewport and capped in
 height**. Use it for right-click menus, ⋯ overflow menus and "New ▾" menus
 rather than hand-rolling a popup.
-
-```ts
-import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
-
-const items: MenuItem[] = [
-  { label: 'Open', icon: 'external', action: open },
-  { label: 'Copy ID', icon: 'copy', action: () => copyText(row.id) },
-  { separator: true },
-  { label: 'Delete…', icon: 'trash', danger: true, action: remove },
-];
-ctxMenu.show(event, items);                                      // MouseEvent or KeyboardEvent
-ctxMenu.show(event, repoItems, { filter: true, maxVisible: 12 }); // long, data-driven lists
-```
-
-`MenuItem` fields:
-
-| Field | Notes |
-|---|---|
-| `label` | The row text |
-| `icon` | An `IconName` string |
-| `danger` | Destructive styling |
-| `disabled` | Shown but not selectable |
-| `separator` | Renders a divider |
-| `pinned` | Always shown, never filtered |
-| `action` | Called when the row is chosen |
-
-A keyboard-opened menu anchors to the focused element.
 
 **The floating-UI rule** (from [AGENTS.md](../../../AGENTS.md)). Any menu,
 dropdown, popover or typeahead that positions itself with coordinates must:
@@ -419,10 +245,6 @@ A popover with real content (a form, a preview) that can't be a menu:
 - follows the same clamp and cap rules
 
 ## 10. Toasts vs inline messages
-
-`toasts` (`lib/toast.svelte.ts`) appear bottom-right. The API is
-`toasts.success | info | warn | error(title, body?)`. The default lifetime is
-4.5 s; errors stay 12 s.
 
 | Situation | Use |
 |---|---|

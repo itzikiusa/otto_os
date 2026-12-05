@@ -60,10 +60,22 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         with:
+          fetch-depth: 0
           filter: blob:none
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /scripts/ci-route.py
+            /scripts/check-branch.py
+            /crates/otto-state/migrations/
+
+      - name: Check branch policy
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ "$BASE_SHA" != 0000000000000000000000000000000000000000 ]; then
+            python3 scripts/check-branch.py "$BASE_SHA"
+          fi
 
       - name: Classify changed paths
         id: route
@@ -120,6 +132,7 @@ jobs:
             python3 -B -m unittest discover -s scripts -p 'test_ci_cargo_cache.py'
             python3 -B -m unittest discover -s scripts -p 'test_ci_speed_scripts.py'
             python3 -B -m unittest discover -s scripts -p 'test_repo_guards.py'
+            python3 -B -m unittest discover -s scripts -p 'test_check_branch.py'
             python3 -B -m unittest discover -s scripts -p 'test_scrub_workflow_export.py'
             python3 scripts/repo-guards.py --ui
             python3 scripts/macos-ci-crates.py --check
