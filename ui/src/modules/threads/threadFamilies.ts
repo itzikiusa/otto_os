@@ -41,9 +41,11 @@ export function inboxOrder(
   }
   // A family sorts by its most urgent member: a parent whose child waits on
   // you rises with it (ties keep the order above — urgency, then recency).
+  const rooted = new Set<string>();
   const famScore = (id: string, seen = new Set<string>()): number => {
     if (seen.has(id)) return Number.POSITIVE_INFINITY;
     seen.add(id);
+    rooted.add(id);
     let best = scoreOf.get(id) ?? Number.POSITIVE_INFINITY;
     for (const kid of childrenOf.get(id) ?? []) best = Math.min(best, famScore(kid.id, seen));
     return best;
@@ -59,5 +61,22 @@ export function inboxOrder(
     for (const kid of kids) visit(kid, true, false);
   };
   for (const r of roots) visit(r.s, false, r.detached);
+  // Malformed cyclic parent links should still leave the sessions reachable.
+  for (const s of sorted) if (!rooted.has(s.id)) out.push({ session: s, child: false, kids: [], detached: true });
   return out;
+}
+
+/** Follow focus only until the person explicitly sets a fold's state. */
+export function isThreadFamilyFolded(explicit: boolean | undefined, focusedAncestor: boolean): boolean {
+  return explicit === undefined ? !focusedAncestor : explicit;
+}
+
+/** Closed flow workers belong with a live root while that root is in the inbox. */
+export function linkedArchivedFlowWorkers(
+  archived: readonly Session[],
+  roots: readonly Session[],
+  parentOf: (s: Session) => string | null,
+): Session[] {
+  const ids = new Set(roots.map((root) => root.id));
+  return archived.filter((s) => s.meta?.source === 'thread_flow' && ids.has(parentOf(s) ?? ''));
 }

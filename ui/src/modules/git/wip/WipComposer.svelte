@@ -150,7 +150,7 @@
         </button>
       {/if}
       <button
-        class="btn primary wc-btn wc-commit"
+        class="btn primary small wc-btn wc-commit"
         disabled={!canCommit}
         onclick={() => oncommit(!!pushTo)}
         title={commitHint || (pushTo ? `${verb}, then push to ${pushTo} (⌘↵)` : `${verb} (⌘↵)`)}

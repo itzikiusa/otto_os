@@ -287,7 +287,7 @@ test('pairing lands on the requested thread, signed in, with no password', async
   // The one-time code is stripped from the URL at once.
   await expect(page).toHaveURL(/#\/pair$/);
   await expect(page.getByText('482913')).toBeVisible();
-  expect(claimed).toEqual({ code });
+  expect(claimed).toEqual({ code, claim_nonce: expect.stringMatching(/^[a-f0-9-]{36}$/i) });
   await expectNoHorizontalOverflow(page);
   await expect(page).toHaveURL(new RegExp(`#/threads/${threadId}$`), { timeout: 20_000 });
   await expect(page.getByTestId(`runtime-thread-${threadId}`)).toBeVisible({ timeout: 30_000 });

@@ -81,10 +81,10 @@
       onclick={onHeadClick}
       title={items.length > 0 ? (folded ? 'Show what needs you' : 'Hide what needs you') : 'Jump to running work'}
     >
-      <span class="now-t">Now</span>
-      {#if items.length > 0}<span class="now-needs">{needsText}</span>{/if}
+      <span class="now-t ssh-title">Now</span>
+      {#if items.length > 0}<span class="now-needs ellipsis num">{needsText}</span>{/if}
       <span class="now-grow"></span>
-      {#if running > 0}<span class="now-sub now-run"><span class="spinner nav-ring" aria-hidden="true"></span>{running} running</span>{/if}
+      {#if running > 0}<span class="now-sub now-run num"><span class="spinner nav-ring" aria-hidden="true"></span>{running} running</span>{/if}
       {#if items.length > 0}
         <Icon name={folded ? 'chevronRight' : 'chevronDown'} size={12} />
       {:else}
@@ -98,7 +98,7 @@
             <Icon name={it.kind === 'approval' ? 'shield' : 'hand'} size={12} />
           </span>
           <span class="sr-only">{it.kind === 'approval' ? 'Approval: ' : 'Waiting on you: '}</span>
-          <span class="now-title">{label(it)}</span>
+          <span class="now-title ellipsis">{label(it)}</span>
           <span class="now-src">{source(it)}</span>
         </button>
       {/each}
@@ -113,7 +113,7 @@
 
 <style>
   .now {
-    margin-block: 0 6px;
+    margin-block: 0 8px;
     margin-inline: 8px;
     padding-block: 4px;
     border-radius: var(--radius-l);
@@ -143,24 +143,16 @@
      running counter. */
   .now-h {
     white-space: nowrap;
-    block-size: 24px;
-    padding-inline: 10px 8px;
+    block-size: 28px;
+    padding-inline: 8px 6px;
     border-radius: var(--radius-m);
     color: var(--text-dim);
-  }
-  .now-t {
-    font-size: var(--fs-s);
-    font-weight: 600;
-    color: var(--text);
   }
   .now-t,
   .now-run {
     flex-shrink: 0;
   }
   .now-needs {
-    min-inline-size: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
     font-size: var(--fs-xs);
     font-weight: 600;
     color: var(--badge-needs-text);
@@ -174,7 +166,6 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    font-variant-numeric: tabular-nums;
   }
   .now-grow {
     flex: 1;
@@ -212,10 +203,6 @@
   }
   .now-title {
     flex: 1;
-    min-inline-size: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
     font-weight: 500;
   }
   .now-src {

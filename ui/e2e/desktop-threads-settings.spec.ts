@@ -49,7 +49,7 @@ test('Settings › Threads holds the Threads prefs; ⋯ › View shows the same 
   // The same prefs from the Threads toolbar's ⋯ › View.
   await page.goto('/#/threads');
   await page.getByTestId('threads-thread-menu').click();
-  await page.locator('.ctx-menu').getByRole('menuitem', { name: 'View' }).click();
+  await page.locator('.ctx-menu').getByRole('menuitem', { name: 'View', exact: true }).click();
   const view = page.locator('.ctx-submenu');
   await expect(view.getByRole('menuitemcheckbox', { name: 'While working, messages steer' })).toHaveAttribute('aria-checked', 'true');
   await expect(view.getByRole('menuitemcheckbox', { name: 'Tool calls: hide successful' })).toHaveAttribute('aria-checked', 'true');
@@ -62,7 +62,7 @@ test('the sidebar grouping toggle is the sidebar filter’s “Group by project�
   const before = await group.isChecked();
   await group.click();
   await expect(group).toBeChecked({ checked: !before });
-  const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('otto_threads_v1') ?? '{}').groupByProject);
-  expect(stored).toBe(!before);
+  await page.reload();
+  await expect(group).toBeChecked({ checked: !before });
   await group.click();
 });

@@ -35,8 +35,8 @@ test('Daemon page: Machine resources rows, the live status line, and Save', asyn
   );
 
   // Every row, with its default shown.
-  await expect(card.getByRole('checkbox', { name: 'Queue background agents when this Mac is busy' })).toBeChecked();
-  await expect(card.getByRole('checkbox', { name: 'Run background agents at lower priority' })).toBeChecked();
+  await expect(card.getByRole('switch', { name: 'Queue background agents when this Mac is busy' })).toBeChecked();
+  await expect(card.getByRole('switch', { name: 'Run background agents at lower priority' })).toBeChecked();
   const maxLive = card.getByLabel('Background agents running at once');
   await expect(maxLive).toHaveValue('');
   await expect(card).toContainText('Blank = automatic (6 on this Mac); 0 = no limit.');
@@ -113,5 +113,5 @@ test('status bar: low disk turns the chip to a warning with the free space', asy
   await page.goto('/#/agents');
   const chip = page.getByTestId('statusbar-machine');
   await expect(chip).toHaveAttribute('data-tone', 'low-disk', { timeout: 15_000 });
-  await expect(chip).toHaveText('Low disk · 12.0 GB free');
+  await expect(chip).toHaveText('Low disk · 6.0 GB free');
 });

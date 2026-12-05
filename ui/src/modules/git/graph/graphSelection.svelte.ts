@@ -84,15 +84,14 @@ export function createGraphSelection(h: GraphSelectionHost) {
 
   // A commit (or an outside `git commit`) can leave the tree clean while the
   // WIP panel is open — close it so the pane doesn't show a stale empty WIP.
-  $effect(() => {
-    if (wipSelected && h.status.changes.length === 0) wipSelected = false;
-  });
+  const dirty = $derived(h.status.changes.length > 0);
+  $effect(() => { if (!dirty) wipSelected = false; });
 
   // Agent UI control: `git.requestWip` (lib/uiCommands/git.ts) opens this
   // repo's WIP panel; WipPanel then takes the request (file / composer).
   $effect(() => {
     const r = git.wipRequest;
-    if (!r || r.repoId !== h.repoId || h.status.changes.length === 0) return;
+    if (!r || r.repoId !== h.repoId) return;
     untrack(() => {
       if (!wipSelected) openWip();
     });
@@ -129,7 +128,7 @@ export function createGraphSelection(h: GraphSelectionHost) {
     if (init && (init.wipSelected || init.selectedSha)) {
       if (init.wipSelected) {
         landed = true;
-        if (h.status.changes.length > 0) untrack(() => openWip());
+        untrack(() => openWip());
         return;
       }
       if (init.selectedSha) {
@@ -143,11 +142,12 @@ export function createGraphSelection(h: GraphSelectionHost) {
     const dirty = h.status.changes.length > 0;
     if (!dirty && (h.commitsLoading || h.commits.length === 0)) return;
     landed = true;
-    // After a tick: the Detail pane has measured its row by then (compact).
+    // Wait for the pane layout. Only preselect when the graph stays visible
+    // alongside the detail, so a history visit never starts in a phone sheet.
     untrack(() => void tick().then(() => {
-      if (wipSelected || selectedSha) return;
-      if (dirty && (!h.compact || h.phone)) openWip();
-      else if (!h.compact) selectHead();
+      if (wipSelected || selectedSha || h.compact || h.phone) return;
+      if (dirty) openWip();
+      else selectHead();
     }));
   });
 

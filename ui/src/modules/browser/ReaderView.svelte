@@ -23,7 +23,7 @@
   import { toastError } from '../../lib/toastError';
   import { renderNote } from '../../lib/render/markdown';
   import { browser } from '../../lib/stores/browser.svelte';
-  import Icon from '../../lib/components/Icon.svelte';
+  import Notice from '../../lib/components/Notice.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { buildSelector } from './selector';
@@ -38,6 +38,7 @@
     error,
     onretry,
     onopenurl,
+    onfocusmarktoggle,
     onnavigate,
   }: {
     page: BrowserPage | null;
@@ -46,6 +47,7 @@
     onretry?: () => void;
     /** Empty state's next step: focus the address bar (⌘L). */
     onopenurl?: () => void;
+    onfocusmarktoggle?: () => void;
     /** A link in the page was clicked: navigate this tab to its http(s) URL. */
     onnavigate?: (url: string) => void;
   } = $props();
@@ -87,7 +89,6 @@
   let pending: { selector: string; excerpt: string; text: string } | null = $state(null);
   let noteText = $state('');
   let saving = $state(false);
-  let markButton: HTMLButtonElement | undefined = $state();
   let pendingTarget: HTMLElement | null = null;
 
   /** Scroll the rendered page to a marked element by its selector. */
@@ -105,11 +106,14 @@
     }
   }
 
-  function toggleMark(): void {
-    markButton?.focus();
+  export function markState(): boolean | undefined {
+    return articleEl ? markMode : undefined;
+  }
+
+  export function toggleMark(): void {
+    if (!articleEl) return;
     markMode = !markMode;
     pending = null;
-    // Said at the state edge: a status line inserted with its text is silent.
     if (markMode) announce(MARK_HINT);
   }
   const MARK_HINT = 'Choose a passage · ↑↓ to move · Enter to mark · Esc to stop';
@@ -228,7 +232,7 @@
       // composer: an attached agent's AskBar takes it on the new mark
       // (`browser.markTick`), and that nudge must win.
       const at = document.activeElement;
-      if (!at || at === document.body) markButton?.focus();
+      if (!at || at === document.body) onfocusmarktoggle?.();
     } catch (e) {
       toastError('Couldn’t save mark', e);
     } finally {
@@ -275,6 +279,10 @@
   }
 </script>
 
+{#if page?.degraded && !loading && !error && !rendering}
+  <Notice tone="warn" title="Some content may be missing">This page was fetched without running JavaScript.</Notice>
+{/if}
+
 <div class="reader">
   {#if loading || error || rendering}
     <!-- Loading → skeleton; a failed fetch → inline cause + Retry (never a
@@ -291,26 +299,6 @@
       onaction={onopenurl}
     />
   {:else}
-    {#if page.degraded}
-      <div class="degraded">
-        This page was fetched without running JavaScript, so some content may be missing.
-      </div>
-    {/if}
-
-    <div class="toolbar">
-      {#if markMode}<span class="mark-hint">{MARK_HINT}</span>{/if}
-      <button
-        class="btn small"
-        class:mark-on={markMode}
-        bind:this={markButton}
-        onclick={toggleMark}
-        title={markMode ? 'Stop marking' : 'Mark a passage to hand to an agent'}
-      >
-        <Icon name="target" size={12} />
-        {markMode ? 'Stop marking' : 'Mark passage'}
-      </button>
-    </div>
-
     <!-- Delegated handlers: in mark mode each top-level block is a
          role="button" with tabindex (see the effect above) and the article
          routes its clicks and Enter/Space/arrows to it via action. -->
@@ -351,41 +339,15 @@
   {/if}
 </div>
 
-<svelte:window onkeydown={(e) => { if (e.key === 'Escape' && markMode && !pending) { markMode = false; markButton?.focus(); } }} />
+<svelte:window onkeydown={(e) => { if (e.key === 'Escape' && markMode && !pending) { markMode = false; onfocusmarktoggle?.(); } }} />
 
 <style>
   .reader {
     flex: 1;
     min-width: 0;
     overflow-y: auto;
-    padding: 16px 20px 32px;
+    padding: clamp(16px, 3vw, 32px) clamp(14px, 4vw, 40px) 48px;
     position: relative;
-  }
-  .degraded {
-    max-inline-size: var(--read-col);
-    margin: 0 auto 12px;
-    background: var(--warning-soft);
-    color: var(--text);
-    border-radius: var(--radius-s);
-    padding: 8px 12px;
-    font-size: var(--fs-s);
-  }
-  .toolbar {
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 8px;
-    max-inline-size: var(--read-col);
-    margin: 0 auto 8px;
-  }
-  .mark-hint {
-    color: var(--accent-text);
-    font-size: var(--fs-s);
-  }
-  .btn.mark-on {
-    background: var(--accent-soft);
-    color: var(--accent-text);
-    border-color: var(--accent);
   }
   /* The reading surface (patterns.md §10): --fs-l at 1.6 in the 760 px column. */
   .page {
@@ -413,10 +375,12 @@
     border-radius: 2px;
   }
   .page-title {
-    font-size: var(--fs-2xl);
+    font-size: var(--fs-xl);
     font-weight: 600;
     line-height: 1.25;
-    margin: 0 0 16px;
+    margin: 0 0 18px;
+    padding-block-end: 12px;
+    border-block-end: 1px solid var(--separator);
   }
   .mark-composer {
     position: sticky;
@@ -427,7 +391,7 @@
     border: 1px solid var(--accent);
     border-radius: var(--radius-m);
     background: var(--surface);
-    box-shadow: var(--glass-shadow);
+    box-shadow: none;
     display: flex;
     flex-direction: column;
     gap: 6px;

@@ -25,6 +25,7 @@
   import { canOpenPrs } from '../../lib/api/git';
   import { rel } from '../../lib/stores/now.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
+  import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { LANE_W, NODE_R, type LaneRow } from './graph-lanes';
@@ -70,8 +71,8 @@
     onresolveconflicts,
   }: Props = $props();
 
-  /** Phone: the graph is pushed over the Branches list (a ref was picked). */
-  let phoneOpen = $state(false);
+  /** History opens on the graph. On phones, Back reveals the Branches list. */
+  let phoneOpen = $state(true);
   /** The Detail pane is a sheet over the graph right now (DetailPane decides). */
   let detailSheet = $state(false);
   // The sheet belongs to the graph: on a phone, whatever opens it (the
@@ -144,6 +145,20 @@
     initialSelection: cachedUi ? { selectedSha: cachedUi.selectedSha, wipSelected: cachedUi.wipSelected } : undefined,
     onselectionchange: (s) => graphCache.patchUi(repoId, s),
   });
+  function moveGraphSelection(e: KeyboardEvent, sha: string | null): void {
+    const step = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0;
+    if (!step || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+    e.preventDefault();
+    const next = vp.rowIndex(sha) + step;
+    const commit = vp.laneRows[next]?.commit;
+    if (commit) {
+      if (commit.sha !== sel.selectedSha) sel.selectCommit(commit, { quiet: detailSheet });
+      void vp.focusRow(commit.sha, true);
+    } else if (next === -1 && (status.changes.length || sel.wipSelected)) {
+      if (!sel.wipSelected && !detailSheet) sel.selectWip();
+      void vp.focusRow(null, true);
+    }
+  }
 
   // ── Actions and context menus (graph/graphActions, graph/graphMenus) ──────
   const actions = createGraphActions({
@@ -258,11 +273,10 @@
 
 <!-- One commit-row ref chip — shared by the inline (single ref) and collapsed
      (primary ref) renderings so they never drift apart. -->
-{#snippet chipView(chip: Chip, label: string, laneColor: string)}
+{#snippet chipView(chip: Chip, label: string)}
   <RefChip
     {chip}
     {label}
-    lane={laneColor}
     tracking={branchTracking(chip.kind === 'head' || chip.kind === 'local' ? index.localBranchByName.get(chip.label) : undefined, status)}
     title={chip.kind === 'stash'
       ? `Stash · ${label}`
@@ -297,17 +311,13 @@
 
   <div class="graphview" class:touch={!viewport.isDesktop}>
   <GraphSearchBar {repoId} />
-  <div
-    class="graph-panel"
-    bind:this={vp.panelEl}
-    onscroll={vp.onScroll}
-  >
+  <div class="graph-panel" bind:this={vp.panelEl} onscroll={vp.onScroll}>
     {#if data.commitsError && data.commits.length === 0}
       <LoadState what="commits" error={data.commitsError} empty loading={data.commitsLoading} onretry={() => data.retryCommits()} />
     {:else if data.commitsLoading}
-      <div style="padding: 10px"><Skeleton rows={12} height={vp.rowH} /></div>
-    {:else if data.commits.length === 0}
-      <div class="dim" style="padding: 18px; font-size: var(--fs-s)">No commits yet — changes you commit from the WIP row appear here.</div>
+      <Skeleton rows={12} height={vp.rowH} label="commits" />
+    {:else if data.commits.length === 0 && status.changes.length === 0 && !sel.wipSelected}
+      <EmptyState variant="panel" icon="branch" title="No commits yet" body="Working tree changes and commits will appear here." />
     {:else}
       {#if data.refreshError}
         <div class="graph-stale">
@@ -330,9 +340,7 @@
           <span class="gh-graph" class:gh-label-hidden={vp.gutterWidth < 40} style="width: {vp.gutterWidth}px" title="Graph">GRAPH</span>
           <span class="gh-msg">COMMIT MESSAGE</span>
         </div>
-        <!-- WIP row (GitKraken-style): uncommitted changes pinned above the
-             graph; selecting it opens the staging/commit panel on the right. -->
-        {#if status.changes.length > 0}
+        {#if status.changes.length > 0 || sel.wipSelected}
           {@const cx = wipCol * LANE_W + LANE_W / 2}
           {@const rowH = vp.rowH}
           <button
@@ -340,7 +348,8 @@
             style:height="{rowH}px"
             class:graph-row-selected={sel.wipSelected}
             onclick={sel.selectWip}
-            title="Uncommitted changes — click to stage & commit"
+            onkeydown={(e) => moveGraphSelection(e, null)}
+            title="Open working tree changes"
             aria-pressed={sel.wipSelected}
           >
             <div class="branch-cell">
@@ -356,11 +365,11 @@
             </svg>
             <div class="commit-info">
               <div class="ci-top">
-                <span class="ci-subject wip-subject mono">// WIP</span>
+                <span class="ci-subject wip-subject">Working tree</span>
               </div>
               <div class="ci-meta">
                 <span class="dim">
-                  {plural(status.changes.length, 'file')} changed{wipStagedCount > 0 ? ` · ${wipStagedCount} staged` : ''}
+                  {status.changes.length ? `${plural(status.changes.length, 'file')} changed` : 'No uncommitted changes'}{wipStagedCount > 0 ? ` · ${wipStagedCount} staged` : ''}
                 </span>
                 {#if wipConflictCount > 0}
                   <span class="wip-conflicts" title="{plural(wipConflictCount, 'conflicted file')} — open the WIP panel to resolve">
@@ -483,13 +492,12 @@
     data-sha={row.commit.sha}
     title={isHead ? `${row.commit.subject} — you are here (HEAD)` : row.commit.subject}
   >
-    <!-- BRANCH / TAG column: refs for this row, right-aligned so labels
-         line up vertically and butt against the graph node (GitKraken). -->
+    <!-- BRANCH / TAG column: refs align with the rest of the list labels. -->
     <div class="branch-cell">
       {#if shouldCollapseRow(chips)}
         <!-- Keep collapsed refs on a separate keyboard-accessible control. -->
         {@const primary = primaryChip(chips)}
-        <button use:rowMenu class="ref-select" tabindex="-1" title={primary.label} aria-label={`Select ${primary.label}`} onclick={() => sel.selectCommit(row.commit)} oncontextmenu={(e) => commitMenu(e, row.commit)}>{@render chipView(primary, primary.label, row.color)}</button>
+        <button use:rowMenu class="ref-select" tabindex="-1" title={primary.label} aria-label={`Select ${primary.label}`} onclick={() => sel.selectCommit(row.commit)} oncontextmenu={(e) => commitMenu(e, row.commit)}>{@render chipView(primary, primary.label)}</button>
         <button
           class="ref-expander"
           tabindex="0"
@@ -503,7 +511,7 @@
       {:else}
         {#each chips as chip (chip.kind + chip.label)}
           {@const label = chip.kind === 'stash' ? index.stashLabel(row.commit.sha) : chip.label}
-          <button use:rowMenu class="ref-select" tabindex="-1" title={label} aria-label={`Select ${label}`} onclick={() => sel.selectCommit(row.commit)} oncontextmenu={(e) => commitMenu(e, row.commit)}>{@render chipView(chip, label, row.color)}</button>
+          <button use:rowMenu class="ref-select" tabindex="-1" title={label} aria-label={`Select ${label}`} onclick={() => sel.selectCommit(row.commit)} oncontextmenu={(e) => commitMenu(e, row.commit)}>{@render chipView(chip, label)}</button>
         {/each}
       {/if}
       <!-- HEAD marker ("you are here") — rightmost so it stays visible as
@@ -513,7 +521,7 @@
       {/if}
     </div>
 
-    <button use:rowMenu class="graph-select" title={row.commit.subject} aria-label={row.commit.subject} aria-pressed={isSelected} onclick={() => sel.selectCommit(row.commit)} oncontextmenu={(e) => commitMenu(e, row.commit)}>
+    <button use:rowMenu class="graph-select" title={row.commit.subject} aria-label={row.commit.subject} aria-pressed={isSelected} onclick={() => sel.selectCommit(row.commit)} onkeydown={(e) => moveGraphSelection(e, row.commit.sha)} oncontextmenu={(e) => commitMenu(e, row.commit)}>
     <svg class="gutter" width={svgW} height={rowH} style="flex-shrink: 0; width: {svgW}px;">
       <!-- Lane lines (behind the node). Each segment gets an invisible WIDE
            companion stroke carrying the <title>: the real line is 1.5px, far
@@ -573,12 +581,11 @@
         <span class="ci-subject">{row.commit.subject}</span>
       </div>
       <div class="ci-meta">
-        <span class="mono ci-sha">{row.commit.short_sha}</span>
         <span class="dim ci-author">{row.commit.author}</span>
-        <span class="grow"></span>
         <span class="dim ci-date" title={fmtDateTitle(row.commit.date)}>{fmtDate(row.commit.date)}</span>
       </div>
     </div>
+    <span class="mono ci-sha" dir="ltr">{row.commit.short_sha}</span>
     </button>
   </div>
 {/snippet}
@@ -603,6 +610,7 @@
     min-height: 0;
     overflow: auto;
     overscroll-behavior: contain;
+    scroll-padding-block-start: 22px;
   }
   @container graph (max-width: 640px) {
     .graph-panel {
@@ -648,7 +656,7 @@
     flex-shrink: 0;
     padding-inline-end: 12px;
     background: var(--surface);
-    border-bottom: 1px solid var(--border);
+    border-block-end: 1px solid var(--separator);
     font-size: var(--fs-xs);
     font-weight: 600;
     letter-spacing: .06em;
@@ -658,7 +666,7 @@
   .graph-head .gh-branch {
     width: var(--branch-col-w, 168px);
     flex-shrink: 0;
-    text-align: end;
+    text-align: start;
     padding-inline: 6px;
     overflow: hidden;
     white-space: nowrap;
@@ -692,11 +700,12 @@
     cursor: pointer;
   }
   .graph-select { flex: 1; height: 100%; }
+  .graph-select:focus-visible { outline: none; }
   /* min-width 0 down the chain (button → chip): an automatic minimum reads
      the label's full nowrap width as the floor, so a long branch name
      pushed out of the cell's start. The label keeps its own 3ch floor. */
   .ref-select { flex-shrink: 1; min-width: 0; overflow: hidden; }
-  .graph-row:has(.graph-select:focus-visible) {
+  .graph-row:has(.graph-select:focus-visible), .wip-row:focus-visible {
     outline: 2px solid var(--accent-text);
     outline-offset: -2px;
   }
@@ -706,9 +715,10 @@
     align-items: center;
     width: 100%;
     height: 32px; /* overridden inline by ROW_H — keep them equal */
+    padding: 0;
     padding-inline-end: 12px;
     border: none;
-    border-bottom: 1px solid color-mix(in srgb, var(--border) 50%, transparent);
+    border-block-end: 1px solid var(--separator);
     background: transparent;
     cursor: pointer;
     text-align: start;
@@ -719,19 +729,7 @@
   }
   .graph-row-selected,
   .graph-row-selected:hover {
-    /* Clear selected state: accent wash + inset accent bar (inset avoids a
-       layout shift that a left border would cause on the selected row only). */
-    background: var(--accent-soft-strong);
-    box-shadow: inset 2px 0 0 0 var(--accent);
-  }
-  /* Mirror the inline-start accent rail to the right edge under RTL. */
-  :global([dir='rtl']) .graph-row-selected,
-  :global([dir='rtl']) .graph-row-selected:hover {
-    box-shadow: inset -2px 0 0 0 var(--accent);
-  }
-  .graph-row-selected .ci-subject {
-    color: var(--accent-text);
-    font-weight: 600;
+    background: var(--accent-soft);
   }
   /* Jump-to-ref landing flash: GPU-composited opacity overlay (no background repaints). */
   .row-pulse::after { content: ''; position: absolute; inset: 0; pointer-events: none; background: var(--accent-line); opacity: 0; animation: row-pulse 1.2s ease-out 1; }
@@ -762,15 +760,6 @@
     padding: 10px 12px 16px;
     font-size: var(--fs-xs);
   }
-  /* ── WIP row (uncommitted changes, GitKraken-style) ── */
-  .wip-row:not(.graph-row-selected) {
-    background: var(--accent-soft);
-  }
-  .wip-row .wip-subject {
-    color: var(--accent-text);
-    font-weight: 600;
-    font-style: italic;
-  }
   .wip-chip {
     display: inline-flex;
     align-items: center;
@@ -778,10 +767,9 @@
     font-size: var(--fs-xs);
     font-weight: 600;
     padding: 1px 6px;
-    border-radius: var(--radius-s);
-    border: 1px dashed var(--accent-line-strong);
-    color: var(--accent-text);
-    background: var(--accent-soft);
+    border-radius: 999px;
+    color: var(--text-dim);
+    background: var(--surface-2);
   }
   /* Conflicted-files chip on the WIP row — conflicts must be visible from the
      graph itself, not only after opening the WIP panel. */
@@ -798,17 +786,7 @@
     background: var(--warning-soft);
   }
 
-  /* The HEAD commit ("you are here") — a leading accent rail + faint wash so the
-     checked-out tip is obvious at a glance, even when not selected. */
-  .graph-row-head:not(.graph-row-selected) {
-    background: var(--accent-soft);
-    box-shadow: inset 2px 0 0 0 var(--accent);
-  }
-  :global([dir='rtl']) .graph-row-head:not(.graph-row-selected) {
-    box-shadow: inset -2px 0 0 0 var(--accent);
-  }
-  /* "HEAD" badge on the checked-out commit row — a filled accent pill next to the
-     branch chip so the HEAD commit is unmistakable. */
+  /* HEAD is identified by its pill and the checked-out ref. */
   .head-badge {
     flex-shrink: 0;
     font-size: var(--fs-xs);
@@ -816,12 +794,9 @@
     letter-spacing: 0.06em;
     line-height: 1;
     padding: 2px 6px;
-    border-radius: var(--radius-s);
-    /* Quiet marker: the checked-out branch chip beside it already carries the
-       one solid accent fill in the row. */
-    background: var(--accent-soft);
+    border-radius: 999px;
+    background: var(--surface-2);
     color: var(--accent-text);
-    box-shadow: inset 0 0 0 1px var(--accent-line);
     white-space: nowrap;
   }
   .gutter {
@@ -847,7 +822,8 @@
   }
   .ci-subject {
     font-size: var(--fs-s);
-    font-weight: 500;
+    font-weight: 600;
+    color: var(--text);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -859,9 +835,13 @@
     align-items: center;
     gap: 8px;
     font-size: var(--fs-xs);
+    font-variant-numeric: tabular-nums;
   }
   .ci-sha {
-    color: var(--accent-text);
+    flex: none;
+    text-align: end;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-dim);
     font-size: var(--fs-xs);
   }
   .ci-author {
@@ -875,26 +855,17 @@
     white-space: nowrap;
   }
 
-  /* ── BRANCH / TAG column ──────────────────────────────────────────────────
-     A fixed-width, right-aligned cell at the start of every row. Equal width
-     across rows → labels line up vertically; right-alignment butts them against
-     the graph node (GitKraken layout). Overflowing chips clip on the left so the
-     chip nearest the graph stays visible. */
+  /* Fixed ref width keeps the SVG lanes aligned as labels truncate. */
   .branch-cell {
     width: var(--branch-col-w, 168px);
     flex-shrink: 0;
     display: flex;
     align-items: center;
-    justify-content: flex-end;
     gap: 4px;
     overflow: hidden;
     padding-inline: 6px;
   }
-  /* In the fixed-width column a chip SHRINKS to fit and ellipsizes its own
-     label at the end. Left rigid (flex-shrink:0, max-width 160px) a long chip
-     overflowed a 156px (or 76px with the detail open) cell and, being
-     end-aligned, got clipped at its START — "gin/CS3-15178-goo…" lost both
-     ends. The HEAD badge and the +N expander stay rigid. */
+  /* The HEAD badge and +N expander stay rigid while ref names truncate. */
   .branch-cell :global(.ref-chip) { flex-shrink: 1; min-width: 0; }
 
   /* ── Multi-ref collapse: the "▾ +N" expander + its grouped popover ──────────── */
@@ -910,7 +881,7 @@
     border-radius: var(--radius-s);
     background: var(--surface-2);
     color: var(--text-dim);
-    border: 1px solid var(--border);
+    border: 1px solid transparent;
     cursor: pointer;
     white-space: nowrap;
     user-select: none;
@@ -943,9 +914,6 @@
   }
 
   /* Shared utilities */
-  .grow {
-    flex: 1;
-  }
   .dim {
     color: var(--text-dim);
   }

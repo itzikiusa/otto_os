@@ -4,7 +4,7 @@
 // behind the typed prod confirm.
 
 import { confirmProd, isProdEnv } from '../../lib/confirmProd';
-import { ctxMenu } from '../../lib/contextmenu.svelte';
+import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
 import type { K8sCluster } from '../../lib/api/types';
 import { clusterLabel } from './k8s-util';
 
@@ -19,7 +19,12 @@ export interface K9sMode {
  *  the cluster name. */
 export function chooseK9sMode(e: MouseEvent, cluster: K8sCluster, open: (mode: K9sMode) => void): void {
   if (!isProdEnv(cluster.environment)) return open({});
-  ctxMenu.show(e, [
+  ctxMenu.show(e, k9sModeItems(cluster, open));
+}
+
+export function k9sModeItems(cluster: K8sCluster, open: (mode: K9sMode) => void): MenuItem[] {
+  if (!isProdEnv(cluster.environment)) return [{ label: 'Open k9s', icon: 'terminal', action: () => open({}) }];
+  return [
     { label: 'Open k9s (read-only)', icon: 'terminal', action: () => open({}) },
     {
       label: 'Open k9s with write access…',
@@ -27,7 +32,7 @@ export function chooseK9sMode(e: MouseEvent, cluster: K8sCluster, open: (mode: K
       danger: true,
       action: () => void confirmK9sWrite(cluster).then((ok) => ok && open({ write: true, confirm_name: cluster.name })),
     },
-  ]);
+  ];
 }
 
 /** The typed prod confirm for k9s write mode. */

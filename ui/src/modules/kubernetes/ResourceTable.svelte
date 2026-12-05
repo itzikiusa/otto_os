@@ -12,7 +12,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import type { K8sResourceKind, K8sRow } from '../../lib/api/types';
-  import { columnsFor, gridTemplate, type Column } from './columns';
+  import { columnsFor, gridTemplate, minimumGridWidth, type Column } from './columns';
   import { healthTone, kindDef, kubectlErrorSummary, rowAge } from './k8s-util';
 
   interface Props {
@@ -42,6 +42,7 @@
   let { kind, rows, total, hasMetrics, allNamespaces, loading, error, selected, onselect, onopen, onmenu, onretry, filter = '', onclearfilter, scrollKey = '', initialScroll, onscrolled }: Props = $props();
 
   let bodyEl = $state<HTMLDivElement | null>(null);
+  let tableEl = $state<HTMLDivElement | null>(null);
   let restoredFor: string | null = null;
   $effect(() => {
     const key = scrollKey;
@@ -67,6 +68,7 @@
   const ROW_H = 30;
   const cols = $derived(columnsFor(kind, rows, hasMetrics, allNamespaces));
   const template = $derived(gridTemplate(cols));
+  const minimumWidth = $derived(minimumGridWidth(cols, 10, 12));
   const isSel = (r: K8sRow): boolean => !!selected && selected.name === r.name && selected.ns === r.namespace;
 
   // Per-kind client-side column sort (default: API order; click toggles asc/desc/clear).
@@ -77,6 +79,7 @@
     untrack(() => {
       sortKey = null;
       sortDir = 'asc';
+      if (tableEl) tableEl.scrollLeft = 0;
     });
   });
   function toggleSort(c: Column): void {
@@ -192,7 +195,7 @@
   $effect(() => { if (staleError) announce(`Couldn’t refresh — showing the last good load. ${staleError}`, { assertive: true }); });
 </script>
 
-<div class="rt" data-testid="k8s-resource-table">
+<div class="rt" bind:this={tableEl} style:--grid-min={minimumWidth} data-testid="k8s-resource-table">
   <div class="rt-head" style="grid-template-columns:{template}">
     {#each cols as c (c.key)}
       <button
@@ -254,7 +257,7 @@
           >
             {#each cols as c (c.key)}
               {@const v = c.value(r)}
-              <div class="rt-cell" class:num={c.num} class:mono={c.mono} title={v}>
+              <div class="rt-cell" class:resource-name={c.key === 'name'} class:num={c.num} class:mono={c.mono} title={v}>
                 {#if c.status}
                   {@const tone = healthTone(r.health, r.status)}
                   <Badge {tone} dot live={tone === 'info'}><span class="st-txt">{v}</span></Badge>
@@ -284,7 +287,9 @@
     flex-direction: column;
     min-height: 0;
     height: 100%;
-    overflow: hidden;
+    overflow-x: auto;
+    overflow-y: hidden;
+    font-size: var(--fs-m);
   }
   .rt-head,
   .rt-row {
@@ -306,17 +311,20 @@
     z-index: 1;
     height: 28px;
     background: var(--surface);
-    border-bottom: 1px solid var(--border);
-    font-size: var(--fs-xs);
+    border-block-end: 1px solid var(--separator);
+    min-inline-size: var(--grid-min);
+    flex-shrink: 0;
     font-weight: 600;
     letter-spacing: .06em;
     text-transform: uppercase;
     color: var(--text-dim);
     overflow: hidden;
+    scrollbar-gutter: stable;
   }
   .rt-body {
     flex: 1;
     min-height: 0;
+    min-inline-size: var(--grid-min);
     overflow: hidden;
     display: flex;
     flex-direction: column;
@@ -325,10 +333,11 @@
     flex: 1;
     min-height: 0;
     height: 100%;
+    scrollbar-gutter: stable;
   }
   .rt-row {
     font-size: var(--fs-m);
-    border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
+    border-block-end: 1px solid var(--separator);
     cursor: default;
     outline: none;
     width: 100%;
@@ -350,6 +359,8 @@
     white-space: nowrap;
     min-width: 0;
   }
+  .resource-name { color: var(--text); font-weight: 600; }
+  .selected .resource-name { color: var(--accent-text); }
   .rt-sort {
     display: inline-flex;
     align-items: center;
@@ -359,6 +370,7 @@
     padding: 0;
     margin: 0;
     font: inherit;
+    font-size: var(--fs-xs);
     color: inherit;
     letter-spacing: inherit;
     text-transform: inherit;
@@ -383,6 +395,7 @@
   }
   .num {
     text-align: end;
+    font-variant-numeric: tabular-nums;
   }
   .mono {
     font-family: var(--font-mono);
@@ -392,6 +405,8 @@
      (the cell's title carries the full text). */
   .rt-cell :global(.badge) {
     max-width: 100%;
+    border-color: transparent;
+    font-weight: 600;
   }
   /* Ellipsis only applies to a block-level text box, not to a bare text node
      inside an inline-flex pill (long statuses were cut mid-character). */
@@ -402,6 +417,8 @@
     white-space: nowrap;
   }
   .rt-state {
+    position: sticky;
+    inset-inline-start: 0;
     padding: 12px;
     overflow: auto;
   }

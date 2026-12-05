@@ -11,6 +11,7 @@
   import SectionIntro from './SectionIntro.svelte';
   import WorkspaceScope from './WorkspaceScope.svelte';
   import SettingToggle from './SettingToggle.svelte';
+  import SettingsGroup from './SettingsGroup.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   // Self-Improvement settings page: per-workspace scheduled self-reflection.
   // Periodically reviews recent sessions and improves the workspace's memory
@@ -37,6 +38,7 @@
   import ApprovalActions from '../../lib/components/ApprovalActions.svelte';
   import AgentByline from '../../lib/components/AgentByline.svelte';
   import StatusBadge from '../../lib/components/StatusBadge.svelte';
+  import Badge from '../../lib/components/Badge.svelte';
   import { runStatus, sentenceCase } from '../../lib/status';
   import { rel } from '../../lib/stores/now.svelte';
 
@@ -407,7 +409,7 @@
   </PageHeader>
   <PageBody width="readable">
   <WorkspaceScope />
-  <SectionIntro>Otto periodically reviews this workspace’s recent agent sessions and improves its memory and handling skills. <strong>Safe edits apply automatically; risky ones wait for your approval below.</strong></SectionIntro>
+  <SectionIntro>Otto reviews recent sessions to improve this workspace’s memory and skills.</SectionIntro>
 
   {#if !wsId}
     <!-- No workspace selected -->
@@ -450,15 +452,15 @@
     {/if}
     <!-- Pending approvals — first, since they need you. -->
     {#if pending.length > 0}
-      <h2 class="section-title">Pending approvals <span class="chip warn">{pending.length}</span></h2>
-      <div class="edit-list">
+      <SettingsGroup title="Pending approvals">
+        {#snippet actions()}<Badge tone="warn" label={String(pending.length)} />{/snippet}
         {#each pending as e (e.id)}
-          <div class="edit-card card">
+          <div class="result-row">
             <div class="edit-head">
               <span class="edit-ref mono" title={e.target_ref}>{e.target_ref}</span>
-              <span class="chip">{sentenceCase(e.target)}</span>
-              <span class="chip">{sentenceCase(e.kind)}</span>
-              <span class="chip" class:structural={e.risk === 'structural'}>{sentenceCase(e.risk)} risk</span>
+              <Badge label={sentenceCase(e.target)} />
+              <Badge label={sentenceCase(e.kind)} />
+              <Badge tone={e.risk === 'structural' ? 'bad' : 'neutral'} label={`${sentenceCase(e.risk)} risk`} />
             </div>
             <div class="edit-by"><AgentByline name="Otto" at={e.created_at} /></div>
             {#if e.rationale}
@@ -485,15 +487,14 @@
             />
           </div>
         {/each}
-      </div>
+      </SettingsGroup>
     {/if}
 
     {#if !savedEnabled}
       <EmptyState variant="page" icon="sparkle" headingLevel={2} title="Self-improvement is off" actionLabel={saving ? 'Turning on…' : 'Turn on'} actionIcon="play" onaction={() => void turnOn()}
         body="Otto isn’t reviewing this workspace’s sessions. Turn it on to improve memory and skills from recent sessions; tune the schedule afterwards." />
     {:else}
-    <h2 class="section-title">Schedule</h2>
-    <div class="card form tfirst">
+    <SettingsGroup title="Schedule">
       <SettingToggle
         label="Review recent sessions on a schedule"
         checked={cfg.enabled}
@@ -502,7 +503,7 @@
       >
         {#if cfg.enabled && cfg.next_run_at}<span title={fmtDate(cfg.next_run_at)}>Next run {rel(cfg.next_run_at)}.</span>{:else if cfg.enabled}Runs after you save.{:else}Off — Run now still works on demand.{/if}
       </SettingToggle>
-      <div class="grid2 indent">
+      <div class="grid2">
         <div class="field">
           <label for="si-cadence">Run every (minutes)</label>
           <input
@@ -521,10 +522,9 @@
           <span class="hint">Also used by Run now.</span>
         </div>
       </div>
-    </div>
+    </SettingsGroup>
 
-    <h2 class="section-title">What may change</h2>
-    <div class="card form">
+    <SettingsGroup title="What may change">
       <div class="field">
         <label for="si-autonomy">Autonomy</label>
         <select id="si-autonomy" class="input" bind:value={cfg.autonomy}>
@@ -548,10 +548,9 @@
           list always queue for approval. Memory edits follow the autonomy policy directly.
         </span>
       </div>
-    </div>
+    </SettingsGroup>
 
-    <h2 class="section-title">Agents</h2>
-    <div class="card form">
+    <SettingsGroup title="Agents">
       <div class="field">
         <span class="field-label" id="si-providers-lbl">Providers</span>
         <div class="provider-grid" role="group" aria-labelledby="si-providers-lbl">
@@ -559,8 +558,7 @@
             {@const on = cfg.providers.includes(p)}
             <button
               type="button"
-              class="provider-chip pill-toggle"
-              class:on
+              class="provider-chip chip"
               aria-pressed={on}
               disabled={on && cfg.providers.length === 1}
               title={on && cfg.providers.length === 1 ? 'At least one provider is required' : undefined}
@@ -583,30 +581,27 @@
         testid="si-live-evolve"
         onchange={(v) => { if (cfg) cfg.live_evolve = v; }}
       />
-    </div>
+    </SettingsGroup>
 
-    <!-- Recent runs -->
-    <h2 class="section-title">Recent runs</h2>
-    {#if runs.length === 0}
-      <p class="card-info dim">No runs yet. Turn on the schedule and save, or use Run now.</p>
-    {:else}
-      <div class="run-list">
+    <SettingsGroup title="Recent runs">
+      {#if runs.length === 0}
+        <EmptyState icon="clock" variant="panel" title="No runs yet" body="Turn on the schedule and save, or use Run now." />
+      {:else}
         {#each runs as r (r.id)}
-          <div class="run-card card">
+          <div class="result-row">
             <div class="run-head">
               <StatusBadge status={runStatus(r.status)} />
               <span class="run-meta dim">
                 {sentenceCase(r.trigger)} · {plural(r.sessions_reviewed, 'session')} · {r.applied} applied · {r.pending} pending
               </span>
-              <span class="grow"></span>
               <span class="run-time dim" title={fmtDate(r.started_at)}>{rel(r.started_at)}</span>
             </div>
             {#if r.summary}<div class="run-summary dim">{r.summary}</div>{/if}
             {#if r.error}<div class="run-error">{r.error}</div>{/if}
           </div>
         {/each}
-      </div>
-    {/if}
+      {/if}
+    </SettingsGroup>
     {/if}
   {/if}
   </PageBody>
@@ -631,24 +626,7 @@
     height: 100%;
     min-height: 0;
   }
-  /* The same card as the other Settings pages. */
-  .form {
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-    padding: 14px 16px;
-    max-width: var(--settings-col);
-  }
-  /* Opens on a SettingToggle, which brings its own 8px. */
-  .form.tfirst {
-    padding-top: 6px;
-    gap: 8px;
-  }
-  /* Sub-controls line up with the toggle's label text (15px box + 10px gap). */
-  .indent {
-    margin-inline-start: 24px;
-  }
-  .form .field {
+  .field {
     margin: 0;
   }
   .grid2 {
@@ -673,29 +651,11 @@
     font-size: var(--fs-xs);
     color: var(--text-dim);
   }
-  .section-title {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-  .structural {
-    color: var(--danger);
-    border-color: color-mix(in srgb, var(--danger) 35%, transparent);
-  }
-  .edit-list,
-  .run-list {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    max-width: var(--settings-col);
-  }
-  .edit-card,
-  .run-card {
+  .result-row {
     display: flex;
     flex-direction: column;
     gap: 8px;
-    padding: 12px 16px;
-    min-width: 0;
+    min-inline-size: 0;
   }
   .edit-head {
     display: flex;
@@ -720,27 +680,25 @@
     font-size: var(--fs-s);
     cursor: pointer;
     color: var(--accent-text);
-    width: fit-content;
-    margin-bottom: 6px;
+    inline-size: fit-content;
+    margin-block-end: 6px;
   }
   .run-head {
     display: flex;
     align-items: center;
     gap: 8px;
-    min-width: 0;
+    min-inline-size: 0;
+    flex-wrap: wrap;
   }
   .run-meta {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    min-inline-size: 0;
   }
   .run-meta,
   .run-time {
     font-size: var(--fs-s);
   }
   .run-time {
-    flex-shrink: 0;
+    margin-inline-start: auto;
   }
   .run-summary {
     font-size: var(--fs-s);
@@ -748,10 +706,6 @@
   .run-error {
     font-size: var(--fs-s);
     color: var(--danger);
-  }
-  .card-info {
-    margin: 0;
-    font-size: var(--fs-s);
   }
   .dim {
     color: var(--text-dim);

@@ -1,7 +1,7 @@
 <script lang="ts">
   // The API module page (workbench archetype).
   //
-  //   PageHeader: API · [Environment: Staging ▾] [Import…] [Sync with Git…] [New request]
+  //   PageHeader: API · [Environment: Staging ▾] [Quick look] [Import…] [Sync with Git…] [New request]
   //   ┌ left pane ─────────────────┬ main ─────────────────────────────────────┐
   //   │ Collections|Automations|History │ tabs: requests + Environments/automation │
   //   │ (things you pick)          │ request editor ↕ response                 │
@@ -12,10 +12,13 @@
   // workspace shows an onboarding empty state instead of an empty editor.
   import { paneResizer, RESIZE_TITLE, RESIZE_TITLE_VERTICAL } from '../../lib/paneResizer';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
+  import { pageNav } from '../../lib/components/side/pageNav.svelte';
   import Tabs from '../../lib/components/Tabs.svelte';
   import { untrack, tick } from 'svelte';
   import { scrollBehavior } from '../../lib/motion';
   import Icon from '../../lib/components/Icon.svelte';
+  import CustomizeViewButton, { customizeViewItems, type ViewCustomization } from '../../lib/components/CustomizeViewButton.svelte';
+  import { pagePrefs } from '../../lib/stores/pagePrefs.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -61,20 +64,42 @@
       return 'collections';
     }
   }
-  let side = $state<Side>(readSide());
+  const customization = {
+    pageId: 'api',
+    actions: [
+      { id: 'quick-look', label: 'Quick look' }, { id: 'environments', label: 'Environments' },
+      { id: 'automation', label: 'Automations' }, { id: 'import', label: 'Import' },
+    ],
+    defaultActions: ['quick-look', 'import'],
+    views: [
+      { id: 'requests', label: 'Requests' }, { id: 'environments', label: 'Environments' },
+      { id: 'automation', label: 'Automations' },
+    ],
+    fallbackView: 'requests',
+  } satisfies ViewCustomization;
+  const pinned = $derived(pagePrefs.pinnedActions(customization.pageId, customization.defaultActions));
+  type View = ApiPageView;
+  function arrivalView(fallback: View): View {
+    if (router.parts[0] === 'api' && router.parts[1]) return { kind: 'request' };
+    switch (pagePrefs.defaultView(customization.pageId, '')) {
+      case 'requests': return { kind: 'request' };
+      case 'environments': return { kind: 'environments', envId: null };
+      case 'automation': return { kind: 'automations' };
+      default: return fallback;
+    }
+  }
+  let view = $state<View>(untrack(() => arrivalView(apiPageState.view)));
+  let side = $state<Side>(untrack(() => view.kind === 'automations' || view.kind === 'automation' ? 'automations' : readSide()));
   function setSide(s: Side): void {
     side = s;
     try { localStorage.setItem(SIDE_KEY, s); } catch { /* per-device convenience only */ }
   }
-  // What the main area shows (persisted across module switches via apiPageState).
-  type View = ApiPageView;
-  let view = $state<View>(untrack(() => apiPageState.view));
   $effect(() => {
     apiPageState.view = view;
   });
   // Phone: the list is the page until something is opened (pushed, "‹ Collections").
   // A `#/api/<id>` link opens on the request.
-  let phoneOpen = $state(untrack(() => router.parts[0] === 'api' && !!router.parts[1]));
+  let phoneOpen = $state(untrack(() => (router.parts[0] === 'api' && !!router.parts[1]) || view.kind === 'environments'));
   // Beside the list (desktop / tablet) the request IS open: a window narrowed to a
   // phone keeps it on screen, draft and focus included, with "‹ Collections".
   $effect(() => {
@@ -138,6 +163,11 @@
   async function openEnvironments(envId: Id | null = null): Promise<void> {
     await changeView({ kind: 'environments', envId });
   }
+  async function showAutomations(): Promise<void> {
+    if (!(await changeView({ kind: 'automations' }))) return;
+    setSide('automations');
+    phoneOpen = !viewport.navDrawer;
+  }
   async function openAutomation(id: Id): Promise<void> {
     await changeView({ kind: 'automation', id });
   }
@@ -151,16 +181,27 @@
     const wid = ws.currentId;
     if (wid) {
       untrack(() => {
-        if (apiPageState.syncWorkspace(wid)) view = { kind: 'request' };
+        if (apiPageState.syncWorkspace(wid)) {
+          view = arrivalView({ kind: 'request' });
+          if (view.kind === 'automations') side = 'automations';
+          phoneOpen = !viewport.navDrawer || view.kind === 'environments' || !!router.parts[1];
+        }
         void apiClient.loadAll();
       });
     }
   });
   $effect(() => {
     const wid = ws.currentId;
-    const needsAutomations = side === 'automations' || view.kind === 'automation';
+    const needsAutomations = side === 'automations' || view.kind === 'automation' || view.kind === 'automations';
     if (wid && needsAutomations) {
       untrack(() => void apiClient.loadAutomations());
+    }
+  });
+
+  $effect(() => {
+    const first = apiClient.automations[0];
+    if (view.kind === 'automations' && side === 'automations' && first && !viewport.navDrawer && !routePending) {
+      untrack(() => void openAutomation(first.id));
     }
   });
 
@@ -251,7 +292,7 @@
   // edited tab) opens on "Create your first request", not an empty editor.
   let started = $state(false);
   const onboarding = $derived(
-    !started &&
+    !started && view.kind === 'request' && side !== 'automations' &&
       !apiClient.listsPending &&
       !apiClient.loadError &&
       apiClient.collections.length === 0 &&
@@ -297,8 +338,11 @@
   type SplitDir = 'vertical' | 'horizontal';
   const SPLIT_DIR_KEY = 'otto_api_split_dir';
   const SPLIT_PCT_KEY = 'otto_api_split_pct';
-  function readSplitDir(): SplitDir {
-    try { return localStorage.getItem(SPLIT_DIR_KEY) === 'horizontal' ? 'horizontal' : 'vertical'; } catch { return 'vertical'; }
+  function readSplitDir(): SplitDir | null {
+    try {
+      const saved = localStorage.getItem(SPLIT_DIR_KEY);
+      return saved === 'vertical' || saved === 'horizontal' ? saved : null;
+    } catch { return null; }
   }
   function readSplitPct(): number {
     try {
@@ -306,11 +350,11 @@
       return Number.isFinite(v) && v >= 25 && v <= 75 ? v : 50;
     } catch { return 50; }
   }
-  let splitDir = $state<SplitDir>(readSplitDir());
+  let splitDir = $state<SplitDir | null>(readSplitDir());
   let splitPct = $state<number>(readSplitPct());
-  const horizontalSplit = $derived(!viewport.isPhone && splitDir === 'horizontal');
+  const horizontalSplit = $derived(!viewport.isPhone && (splitDir ? splitDir === 'horizontal' : viewport.isDesktop));
   function toggleSplitDir(): void {
-    splitDir = splitDir === 'horizontal' ? 'vertical' : 'horizontal';
+    splitDir = horizontalSplit ? 'vertical' : 'horizontal';
     try { localStorage.setItem(SPLIT_DIR_KEY, splitDir); } catch { /* per-device convenience only */ }
   }
   function setSplitPct(pct: number, persist = true): void {
@@ -426,13 +470,22 @@
   }
 
   const sideLabel = $derived(SIDES.find((s) => s.id === side)?.label ?? 'Collections');
-  // A phone's list page has no room for the page's buttons: its ⋯ carries them.
-  function phoneMore(): MenuItem[] {
+  const onPhoneList = $derived(viewport.navDrawer && !!pageNav.listPage);
+  const quickActions = [
+    { id: 'quick-look', label: 'Quick look: environment and session variables', icon: 'eye', action: () => (envQuickLookOpen = true) },
+    { id: 'environments', label: 'Manage environments…', icon: 'globe', action: () => void openEnvironments() },
+    { id: 'automation', label: 'Automations', icon: 'zap', action: () => void showAutomations() },
+    { id: 'import', label: 'Import…', icon: 'download', action: () => (importOpen = true) },
+  ] as const;
+  const showMore = $derived(onPhoneList || quickActions.some(({ id }) => !pinned.includes(id)));
+  function moreItems(): MenuItem[] {
     return [
-      { label: 'New request', icon: 'plus', hint: '⌘T', action: () => void newRequest() },
-      { label: 'Manage environments…', icon: 'globe', action: () => void openEnvironments() },
-      { label: 'Import…', icon: 'download', action: () => (importOpen = true) },
-      { label: 'Sync with Git…', icon: 'branch', disabled: ws.myRole === 'viewer', action: () => (gitOpen = true) },
+      ...quickActions.filter(({ id }) => onPhoneList || !pinned.includes(id)),
+      ...(onPhoneList ? [
+        { label: 'Sync with Git…', icon: 'branch', disabled: ws.myRole === 'viewer', action: () => (gitOpen = true) },
+        { label: 'New request', icon: 'plus', hint: '⌘T', action: () => void newRequest() },
+        { label: 'Customize view', icon: 'sliders', action: () => ctxMenu.showAt(null, customizeViewItems(customization), { align: 'end' }) },
+      ] satisfies MenuItem[] : []),
     ];
   }
 </script>
@@ -443,24 +496,27 @@
   <Tabs size="s" label="Show" tabs={SIDES} value={side} onchange={setSide} />
 {/snippet}
 
+{#snippet prodBadge()}<EnvBadge env="prod" />{/snippet}
+
 <div class="api-root">
-  <PageHeader title="API" subtitle="Requests run from Otto’s daemon, not the browser" more={viewport.navDrawer && !phoneOpen && !onboarding ? phoneMore : undefined}>
+  <PageHeader title="API" badge={activeEnvProd ? prodBadge : undefined} more={showMore ? moreItems : undefined}>
     {#snippet actions()}
-      <button class="btn small env-btn" class:prod-env={activeEnvProd} data-keep onclick={envMenu} aria-haspopup="menu"
+      <button class="btn small env-btn" data-keep onclick={envMenu} aria-haspopup="menu"
         aria-label="Environment: {activeEnvName ?? 'none'}{activeEnvProd ? ' (production)' : ''}" title="Environment: where {'{{variables}}'} get their values">
         <Icon name="globe" size={12} />
         {#if !viewport.isPhone}<span class="env-k">Environment</span>{/if}
         <span class="env-v" class:none={!activeEnvName}>{activeEnvName ?? 'None'}</span>
-        {#if activeEnvProd}<EnvBadge env="prod" />{/if}
         <Icon name="chevronDown" size={12} />
       </button>
-      <button class="btn small icon-only" data-keep onclick={() => (envQuickLookOpen = true)} aria-label="Quick look: environment and session variables" title="Quick look: environment & session variables">
-        <Icon name="eye" size={13} />
-      </button>
-      <button class="btn small" data-icon="download" data-overflow="0" onclick={() => (importOpen = true)}><Icon name="download" size={12} />Import…</button>
+      {#each quickActions.filter(({ id }) => pinned.includes(id)) as tool (tool.id)}
+        <button class="icon-btn" data-icon={tool.icon} onclick={tool.action} aria-label={tool.label} title={tool.label}>
+          <Icon name={tool.icon} size={14} />
+        </button>
+      {/each}
       <button class="btn small" data-icon="branch" data-overflow="-1" onclick={() => (gitOpen = true)} disabled={ws.myRole === 'viewer'} title={ws.myRole === 'viewer' ? 'Viewers can’t sync API collections with Git' : undefined}><Icon name="branch" size={12} />Sync with Git…</button>
+      <CustomizeViewButton {...customization} />
       {#if !onboarding}
-        <button class="btn small" onclick={newRequest} title="New request (⌘T)" aria-label="New request"><Icon name="plus" size={12} />{#if !viewport.isPhone}New request{/if}</button>
+        <button class="btn small ghost" onclick={newRequest} title="New request (⌘T)" aria-label="New request"><Icon name="plus" size={12} />{#if !viewport.isPhone}New request{/if}</button>
       {/if}
     {/snippet}
   </PageHeader>
@@ -499,7 +555,7 @@
               <HistoryList views={sideViews} onopen={showRequest} />
             {/if}
           {/snippet}
-          <div class="api-main" class:danger-rail={activeEnvProd}>
+          <div class="api-main">
             <ApiTabBar
               viewKind={view.kind}
               {automationName}
@@ -519,6 +575,8 @@
               {#key view.id}
                 <AutomationEditor bind:this={automationEditor} automationId={view.id} ondeleted={showRequest} />
               {/key}
+            {:else if view.kind === 'automations'}
+              <EmptyState icon="zap" title={apiClient.automationsLoading ? 'Loading automations…' : 'Automations'} body="Choose or create an automation in the list." />
             {:else}
               <div class="work-split" class:side-by-side={horizontalSplit} bind:this={splitEl}>
                 <div
@@ -541,7 +599,7 @@
                 {:else if !viewport.isPhone}
                   <!-- paneResizer makes it the focusable window splitter and wires the drag + double-click reset. -->
                   <div
-                    class="resizer row"
+                    class="resizer r-row"
                     role="separator"
                     aria-label="Resize the request and response panes"
                     title={RESIZE_TITLE_VERTICAL}
@@ -579,6 +637,8 @@
     min-height: 0;
     overflow: hidden;
   }
+  .api-root :global(.api-main .otab.on) { color: var(--accent-text); background: var(--accent-soft); border-block-end-color: transparent; border-radius: var(--radius-s); }
+  .api-root :global(.pill-toggle.on) { color: var(--accent-text); background: var(--accent-soft); border-color: transparent; }
   .env-btn {
     gap: 6px;
     max-width: 260px;
@@ -631,9 +691,6 @@
     flex-direction: column;
     min-height: 0;
   }
-  .api-main.danger-rail {
-    border-inline-start: 2px solid var(--danger);
-  }
   .work-split {
     flex: 1;
     display: flex;
@@ -663,6 +720,7 @@
     padding: 10px 16px 14px;
     display: flex;
     flex-direction: column;
+    background: var(--surface);
   }
   .resizer {
     padding: 0;
@@ -670,12 +728,11 @@
     background: transparent;
     flex-shrink: 0;
   }
-  .resizer.row {
+  .resizer.r-row {
     height: 6px;
-    margin-top: -2px;
-    margin-bottom: -2px;
+    margin-block: -2px;
     cursor: row-resize;
-    border-top: 1px solid var(--border);
+    border-block-start: 1px solid var(--separator);
     background-clip: content-box;
     position: relative;
     z-index: 2;
@@ -684,14 +741,14 @@
     width: 6px;
     margin-inline: -2px;
     cursor: col-resize;
-    border-inline-start: 1px solid var(--border);
+    border-inline-start: 1px solid var(--separator);
     background-clip: content-box;
     position: relative;
     z-index: 2;
   }
   .resizer:hover,
   .resizer:focus-visible {
-    background: var(--accent-line);
+    background: var(--sel-fill);
   }
 
   @media (max-width: 640px) {

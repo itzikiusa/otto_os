@@ -1,0 +1,780 @@
+<script lang="ts">
+  import { latestOnly } from '../../lib/latest';
+  import { onDestroy, tick, untrack } from 'svelte';
+  import PathField from '../../lib/components/PathField.svelte';
+  import Icon from '../../lib/components/Icon.svelte';
+  import LoadState from '../../lib/components/LoadState.svelte';
+  import Switch from '../../lib/components/Switch.svelte';
+  import { confirmer } from '../../lib/confirm.svelte';
+  import { confirmOutward, destWho } from '../../lib/confirmOutward';
+  import { runAtLocal } from '../../lib/cadence';
+  import { ws } from '../../lib/stores/workspace.svelte';
+  import { scheduledTasks } from '../../lib/stores/scheduledTasks.svelte';
+  import { api } from '../../lib/api/client';
+  import { scheduledTasksApi, type ScheduledTaskInput } from '../../lib/api/scheduledTasks';
+  import { router } from '../../lib/router.svelte';
+  import { toasts } from '../../lib/toast.svelte';
+  import { announce, announceShown } from '../../lib/announce.svelte';
+  import type { EmailSenderResp, Integration, ScheduledTask, Workflow } from '../../lib/api/types';
+  import { allProviders, defaultAgentProvider } from '../../lib/providers';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
+  import { loadErrorText } from '../../lib/loadError';
+  import { harnessLabel } from '../../lib/providerRegistry';
+  import { previewSpeech } from './firePreview';
+  import TaskCadenceFields from './TaskCadenceFields.svelte';
+  import { takeStagedTaskDraft } from './actionDraft';
+
+  interface Props {
+    creating: boolean;
+    editId: string | null;
+    busy: boolean;
+  }
+  let { creating = $bindable(), editId = $bindable(), busy = $bindable() }: Props = $props();
+
+  // Model catalog chunk: only the create/edit form asks for a model.
+  const ModelPickerLazy = lazyComponent(() => import('../../lib/components/ModelPicker.svelte'));
+
+  /** Daemon save failure. Field problems use `fieldError` / `intervalError`, not this banner. */
+  let error = $state('');
+  /** The control a submit rejected, with the message rendered under it. */
+  let fieldError = $state<{ id: string; message: string } | null>(null);
+  /** Set on blur or submit when the interval is under 5 minutes. Blocks save. */
+  let intervalError = $state('');
+
+  /** Form snapshot taken when the form opens — Back/Cancel only asks before
+   *  discarding when something actually changed. */
+  let formSnapshot = $state('');
+  let formGeneration = 0;
+  let alive = true;
+  onDestroy(() => { alive = false; formGeneration++; });
+  $effect(() => router.guard(() => canLeaveForm()));
+  /** What the task delivered when the edit began ('' for a new task): a save
+   *  re-confirms when delivery resumes or what/where/when it sends changes. */
+  let originalDelivery = $state('');
+  function deliveryKey(): string { return JSON.stringify([buildDestination(), fEnabled, fPrompt, buildSchedule(), tzSent, fWorkflowId]); }
+
+  // Workflows in this workspace, for the "Hand off to a workflow" picker.
+  let wfOptions = $state<Workflow[]>([]);
+  let wfLoading = $state(false);
+  let wfError = $state('');
+  let wfLoaded = $state(false);
+  /** The rarely-changed fields sit behind "Advanced" (a creation form shows the
+   *  few fields most people need); editing a task that uses them opens it. */
+  let showAdvanced = $state(false);
+
+  /** Which delivery destinations are set up (null = unknown — offer them all).
+   *  Slack/Telegram need an enabled workspace integration with a bot token
+   *  (Settings → Slack, Telegram & webhooks); email needs the owner's verified sender (Settings →
+   *  Sharing). Offering an unconfigured one only failed at the first run. */
+  let destReady = $state<{ slack: boolean; telegram: boolean; email: boolean } | null>(null);
+  async function loadDestReady(): Promise<void> {
+    const wsId = ws.currentId;
+    if (!wsId) return;
+    const [intg, sender] = await Promise.all([
+      api.get<Integration[]>(`/workspaces/${wsId}/integrations`).catch(() => null),
+      api.get<EmailSenderResp>('/email-sender').catch(() => null),
+    ]);
+    if (ws.currentId !== wsId) return;
+    const chan = (c: string) =>
+      intg ? intg.some((i) => i.channel === c && i.enabled && i.has_bot_token) : true;
+    destReady = { slack: chan('slack'), telegram: chan('telegram'), email: sender ? sender.verified === true : true };
+  }
+  /** A destination that is known NOT to be set up (the current pick of an
+   *  edited task stays selectable so its form still reads true). */
+  function destBlocked(d: 'slack' | 'telegram' | 'email'): boolean {
+    return destReady !== null && !destReady[d] && fDestType !== d;
+  }
+  $effect(() => {
+    if (creating || editId) untrack(() => void loadDestReady());
+  });
+
+  /** The browser's IANA timezone, e.g. "Europe/London" (default for new tasks). */
+  const browserTz = (() => {
+    try {
+      return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    } catch {
+      return 'UTC';
+    }
+  })();
+
+  // --- form model ---
+  let fName = $state('');
+  let fPrompt = $state('');
+  let fSkill = $state('');
+  let fKind = $state<'agent_prompt' | 'workflow'>('agent_prompt');
+  let fProvider = $state(defaultAgentProvider());
+  let fModel = $state(''); // '' = provider default
+  let fWorkflowId = $state('');
+  let fCadence = $state<'interval' | 'daily' | 'weekly' | 'cron' | 'once'>('interval');
+  /** `once`: the local wall-clock fire time (`YYYY-MM-DDTHH:MM`, in the task's timezone). */
+  let fRunAt = $state('');
+  let fEveryMin = $state(60);
+  let fAt = $state('03:00');
+  let fWeekday = $state(0);
+  let fCronExpr = $state('0 9 * * 1');
+  let fTimezone = $state(browserTz);
+  let fSandbox = $state<'none' | 'worktree'>('none');
+  let fMaxRetries = $state(0);
+  let fNotifyOnChange = $state(false);
+  let fDestType = $state<'none' | 'slack' | 'telegram' | 'email' | 'webhook'>('none');
+  let fChatId = $state('');
+  let fEmailTo = $state('');
+  let fUrl = $state('');
+  let fEnabled = $state(true);
+  let fCwd = $state('');
+
+  /** Is `tz` a zone this engine knows? The daemon rejects unknown names on
+   *  save; say so while typing instead of after the round-trip. */
+  function tzValid(tz: string): boolean {
+    const t = tz.trim();
+    if (!t) return true; // empty → UTC
+    try {
+      new Intl.DateTimeFormat('en-US', { timeZone: t });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  const tzOk = $derived(tzValid(fTimezone));
+  /** Interval tasks hide the field, so a stale invalid zone there falls back. */
+  const tzSent = $derived(fCadence === 'interval' && !tzOk ? browserTz : fTimezone.trim() || 'UTC');
+  /** Standard 5-field cron (minute hour day-of-month month day-of-week). */
+  const cronFieldCount = $derived(fCronExpr.trim() ? fCronExpr.trim().split(/\s+/).length : 0);
+
+  // Live registry (built-ins + custom); shell is valid for scheduled tasks.
+  const PROVIDERS = $derived(allProviders());
+
+  // Reset the picker on workspace changes and consume any draft staged by Insights.
+  $effect(() => {
+    const id = ws.currentId;
+    wfSeq++;
+    wfLoading = false;
+    wfLoaded = false;
+    wfOptions = [];
+    wfError = '';
+    if (!id) return;
+    untrack(() => {
+      const draft = takeStagedTaskDraft();
+      if (draft) {
+        startCreate();
+        fName = draft.title;
+        fPrompt = draft.prompt;
+      }
+    });
+  });
+
+  const presets = $derived(scheduledTasks.presets);
+
+  function resetForm(): void {
+    formGeneration++;
+    busy = false;
+    fName = '';
+    fPrompt = '';
+    fSkill = '';
+    fKind = 'agent_prompt';
+    fProvider = defaultAgentProvider();
+    fModel = '';
+    fWorkflowId = '';
+    fCadence = 'interval';
+    fEveryMin = 60;
+    fAt = '03:00';
+    fWeekday = 0;
+    fCronExpr = '0 9 * * 1';
+    fRunAt = '';
+    origRunAtRaw = origRunAtLocal = origRunAtTz = '';
+    fTimezone = browserTz;
+    fSandbox = 'none';
+    fMaxRetries = 0;
+    fNotifyOnChange = false;
+    fDestType = 'none';
+    fChatId = '';
+    fEmailTo = '';
+    fUrl = '';
+    fEnabled = true;
+    fCwd = '';
+    error = '';
+    fieldError = null;
+    intervalError = '';
+    // Fresh workflow list each time the form opens (one may have been added since).
+    wfLoaded = false;
+    wfError = '';
+    showAdvanced = false;
+  }
+
+  function formState(): string {
+    return JSON.stringify([fName, fPrompt, fSkill, fKind, fProvider, fModel, fWorkflowId, fCadence, fEveryMin, fAt, fWeekday,
+      fCronExpr, fRunAt, fTimezone, fSandbox, fMaxRetries, fNotifyOnChange, fDestType, fChatId, fEmailTo, fUrl, fEnabled, fCwd]);
+  }
+
+  export function startCreate(): void {
+    resetForm();
+    creating = true;
+    editId = null;
+    originalDelivery = '';
+    formSnapshot = formState();
+  }
+
+  /** Local Back/Cancel and route/workspace navigation share one decision. */
+  async function canLeaveForm(): Promise<boolean> {
+    if ((creating || editId) && formState() !== formSnapshot) {
+      const ok = await confirmer.ask(editId ? 'Discard your changes to this task?' : 'Discard this new task?', {
+        title: 'Discard changes',
+        danger: true, confirmLabel: 'Discard',
+      });
+      if (!ok) return false;
+    }
+    formGeneration++;
+    creating = false;
+    editId = null;
+    busy = false;
+    error = '';
+    fieldError = null;
+    intervalError = '';
+    return true;
+  }
+
+  export async function closeForm(): Promise<void> {
+    await canLeaveForm();
+  }
+
+  let wfSeq = 0;
+  let origRunAtRaw = '';
+  let origRunAtLocal = '';
+  let origRunAtTz = '';
+
+  async function loadWorkflowOptions(): Promise<void> {
+    const wsId = ws.currentId;
+    if (!wsId) return;
+    const seq = ++wfSeq;
+    wfLoading = true;
+    wfError = '';
+    try {
+      const list = await api.get<Workflow[]>(`/workspaces/${wsId}/workflows`);
+      if (seq !== wfSeq || ws.currentId !== wsId) return;
+      wfOptions = list;
+      wfLoaded = true;
+    } catch (e) {
+      if (seq === wfSeq && ws.currentId === wsId) wfError = loadErrorText(e);
+    } finally {
+      if (seq === wfSeq) wfLoading = false;
+    }
+  }
+  // Load the workflow picker the first time the form needs it.
+  $effect(() => {
+    if ((creating || editId) && fKind === 'workflow' && !wfLoaded && !wfLoading && !wfError) void loadWorkflowOptions();
+  });
+
+  function applyPreset(id: string): void {
+    resetForm(); // Blank, or a switch, never keeps the last preset's hidden settings
+    const p = presets.find((x) => x.id === id);
+    if (!p) return;
+    fName = p.name;
+    fPrompt = p.prompt;
+    fSkill = p.skill ?? '';
+    loadSchedule(p.schedule);
+    // Review/security/dependency presets benefit from an isolated worktree + change-only notify.
+    if (p.id.startsWith('weekly-')) {
+      showAdvanced = true;
+      fSandbox = 'worktree';
+      fNotifyOnChange = p.id !== 'weekly-code-review';
+    }
+    const dt = (p.suggested_destination?.type as string) ?? 'none';
+    fDestType = ['slack', 'telegram', 'email', 'webhook'].includes(dt) ? (dt as typeof fDestType) : 'none';
+  }
+
+  /** Populate the cadence form vars from a schedule object (preset or task). */
+  function loadSchedule(s: Record<string, unknown>, tz?: string): void {
+    const cad = (s.cadence as string) ?? 'interval';
+    // `once` (the Assistant and MCP create them) used to load as an interval
+    // and silently became "every 60 min" on the next save.
+    fCadence = ['daily', 'weekly', 'cron', 'once'].includes(cad) ? (cad as typeof fCadence) : 'interval';
+    const rawRunAt = typeof s.run_at === 'string' ? s.run_at : '';
+    const effectiveTz = tz ?? fTimezone;
+    fRunAt = rawRunAt ? runAtLocal(rawRunAt, effectiveTz) : '';
+    // UX #122: remember the untouched raw `run_at` so renaming a completed
+    // one-shot task preserves its exact stored timestamp.
+    origRunAtRaw = rawRunAt;
+    origRunAtLocal = fRunAt;
+    origRunAtTz = effectiveTz;
+    fEveryMin = (s.every_min as number) ?? 60;
+    fAt = (s.at as string) ?? '03:00';
+    fWeekday = (s.weekday as number) ?? 0;
+    fCronExpr = (s.expr as string) ?? '0 9 * * 1';
+  }
+
+  export function startEdit(t: ScheduledTask): void {
+    resetForm();
+    editId = t.id;
+    creating = false;
+    fName = t.name;
+    fPrompt = t.prompt;
+    fSkill = t.skill ?? '';
+    fKind = t.kind === 'workflow' ? 'workflow' : 'agent_prompt';
+    fProvider = t.provider || defaultAgentProvider();
+    fModel = t.model ?? '';
+    fWorkflowId = t.workflow_id ?? '';
+    loadSchedule(t.schedule ?? {}, t.timezone || browserTz);
+    fTimezone = t.timezone || browserTz;
+    fSandbox = t.sandbox === 'worktree' ? 'worktree' : 'none';
+    fMaxRetries = t.max_retries ?? 0;
+    fNotifyOnChange = !!t.notify_on_change;
+    const d = t.destination ?? {};
+    const dt = (d.type as string) ?? 'none';
+    fDestType = ['slack', 'telegram', 'email', 'webhook'].includes(dt) ? (dt as typeof fDestType) : 'none';
+    fChatId = (d.chat_id as string) ?? '';
+    fEmailTo = (d.to as string) ?? '';
+    fUrl = (d.url as string) ?? '';
+    fEnabled = t.enabled;
+    fCwd = t.cwd ?? '';
+    originalDelivery = deliveryKey();
+    showAdvanced = !!(fSkill || (fCwd && fProvider !== 'shell') || fSandbox !== 'none' || fMaxRetries || fNotifyOnChange);
+    formSnapshot = formState();
+  }
+
+  function buildSchedule(): Record<string, unknown> {
+    // Under 5 is rejected in the form (`intervalError`); never stored as 5.
+    if (fCadence === 'interval') return { cadence: 'interval', every_min: Number(fEveryMin) };
+    if (fCadence === 'daily') return { cadence: 'daily', at: fAt };
+    if (fCadence === 'cron') return { cadence: 'cron', expr: fCronExpr.trim() };
+    if (fCadence === 'once') {
+      const runAt = origRunAtRaw && fRunAt === origRunAtLocal && fTimezone === origRunAtTz ? origRunAtRaw : fRunAt;
+      return { cadence: 'once', run_at: runAt };
+    }
+    return { cadence: 'weekly', at: fAt, weekday: fWeekday };
+  }
+
+  function intervalTooShort(): boolean {
+    return !(Number(fEveryMin) >= 5);
+  }
+
+  function onIntervalInput(event: Event): void {
+    const minutes = (event.currentTarget as HTMLInputElement).valueAsNumber;
+    intervalError = minutes >= 5 ? '' : 'The shortest interval is 5 minutes';
+  }
+
+  // ── "Next fires" preview (S20-17) ─────────────────────────────────────────
+  // The form asks the daemon's own cadence evaluator (the one that stamps
+  // `next_run_at`) for the next fires of the UNSAVED schedule, so `0 9 * * 0`
+  // typed for Monday reads "Sun …" before Save — same idea as the workflow
+  // trigger preview, but live (debounced) instead of behind a button.
+  const previewSeq = latestOnly();
+  let firePreview = $state<{ key: string; times: string[]; tz: string; error: string } | null>(null);
+  const previewKey = $derived.by(() => {
+    if (!(creating || editId)) return '';
+    if (fCadence === 'interval') {
+      if (intervalTooShort()) return '';
+    } else if (!tzOk) return '';
+    if (fCadence === 'cron' && cronFieldCount !== 5) return '';
+    if (fCadence === 'once' && !fRunAt) return '';
+    return JSON.stringify([buildSchedule(), tzSent]);
+  });
+  $effect(() => {
+    const key = previewKey;
+    if (!key) {
+      firePreview = null;
+      return;
+    }
+    const [schedule, timezone] = JSON.parse(key) as [Record<string, unknown>, string];
+    const timer = setTimeout(() => {
+      const t = previewSeq.begin(); // A→B→A: only the newest request may land
+      scheduledTasksApi
+        .preview(schedule, timezone)
+        .then((r) => {
+          if (t.current && alive && previewKey === key) firePreview = { key, times: r.next_fire_times, tz: timezone, error: '' };
+        })
+        .catch((e: unknown) => {
+          if (t.current && alive && previewKey === key) {
+            firePreview = { key, times: [], tz: timezone, error: loadErrorText(e) };
+          }
+        });
+    }, 350);
+    return () => clearTimeout(timer);
+  });
+  /** Only a preview for the CURRENT form is shown (never a stale one). */
+  const shownPreview = $derived(firePreview && firePreview.key === previewKey ? firePreview : null);
+  $effect(() => { if (shownPreview) announce(previewSpeech(shownPreview)); }); // the inserted line is silent
+
+  function buildDestination(): Record<string, unknown> {
+    switch (fDestType) {
+      case 'slack':
+      case 'telegram':
+        return fChatId ? { type: fDestType, chat_id: fChatId } : { type: fDestType };
+      case 'email':
+        return { type: 'email', to: fEmailTo };
+      case 'webhook':
+        return { type: 'webhook', url: fUrl };
+      default:
+        return { type: 'none' };
+    }
+  }
+
+  /** Provider <select> change: a known provider sets the slug directly; "Custom…"
+   * clears it (only when currently a known provider) so the slug text field shows. */
+  function onProviderSelect(v: string): void {
+    fModel = ''; // the old provider's model means nothing to the new one
+    if (v === 'custom') {
+      if (PROVIDERS.includes(fProvider)) fProvider = '';
+    } else {
+      fProvider = v;
+    }
+  }
+
+  /** Where a destination sends reports, in words ("the Slack channel C123"). */
+  function destWhere(): string {
+    switch (fDestType) {
+      case 'slack':
+        return fChatId.trim() ? `the Slack channel ${fChatId.trim()}` : 'the Slack integration’s default channel';
+      case 'telegram':
+        return fChatId.trim() ? `the Telegram chat ${fChatId.trim()}` : 'the Telegram integration’s default chat';
+      case 'email':
+        return fEmailTo.trim() || 'an email address';
+      case 'webhook':
+        return fUrl.trim() || 'a webhook';
+      default:
+        return '';
+    }
+  }
+
+  async function focusField(id: string): Promise<void> {
+    await tick();
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.focus();
+    el.scrollIntoView({ block: 'nearest' });
+  }
+
+  function failField(id: string, message: string): void {
+    fieldError = { id, message };
+    void focusField(id);
+  }
+
+  async function save(): Promise<void> {
+    if (busy) return;
+    error = '';
+    fieldError = null;
+    if (!ws.currentId) return;
+    if (!fName.trim()) {
+      failField('sched-name', 'Give the task a name.');
+      return;
+    }
+    if (fKind === 'workflow' && !fWorkflowId.trim()) {
+      failField('sched-workflow', 'Pick the workflow this task launches.');
+      return;
+    }
+    if (fKind === 'agent_prompt' && !fPrompt.trim()) {
+      failField('sched-prompt', fProvider === 'shell' ? 'Enter the shell command to run.' : 'Enter the prompt for the agent.');
+      return;
+    }
+    if (fDestType === 'email' && !fEmailTo.trim()) {
+      failField('sched-email', 'Add the email address reports go to.');
+      return;
+    }
+    if (fDestType === 'webhook' && !/^https?:\/\//i.test(fUrl.trim())) {
+      failField('sched-webhook', 'Add the webhook URL (starting with http:// or https://).');
+      return;
+    }
+    if (fCadence === 'interval' && (intervalTooShort() || intervalError)) {
+      intervalError = 'The shortest interval is 5 minutes';
+      void focusField('sched-every');
+      return;
+    }
+    intervalError = '';
+    if (fCadence !== 'interval' && !tzOk) {
+      void focusField('sched-tz');
+      return;
+    }
+    if (fCadence === 'cron' && cronFieldCount !== 5) {
+      void focusField('sched-cron');
+      return;
+    }
+    if (fCadence === 'once' && !fRunAt) {
+      failField('sched-run-at', 'Pick the date and time it runs.');
+      return;
+    }
+    const body: ScheduledTaskInput = {
+      name: fName.trim(),
+      prompt: fPrompt,
+      kind: fKind,
+      provider: fProvider,
+      model: fModel.trim(),
+      skill: fSkill.trim() || null,
+      cwd: fCwd.trim(),
+      schedule: buildSchedule(),
+      destination: buildDestination(),
+      enabled: fEnabled,
+      timezone: tzSent,
+      sandbox: fSandbox,
+      max_retries: fMaxRetries,
+      notify_on_change: fNotifyOnChange,
+      ...(fKind === 'workflow' ? { workflow_id: fWorkflowId.trim() || null } : {}),
+    };
+    const wsId = ws.currentId;
+    if (!wsId) return;
+    const generation = formGeneration;
+    const submittedId = editId;
+    const submitted = formState();
+    const delivery = deliveryKey();
+    const outward = fDestType !== 'none' && fEnabled && delivery !== originalDelivery ? {
+      verb: submittedId ? 'Save and deliver' : 'Create and deliver',
+      title: 'Deliver reports outside Otto?',
+      where: destWhere(),
+      what: `The report of every run of “${body.name}” on its schedule, starting with the next run.`,
+      who: destWho(fDestType),
+    } : null;
+    const ownsForm = () => alive && generation === formGeneration && ws.currentId === wsId;
+    busy = true;
+    try {
+      if (outward && !await confirmOutward(outward)) return;
+      if (!ownsForm()) return;
+      const savedId = submittedId
+        ? (await scheduledTasks.update(submittedId, body), submittedId)
+        : (await scheduledTasks.create(wsId, body)).id;
+      if (!ownsForm()) return;
+      toasts.success(submittedId ? 'Scheduled task saved' : 'Scheduled task created', body.name);
+      // Acknowledge exactly what was submitted. Keep edits made while saving,
+      // and adopt a created id so the next save updates this same task.
+      formSnapshot = submitted;
+      originalDelivery = delivery;
+      creating = false;
+      editId = formState() === submitted ? null : savedId;
+    } catch (e) {
+      if (ownsForm()) {
+        error = `Couldn’t save the task. ${loadErrorText(e)}`;
+      }
+    } finally {
+      if (ownsForm()) busy = false;
+    }
+  }
+</script>
+
+{#if creating || editId}
+  <form class="form" onsubmit={(e) => { e.preventDefault(); void save(); }}>
+    {#if error}<div class="err" use:announceShown={{ text: error, assertive: true }}><Icon name="warning" size={12} /> {error}</div>{/if}
+
+    {#if !editId && presets.length}
+      <label class="field">
+        <span>Start from a preset</span>
+        <select class="input" onchange={(e) => applyPreset((e.currentTarget as HTMLSelectElement).value)}>
+          <option value="">Blank task</option>
+          {#each presets as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
+        </select>
+      </label>
+    {/if}
+
+    <label class="field">
+      <span>Name</span>
+      <input id="sched-name" dir="auto" class="input" bind:value={fName} placeholder="Nightly ticket review"
+        aria-invalid={fieldError?.id === 'sched-name'}
+        aria-describedby={fieldError?.id === 'sched-name' ? 'sched-name-err' : undefined} />
+      {#if fieldError?.id === 'sched-name'}<small id="sched-name-err" class="field-hint bad" use:announceShown={{ text: fieldError.message, assertive: true }}>{fieldError.message}</small>{/if}
+    </label>
+
+    <div class="frow">
+      <label class="field">
+        <span>Type</span>
+        <select class="input" bind:value={fKind} disabled={!!editId} title={editId ? 'Task type is fixed when created' : undefined}>
+          <option value="agent_prompt">Run an agent</option>
+          <option value="workflow">Hand off to a workflow</option>
+        </select>
+        {#if editId}<small class="field-hint">Type is set at creation — create a new task to switch.</small>{/if}
+      </label>
+      {#if fKind === 'agent_prompt'}
+        <label class="field">
+          <span>Provider</span>
+          <select
+            class="input"
+            value={PROVIDERS.includes(fProvider) ? fProvider : 'custom'}
+            onchange={(e) => onProviderSelect((e.currentTarget as HTMLSelectElement).value)}
+          >
+            {#each PROVIDERS as p (p)}<option value={p}>{harnessLabel(p)}</option>{/each}
+            <option value="custom">Custom…</option>
+          </select>
+        </label>
+      {:else}
+        <label class="field">
+          <span>Workflow</span>
+          <select id="sched-workflow" class="input" bind:value={fWorkflowId} disabled={wfLoading}
+            aria-invalid={fieldError?.id === 'sched-workflow'}
+            aria-describedby={fieldError?.id === 'sched-workflow' ? 'sched-workflow-err' : undefined}>
+            <option value="">{wfLoading ? 'Loading workflows…' : wfOptions.length ? 'Choose a workflow…' : 'No workflows in this workspace'}</option>
+            {#each wfOptions as w (w.id)}<option value={w.id}>{w.name || 'Untitled workflow'}</option>{/each}
+            {#if fWorkflowId && !wfLoading && !wfOptions.some((w) => w.id === fWorkflowId)}
+              <option value={fWorkflowId}>Unknown workflow ({fWorkflowId.slice(0, 8)}…)</option>
+            {/if}
+          </select>
+          {#if fieldError?.id === 'sched-workflow'}<small id="sched-workflow-err" class="field-hint bad" use:announceShown={{ text: fieldError.message, assertive: true }}>{fieldError.message}</small>{/if}
+          {#if wfError}<LoadState what="workflows" variant="compact" error={wfError} empty onretry={() => void loadWorkflowOptions()} />{/if}
+        </label>
+      {/if}
+    </div>
+
+    {#if fKind === 'agent_prompt' && !PROVIDERS.includes(fProvider)}
+      <label class="field">
+        <span>Custom provider slug</span>
+        <input dir="ltr" class="input" bind:value={fProvider} placeholder="my-custom-agent (register it in Settings first)" />
+      </label>
+    {/if}
+
+    {#if fKind === 'agent_prompt'}
+      <!-- Hides itself when the provider has no model-flag template (e.g. shell). -->
+      {#if ModelPickerLazy.error}
+        <LoadState what="models" error={ModelPickerLazy.error} onretry={() => ModelPickerLazy.retry()} />
+      {:else if ModelPickerLazy.component}
+        <ModelPickerLazy.component provider={fProvider} value={fModel} onchange={(m) => (fModel = m)} />
+      {:else}
+        <LoadState what="models" loading />
+      {/if}
+    {/if}
+
+    {#if fKind === 'workflow'}
+      <p class="hint">The task launches this workflow on its cadence and reports the run outcome — or add a Schedule trigger on the workflow itself.</p>
+    {:else}
+      <label class="field">
+        <span>{fProvider === 'shell' ? 'Shell command' : 'Prompt (the agent’s instructions)'}</span>
+        <textarea id="sched-prompt" dir={fProvider === 'shell' ? 'ltr' : 'auto'} class={fProvider === 'shell' ? 'input mono' : 'input'} bind:value={fPrompt} rows={fProvider === 'shell' ? 4 : 6} placeholder={fProvider === 'shell' ? 'e.g. df -h && uptime' : 'Go over every ticket updated in the last 24h…'} oninput={() => { if (fieldError?.id === 'sched-prompt' && fPrompt.trim()) fieldError = null; }} aria-invalid={fieldError?.id === 'sched-prompt'} aria-describedby={fieldError?.id === 'sched-prompt' ? 'sched-prompt-err' : undefined}></textarea>
+        {#if fieldError?.id === 'sched-prompt'}<small id="sched-prompt-err" class="field-hint bad" use:announceShown={{ text: fieldError.message, assertive: true }}>{fieldError.message}</small>{/if}
+      </label>
+    {/if}
+
+    <TaskCadenceFields
+      bind:fCadence bind:fEveryMin bind:fRunAt bind:fCronExpr bind:fAt bind:fWeekday bind:fTimezone
+      {intervalError} {fieldError} {cronFieldCount} {tzOk} {onIntervalInput} {shownPreview}
+    />
+
+    <div class="frow">
+      <!-- A div, not a <label>: the hints and their buttons sat inside the
+           label and became part of the select's accessible name. -->
+      <div class="field">
+        <label for="sched-dest-type">Destination</label>
+        <select id="sched-dest-type" class="input" bind:value={fDestType} aria-describedby="sched-dest-hint-ch sched-dest-hint-email">
+          <option value="none">None (store only)</option>
+          <option value="slack" disabled={destBlocked('slack')}>Slack{destBlocked('slack') ? ' — not set up' : ''}</option>
+          <option value="telegram" disabled={destBlocked('telegram')}>Telegram{destBlocked('telegram') ? ' — not set up' : ''}</option>
+          <option value="email" disabled={destBlocked('email')}>Email{destBlocked('email') ? ' — not set up' : ''}</option>
+          <option value="webhook">HTTP webhook</option>
+        </select>
+        {#if destReady && (!destReady.slack || !destReady.telegram)}
+          <span id="sched-dest-hint-ch" class="field-hint" class:bad={(fDestType === 'slack' && !destReady.slack) || (fDestType === 'telegram' && !destReady.telegram)}>
+            {fDestType === 'slack' && !destReady.slack ? 'Slack isn’t set up for this workspace.' : fDestType === 'telegram' && !destReady.telegram ? 'Telegram isn’t set up for this workspace.' : 'Slack / Telegram need a workspace integration.'}
+            <button type="button" class="btn small ghost" onclick={() => router.go('settings/channels')}>Set up in Settings → Slack, Telegram & webhooks</button>
+          </span>
+        {/if}
+        {#if destReady && !destReady.email}
+          <span id="sched-dest-hint-email" class="field-hint" class:bad={fDestType === 'email'}>
+            Email needs a verified sender.
+            <button type="button" class="btn small ghost" onclick={() => router.go('settings/sharing')}>Set up in Settings → Sharing</button>
+          </span>
+        {/if}
+      </div>
+      {#if fDestType === 'slack' || fDestType === 'telegram'}
+        <label class="field">
+          <span>Chat / channel id (optional)</span>
+          <input dir="ltr" class="input" bind:value={fChatId} placeholder="defaults to the integration channel" />
+        </label>
+      {:else if fDestType === 'email'}
+        <label class="field">
+          <span>Send to (email)</span>
+          <input id="sched-email" dir="ltr" class="input" type="email" bind:value={fEmailTo} placeholder="you@example.com"
+            aria-invalid={fieldError?.id === 'sched-email'}
+            aria-describedby={fieldError?.id === 'sched-email' ? 'sched-email-err' : undefined} />
+          {#if fieldError?.id === 'sched-email'}<small id="sched-email-err" class="field-hint bad" use:announceShown={{ text: fieldError.message, assertive: true }}>{fieldError.message}</small>{/if}
+        </label>
+      {:else if fDestType === 'webhook'}
+        <label class="field">
+          <span>Webhook URL</span>
+          <input id="sched-webhook" dir="ltr" class="input" type="url" bind:value={fUrl} placeholder="https://…"
+            aria-invalid={fieldError?.id === 'sched-webhook'}
+            aria-describedby={fieldError?.id === 'sched-webhook' ? 'sched-webhook-err' : undefined} />
+          {#if fieldError?.id === 'sched-webhook'}<small id="sched-webhook-err" class="field-hint bad" use:announceShown={{ text: fieldError.message, assertive: true }}>{fieldError.message}</small>{/if}
+        </label>
+      {/if}
+    </div>
+
+    {#if fProvider === 'shell' && fKind === 'agent_prompt'}
+      <label class="field">
+        <span>Working dir (optional)</span>
+        <PathField bind:value={fCwd}><input dir="ltr" class="input" bind:value={fCwd} placeholder="dir to run the command in" /></PathField>
+      </label>
+    {/if}
+
+    <div class="task-switch">
+      <Switch checked={fEnabled} label="Run on this schedule" onchange={(enabled) => (fEnabled = enabled)} />
+      <span>Run on this schedule (off = paused)</span>
+    </div>
+
+    <div class="adv">
+      <button type="button" class="adv-toggle" aria-expanded={showAdvanced} aria-controls="sched-advanced" onclick={() => (showAdvanced = !showAdvanced)}>
+        <Icon name={showAdvanced ? 'chevronDown' : 'chevronRight'} size={12} /> Advanced
+        <span class="adv-hint">{fKind === 'agent_prompt' && fProvider !== 'shell' ? 'skill, working dir, sandbox, retries, delivery rules' : 'delivery rules'}</span>
+      </button>
+    {#if showAdvanced}
+    <div class="adv-body" id="sched-advanced">
+    {#if fKind === 'agent_prompt' && fProvider !== 'shell'}
+      <div class="frow">
+        <label class="field">
+          <span>Skill (optional, inlined)</span>
+          <input dir="auto" class="input" bind:value={fSkill} placeholder="e.g. db-mysql" />
+        </label>
+        <label class="field">
+          <span>Working dir (optional)</span>
+          <PathField bind:value={fCwd}><input dir="ltr" class="input" bind:value={fCwd} placeholder="repo path — not a sandbox" /></PathField>
+        </label>
+      </div>
+
+      <div class="frow">
+        <label class="field">
+          <span>Sandbox</span>
+          <select class="input" bind:value={fSandbox}>
+            <option value="none">Run in working dir</option>
+            <option value="worktree">Isolated git worktree</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Retries on failure (0–5)</span>
+          <input class="input" type="number" min="0" max="5" bind:value={fMaxRetries} />
+        </label>
+      </div>
+    {/if}
+
+    <div class="task-switch">
+      <Switch checked={fNotifyOnChange} label="Only deliver when the report meaningfully changes" onchange={(enabled) => (fNotifyOnChange = enabled)} />
+      <span>Only deliver when the report meaningfully changes</span>
+    </div>
+    </div>
+    {/if}
+    </div>
+
+    <div class="actions">
+      <button type="button" class="btn" disabled={busy} onclick={closeForm}>Cancel</button>
+      <button type="submit" class="btn primary" disabled={busy || !ws.currentId}>
+        {busy ? 'Saving…' : editId ? 'Save changes' : 'Create task'}
+      </button>
+    </div>
+  </form>
+{/if}
+
+<style>
+  .err { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; background: var(--danger-soft); color: var(--text); padding: 8px 12px; border-radius: var(--radius-s); margin-block-end: 12px; font-size: var(--fs-s); }
+  .err :global(svg) { color: var(--danger); flex-shrink: 0; }
+  .form { display: flex; flex-direction: column; gap: 12px; max-inline-size: 720px; }
+  .frow { display: flex; gap: 12px; flex-wrap: wrap; }
+  /* Shared .field (app.css); the form's gap spaces the rows, so no bottom margin. */
+  .frow .field { flex: 1; min-inline-size: 180px; }
+  .field { margin-block-end: 0; font-size: var(--fs-s); color: var(--text); min-inline-size: 0; }
+  .field > span, .field > label { color: var(--text-dim); font-weight: 500; }
+  .field :global(.input) { inline-size: 100%; }
+  .field :global(.mono) { font-family: var(--font-mono); }
+  .field .field-hint { color: var(--text-dim); font-size: var(--fs-xs); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .field .field-hint.bad { color: var(--danger); }
+  .task-switch { display: flex; align-items: center; gap: var(--sp-4); font-size: var(--fs-s); }
+  .adv { border-block-start: 1px solid var(--border); padding-block-start: 10px; }
+  .adv-toggle {
+    display: flex; align-items: center; gap: 6px; inline-size: 100%;
+    background: none; border: none; padding: 2px 0; font: inherit; font-size: var(--fs-m); font-weight: 600;
+    color: var(--text); cursor: pointer; text-align: start;
+  }
+  .adv-hint { flex: 1; min-inline-size: 0; font-weight: 400; font-size: var(--fs-s); color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .adv-body { display: flex; flex-direction: column; gap: 12px; margin-block-start: 12px; }
+  .hint { font-size: var(--fs-s); color: var(--text-dim); margin: 0 0 4px; }
+  .actions { display: flex; gap: 8px; justify-content: flex-end; margin-block-start: 8px; padding-block-start: 12px; border-block-start: 1px solid var(--border); }
+</style>

@@ -1,3 +1,10 @@
+<script lang="ts" module>
+  import type { Snippet } from 'svelte';
+  import type { HeaderHost } from './side/pageNav.svelte';
+
+  export type PageHeaderHost = HeaderHost & { customize?: Snippet };
+</script>
+
 <script lang="ts">
   // Shared page chrome: the ONE header row every top-level module page renders
   // (the Agents page keeps its session TabBar instead). Modelled on the macOS
@@ -5,7 +12,7 @@
   //
   //   [icon] Title  [badge]  subtitle…  [tabs (inline)]  [secondary…] [primary] [⋯]
   //
-  // • Fixed height (--ph-h, 46px) and one title size, so every page's chrome
+  // • Fixed height (--chrome-row-h, 46px) and one title size, so every page's chrome
   //   lines up when you move between modules.
   // • It is the window's drag surface in the Tauri shell (like TabBar):
   //   `startWindowDrag` bails when the mousedown lands on a control, so the
@@ -36,7 +43,6 @@
   // page, <EmptyState variant="page">. One primary action per page: while a
   // page's list is empty, the EmptyState owns the "New …" CTA and the header
   // omits it.
-  import type { Snippet } from 'svelte';
   import { getContext, onMount, tick } from 'svelte';
   import Icon, { type IconName } from './Icon.svelte';
   import { ui, isTauri } from '../stores/ui.svelte';
@@ -51,7 +57,7 @@
   import { ctxMenu, type MenuItem } from '../contextmenu.svelte';
   import { FitGate, StyleWriter, WidthCache, nodeSig } from './headerFit';
   import HeaderChrome from './side/HeaderChrome.svelte';
-  import { HEADER_HOST, listPageMenu, pageNav, type HeaderHost } from './side/pageNav.svelte';
+  import { HEADER_HOST, listPageMenu, pageNav } from './side/pageNav.svelte';
 
   interface Props {
     title: string;
@@ -76,8 +82,8 @@
     /** Segmented control / tab row. */
     tabs?: Snippet;
     tabsPlacement?: 'inline' | 'start' | 'below';
-    /** The inline tabs' floor (share of the row) when the actions need room:
-     *  half by default; Git lowers it so its always-visible verbs fit. */
+    /** Preferred share for inline tabs when other controls need room.
+     *  Kept actions reserve their space first. */
     tabsMin?: number;
     /** Extra class on the root (page-specific tweaks). */
     class?: string;
@@ -148,7 +154,7 @@
   const listPage = $derived(phoneRow ? pageNav.listPage : null);
   const itemTitle = $derived(phoneRow ? back?.title : undefined);
   // A page hosting this header at its top (Settings, design.md §7.16) draws the bar there.
-  const host = getContext<HeaderHost | undefined>(HEADER_HOST);
+  const host = getContext<PageHeaderHost | undefined>(HEADER_HOST);
   const hosted = $derived(!!host?.active);
   $effect(() => (hosted ? host!.claim(bar) : undefined));
   const moreItems = $derived(listPage ? listPageMenu(listPage.menu, more) : hosted ? listPageMenu(more, host!.more) : more);
@@ -173,12 +179,11 @@
   const FIELD = 'select, input, textarea';
   const GAP = 6; // keep in sync with .ph-actions gap
   const MORE_W = 28; // "⋯" button width (lives inside the wrap, after the actions)
-  // Focus-ring room each side of a scroller (.ph-actions-wrap padding): the
-  // global :focus-visible ring is a 2px outline at a 1px offset, so 3px.
-  const RING = 3;
+  // Clearance for the focus ring and its offset (.ph-actions-wrap padding).
+  const RING = 4;
 
   function canCollapse(el: HTMLElement): boolean {
-    if (el.hasAttribute('data-keep')) return false;
+    if (el.hasAttribute('data-keep') || el.querySelector('[data-keep]')) return false;
     if (el.classList.contains('primary')) return false;
     if (el.matches(FIELD) || el.querySelector(FIELD)) return false;
     // Nothing to click → nothing a menu row could do.
@@ -259,7 +264,7 @@
       // The ⋯ as drawn (44 px on touch), else its desktop width.
       const moreW = moreEl?.offsetWidth || MORE_W;
       if (moreItems || keep.length < visible.length) keepW += moreW + (keep.length ? GAP : 0);
-      // …but the title block never gives up its title line (h1 + badges).
+      // The natural title line (h1 + badges) can yield on crowded rows.
       let titleMin = 0;
       if (rootEl && titleEl) {
         const iconW = iconEl ? iconEl.offsetWidth + 8 : 0;
@@ -295,15 +300,17 @@
       const tabsW = inlineTabs ? inlineTabs.offsetWidth + gap : 0;
       const titleNaturalW = titleBlock ? Math.max(titleMin, titleBlock.scrollWidth) : titleMin;
       const paneW = (pane ? pane.offsetWidth + gap : 0) + (side ? side.offsetWidth + gap : 0);
-      const room = row ? rowW - chrome - titleMin - leadW - tabsW - paneW : Infinity;
-      const wrapMin = Math.max(0, Math.min(Math.ceil(keepW) + RING * 2, room));
+      const room = row ? Math.max(0, rowW - chrome - leadW - paneW) : Infinity;
+      const wrapMin = Math.min(Math.ceil(keepW) + RING * 2, room);
       let need = visible.reduce((s, k) => s + (widthOf.get(k) ?? 0), 0) + GAP * Math.max(0, visible.length - 1);
       let tabsCap = 0; let titleCap = 0;
       if (row && rootEl) {
         const reserved = chrome + titleMin + leadW + paneW + (visible.length ? need + RING * 2 + gap : 0) + (moreItems ? moreW + GAP : 0);
-        tabsCap = Math.floor(Math.max(rowW * tabsMin, rowW - reserved));
+        const tabRoom = room - wrapMin - Math.min(titleMin, 96) - gap;
+        tabsCap = Math.floor(Math.max(0, Math.min(tabRoom, Math.max(rowW * tabsMin, rowW - reserved))));
         const others = chrome + leadW + tabsW + paneW + (visible.length ? need + RING * 2 + gap : 0);
-        titleCap = Math.floor(Math.max(rowW * 0.45, rowW - others));
+        const effTabs = inlineTabs ? Math.min(tabsNaturalW, tabsCap) + gap : 0;
+        titleCap = Math.floor(Math.max(0, Math.min(room - wrapMin - effTabs, Math.max(rowW * 0.45, rowW - others))));
       }
       let wrapW = fallbackWrapW;
       if (row) {
@@ -464,7 +471,7 @@
   use:windowDrag
   data-testid="page-header"
 >
-  <div class="ph-row">
+  <div class="ph-row section-divider">
     {#if (leading && !listPage) || phoneRow || showPane || back}
       <div class="ph-leading">
         <HeaderChrome part="lead" drawer={phoneRow} {back} show={showPane} />
@@ -505,6 +512,7 @@
             </button>
           {/if}
         {:else if actions}{@render actions()}{/if}
+        {@render host?.customize?.()}
       </div>
       {#if collapsed.length || moreItems}
         <button
@@ -532,24 +540,20 @@
 
 <style>
   .page-header-bar {
-    /* One chrome height app-wide. */
-    --ph-h: 46px;
     flex-shrink: 0;
     display: flex;
     flex-direction: column;
-    /* Chrome: the toolbar glass over the ambient backdrop (tokens.css
-       .chrome-material, applied in the markup), a quiet hairline under it. */
-    border-bottom: 1px solid var(--separator);
     user-select: none;
     -webkit-user-select: none;
     min-width: 0;
   }
   .ph-row {
-    height: var(--ph-h);
+    block-size: var(--chrome-row-h);
+    flex: none;
     display: flex;
     align-items: center;
-    gap: 12px;
-    padding-block: 0; padding-inline: 20px 16px;
+    gap: 8px;
+    padding-inline: 16px 12px;
     min-width: 0;
   }
   .tauri-pad .ph-row {
@@ -606,7 +610,7 @@
   }
   .ph-title {
     margin: 0;
-    font-size: var(--fs-l);
+    font-size: var(--chrome-title-size);
     font-weight: 600;
     line-height: 20px;
     letter-spacing: -0.01em;
@@ -645,7 +649,7 @@
     cursor: pointer;
   }
   .ph-crumb:hover {
-    color: var(--accent-text);
+    color: var(--text);
   }
   .ph-sep {
     flex: none;
@@ -660,6 +664,7 @@
     gap: 6px;
     flex-shrink: 0;
     font-size: var(--fs-xs);
+    font-variant-numeric: tabular-nums;
     color: var(--text-dim);
     white-space: nowrap;
   }
@@ -676,10 +681,8 @@
   .ph-tabs-inline {
     display: flex;
     align-items: center;
-    /* Tabs keep their width (the subtitle yields first, then the actions
-       scroll); only a tab set wider than the room the title and actions
-       leave (--ph-tabs-max, measured in JS; never below half the row) is
-       capped and scrolls. On a phone the tabs move to the row below. */
+    /* Cap wide tabs to the room left by the title and kept actions.
+       On a phone the tabs move to the row below. */
     flex: 0 0 auto;
     max-width: var(--ph-tabs-max, 50%);
     min-width: 0;
@@ -693,6 +696,7 @@
   .ph-tabs-inline::-webkit-scrollbar {
     display: none;
   }
+  .ph-tabs-inline > :global(.otabs) { border-block-end: 0; }
   .ph-actions-wrap {
     flex: 1 1 0;
     min-width: 0;
@@ -704,8 +708,7 @@
     overflow-x: auto;
     overflow-y: hidden;
     scrollbar-width: none;
-    /* Room for focus rings on the edge buttons (2px outline + 1px offset =
-       3px; keep in sync with RING in the script). */
+    /* Room for focus rings on the edge buttons (see RING). */
     padding: 4px;
     margin: -4px;
   }
@@ -723,25 +726,25 @@
     flex-shrink: 0;
     white-space: nowrap;
   }
-  /* One control size in the toolbar row, whether a page passed .btn or
-     .btn.small (the convention) — height, padding and type are all pinned
-     here, so a plain .btn can never drift from its neighbours. */
-  .ph-actions :global(.btn) { height: 26px; padding: 0 12px; font-size: var(--fs-m); }
+  .ph-row :global(.btn:not(.customize-btn)) { block-size: var(--chrome-control-h); padding-inline: 8px; font-size: var(--fs-s); }
+  .ph-row :global(.icon-btn) { inline-size: var(--chrome-control-h); block-size: var(--chrome-control-h); }
+  .ph-row :global(.hc-btn.on) { color: var(--text); background: var(--sel-fill); }
   .ph-actions > :global([data-ph-hidden]) { display: none !important; }
   .ph-actions > :global([data-ph-measuring]) { position: fixed !important; inset-block-start: -9999px !important; visibility: hidden !important; pointer-events: none !important; }
-  .ph-more { flex-shrink: 0; width: 28px; height: 28px; }
+  .ph-more { flex-shrink: 0; }
   /* Phone: every header control takes a finger (44 px; design review 2, H8). */
   @media (max-width: 640px) and (pointer: coarse) {
     .ph-actions :global(:is(.btn, .icon-btn)), .ph-more { min-block-size: 44px; min-inline-size: 44px; }
   }
+  .compact-top .ph-row :global(.hc-btn:not(.desktop)) { inline-size: 38px; block-size: 44px; }
   /* Phone / tablet: the ONE top row (design.md §7.1, decision 12). */
-  .page-header-bar.compact-top { background: var(--bg-sidebar); border-bottom-color: var(--border); margin-block-start: calc(-1 * var(--safe-top)); padding-block-start: var(--safe-top); }
+  .page-header-bar.compact-top { background: var(--bg-sidebar); margin-block-start: calc(-1 * var(--safe-top)); padding-block-start: var(--safe-top); }
   .phone-top .ph-row { padding-inline: 2px; gap: 2px; }
   .phone-top .ph-title-block { max-width: none; flex: 1 1 auto; padding-inline-start: 4px; }
-  .ph-list-primary { inline-size: 38px; block-size: min(44px, var(--ph-h)); }
+  .ph-list-primary { min-inline-size: 38px; }
   .ph-views { display: flex; align-self: stretch; min-width: 0; overflow-x: auto; scrollbar-width: none; }
   .ph-views :global(.otabs) { border-block-end: 0; }
-  .ph-row :global(.phone-back) { block-size: min(44px, var(--ph-h)); }
+  .ph-row :global(.phone-back) { block-size: 44px; }
   .ph-tabs-below { display: flex; align-items: center; padding-block: 4px; padding-inline: 20px 16px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
   .ph-tabs-below::-webkit-scrollbar { display: none; }
   .ph-tabs-below:has(> :global(.otabs)) { padding: 0; flex-wrap: wrap; }
@@ -752,10 +755,8 @@
     .ph-sub { display: none; }
     .ph-tabs-below { padding-block: 4px; padding-inline: 12px; }
   }
-  /* Phone landscape (short touch screen): keep PageHeader compact. */
+  /* Short touch screens still keep the shared row baseline. */
   @media (max-height: 500px) and (pointer: coarse) {
-    .page-header-bar { --ph-h: 38px; }
-    .ph-row { padding-block: 0; padding-inline: 12px 10px; gap: 8px; }
     .ph-sub { display: none; }
   }
 </style>

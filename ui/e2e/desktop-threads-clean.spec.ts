@@ -63,7 +63,7 @@ test('the toolbar keeps four controls; the rest is one ⋯ away', async ({ page 
   await expect(menu.getByRole('menuitem', { name: 'Send to another thread…' })).toBeVisible();
   await expect(menu.getByRole('menuitem', { name: 'New thread' })).toHaveCount(0);
   await expect(menu.getByRole('menuitemcheckbox', { name: 'Terminal drawer' })).toHaveCount(1);
-  await menu.getByRole('menuitem', { name: 'View' }).click();
+  await menu.getByRole('menuitem', { name: 'View', exact: true }).click();
   const view = page.locator('.ctx-submenu');
   for (const name of ['Thread details', 'Single thread', 'Split', 'Grid']) {
     await expect(view.getByRole('menuitemcheckbox', { name })).toBeVisible();
@@ -118,7 +118,7 @@ test('subagents sit in the details card; ⋯ › Send to another thread… holds
 
   // A solo thread: no Subagents section; ⋯ still opens the popover.
   await more.click();
-  await page.locator('.ctx-menu').getByRole('menuitem', { name: 'View' }).click();
+  await page.locator('.ctx-menu').getByRole('menuitem', { name: 'View', exact: true }).click();
   await page.locator('.ctx-submenu').getByRole('menuitemcheckbox', { name: 'Single thread' }).click();
   await page.getByTestId('thread-row-rt_solo').locator('.tr-main').click();
   await expect(page.getByTestId('runtime-thread-rt_solo')).toBeVisible();

@@ -39,7 +39,7 @@ test('unknown locked worktree status is visible and never requests force', async
     await page.locator('.git-tab-new').click();
     await page.locator('.ctx-menu .ctx-search-input').fill(name);
     await page.getByRole('menuitem', {name, exact:true}).click();
-    await page.getByRole('button', {name:/WORKTREES/}).click();
+    await page.getByRole('button', {name:/^Worktrees\b/}).click();
     const row = page.locator('.is-worktree').filter({hasText:'unknown-branch'});
     await expect(row.getByTitle('Changes unknown — status check unavailable')).toHaveText('?');
     await row.click({button:'right'});

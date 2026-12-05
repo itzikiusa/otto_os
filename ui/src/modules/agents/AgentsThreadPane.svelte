@@ -67,6 +67,7 @@
     return () => void rightPanel.paneFolders.delete(id);
   });
   let paneW = $state(0);
+  let compactMarkerWidth = $state(0);
   let headEl = $state<HTMLElement | null>(null);
   let titleBtnEl = $state<HTMLButtonElement | null>(null);
   let renaming = $state(false);
@@ -172,8 +173,9 @@
 >
   <header class="tpane-head" class:touch={!viewport.isDesktop} bind:this={headEl}>
     <PanePhoneRow part="lead" />
+    <StatusDot state={st} />
     {#if !tight}<span class="tpane-word {word.tone}" data-testid="pane-status" data-state={st.key} title={st.hint ?? st.label}>{word.word}</span>
-    {:else}<StatusDot state={st} />{/if}
+    {/if}
     {#if renaming}
       <input
         dir="auto"
@@ -226,7 +228,9 @@
   </header>
   <PanePhoneRow part="below" head={headEl} />
   <div class="tpane-body">
-    <LazyMount lazy={View} what="the conversation" variant="panel" props={{ sessionId: threadId, workspaceId: row?.workspace_id ?? '', compact: paneW > 0 && paneW < 520, hideEmbedBarWhenUnlinked: true, onstatus: (x: RuntimeEmbedStatus) => (embed = x) }} />
+    <!-- Pass the container query result to the embedded conversation's compact prop. -->
+    <div class="compact-marker" aria-hidden="true" bind:clientWidth={compactMarkerWidth}></div>
+    <LazyMount lazy={View} what="the conversation" variant="panel" props={{ sessionId: threadId, workspaceId: row?.workspace_id ?? '', compact: Boolean(compactMarkerWidth), hideEmbedBarWhenUnlinked: true, onstatus: (x: RuntimeEmbedStatus) => (embed = x) }} />
   </div>
 </section>
 
@@ -245,16 +249,16 @@
     transition: border-color var(--dur-fast) ease-out;
   }
   .tpane.focused {
-    border-color: var(--accent-line-strong);
+    border-color: var(--border-strong);
   }
   .tpane-head {
     display: flex;
     align-items: center;
     gap: 6px;
-    height: 30px;
+    height: var(--chrome-row-h);
     padding-inline: 10px 4px;
-    background: var(--surface);
-    border-bottom: 1px solid var(--border);
+    background: var(--bg-sidebar);
+    border-block-end: 1px solid var(--separator);
     flex-shrink: 0;
     overflow: clip;
   }
@@ -311,7 +315,6 @@
   }
   .tpane:not(.current) .tpane-title {
     color: color-mix(in srgb, var(--text) 82%, transparent);
-    font-weight: 500;
   }
   .tpane-rename {
     flex: 0 1 180px;
@@ -343,6 +346,7 @@
     background: var(--hover);
     color: var(--text);
   }
+  .tpane-where::before { content: '·'; margin-inline-end: var(--sp-3); }
   .grow {
     flex: 1 1 0;
     min-width: 0;
@@ -358,9 +362,14 @@
     min-width: 0;
     display: flex;
     flex-direction: column;
+    container: thread-pane / inline-size;
   }
   .tpane-body > :global(*) {
     flex: 1;
     min-height: 0;
+  }
+  .compact-marker { position: absolute; visibility: hidden; inline-size: 0; block-size: 0; }
+  @container thread-pane (0px < inline-size < 520px) {
+    .compact-marker { inline-size: 2px; }
   }
 </style>

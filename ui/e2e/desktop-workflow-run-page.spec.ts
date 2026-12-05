@@ -76,11 +76,12 @@ test('one primary per state: Retry step on a failure (and it retries), Run again
   await openRun(page, failing, run);
   const primary = page.getByTestId('wf-run-primary');
   await expect(primary).toHaveAttribute('data-action', 'retry');
-  await expect(primary).toHaveText(/Retry step/);
+  await expect(primary).toHaveAccessibleName('Retry from this step…');
   // Only a failed step re-runs alone (CR1-044).
   await expect(stepPane(page)).toHaveAttribute('data-node-id', 'flaky');
   expect(await stepMenu(page)).toContain('Retry only this step');
   await primary.click();
+  await page.getByRole('dialog', { name: 'Retry from “Flaky step”?' }).getByRole('button', { name: 'Retry step & downstream' }).click();
   await expect(page.getByTestId('wf-run-page')).toHaveAttribute('data-state', 'succeeded', { timeout: 30_000 });
   // The step itself ran again (not skipped past): its own status is success.
   const retried = (await waitRun(api, run, settled)).nodes.find((n) => n.node_id === 'flaky');
@@ -201,6 +202,22 @@ test('picking Files or Output on a live run stays on that tab without a step in 
   await openRun(page, wf, run);
   await expect(stepPane(page)).toHaveAttribute('data-node-id', 'slow', { timeout: 20_000 });
 
+  const header = page.getByTestId('page-header');
+  const heading = header.getByRole('heading', { level: 1 });
+  await expect(heading.getByRole('button', { name: 'Workflows', exact: true })).toBeVisible();
+  await expect(heading.getByRole('button', { name: 'E2E Live tab stay', exact: true })).toBeVisible();
+  await expect(heading).toContainText(`Run #${run.slice(-8)}`);
+  await expect(header.getByTestId('wf-run-status')).toHaveAttribute('data-status', 'running');
+  await expect(header).toContainText(/1\/2 steps · \d+\.\d+s/);
+  await expect(header.locator('.ph-row')).toHaveCSS('height', '46px');
+  await expect(page.getByRole('separator', { name: 'Resize Run' })).toBeVisible();
+  const activeStep = stepRow(page, 'slow');
+  await expect(activeStep).toHaveAttribute('aria-current', 'true');
+  await expect(activeStep.getByTestId('wf-step-time')).toHaveCSS('font-variant-numeric', 'tabular-nums');
+  await expect(activeStep.locator('.state-dot')).toHaveCSS('animation-name', 'otto-pulse');
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await expect(activeStep.locator('.state-dot')).toHaveCSS('animation-name', 'none');
+
   const orbitTime = page.getByTestId('wf-run-orbit-time');
   await expect(orbitTime).toHaveAttribute('aria-label', /^Running for /);
   await expect(orbitTime).toHaveAttribute('title', /^Running for /);
@@ -319,7 +336,7 @@ test('live conversation opens at bottom, follows tail, and holds scrollTop stead
 
   const conv = page.getByTestId('wf-step-conversation');
   const scroller = conv.locator('.rt-scroll');
-  await expect(conv.getByText('Initial item 28:', { exact: false })).toBeAttached({ timeout: 25_000 });
+  await expect(conv.getByRole('paragraph').filter({ hasText: /^Initial item 28:/ })).toBeAttached({ timeout: 25_000 });
 
   // Single scroll container: `.pane-col` never overflows vertically while showing a live thread.
   const outerOverflow = await page.locator('.pane-col').evaluate((el) => el.scrollHeight - el.clientHeight);

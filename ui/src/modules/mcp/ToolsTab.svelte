@@ -295,7 +295,7 @@
   </div>
 
   {#if !server}
-    <p class="muted pad">Pick a server above (or add one under External servers) to manage its tools.</p>
+    <EmptyState variant="panel" icon="server" title="No server selected" body="Add a server under External servers to manage its tools." />
   {:else if tools.length === 0}
     <LoadState what="tools" {loading} error={loadError} empty onretry={() => void loadTools()}>
       {#snippet emptyView()}

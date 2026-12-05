@@ -356,7 +356,7 @@
 <div class="logs">
   <div class="logs-bar">
     {#if multi}
-      <select class="input sm" bind:value={podFilter} aria-label="Pod" title="Show one pod’s lines">
+      <select class="input log-select" bind:value={podFilter} aria-label="Pod" title="Show one pod’s lines">
         <option value="">all pods{pods.length ? ` (${pods.length})` : ''}</option>
         {#each pods as p (p)}<option value={p}>{p}</option>{/each}
       </select>
@@ -365,15 +365,15 @@
       {/if}
     {/if}
     {#if containers.length > 1 || (multi && containers.length)}
-      <select class="input sm" bind:value={container} aria-label="Container">
+      <select class="input log-select" bind:value={container} aria-label="Container">
         {#if multi}<option value="">all containers</option>{/if}
         {#each containers as c (c.name)}<option value={c.name}>{c.init ? `init: ${c.name}` : c.name}</option>{/each}
       </select>
     {/if}
-    <select class="input sm" bind:value={tail} aria-label="Tail lines" title="Tail">
+    <select class="input log-select" bind:value={tail} aria-label="Tail lines" title="Tail">
       {#each TAILS as t (t)}<option value={t}>tail {t}</option>{/each}
     </select>
-    <select class="input sm" bind:value={since} aria-label="Since" title="Since">
+    <select class="input log-select" bind:value={since} aria-label="Since" title="Since">
       {#each SINCES as s (s.v)}<option value={s.v}>since {s.l}</option>{/each}
     </select>
     <button class="pill-toggle" class:on={follow} onclick={() => (follow = !follow)} aria-pressed={follow} title="Stream new lines (kubectl logs -f)">
@@ -389,10 +389,10 @@
       Wrap
     </button>
     <span class="spacer"></span>
-    <div class="search">
+    <div class="input-group log-search">
       <Icon name="search" size={12} />
       <input dir="auto" bind:this={searchEl} class="search-in" placeholder="Search…" bind:value={search} aria-label="Search logs" />
-      {#if q}<span class="count mono">{matchCount}</span>{/if}
+      {#if q}<span class="count mono num">{matchCount}</span>{/if}
     </div>
     {#if ws.current}
       <button class="icon-btn" onclick={sendLogsToAgent} title="Send visible logs to a running agent (scrubbed & capped preview)" aria-label="Send logs to agent" disabled={!shown.length}><Icon name="send" size={13} /></button>
@@ -476,11 +476,12 @@
     align-items: center;
     gap: 6px;
     padding: 6px 10px;
-    border-bottom: 1px solid var(--border);
+    border-block-end: 1px solid var(--separator);
     flex-wrap: wrap;
     flex-shrink: 0;
   }
-  .input.sm {
+  .logs-bar :global(.pill-toggle.on) { background: var(--sel-fill); border-color: var(--sel-edge); color: var(--text); }
+  .log-select {
     height: 24px;
     font-size: var(--fs-s);
     padding: 0 6px;
@@ -488,31 +489,17 @@
   .spacer {
     flex: 1;
   }
-  .search {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 24px;
-    padding: 0 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-    color: var(--text-dim);
-  }
-  .search:focus-within {
-    border-color: var(--accent-text);
-    box-shadow: 0 0 0 3px var(--accent-soft-strong);
+  .log-search {
+    block-size: 24px;
+    max-inline-size: 100%;
   }
   .search-in {
-    border: none;
-    background: transparent;
-    color: var(--text);
     font-size: var(--fs-s);
-    width: 140px;
-    outline: none;
+    inline-size: 140px;
   }
   .count {
     font-size: var(--fs-xs);
+    font-variant-numeric: tabular-nums;
   }
   .logs-body {
     flex: 1;

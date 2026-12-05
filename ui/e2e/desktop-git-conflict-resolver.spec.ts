@@ -72,8 +72,8 @@ test('pick parts of A and B, preview the output, complete the merge', async ({ p
   await menu.getByRole('menuitem', { name: REPO_NAME }).click();
 
   // The in-progress merge surfaces as a banner; enter the resolver.
-  await expect(page.locator('.merge-banner')).toBeVisible({ timeout: 15_000 });
-  await page.locator('.merge-banner .btn', { hasText: 'Resolve conflicts' }).click();
+  await expect(page.locator('.repoview .notice').getByText('A merge is in progress', { exact: true })).toBeVisible({ timeout: 15_000 });
+  await page.getByRole('button', { name: 'Resolve conflicts', exact: true }).click();
   const resolver = page.locator('.resolver');
   await expect(resolver).toBeVisible();
   const fileRow = resolver.getByTestId('conflict-file').filter({ hasText: 'team.html' });
@@ -113,13 +113,13 @@ test('pick parts of A and B, preview the output, complete the merge', async ({ p
   const markBtn = page.locator('.pane-head .btn.primary');
   await expect(markBtn).toBeEnabled();
   await markBtn.click();
-  const completeBtn = resolver.locator('.resolver-foot .btn.primary');
+  const completeBtn = resolver.getByRole('button', { name: 'Complete merge' });
   await expect(completeBtn).toBeEnabled({ timeout: 10_000 });
   await expect(fileRow).toContainText('Resolved');
   await expect(resolver.getByTestId('conflict-files')).toContainText('1 of 1 resolved');
-  await completeBtn.click();
+  await completeBtn.press('Enter');
 
   // Back on the graph, no merge banner — and the merge commit is in the log.
   await expect(page.locator('.resolver')).toHaveCount(0, { timeout: 15_000 });
-  await expect(page.locator('.merge-banner')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Resolve conflicts', exact: true })).toHaveCount(0);
 });

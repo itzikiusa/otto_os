@@ -136,10 +136,10 @@ test.describe('connections hub', () => {
     await expect(mysqlRow).toContainText('MySQL · 127.0.0.1:3306 · never opened');
     await expect(sshRow).toContainText('SSH · ssh.example.com');
 
-    // (2) ONE filter menu (no chip rows): Kafka → only the cluster; the
+    // (2) ONE filter menu (no chip rows): Brokers → only the cluster; the
     //     filter shows as one removable chip.
     await page.getByTestId('conn-filter').click();
-    await page.getByRole('menuitemcheckbox', { name: 'Kafka', exact: true }).click();
+    await page.getByRole('menuitemcheckbox', { name: 'Brokers', exact: true }).click();
     await expect(clusterRow).toBeVisible();
     await expect(sshRow).toHaveCount(0);
     await expect(mysqlRow).toHaveCount(0);
@@ -156,10 +156,10 @@ test.describe('connections hub', () => {
     await expect(clusterRow).toBeVisible();
 
     // (4) Search narrows by name / host / section.
-    await page.getByRole('searchbox', { name: 'Search connections' }).fill('hub-my');
+    await page.getByRole('combobox', { name: 'Search connections' }).fill('hub-my');
     await expect(mysqlRow).toBeVisible();
     await expect(sshRow).toHaveCount(0);
-    await page.getByRole('searchbox', { name: 'Search connections' }).fill('');
+    await page.getByRole('combobox', { name: 'Search connections' }).fill('');
 
     // (5) The row ⋯ holds the row actions; Test runs on demand only.
     await mysqlRow.hover();

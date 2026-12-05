@@ -493,7 +493,7 @@
       <label for="cf-dsn">Paste a connection URI</label>
       <div class="dsn-row">
         <input dir="ltr" id="cf-dsn"
-          class="input mono"
+          class="input mono grow"
           bind:value={dsnValue}
           placeholder="mysql://user:pass@host:3306/db"
           spellcheck="false"
@@ -549,9 +549,8 @@
       {#each (['dev', 'staging', 'prod'] as Environment[]) as e (e)}
         <button
           type="button"
-          class="env-chip"
-          class:selected={environment === e}
-          class:prod={e === 'prod'}
+          class="chip"
+          class:bad={e === 'prod' && environment === e}
           aria-pressed={environment === e}
           onclick={() => (environment = e)}
         >{e}</button>
@@ -559,7 +558,7 @@
       {#if suggestProd}
         <button
           type="button"
-          class="chip prod-suggest"
+          class="chip bad"
           onclick={() => (environment = 'prod')}
           title="The name or host looks like production — mark as Production to enable safety guardrails"
         >Mark as Production?</button>
@@ -727,7 +726,7 @@
       {#if creatingSection}
         <div class="section-new">
           <input dir="auto" aria-label="New section name"
-            class="input"
+            class="input grow"
             bind:value={newSectionName}
             placeholder="New section name"
             onkeydown={(e) => {
@@ -769,7 +768,7 @@
     <span class="group-label" id="cf-kind-label">Kind</span>
     <div class="kind-row" role="group" aria-labelledby="cf-kind-label">
       {#each kinds as k (k)}
-        <button class="kind-chip" class:selected={kind === k} aria-pressed={kind === k} onclick={() => setKind(k)}>{kindLabels[k]}</button>
+        <button type="button" class="chip" aria-pressed={kind === k} onclick={() => setKind(k)}>{kindLabels[k]}</button>
       {/each}
     </div>
   </div>
@@ -1057,23 +1056,6 @@
     flex-wrap: wrap;
     gap: 6px;
   }
-  .kind-chip {
-    height: 24px;
-    padding: 0 10px;
-    border-radius: 999px;
-    border: 1px solid var(--border);
-    background: var(--surface-2);
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-    cursor: pointer;
-    transition: background var(--dur-fast) ease-out, border-color var(--dur-fast) ease-out, color var(--dur-fast) ease-out;
-  }
-  .kind-chip.selected {
-    background: var(--accent-soft);
-    border-color: var(--accent-line);
-    color: var(--accent-text);
-    font-weight: 500;
-  }
   .env-head {
     display: flex;
     align-items: center;
@@ -1085,9 +1067,11 @@
     align-items: center;
     gap: 6px;
   }
-  .prod-suggest {
+  .env-row button[aria-pressed] { text-transform: capitalize; }
+  /* Production keeps its danger tone when the shared pressed style applies. */
+  .env-row button.bad[aria-pressed='true'] {
     color: var(--danger);
-    border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+    border-color: color-mix(in srgb, var(--danger) 35%, transparent);
     background: var(--danger-soft);
   }
   .secret-wrap {
@@ -1108,30 +1092,6 @@
   .kbd {
     font-size: var(--fs-xs);
     opacity: 0.7;
-  }
-  .env-chip {
-    height: 24px;
-    padding: 0 12px;
-    border-radius: 999px;
-    border: 1px solid var(--border);
-    background: var(--surface-2);
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-    cursor: pointer;
-    text-transform: capitalize;
-    transition: background var(--dur-fast) ease-out, border-color var(--dur-fast) ease-out, color var(--dur-fast) ease-out;
-  }
-  .env-chip.selected {
-    background: var(--accent-soft);
-    border-color: var(--accent-line);
-    color: var(--accent-text);
-    font-weight: 500;
-  }
-  /* Production selected → red danger styling. */
-  .env-chip.prod.selected {
-    background: var(--danger-soft);
-    border-color: color-mix(in srgb, var(--danger) 55%, transparent);
-    color: var(--danger);
   }
   .hint.danger {
     color: var(--danger);
@@ -1196,10 +1156,6 @@
     flex: 1;
     min-width: 0;
   }
-  .section-new .input {
-    flex: 1;
-    min-width: 0;
-  }
   /* DSN / URI paste import */
   .field-error {
     margin: -4px 0 8px;
@@ -1211,10 +1167,6 @@
     gap: 6px;
     align-items: center;
     margin-bottom: 8px;
-  }
-  .dsn-row .input {
-    flex: 1;
-    min-width: 0;
   }
   /* Inline unsaved-config test outcome (footer, before the buttons). */
   .test-result {

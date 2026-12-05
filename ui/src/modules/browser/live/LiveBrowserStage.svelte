@@ -123,6 +123,15 @@
     if (!inspectorOpen) oninspectorchange(true);
   }
 
+  export function elementPicking(): boolean {
+    return inspectPicking;
+  }
+
+  export function toggleElementPicker(): void {
+    inspectPicking = !inspectPicking;
+    if (inspectPicking) inspectorTab = 'element';
+  }
+
   export function back(): void {
     remoteView?.back();
   }
@@ -195,7 +204,7 @@
       {inspected}
       {inspectPicking}
       bind:activeTab={inspectorTab}
-      ontogglepick={() => (inspectPicking = !inspectPicking)}
+      ontogglepick={toggleElementPicker}
       onclear={() => {
         dropPending();
         consoleEntries = [];

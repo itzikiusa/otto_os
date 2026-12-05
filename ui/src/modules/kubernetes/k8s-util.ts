@@ -40,11 +40,13 @@ export function formatAge(seconds: number | null | undefined): string {
 }
 
 export function healthClass(h: K8sHealth | null | undefined, status?: string): string {
-  if (h) return `health-${h}`;
   const s = (status ?? '').toLowerCase();
-  if (/running|succeeded|ready|active|bound|healthy|synced|complete/.test(s)) return 'health-ok';
+  if (h === 'progressing' && s === 'paused') return 'health-warn';
+  if (h) return `health-${h}`;
   if (/crash|error|fail|backoff|evicted|degraded|notready|unknown/.test(s)) return 'health-bad';
+  if (/paused|suspended|warning/.test(s)) return 'health-warn';
   if (/pending|creating|init|progress|terminating|waiting/.test(s)) return 'health-progressing';
+  if (/running|succeeded|ready|active|bound|healthy|synced|complete/.test(s)) return 'health-ok';
   return '';
 }
 

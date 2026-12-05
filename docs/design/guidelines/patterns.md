@@ -12,33 +12,7 @@ actions and keyboard use.
 People need to see at a glance **which agents exist, what each one is doing,
 and whether one needs them**.
 
-Every surface (sidebar row, tab, tile, pane header, composer, terminal
-overlay) derives the state from **one function**, `sessionState(session,
-liveStatus, needsYou, { stale })` in `ui/src/lib/status.ts`, and draws it with
-`StatusDot state={…}` (and, where words fit, its `label`/`hint`). One state is
-one dot, one label and one tone everywhere:
-
-| State (`key`) | Label | Dot | Tone | Meaning |
-|---|---|---|---|---|
-| `working` | Working | `--status-working`, pulsing | success | Actively producing output right now |
-| `running` | Running | `--accent` | info | Alive, not currently producing |
-| `idle` | Idle | `--status-idle` | neutral | Waiting, nothing expected |
-| `needs-you` | Needs you | `--status-warn`, pulsing | warning | Blocked on a person: a question, an approval, or input. **The only amber state.** |
-| `suspended` | Suspended — resumes on open | hollow `--status-idle` ring (↻ in the sidebar and tabs) | neutral | Parked to save memory; opening it resumes (`--resume`). Calm, not an alert. |
-| `ended` | Ended | faded `--status-idle` | neutral | Stopped normally, not resumable |
-| `failed` | Failed (exit N) | `--status-exited` | danger | Exited with a non-zero code. Say why in words nearby. |
-| `stale` | Reconnecting… | hollow `--status-working` ring, no pulse | neutral | Was working/running, but the events socket is down, so the claim can't be trusted |
-
-Runs, steps and jobs (Workflows, Swarm, Mission Control, Scheduled Tasks,
-Reviews, Skills eval) use `runStatus(raw)` from the same file and render with
-`StatusBadge`: success/ok/done/completed → **Succeeded** (success), error/failed
-→ **Failed** (danger), pending/queued → **Queued** (neutral), waiting →
-**Waiting** (warning), running → **Running** (info, pulsing dot),
-cancelled/canceled → **Cancelled** (neutral), skipped → **Skipped** (neutral).
-Running is never the success green. Environments use `EnvBadge` (`envTone`):
-prod → danger, staging → warning, dev → neutral.
-
-Pulses (`StatusDot`, `StatusBadge`) stop under `prefers-reduced-motion`.
+Use the shared status mapping in [status.ts](../../../ui/src/lib/status.ts) and the matching status components. Keep active work, attention, suspended work and stale telemetry distinct.
 
 Rules:
 
@@ -210,9 +184,11 @@ Never auto-approve silently. A "remember my choice" option is explicit
 reversible in Settings.
 
 **Prod guardrails.** Connections marked `prod` refuse writes and DDL by default,
-and a prod tab shows a red rail and banner (`ConnectionForm.svelte`, the
-database tab). Any new feature that can act on a connection, cluster or account
-inherits the same environment marking and confirmation.
+and a prod view says so with an `EnvBadge` (in the `PageHeader` badge slot or
+the row) and, where it matters, a `Notice` — never a coloured rail or edge bar
+(`ConnectionForm.svelte`, the database tab). Any new feature that can act on a
+connection, cluster or account inherits the same environment marking and
+confirmation.
 
 ## 6. Data-dense views
 
@@ -268,14 +244,8 @@ inherits the same environment marking and confirmation.
   verification, a request). It is red, ends in "…" and confirms **only when an
   agent session or worktree is discarded** (Swarm runs, Run with Otto, a
   workflow run). The confirm button repeats the verb ("Stop run").
-- The request can sit in a menu (`danger: true` row) or be a `.btn.danger`.
-  The **commit** happens in the confirm dialog, whose red filled button repeats
-  the verb ("Delete").
-- A `danger: true` menu row that opens that confirm ends in "…" ("Delete…",
-  "Delete space…"); `npm run check` enforces it (`danger-menu-ellipsis`). A
-  danger row that acts at once with nothing to confirm (removing a Home widget,
-  which re-adds from *Add widget*) keeps a plain label and carries
-  `ui-guards: allow`.
+- Use a quiet destructive trigger and name the action on the confirmation button.
+
 - Say what else goes with it: "Its token is removed from the Keychain", "3
   runs and their logs are deleted".
 - Prefer designs that don't need a confirm: archive instead of delete, versions
@@ -303,20 +273,6 @@ without a mouse.
 **⌘K is Spotlight.** Register your module's main verbs with the command
 registry (`lib/commands.svelte.ts`) from an `$effect`, under an owner key. The
 effect's cleanup unregisters them.
-
-```ts
-import { registry } from '../../lib/commands.svelte';
-
-$effect(() => {
-  if (!proof.detail) return registry.register('proof', []);
-  const pack = proof.detail.pack;
-  return registry.register('proof', [
-    { id: 'proof.assemble', title: 'Assemble proof pack', group: 'Proof',
-      keywords: 'rebuild refresh evidence', run: () => assemble(pack.id) },
-    { id: 'proof.waive', title: 'Waive proof pack…', group: 'Proof', run: openWaive },
-  ]);
-});
-```
 
 - `group` is the module name, `keywords` holds synonyms, and `shortcut` is a
   display-only hint. Titles are sentence case. A trailing `…` means the
@@ -421,20 +377,7 @@ buttons; a per-row request to fill line 3 (read it from the list you have).
 
 One vocabulary on top of `lib/status.ts` (§1); **never a bare dot, never
 colour alone**:
-
-| For | Words | Function |
-|---|---|---|
-| Threads sidebar | Approval · Question · Failed · Limited · Working 18s · Done (calm rows show the time) | `statusWord` |
-| Session rows elsewhere (Home, Agents) | Needs you / Approval / Question · Failed · Limited · Working 18s · Done · Idle · Stopped | `sessionWord` |
-| Subagents | Working · Needs you · Done · Failed · Limited · Stopped | `subagentWord` |
-| Resources (connections, accounts, clusters) | Connected · Can’t connect · Needs sign-in · Not checked | `resourceWord` |
-| Runs and steps (Workflows) | Approval / Question / Verify / Limited / Needs you · Blocked · Out of budget · Failed · Working 12m · Waiting · Queued · 2nd · Paused · Done · Canceled; steps add Starting · Finishing · Timed out · Signed out · Skipped · Stopped · Not run | `runWord` / `stepWord` (`modules/workflows/runs/runWords.ts`, with their own tones) |
-
-`wordTone(word)` gives the one tone: `--warning` (Approval, Question, Needs
-you, Limited, Needs sign-in), `--danger` (Failed, Can’t connect),
-`--success` (Done, Connected), calm `--text-dim` for everything else
-(Working is calm: it moves, it does not need you). "Unknown" is never shown —
-say "Not checked".
+Use the existing mappings in [statusWords.ts](../../../ui/src/lib/statusWords.ts) and workflow `runWords.ts`. Use “Not checked” when the value is unverified.
 
 ### Details card — `DetailsCard`
 

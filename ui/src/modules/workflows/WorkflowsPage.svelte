@@ -1,6 +1,6 @@
 <script lang="ts">
-  // Workflows (ux.md §1): one route switch. `#/workflows` is Runs (the
-  // inbox, the module's landing tab), `#/workflows/all` the definitions,
+  // Workflows (ux.md §1): one route switch. `#/workflows` uses the saved
+  // landing tab, `#/workflows/runs` opens Runs, `#/workflows/all` the definitions,
   // `#/workflows/<wf>` the editor, `#/workflows/<wf>/optimize` the Optimize
   // review and `#/workflows/<wf>/runs/<run>[/<node>[/<child>]]` the run page
   // — the address notices and "Copy link" have always handed out. The editor,
@@ -8,8 +8,13 @@
   // the Runs · Workflows header, the start form (Run…, Run again…), the list
   // the screens share, ⌘K and the agent UI port.
   import { onDestroy, untrack } from 'svelte';
+  import Badge from '../../lib/components/Badge.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
+  import CustomizeViewButton from '../../lib/components/CustomizeViewButton.svelte';
+  import { pagePrefs, type ViewCustomization } from '../../lib/stores/pagePrefs.svelte';
+  import EmptyState from '../../lib/components/EmptyState.svelte';
+  import { ui } from '../../lib/stores/ui.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -41,7 +46,15 @@
   import { parseWorkflowsRoute, runDeepLink, runRoutePath } from './runRoute';
   import { workflowsUi } from './workflowsUiState.svelte';
 
-  const route = $derived(parseWorkflowsRoute(router.parts));
+  const customization = {
+    pageId: 'workflows',
+    actions: [{ id: 'new', label: 'New workflow' }, { id: 'templates', label: 'Templates' }, { id: 'refresh', label: 'Refresh' }],
+    defaultActions: ['new'],
+    views: [{ id: 'workflows', label: 'Workflows' }, { id: 'runs', label: 'Runs' }],
+    fallbackView: 'runs',
+  } satisfies ViewCustomization;
+  const pinned = $derived(pagePrefs.pinnedActions(customization.pageId, customization.defaultActions));
+  const route = $derived(parseWorkflowsRoute(router.parts, untrack(() => pagePrefs.defaultView(customization.pageId, customization.fallbackView, customization.views))));
   const routeWorkflowId = $derived(route.view === 'runs' || route.view === 'list' ? null : route.workflowId);
 
   // The workspace's workflows: the Workflows tab, the inbox's filter, the
@@ -101,7 +114,15 @@
 
   // ── the start form (Run…, Run again…) and New workflow ─────────────────
   let starting = $state<{ workflow: Workflow | null; prefill?: { input: unknown; from: string; originLabel?: string }; typicalMs?: number | null } | null>(null);
-  let creating = $state(false);
+  let creating = $state<'new' | 'templates' | null>(null);
+
+  function headerMenu(tab: 'runs' | 'list'): MenuItem[] {
+    return [
+      ...(ws.currentId && !viewport.isPhone && !pinned.includes('new') ? [{ label: 'New workflow', icon: 'plus', action: () => { creating = 'new'; } }] : []),
+      ...(ws.currentId && !viewport.isPhone && !pinned.includes('templates') ? [{ label: 'Templates', icon: 'list', action: () => { creating = 'templates'; } }] : []),
+      ...(ws.currentId && !pinned.includes('refresh') ? [{ label: 'Refresh', icon: 'refresh', action: () => refreshActiveView(tab) }] : []),
+    ];
+  }
 
   function startRun(wf: Workflow | null = null): void {
     starting = { workflow: wf };
@@ -122,7 +143,7 @@
     }
   }
   function created(wf: Workflow): void {
-    creating = false;
+    creating = null;
     workflows = [wf, ...workflows.filter((w) => w.id !== wf.id)];
     router.go(`workflows/${wf.id}`);
   }
@@ -134,7 +155,7 @@
   /** "Runs of this workflow": the Runs tab, filtered. */
   function runsOf(workflowId: string): void {
     workflowsUi.runsFilter = workflowId;
-    router.go('workflows');
+    router.go('workflows/runs');
   }
 
   function runMenu(r: InboxRun): MenuItem[] {
@@ -165,7 +186,7 @@
   $effect(() => {
     const open = routeWorkflowId;
     return registry.register('workflows', [
-      { id: 'workflows.new', title: 'New workflow…', group: 'Workflows', keywords: 'create describe generate automation template', run: () => (creating = true) },
+      { id: 'workflows.new', title: 'New workflow…', group: 'Workflows', keywords: 'create describe generate automation template', run: () => (creating = 'new') },
       { id: 'workflows.blank', title: 'New blank workflow', group: 'Workflows', keywords: 'create empty canvas', run: () => void newBlank() },
       { id: 'workflows.run', title: 'Run workflow…', group: 'Workflows', keywords: 'start execute input', run: () => startRun(workflows.find((w) => w.id === open) ?? null) },
       ...(open && route.view === 'editor'
@@ -209,50 +230,60 @@
 <div class="wf-root">
 {#if route.view === 'runs' || route.view === 'list'}
   {@const tab = route.view}
-  <PageHeader title="Workflows" tabsPlacement={viewport.isPhone ? 'below' : 'inline'} more={() => [{ label: 'Refresh', icon: 'refresh', action: () => refreshActiveView(tab) }]}>
+  <PageHeader title="Workflows" class="wf-overview-header" tabsPlacement={viewport.isPhone ? 'below' : 'inline'} more={ws.currentId && (!pinned.includes('refresh') || (!viewport.isPhone && (!pinned.includes('new') || !pinned.includes('templates')))) ? () => headerMenu(tab) : undefined}>
     {#snippet tabs()}
       <div class="segmented" role="tablist" tabindex="-1" aria-label="Workflows view" onkeydown={(e) => onTabKey(e, { activate: 'click' })}>
-        <button type="button" role="tab" data-testid="wf-tab-runs" tabindex={tab === 'runs' ? 0 : -1} aria-selected={tab === 'runs'} class:active={tab === 'runs'} onclick={() => router.go('workflows')}>
-          Runs{#if needsCount}<span class="needs" title="{needsCount} waiting on you">{needsCount}</span>{/if}
+        <button type="button" class="runs-tab" role="tab" data-testid="wf-tab-runs" tabindex={tab === 'runs' ? 0 : -1} aria-selected={tab === 'runs'} class:active={tab === 'runs'} onclick={() => router.go('workflows/runs')}>
+          Runs{#if needsCount}<Badge tone="warn" label={String(needsCount)} title="{needsCount} waiting on you" />{/if}
         </button>
         <button type="button" role="tab" data-testid="wf-tab-workflows" tabindex={tab === 'list' ? 0 : -1} aria-selected={tab === 'list'} class:active={tab === 'list'} onclick={() => router.go('workflows/all')}>Workflows</button>
       </div>
     {/snippet}
     {#snippet actions()}
       <AutomateGuideButton current="workflows" />
+      <CustomizeViewButton {...customization} />
+      {#if ws.currentId && pinned.includes('refresh')}
+        <button type="button" class="icon-btn" aria-label="Refresh" title="Refresh" data-icon="refresh" onclick={() => refreshActiveView(tab)}><Icon name="refresh" size={14} /></button>
+      {/if}
+      {#if ws.currentId && !viewport.isPhone && pinned.includes('templates')}
+        <button type="button" class="btn small" data-icon="list" onclick={() => (creating = 'templates')}>Templates</button>
+      {/if}
       {#if tab === 'runs' && workflows.length}
         <button type="button" class="btn primary" onclick={() => startRun()}><Icon name="play" size={12} /> Run…</button>
-      {:else if tab === 'list' && workflows.length && !viewport.isPhone}
-        <button type="button" class="btn primary" onclick={() => (creating = true)}><Icon name="plus" size={12} /> New workflow</button>
+      {/if}
+      {#if ws.currentId && workflows.length && !viewport.isPhone && pinned.includes('new')}
+        <button type="button" class="btn small" class:primary={tab === 'list'} data-icon="plus" onclick={() => (creating = 'new')}><Icon name="plus" size={12} /> New workflow</button>
       {/if}
     {/snippet}
   </PageHeader>
   <PageBody padded={false}>
-    {#if !loading && !error && !workflows.length && !ws.activeWorkflowRuns.length}
+    {#if ws.currentId && !loading && !error && !workflows.length && !ws.activeWorkflowRuns.length}
       <!-- A first visit: which Automate tool fits, beside the empty state. -->
       <div class="read-col wf-guide"><AutomateGuide current="workflows" open /></div>
     {/if}
-    {#if tab === 'runs' && error && !workflows.length}
+    {#if !ws.currentId}
+      <EmptyState variant="page" icon="workbench" title="Add a workspace to get started"
+        body="Workflows and their runs belong to a workspace." actionLabel="Add workspace" actionIcon="plus"
+        onaction={() => (ui.newWorkspaceOpen = true)} />
+    {:else if tab === 'runs' && error && !workflows.length}
       <!-- Without its workflows the inbox would claim "No workflows yet". -->
       <div class="read-col"><LoadState what="workflows" variant="page" {error} onretry={() => void load()} /></div>
-    {:else if tab === 'runs' && ws.currentId}
-      <!-- Mounted once a workspace is selected: a cold load would otherwise ask for `/workspaces//workflow-runs`, then load Recent a second time. -->
-      <RunsInbox workspaceId={ws.currentId} active={ws.activeWorkflowRuns} workflows={workflows} bind:workflowFilter={workflowsUi.runsFilter} refreshKey={runsRefreshTick}
-        onopen={(wf, run) => router.go(runRoutePath(wf, run))} menu={runMenu} onrun={() => startRun()} onnewworkflow={viewport.isPhone ? undefined : () => (creating = true)} />
-      <div class="read-col wf-older"><OlderLoopsLink workspaceId={ws.currentId} /></div>
     {:else if tab === 'runs'}
-      <!-- No workspace selected yet. -->
+      <RunsInbox workspaceId={ws.currentId} active={ws.activeWorkflowRuns} workflows={workflows} bind:workflowFilter={workflowsUi.runsFilter} refreshKey={runsRefreshTick}
+        onopen={(wf, run) => router.go(runRoutePath(wf, run))} menu={runMenu} onrun={() => startRun()} onnewworkflow={viewport.isPhone ? undefined : () => (creating = 'new')} />
+      <div class="read-col wf-older"><OlderLoopsLink workspaceId={ws.currentId} /></div>
     {:else}
-      <LazyMount lazy={WorkflowListLazy} what="workflows" props={{ workflows, loading, error, onretry: () => void load(), onopen: (wf: Workflow) => router.go(`workflows/${wf.id}`), onrun: (wf: Workflow) => startRun(wf), menu: workflowMenu, onnew: viewport.isPhone ? undefined : () => (creating = true) }} />
+      <LazyMount lazy={WorkflowListLazy} what="workflows" props={{ workflows, loading, error, onretry: () => void load(), onopen: (wf: Workflow) => router.go(`workflows/${wf.id}`), onrun: (wf: Workflow) => startRun(wf), menu: workflowMenu, onnew: viewport.isPhone ? undefined : () => (creating = 'new') }} />
     {/if}
   </PageBody>
 {:else if route.view === 'run'}
   {#key route.runId}
     {@const r = route}
     <LazyMount lazy={RunPageLazy} what="the run" props={{
-      workspaceId: ws.currentId ?? '', workflowId: r.workflowId, runId: r.runId, nodeId: r.nodeId ?? null, childId: r.childId ?? null,
+      workspaceId: ws.currentId ?? '', workflowId: r.workflowId, workflowLabel: workflows.find((w) => w.id === r.workflowId)?.name,
+      runId: r.runId, nodeId: r.nodeId ?? null, childId: r.childId ?? null,
       onselect: (n: string | null, c: string | null) => router.go(runRoutePath(r.workflowId, r.runId, n, c)),
-      onback: () => router.go('workflows'),
+      onback: () => router.go('workflows/runs'),
       onopenworkflow: () => router.go(`workflows/${r.workflowId}`),
       onrunagain: (run: WorkflowRun) => void runAgain(run),
     }} />
@@ -274,7 +305,7 @@
 <!-- The Goal form: "A goal…", ⌘K "New goal…" and every staged hand-off (Insights, the Automate guide, an older loop's Continue). -->
 {#if ws.currentId}<GoalHost workspaceId={ws.currentId} />{/if}
 {#if creating && ws.currentId}
-  <LazyMount lazy={NewWorkflowLazy} what="New workflow" quiet onerror={() => (creating = false)} props={{ workspaceId: ws.currentId, oncreated: created, onclose: () => (creating = false) }} />
+  <LazyMount lazy={NewWorkflowLazy} what="New workflow" quiet onerror={() => (creating = null)} props={{ workspaceId: ws.currentId, templatesOnly: creating === 'templates', oncreated: created, onclose: () => (creating = null) }} />
 {/if}
 
 <style>
@@ -283,6 +314,14 @@
     flex-direction: column;
     block-size: 100%;
     min-block-size: 0;
+    font-variant-numeric: tabular-nums;
+  }
+  .wf-root :global(.page-header-bar) { background: var(--surface); }
+  .wf-root :global(.wf-overview-header .ph-title) { font-size: var(--fs-xl); font-weight: 600; }
+  .wf-root :global(.segmented > button[aria-selected='true']) {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    box-shadow: none;
   }
   .wf-older {
     padding-block-end: var(--sp-6);
@@ -290,13 +329,5 @@
   .wf-guide {
     padding-block-start: var(--sp-6);
   }
-  .needs {
-    margin-inline-start: var(--sp-2);
-    padding-inline: 6px;
-    border-radius: 999px;
-    background: var(--warning-soft);
-    color: var(--warning);
-    font-size: var(--fs-xs);
-    font-weight: 600;
-  }
+  .runs-tab { display: inline-flex; align-items: center; gap: var(--sp-2); font-variant-numeric: tabular-nums; }
 </style>

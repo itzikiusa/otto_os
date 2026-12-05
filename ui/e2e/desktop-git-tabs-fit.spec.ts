@@ -174,7 +174,7 @@ test('Focus is a page-level view, not a repo sub-tab', async ({ page }) => {
   const focus = page.getByRole('button', { name: 'Focus', exact: true });
   await focus.click();
   await expect(focus).toHaveAttribute('aria-pressed', 'true');
-  await expect(page.locator('.rv-tabs')).toHaveCount(0);
+  await expect(page.locator('.rv-tabs').getByRole('tab')).toHaveCount(0);
   await expect(page.locator('h1.ph-title')).toContainText('Focus');
   // The repo toolbar is gone in Focus, so the freed room brings branches back.
   await expect(page.locator('.git-tablist')).toHaveAttribute('data-branches', 'all');
@@ -187,6 +187,9 @@ test('Focus is a page-level view, not a repo sub-tab', async ({ page }) => {
   await expect(page.locator('.rv-tabs')).toBeVisible();
   // The Side panel's Git tab has no Focus either.
   await openPage(page, 'home');
-  await page.locator('.rstrip').getByRole('button', { name: 'Git', exact: true }).click();
+  await page.getByTestId('page-header').getByTestId('open-side-panel').click();
+  await page.getByRole('button', { name: 'Open another tab' }).click();
+  await page.getByRole('menuitemcheckbox', { name: 'Git', exact: true }).click();
+  await expect(page.getByTestId('rpanel-tab-git')).toHaveAttribute('aria-selected', 'true');
   await expect(page.locator('.rpanel .rv-tabs').getByRole('tab', { name: 'Focus' })).toHaveCount(0);
 });

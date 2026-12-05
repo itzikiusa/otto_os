@@ -8,7 +8,7 @@ import { expectFullyInViewport, openPage } from './helpers';
 // ─────────────────────────────────────────────────────────────────────────────
 // GitKraken-style WIP flow on the commit graph (desktop-browser only).
 //
-// There is no Changes view: a dirty working tree renders as a dashed "// WIP"
+// There is no Changes view: a dirty working tree renders as a dashed "WIP"
 // row pinned above the graph, and History opens with it selected — the
 // staging / commit panel in the right detail pane. This spec drives the full
 // loop: dirty repo → History on the WIP row → stage via the panel → commit →
@@ -77,7 +77,7 @@ test('WIP row → stage → commit, all on the graph', async ({ page }) => {
   // The dirty working tree renders as the dashed WIP row above the graph.
   const wipRow = page.locator('.wip-row');
   await expect(wipRow).toBeVisible({ timeout: 15_000 });
-  await expect(wipRow).toContainText('// WIP');
+  await expect(wipRow).toHaveAccessibleName(/WIP.*Working tree/);
   await expect(wipRow).toContainText('2 files changed');
 
   // History lands on it: the staging panel is open in the right detail pane,

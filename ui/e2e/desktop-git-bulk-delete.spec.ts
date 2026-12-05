@@ -108,7 +108,7 @@ test('LOCAL trash → Select merged → with their remote copies: one request, s
   await page.getByRole('button', { name: 'Delete several local branches', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'Delete branches' });
   await expect(dialog).toBeVisible();
-  await dialog.getByRole('button', { name: 'Select merged', exact: true }).click();
+  await dialog.getByRole('button', { name: /^Select merged \(\d+\)$/ }).click();
   await dialog.getByText('Also delete their remote branches').click();
   await dialog.getByRole('button', { name: 'Delete 8 branches…', exact: true }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'Delete 8 remote branches', exact: true }).click();
@@ -142,7 +142,7 @@ test('REMOTE trash opens on Remote; branches on two remotes go in one request', 
   const dialog = page.getByRole('dialog', { name: 'Delete branches' });
   await expect(dialog.getByRole('tab', { name: /^Remote/ })).toHaveAttribute('aria-selected', 'true');
   for (const b of ['upstream/legacy-1', 'upstream/legacy-2', 'origin/' + FEATURES[0], 'origin/' + FEATURES[1]]) {
-    await dialog.getByRole('checkbox', { name: 'Select ' + b, exact: true }).check();
+    await dialog.getByRole('checkbox', { name: 'Select remote ' + b, exact: true }).check();
   }
   await dialog.getByRole('button', { name: 'Delete 4 branches…', exact: true }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'Delete 4 remote branches', exact: true }).click();
@@ -163,7 +163,7 @@ test('a row\'s "Delete multiple branches…" with an unmerged branch: one reques
   await page.locator('.refs-panel').getByText('unmerged', { exact: true }).first().click({ button: 'right' });
   await page.locator('.ctx-menu').getByRole('menuitem', { name: 'Delete multiple branches…' }).click();
   const dialog = page.getByRole('dialog', { name: 'Delete branches' });
-  await dialog.getByRole('checkbox', { name: 'Select ' + FEATURES[2], exact: true }).check();
+  await dialog.getByRole('checkbox', { name: 'Select local ' + FEATURES[2], exact: true }).check();
   await dialog.getByRole('button', { name: 'Delete 2 branches…', exact: true }).click();
   await page.getByRole('dialog', { name: 'Force-delete unmerged branches' }).getByRole('button', { name: 'Force delete 1' }).click();
   await expect(dialog.getByRole('list', { name: 'Delete results' }).getByRole('listitem')).toHaveCount(2, { timeout: 30_000 });

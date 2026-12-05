@@ -33,6 +33,7 @@
   import Icon, { type IconName } from '../../../lib/components/Icon.svelte';
   import ProviderIcon from '../../../lib/components/ProviderIcon.svelte';
   import AgentChip from '../../../lib/components/AgentChip.svelte';
+  import Badge from '../../../lib/components/Badge.svelte';
   import Markdown from './Markdown.svelte';
   import WorkSteps from './WorkSteps.svelte';
   import TasksBlock from './TasksBlock.svelte';
@@ -252,7 +253,7 @@
     {@render pendingChip(s.block.text)}
   {:else if s.block.kind === 'artifact'}
     {@const a = s.block.artifact}
-    <button class="chip artifact" dir="ltr" onclick={() => openArtifact(a)} title={a.url ?? a.path ?? a.label}>
+    <button class="chip turn-artifact" dir="ltr" onclick={() => openArtifact(a)} title={a.url ?? a.path ?? a.label}>
       <Icon name={artifactIcon(a)} size={12} /> {a.label}
       {#if a.path && !a.url}<Icon name="eye" size={12} />{/if}
     </button>
@@ -314,7 +315,7 @@
         {:else if b.kind === 'queued' && b.op === 'enqueue' && ctx.queuedLive.includes(b.text) && (showSystem || !b.injected)}
           {@render pendingChip(b.text)}
         {:else if b.kind === 'notice' && showSystem}
-          <span class="chip note" title={b.note.body ?? ''}>{b.note.title}</span>
+          <div class="turn-note"><Badge label={b.note.title} title={b.note.body ?? ''} /></div>
         {/if}
       {/each}
     </div>
@@ -748,20 +749,13 @@
     overflow-wrap: anywhere;
     min-width: 0;
   }
-  .chip.note {
+  .turn-note { align-self: flex-start; max-inline-size: 100%; }
+  .turn-artifact {
     align-self: flex-start;
-    color: var(--text-dim);
-  }
-  .chip.artifact {
-    align-self: flex-start;
-    gap: 4px;
     color: var(--text);
-    cursor: pointer;
-    font: inherit;
-    font-size: var(--fs-xs);
     unicode-bidi: isolate;
   }
-  .chip.artifact:hover {
+  .turn-artifact:hover {
     border-color: var(--border-strong);
   }
   .notice {

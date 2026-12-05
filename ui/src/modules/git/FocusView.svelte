@@ -15,6 +15,7 @@
   import { git } from '../../lib/stores/git.svelte';
   import { router } from '../../lib/router.svelte';
   import { openExternal } from '../../lib/external';
+  import Badge from '../../lib/components/Badge.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import ProviderIcon from '../../lib/components/ProviderIcon.svelte';
@@ -296,7 +297,7 @@
         <!-- "All open" lists every open PR across the registered repos, not just
              the user's — the heading says which one is showing. -->
         <span class="fx-title">{prFilter === 'mine' && myHandles.size > 0 ? 'My pull requests' : 'Open pull requests'}</span>
-        <span class="fx-count">{visiblePrRows.length}</span>
+        <Badge tone="accent"><span class="num">{visiblePrRows.length}</span></Badge>
         <span class="grow"></span>
         {#if myHandles.size > 0}
           <div class="segmented" role="group" aria-label="Which pull requests">
@@ -310,7 +311,7 @@
       </header>
 
       {#if prsLoading}
-        <div style="padding: 10px"><Skeleton rows={4} height={26} /></div>
+        <Skeleton rows={4} height={26} label="pull requests" />
       {:else if prGroups.length === 0}
         {@const linked = prCandidateRepos(git.allRepos).length}
         <div class="fx-empty dim">
@@ -325,7 +326,7 @@
           <div class="fx-group-head">
             <ProviderIcon provider={forge} size={13} />
             <span>{forgeLabel[forge] ?? forge}</span>
-            <span class="fx-count">{rows.length}</span>
+            <Badge tone="accent"><span class="num">{rows.length}</span></Badge>
           </div>
           {#each rows as row (row.repo.id + '#' + row.pr.number)}
             <div class="fx-pr">
@@ -367,7 +368,7 @@
     <section class="fx-section">
       <header class="fx-head">
         <span class="fx-title">My {tracker} work</span>
-        {#if !workLoading && work.length > 0}<span class="fx-count">{work.length}</span>{/if}
+        {#if !workLoading && work.length > 0}<Badge tone="accent"><span class="num">{work.length}</span></Badge>{/if}
         <span class="grow"></span>
         {#if issueAccounts.length > 1}
           <select class="input fx-account" bind:value={issueAccountId} title="Issue-tracker account">
@@ -391,7 +392,7 @@
           <button class="btn small" onclick={() => router.go('settings/jira')}><Icon name="ticket" size={12} /> Add account…</button>
         </div>
       {:else if workLoading}
-        <div style="padding: 10px"><Skeleton rows={5} height={24} /></div>
+        <Skeleton rows={5} height={24} label="work items" />
       {:else if workError}
         <LoadState variant="compact" what="your {tracker} work" error={workError} empty onretry={() => void loadWork(issueAccountId)} />
       {:else if work.length === 0}
@@ -430,7 +431,7 @@
       </button>
     {/snippet}
     {#if quickLoading}
-      <div style="padding: 12px"><Skeleton rows={6} height={20} /></div>
+      <Skeleton rows={6} height={20} label="item details" />
     {:else if quickIssue}
       <div class="fx-quick-body">
         <div class="fx-quick-summary">{quickIssue.summary}</div>
@@ -488,16 +489,6 @@
     letter-spacing: 0.06em;
     text-transform: uppercase;
     color: var(--text-dim);
-  }
-  .fx-count {
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    min-width: 16px;
-    padding: 0 4px;
-    border-radius: 999px;
-    background: var(--accent-soft);
-    color: var(--accent-text);
-    text-align: center;
   }
   .grow {
     flex: 1;

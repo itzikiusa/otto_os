@@ -5,6 +5,7 @@
   import { NO_WORKSPACE } from '../../lib/labels';
   import { sectionLabel } from './sections';
   import SectionIntro from './SectionIntro.svelte';
+  import SettingToggle from './SettingToggle.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   // Channels settings page: per-workspace Slack + Telegram + Webhook integration config.
   import { api, baseUrl } from '../../lib/api/client';
@@ -553,7 +554,7 @@
   <PageHeader title={sectionLabel('channels')} subtitle="Slack, Telegram and webhook bridges" />
   <PageBody width="readable">
   <WorkspaceScope readonly={access.note} />
-  <SectionIntro>Configure Slack, Telegram and inbound webhook integrations per workspace. Tokens and webhook keys are stored in the <strong>macOS Keychain</strong>, never in Otto’s database.</SectionIntro>
+  <SectionIntro>Configure workspace integrations for Slack, Telegram and webhooks, with credentials stored in the <strong>macOS Keychain</strong>.</SectionIntro>
 
   {#if !wsId}
     <!-- No workspace selected -->
@@ -639,19 +640,14 @@
           </div>
           <div class="ch-actions">
             {#if intg && configured}
-              <label class="checkbox-row ch-enabled" title={intg.enabled ? `Stop the ${label} bridge` : `Start the ${label} bridge`}>
-                <input
-                  type="checkbox"
-                  checked={intg.enabled} disabled={!access.configure}
-                  onchange={async (e) => {
-                    const el = e.currentTarget;
-                    await toggleEnabled(intg);
-                    // A failed save leaves the saved value — show it, not the click.
-                    el.checked = integrations.find((i) => i.channel === channel)?.enabled ?? false;
-                  }}
-                />
-                Enabled
-              </label>
+              <SettingToggle
+                label="Enabled"
+                accessibleLabel={`${label} bridge enabled`}
+                title={intg.enabled ? `Stop the ${label} bridge` : `Start the ${label} bridge`}
+                checked={intg.enabled}
+                disabled={!access.configure}
+                onchange={() => toggleEnabled(intg)}
+              />
               <!-- Send a test message to confirm the token + default chat work. -->
               <button
                 class="btn small ch-tool"
@@ -700,11 +696,7 @@
     width={500}
     onclose={() => (editOpen = false)}
   >
-    <!-- Enabled -->
-    <label class="checkbox-row modal-check">
-      <input id="ch-enabled" type="checkbox" bind:checked={fEnabled} />
-      Enabled
-    </label>
+    <SettingToggle id="ch-enabled" label="Enabled" checked={fEnabled} onchange={(value) => { fEnabled = value; }} />
 
     {#if editChannel === 'webhook'}
       <!-- Inbound URL (read-only) — what the external system POSTs to. -->
@@ -864,17 +856,14 @@
         </span>
       {/if}
       {#if editChannel !== 'webhook' && fAllowedUsers.trim() === ''}
-        <label class="checkbox-row modal-check">
-          <input id="ch-open" type="checkbox" bind:checked={fOpenToAll} />
-          Open to everyone
-        </label>
+        <SettingToggle id="ch-open" label="Open to everyone" checked={fOpenToAll} onchange={(value) => { fOpenToAll = value; }} />
         {#if fOpenToAll}
           <span class="hint warn" role="note">
             Anyone who can message the bot — in any {editChannel === 'slack' ? 'channel it’s in, or by DM' : 'chat it’s in'} — can run an agent on this Mac.
           </span>
         {:else if needsAllowedUser}
-          <span class="hint warn" id="ch-users-err" use:announceShown={{ text: `Add at least one allowed user ID above, or check “Open to everyone” before enabling ${channelLabel(editChannel)}.`, assertive: true }}>
-            Add at least one allowed user ID above, or check “Open to everyone” before enabling {channelLabel(editChannel)}.
+          <span class="hint warn" id="ch-users-err" use:announceShown={{ text: `Add at least one allowed user ID above, or turn on “Open to everyone” before enabling ${channelLabel(editChannel)}.`, assertive: true }}>
+            Add at least one allowed user ID above, or turn on “Open to everyone” before enabling {channelLabel(editChannel)}.
           </span>
         {/if}
       {/if}
@@ -895,13 +884,12 @@
       </span>
     </div>
 
-    <!-- Agent reply -->
-    <label class="checkbox-row modal-check">
-      <input id="ch-agent" type="checkbox" bind:checked={fAgentReply} />
-      {editChannel === 'webhook'
-        ? 'Relay only the agent\'s marked reply (⟦otto-send⟧)'
-        : 'Agent posts the final reply itself'}
-    </label>
+    <SettingToggle
+      id="ch-agent"
+      label={editChannel === 'webhook' ? "Relay only the agent's marked reply (⟦otto-send⟧)" : 'Agent posts the final reply itself'}
+      checked={fAgentReply}
+      onchange={(value) => { fAgentReply = value; }}
+    />
 
     <!-- Reply instructions (only when agent reply on) -->
     {#if fAgentReply}
@@ -925,7 +913,7 @@
         title={needsSecret
           ? `Enter the ${editChannel === 'webhook' ? 'webhook key' : 'bot token'} first`
           : needsAllowedUser
-            ? 'Add an allowed user, or check “Open to everyone”, first'
+            ? 'Add an allowed user, or turn on “Open to everyone”, first'
             : undefined}
         onclick={save}
       >
@@ -961,9 +949,6 @@
   .ch-status { font-size: var(--fs-s); color: var(--text-dim); margin-block-start: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .channel-card.off .ch-label, .channel-card.off .ch-icon { opacity: 0.6; }
   .ch-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
-  .ch-enabled { font-size: var(--fs-s); color: var(--text-dim); margin-inline-end: 4px; cursor: pointer; }
-  .checkbox-row input { width: 15px; height: 15px; margin: 0; accent-color: var(--accent); }
-  .modal-check { margin-block-end: 12px; cursor: pointer; }
   .reply-area { resize: vertical; font-family: inherit; line-height: 1.5; }
   /* Input + inline action button(s) on one row (webhook URL/key fields). */
   .row-inline { display: flex; align-items: center; gap: 6px; }

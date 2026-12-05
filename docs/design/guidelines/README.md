@@ -1,10 +1,5 @@
 # Otto design guidelines
 
-The rules every Otto UI feature follows, whether a person or a coding agent
-builds it. They are grounded in the code that exists today: every token,
-component and helper named here is real. Where something is still on an
-unmerged branch or only proposed, it is marked (see [Status markers](#status-markers)).
-
 Otto is used mostly by technical people, and that is never a reason for it to
 look unfinished. The goal is a tool that feels like a well-made Mac app: calm,
 dense where it has to be, consistent from one module to the next, and quiet
@@ -29,13 +24,8 @@ screen.
 2. **Content first, chrome quiet.** The eye should land on the user's data or on
    the single primary action. Accent colour is for selection, focus and the
    primary action, and nothing else. If the navigation is the brightest thing on
-   screen, the design is wrong. (It used to be: see the lime active item in the
-   [visual review](#background-reading).)
-3. **Dense but readable.** Technical users want a lot on screen, so get density
-   from tight spacing and good alignment, never from tiny text:
-   - body text is 13 px
-   - nothing a user has to read is smaller than 11 px
-   - there is one type scale
+   screen, reduce the emphasis on the navigation.
+3. **Dense but readable.** Use tight spacing, good alignment and the shared type scale.
 4. **One product, not 30 pages.** Every page:
    - picks one of the [page archetypes](./layout.md#4-page-archetypes)
    - renders the shared `PageHeader`, `PageBody` and `EmptyState`
@@ -99,10 +89,7 @@ The user also pointed to two outside references:
 The ambient backdrop and the glass chrome are shipped
 ([foundations.md §7](./foundations.md#7-translucency-vibrancy-and-the-ambient-backdrop)),
 and Home is the desktop they frame ([layout.md → Home](./layout.md#home-the-desktop)).
-The floating command bar is **built**: one shared `FloatingBar` over the content
-column and in the ⌥Space panel; see
-[layout.md → Floating command bar](./layout.md#7-floating-command-bar). None of
-it is a licence to put glass behind list, detail or settings content.
+The [floating command bar](./layout.md#7-floating-command-bar) is the shared entry point for commands and Ask Otto.
 
 ## How to use these docs
 
@@ -126,64 +113,13 @@ a component API changed, fix the doc in the same PR.
 | Marker | Meaning |
 |---|---|
 | (none) | Shipped. Use it. |
-| **Proposed** | A design direction with no code yet. Don't reference tokens or components marked Proposed. `npm run check` fails on an undefined `var(--x)`. |
+| **Proposed** | A proposal awaiting implementation. |
 | **TBD** | An open decision or a planned follow-up. |
 
 ## Checklist for a new feature or page
 
-A short version. The full list is [review-checklist.md](./review-checklist.md).
-
-1. **Place it.**
-   - Add the module to `SIDEBAR_MODULES` (`ui/src/lib/sidebar.ts`) with a
-     unique icon, a short label (module names are proper nouns: "Scheduled
-     Tasks"), its `group` and `keywords`.
-   - Don't hand-write a ⌘K "Go to" entry; it is generated from the registry
-     (see [layout.md → Sidebar](./layout.md#2-sidebar)).
-2. **Pick an archetype.** List/detail, workbench/editor, dashboard, settings
-   form, or canvas/studio. Follow that archetype's rules in
-   [layout.md](./layout.md#4-page-archetypes).
-3. **Use the chrome.**
-   - One `PageHeader` (a title, at most one primary action, overflow priorities
-     on the rest).
-   - `PageBody` with `width="full"` or `"readable"`.
-   - `EmptyState variant="page"` for an empty page.
-4. **Use tokens only.** Semantic colours (`--danger`, `--success`…), the
-   `--fs-*` scale and `--radius-*`. No hex values in module styles and no font
-   sizes below 11 px.
-5. **Use the shared components.**
-   - `.btn` and `.icon-btn` for buttons, and `Modal` for dialogs.
-   - `confirmer` for confirmations and text prompts. Never native
-     `confirm()`/`prompt()`.
-   - `ctxMenu` for menus and `toasts` for action results.
-   - Design all four states: loading, empty, error and loaded.
-6. **Make it keyboard-reachable.**
-   - Register ⌘K commands for the main verbs.
-   - Every icon button has an `aria-label` and a `title`.
-7. **Agents.** Attribute agent output, keep it a draft until applied, and put a
-   confirmation in front of anything outward-facing.
-8. **Verify.**
-   - `npm run check` passes.
-   - Test in light and dark at 1440 px and on a phone.
-   - Floating UI passes `expectFullyInViewport` with enough items to overflow.
-   - No horizontal page scroll.
+Use the [review checklist](./review-checklist.md) for new pages.
 
 ## Background reading
 
-The 2026-09-23 design pass that motivated these guidelines produced:
-
-- **Visual review**: a screenshot sweep of all 30 routes in both schemes, plus
-  1100/1024 px widths and a phone. It has the top-10 fixes and per-module
-  notes: the lime active item, the flat 27-item sidebar, "pick one" detail
-  panes, four empty-state styles, 25 font sizes, and more.
-- **Code audit**: counts and file:line evidence.
-  - 55 CSS variables used but never defined; the ui-guards now block these.
-  - 583 raw colours.
-  - 15 native `confirm()`/`prompt()` calls; now blocked.
-  - 1,040 custom-styled buttons.
-  - 358 local chip/badge style blocks.
-  - 35 z-index values.
-  - 172 suppressed a11y warnings.
-  - a proposed roadmap for primitives.
-
-Both are working documents from that pass. This directory is the durable
-outcome.
+The September 2026 audits informed the design rules here. The current static checks live in [ui-guards.mjs](../../../ui/scripts/ui-guards.mjs).

@@ -39,7 +39,7 @@ async function editDeploy(page: Page) {
   const tree = page.locator('.tree');
   await tree.getByText('runbooks', { exact: true }).click();
   await tree.getByText('deploy', { exact: true }).click();
-  await page.locator('.mode-btn[title^="Edit"]').click();
+  await page.getByTestId('vault-view-mode').getByRole('button', { name: 'Edit', exact: true }).click();
   const editor = page.locator('.cm-content');
   await expect(editor).toBeVisible();
   await editor.click();
@@ -139,10 +139,10 @@ test('⋯ → Rebuild search index confirms, rebuilds, and search still answers'
   await openPage(page, 'vault');
   await page.getByTestId('page-header').getByRole('button', { name: 'More actions', exact: true }).click();
   await page.getByRole('menuitem', { name: 'Rebuild search index' }).click();
-  await page.getByRole('button', { name: 'Rebuild', exact: true }).click();
+  await page.getByRole('dialog', { name: 'Rebuild search index?' }).getByRole('button', { name: 'Rebuild', exact: true }).click();
   await expect(page.getByText('Rebuilding the search index', { exact: true })).toBeVisible();
   await page.getByRole('tablist', { name: 'Vault views' }).getByRole('tab', { name: 'Search' }).click();
-  const query = page.getByRole('searchbox', { name: 'Search this vault' });
+  const query = page.getByRole('combobox', { name: 'Search this vault' });
   await query.fill('charging customer');
   await query.press('Enter');
   await expect(page.locator('.hit .t', { hasText: 'Orders API' })).toBeVisible({ timeout: 15_000 });

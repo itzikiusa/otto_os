@@ -229,7 +229,7 @@
           >
             <div class="t">
               {#if l.kind === 'embed'}<span class="embed-ic" title="Embedded"><Icon name="image" size={12} /></span>{/if}{l.alias ?? l.raw_target}
-              {#if !l.dst_path}<span class="ghost">unresolved</span>{/if}
+              {#if !l.dst_path}<Badge variant="outline" label="Unresolved" />{/if}
             </div>
           </button>
         {/each}
@@ -292,17 +292,17 @@
                       {@const str = typeof item === 'string' ? item : JSON.stringify(item)}
                       {@const wiki = typeof item === 'string' ? parseWikiVal(item) : null}
                       {#if k === 'tags'}
-                        <button type="button" class="prop-link" onclick={() => vault.searchTag(str.replace(/^#/, ''))}>#{str.replace(/^#/, '')}</button>
+                        <button type="button" class="prop-link" onclick={() => vault.searchTag(str.replace(/^#/, ''))}><Badge tone="accent" label={`#${str.replace(/^#/, '')}`} /></button>
                       {:else if wiki}
-                        <button type="button" class="prop-link" onclick={(e) => openOrCreateOutgoing(null, wiki, Boolean(e.metaKey || e.ctrlKey))}>{wiki}</button>
+                        <button type="button" class="prop-link" onclick={(e) => openOrCreateOutgoing(null, wiki, Boolean(e.metaKey || e.ctrlKey))}><Badge tone="accent" label={wiki} title={wiki} /></button>
                       {:else}
-                        <span class="prop-val">{str}</span>
+                        <Badge variant="outline" label={str} title={str} />
                       {/if}
                     {/each}
                   </div>
                 {:else if typeof v === 'string' && parseWikiVal(v)}
                   {@const wiki = parseWikiVal(v)!}
-                  <button type="button" class="prop-link" onclick={(e) => openOrCreateOutgoing(null, wiki, Boolean(e.metaKey || e.ctrlKey))}>{wiki}</button>
+                  <button type="button" class="prop-link" onclick={(e) => openOrCreateOutgoing(null, wiki, Boolean(e.metaKey || e.ctrlKey))}><Badge tone="accent" label={wiki} title={wiki} /></button>
                 {:else}
                   {typeof v === 'string' ? v : JSON.stringify(v)}
                 {/if}
@@ -391,7 +391,6 @@
   .item .t { font-size: var(--fs-s); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .item .ctx { font-size: var(--fs-xs); color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .item.unresolved .t { color: var(--text-dim); }
-  .ghost { font-size: var(--fs-xs); border: 1px dashed var(--text-dim); border-radius: var(--radius-s); padding: 0 4px; margin-inline-start: 6px; color: var(--text-dim); }
   .none { font-size: var(--fs-xs); color: var(--text-dim); padding: 4px 8px; }
   .none.ok { color: var(--success); display: flex; align-items: center; gap: 4px; }
   .none.warn { color: var(--warning); }
@@ -400,12 +399,8 @@
   .props .k { color: var(--text-dim); white-space: nowrap; }
   .props tr.okf .k { color: var(--accent-text); }
   .prop-chips { display: flex; flex-wrap: wrap; gap: 4px; }
-  .prop-link {
-    border: 1px solid var(--border); border-radius: 999px; background: var(--accent-soft); color: var(--accent-text);
-    padding: 0 6px; font: inherit; font-size: var(--fs-xs); cursor: pointer;
-  }
-  .prop-link:hover { border-color: var(--accent-line); }
-  .prop-val { border: 1px solid var(--border); border-radius: var(--radius-s); padding: 0 4px; color: var(--text); }
+  .prop-link { min-inline-size: 0; padding: 0; border: 0; background: none; cursor: pointer; }
+  .prop-link:hover { filter: brightness(1.08); }
   .okf-actions { display: flex; gap: 6px; padding: 2px 4px 6px; }
   .embed-ic { display: inline-flex; vertical-align: -1px; margin-inline-end: 4px; color: var(--text-dim); }
   .finding.err .t b { color: var(--danger); }

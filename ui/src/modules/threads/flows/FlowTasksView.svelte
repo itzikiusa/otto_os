@@ -5,8 +5,8 @@
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import FlowBadge from './FlowBadge.svelte';
+  import FlowThreadLink from './FlowThreadLink.svelte';
   import { TASK_STATUS, compactNumber, taskMeta } from './flowModel';
-  import { openFlowThread } from './flowNav';
   import { harnessLabel, modelLabel } from './flowProviders';
   import { plural } from '../../../lib/plural';
 
@@ -45,12 +45,7 @@
           {#if t.assigned_provider}<span>{harnessLabel(t.assigned_provider)}{t.assigned_model ? ` · ${modelLabel(t.assigned_provider, t.assigned_model)}` : ''}</span>{/if}
           {#if t.fix_attempts > 0}<span>{plural(t.fix_attempts, 'fix attempt')}</span>{/if}
           {#if t.tokens_used}<span>{compactNumber(t.tokens_used)} tokens</span>{/if}
-          {#if t.assigned_session_id}
-            {@const sid = t.assigned_session_id}
-            <button type="button" class="ftv-link" data-testid="flow-task-open-{t.id}" onclick={() => void openFlowThread(sid)}>
-              <Icon name="external" size={12} />Open worker thread
-            </button>
-          {/if}
+          <FlowThreadLink sessionId={t.assigned_session_id} testid="flow-task-open-{t.id}" />
         </div>
         {#if t.skill_checks.length > 0 || t.required_skills.length > 0}
           <div class="ftv-checks" aria-label="Skill and eval checks">
@@ -150,25 +145,6 @@
     background: var(--surface-2);
     font-family: var(--font-mono);
     font-size: var(--fs-xs);
-  }
-  .ftv-link {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 0;
-    border: 0;
-    background: none;
-    color: var(--accent-text);
-    font: inherit;
-    cursor: pointer;
-  }
-  .ftv-link:hover {
-    text-decoration: underline;
-  }
-  @media (pointer: coarse) {
-    .ftv-link {
-      min-block-size: 44px;
-    }
   }
   .ftv-check {
     display: inline-flex;

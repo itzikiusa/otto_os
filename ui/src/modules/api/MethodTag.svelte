@@ -26,18 +26,25 @@
 
 <style>
   .mtag {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding-inline: 4px;
+    border-radius: var(--radius-s);
     font-family: var(--font-mono);
     font-size: var(--fs-xs);
     font-weight: 600;
+    font-variant-numeric: tabular-nums;
     letter-spacing: .06em;
     color: var(--text-dim);
+    background: var(--surface-2);
     flex-shrink: 0;
   }
   .fixed {
-    width: 36px;
+    inline-size: 38px;
   }
-  .get { color: var(--success); }
-  .post { color: var(--info); }
-  .put { color: var(--warning); }
-  .delete { color: var(--danger); }
+  .get { color: var(--success); background: var(--success-soft); }
+  .post { color: var(--info); background: var(--info-soft); }
+  .put { color: var(--warning); background: var(--warning-soft); }
+  .delete { color: var(--danger); background: var(--danger-soft); }
 </style>

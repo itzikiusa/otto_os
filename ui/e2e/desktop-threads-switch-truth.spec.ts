@@ -70,7 +70,7 @@ async function mock(page: Page, rows: Record<string, unknown>[], snaps: Record<s
 test('a model switch shows in the timeline and the turn names what ran; a person-asked answer can be handed over', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   const parent = row('switch-parent', 'Switch parent', { model: 'claude-sonnet-4-5', effort: 'high' });
-  const child = row('switch-child', 'Ask Codex', { provider: 'codex', parent_id: 'switch-parent', meta: { child_of: { id: 'switch-parent', by: 'person' } } });
+  const child = row('switch-child', 'Ask Codex', { provider: 'codex', parent_id: 'switch-parent', last_turn_status: 'completed', meta: { child_of: { id: 'switch-parent', by: 'person' } } });
   const sent = await mock(page, [parent, child], {
     'switch-parent': {
       turns: [{ id: 't1', ordinal: 1, status: 'completed', started_at: ts, completed_at: ts, model: 'claude-sonnet-4-5', effort: 'high' }],
@@ -103,6 +103,8 @@ test('a model switch shows in the timeline and the turn names what ran; a person
   // F6: the answer came back to the person; one click hands it to Claude.
   const card = thread.getByTestId('runtime-child-switch-child');
   await expect(card).toHaveAttribute('data-state', 'done');
+  await card.locator('button[aria-expanded]').click();
+  await expect(card.getByTestId('runtime-child-answer-switch-child')).toContainText('Use a queue.');
   const hand = thread.getByTestId('runtime-child-handover-switch-child');
   await expect(hand).toHaveText('Send the answer to Claude');
   await hand.click();

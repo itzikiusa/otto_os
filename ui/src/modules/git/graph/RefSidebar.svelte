@@ -514,8 +514,17 @@
     opacity: 0.6;
     cursor: progress;
   }
-  /* The checked-out branch: accent text and the check pip (the tint is the
-     list's selection). */
+  .refs-panel :global(.side-row:has(> .ref-row)) {
+    border-radius: 0;
+    border-block-end: 1px solid var(--separator);
+  }
+  .refs-panel :global(.side-row.selected:has(> .ref-row)),
+  .refs-panel :global(.side-row:has(> .ref-row.current)) {
+    background: var(--accent-soft);
+  }
+  .refs-panel :global(.side-row.selected:has(> .ref-row):not(:focus-within)) {
+    box-shadow: none;
+  }
   .refs-panel :global(.ref-row.current) {
     color: var(--accent-text);
   }

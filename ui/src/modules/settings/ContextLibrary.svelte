@@ -354,7 +354,7 @@
           </ListPane>
         {/snippet}
         <div class="lib-content">
-          <SectionIntro>The single source of truth materialized into each workspace’s CLIs. Edits here reach agents at the <strong>next session spawn</strong>, not running sessions. This is the raw file view: install or update bundled skills in <button type="button" class="intro-link" onclick={() => router.go('skills-eval/bundled')}>Skills Lab → Bundled</button>, and edit, test or evaluate one in <button type="button" class="intro-link" onclick={() => router.go('skills-eval')}>Skills Lab</button> — all three read and write this same library.</SectionIntro>
+          <SectionIntro>Edits apply to new sessions, and skills can also be installed in <button type="button" class="intro-link" onclick={() => router.go('skills-eval/bundled')}>Skills Lab → Bundled</button> or edited and tested in <button type="button" class="intro-link" onclick={() => router.go('skills-eval')}>Skills Lab</button>.</SectionIntro>
           <!-- Default soul selector (souls tab only) -->
           {#if tab === 'souls' && entries.length > 0}
             <div class="default-soul field">

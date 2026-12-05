@@ -399,8 +399,6 @@
     flex-wrap: wrap;
     gap: 4px;
     margin-top: 8px;
-  }
-  .fa {
     align-items: center;
   }
   .fa-gate {
@@ -445,7 +443,6 @@
   }
   /* Touch targets on phone/tablet. */
   @media (max-width: 1024px) {
-    .fa .btn.small,
-    .fa .icon-btn { min-height: 36px; min-width: 36px; }
+    .fa > button { min-block-size: var(--hit-min); min-inline-size: var(--hit-min); }
   }
 </style>

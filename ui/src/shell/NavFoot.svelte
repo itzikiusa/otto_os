@@ -69,14 +69,14 @@
       <button type="button" class="me" aria-haspopup="menu" onclick={account} title={`${name} — account`} aria-label={`Account: ${name}, ${role}`} data-testid="nav-account">
         <span class="avatar" aria-hidden="true">{(name || '?').slice(0, 1).toUpperCase()}</span>
         <span class="me-t">
-          <span class="me-n">{name}</span>
-          <span class="me-s">{role}</span>
+          <span class="me-n ellipsis">{name}</span>
+          <span class="me-s ellipsis">{role}</span>
         </span>
       </button>
       <UpdateRestart />
       <button
         type="button"
-        class="foot-btn"
+        class="icon-btn foot-btn"
         class:on={router.module === 'walkthroughs'}
         aria-current={router.module === 'walkthroughs' ? 'page' : undefined}
         onclick={() => router.openModule('walkthroughs')}
@@ -85,12 +85,12 @@
       >
         <Icon name="help" size={16} />
       </button>
-      <button type="button" class="foot-btn" onclick={() => ui.toggleSidebarEdit()} title="Customize sidebar" aria-label="Customize sidebar" data-testid="sidebar-edit-toggle">
+      <button type="button" class="icon-btn foot-btn" onclick={() => ui.toggleSidebarEdit()} title="Customize sidebar" aria-label="Customize sidebar" data-testid="sidebar-edit-toggle">
         <Icon name="sliders" size={16} />
       </button>
       <button
         type="button"
-        class="foot-btn"
+        class="icon-btn foot-btn"
         class:on={router.module === 'settings'}
         aria-current={router.module === 'settings' ? 'page' : undefined}
         onclick={() => router.openModule('settings')}
@@ -123,7 +123,7 @@
     align-items: center;
     gap: 8px;
     /* The avatar stays whole when the update's Restart button shares the row. */
-    min-inline-size: 30px;
+    min-inline-size: 32px;
     block-size: 36px;
     padding-inline: 2px 6px;
     border: none;
@@ -138,8 +138,8 @@
     display: grid;
     place-items: center;
     flex-shrink: 0;
-    inline-size: 26px;
-    block-size: 26px;
+    inline-size: 24px;
+    block-size: 24px;
     border-radius: 50%;
     background: linear-gradient(145deg, var(--tint-insight), var(--accent-solid));
     color: var(--accent-contrast);
@@ -152,12 +152,6 @@
     min-inline-size: 0;
     line-height: 1.2;
   }
-  .me-n,
-  .me-s {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
   .me-n {
     font-size: var(--fs-s);
     font-weight: 600;
@@ -167,20 +161,10 @@
     color: var(--text-dim);
   }
   .foot-btn {
-    display: grid;
-    place-items: center;
-    flex-shrink: 0;
     inline-size: 28px;
     block-size: 28px;
-    padding: 0;
-    border: none;
-    border-radius: var(--radius-s);
-    background: transparent;
-    color: var(--text-dim);
-    cursor: pointer;
   }
-  .me:hover,
-  .foot-btn:hover {
+  .me:hover {
     background: var(--hover);
     color: var(--text);
   }

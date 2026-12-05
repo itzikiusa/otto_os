@@ -39,7 +39,7 @@
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { RESIZE_TITLE_VERTICAL } from '../../lib/paneResizer';
   import { nextTabAfterClose } from './gitUiHelpers';
-  import { firstNeedingPr } from './prStatus';
+  import { initialSelection, rememberSelection } from '../../lib/lastSelection';
 
   interface Props {
     repoId: string;
@@ -189,10 +189,17 @@
     prWorkspace.open(repoId, pr.number, opts.background);
     if (!opts.background) phoneOpen = true;
   }
-  /** Open on an item: with nothing open, the list opens on what needs you, else its first row. */
+  const selectionKey = $derived(`git.prs.${repoId}`);
+  $effect(() => {
+    if (tabs.active !== null) rememberSelection(selectionKey, String(tabs.active));
+  });
+
+  /** Restore a visible PR, otherwise open the first row on initial load. */
   function openFirst(prs: PrSummary[]): void {
+    listEmpty = false;
     if (tabs.active !== null) return;
-    const pr = firstNeedingPr(prs, (p) => p.is_mine ?? false) ?? prs[0];
+    const id = initialSelection(selectionKey, prs, (pr) => String(pr.number));
+    const pr = prs.find((row) => String(row.number) === id);
     if (!pr) return;
     remember(pr);
     prWorkspace.open(repoId, pr.number);
@@ -277,11 +284,11 @@
 </script>
 
 {#snippet paneToggles()}
-  <button class="prw-icon" aria-pressed={paneOpen && paneView === 'details'} aria-label="Details" title="Details: reviewers, checks, labels (⌥⌘B)"
+  <button class="icon-btn prw-pane-toggle" aria-pressed={paneOpen && paneView === 'details'} aria-label="Details" title="Details: reviewers, checks, labels (⌥⌘B)"
     onclick={() => togglePane('details')} data-testid="pr-details-toggle">
     <Icon name="info" size={13} />
   </button>
-  <button class="prw-icon prw-agent-open" aria-pressed={agentShown} aria-label={agentLabel} title={agentLabel} onclick={() => togglePane('agent')}
+  <button class="icon-btn prw-pane-toggle prw-agent-open" aria-pressed={agentShown} aria-label={agentLabel} title={agentLabel} onclick={() => togglePane('agent')}
     data-testid="pr-agent-open" data-status={agentLive ?? 'idle'}>
     <Icon name="sparkle" size={13} />
     {#if !agentShown && (agentLive === 'working' || agentLive === 'needs-you')}<span class="prw-agent-dot" class:needs={agentLive === 'needs-you'} aria-hidden="true"></span>{/if}
@@ -377,7 +384,7 @@
                 onkeydown={(e) => onTabKeydown(e, n)}
               >
                 <Icon name="pr" size={12} />
-                <span class="prw-tab-num">#{n}</span>
+                <span class="prw-tab-num num">#{n}</span>
                 {#if title}<span class="prw-tab-title">{title}</span>{/if}
               </button>
               <button class="prw-tab-x" aria-label="Close #{n}" title="Close #{n}" onclick={() => closeTab(n)}>
@@ -386,7 +393,7 @@
             </div>
           {/each}
         </nav>
-        <button class="prw-icon" bind:this={findPrBtnEl} aria-label="Find a pull request" title="Find a pull request" onclick={focusSearch}><Icon name="plus" size={13} /></button>
+        <button class="icon-btn" bind:this={findPrBtnEl} aria-label="Find a pull request" title="Find a pull request" onclick={focusSearch}><Icon name="plus" size={13} /></button>
         <span class="grow"></span>
         {@render paneToggles()}
       </div>
@@ -408,11 +415,7 @@
             />
           {/key}
         {:else}
-          <EmptyState
-            icon="pr"
-            title="No pull request open"
-            body="Pick one from the list — ⌘-click opens it in the background, and you can select several and open them together."
-          />
+          <EmptyState variant="panel" icon="pr" title="Find a pull request" actionLabel="Search pull requests" onaction={focusSearch} />
         {/if}
       </div>
     </section>
@@ -492,7 +495,7 @@
     color: var(--text-dim);
   }
   .prw-tab:hover { background: var(--hover); }
-  .prw-tab.active { background: var(--surface-2); border-color: var(--border); color: var(--text); }
+  .prw-tab.active { background: var(--sel-fill); border-color: var(--sel-edge); color: var(--text); }
   .prw-tab-btn {
     display: inline-flex;
     align-items: center;
@@ -506,9 +509,9 @@
     font-size: var(--fs-s);
     cursor: pointer;
   }
-  .prw-tab-num { font-variant-numeric: tabular-nums; font-weight: 600; }
+  .prw-tab-num { font-weight: 600; font-variant-numeric: tabular-nums; }
   .prw-tab-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 130px; }
-  .prw-tab-x, .prw-icon {
+  .prw-tab-x {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -521,9 +524,7 @@
   .prw-tab-x { width: 18px; height: 18px; margin-inline-end: 4px; opacity: 0.6; }
   .prw-tab-x:hover, .prw-tab.active .prw-tab-x { opacity: 1; }
   .prw-tab-x:hover { background: var(--hover); color: var(--text); }
-  .prw-icon { width: 26px; height: 26px; flex: none; }
-  .prw-icon:hover { background: var(--hover); color: var(--text); }
-  .prw-icon[aria-pressed='true'] { color: var(--accent-text); background: var(--accent-soft); }
+  .prw-pane-toggle[aria-pressed='true'] { color: var(--text); background: var(--sel-fill); }
   .prw-agent-open { position: relative; }
   .prw-agent-dot {
     position: absolute;
@@ -542,6 +543,6 @@
   .prw-card { padding: 12px; }
   /* Touch: the strip's controls take a finger. */
   @media (pointer: coarse) {
-    .prw-icon, .prw-tab-x { width: 44px; height: 44px; }
+    .prw-tab-x { width: 44px; height: 44px; }
   }
 </style>

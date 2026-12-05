@@ -186,9 +186,9 @@ test('viewing another run is not stomped by an in-flight run started from the pa
   const json = form.getByTestId('wf-start-json');
   await expect(json).toHaveValue('{}');
   await expect(form.getByTestId('wf-start-send-to')).toHaveValue('page');
-  await json.fill('{ "result_channel": "slack", "result_chat": "<channel id — optional>" }');
+  await json.fill('{ "msg": "<message — optional>" }');
   await page.getByTestId('wf-start-run').click();
-  await expect(form).toContainText('result_chat');
+  await expect(form).toContainText('Replace the placeholder in “msg”');
   await expect(form).toBeVisible();
   await json.fill('{ "fail": true }');
   await page.getByTestId('wf-start-run').click();
@@ -200,7 +200,7 @@ test('viewing another run is not stomped by an in-flight run started from the pa
 
   // Now open the OLD, completed run from the Runs inbox — the user wants to
   // inspect it while the new one keeps running in the background.
-  await page.getByRole('button', { name: 'Back to runs' }).click();
+  await page.getByTestId('page-header').getByRole('button', { name: 'Workflows', exact: true }).click();
   await runRow(page, oldRunId).click();
   const old = runPage(page, oldRunId);
   await expect(old).toHaveAttribute('data-state', 'succeeded', { timeout: 10_000 });

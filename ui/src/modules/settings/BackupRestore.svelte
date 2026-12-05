@@ -170,10 +170,7 @@
 <div class="settings-section">
   <PageHeader title={sectionLabel('backup')} subtitle="Archives, Git sync and exports" />
   <PageBody width="readable">
-  <SectionIntro>
-    Everything here stays on this Mac unless you push a Git backup to a remote. Credentials are never included
-    unless you explicitly export connection passwords.
-  </SectionIntro>
+  <SectionIntro>Backups stay on this Mac unless you push them to a Git remote.</SectionIntro>
 
   <FullBackup />
   <GitBackup />

@@ -52,6 +52,7 @@ function apiCalls(page: Page): string[] {
 test('opening MCP asks for what waits and four sentences, nothing catalog-wide', async ({ page }) => {
   // Nothing pending here, whatever another spec left waiting on the shared daemon.
   await page.route('**/api/v1/mcp/approvals?status=pending', (route) => route.fulfill({ json: [] }));
+  await page.route('**/api/v1/mcp/approvals/count?status=pending', (route) => route.fulfill({ json: { count: 0 } }));
   const calls = apiCalls(page);
   await page.goto('/#/mcp');
   const summary = page.getByTestId('mcp-summary');
@@ -61,6 +62,7 @@ test('opening MCP asks for what waits and four sentences, nothing catalog-wide',
   }
   await expect(summary.getByTestId('mcp-sum-servers')).toContainText('No external MCP servers yet.');
   await expect.poll(() => [...new Set(calls)].sort()).toEqual([
+    'GET /api/v1/mcp/approvals/count?status=pending',
     'GET /api/v1/mcp/approvals?status=denied',
     'GET /api/v1/mcp/approvals?status=pending',
     'GET /api/v1/mcp/auto-approve',

@@ -362,7 +362,7 @@
   <div class="row branch-row" style="gap: 12px; margin-bottom: 12px">
     <div class="field grow" style="margin: 0">
       <label for="pr-src">Source</label>
-      <select id="pr-src" class="input" bind:value={source} disabled={busy}>
+      <select id="pr-src" class="input createpr-input" bind:value={source} disabled={busy}>
         {#each branches as b (b.name)}<option value={b.name}>{b.name}</option>{/each}
       </select>
     </div>
@@ -377,7 +377,7 @@
     ><Icon name="swap" size={14} /></button>
     <div class="field grow" style="margin: 0">
       <label for="pr-tgt">Target</label>
-      <select id="pr-tgt" class="input" bind:value={target} disabled={busy}>
+      <select id="pr-tgt" class="input createpr-input" bind:value={target} disabled={busy}>
         {#each targetNames as n (n)}<option value={n}>{n}</option>{/each}
       </select>
     </div>
@@ -453,12 +453,12 @@
 
   <div class="field">
     <label for="pr-title">Title</label>
-    <input dir="auto" id="pr-title" class="input" bind:value={title} disabled={busy} onkeydown={onSubmitKey} />
+    <input dir="auto" id="pr-title" class="input createpr-input" bind:value={title} disabled={busy} onkeydown={onSubmitKey} />
   </div>
 
   <div class="field">
     <label for="pr-desc">Description <span class="dim">(markdown)</span></label>
-    <textarea dir="auto" id="pr-desc" class="input" rows="6" bind:value={description} disabled={busy} onkeydown={onSubmitKey}></textarea>
+    <textarea dir="auto" id="pr-desc" class="input createpr-input" rows="6" bind:value={description} disabled={busy} onkeydown={onSubmitKey}></textarea>
   </div>
   <!-- Outward: say where it goes and who sees it before the button does it. -->
   <p class="cp-where dim">
@@ -492,7 +492,7 @@
   /* Selects must be able to shrink inside the flex row so a long branch name
      never forces the modal wider than the viewport. */
   .branch-row .field { min-width: 0; }
-  .branch-row select.input { width: 100%; min-width: 0; }
+  .branch-row .createpr-input { inline-size: 100%; min-inline-size: 0; }
   .branch-swap { flex: none; align-self: center; color: var(--text-dim); }
   .branch-swap:hover:not(:disabled) { color: var(--text); }
   .draft-row {
@@ -607,9 +607,8 @@
       transform: rotate(90deg);
     }
     /* Scoped to this modal's own controls so nothing leaks to other pages. */
-    .createpr-form input.input,
-    .createpr-form select.input { height: 40px; font-size: var(--fs-l); }
-    .createpr-form textarea.input { font-size: var(--fs-l); }
-    .draft-row .btn { height: 36px; }
+    .createpr-input { font-size: var(--fs-l); }
+    :is(input, select).createpr-input { block-size: 40px; }
+    .draft-row > button { min-block-size: var(--hit-min); }
   }
 </style>

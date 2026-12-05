@@ -6,6 +6,7 @@
 -->
 <script lang="ts">
   import Icon from '../../../lib/components/Icon.svelte';
+  import { knownThread } from '../threadReveal';
   import { threads } from '../threadsStore.svelte';
   import { threadsChrome } from '../threadsChrome.svelte';
   import { childOf, firstLine } from './childThreads';
@@ -14,13 +15,17 @@
   import { runtimeViews } from './runtimeView.svelte';
   import { messageAttribution } from './timeline';
 
-  let { threadId, onopenparent }: { threadId: string; onopenparent?: (parentId: string) => void } = $props();
+  let { threadId, onopenparent, breadcrumb = false }: {
+    threadId: string;
+    onopenparent?: (parentId: string) => void;
+    breadcrumb?: boolean;
+  } = $props();
 
   const me = $derived(runtimeThreads.get(threadId));
   /** A compared thread counts as a subagent of the first one. */
   const compared = $derived(!childOf(me) && !!councilOf(me) && !!me?.parent_id);
   const of = $derived(childOf(me) ?? (compared && me?.parent_id ? { id: me.parent_id } : null));
-  const parent = $derived(of ? runtimeThreads.get(of.id) : null);
+  const parent = $derived(of ? knownThread(of.id) : undefined);
   /** Back to the parent: shown in a tab or sheet, that closes first. */
   function openParent(pid: string): void {
     if (onopenparent) {
@@ -51,7 +56,10 @@
     </span>
     {#if parent}
       {@const pid = parent.id}
-      <button type="button" class="btn small ghost so-open" data-testid="threads-back-to-parent" onclick={() => openParent(pid)}>Open parent</button>
+      <button type="button" class="btn small ghost so-open" title={`Back to ${parent.title}`} data-testid="threads-back-to-parent" onclick={() => openParent(pid)}>
+        {#if breadcrumb}<Icon name="chevronLeft" size={12} />{/if}
+        <span class="ellipsis">{#if breadcrumb}Back to <bdi>{parent.title}</bdi>{:else}Open parent{/if}</span>
+      </button>
     {/if}
   </div>
 {/if}
@@ -75,6 +83,7 @@
     color: var(--text);
     font-weight: 600;
   }
+  .so-open { min-inline-size: 0; max-inline-size: 65%; }
   @media (pointer: coarse) {
     .so-open {
       min-block-size: 44px;

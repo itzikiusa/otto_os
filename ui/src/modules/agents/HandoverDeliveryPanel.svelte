@@ -5,11 +5,14 @@
   import { ws } from '../../lib/stores/workspace.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { handoverStateLabel } from '../../lib/labels';
-  import { announceShown } from '../../lib/announce.svelte';
+  import LoadState from '../../lib/components/LoadState.svelte';
+  import Notice from '../../lib/components/Notice.svelte';
 
   let { session, readonly = false }: { session: Session; readonly?: boolean } = $props();
   const delivery = $derived(session.meta?.handover as HandoverDelivery | undefined);
   let busy = $state(false);
+  const retry = $derived({ label: busy ? 'Retrying…' : 'Retry delivery', disabled: readonly || busy, onclick: () => void act('retry') });
+  const retryGuidance = 'Inspect the target conversation before retrying to avoid sending the context twice.';
   async function act(action: 'retry' | 'acknowledge') {
     if (!delivery || busy || readonly) return;
     const targetId = session.id;
@@ -26,25 +29,32 @@
 </script>
 
 {#if delivery}
+  {@const canRetry = delivery.state !== 'sent' && delivery.state !== 'acknowledged'}
   <details class="handover-delivery">
     <summary>Handover · {handoverStateLabel(delivery.state).toLowerCase()}</summary>
-    {#if delivery.error}<p use:announceShown={{ text: delivery.error, assertive: true }}>{delivery.error}</p>{/if}
     {#if delivery.focus}<p><strong>Focus:</strong> {delivery.focus}</p>{/if}
     {#if delivery.brief}<pre>{delivery.brief}</pre>{:else}<p>Preparing the saved brief…</p>{/if}
+    {#if delivery.state === 'failed' || delivery.error}
+      <LoadState what="handover delivery" errorTitle="Couldn’t complete the handover" variant="compact" empty
+        error={[delivery.error, canRetry ? retryGuidance : ''].filter(Boolean).join(' ')}>
+        {#snippet errorActions()}
+          {#if canRetry}<button type="button" class="btn small" disabled={retry.disabled} onclick={retry.onclick}>{retry.label}</button>{/if}
+        {/snippet}
+      </LoadState>
+    {:else if canRetry}
+      <Notice tone="warn" action={retry}>If delivery was interrupted, inspect the target conversation before retrying.</Notice>
+    {/if}
     {#if delivery.state === 'sent'}
       <p>Inspect the target conversation, then confirm that it received the brief.
         {delivery.archive_source ? 'The source will be archived only after confirmation.' : ''}</p>
       <button class="btn small" disabled={readonly || busy} onclick={() => act('acknowledge')}>Confirm received</button>
-    {:else if delivery.state !== 'acknowledged'}
-      <p>If delivery was interrupted, inspect the target before retrying to avoid sending the context twice.</p>
-      <button class="btn small" disabled={readonly || busy} onclick={() => act('retry')}>Retry delivery</button>
     {/if}
   </details>
 {/if}
 
 <style>
-  .handover-delivery { padding: 6px 12px; border-bottom: 1px solid var(--border); font-size: var(--fs-s); }
+  .handover-delivery { padding: 6px 12px; border-block-end: 1px solid var(--border); font-size: var(--fs-s); }
   summary { cursor: pointer; }
-  pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow: auto; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; max-block-size: 240px; overflow: auto; }
   p { margin: 8px 0; }
 </style>

@@ -7,7 +7,8 @@ import type { Id } from '../../lib/api/types';
 export type ApiPageView =
   | { kind: 'request' }
   | { kind: 'environments'; envId: Id | null }
-  | { kind: 'automation'; id: Id };
+  | { kind: 'automation'; id: Id }
+  | { kind: 'automations' };
 
 export type ApiBuilderTab = 'params' | 'headers' | 'body' | 'auth' | 'settings' | 'scripts' | 'docs';
 

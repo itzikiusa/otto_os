@@ -34,6 +34,8 @@
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import SideRow from '../../lib/components/side/SideRow.svelte';
 
+  let { refreshKey = 0 }: { refreshKey?: number } = $props();
+
   const isAdmin = $derived(auth.can('mcp', 'admin'));
   let selectedId = $state<string | null>(null);
   let profileQuery = $state('');
@@ -51,6 +53,7 @@
   // Untracked: `load` reads the store's `loaded`, so a tracked call re-ran
   // this effect when the first response flipped it and fetched twice.
   $effect(() => {
+    void refreshKey;
     untrack(() => void mcpProfiles.load(true));
   });
 
@@ -239,7 +242,7 @@
           <p class="small">{profileSummary(groups, selected)}</p>
           {#if !selected.all_tools}
             <ul class="tool-chips" aria-label="Tools in {selected.name}">
-              {#each tools as t (t)}<li class="tchip mono">{t}</li>{/each}
+              {#each tools as t (t)}<li class="mono"><Badge variant="outline" label={t} title={t} /></li>{/each}
             </ul>
           {/if}
 
@@ -351,13 +354,9 @@
     max-height: 160px;
     overflow-y: auto;
   }
-  .tchip {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    background: var(--surface-2);
-    border-radius: 999px;
-    padding: 1px 6px;
-    overflow-wrap: anywhere;
+  .tool-chips li {
+    min-inline-size: 0;
+    max-inline-size: 100%;
   }
   .sec {
     margin: 8px 0 0;

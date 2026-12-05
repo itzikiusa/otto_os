@@ -3,12 +3,8 @@
   import { toastError } from '../../lib/toastError';
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
   import { actionOperation, readOperation } from './permissions';
-  // k9s-like cluster workspace. Top bar: cluster switcher · namespace combobox
-  // · text filter · refresh / auto-refresh · k9s · key hints. Left: kinds rail
-  // (Argo Rollouts / ArgoCD Apps only when the capability probe says so; a
-  // <select> on phones). Center: ResourceTable. Right: ResourceDrawer behind a
-  // hand-rolled splitter (a full sheet on phones). Cluster / kind / selected
-  // row live in the URL; namespace + filter + cache live in the store.
+  // Cluster, resource kind and selected row are routed. Filters and the row
+  // cache live in the store, and ListDetail adapts the workspace for phones.
   import { untrack } from 'svelte';
   import { router } from '../../lib/router.svelte';
   import { k8s } from '../../lib/stores/k8s.svelte';
@@ -17,7 +13,10 @@
   import { ws } from '../../lib/stores/workspace.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
-  import { ctxMenu } from '../../lib/contextmenu.svelte';
+  import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
+  import { pagePrefs } from '../../lib/stores/pagePrefs.svelte';
+  import CustomizeViewButton, { customizeViewItems } from '../../lib/components/CustomizeViewButton.svelte';
+  import { clusterViewPrefs } from './clusterViewPrefs';
   import { toasts } from '../../lib/toast.svelte';
   import { keyContext } from '../../lib/keys';
   import { api } from '../../lib/api/client';
@@ -34,7 +33,7 @@
   import ResourceTable from './ResourceTable.svelte';
   import type { ActionDef } from './actions';
   import { actionsFor, isActionPending, runAction } from './actions';
-  import { chooseK9sMode, type K9sMode } from './k9sLaunch';
+  import { chooseK9sMode, k9sModeItems, type K9sMode } from './k9sLaunch';
   import { formatAge, kindDef, visibleKinds, type KindDef } from './k8s-util';
   import { buildRowMenuItems } from './resourceRelations';
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
@@ -43,6 +42,7 @@
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import SideRow from '../../lib/components/side/SideRow.svelte';
   import SideSection from '../../lib/components/side/SideSection.svelte';
+  import { pageNav } from '../../lib/components/side/pageNav.svelte';
   import { monitorPath } from '../../lib/k8s/viewState';
   import { SINGLE_KEYS, SINGLE_KEYS_PREF, inWorkspace } from './workspaceKeys';
   import { lsGet, lsSet } from '../../lib/storage';
@@ -123,9 +123,8 @@
   /** Set by the `s` shortcut so the drawer's Terminal tab opens the shell at once. */
   let autoExec = $state(false);
 
-  // Phone: the kinds are the page until one is opened ("‹ Resources"); a
-  // link that names a kind (or a resource) opens on it.
-  let phoneOpen = $state(untrack(() => !!router.parts[2]));
+  // The cluster opens on its resource table; Back reveals the kinds on phones.
+  let phoneOpen = $state(true);
 
   // --- routing helpers ----------------------------------------------------------
   const base = $derived(`kubernetes/${encodeURIComponent(cluster.id)}`);
@@ -136,8 +135,7 @@
   /** `exec` = open the pod's shell straight away (the `s` key / "Shell" menu
    *  item). One-shot: every other open clears it, so moving through rows with
    *  j/k while the drawer sits on Terminal never opens a shell unasked. */
-  function openRow(r: K8sRow, tab?: K8sDrawerTab, exec = false): void {
-    autoExec = exec;
+  function openRow(r: K8sRow, tab?: K8sDrawerTab, exec = false): void { autoExec = exec;
     k8s.transientDrawerTab = null;
     if (tab) k8s.drawerTab = tab;
     router.go(`${base}/${kind}/${encodeURIComponent(r.namespace || '-')}/${encodeURIComponent(r.name)}`);
@@ -417,10 +415,25 @@
 
   const lastLoaded = $derived(k8s.rowsLoadedAt ? formatAge(Math.max(0, Math.floor((now() - k8s.rowsLoadedAt) / 1000))) : '');
   const drawerOpen = $derived(!!sel);
+  const pinnedActions = $derived(pagePrefs.pinnedActions(clusterViewPrefs.pageId, clusterViewPrefs.defaultActions));
+  const refresh = () => void k8s.loadResources(true);
+  const toggleAutoRefresh = () => k8s.setAutoRefresh(!k8s.autoRefresh);
+  function headerMenu(): MenuItem[] {
+    const kindsList = viewport.navDrawer && !!pageNav.listPage;
+    return [
+      ...(viewport.navDrawer ? [{ label: 'All clusters', icon: 'chevronLeft' as const, action: () => router.go('kubernetes') }] : []),
+      ...(kindsList || !pinnedActions.includes('refresh') ? [{ label: 'Refresh', icon: 'refresh' as const, action: refresh }] : []),
+      ...(kindsList || !pinnedActions.includes('autorefresh') ? [{ label: 'Auto-refresh every 10 s', checked: k8s.autoRefresh, action: toggleAutoRefresh }] : []),
+      ...(canK9s && (kindsList || !pinnedActions.includes('k9s')) ? k9sModeItems(cluster, (mode) => void openK9s(mode)).map((item) => ({ ...item, disabled: k9sOpening })) : []),
+      ...(kindsList ? [{ label: 'Monitor', icon: 'chart' as const, action: () => router.go(monitorPath(cluster.id)) },
+        { label: 'Customize view', icon: 'sliders' as const, children: customizeViewItems(clusterViewPrefs) }] : []),
+      { label: 'Keyboard shortcuts', icon: 'command', action: () => (hintsOpen = true) },
+    ];
+  }
 </script>
 
-<div class="wsp" class:prod={cluster.environment === 'prod'} data-testid="k8s-workspace" bind:this={wspEl}>
-  <PageHeader title={cluster.name} class="k8s-topbar" tabsPlacement="below" more={viewport.navDrawer ? () => [{ label: 'All clusters', icon: 'chevronLeft', action: () => router.go('kubernetes') }] : undefined}>
+<div class="wsp" data-testid="k8s-workspace" bind:this={wspEl}>
+  <PageHeader title={cluster.name} class="k8s-topbar" tabsPlacement={viewport.navDrawer ? 'below' : 'inline'} more={headerMenu}>
   {#snippet leading()}
     <!-- A phone's header already holds the list's ‹ Back: "All clusters" is under ⋯ there. -->
     {#if !viewport.navDrawer}<button class="icon-btn" onclick={() => router.go('kubernetes')} title="All clusters" aria-label="Back to clusters"><Icon name="chevronLeft" size={14} /></button>{/if}
@@ -433,22 +446,23 @@
   {/snippet}
   {#snippet badge()}
     <EnvBadge env={cluster.environment} />
-    {#if k8s.caps?.server_version}<span class="ver mono" title="Server version">{k8s.caps.server_version}</span>{/if}
+    {#if !viewport.navDrawer && k8s.caps?.server_version}<span class="ver mono" title="Server version">{k8s.caps.server_version}</span>{/if}
   {/snippet}
   {#snippet tabs()}
     <K8sViewSwitch clusterId={cluster.id} view="resources" />
   {/snippet}
   {#snippet actions()}
-    <button class="icon-btn" onclick={() => void k8s.loadResources()} title="Refresh (r)" aria-label="Refresh" data-icon="refresh" data-label="Refresh"><Icon name="refresh" size={14} /></button>
-    {#if canK9s}
+    {#if pinnedActions.includes('refresh')}<button class="icon-btn" onclick={refresh} title="Refresh (r)" aria-label="Refresh" data-icon="refresh" data-label="Refresh" data-overflow="2"><Icon name="refresh" size={14} /></button>{/if}
+    {#if canK9s && pinnedActions.includes('k9s')}
       <button class="btn small" onclick={(e) => chooseK9sMode(e, cluster, (m) => void openK9s(m))} disabled={k9sOpening} title="Open k9s in a terminal (read-only on production)" data-testid="k8s-k9s-btn" data-icon="terminal" data-label="Open k9s">
         <Icon name="terminal" size={12} /> k9s
       </button>
     {/if}
-    <button class="pill-toggle" class:on={k8s.autoRefresh} data-overflow="-2" data-icon="clock" data-label={k8s.autoRefresh ? 'Stop auto-refresh' : 'Auto-refresh every 10 s'} onclick={() => k8s.setAutoRefresh(!k8s.autoRefresh)} aria-pressed={k8s.autoRefresh} title="Auto-refresh every 10 s">
+    {#if pinnedActions.includes('autorefresh')}<button class="pill-toggle refresh-toggle" class:on={k8s.autoRefresh} data-overflow="-2" data-icon="clock" data-label={k8s.autoRefresh ? 'Stop auto-refresh' : 'Auto-refresh every 10 s'} onclick={toggleAutoRefresh} aria-pressed={k8s.autoRefresh} title="Auto-refresh every 10 s">
       <Icon name="clock" size={12} /> Auto
-    </button>
-    <button class="icon-btn" data-overflow="-3" data-icon="command" data-label="Keyboard shortcuts" onclick={() => (hintsOpen = true)} title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts"><Icon name="command" size={14} /></button>
+    </button>{/if}
+    {#if pinnedActions.includes('monitor')}<button class="icon-btn" onclick={() => router.go(monitorPath(cluster.id))} title="Open Monitor" aria-label="Open Monitor" data-icon="chart" data-overflow="1"><Icon name="chart" size={14} /></button>{/if}
+    <CustomizeViewButton {...clusterViewPrefs} />
   {/snippet}
   </PageHeader>
 
@@ -489,8 +503,8 @@
           {#key `${cluster.id}/${kind}/${sel.ns}/${sel.name}`}
             <LazyMount lazy={ResourceDrawerLazy} what="resource details" variant="panel" props={{
               clusterId: cluster.id, kind, ns: sel.ns, name: sel.name, row: selRow,
-              tab: k8s.drawerTabFor(sel), canEdit, autoExec,
-              onautoexec: () => (autoExec = false), onclose: closeDrawer, onopenpod: openPod,
+              tab: k8s.drawerTabFor(sel), canEdit, autoExec, onautoexec: () => (autoExec = false),
+              onclose: closeDrawer, onopenpod: openPod,
               ontab: (t: K8sDrawerTab) => { k8s.transientDrawerTab = null; k8s.drawerTab = t; },
               onopenresource: openResource, onshowinpods: showInPods, reloadNonce: drawerNonce,
               onaction: (a: ActionDef, r: K8sRow) => void doAction(a, r), onmonitor: openInMonitor,
@@ -505,7 +519,7 @@
           <span class="ns-keep"><NamespacePicker allowAll={can(readOperation(kind), '')} bind:this={nsPicker} value={k8s.namespace} namespaces={k8s.namespaces} error={k8s.namespacesError} partial={k8s.namespacesPartial} disabled={clusterScoped} onchange={(ns) => k8s.setNamespace(ns)} /></span>
           {@render filterBox()}
           <span class="meta dim" role="status" title={k8s.rowsLoadedAt ? new Date(k8s.rowsLoadedAt).toLocaleTimeString() : ''}>
-            {#if k8s.rowsLoading}loading…{:else if lastLoaded}{k8s.filteredRows.length}{k8s.filter ? `/${rowsForKey.length}` : ''} · {lastLoaded} ago{/if}
+            {#if !k8s.rowsLoading && lastLoaded}{k8s.filteredRows.length}{k8s.filter ? `/${rowsForKey.length}` : ''} · {lastLoaded} ago{/if}
           </span>
         </div>
         <ResourceTable
@@ -630,15 +644,15 @@
 
 {#snippet kindRow(k: KindDef)}
   <SideRow title={k.label} selected={k.id === kind} onclick={() => goKind(k.id)}>
-    {#snippet trailing()}{#if k.id === kind && !k8s.rowsLoading && !(k8s.rowsError && !rowsForKey.length)}<span class="mono">{rowsForKey.length}</span>{/if}{/snippet}
+    {#snippet trailing()}{#if k.id === kind && !k8s.rowsLoading && !(k8s.rowsError && !rowsForKey.length)}<span class="mono num">{rowsForKey.length}</span>{/if}{/snippet}
   </SideRow>
 {/snippet}
 
 {#snippet filterBox()}
-  <div class="filter">
+  <div class="input-group">
     <Icon name="search" size={12} />
-    <input dir="ltr" bind:this={filterEl} class="filter-in" placeholder="Filter rows…" bind:value={k8s.filter} aria-label="Filter rows" aria-keyshortcuts="/" title="Filter rows (/)" data-testid="k8s-filter" />
-    {#if k8s.filter}<button class="icon-btn" onclick={() => (k8s.filter = '')} aria-label="Clear filter" title="Clear filter"><Icon name="x" size={12} /></button>{/if}
+    <input dir="ltr" bind:this={filterEl} placeholder="Filter rows…" bind:value={k8s.filter} aria-label="Filter rows" aria-keyshortcuts="/" title="Filter rows (/)" data-testid="k8s-filter" />
+    {#if k8s.filter}<button class="icon-btn" onclick={() => { k8s.filter = ''; filterEl?.focus(); }} aria-label="Clear filter" title="Clear filter"><Icon name="x" size={12} /></button>{/if}
   </div>
 {/snippet}
 
@@ -650,9 +664,8 @@
     min-height: 0;
     overflow: hidden;
   }
-  .wsp.prod :global(.k8s-topbar) {
-    box-shadow: inset 0 2px 0 color-mix(in srgb, var(--status-exited) 60%, transparent);
-  }
+  .wsp :global(.k8s-topbar.phone-top .ph-title-block) { flex: 0 1 auto; }
+  .refresh-toggle[aria-pressed='true'] { background: var(--sel-fill); border-color: var(--sel-edge); color: var(--text); }
   .ns-keep {
     display: inline-flex;
   }
@@ -676,32 +689,6 @@
     font-size: var(--fs-xs);
     color: var(--text-dim);
   }
-  .filter {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 27px;
-    padding-block: 0; padding-inline: 8px 6px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-    color: var(--text-dim);
-    min-width: 0;
-    flex: 0 1 260px;
-  }
-  .filter:focus-within {
-    border-color: var(--accent-text);
-    box-shadow: 0 0 0 3px var(--accent-soft-strong);
-  }
-  .filter-in {
-    flex: 1;
-    min-width: 40px;
-    border: none;
-    background: transparent;
-    color: var(--text);
-    font-size: var(--fs-m);
-    outline: none;
-  }
   .spacer {
     flex: 1;
   }
@@ -717,10 +704,10 @@
     flex-wrap: wrap;
     gap: 8px;
     padding: 6px 10px;
-    border-bottom: 1px solid var(--border);
+    border-block-end: 1px solid var(--separator);
     flex-shrink: 0;
   }
-  .tbl-bar .filter {
+  .tbl-bar :global(.input-group) {
     flex: 0 1 280px;
   }
   .center {

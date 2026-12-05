@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Badge from '../../../lib/components/Badge.svelte';
   import { announce } from '../../../lib/announce.svelte';
   // Per-cluster monitoring settings: enable, cadence, namespaces, probes
   // (preset-fillable; JSON probes carry field mappings, prometheus probes
@@ -441,7 +442,7 @@
       <p class="dim help">Excluded pods are still counted (phase, restarts) but never scraped. Globs use <code>*</code> and <code>?</code>; workload globs match <code>kind:name</code> (e.g. <code>cronjob:*</code>).</p>
       {#each cfg.exclusions as x, i (i)}
         <div class="ex">
-          <span class="chip">{kindLabel(x.kind)}</span>
+          <Badge label={kindLabel(x.kind)} />
           {#if x.kind === 'label'}
             <input dir="ltr" aria-label="Label selector" class="input mono" placeholder="app=frb,tier!=web" bind:value={x.selector} {...invalid(`ex.${i}`)} disabled={!canEdit} />
           {:else}
@@ -476,7 +477,7 @@
               <span class="dim small">{pr.ok ? `HTTP ${pr.status} · ${pr.ms} ms · ${plural(pr.sample_count ?? 0, 'sample')}` : (pr.error ?? `HTTP ${pr.status}`)}{#if pr.parse_errors}{' '}· {plural(pr.parse_errors, 'parse error')}{/if}{#if pr.capped}{' '}· capped{/if}</span>
             </div>
             {#if pr.labels && Object.keys(pr.labels).length}
-              <div class="row wrap">{#each Object.entries(pr.labels) as [k, v] (k)}<span class="chip accent">{k}={v}</span>{/each}</div>
+              <div class="row wrap">{#each Object.entries(pr.labels) as [k, v] (k)}<Badge tone="accent" label="{k}={v}" />{/each}</div>
             {/if}
             {#if pr.samples?.length}
               <table class="samples">

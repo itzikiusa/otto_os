@@ -85,7 +85,7 @@
     const deleted = await remove(id);
     if (!deleted) return;
     await tick();
-    const rows = railEl?.querySelectorAll<HTMLLIElement>('.row');
+    const rows = railEl?.querySelectorAll<HTMLLIElement>('.nr-row');
     if (rows && rows.length > 0) {
       const targetRow = rows[Math.min(idx, rows.length - 1)];
       targetRow?.querySelector<HTMLButtonElement>('.actions button')?.focus();
@@ -110,7 +110,7 @@
   {:else}
     <ul class="list">
       {#each annotations as a, idx (a.id)}
-        <li class="row" data-mark-id={a.id}>
+        <li class="nr-row" data-mark-id={a.id}>
           <span class="swatch" style:background={a.color || 'var(--warning)'}></span>
           <div class="body">
             {#if onfocusmark}
@@ -184,16 +184,16 @@
     padding: 0;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    border-block-start: 1px solid var(--separator);
   }
-  .row {
+  .nr-row {
     display: flex;
     gap: 6px;
-    padding: 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    background: var(--surface);
+    padding: 10px 4px;
+    border-block-end: 1px solid var(--separator);
   }
+  .nr-row:focus-within { background: var(--accent-soft); }
+  .nr-row:focus-within .excerpt-btn { color: var(--accent-text); }
   .swatch {
     width: 8px;
     height: 8px;

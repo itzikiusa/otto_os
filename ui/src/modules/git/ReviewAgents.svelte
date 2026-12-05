@@ -382,10 +382,9 @@
       text-overflow: ellipsis;
       white-space: nowrap;
     }
-    .rp-agent-top .btn { min-height: 32px; }
+    .rp-agent-top > button { min-block-size: var(--hit-min); }
   }
   @media (max-width: 640px) {
-    .rp-agent-top .btn { min-height: 38px; }
     .rp-loc { max-width: 100%; }
     .rp-term { height: min(280px, 60vh); }
   }

@@ -16,6 +16,7 @@ import { test, expect, type Page } from '@playwright/test';
 type Hooks = {
   seed: (row: Record<string, unknown>) => string;
   say: (sid: string, texts: string[]) => void;
+  finish: (sid: string) => void;
   childDone: (sid: string, line: string) => void;
 };
 
@@ -48,7 +49,7 @@ test('Ask another agent opens a linked child shown live in the parent and nested
   await thread.getByTestId('runtime-ask-agent').click();
   const picker = page.getByTestId('model-picker');
   await picker.getByTestId('model-picker-provider-codex').click();
-  await picker.getByRole('button', { name: 'Default model' }).click();
+  await picker.getByRole('option', { name: 'Default model', exact: true }).click();
   const chips = thread.getByTestId('runtime-ask-targets');
   await expect(chips).toContainText('Codex');
   await expect(chips).toContainText('asks before it edits, like this thread');
@@ -76,13 +77,14 @@ test('Ask another agent opens a linked child shown live in the parent and nested
   // The live card in the parent's timeline: provider, state, the answer inline.
   const card = thread.locator('[data-testid^="runtime-child-row-"]').first();
   await expect(card).toBeVisible();
+  const childId = (await card.getAttribute('data-testid'))!.replace('runtime-child-row-', '');
+  await page.evaluate((id) => (window as unknown as { __mockRuntime: Hooks }).__mockRuntime.finish(id), childId);
   await expect(card).toContainText('Done');
   await card.locator('button[aria-expanded]').click();
   await expect(thread.locator('[data-testid^="runtime-child-answer-"]')).toContainText('Mock codex: here is my answer.');
 
   // The sidebar folds the subagent under its parent; it opens on demand.
   await expect(page.getByTestId('thread-family-count-rt_lead')).toHaveText('1 subagent');
-  const childId = (await card.getAttribute('data-testid'))!.replace('runtime-child-row-', '');
   await expect(page.getByTestId(`thread-row-${childId}`)).toHaveCount(0);
   await page.getByTestId('thread-family-fold-rt_lead').click();
   await expect(page.getByTestId(`thread-row-${childId}`)).toBeVisible();

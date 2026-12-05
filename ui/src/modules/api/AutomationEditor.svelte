@@ -397,11 +397,7 @@
 {:else}
   <div class="auto">
     <header class="view-head">
-      <div class="vh-text">
-        <h2>{automation.name}{#if dirty}<span class="unsaved" title="Unsaved changes"> · edited</span>{/if}</h2>
-        <p>Runs saved requests in order. Each step can <strong>check</strong> the response and <strong>save values</strong> from it (like a token or an id) as <code>{'{{variables}}'}</code> for the steps after it. Saved values only live for the run; environments aren’t changed.</p>
-        <p>Run sends {steps.length} saved {steps.length === 1 ? 'request' : 'requests'} per dataset row to their configured URLs, using <strong>{selectedEnvLabel}</strong>. These calls leave this Mac and can change data on the destination servers.</p>
-      </div>
+      <h2>{automation.name}{#if dirty}<span class="unsaved" title="Unsaved changes"> · edited</span>{/if}</h2>
       <div class="vh-actions">
         {#if showRun}
           {@const chipRunning = !historyRun && apiClient.running}
@@ -420,7 +416,6 @@
             {chipLabel} · {passedCount}/{showRun.steps.length}
           </button>
         {/if}
-        <button class="icon-btn" onclick={menu} aria-label="Automation options" title="Automation options"><Icon name="more" size={14} /></button>
         <button class="btn small" onclick={() => void save()} disabled={!canEdit || !dirty || apiClient.running} title="Save automation (⌘S)">Save</button>
         {#if liveRunActive && liveRun}
           <button class="btn small" onclick={() => void stopRun(liveRun.id)} disabled={stopping} data-testid="automation-stop" title="Stop the active run — steps already sent stay sent"><Icon name="stop" size={12} />{stopping ? 'Stopping…' : 'Stop run'}</button>
@@ -428,8 +423,14 @@
         <button class="btn small primary" onclick={run} disabled={!canEdit || steps.length === 0 || apiClient.running} title={steps.length === 0 ? 'Add a step first' : 'Save and run every step (⌘↵)'}>
           <Icon name="play" size={12} />{apiClient.running ? 'Running…' : 'Run'}
         </button>
+        <button class="icon-btn" onclick={menu} aria-label="Automation options" title="Automation options"><Icon name="more" size={14} /></button>
       </div>
     </header>
+
+    <div class="auto-intro">
+      <p>Runs saved requests in order. Each step can <strong>check</strong> the response and <strong>save values</strong> from it (like a token or an id) as <code>{'{{variables}}'}</code> for the steps after it. Saved values only live for the run; environments aren’t changed.</p>
+      <p>Run sends {steps.length} saved {steps.length === 1 ? 'request' : 'requests'} per dataset row to their configured URLs, using <strong>{selectedEnvLabel}</strong>. These calls leave this Mac and can change data on the destination servers.</p>
+    </div>
 
     <div class="run-opts">
       <label class="opt">
@@ -632,12 +633,12 @@
 
 <style>
   .auto { display: flex; flex-direction: column; gap: 14px; padding: 16px 20px 32px; min-height: 0; overflow-y: auto; flex: 1; }
-  .view-head { display: flex; align-items: flex-start; gap: 16px; }
-  .vh-text { flex: 1; min-width: 0; }
-  h2 { margin: 0 0 4px; font-size: var(--fs-l); font-weight: 600; }
+  .view-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+  h2 { margin: 0; font-size: var(--fs-m); font-weight: 600; min-inline-size: 0; overflow-wrap: anywhere; }
   .unsaved { font-weight: 400; color: var(--text-dim); font-size: var(--fs-s); }
-  .view-head p, .hint { margin: 0; max-width: 760px; font-size: var(--fs-s); line-height: 1.5; color: var(--text-dim); }
-  .vh-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .auto-intro { display: grid; gap: 4px; }
+  .auto-intro p, .hint { margin: 0; max-width: 760px; font-size: var(--fs-s); line-height: 1.5; color: var(--text-dim); }
+  .vh-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
   code { font-family: var(--font-mono); font-size: var(--fs-s); color: var(--text); }
   .result { cursor: pointer; }
   .run-opts { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
@@ -699,5 +700,5 @@
   .run-row:hover { background: var(--hover); }
   .run-row.sel { background: var(--accent-soft); }
   .runs-actions { display: flex; gap: 6px; margin-top: 4px; }
-  @media (max-width: 640px) { .auto { padding: 12px 14px 24px; } .view-head { flex-direction: column; } .sub { padding-inline-start: 0; } }
+  @media (max-width: 640px) { .auto { padding: 12px 14px 24px; } .sub { padding-inline-start: 0; } }
 </style>

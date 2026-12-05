@@ -298,6 +298,8 @@
       }
     });
     ro.observe(row);
+    const views = stripEl?.previousElementSibling;
+    if (views) ro.observe(views);
     for (const child of Array.from(row.children)) {
       if (child.classList.contains('ph-tabs-inline')) continue;
       if (child.classList.contains('ph-actions-wrap')) {
@@ -461,8 +463,7 @@
     padding: 6px 8px;
     padding-inline-start: 10px;
     border: 1px solid transparent;
-    border-bottom: none;
-    border-radius: var(--radius-s) var(--radius-s) 0 0;
+    border-radius: var(--radius-s);
     background: transparent;
     color: var(--text-dim);
     cursor: pointer;
@@ -496,8 +497,7 @@
     /* Shrinks only when it alone is wider than the row's room (fitTabs). */
     flex-shrink: 1;
     min-width: var(--git-active-min, 64px);
-    background: var(--surface-2);
-    border-color: var(--border);
+    background: var(--accent-soft);
     color: var(--text);
   }
   /* Under the "+N" menu (fitTabs); shown again while it measures. */
@@ -571,9 +571,8 @@
     outline: 2px solid var(--accent-text);
     outline-offset: -2px;
   }
-  /* Drop target while reordering — faint left beacon (matches TabBar). */
   .git-tab.drag-over {
-    border-inline-start: 2px solid var(--accent);
+    border-color: var(--accent-line-strong);
   }
   .git-tab-word {
     min-width: 0;
@@ -647,9 +646,9 @@
     color: var(--text);
   }
   .git-focus.on {
-    background: var(--accent-soft);
-    border-color: var(--border);
-    color: var(--accent-text);
+    background: var(--sel-fill);
+    border-color: var(--sel-edge);
+    color: var(--text);
   }
   .git-focus:focus-visible {
     outline: 2px solid var(--accent-text);
@@ -719,10 +718,6 @@
     border: 1px solid transparent;
     border-radius: var(--radius-s);
     padding-block: 4px; padding-inline: 8px 6px;
-  }
-  .embedded .git-tab.active {
-    background: var(--surface-2);
-    border-color: var(--border);
   }
   .embedded .git-tab-new {
     height: 28px;

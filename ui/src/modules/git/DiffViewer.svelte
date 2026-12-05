@@ -1746,8 +1746,7 @@
     /* ── Touch targets (no hover on touch → affordances must be persistent). ── */
     /* "Show N more lines" hunk-cap button. */
     .hunk-cap-btn { font-size: var(--fs-s); min-height: 32px; padding: 6px 12px; }
-    /* Comment composer Cancel/Comment buttons. */
-    .composer-actions .btn { min-height: 36px; padding: 6px 14px; }
+    .composer-actions > button { min-block-size: var(--hit-min); padding: 6px 14px; }
     /* PR inline-comment affordance: widen the gutter tap zone and surface a
        persistent "+" hint (the desktop hover hint is invisible on touch). */
     /* No width of its own: the grid column (30 px) sizes it; a wider box

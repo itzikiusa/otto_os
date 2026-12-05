@@ -29,14 +29,13 @@
     flex-shrink: 0;
     color: var(--text-dim);
     background: var(--surface-2);
-    border: 1px solid var(--border);
   }
   .small {
     height: 18px;
     padding: 0 6px;
   }
-  .ok { color: var(--success); background: var(--success-soft); border-color: color-mix(in srgb, var(--success) 30%, transparent); }
-  .redirect { color: var(--info); background: var(--info-soft); border-color: color-mix(in srgb, var(--info) 30%, transparent); }
-  .client { color: var(--warning); background: var(--warning-soft); border-color: color-mix(in srgb, var(--warning) 30%, transparent); }
-  .server { color: var(--danger); background: var(--danger-soft); border-color: color-mix(in srgb, var(--danger) 30%, transparent); }
+  .ok { color: var(--success); background: var(--success-soft); }
+  .redirect { color: var(--info); background: var(--info-soft); }
+  .client { color: var(--warning); background: var(--warning-soft); }
+  .server { color: var(--danger); background: var(--danger-soft); }
 </style>

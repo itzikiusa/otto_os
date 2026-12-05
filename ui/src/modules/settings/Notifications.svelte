@@ -13,6 +13,7 @@
   import type { NotificationSettings } from '../../lib/api/types';
   import { router } from '../../lib/router.svelte';
   import SettingToggle from './SettingToggle.svelte';
+  import SettingsGroup from './SettingsGroup.svelte';
   import SectionIntro from './SectionIntro.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
 
@@ -144,7 +145,7 @@
 <div class="settings-section">
   <PageHeader title={sectionLabel('notifications')} subtitle="Alerts and credential-expiry warnings" />
   <PageBody width="readable">
-  <SectionIntro><strong>These settings apply to everyone using this Otto</strong>, not only you{auth.isRoot ? ': a change here changes them for every user' : ''}. Only the root account can change them.</SectionIntro>
+  <SectionIntro>Only Otto’s owner can change these notifications, which apply to everyone using this daemon.</SectionIntro>
 
   <div class="section-title">Alerts</div>
   {#if prefsError}
@@ -152,7 +153,7 @@
       <LoadState variant="compact" what="notification preferences" error={prefsError} empty onretry={() => void retryPrefs()} />
     </div>
   {/if}
-  <div class="card s-card">
+  <SettingsGroup>
     <SettingToggle
       label="Native macOS notifications for important alerts"
       hint="Show system notifications for warnings and errors."
@@ -177,10 +178,9 @@
       title={prefsDisabledTitle}
       onchange={(v) => save({ session_events: v })}
     />
-  </div>
+  </SettingsGroup>
 
-  <div class="section-title">Credential expiry</div>
-  <div class="card s-card">
+  <SettingsGroup title="Credential expiry">
     <div class="field threshold">
       <label for="nt-threshold">Warn me this many days before a credential expires</label>
       <input
@@ -196,7 +196,7 @@
       />
       <span class="hint">1–30 days (default 3). Covers Git and Jira account tokens and agent CLI sign-ins.</span>
     </div>
-  </div>
+  </SettingsGroup>
 
   {#if auth.isRoot}
     <div class="section-title">Channel notifications</div>
@@ -209,7 +209,7 @@
         <LoadState variant="compact" what="the channel notification settings" error={flagsError} empty onretry={() => void loadChannelFlags()} />
       </div>
     {/if}
-    <div class="card s-card">
+    <SettingsGroup>
       {#each CHANNEL_NOTIFY_FLAGS as flag (flag.key)}
         <SettingToggle
           label={flag.label}
@@ -220,7 +220,7 @@
           onchange={(v) => toggleFlag(flag.key, v)}
         />
       {/each}
-    </div>
+    </SettingsGroup>
   {/if}
   </PageBody>
 </div>
@@ -233,13 +233,8 @@
     height: 100%;
     min-height: 0;
   }
-  .s-card {
-    padding: 6px 16px;
-    max-width: var(--settings-col);
-    margin-bottom: 8px;
-  }
   .threshold {
-    margin: 8px 0;
+    margin: 0;
   }
   .num {
     width: 96px;

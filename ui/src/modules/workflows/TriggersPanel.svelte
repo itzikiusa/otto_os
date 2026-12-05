@@ -487,7 +487,7 @@
           {#if fieldErrors.cron}<p class="field-err" id={errId('cron')}>{fieldErrors.cron}</p>{/if}
           <div class="preset-row" role="group" aria-label="Cron presets">
             {#each CRON_PRESETS as p (p.expr)}
-              <button type="button" class="preset-chip" class:on={form.cron.trim() === p.expr} aria-pressed={form.cron.trim() === p.expr} onclick={() => (form.cron = p.expr)}>{p.label}</button>
+              <button type="button" class="chip" aria-pressed={form.cron.trim() === p.expr} onclick={() => (form.cron = p.expr)}>{p.label}</button>
             {/each}
           </div>
           {#if !fieldErrors.cron && cronHuman(form.cron)}<p class="hint">{cronHuman(form.cron)}</p>{/if}
@@ -709,18 +709,6 @@
     margin: 0;
   }
   .preset-row { display: flex; flex-wrap: wrap; gap: 4px; }
-  .preset-chip {
-    padding: 2px 8px;
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    background: var(--surface-2);
-    color: var(--text-dim);
-    font: inherit;
-    font-size: var(--fs-xs);
-    cursor: pointer;
-  }
-  .preset-chip:hover { color: var(--text); border-color: var(--border-strong); }
-  .preset-chip.on { border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent-text); }
   code {
     font-family: var(--font-mono);
     font-size: var(--fs-xs);

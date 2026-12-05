@@ -66,7 +66,7 @@ test('Ask several sends one prompt to two agents, all or none; ⌘↵ starts it 
   await expect(stage.getByTestId('new-thread-council-seats')).toContainText('Pick another model');
   await stage.getByTestId('picker-agent').click();
   await picker.getByTestId('model-picker-provider-codex').click();
-  await picker.getByRole('button', { name: 'Default model' }).click();
+  await picker.getByRole('option', { name: 'Default model', exact: true }).click();
   await page.keyboard.press('Escape');
   await expect(stage.getByTestId('picker-agent')).toContainText(/Claude( Code)?, Codex/);
   const send = stage.getByTestId('new-thread-send-btn');

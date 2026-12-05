@@ -5,6 +5,8 @@
   import { phoneDevice } from '../../lib/stores/phoneDevice.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
+  import CustomizeViewButton, { customizeViewItems } from '../../lib/components/CustomizeViewButton.svelte';
+  import { applyThreadDefaultView, isThreadActionPinned, threadView } from './threadViewPreferences';
   import LoadState from '../../lib/components/LoadState.svelte';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import { pageNav } from '../../lib/components/side/pageNav.svelte';
@@ -33,8 +35,10 @@
   import { threadRepos } from './threadRepos.svelte';
   import { threadsChrome } from './threadsChrome.svelte';
   import ThreadSidebar from './ThreadSidebar.svelte';
-  import { buildThreadMenu } from './threadMenu';
-  import ThreadParentChip from './runtime/ThreadParentChip.svelte';
+  import { threadsPageMenu } from './threadsPageMenu';
+  import { threadPageMore } from './threadPageMore';
+  import { revealThread } from './threadReveal';
+  import { markThreadControl } from './threadControlTestId';
   import ProjectBadge from '../../lib/components/ProjectBadge.svelte';
   import { CARD_RESERVE, cardFloats } from './threadDetails';
   import { relatedPopover } from './relatedPopover.svelte';
@@ -50,6 +54,7 @@
 
   let centerWidth = $state(1000);
   let roomSessionId = $state<string | null>(null);
+  onMount(applyThreadDefaultView);
 
   // Menus and the floating card read "compact" (a phone or a tablet; the card
   // also needs a whole reading column beside it, threadDetails.ts). The thread
@@ -59,7 +64,7 @@
   // Until the inspector's chunk decides (DetailPane: inline or a sheet), the
   // old guess picks which open flag its toggle drives.
   onMount(() => untrack(() => threads.setInspectorCompact(compact)));
-  onMount(() => toasts.setPageLift(150));
+  $effect(() => threads.newDraftMode ? undefined : toasts.setPageLift(150));
 
   // Typing with the on-screen keyboard up: what folds away (threadsTyping.ts).
   // `focusIn` is where the caret is — the composer, the attention dock above
@@ -89,7 +94,7 @@
     const items: Array<{ id: string; last_active_at: string }> = [];
     for (let i = 0; i < ws.sessions.length; i++) {
       const s = ws.sessions[i];
-      if (!s.archived && isThreadSession(s) && threadOrigin(s) === 'main') items.push(s);
+      if (!s.archived && (isThreadSession(s) || s.meta?.source === 'thread_flow') && threadOrigin(s) === 'main') items.push(s);
     }
     const rtRows = runtimeThreads.rows();
     for (let i = 0; i < rtRows.length; i++) {
@@ -201,7 +206,10 @@
           const s = rt ? null : await ws.ensureSession(routeSessionId);
           if (!s && !runtimeThreads.get(routeSessionId) && ws.currentId) await runtimeThreads.load(ws.currentId).catch(() => {});
           const id = s?.id ?? runtimeThreads.get(routeSessionId)?.id;
-          if (id && lastRoutedId === routeSessionId) threads.selectThread(id, { syncRoute: false });
+          if (id && lastRoutedId === routeSessionId && router.parts[1] === routeSessionId && threads.focusedSessionId !== id) {
+            revealThread(id);
+            threads.selectThread(id, { syncRoute: false });
+          }
         })();
       });
     } else if (!routeSessionId) {
@@ -432,20 +440,16 @@
   $effect(() => { void focused?.id; cardIdle = false; return whenIdle(() => (cardIdle = true), 300); });
   let menuBtn = $state<HTMLButtonElement | null>(null);
 
-  // The toolbar's one ⋯: the focused thread's actions, then the view toggles
-  // that used to be their own toolbar buttons (threadsPageMenu.ts).
-  async function openThreadMenu(e: MouseEvent): Promise<void> {
-    const ev = { preventDefault() {}, stopPropagation() {}, currentTarget: e.currentTarget, type: e.type, detail: e.detail, clientX: e.clientX, clientY: e.clientY } as unknown as MouseEvent;
-    e.preventDefault();
-    e.stopPropagation();
+  $effect(() => {
+    menuBtn = pageEl ? markThreadControl(pageEl, '.ph-more', 'threads-thread-menu') : null;
+  });
+
+  // PageHeader combines the focused thread's actions with the view toggles.
+  const openThreadMenu = (): MenuItem[] => threadPageMore(focused, pageMenu);
+
+  function pageMenu(threadItems: MenuItem[]): MenuItem[] {
     const target = focused;
-    const [{ threadsPageMenu }, threadItems] = await Promise.all([
-      import('./threadsPageMenu'),
-      !target ? Promise.resolve<MenuItem[]>([])
-        : isRuntimeThread(target) ? import('./runtime/runtimeMenu').then((m) => m.runtimeThreadMenu(target.id))
-        : Promise.resolve(buildThreadMenu(target)),
-    ]);
-    ctxMenu.show(ev, threadsPageMenu(
+    const items = threadsPageMenu(
       {
         threadItems,
         layout: threads.layoutMode,
@@ -470,7 +474,11 @@
         setTools: (t) => threadPrefs.setTools(t),
         jump: focused && isRuntimeThread(focused) ? () => window.dispatchEvent(new CustomEvent('otto:thread-jump', { detail: { sessionId: focused.id } })) : undefined,
       },
-    ));
+    );
+    if (!compact && !pageNav.show && !isThreadActionPinned('new-thread')) items.push({ label: 'New thread', icon: 'plus', action: () => threads.startNewThread({ workspaceId: ws.currentId }) });
+    if (!isThreadActionPinned('inspector')) items.push({ label: 'Thread details', icon: 'info', checked: rightOpen, action: toggleRightBar });
+    if (viewport.navDrawer) items.push({ label: 'Customize view', icon: 'sliders', action: () => ctxMenu.showAt(menuBtn, customizeViewItems(threadView), { align: 'end' }) });
+    return items;
   }
 
   // Phone (design.md §2): `#/threads` is the list; a thread, the new-thread
@@ -503,7 +511,7 @@
     if (listSettled && liveThreadIds.length === 0 && !ws.archivedLoaded && !ws.archivedLoading) untrack(() => void ws.loadArchived());
   });
   const listEmpty = $derived(
-    listSettled && liveThreadIds.length === 0 && ws.archivedLoaded && Object.keys(runtimeThreads.byId).length === 0 && !ws.archivedSessions.some((s) => isThreadSession(s)),
+    listSettled && liveThreadIds.length === 0 && ws.archivedLoaded && Object.keys(runtimeThreads.byId).length === 0 && !ws.archivedSessions.some((s) => isThreadSession(s) || s.meta?.source === 'thread_flow'),
   );
 
   function toggleRightBar(): void {
@@ -525,8 +533,7 @@
   data-testid="threads-page"
   bind:this={pageEl}
 >
-  <PageHeader title="Threads">
-
+  <PageHeader title="Threads" more={openThreadMenu}>
     {#snippet titleContent()}
       <span class="th-crumbs" data-testid="threads-breadcrumb">
         <ProjectBadge name={crumbProject} />
@@ -540,11 +547,18 @@
       </span>
     {/snippet}
 
-    {#snippet badge()}
-      {#if focused}<span class="th-header-chips"><ThreadParentChip threadId={focused.id} /></span>{/if}
-    {/snippet}
-
     {#snippet actions()}
+      {#if viewport.isDesktop}
+        <div class="segmented th-layout" role="group" aria-label="Thread layout" data-keep>
+          {#each (['single', 'split', 'grid'] as const) as mode (mode)}
+            <button type="button" aria-pressed={threads.layoutMode === mode} onclick={() => pickLayout(mode)}>{mode}</button>
+          {/each}
+        </div>
+      {/if}
+      {#if viewport.isDesktop && isThreadActionPinned('new-thread')}
+        <button type="button" class="btn primary sm" onclick={() => threads.startNewThread({ workspaceId: ws.currentId })}><Icon name="plus" size={14} />New thread</button>
+      {/if}
+      {#if isThreadActionPinned('inspector')}
       <button
         type="button"
         class="icon-btn"
@@ -558,20 +572,8 @@
       >
         <Icon name="info" size={14} />
       </button>
-      <button
-        type="button"
-        class="icon-btn"
-        aria-haspopup="menu"
-        aria-label="Thread and view actions"
-        title="More: thread actions, project card, terminal, layout"
-        data-icon="more" data-keep
-        data-testid="threads-thread-menu"
-        bind:this={menuBtn}
-        onpointerenter={() => { TerminalDock.prefetch(); RelatedListView.prefetch(); ThreadPopoverView.prefetch(); }}
-        onclick={openThreadMenu}
-      >
-        <Icon name="more" size={14} />
-      </button>
+      {/if}
+      <CustomizeViewButton {...threadView} />
     {/snippet}
   </PageHeader>
 
@@ -656,9 +658,9 @@
     min-height: 0;
   }
   .th-btn-on {
-    background: var(--accent-soft);
-    color: var(--accent-text);
+    background: var(--sel-fill);
   }
+  .th-layout button { text-transform: capitalize; }
   .th-crumbs {
     display: flex;
     align-items: center;
@@ -668,7 +670,6 @@
     font-size: var(--fs-l);
     font-weight: 400;
   }
-  .th-header-chips { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
   .th-crumb-project {
     color: var(--text-dim);
     max-width: 200px;
@@ -681,10 +682,6 @@
   @media (hover: hover) { .th-crumb-btn:hover { background: var(--hover); } } /* never a "selected" look on touch */
   @media (max-width: 640px), (max-height: 500px) and (pointer: coarse) {
     .th-crumbs > :global(.pb), .th-crumb-project, .th-crumb-sep { display: none; }
-  }
-  /* A phone on its side: the one header row is a little lower. */
-  @media (max-height: 500px) and (pointer: coarse) {
-    .th-page :global(.page-header-bar) { --ph-h: 40px; }
   }
   .th-workspace {
     position: relative;

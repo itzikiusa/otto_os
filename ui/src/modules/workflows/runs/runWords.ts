@@ -14,6 +14,7 @@ import type {
   RunOverview,
   RunState,
   RunSubject,
+  WorkflowRun,
 } from '../../../lib/api/types';
 import { elapsed, type StatusWord } from '../../../lib/statusWords.ts';
 
@@ -36,6 +37,28 @@ export function stepDuration(ms: number): string {
   if (s < 60) return `${s}s`;
   if (s < 3600) return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s`.replace(/ 00s$/, '');
   return elapsed(ms);
+}
+
+function preciseDuration(ms: number): string {
+  const tenths = Math.round(Math.max(0, ms) / 100);
+  return tenths < 600 ? `${(tenths / 10).toFixed(1)}s` : stepDuration(ms);
+}
+
+export function runMetrics(run: Pick<WorkflowRun, 'started_at' | 'finished_at' | 'nodes' | 'overview'>, now: number): string {
+  const { overview, nodes } = run;
+  // Match the daemon's counts when an older run has no overview.
+  const counted = overview ? [] : nodes.filter((n) => n.status !== 'skipped' || n.started_at);
+  const total = overview?.steps_total ?? counted.length;
+  const done = overview?.steps_done ?? counted.filter((n) => n.status !== 'pending' && n.status !== 'running').length;
+  const ms = (run.finished_at ? Date.parse(run.finished_at) : now) - Date.parse(run.started_at);
+  return `${done}/${total} steps${Number.isFinite(ms) ? ` · ${preciseDuration(ms)}` : ''}`;
+}
+
+export function stepRowTiming(node: NodeRunState, now: number): string {
+  if (node.duration_ms != null) return preciseDuration(node.duration_ms);
+  if (!node.started_at || node.status !== 'running') return '';
+  const ms = now - Date.parse(node.started_at);
+  return Number.isFinite(ms) ? preciseDuration(ms) : '';
 }
 
 /** The word a person-wait shows (several can wait: the oldest decides). */
@@ -379,9 +402,10 @@ export interface StepWord extends Word {
 
 /** A step's word and glyph (ux.md §2.2). `run`: the run's state — once it
  *  ended, never-reached steps say "Not run". `kind`: a condition shows its outcome. */
-export function stepWord(n: NodeRunState, opts: { now: number; run?: RunState; kind?: string }): StepWord {
+export function stepWord(n: NodeRunState, opts: { now: number; run?: RunState; kind?: string; showDuration?: boolean }): StepWord {
   const runEnded = !!opts.run && !['queued', 'running', 'waiting', 'needs_you'].includes(opts.run);
-  const since = (iso?: string | null) => (iso ? elapsed(opts.now - t(iso)) : '');
+  const showDuration = opts.showDuration ?? true;
+  const since = (iso?: string | null) => (showDuration && iso ? elapsed(opts.now - t(iso)) : '');
   switch (n.status) {
     case 'running':
       switch (n.phase) {
@@ -397,11 +421,11 @@ export function stepWord(n: NodeRunState, opts: { now: number; run?: RunState; k
         const r = (n.output as { result?: unknown } | null | undefined)?.result;
         if (typeof r === 'boolean') return { word: r ? 'Yes' : 'No', tone: '', glyph: 'done' };
       }
-      return { word: n.duration_ms != null ? stepDuration(n.duration_ms) : 'Done', tone: '', glyph: 'done' };
+      return { word: showDuration && n.duration_ms != null ? stepDuration(n.duration_ms) : 'Done', tone: '', glyph: 'done' };
     }
     case 'error': {
       const word = n.error_class === 'timeout' ? 'Timed out' : n.error_class === 'auth' ? 'Signed out' : 'Failed';
-      return { word: n.duration_ms != null ? `${word} · ${elapsed(n.duration_ms)}` : word, tone: 'danger', glyph: 'failed' };
+      return { word: showDuration && n.duration_ms != null ? `${word} · ${elapsed(n.duration_ms)}` : word, tone: 'danger', glyph: 'failed' };
     }
     case 'skipped':
       if (n.error_class === 'canceled') return { word: 'Stopped', tone: '', glyph: 'dash' };

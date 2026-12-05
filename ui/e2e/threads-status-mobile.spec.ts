@@ -60,9 +60,10 @@ test('phone rows: two lines, ≥ 44 px, the state in words, one tap target; Next
   await expect(side.getByTestId('thread-status-rt_work')).toHaveText(/^Working/);
   await expect(side.getByTestId('thread-status-rt_fail')).toHaveText('Limited');
   await expect(side.getByTestId('thread-status-rt_done')).not.toHaveText(/Idle/);
-  // The waiting thread ranks first.
-  const first = await side.locator('[data-testid^="thread-row-"]').first().getAttribute('data-testid');
-  expect(first).toBe('thread-row-rt_wait');
+  // Working has its own top fold. The waiting thread ranks first in the remaining inbox.
+  await expect(side.getByTestId('threads-working-list').getByTestId('thread-row-rt_work')).toBeVisible();
+  await expect(side.locator('[data-testid^="thread-row-"]:not([data-testid="threads-working-list"] *)').first())
+    .toHaveAttribute('data-testid', 'thread-row-rt_wait');
   await expectNoHorizontalOverflow(page);
   await shot(page, 'list', ti.project.name);
 

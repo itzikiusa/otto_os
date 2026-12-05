@@ -25,6 +25,7 @@
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
+  import Badge from '../../lib/components/Badge.svelte';
 
   const ClusterWizardLazy = lazyComponent(() => import('./ClusterWizard.svelte'));
   const InstallPanelLazy = lazyComponent(() => import('./InstallPanel.svelte'));
@@ -108,14 +109,14 @@
 >
   {#snippet actions()}
     {#if !k8s.status?.k9s.installed && isAdmin}
-      <button class="btn small ghost" onclick={() => (k9sSheet = true)}>Install k9s</button>
+      <button class="btn small ghost" data-icon="terminal" data-label="Install k9s" data-overflow="-1" onclick={() => (k9sSheet = true)}>Install k9s</button>
     {/if}
     {#if k8s.clusters.length > 0}
-    <button class="btn small" onclick={() => router.go('kubernetes/monitor')} title="Monitoring dashboard: pod metrics, restarts, health" data-testid="k8s-monitor-btn">
+    <button class="btn small" data-icon="gauge" data-label="Monitor" onclick={() => router.go('kubernetes/monitor')} title="Monitoring dashboard: pod metrics, restarts, health" data-testid="k8s-monitor-btn">
       <Icon name="gauge" size={12} /> Monitor
     </button>
     {/if}
-    <button class="icon-btn" onclick={() => void k8s.loadClusters()} title="Refresh" aria-label="Refresh clusters">
+    <button class="icon-btn" data-icon="refresh" data-label="Refresh clusters" data-overflow="1" onclick={() => void k8s.loadClusters()} title="Refresh" aria-label="Refresh clusters">
       <Icon name="refresh" size={14} />
     </button>
     {#if isAdmin && k8s.clusters.length > 0}
@@ -171,16 +172,16 @@
             {#if c.default_namespace}<span class="dim"> · ns</span> {c.default_namespace}{/if}
           </div>
           <div class="row3">
-            <span class="chip">{sourceLabel[c.source] ?? c.source}</span>
-            {#if caps?.server_version}<span class="chip mono">{caps.server_version}</span>{/if}
+            <Badge label={sourceLabel[c.source] ?? c.source} />
+            {#if caps?.server_version}<Badge><span class="mono num">{caps.server_version}</span></Badge>{/if}
             {#if caps}
-              <span class="chip" class:ok={caps.metrics_server} title="metrics-server">metrics</span>
-              {#if caps.argo_rollouts}<span class="chip ok" title="Argo Rollouts CRD present">rollouts</span>{/if}
-              {#if caps.argocd}<span class="chip ok" title="ArgoCD Application CRD present">argocd</span>{/if}
+              <Badge tone={caps.metrics_server ? 'ok' : 'neutral'} title="metrics-server" label="metrics" />
+              {#if caps.argo_rollouts}<Badge tone="ok" title="Argo Rollouts CRD present" label="rollouts" />{/if}
+              {#if caps.argocd}<Badge tone="ok" title="ArgoCD Application CRD present" label="argocd" />{/if}
             {:else}
-              <span class="chip dim" title="Server version and add-ons appear once the cluster is reached — open it or choose Test connection">not probed yet</span>
+              <Badge title="Server version and add-ons appear once the cluster is reached — open it or choose Test connection" label="not probed yet" />
             {/if}
-            {#if testing[c.id]}<span class="chip accent">testing…</span>{/if}
+            {#if testing[c.id]}<Badge tone="accent" label="testing…" />{/if}
           </div>
         </div>
       {/each}
@@ -217,7 +218,7 @@
   }
   .grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr));
     gap: 12px;
   }
   .cluster {
@@ -231,11 +232,8 @@
   }
   .cluster:hover,
   .cluster:focus-within {
-    border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
-    background: color-mix(in srgb, var(--accent) 4%, var(--surface));
-  }
-  .cluster.prod {
-    border-color: color-mix(in srgb, var(--status-exited) 35%, var(--border));
+    border-color: var(--sel-edge);
+    background: var(--sel-fill);
   }
   .row1 {
     display: flex;

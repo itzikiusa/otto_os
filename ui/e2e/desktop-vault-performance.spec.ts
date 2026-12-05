@@ -43,7 +43,8 @@ test('rescan preserves expanded descendants and refreshes collapsed branches on 
   });
   writeFileSync(join(vaultDir, 'services', 'added.md'), '# Added while open\n');
   writeFileSync(join(vaultDir, 'runbooks', 'later.md'), '# Added while collapsed\n');
-  await page.getByTitle('Rescan vault', { exact: true }).click();
+  await page.getByTestId('vault-files-more').click();
+  await page.getByRole('menuitem', { name: 'Rescan vault', exact: true }).click();
   await expect(tree.getByText('added', { exact: true })).toBeVisible();
   await expect(tree.getByText('visible', { exact: true })).toBeVisible();
   expect(directories).toContain('services');
@@ -65,13 +66,14 @@ test('external rescan preserves a dirty editor while refreshing its visible bran
     if (route.request().method() !== 'PUT') return route.continue();
     await route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ code: 'conflict', message: 'Fixture changed on disk' }) });
   });
-  await page.locator('.mode-btn[title^="Edit"]').click();
+  await page.getByTestId('vault-view-mode').getByRole('button', { name: 'Edit', exact: true }).click();
   const editor = page.locator('.cm-content');
   await editor.fill('# Unsaved local draft\nLocal changes must remain.');
-  await expect(page.locator('.conflict[role="alert"]')).toContainText('changed on disk');
+  await expect(page.locator('.note-view').getByText(/^This note changed on disk/)).toBeVisible();
   writeFileSync(join(vaultDir, 'services', 'auth-api.md'), '# External disk version\n');
   writeFileSync(join(vaultDir, 'services', 'fresh.md'), '# Fresh tree entry\n');
-  await page.getByTitle('Rescan vault', { exact: true }).click();
+  await page.getByTestId('vault-files-more').click();
+  await page.getByRole('menuitem', { name: 'Rescan vault', exact: true }).click();
   await expect(tree.getByText('fresh', { exact: true })).toBeVisible();
   await expect(editor).toContainText('Unsaved local draft');
   await expect(editor).not.toContainText('External disk version');

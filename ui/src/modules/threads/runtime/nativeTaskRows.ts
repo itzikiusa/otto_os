@@ -3,9 +3,7 @@ import { SWARM_ROW } from './swarmTasks.ts';
 
 export type NativeTaskStatus = 'running' | 'needs-you' | 'done' | 'failed' | 'stopped';
 const NATIVE_AGENT_TOOLS = new Set([
-  'invoke_subagent', 'delegate_to_agent', 'otto_personal_agent_delegate',
-  'mcp__otto__otto_personal_agent_delegate', 'mcp_otto_otto_personal_agent_delegate',
-  'Agent', 'Task', 'spawn_agent', 'subagent',
+  'invoke_subagent', 'delegate_to_agent', 'Agent', 'Task', 'spawn_agent', 'subagent',
 ]);
 const taskLabelKey = (label: string): string => label.trim().replace(/\s+/g, ' ').toLowerCase();
 const taskStatus = (status: string): NativeTaskStatus => {

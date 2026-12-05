@@ -127,9 +127,12 @@
     detail = null;
     openFile = null;
     detailError = null;
-    if (!sha) return;
     const mine = ++seq;
-    detailLoading = true;
+    detailLoading = sha !== null;
+    if (!sha) {
+      phoneOpen = false;
+      return;
+    }
     try {
       const d = await api.get<StashDetail>(`/repos/${repoId}/stashes/${encodeURIComponent(sha)}`);
       if (mine === seq) {
@@ -230,17 +233,13 @@
             }}
           />
         {:else}
-          <div class="dim pad">No stashes match “{filter}”.</div>
+          <EmptyState icon="stash" variant="panel" title="No matching stashes" body={`No stashes match “${filter}”.`} headingLevel={4} />
         {/each}
       </LoadState>
     </div>
 
     <div class="detail">
-      {#if !current}
-        {#if !listLoading && stashes.length > 0}
-          <EmptyState icon="stash" title="Pick a stash" body="Its files and changes show here." variant="panel" headingLevel={4} />
-        {/if}
-      {:else}
+      {#if current}
         <div class="head">
           {#if phone}<PhoneBack label="Stashes" onclick={() => (phoneOpen = false)} />{/if}
           <div class="head-text">

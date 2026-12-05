@@ -4,6 +4,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import ProviderIcon, { hasProviderIcon } from '../../lib/components/ProviderIcon.svelte';
   import StatusDot from '../../lib/components/StatusDot.svelte';
+  import ThreadSubagentsStrip from './ThreadSubagentsStrip.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { events } from '../../lib/events.svelte';
   import { focusOnMount } from '../../lib/focusOnMount';
@@ -429,6 +430,7 @@
     </header>
   {/if}
 
+  {#if session}{#key paneId}<ThreadSubagentsStrip session={runtime ? asThreadSession(runtime) : session} />{/key}{/if}
   <!-- Keyed by thread: the bar's collapsed / busy / error-open state never carries to another thread. -->
   {#if runtime}{#key paneId}<LazyMount lazy={FlowBanner} what="the flow" variant="compact" quiet props={{ sessionId: paneId, workspaceId: runtime.workspace_id }} />{/key}{/if}
   <div class="tp-body">
@@ -492,18 +494,9 @@
     border-radius: var(--radius-m);
     overflow: hidden;
   }
-  /* The pane that takes the keyboard: an accent edge on top, its header
-     tinted and its title at full weight; the others read quieter. */
-  .tp-pane.focused {
-    border-color: var(--accent-line-strong);
-    box-shadow: inset 0 2px 0 var(--accent-solid);
-  }
   .tp-pane.drag-over {
     border-color: var(--accent-solid);
     box-shadow: inset 0 0 0 2px var(--accent-soft);
-  }
-  .tp-pane.focused .tp-head {
-    background: var(--accent-soft);
   }
   .tp-pane:not(.focused) .tp-title {
     font-weight: 500;
@@ -525,9 +518,6 @@
     align-items: center;
     gap: 4px;
     max-inline-size: 130px;
-    padding: 0 6px;
-    border: 1px solid var(--border);
-    border-radius: 999px;
     font-size: var(--fs-xs);
     color: var(--text-dim);
     white-space: nowrap;
@@ -537,20 +527,17 @@
     font-size: var(--fs-xs);
     color: var(--text-dim);
     white-space: nowrap;
-  }
-  .tp-pane.narrow .tp-head {
-    block-size: 32px;
-    padding-inline: 8px;
+    font-variant-numeric: tabular-nums;
   }
   .tp-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    block-size: 36px;
+    block-size: var(--chrome-row-h);
     padding-inline: 10px;
-    background: var(--surface);
-    border-block-end: 1px solid var(--border);
+    background: var(--bg-sidebar);
+    border-block-end: 1px solid var(--separator);
     flex-shrink: 0;
   }
   .tp-lead {
@@ -600,8 +587,8 @@
     flex-shrink: 0;
   }
   .tp-actions :global(.icon-btn.active) {
-    background: var(--accent-soft);
-    color: var(--accent-text);
+    background: var(--sel-fill);
+    color: var(--text);
   }
   .tp-body {
     flex: 1;

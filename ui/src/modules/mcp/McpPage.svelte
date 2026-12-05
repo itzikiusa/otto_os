@@ -1,4 +1,7 @@
 <script lang="ts">
+  import CustomizeViewButton from '../../lib/components/CustomizeViewButton.svelte';
+  import { pagePrefs, type ViewCustomization } from '../../lib/stores/pagePrefs.svelte';
+  import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { untrack } from 'svelte';
   import Tabs, { type TabItem } from '../../lib/components/Tabs.svelte';
   import { NO_WORKSPACE } from '../../lib/labels';
@@ -11,9 +14,13 @@
   // created, decided, consumed, expiry sweep — so no poll runs while the event
   // socket is up; the fallback poll is visible-only and runs only while it is down.
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
+  import { auth } from '../../lib/stores/auth.svelte';
+  import Badge from '../../lib/components/Badge.svelte';
+  import Icon from '../../lib/components/Icon.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
+  import { viewport } from '../../lib/stores/viewport.svelte';
   import { router } from '../../lib/router.svelte';
   import { registry } from '../../lib/commands.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
@@ -40,17 +47,50 @@
   const ApprovalsTab = lazyComponent(() => import('./ApprovalsTab.svelte'));
   const AuditTab = lazyComponent(() => import('./AuditTab.svelte'));
 
-  type Section = 'home' | 'otto' | 'profiles' | 'servers' | 'activity';
-  const section = $derived<Section>(
-    (['otto', 'profiles', 'servers', 'activity'] as const).includes(router.parts[1] as Exclude<Section, 'home'>)
-      ? (router.parts[1] as Section)
-      : 'home',
-  );
+  const ServerForm = lazyComponent(() => import('./ServerForm.svelte'));
+
+  const customization = {
+    pageId: 'mcp',
+    actions: [{ id: 'add-server', label: 'Add server' }, { id: 'rules', label: 'Rules' }, { id: 'refresh', label: 'Refresh' }],
+    defaultActions: ['add-server', 'rules'],
+    views: [
+      { id: 'servers', label: 'External servers' }, { id: 'tools', label: 'Tools' },
+      { id: 'approvals', label: 'Approvals' }, { id: 'audit', label: 'Audit' },
+    ],
+    fallbackView: 'home',
+  } satisfies ViewCustomization;
+
+  const SECTIONS = [
+    { id: 'home', label: 'Overview' },
+    { id: 'otto', label: 'Tools' },
+    { id: 'profiles', label: 'Profiles' },
+    { id: 'servers', label: 'External servers' },
+    { id: 'approvals', label: 'Approvals' },
+    { id: 'audit', label: 'Audit' },
+    { id: 'activity', label: 'Activity' },
+  ] as const;
+  type Section = (typeof SECTIONS)[number]['id'];
+  const section = $derived.by((): Section => {
+    const id = router.parts[1] || untrack(() => pagePrefs.defaultView(customization.pageId, customization.fallbackView, customization.views));
+    return id === 'tools' ? 'otto' : SECTIONS.find((item) => item.id === id)?.id ?? 'home';
+  });
+
+  const pinned = $derived(pagePrefs.pinnedActions(customization.pageId, customization.defaultActions));
   const wsId = $derived(ws.currentId);
+  const canAdd = $derived(!!wsId && auth.isRoot);
+  const rulesOpen = $derived(router.parts[1] === 'servers' && router.parts[2] === 'rules');
+  let addServerOpen = $state(false);
+  let refreshKey = $state(0);
 
   // The registry is shared by the external-server view and activity filters.
   let accessRevision = $state(0);
   let loadGeneration = 0;
+  $effect(() => {
+    void section;
+    void wsId;
+    void accessRevision;
+    addServerOpen = false;
+  });
   $effect(() =>
     resourceAccess.subscribe((change) => {
       if (
@@ -91,7 +131,7 @@
   let approvalsHasMore = $state(false);
   let approvalsNextOffset = $state(0);
   let approvalsNextCursor = $state<McpApprovalCursor | null>(null);
-  const pending = $derived(approvalsCount ?? pendingOf(approvals ?? []).length);
+  const pending = $derived(Math.max(approvalsCount ?? 0, pendingOf(approvals ?? []).length));
 
   async function loadServers(background = false): Promise<void> {
     const generation = ++loadGeneration;
@@ -184,19 +224,31 @@
   }
 
   function go(id: Section): void {
-    router.go(id === 'home' ? 'mcp' : 'mcp/' + id);
+    if (id !== section) router.go('mcp/' + id);
   }
 
-  const SECTIONS: { id: Section; label: string }[] = [
-    { id: 'home', label: 'Overview' },
-    { id: 'otto', label: 'Tools' },
-    { id: 'profiles', label: 'Profiles' },
-    { id: 'servers', label: 'External servers' },
-    { id: 'activity', label: 'Activity' },
-  ];
+  function toggleRules(): void {
+    if (rulesOpen) router.backTo('mcp/servers');
+    else router.go('mcp/servers/rules');
+  }
+
+  function refresh(): void {
+    refreshKey++;
+    reloadApprovals();
+    if (wsId) void loadServers();
+  }
+
+  const hasMore = $derived(!pinned.includes('refresh') || (!pinned.includes('add-server') && canAdd) || (!pinned.includes('rules') && !!wsId));
+  function headerMenu(): MenuItem[] {
+    return [
+      ...(!pinned.includes('add-server') && canAdd ? [{ label: 'Add server', icon: 'plus', action: () => { addServerOpen = true; } }] : []),
+      ...(!pinned.includes('rules') && wsId ? [{ label: 'Rules', icon: 'list', checked: rulesOpen, action: toggleRules }] : []),
+      ...(!pinned.includes('refresh') ? [{ label: 'Refresh', icon: 'refresh', disabled: loading, action: refresh }] : []),
+    ];
+  }
 
   const sectionTabs = $derived<TabItem<Section>[]>(
-    SECTIONS.map((s) => ({
+    SECTIONS.filter((s) => s.id !== 'activity' || section === 'activity').map((s) => ({
       ...s,
       testid: `mcp-nav-${s.id}`,
       count: s.id === 'servers' && wsId && !loading && !loadError ? servers.length : s.id === 'home' && pending > 0 ? pending : undefined,
@@ -212,19 +264,50 @@
       { id: 'mcp.profiles', title: 'Show MCP profiles', group: 'MCP', keywords: 'profile tool set subset database issues default session connection', run: () => go('profiles') },
       { id: 'mcp.servers', title: 'Show external MCP servers', group: 'MCP', keywords: 'governed servers tools discover allowlist policy', run: () => go('servers') },
       { id: 'mcp.activity', title: 'Show MCP approvals and audit', group: 'MCP', keywords: 'activity pending approve deny audit log', run: () => go('activity') },
-      { id: 'mcp.refresh', title: 'Refresh MCP servers', group: 'MCP', keywords: 'reload list', disabled: !wsId, run: () => void loadServers() },
+      { id: 'mcp.refresh', title: 'Refresh MCP', group: 'MCP', keywords: 'reload servers approvals audit', run: refresh },
     ]),
   );
 </script>
 
 <div class="mcp-page">
-  <PageHeader title="MCP Control Plane" tabsPlacement="below">
+  <PageHeader
+    title="MCP Control Plane"
+    more={hasMore ? headerMenu : undefined}
+  >
     {#snippet badge()}
-      {#if ws.current}<span class="wsname" title="Workspace: {ws.current.name}">{ws.current.name}</span>{/if}
+      {#if ws.current}
+        <span class="workspace-badge">
+          <Badge variant="outline" label={ws.current.name} title="Workspace: {ws.current.name}" />
+        </span>
+      {/if}
     {/snippet}
     {#snippet tabs()}
-      <!-- The page's sections: the shared underline tabs, one row under the header (design.md §7.14). -->
       <Tabs label="MCP sections" tabs={sectionTabs} value={section} onchange={(id) => go(id)} />
+    {/snippet}
+    {#snippet actions()}
+      <CustomizeViewButton {...customization} />
+      {#if pinned.includes('refresh')}
+        <button type="button" class="icon-btn" aria-label="Refresh MCP" title="Refresh MCP" data-icon="refresh" disabled={loading} onclick={refresh}><Icon name="refresh" size={14} /></button>
+      {/if}
+      {#if pinned.includes('rules') && wsId}
+        <button type="button" class={viewport.isPhone ? 'icon-btn' : 'btn small'} data-testid="mcp-rules-btn"
+          aria-label="Rules" title="Rules" data-icon="listBullet" aria-pressed={rulesOpen} onclick={toggleRules}>
+          {#if viewport.isPhone}<Icon name="listBullet" size={14} />{:else}Rules{/if}
+        </button>
+      {/if}
+      {#if pinned.includes('add-server') && (canAdd || section === 'servers')}
+        <button
+          class="btn primary add-server"
+          aria-label="Add server"
+          data-icon="plus"
+          data-testid="mcp-add-server"
+          disabled={!canAdd}
+          title={!wsId ? NO_WORKSPACE : !auth.isRoot ? 'Only an Otto admin can add MCP servers' : 'Add server'}
+          onclick={() => (addServerOpen = true)}
+        >
+          <Icon name="plus" size={13} />{#if !viewport.isPhone} Add server{/if}
+        </button>
+      {/if}
     {/snippet}
   </PageHeader>
 
@@ -237,8 +320,10 @@
       {#if section === 'home'}
         <McpHome
           {wsId}
+          {refreshKey}
           {approvals}
           {approvalsError}
+          pendingTotal={pending}
           servers={scopedServers}
           serversLoaded={mcpUiState.loaded && serversWsId === wsId}
           serversError={loadError}
@@ -246,9 +331,9 @@
           ondecided={reloadApprovals}
         />
       {:else if section === 'otto'}
-        <LazyMount lazy={OttoServerHome} what="Otto’s tools" props={{ wsId }} />
+        <LazyMount lazy={OttoServerHome} what="Otto’s tools" props={{ wsId, refreshKey }} />
       {:else if section === 'profiles'}
-        <LazyMount lazy={ProfilesTab} what="MCP profiles" />
+        <LazyMount lazy={ProfilesTab} what="MCP profiles" props={{ refreshKey }} />
       {:else if section === 'servers'}
         {#if !wsId}
           <EmptyState
@@ -258,40 +343,69 @@
             body="MCP servers that run through Otto, and their tools, belong to a workspace."
           />
         {:else}
-          <LazyMount lazy={ServersTab} what="the external servers" props={{ wsId, servers: scopedServers, loading, error: loadError, selectedServerId: mcpUiState.selectedServerId, onReload: () => loadServers(false), onPatch: patchServer, onSelect: (id: string | null) => (mcpUiState.selectedServerId = id) }} />
+          <LazyMount
+            lazy={ServersTab}
+            what="the external servers"
+            props={{
+              wsId, servers: scopedServers, loading, error: loadError, selectedServerId: mcpUiState.selectedServerId,
+              rulesOpen, showRulesButton: !pinned.includes('rules'), onToggleRules: toggleRules,
+              onReload: () => loadServers(false), onPatch: patchServer,
+              onSelect: (id: string | null) => (mcpUiState.selectedServerId = id),
+            }}
+          />
         {/if}
       {:else}
         <div class="activity">
-          <LazyMount lazy={ApprovalsTab} what="approvals" variant="panel" props={{ pendingApprovals: approvals, pendingApprovalsError: approvalsError, pendingTotalCount: pending, pendingHasMore: approvalsHasMore, pendingNextOffset: approvalsNextOffset, pendingNextCursor: approvalsNextCursor, ondecided: reloadApprovals }} />
-          <LazyMount lazy={AuditTab} what="the audit log" variant="panel" props={{ servers: scopedServers }} />
+          {#if section !== 'audit'}
+            <LazyMount lazy={ApprovalsTab} what="approvals" variant="panel" props={{
+              pendingApprovals: approvals, pendingApprovalsError: approvalsError, pendingTotalCount: pending,
+              pendingHasMore: approvalsHasMore, pendingNextOffset: approvalsNextOffset, pendingNextCursor: approvalsNextCursor,
+              ondecided: reloadApprovals, refreshKey,
+            }} />
+          {/if}
+          {#if section !== 'approvals'}
+            <LazyMount lazy={AuditTab} what="the audit log" variant="panel" props={{ servers: scopedServers, refreshKey }} />
+          {/if}
         </div>
       {/if}
     {/key}
   </PageBody>
 </div>
 
+{#if addServerOpen && wsId && auth.isRoot}
+  <LazyMount lazy={ServerForm} what="the MCP server form" quiet onerror={() => (addServerOpen = false)}
+    props={{ wsId, onclose: () => (addServerOpen = false), onsaved: () => void loadServers() }} />
+{/if}
+
 <style>
   .mcp-page {
     display: flex;
     flex-direction: column;
-    height: 100%;
-    min-height: 0;
+    block-size: 100%;
+    min-block-size: 0;
+    font-variant-numeric: tabular-nums;
   }
-  .wsname {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    padding: 1px 8px;
-    max-width: 180px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+  .mcp-page :global(.page-header-bar) { --ph-h: 46px; background: var(--surface); }
+  .mcp-page :global(.ph-title) { font-size: var(--fs-xl); font-weight: 600; }
+  .add-server { flex: none; }
+  .mcp-page :global(.otab.on) {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    border-block-end-color: transparent;
+    border-radius: var(--radius-s);
+  }
+  .workspace-badge {
+    display: flex;
+    max-inline-size: min(180px, 20vw);
   }
   .activity {
     display: flex;
     flex-direction: column;
-    gap: 18px;
+    gap: var(--sp-6);
+  }
+  @media (max-width: 640px) {
+    .workspace-badge {
+      display: none;
+    }
   }
 </style>

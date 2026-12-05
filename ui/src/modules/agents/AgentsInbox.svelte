@@ -8,9 +8,11 @@
   // hung under "Agents" in the app sidebar; everything that tree did is here
   // (scope by workspace, multi-select → Tile / Archive / Delete, drag to
   // reorder in Manual, the row menu, rename, delete with undo).
-  import { onMount } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
+  import SelectionBar from '../../lib/components/side/SelectionBar.svelte';
+  import { ListSelection } from '../../lib/listSelection.svelte';
   import InboxFold from '../../lib/components/InboxFold.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -29,7 +31,8 @@
   import { events } from '../../lib/events.svelte';
   import { sessionState } from '../../lib/status';
   import { inboxClass, sessionWord } from '../../lib/statusWords';
-  import { isForeground } from '../../lib/stores/sessionBuckets';
+  import { delegatedParentId, isForeground } from '../../lib/stores/sessionBuckets';
+  import { inboxOrder } from '../threads/threadFamilies'; // ui-guards: allow — shared session family ordering
   import { auth } from '../../lib/stores/auth.svelte';
   import { git } from '../../lib/stores/git.svelte';
   import { sessionOrder, applyOrder, applyTokenOrder } from '../../lib/stores/sessionOrder.svelte';
@@ -48,7 +51,7 @@
   import { newScratchSession, newSessionIn, workspaceMenuItems } from '../../shell/workspaceActions';
   import AgentsInboxRow from './AgentsInboxRow.svelte';
   import {
-    buildRepoPathMap, byRecent, findRepoByPath, groupAgentSessions, matchesQuery, sessionListStatus,
+    buildRepoPathMap, byRecent, groupAgentSessions, matchesQuery, sessionBranch, sessionListStatus,
     visibleInboxThreads, SESSION_GROUPING_LABELS, SESSION_LIST_STATUS_LABELS, type InboxGroup, type SessionGrouping,
   } from './agentsInbox';
   import { agentsInboxState } from './agentsInboxState.svelte';
@@ -62,10 +65,10 @@
   // The Threads footer's meter (the focused session's agent): after first paint.
   const UsageMeter = lazyComponent(() => import('../threads/ThreadUsageMeter.svelte')); // ui-guards: allow — the Threads footer meter, one implementation
 
-  let query = $state(agentsInboxState.query);
-  $effect(() => { agentsInboxState.query = query; });
-  let selectMode = $state(false);
-  let sel = $state<Set<string>>(new Set());
+  let { tileMenuItem }: { tileMenuItem?: MenuItem } = $props();
+  const query = $derived(agentsInboxState.query);
+  const tiled = $derived(ws.viewMode === 'tiled');
+  const sel = new ListSelection();
   let bulkFailed = $state<{ action: 'archive' | 'delete'; ids: string[] } | null>(null);
   let bulkBusy = $state(false);
   let shareId = $state<string | null>(null);
@@ -174,13 +177,8 @@
   /** A thread's pending requests' kinds (Approval vs Question in its word). */
   const kindsOf = (s: Session): string[] => (live && isThread(s) ? live.kindsOf(s.id) : []);
   const repoByPath = $derived(buildRepoPathMap(git.allRepos, git.repos));
-  const branchOf = (s: Session): string | null => {
-    const m = s.meta as Record<string, unknown> | null | undefined;
-    const b = m?.git_branch ?? m?.branch ?? m?.worktree_branch;
-    if (typeof b === 'string' && b.trim()) return b.trim();
-    const repo = findRepoByPath(s.cwd, repoByPath);
-    return repo ? (git.statusById[repo.id]?.branch ?? null) : null;
-  };
+  const branchOf = (s: Session): string | null =>
+    sessionBranch(s, repoByPath, (id) => git.statusById[id]?.branch ?? null);
   // The branch / workspace lookups run only while a query asks (not per row on every change).
   const matches = (s: Session): boolean =>
     (!ws.needsYouFilter || classOf(s) === 'needs') && (!query.trim() || matchesQuery(s, query, [branchOf(s), wsName(s.workspace_id)]));
@@ -198,6 +196,11 @@
     manualSort || tokensSort,
     (id) => wsName(id),
   ));
+  const orderedInbox = $derived(inbox.map((group) => {
+    const position = new Map(group.sessions.map((s, index) => [s.id, index]));
+    const rows = inboxOrder(group.sessions, (s) => position.get(s.id) ?? 0, manualSort ? () => null : delegatedParentId);
+    return { ...group, rows };
+  }));
   // Short-circuit historyRows while History fold is closed so long archived lists cost zero per delta.
   const allHistoryRows = $derived.by(() => {
     if (!agentsInboxState.historyOpen) return [] as Session[];
@@ -211,32 +214,25 @@
   const own = (s: Session): boolean => s.workspace_id === ws.currentId || s.workspace_id === SCRATCH_WORKSPACE_ID;
   const canSelect = (s: Session): boolean => !isThread(s) && ws.canEditSession(s);
   const selectable = $derived(
-    [...inbox.flatMap((group) => isCollapsed(group) ? [] : group.sessions), ...(agentsInboxState.historyOpen ? historyRows : [])]
+    [...orderedInbox.flatMap((group) => isCollapsed(group) ? [] : group.rows.map(({ session }) => session)), ...(agentsInboxState.historyOpen ? historyRows : [])]
       .filter(canSelect),
   );
-  const selIds = $derived(selectable.filter((s) => sel.has(s.id)).map((s) => s.id));
+  const selectableIds = $derived(selectable.map((s) => s.id));
+  const selIds = $derived(selectableIds.filter((id) => sel.has(id)));
   const archivedIds = $derived(new Set(ws.archivedAgentSessions.map((a) => a.id)));
   const liveSel = $derived(selIds.filter((id) => !archivedIds.has(id)));
   const tileSel = $derived(selectable.filter((s) => sel.has(s.id) && own(s) && !s.archived).map((s) => s.id));
   $effect(() => {
-    if (!selectMode) return;
-    const onEsc = (e: KeyboardEvent): void => {
-      if (e.key !== 'Escape') return;
-      e.preventDefault();
-      setSelectMode(false);
-    };
-    window.addEventListener('keydown', onEsc);
-    return () => window.removeEventListener('keydown', onEsc);
+    const visible = new Set(selectableIds);
+    untrack(() => sel.prune((id) => visible.has(id)));
   });
-  function toggleSel(id: string): void {
-    const next = new Set(sel);
-    if (next.has(id)) next.delete(id);
-    else next.add(id);
-    sel = next;
-  }
   function setSelectMode(on: boolean): void {
-    selectMode = on;
-    if (!on) { sel = new Set(); bulkFailed = null; }
+    if (on) sel.start();
+    else {
+      if (document.activeElement?.closest('.ai-selection')) searchEl?.focus();
+      sel.stop();
+      bulkFailed = null;
+    }
   }
   function askClose(ids: string[], permanent: boolean): Promise<boolean> {
     const titles = ids.map((id) => selectable.find((s) => s.id === id)?.title ?? id);
@@ -261,7 +257,10 @@
             : Boolean(ws.getAnySession(id)) || ws.archivedAgentSessions.some((a) => a.id === id),
         );
         const kept = failedIds.length > 0 ? failedIds : ids;
-        selectMode = true; sel = new Set(kept); bulkFailed = { action, ids: kept };
+        const keep = new Set(kept);
+        sel.start();
+        sel.all(selectableIds.filter((id) => keep.has(id)));
+        bulkFailed = { action, ids: kept };
         return;
       }
       bulkFailed = null;
@@ -279,7 +278,7 @@
 
   // ── Manual order: drag rows (pointer only; the menu has "Move to top"). The
   // first drag implies Manual, seeded from the order as shown. ──────────────
-  const dragOn = $derived(!multiWorkspace && !query.trim() && !selectMode && !ws.needsYouFilter && !viewport.isPhone);
+  const dragOn = $derived(!multiWorkspace && !query.trim() && !sel.active && !ws.needsYouFilter && !viewport.isPhone);
   const shownOwn = (): string[] =>
     (manualSort || tokensSort ? ownPtyRows : byRecent(ownPtyRows)).map((x) => x.id);
   let dragId = $state<string | null>(null);
@@ -313,7 +312,7 @@
 
   // ── Row actions ────────────────────────────────────────────────────────
   function open(e: MouseEvent, s: Session): void {
-    if (selectMode && canSelect(s)) return toggleSel(s.id);
+    if (sel.active && canSelect(s)) return sel.click(e, s.id, selectableIds);
     // A thread opens (or focuses) as a chat pane here; ⌘-click takes it to Threads.
     if (isThread(s) && (e.metaKey || e.ctrlKey)) return router.go(`threads/${s.id}`);
     if (isThread(s)) {
@@ -392,7 +391,7 @@
   const sortLabel = $derived((hideThreads ? 'threads hidden · ' : '') + (grouping === 'single'
     ? sessionOrder.mode === 'manual' ? 'Manual order' : sessionOrder.mode === 'tokens' ? 'Sorted by tokens' : 'Recent first'
     : grouping === 'none' ? 'Recent first' : `Grouped by ${SESSION_GROUPING_LABELS[grouping].toLowerCase()}`));
-  function sortMenu(e: MouseEvent): void {
+  function sortMenu(e: MouseEvent, needsInFilters = false): void {
     const order: MenuItem[] = multiWorkspace
       ? (Object.keys(SESSION_GROUPING_LABELS) as SessionGrouping[]).map((groupBy) => ({
           label: `Group by ${SESSION_GROUPING_LABELS[groupBy]}`,
@@ -408,7 +407,7 @@
     ctxMenu.showAt(e.currentTarget as HTMLElement, [
       { label: 'This workspace', checked: !ws.allWorkspaces, action: () => ws.setAllWorkspaces(false) },
       { label: 'All workspaces', checked: ws.allWorkspaces, action: () => ws.setAllWorkspaces(true) },
-      { label: 'Only what needs you', checked: ws.needsYouFilter, action: () => (ws.needsYouFilter = !ws.needsYouFilter) },
+      ...(!needsInFilters ? [{ label: 'Only what needs you', checked: ws.needsYouFilter, action: () => (ws.needsYouFilter = !ws.needsYouFilter) }] : []),
       { label: 'Hide threads', checked: hideThreads, title: 'Show only terminal sessions in Agents', action: () => agentsInboxState.setHideThreads(!hideThreads) },
       { separator: true },
       ...order,
@@ -427,7 +426,7 @@
   function onSearchKeydown(e: KeyboardEvent): void {
     if (e.key === 'Escape') {
       e.preventDefault();
-      if (query) query = '';
+      if (query) agentsInboxState.query = '';
       else searchEl?.blur();
     } else if (e.key === 'ArrowDown') {
       e.preventDefault();
@@ -454,7 +453,7 @@
     sessionOrder.dragTo(ids, sid, ids[nextIdx]);
   }
   function clearSearch(): void {
-    query = '';
+    agentsInboxState.query = '';
     searchEl?.focus();
   }
   function clearFilters(): void {
@@ -464,6 +463,7 @@
   // ⋯ after "Hide Sessions ⌘B" (the pane adds it).
   function paneMenu(): MenuItem[] {
     return [
+      ...(tileMenuItem ? [tileMenuItem, { separator: true }] : []),
       { label: 'New session (no workspace)…', icon: 'home', action: newScratchSession },
       { label: 'Usage', icon: 'chart', action: () => router.go('usage') },
       { label: 'Add workspace…', icon: 'folder', action: () => (ui.newWorkspaceOpen = true) },
@@ -471,11 +471,18 @@
     ];
   }
   // The selection bar's ⋯: Tile and Delete (Archive is its one button).
-  function selectionMenu(e: MouseEvent): void {
-    ctxMenu.showAt(e.currentTarget as HTMLElement, [
+  function selectionMenu(): MenuItem[] {
+    return [
       { label: 'Tile', icon: 'grid', disabled: tileSel.length < 2, action: tileSelected },
       { label: 'Delete…', icon: 'trash', danger: true, disabled: selIds.length === 0, action: () => void deleteSelected() },
-    ], { align: 'end' });
+    ];
+  }
+  // Preserve the inbox's control IDs while the shared bar owns the buttons.
+  function selectionTestIds(bar: HTMLElement): void {
+    void tick().then(() => {
+      bar.querySelector('button[aria-haspopup="menu"]')?.setAttribute('data-testid', 'agents-select-more');
+      bar.querySelector('button[aria-keyshortcuts="Escape"]')?.setAttribute('data-testid', 'agents-select-done');
+    });
   }
   function toggleHistory(): void {
     agentsInboxState.historyOpen = !agentsInboxState.historyOpen;
@@ -491,7 +498,7 @@
   }
 </script>
 
-{#snippet row(s: Session, showWorkspace = true)}
+{#snippet row(s: Session, showWorkspace = true, child = false)}
   {@const thread = isThread(s)}
   {@const st = stateOf(s)}
   {@const wordState = st.key === 'stale' && grouped ? stateOf(s, false) : st}
@@ -499,16 +506,17 @@
   {@const cls = s.archived ? 'rest' : classOf(s, wordState)}
   <AgentsInboxRow
     session={s}
+    {child}
     project={showWorkspace && (ws.allWorkspaces || s.workspace_id !== ws.currentId) ? wsName(s.workspace_id) : null}
     status={word}
     strong={cls === 'needs' || cls === 'done'}
     kind={s.archived ? 'archived' : thread ? 'chat' : 'terminal'}
     branch={s.archived ? null : branchOf(s)}
-    selected={ws.activeSessionId === s.id && router.module !== 'threads'}
+    selected={!sel.active && ws.activeSessionId === s.id && router.module !== 'threads'}
     inPane={ws.panes.includes(s.id)}
     tip={[s.title, st.hint ?? st.label, s.cwd].filter(Boolean).join('\n')}
     stateKey={s.archived ? 'archived' : st.key}
-    select={selectMode && canSelect(s) ? { on: true, checked: sel.has(s.id), ontoggle: () => toggleSel(s.id) } : null}
+    select={sel.active && canSelect(s) ? { on: true, checked: sel.has(s.id), ontoggle: () => sel.toggle(s.id) } : null}
     drag={dragFor(s)}
     onclick={(e) => open(e, s)}
     onmenu={(e) => rowMenu(e, s)}
@@ -518,14 +526,11 @@
 {/snippet}
 
 {#snippet selectionBar()}
-  <div class="ai-tools" data-testid="agents-select-tools">
-    <label class="ai-count">
-      <input type="checkbox" aria-label="Select all sessions" checked={selIds.length > 0 && selIds.length === selectable.length} indeterminate={selIds.length > 0 && selIds.length < selectable.length} onchange={() => (sel = selIds.length === selectable.length ? new Set() : new Set(selectable.map((s) => s.id)))} />
-      <span class="ellipsis" title={selIds.length > 0 ? `${selIds.length} selected` : 'Select all'}>{selIds.length > 0 ? selIds.length : 'All'}</span>
-    </label>
-    <button type="button" class="btn small ghost" disabled={liveSel.length === 0} data-testid="agents-archive-selected" onclick={() => void archiveSelected()}>Archive</button>
-    <button type="button" class="icon-btn" aria-haspopup="menu" aria-label="More for the selected sessions" title="More" data-testid="agents-select-more" onclick={selectionMenu}><Icon name="more" size={14} /></button>
-    <button type="button" class="btn small ghost" data-testid="agents-select-done" onclick={() => setSelectMode(false)}>Done</button>
+  <div class="ai-selection" {@attach selectionTestIds}>
+    <SelectionBar count={selIds.length} total={selectableIds.length} noun="session" testid="agents-select-tools"
+      onall={() => sel.all(selectableIds)} onclear={() => sel.clear()}
+      action={{ label: 'Archive', disabled: !liveSel.length || bulkBusy, testid: 'agents-archive-selected', onclick: () => void archiveSelected() }}
+      menu={selectionMenu} ondone={() => setSelectMode(false)} />
   </div>
 {/snippet}
 
@@ -534,7 +539,7 @@
   count={ptyRows.length + threadRows.length}
   primary={{ icon: 'plus', label: 'New session (⌘T)', onclick: () => (ui.newSessionOpen = true), testid: 'agents-inbox-new' }}
   menu={paneMenu}
-  selection={selectMode ? selectionBar : undefined}
+  selection={sel.active ? selectionBar : undefined}
   loading={ws.sessionsLoading && ptyRows.length === 0 && threadRows.length === 0}
   rows=".tr-main"
   testid="agents-inbox"
@@ -542,28 +547,33 @@
   {#snippet searchRow()}
     <div class="side-search ai-search">
       <Icon name="search" size={14} />
-      <input bind:this={searchEl} type="search" dir="auto" bind:value={query} placeholder="Filter sessions…" aria-label="Search sessions, branches, workspaces" data-testid="agents-search" onkeydown={onSearchKeydown} />
+      <input bind:this={searchEl} type="search" dir="auto" bind:value={agentsInboxState.query} placeholder="Filter sessions…" aria-label="Search sessions, branches, workspaces" data-testid="agents-search" onkeydown={onSearchKeydown} />
       {#if query}
         <button type="button" class="icon-btn ai-tool" aria-label="Clear search" title="Clear search" onclick={clearSearch}><Icon name="x" size={12} /></button>
       {/if}
-      {#if selectMode || selectable.length > 0}
-        <button type="button" class="icon-btn ai-tool" class:on={selectMode} aria-pressed={selectMode} aria-label="Select sessions" title={selectMode ? 'Done selecting' : 'Select sessions to tile, archive or delete'} data-testid="agents-select-toggle" onclick={() => setSelectMode(!selectMode)}>
-          <Icon name={selectMode ? 'check' : 'square'} size={14} />
+      {#if sel.active || selectable.length > 0}
+        <button type="button" class="icon-btn ai-tool" class:on={sel.active} aria-pressed={sel.active} aria-label="Select sessions" title={sel.active ? 'Done selecting' : 'Select sessions to tile, archive or delete'} data-testid="agents-select-toggle" onclick={() => setSelectMode(!sel.active)}>
+          <Icon name={sel.active ? 'check' : 'square'} size={14} />
         </button>
       {/if}
-      <button type="button" class="icon-btn ai-tool" class:on={ws.allWorkspaces || sessionOrder.mode !== 'recent' || ws.needsYouFilter || hideThreads} aria-haspopup="menu" aria-label="Show and sort sessions" title="Showing {ws.allWorkspaces ? 'all workspaces' : 'this workspace'} · {sortLabel}" data-testid="agents-sort-toggle" onclick={sortMenu}>
+      <button type="button" class="icon-btn ai-tool" class:on={ws.allWorkspaces || sessionOrder.mode !== 'recent' || ws.needsYouFilter || hideThreads} aria-haspopup="menu" aria-label="Show and sort sessions" title="Showing {ws.allWorkspaces ? 'all workspaces' : 'this workspace'} · {sortLabel}" data-testid="agents-sort-toggle" onclick={(e) => sortMenu(e, tiled)}>
         <Icon name="filter" size={14} />
       </button>
     </div>
   {/snippet}
   {#snippet filterRow()}
-    {#if ws.current}
-      <button type="button" class="ai-ws" use:longPress aria-haspopup="menu" title="{ws.current.name}\n{ws.current.root_path}\nClick to switch workspace" aria-label="Current workspace: {ws.current.name}. Switch workspace" data-testid="agents-current-ws" onclick={wsSwitcher} oncontextmenu={(e) => { e.preventDefault(); if (ws.current) ctxMenu.show(e, workspaceMenuItems(ws.current, () => (removedOpen = true))); }}>
-        <Icon name="folder" size={13} />
-        <span class="ellipsis">{ws.allWorkspaces ? `All workspaces · ${ws.current.name}` : ws.current.name}</span>
-        <Icon name="chevronDown" size={12} />
-      </button>
-    {/if}
+    <div class="ai-filters">
+      {#if ws.current}
+        <button type="button" class="ai-ws" use:longPress aria-haspopup="menu" title="{ws.current.name}\n{ws.current.root_path}\nClick to switch workspace" aria-label="Current workspace: {ws.current.name}. Switch workspace" data-testid="agents-current-ws" onclick={wsSwitcher} oncontextmenu={(e) => { e.preventDefault(); if (ws.current) ctxMenu.show(e, workspaceMenuItems(ws.current, () => (removedOpen = true))); }}>
+          <Icon name="folder" size={13} />
+          <span class="ellipsis">{ws.allWorkspaces ? `All workspaces · ${ws.current.name}` : ws.current.name}</span>
+          <Icon name="chevronDown" size={12} />
+        </button>
+      {/if}
+      {#if tiled}
+        <button type="button" class="chip" aria-pressed={ws.needsYouFilter} onclick={() => (ws.needsYouFilter = !ws.needsYouFilter)}>Needs you</button>
+      {/if}
+    </div>
   {/snippet}
   {#snippet footer()}
     {#if meterReady}
@@ -572,7 +582,7 @@
   {/snippet}
 
   <div class="ai-lists" class:grouped bind:this={listsEl} onkeydown={onListKeydown} role="presentation">
-    {#if bulkFailed && selectMode}
+    {#if bulkFailed && sel.active}
       <div data-testid="agents-bulk-retry-bar">
         <LoadState variant="compact" what="selected sessions" loading={bulkBusy} error={`Couldn’t ${bulkFailed.action} ${plural(bulkFailed.ids.length, 'session')}.`} empty onretry={retryBulkFailed} />
       </div>
@@ -584,13 +594,14 @@
       </div>
     {/if}
     {#if hideThreads}
-      <div class="ai-filter-note muted" data-testid="agents-hide-threads-note">
-        <span>{hiddenThreadCount > 0 ? `${plural(hiddenThreadCount, 'thread')} hidden` : 'Threads hidden'} · History filtered too</span>
+      {@const caption = `${hiddenThreadCount > 0 ? `${plural(hiddenThreadCount, 'thread')} hidden` : 'Threads hidden'} · History filtered too`}
+      <div class="ai-filter-note ai-history-note" data-testid="agents-hide-threads-note">
+        <span class="ellipsis" title={caption}>{caption}</span>
         <button type="button" class="btn small ghost" data-testid="agents-show-threads" onclick={() => agentsInboxState.setHideThreads(false)}>Show</button>
       </div>
     {/if}
     <div class="ai-list" data-testid="agents-list">
-      {#each inbox as group (group.kind + ':' + group.key)}
+      {#each orderedInbox as group (group.kind + ':' + group.key)}
         {#if group.kind === 'workspace'}
           {@const name = wsName(group.key)}
           {@const expanded = !isCollapsed(group)}
@@ -606,7 +617,7 @@
             >
               {#snippet leading()}<ProjectBadge {name} />{/snippet}
               {#if expanded}
-                {#each group.sessions as s (s.id)}<div data-session-id={s.id}>{@render row(s, false)}</div>{/each}
+                {#each group.rows as { session: s, child } (s.id)}<div data-session-id={s.id}>{@render row(s, false, child)}</div>{/each}
               {/if}
             </InboxFold>
             <button
@@ -619,10 +630,10 @@
           </div>
         {:else if group.kind === 'status'}
           <InboxFold label={SESSION_LIST_STATUS_LABELS[group.key]} count={group.sessions.length} sticky>
-            {#each group.sessions as s (s.id)}<div data-session-id={s.id}>{@render row(s)}</div>{/each}
+            {#each group.rows as { session: s, child } (s.id)}<div data-session-id={s.id}>{@render row(s, true, child)}</div>{/each}
           </InboxFold>
         {:else}
-          {#each group.sessions as s (s.id)}<div data-session-id={s.id}>{@render row(s)}</div>{/each}
+          {#each group.rows as { session: s, child } (s.id)}<div data-session-id={s.id}>{@render row(s, true, child)}</div>{/each}
         {/if}
       {:else}
         {#if isFiltering()}
@@ -683,12 +694,14 @@
 {/if}
 
 <style>
+  :global([data-testid='agents-inbox'] .sph-title) { font-size: var(--fs-m); font-weight: 600; }
   /* The pane's one search row (as Threads'): the field, Select and Show / sort at its end. */
   .ai-tool {
     flex: none;
   }
   .on {
-    color: var(--accent-text);
+    background: var(--sel-fill);
+    color: var(--text);
   }
   .ai-ws {
     display: flex;
@@ -710,44 +723,31 @@
     background: var(--hover);
     color: var(--text);
   }
-  /* The selection bar replaces the pane header (count · one action · ⋯ · Done). */
-  .ai-tools {
+  .ai-selection {
     flex: 1;
-    min-width: 0;
+    min-inline-size: 0;
     display: flex;
-    align-items: center;
-    gap: var(--sp-2);
   }
-  .ai-count {
+  .ai-filters {
     display: flex;
     align-items: center;
     gap: var(--sp-2);
-    min-width: 0;
-    flex: 1;
-    padding-inline-start: 8px;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
     white-space: nowrap;
   }
-  /* Just the count beside the box (its title says "N selected"). */
-  .ai-count span {
-    min-width: 0;
-  }
-  .ai-tools :global(.btn) {
-    flex: none;
-  }
+  .ai-ws { min-inline-size: 0; }
   .ai-lists {
     display: flex;
     flex-direction: column;
     gap: var(--sp-4);
   }
-  .ai-filter-note { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 8px; border-radius: var(--radius-s); background: var(--accent-soft); color: var(--accent-text); font-size: var(--fs-xs); }
-  .ai-filter-note.muted { background: var(--hover); color: var(--text-dim); }
-  .ai-history-scope { margin: 4px 8px 0; font-size: var(--fs-xs); color: var(--text-dim); }
+  .ai-filter-note { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 8px; border-radius: var(--radius-s); background: var(--sel-fill); color: var(--text); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
+  .ai-history-note { gap: var(--sp-2); padding: 0 var(--sp-2); border-block-end: 1px solid var(--separator); border-radius: 0; background: transparent; color: var(--text-dim); }
+  .ai-history-note button { flex: none; padding-inline: var(--sp-2); font-size: inherit; }
+  .ai-history-scope { margin: 4px 8px 0; font-size: var(--fs-xs); color: var(--text-dim); font-variant-numeric: tabular-nums; }
   .ai-ws-group { position: relative; }
   .ai-ws-new { position: absolute; inset-block-start: 2px; inset-inline-end: 24px; z-index: var(--z-sticky); width: 22px; height: 22px; }
-  .ai-list { display: flex; flex-direction: column; gap: 1px; }
-  .ai-empty { margin: 0; padding: 20px 8px; text-align: center; font-size: var(--fs-s); color: var(--text-dim); display: flex; flex-direction: column; align-items: center; gap: 6px; }
+  .ai-list { display: flex; flex-direction: column; gap: 2px; }
+  .ai-empty { margin: 0; padding: 20px 8px; text-align: start; font-size: var(--fs-s); color: var(--text-dim); display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
   .ai-empty p { margin: 0; }
   .ai-more { margin: 6px 8px; }
   /* Touch: finger-sized Select / Show-sort / Clear (44 px, design review H8). */

@@ -79,10 +79,10 @@ test('S-52: nextForOnce parses wall time in a timezone and RoutineForm validates
   assert.equal(created, 0);
 });
 
-test('S-52: ScheduledTasksPage validates empty fPrompt inline for agent_prompt and shell', async () => {
+test('S-52: TaskForm validates empty fPrompt inline for agent_prompt and shell', async () => {
   const failed: [string, string][] = [];
   const page = componentFunctions(
-    new URL('../src/modules/scheduled-tasks/ScheduledTasksPage.svelte', import.meta.url),
+    new URL('../src/modules/scheduled-tasks/TaskForm.svelte', import.meta.url),
     ['save'],
     {
       busy: false,

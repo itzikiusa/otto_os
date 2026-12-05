@@ -27,8 +27,9 @@ test('Usage rejects an invalid window and guards a newer budget draft on navigat
   let puts = 0;
   await page.route('**/api/v1/usage/**', r => {
     const path = new URL(r.request().url()).pathname;
+    if (path.endsWith('/limits')) return r.fulfill({ json: { accounts: [], generated_at: report.created_at } });
     if (path.endsWith('/status')) return r.fulfill({ json: { available: true, enabled: true, retention_days: 180, metrics_interval_secs: 60, usage_rows: 0, metric_rows: 0, disk_bytes: 0 } });
-    if (path.endsWith('/summary')) return r.fulfill({ json: { days: 30, total_events: 0, total_input_tokens: 0, total_output_tokens: 0, total_cache_read_tokens: 0, total_cache_write_tokens: 0, total_tokens: 0, total_cost_usd: 0, providers: [], daily: [], sessions: [], by_kind: [] } });
+    if (path.endsWith('/summary')) return r.fulfill({ json: { days: 30, total_events: 0, total_input_tokens: 0, total_output_tokens: 0, total_cache_read_tokens: 0, total_cache_write_tokens: 0, total_tokens: 0, total_cost_usd: 0, session_count: 0, providers: [], daily: [], sessions: [], by_kind: [] } });
     if (path.endsWith('/budgets')) {
       if (r.request().method() === 'PUT') puts++;
       return r.fulfill({ json: { config: { enforce: false, block_on_exceed: false, window_days: 30, providers: [], workspaces: [] }, window_days: 30, rows: [] } });
@@ -104,8 +105,9 @@ test('Usage scope caps add remove and save with enforcement on RTL tablet', asyn
   let submitted: BudgetFixture | null = null;
   await page.route('**/api/v1/usage/**', r => {
     const path = new URL(r.request().url()).pathname;
+    if (path.endsWith('/limits')) return r.fulfill({ json: { accounts: [], generated_at: report.created_at } });
     if (path.endsWith('/status')) return r.fulfill({ json: { available: true, enabled: true, retention_days: 180, metrics_interval_secs: 60, usage_rows: 0, metric_rows: 0, disk_bytes: 0 } });
-    if (path.endsWith('/summary')) return r.fulfill({ json: { days: 30, total_events: 0, total_input_tokens: 0, total_output_tokens: 0, total_cache_read_tokens: 0, total_cache_write_tokens: 0, total_tokens: 0, total_cost_usd: 0, providers: [], daily: [], sessions: [], by_kind: [] } });
+    if (path.endsWith('/summary')) return r.fulfill({ json: { days: 30, total_events: 0, total_input_tokens: 0, total_output_tokens: 0, total_cache_read_tokens: 0, total_cache_write_tokens: 0, total_tokens: 0, total_cost_usd: 0, session_count: 0, providers: [], daily: [], sessions: [], by_kind: [] } });
     if (path.endsWith('/budgets')) {
       if (r.request().method() === 'PUT') { submitted = r.request().postDataJSON(); config = submitted!; }
       return r.fulfill({ json: { config, window_days: config.window_days, rows: [] } });

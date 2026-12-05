@@ -68,8 +68,7 @@ test('landing says what waits on you; Tools holds Otto’s server and catalog', 
 
 test('sub-routes expose external servers and activity', async ({ page }) => {
   await page.goto('/#/mcp/servers');
-  // The bar's "Add server" while servers exist; the empty state's CTA otherwise.
-  await expect(page.getByRole('button', { name: 'Add server' }).first()).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByTestId('page-header').getByRole('button', { name: 'Add server', exact: true })).toBeVisible({ timeout: 30_000 });
 
   await page.goto('/#/mcp/activity');
   await expect(page.locator('[data-testid="mcp-approvals"]')).toBeVisible({ timeout: 30_000 });
@@ -116,9 +115,8 @@ test('session attach writes the per-workspace map', async ({ page }) => {
   }
 });
 
-// perf2/10-mcp R7: the badge reads only the pending requests (never a list of
-// 200 decided rows), and the audit log pages with offset + "Load more".
-test('pending badge reads the pending requests and the audit log pages', async ({ page }) => {
+// The pending badge reads the count, and the audit log pages with offset + "Load more".
+test('pending badge reads the pending count and the audit log pages', async ({ page }) => {
   const row = (i: number) => ({
     id: `call-${i}`, workspace_id: workspaceA, server_id: null, server_name: 'otto', tool: `otto.tool_${i}`,
     direction: 'inbound', caller_user_id: null, caller_kind: 'agent', args_redacted_json: '{}',
@@ -127,6 +125,7 @@ test('pending badge reads the pending requests and the audit log pages', async (
     created_at: new Date(Date.now() - i * 1000).toISOString(),
   });
   const offsets: number[] = [];
+  await page.route('**/api/v1/mcp/approvals/count?status=pending', (route) => route.fulfill({ json: { count: 7 } }));
   const pending = (i: number) => ({ id: `appr-${i}`, workspace_id: workspaceA, server_id: null, server_name: null, kind: 'tool_call', tool: 'otto.git_push', title: `Push ${i}`, detail: null, args_redacted_json: '{}', risk_label: 'write', status: 'pending', requested_by: null, requested_by_kind: 'agent', decided_by: null, decision_note: null, created_at: new Date().toISOString(), decided_at: null, consumed_at: null, expires_at: null });
   await page.route('**/api/v1/mcp/approvals?*', (route) => {
     expect(new URL(route.request().url()).searchParams.get('status')).toBe('pending');
@@ -145,14 +144,19 @@ test('pending badge reads the pending requests and the audit log pages', async (
     } });
   });
   await page.goto('/#/mcp/activity');
-  await expect(page.getByTestId('mcp-nav-home').locator('.otab-count')).toHaveText('4', { timeout: 30_000 });
+  await expect(page.getByTestId('mcp-nav-home').locator('.otab-count')).toHaveText('7', { timeout: 30_000 });
   const audit = page.locator('[data-testid="mcp-audit"]');
   await expect(audit.locator('.count')).toHaveText('200+ rows');
   await expect(audit.locator('.arow')).toHaveCount(200);
   await audit.locator('[data-testid="mcp-audit-more"]').click();
   await expect(audit.locator('.count')).toHaveText('203 rows');
-  await expect(audit.locator('.arow')).toHaveCount(203);
+  const window = audit.getByRole('group', { name: 'Visible audit rows' });
+  await expect(window).toContainText('Showing 4–203 of 203');
+  await expect(audit.locator('.arow')).toHaveCount(200);
   await expect(audit.locator('.arow').last()).toContainText('otto.tool_202');
+  await window.getByRole('button', { name: 'Newer' }).click();
+  await expect(window).toContainText('Showing 1–200 of 203');
+  await expect(audit.locator('.arow').first()).toContainText('otto.tool_0');
   await expect(audit.locator('[data-testid="mcp-audit-more"]')).toHaveCount(0);
   expect(offsets).toContain(200);
 });

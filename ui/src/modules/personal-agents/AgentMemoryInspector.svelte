@@ -136,9 +136,9 @@
     {/snippet}
     {#if sources.length > 1}
       <div class="filters" role="group" aria-label="Filter by source">
-        <button class="chip pa-filter" class:active={filter === 'all'} aria-pressed={filter === 'all'} onclick={() => (filter = 'all')}>All</button>
+        <button type="button" class="chip" aria-pressed={filter === 'all'} onclick={() => (filter = 'all')}>All</button>
         {#each sources as s (s)}
-          <button class="chip pa-filter" class:active={filter === s} aria-pressed={filter === s} onclick={() => (filter = s)}>{SOURCE_LABEL[s]}</button>
+          <button type="button" class="chip" aria-pressed={filter === s} onclick={() => (filter = s)}>{SOURCE_LABEL[s]}</button>
         {/each}
       </div>
     {/if}
@@ -171,9 +171,6 @@
   .card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
   .hint { color: var(--text-dim); font-size: var(--fs-s); margin: 0 0 8px; }
   .filters { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
-  .pa-filter { cursor: pointer; font: inherit; font-size: var(--fs-s); }
-  .pa-filter.active { color: var(--accent-text); border-color: var(--accent-line); background: var(--accent-soft); }
-  .pa-filter:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 1px; }
   .list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
   .item { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--border); font-size: var(--fs-m); flex-wrap: wrap; }
   .item:last-child { border-bottom: 0; }

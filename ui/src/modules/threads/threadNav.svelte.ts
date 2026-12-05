@@ -22,6 +22,8 @@ import { initialThread, nextNeedsYou, stepThread, threadChord, urgency } from '.
 import { asThreadSession, runtimeThreads } from './runtime/runtimeThreads.svelte';
 import { withBackgroundState } from './runtime/taskStop';
 import { threads } from './threadsStore.svelte';
+import { threadsChrome } from './threadsChrome.svelte';
+import { revealThread } from './threadReveal';
 import { inboxLive } from './threadInbox.svelte';
 
 /** A thread waits on the person: its runtime row has a pending request, or
@@ -60,7 +62,7 @@ export function threadClass(s: Session, unread: boolean, state = threadRowState(
  *  while its row has not loaded. */
 export function threadStateById(id: string): SessionStateInfo | null {
   const rt = runtimeThreads.get(id);
-  const s = ws.getSession(id) ?? (rt ? asThreadSession(rt) : null);
+  const s = ws.getAnySession(id) ?? (rt ? asThreadSession(rt) : ws.archivedSessions.find((row) => row.id === id));
   return s ? threadRowState(s) : null;
 }
 
@@ -78,7 +80,7 @@ export const threadNav = new ThreadNav();
 
 function open(id: string): void {
   if (router.module !== 'threads') router.go(`threads/${encodeURIComponent(id)}`);
-  else threads.selectThread(id);
+  else { revealThread(id); threads.selectThread(id); }
 }
 
 /** The order to walk: the sidebar's when it is mounted, else the waiting
@@ -116,11 +118,11 @@ export function openAdjacentThread(dir: 1 | -1): boolean {
   return true;
 }
 
-/** The thread Threads opens on with nothing in the route: on a phone, the
+/** The thread Threads opens on with nothing in the route: in Needs You mode or on a phone, the
  *  most recent one that needs you; otherwise (and when none does) the most
  *  recently active one. `liveNewestFirst`: the live threads, newest first. */
 export function initialThreadId(liveNewestFirst: readonly string[]): string | null {
-  if (!viewport.isPhone) return liveNewestFirst[0] ?? null;
+  if (!viewport.isPhone && !threadsChrome.onlyNeedsYou) return liveNewestFirst[0] ?? null;
   const flagged = liveNewestFirst.filter((id) => ws.needsYou[id] === true || runtimeThreads.get(id)?.status === 'awaiting_permission');
   return initialThread(liveNewestFirst, [...runtimeWaiting().map((w) => w.id), ...flagged]);
 }

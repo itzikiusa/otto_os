@@ -28,7 +28,10 @@
     }
   }
 
+  let { refreshKey = 0 }: { refreshKey?: number } = $props();
+
   $effect(() => {
+    void refreshKey;
     void load();
   });
 

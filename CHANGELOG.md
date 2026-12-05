@@ -5,6 +5,22 @@ What changed in each Otto release, newest first. A release candidate
 release's notes are the whole section. The release workflow reads its notes
 from this file (`packaging/release-manifest.py notes`).
 
+### What's new in 0.7.11
+
+- **Precision Studio UI overhaul & cross-page consistency.**
+  - Upgraded **Native Dark**, **Warm Dark**, **Pro Dark**, and **Native Light** surfaces, hairline dividers, typography hierarchy, and accent-tinted active navigation across all 14 core modules while keeping full WCAG AA contrast and colored sidebar group icons.
+  - Standardized every module onto a unified 46 px `PageHeader` with flush-left sidebar section headers, a labeled **Customize** toolbar menu (`pagePrefs`) for per-page pinned actions and default open view, flat hairline rows, and tabular numerals.
+- **Threads — bulk delete, 1-click subagent folding, unified Flows & internal vs external delegation.**
+  - Added multi-select bulk deletion across live and History threads (`SelectionBar`), reliable 1-click parent/subagent folding even while a child is focused, and unified Thread Flows as tagged threads without splitting active helpers from History.
+  - Differentiated **internal subagents** (dashed vertical tree rail + `Subagent` pill opening the live transcript in the inspector) from **external delegated sessions** (solid rail + provider icon + `Codex` / `Session` pill), both 1-click drillable (or split side-by-side) from the sidebar and from the collapsible **Delegated work** strip inside the conversation with a `← Back` parent breadcrumb.
+- **Git — History Commit Graph default & customizable pinned verbs.**
+  - Opens directly onto the **History** Commit Graph view with **Pull**, **Push**, **Stash**, and **Pop** pinned by default, hairline commit rows with trailing monospace SHAs, and **Customize** to pin or reset additional actions such as Fetch.
+- **Workflows, Agents, Connections, API Client, Vault, Usage, Browser, MCP & Settings polish.**
+  - Preserved and polished live **Workflows** run status (`RunPage` and `RunsInbox`) with hairline step rows, live progress ring, and dot-grid editor canvas.
+  - Compacted **Agents** inbox rows and 46 px split headers, added a desktop detail overview pane to **Connections**, defaulted wide **API Client** views to side-by-side request/response, and converted **Settings** toggles to trailing switches inside grouped hairline sections.
+- **Kubernetes — Argo Rollouts `0/0 ScaledDown` deployment fix.**
+  - Raised the cold Argo Rollouts enrichment budget from 3 s to 10 s with 120 s stale-while-revalidate fallback, warmed the Rollouts cache from direct Rollouts listings, retried stale negative CRD capability probes, stopped caching un-enriched `0/0 ScaledDown` Deployment pages, and added Rollout links and contradictory-badge suppression in the Resource Drawer.
+
 ### What's new in 0.7.10
 
 - **Thread Flows — no default step time cap & continuous live-command heartbeats.**

@@ -370,8 +370,11 @@ async function openNativeWorker(page: Page, key: string, seconds: number) {
   await sidebar.getByTestId(`thread-family-fold-${id}`).click();
   const native = sidebar.locator(`[data-testid^="thread-native-task-${id}-"]`);
   await expect(native).toHaveCount(1);
+  await expect(native).toHaveAttribute('data-child-kind', 'internal');
   await expect(native).toContainText('PR sweep');
+  await expect(native.getByText('Subagent', { exact: true })).toBeVisible();
   await expect(native).toContainText('Working');
+  expect(await native.evaluate((row) => getComputedStyle(row, '::before').borderInlineStartStyle)).toBe('dashed');
   await native.click();
 
   const pane = page.getByTestId('runtime-subagent-task-pane');
@@ -402,10 +405,16 @@ test('stopping a native subagent from its task pane settles that task', async ({
   await expect(native).toContainText('Stopped');
 });
 
-test('a naturally completed native subagent reopens with its result from the right sidebar', async ({ page }) => {
-  const { native, pane } = await openNativeWorker(page, 'native-result', 15);
+test('a naturally completed native subagent reopens with its result from the conversation and details', async ({ page }) => {
+  const { id, native, pane } = await openNativeWorker(page, 'native-result', 15);
   await expect(pane.getByText('Found 2 open PRs')).toBeVisible({ timeout: 30_000 });
 
+  await page.getByTestId('threads-tab-close-subagent').click();
+  await expect(pane).toBeHidden();
+  const strip = page.getByTestId(`thread-pane-${id}`).getByRole('region', { name: 'Delegated work' });
+  const row = strip.getByRole('button', { name: /PR sweep.*Internal · Subagent.*Done/ });
+  await row.click();
+  await expect(pane.getByText('Found 2 open PRs')).toBeVisible();
   await page.getByTestId('threads-tab-close-subagent').click();
   await expect(pane).toBeHidden();
   const toggle = page.getByTestId('threads-toggle-inspector');

@@ -214,7 +214,7 @@
     {#snippet emptyView()}<EmptyState icon="key" title="No saved site credentials" body="Add a credential to fill a sign-in form when you choose." />{/snippet}
     <ul class="list">
       {#each creds as c (c.id)}
-        <li class="row">
+        <li class="cp-row">
           <div class="body">
             <div class="domain-line">
               <span class="domain">{c.domain}</span>
@@ -344,7 +344,7 @@
     flex-direction: column;
     gap: 0.5rem;
   }
-  .row {
+  .cp-row {
     display: flex;
     gap: 0.5rem;
     padding: 0.6rem 0.7rem;

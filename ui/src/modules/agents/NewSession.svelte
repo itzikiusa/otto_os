@@ -767,7 +767,7 @@
       <input dir="ltr"
         bind:this={cwdInputEl}
         id="ns-cwd"
-        class="input mono"
+        class="input mono grow"
         bind:value={cwd}
         oninput={() => (cwdError = '')}
         aria-invalid={cwdError !== ''}
@@ -919,7 +919,6 @@
   .toggle-text { display: flex; flex-direction: column; gap: 1px; }
   .toggle-title { font-size: var(--fs-m); font-weight: 600; }
   .dir-add { display: flex; gap: 6px; }
-  .dir-add .input { flex: 1; min-width: 0; }
   .preview-toggle { display: flex; align-items: center; gap: 6px; background: none; border: none; padding: 2px 0; cursor: pointer; font: inherit; font-size: var(--fs-m); font-weight: 600; color: var(--text); text-align: start; }
   .preview-toggle .hint { font-weight: 400; }
   .preview-toggle .chevron { display: inline-flex; color: var(--text-dim); transition: transform var(--dur-fast) ease-out; }

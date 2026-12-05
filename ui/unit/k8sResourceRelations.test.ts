@@ -7,6 +7,7 @@ import {
   resolveHttpWorkload,
   resolveRelatedResource,
   resolveWorkloadSelector,
+  scaledDownPodStatus,
 } from '../src/modules/kubernetes/resourceRelations.ts';
 
 function row(overrides: Partial<K8sRow> = {}): K8sRow {
@@ -99,6 +100,15 @@ test('resolveRelatedResource resolves Deployment <-> Rollout and HPA targets', (
     resolveRelatedResource('hpas', row({ kind: 'HorizontalPodAutoscaler', extra: { reference: 'Rollout/alea' } })),
     { kind: 'rollouts', name: 'alea', label: 'Open Rollout' },
   );
+});
+
+test('running pods override a scaled-down Deployment status until the list catches up', () => {
+  const scaled = row({ status: 'ScaledDown', ready: '0/0', health: 'warn' });
+  assert.equal(scaledDownPodStatus('deployments', scaled, 4), '4 ready (pods)');
+  assert.equal(scaledDownPodStatus('deployments', scaled, 0), '0 ready (pods)');
+  assert.equal(scaledDownPodStatus('deployments', scaled, null), null);
+  assert.equal(scaledDownPodStatus('statefulsets', scaled, 4), null);
+  assert.equal(scaledDownPodStatus('deployments', row({ status: 'Rollout (Healthy)', ready: '4/4' }), 4), null);
 });
 
 test('matchesLabelSelector evaluates equality, inequality, set, and existence clauses', () => {

@@ -124,7 +124,7 @@
 <div class="settings-section">
   <PageHeader title={sectionLabel('session-names')} subtitle="Auto-names for new agent sessions" />
   <PageBody width="readable">
-  <SectionIntro>New agent sessions are named from your active theme (e.g. <strong>Ronaldo</strong>) instead of <code>claude #3</code>, unique among your open sessions. Address one by name from ⌘I or Broadcast: <code>ronaldo: run the tests</code>.</SectionIntro>
+  <SectionIntro>New sessions get a unique name from your active theme, which you can address in ⌘I or Broadcast.</SectionIntro>
 
   <LoadState what="name themes" {loading} error={loadError} empty={!resp} onretry={() => void load()} rows={3}>
   {#if resp}

@@ -13,6 +13,7 @@
   import { keyContext } from '../../lib/keys';
   import { ui } from '../../lib/stores/ui.svelte';
   import { git } from '../../lib/stores/git.svelte';
+  import { pagePrefs } from '../../lib/stores/pagePrefs.svelte';
   import GitTabs from './GitTabs.svelte';
   import { focusPath, parseGitRoute } from './gitRoute';
   import { gitPhoneMenu } from './gitPhoneMenu.svelte';
@@ -28,6 +29,7 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
+  import CustomizeViewButton, { customizeViewItems, type ViewCustomization } from '../../lib/components/CustomizeViewButton.svelte';
   import Tabs, { type TabItem } from '../../lib/components/Tabs.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -42,13 +44,31 @@
   let toolbar = $state<{ menuItems: () => MenuItem[] } | undefined>();
   let gitTabs = $state<{ openAddPicker: () => void } | undefined>();
   // The ONE view switch (RepoView owns the views): the page's sections as the
-  // shared underline tabs, one row under the header (design.md §7.14); while
+  // shared underline tabs beside the repository switcher. While
   // conflicts are resolved, a "Resolve conflicts" tab is the current one.
   const VIEWS: TabItem[] = [
     { id: 'graph', label: 'History' },
     { id: 'prs', label: 'Pull requests' },
     { id: 'review', label: 'Review' },
   ];
+  const customization = {
+    pageId: 'git',
+    actions: [
+      { id: 'fetch', label: 'Fetch' },
+      { id: 'pull', label: 'Pull' },
+      { id: 'push', label: 'Push' },
+      { id: 'stash', label: 'Stash' },
+      { id: 'pop', label: 'Pop' },
+    ],
+    defaultActions: ['pull', 'push', 'stash', 'pop'],
+    views: [
+      { id: 'graph', label: 'History (Graph)' },
+      { id: 'changes', label: 'Changes' },
+      ...VIEWS.slice(1),
+    ],
+    fallbackView: 'graph',
+  } satisfies ViewCustomization;
+  const pinnedActions = $derived(pagePrefs.pinnedActions(customization.pageId, customization.defaultActions));
   // Header toolbar's stash browser lives here: in PageHeader's actions row the overflow measurer hid it.
   const StashBrowser = lazyComponent(() => import('./StashBrowser.svelte'));
   // The repository view and Focus load with their first use (perf G6): the
@@ -57,9 +77,8 @@
   const RepoViewLazy = lazyComponent(() => import('./RepoView.svelte'));
   // The verbs load with the repo view, not with the landing's list.
   const GitToolbarLazy = lazyComponent(() => import('./GitToolbar.svelte'));
-  // The repo tabs' floor (share of the header row): they shrink (ellipsis,
-  // then scroll in their strip) down to it before the verbs' labels give way.
-  const TABS_MIN = 0.08;
+  // Reserve room for both tab strips before overflow takes the Git verbs.
+  const TABS_MIN = 0.38;
   const FocusViewLazy = lazyComponent(() => import('./FocusView.svelte'));
   // The Add repository sheet loads on first open.
   const AddRepoSheetLazy = lazyComponent(() => import('./AddRepoSheet.svelte'));
@@ -121,16 +140,7 @@
   $effect(() => {
     if (restored) return;
     restored = true;
-    void (async () => {
-      await git.initializeOpenTabs();
-      // A deep-link into a repo (#/git/:id or #/git/:id/:tab, non-PR) opens that
-      // repo as a tab so the route still lands somewhere useful.
-      const r = route;
-      if (r.repo && !r.pr && git.allRepos.some((x) => x.id === r.repo)) {
-        git.openRepoTab(r.repo, r.tab ?? undefined);
-        if (r.legacyFocus) router.replace(focusPath(true));
-      }
-    })();
+    void git.initializeOpenTabs();
   });
 
   // CRITICAL: `openRepoTab` WRITES subTab/activeRepoId/openRepoIds (fresh refs via
@@ -153,7 +163,7 @@
     }
     if (r.repo && !r.pr && known) {
       untrack(() => {
-        git.openRepoTab(r.repo!, r.tab ?? undefined);
+        openRepoTab(r.repo!, r.tab ?? undefined);
         if (r.legacyFocus) router.replace(focusPath(true));
       });
     }
@@ -189,6 +199,7 @@
   // says "‹ Pull requests · #482 title" (the ListDetail's title) and the
   // repository switcher moves under ⋯, as on the list page.
   const pushed = $derived(viewport.navDrawer && !!pageNav.back);
+  const phoneMenuOnly = $derived(viewport.navDrawer && !!pageNav.listPage);
   /** Phone: the title's repo switcher — Focus, the open repos, any other, add. */
   function phoneRepoMenu(e: MouseEvent): void {
     const open = git.openRepoIds.map((id) => git.allRepos.find((r) => r.id === id)).filter((r) => !!r);
@@ -205,7 +216,7 @@
 
   // A phone list page draws the list pane's header in this one row: the
   // repository switcher (the title) moves under its ⋯ (gitPhoneMenu); the
-  // view switch keeps its row under the header.
+  // header's tabs slot keeps the view switch reachable.
   $effect(() =>
     gitPhoneMenu.set(() => {
       const open = git.openRepoIds.map((id) => git.allRepos.find((r) => r.id === id)).filter((r) => !!r);
@@ -224,8 +235,18 @@
     }),
   );
 
-  function openRepo(repoId: string): void {
-    git.openRepoTab(repoId);
+  function openRepoTab(repoId: string, explicitView?: string): void {
+    let view = explicitView;
+    if (view === undefined && !git.openRepoIds.includes(repoId)) {
+      view = pagePrefs.defaultView(customization.pageId, customization.fallbackView, customization.views);
+    }
+    git.openRepoTab(repoId, view);
+    // The graph hosts the working tree panel. Keep any existing file or composer request.
+    if (view === 'changes' && git.wipRequest?.repoId !== repoId) git.requestWip(repoId);
+  }
+
+  function openRepo(repoId: string, explicitView?: string): void {
+    openRepoTab(repoId, explicitView);
     // Drop any lingering deep-link route so the tab UI fully owns navigation.
     if (router.parts[0] === 'git' && router.parts.length > 1) router.go('git');
   }
@@ -296,6 +317,48 @@
 
 </script>
 
+{#snippet repoViews()}
+  {#if activeRepo && !focusView && !notFound}
+    {@const v = repoView?.viewState() ?? { tab: 'graph', resolving: false, conflictFiles: 0 }}
+    <Tabs label="{activeRepo?.name ?? 'Repository'} views" tabs={v.resolving ? [...VIEWS, { id: 'resolve', label: 'Resolve conflicts', count: v.conflictFiles || undefined }] : VIEWS}
+      value={v.resolving ? 'resolve' : v.tab} onchange={(id) => id !== 'resolve' && repoView?.selectTab(id)} />
+  {/if}
+{/snippet}
+
+{#snippet desktopTabs()}
+  <div class="git-header-tabs">
+    <div class="rv-tabs git-views">{@render repoViews()}</div>
+    <GitTabs bind:this={gitTabs} embedded focus={focusView} ontogglefocus={() => setFocus(!focusView)} onopen={openRepo} onadd={(mode) => { addMode = mode; addOpen = true; }} />
+  </div>
+{/snippet}
+
+{#snippet phoneTabs()}
+  <div class="rv-tabs git-views phone-views">{@render repoViews()}</div>
+{/snippet}
+
+{#snippet repoToolbar(variant: 'header' | 'menu')}
+  {#if activeRepo && !focusView && !notFound && activeStatus && GitToolbarLazy.component}
+    {@const repoId = activeRepo.id}
+    {@const GitToolbar = GitToolbarLazy.component}
+    {#key repoId}
+      <GitToolbar
+        {variant}
+        bind:this={toolbar}
+        {repoId}
+        status={activeStatus}
+        {pinnedActions}
+        compact={viewport.navDrawer}
+        accent
+        oncompose={() => openRepo(repoId, 'changes')}
+        onstatus={(status) => git.setStatus(repoId, status)}
+        onrefresh={() => gitBridge.refreshGraph(repoId)}
+        onbrowsestashes={() => (stashesRepo = repoId)}
+        onmanageremotes={() => repoView?.openRemotes()}
+      />
+    {/key}
+  {/if}
+{/snippet}
+
   <div class="gitpage">
     <!-- Unified toolbar: the open-repo tabs sit inline in the page header
          (like a document window's tab strip), so an open repo costs no extra
@@ -304,14 +367,24 @@
       title={focusView ? 'Focus' : 'Git'}
       crumbs={focusView ? [{ label: 'Git', onclick: () => setFocus(false) }] : []}
       class="git-header"
+      tabs={viewport.navDrawer ? (activeRepo && !focusView && !notFound ? phoneTabs : undefined) : desktopTabs}
+      tabsPlacement={viewport.navDrawer ? 'below' : 'inline'}
       tabsMin={TABS_MIN}
-      more={activeRepo && !focusView && !notFound ? () => [...(toolbar?.menuItems() ?? []), ...(toolbar ? [{ separator: true }] : []), ...(repoView?.moreMenuItems() ?? []), ...(pushed ? gitPhoneMenu.items() : [])] : undefined}
+      more={viewport.navDrawer || (activeRepo && !focusView && !notFound) ? () => [
+        ...(activeRepo && !focusView && !notFound ? [
+          ...(toolbar?.menuItems() ?? []),
+          ...(toolbar ? [{ separator: true }] : []),
+          ...(repoView?.moreMenuItems() ?? []),
+          ...(pushed ? gitPhoneMenu.items() : []),
+        ] : []),
+        ...(phoneMenuOnly ? [{ label: 'Customize view', icon: 'sliders', children: customizeViewItems(customization) }] : []),
+      ] : undefined}
     >
       {#snippet titleContent()}
         {#if pushed}
           <!-- Phone, an item pushed from a list: the repository switcher is under ⋯. -->
           {activeRepo?.name ?? 'Git'}
-        {:else if viewport.isPhone}
+        {:else if viewport.navDrawer}
           <!-- Phone: the repo is the title (a switcher), so the header stays one row. -->
           <button type="button" class="git-phone-repo" aria-haspopup="menu" data-testid="git-phone-repo" onclick={phoneRepoMenu}>
             <span class="git-phone-repo-name">{focusView ? 'Focus' : (activeRepo?.name ?? 'Git')}</span><Icon name="chevronDown" size={14} />
@@ -320,49 +393,17 @@
           {focusView ? 'Focus' : 'Git'}
         {/if}
       {/snippet}
-      {#snippet tabs()}
-        {#if !viewport.isPhone}
-          <GitTabs bind:this={gitTabs} embedded focus={focusView} ontogglefocus={() => setFocus(!focusView)} onopen={openRepo} onadd={(mode) => { addMode = mode; addOpen = true; }} />
-        {/if}
-      {/snippet}
       {#snippet actions()}
-        {#if !viewport.isPhone && activeRepo && !focusView && !notFound}
-          {@const repoId = activeRepo.id}
-          <!-- The repo's verbs live in the header on tablet/desktop; phone History
-               renders a dedicated finger-sized verb row below the tabs instead. -->
-          {#if activeStatus && GitToolbarLazy.component}
-            {@const GitToolbar = GitToolbarLazy.component}
-            <GitToolbar
-              variant="header"
-              tabsMin={TABS_MIN}
-              bind:this={toolbar}
-              {repoId}
-              status={activeStatus}
-              accent
-              onstatus={(s) => git.setStatus(repoId, s)}
-              onrefresh={() => gitBridge.refreshGraph(repoId)}
-              onbrowsestashes={() => (stashesRepo = repoId)}
-              onmanageremotes={() => repoView?.openRemotes()}
-            />
-          {/if}
+        {#if !phoneMenuOnly}
+          {@render repoToolbar('header')}
+          <CustomizeViewButton {...customization} />
         {/if}
       {/snippet}
     </PageHeader>
 
-    {#if activeRepo && !focusView && !notFound && repoView}
-      {@const v = repoView?.viewState() ?? { tab: 'graph', resolving: false, conflictFiles: 0 }}
-      <div class="rv-tabs git-views chrome-material">
-        <Tabs label="{activeRepo.name} views" tabs={v.resolving ? [...VIEWS, { id: 'resolve', label: 'Resolve conflicts', count: v.conflictFiles || undefined }] : VIEWS}
-          value={v.resolving ? 'resolve' : v.tab} onchange={(id) => id !== 'resolve' && repoView?.selectTab(id)} />
-      </div>
-    {/if}
-
-    <!-- Phone: the everyday verbs are a row of their own under the header (History). -->
-    {#if viewport.isPhone && activeRepo && !focusView && !notFound && activeStatus && repoView && GitToolbarLazy.component && repoView.viewState().tab === 'graph' && !repoView.viewState().resolving}
-      {@const repoId = activeRepo.id}
-      {@const GitToolbar = GitToolbarLazy.component}
-      <GitToolbar bind:this={toolbar} {repoId} status={activeStatus} onstatus={(s) => git.setStatus(repoId, s)} onrefresh={() => gitBridge.refreshGraph(repoId)} onbrowsestashes={() => (stashesRepo = repoId)} onmanageremotes={() => repoView?.openRemotes()} />
-    {/if}
+    <!-- ListDetail can own the phone header. Keep its Git menu available on
+         both sides of that navigation without adding visible actions. -->
+    {#if phoneMenuOnly}{@render repoToolbar('menu')}{/if}
 
     {#if stashesRepo}{@const sid = stashesRepo}
       <LazyMount lazy={StashBrowser} what="the stash browser" quiet onerror={() => (stashesRepo = null)} props={{ repoId: sid, onclose: () => (stashesRepo = null), onchanged: (st: RepoStatusResp) => { git.setStatus(sid, st); gitBridge.refreshGraph(sid); } }} />
@@ -427,7 +468,7 @@
               onaction={() => (addOpen = true)}
             />
           {/snippet}
-          <LazyMount lazy={GitLandingLazy} what="repositories" variant="page" props={{ onopen: (id: string, sub?: string) => { git.openRepoTab(id, sub); if (router.parts[0] === 'git' && router.parts.length > 1) router.go('git'); } }} />
+          <LazyMount lazy={GitLandingLazy} what="repositories" variant="page" props={{ onopen: openRepo }} />
         </LoadState>
       </PageBody>
     {/if}
@@ -445,10 +486,31 @@
     flex-direction: column;
     height: 100%;
     min-height: 0;
+    font-variant-numeric: tabular-nums;
   }
-  /* The page's sections row (History · Pull requests · Review). */
+  .gitpage :global(.page-header-bar.compact-top) { --ph-h: 46px; }
+  .gitpage :global(.git-header.phone-top .ph-title-block) { flex: 0 1 auto; }
+  .gitpage :global(.git-header:not(.phone-top) .ph-title-block) { flex: none; min-inline-size: max-content; }
+  /* The repo strip can use the room freed by actions that move into ⋯. */
+  .gitpage :global(.git-header .ph-tabs-inline) {
+    flex: 1 1 0;
+    max-inline-size: none;
+  }
+  .gitpage :global(.git-header .ph-tabs-inline + .ph-actions-wrap) {
+    flex: 0 1 auto;
+  }
+  .git-header-tabs {
+    display: flex;
+    align-items: center;
+    min-inline-size: 0;
+  }
   .git-views {
-    flex-shrink: 0;
+    min-inline-size: 0;
+    max-inline-size: 60%;
+  }
+  .phone-views {
+    flex: 1;
+    max-inline-size: 100%;
   }
   /* Touch: the header's ⋯ is finger-sized (44 px). */
   @media (pointer: coarse) {

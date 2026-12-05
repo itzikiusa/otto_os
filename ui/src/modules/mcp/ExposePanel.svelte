@@ -160,11 +160,11 @@
   </p>
   <div class="urlrow">
     <code class="url" data-testid="mcp-http-url">{httpUrl}</code>
-    <button class="btn small" onclick={() => void copy(httpUrl, 'URL')}>Copy URL</button>
+    <button class="btn small url-copy" onclick={() => void copy(httpUrl, 'URL')}>Copy URL</button>
   </div>
   <div class="urlrow">
     <code class="url">{httpCommand}</code>
-    <button class="btn small" onclick={() => void copy(httpCommand, 'Command')}>Copy command</button>
+    <button class="btn small url-copy" onclick={() => void copy(httpCommand, 'Command')}>Copy command</button>
   </div>
 
   <button
@@ -360,7 +360,7 @@
       align-items: stretch;
       flex-direction: column;
     }
-    .urlrow .btn {
+    .url-copy {
       align-self: flex-start;
     }
   }

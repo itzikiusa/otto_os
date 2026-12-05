@@ -3,6 +3,7 @@
   import { pollWhileVisible } from '../../lib/poll';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import { sectionLabel } from './sections';
+  import SettingToggle from './SettingToggle.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   import { tick } from 'svelte';
   import { api } from '../../lib/api/client';
@@ -449,19 +450,28 @@
         <input dir="ltr" class="input" type="search" placeholder="slack, telegram, bridge…" bind:value={filterInput} />
       </label>
 
-      <div class="checks">
-        <label class="checkbox-row check-control" title="Poll for new log lines every 1.5 s">
-          <input type="checkbox" bind:checked={autoRefresh} />
-          Live
-        </label>
-        <label class="checkbox-row check-control" title="Keep the view scrolled to the newest line">
-          <input type="checkbox" bind:checked={follow} onchange={() => follow && jumpToLatest()} />
-          Follow
-        </label>
-        <label class="checkbox-row check-control" title="Wrap long lines">
-          <input type="checkbox" bind:checked={wrap} />
-          Wrap
-        </label>
+      <div class="log-toggles">
+        <SettingToggle
+          label="Live"
+          title="Poll for new log lines every 1.5 s"
+          checked={autoRefresh}
+          onchange={(on) => { autoRefresh = on; }}
+        />
+        <SettingToggle
+          label="Follow"
+          title="Keep the view scrolled to the newest line"
+          checked={follow}
+          onchange={(on) => {
+            follow = on;
+            if (on) jumpToLatest();
+          }}
+        />
+        <SettingToggle
+          label="Wrap"
+          title="Wrap long lines"
+          checked={wrap}
+          onchange={(on) => { wrap = on; }}
+        />
       </div>
     </div>
 
@@ -549,16 +559,14 @@
     flex: 1;
     min-width: 180px;
   }
-  .checks {
+  .log-toggles {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 12px;
-    height: 27px;
+    gap: var(--sp-2) var(--sp-5);
   }
-  .check-control {
-    font-size: var(--fs-s);
-    user-select: none;
-    white-space: nowrap;
+  .log-toggles > :global(.st) {
+    padding-block: var(--sp-2);
   }
   .log-meta {
     min-height: 28px;

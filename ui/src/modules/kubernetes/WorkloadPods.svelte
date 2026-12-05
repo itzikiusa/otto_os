@@ -26,8 +26,9 @@
     canEdit: boolean;
     onopenpod: (pod: string, tab?: K8sDrawerTab) => void;
     onshowinpods?: () => void;
+    onrunningpods?: (ready: number | null) => void;
   }
-  let { clusterId, ns, selector, canEdit, onopenpod, onshowinpods }: Props = $props();
+  let { clusterId, ns, selector, canEdit, onopenpod, onshowinpods, onrunningpods }: Props = $props();
 
   const ROW_H = 28;
   let pods = $state.raw<K8sRow[]>([]);
@@ -56,15 +57,14 @@
       );
       if (ac.signal.aborted) return;
       lastLoadMs = Date.now() - started;
-      if (r.notModified) {
-        error = '';
-        return;
+      if (!r.notModified) {
+        const sorted = [...r.data.items].sort((a, b) => a.name.localeCompare(b.name));
+        pods = reuseByKey(pods, sorted, podKey);
+        hasMetrics = r.data.has_metrics;
+        validator = resourcesValidator(r.etag, r.data.version);
       }
-      const sorted = [...r.data.items].sort((a, b) => a.name.localeCompare(b.name));
-      pods = reuseByKey(pods, sorted, podKey);
-      hasMetrics = r.data.has_metrics;
-      validator = resourcesValidator(r.etag, r.data.version);
       error = '';
+      onrunningpods?.(totals.runningReady);
     } catch (e) {
       if (ac.signal.aborted || isAbortError(e)) return;
       error = loadErrorText(e);
@@ -80,6 +80,7 @@
     // A different cluster/namespace/selector must not show the previous one's pods.
     const t = untrack(() => {
       pods = [];
+      onrunningpods?.(null);
       validator = null;
       lastLoadMs = 0;
       void load();
@@ -98,17 +99,20 @@
 
   const totals = $derived.by(() => {
     let ready = 0;
+    let runningReady: number | null = null;
     let restarts = 0;
     let cpu = 0;
     let mem = 0;
     for (const p of pods) {
       const [r, t] = (p.ready ?? '0/0').split('/').map(Number);
-      if (r === t && t > 0) ready++;
+      const podReady = r === t && t > 0;
+      if (podReady) ready++;
+      if (p.status === 'Running') runningReady = (runningReady ?? 0) + Number(podReady);
       restarts += p.restarts ?? 0;
       cpu += p.cpu ?? 0;
       mem += p.mem ?? 0;
     }
-    return { ready, restarts, cpu, mem };
+    return { ready, runningReady, restarts, cpu, mem };
   });
 </script>
 

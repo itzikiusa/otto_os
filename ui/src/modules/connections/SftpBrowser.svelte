@@ -1,6 +1,7 @@
 <script lang="ts">
   import LoadState from '../../lib/components/LoadState.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
+  import EmptyState from '../../lib/components/EmptyState.svelte';
   // SFTP file browser for an SSH connection — a "MobaXterm-lite" pane that
   // browses, transfers, and edits files over the connection's existing SSH
   // auth (the daemon drives the system `sftp` binary). Opened from the
@@ -507,7 +508,6 @@
     onclose();
   }
 </script>
-
 <svelte:window onkeydown={onSftpKeydown} />
 
 <Modal title={`Files — ${conn.name}`} width={860} onclose={close}>
@@ -518,19 +518,37 @@
         <span>Production host — uploads, new folders, renames and deletes ask you to confirm first.</span>
       </div>
     {/if}
-    <!-- Toolbar: up / refresh / new folder / upload / dotfiles -->
+    <!-- Directory navigation and file actions share one toolbar. -->
     <div class="toolbar">
+      <div class="crumbs-bar">
+        <button type="button" class="icon-btn" title="Up one folder (Backspace)" aria-label="Up one folder" disabled={!view.cwd || view.cwd === '/'} onclick={goUp}>
+          <Icon name="arrowUp" size={13} />
+        </button>
+        {#if pathEditOpen}
+          <form class="path-form" onsubmit={(e) => { e.preventDefault(); submitPathEdit(); }}>
+            <input dir="ltr" bind:this={pathInputEl} class="path-input mono" bind:value={pathDraft} placeholder="/path/to/folder"
+              aria-label="Go to remote folder path" spellcheck="false"
+              onkeydown={(e) => { if (e.key === 'Escape') { e.stopPropagation(); pathEditOpen = false; } }} />
+            <button type="submit" class="btn small primary">Go</button>
+            <button type="button" class="btn small" onclick={() => (pathEditOpen = false)}>Cancel</button>
+          </form>
+        {:else}
+          <div class="crumbs mono" dir="ltr">
+            {#each crumbs as c, i (c.path)}
+              {#if i > 0}<span class="sep">/</span>{/if}
+              <button class="crumb ellipsis" title={c.label} onclick={() => navigateTo(c.path)}>{c.label}</button>
+            {/each}
+          </div>
+          <button type="button" class="icon-btn" onclick={() => void openPathEdit()} aria-label="Go to folder (⌘L)" title="Go to folder (⌘L / ⇧⌘G)">
+            <Icon name="edit" size={12} />
+          </button>
+          <button type="button" class="icon-btn" disabled={!view.cwd} onclick={() => view.cwd && void copyWithToast(view.cwd, 'Current path')} aria-label="Copy current path" title="Copy current path">
+            <Icon name="copy" size={12} />
+          </button>
+        {/if}
+      </div>
       <button
-        class="btn small"
-        title="Up one folder (Backspace)"
-        aria-label="Up one folder"
-        disabled={!view.cwd || view.cwd === '/'}
-        onclick={goUp}
-      >
-        <Icon name="arrowUp" size={13} />
-      </button>
-      <button
-        class="btn small"
+        class="icon-btn"
         title="Refresh"
         aria-label="Refresh"
         onclick={() => void refreshDir()}
@@ -540,21 +558,20 @@
       <button class="btn small" disabled={!canWrite} title={canWrite ? undefined : WRITE_DENIED} onclick={newFolder}>
         <Icon name="plus" size={12} /> New folder
       </button>
-      <button class="btn small primary" disabled={!canWrite || !auth.isRoot} title={!auth.isRoot ? HOST_PATH_DENIED : canWrite ? undefined : WRITE_DENIED} onclick={() => (uploadOpen = true)}>
+      <button class="btn small" class:primary={!pathEditOpen} disabled={!canWrite || !auth.isRoot} title={!auth.isRoot ? HOST_PATH_DENIED : canWrite ? undefined : WRITE_DENIED} onclick={() => (uploadOpen = true)}>
         <Icon name="arrowUp" size={12} /> Upload
       </button>
       <button
-        class="btn small"
-        class:active-toggle={showDotfiles}
+        class="pill-toggle"
+        class:on={showDotfiles}
         aria-pressed={showDotfiles}
         onclick={() => (showDotfiles = !showDotfiles)}
         title={showDotfiles ? 'Hide hidden dotfiles' : 'Show hidden dotfiles'}
       >
         <Icon name={showDotfiles ? 'eye' : 'eyeOff'} size={12} /> Dotfiles
       </button>
-      <span class="grow"></span>
       <input dir="ltr"
-        class="sftp-search"
+        class="input folder-filter"
         type="text"
         placeholder="Filter this folder…"
         aria-label="Filter files in this directory"
@@ -565,13 +582,13 @@
     {#if visibleTransfers.length > 0}
       <div class="transfers" aria-label="File transfers">
         <div class="transfers-head">
-          <span>Transfers ({visibleTransfers.length})</span>
+          <span class="num">Transfers ({visibleTransfers.length})</span>
           {#if hasFinishedTransfers}
             <button type="button" class="btn small ghost" onclick={clearFinishedTransfers}>Clear finished</button>
           {/if}
         </div>
         {#each visibleTransfers as transfer (transfer.id)}
-          <div class="transfer">
+          <div class="transfer num">
             <span class="ellipsis" dir="ltr" title={transfer.remote_path}>{transfer.direction === 'upload' ? 'Upload' : 'Download'} {transfer.remote_path}</span>
             <span>{TRANSFER_STATUS[transfer.status] ?? transfer.status} · {humanSize(transfer.bytes)}{transfer.total_bytes !== null ? ` / ${humanSize(transfer.total_bytes)}` : ''} · {transfer.elapsed_secs}s</span>
             {#if transfer.status === 'running'}
@@ -584,52 +601,6 @@
       </div>
     {/if}
 
-    <!-- Breadcrumb / Go to folder (⌘L / ⇧⌘G) + Copy current path -->
-    <div class="crumbs-bar">
-      {#if pathEditOpen}
-        <form class="path-form" onsubmit={(e) => { e.preventDefault(); submitPathEdit(); }}>
-          <input
-            dir="ltr"
-            bind:this={pathInputEl}
-            class="path-input mono"
-            bind:value={pathDraft}
-            placeholder="/path/to/folder"
-            aria-label="Go to remote folder path"
-            spellcheck="false"
-            onkeydown={(e) => { if (e.key === 'Escape') { e.stopPropagation(); pathEditOpen = false; } }}
-          />
-          <button type="submit" class="btn small primary">Go</button>
-          <button type="button" class="btn small" onclick={() => (pathEditOpen = false)}>Cancel</button>
-        </form>
-      {:else}
-        <div class="crumbs mono" dir="ltr">
-          {#each crumbs as c, i (c.path)}
-            {#if i > 0}<span class="sep">/</span>{/if}
-            <button class="crumb" onclick={() => navigateTo(c.path)}>{c.label}</button>
-          {/each}
-        </div>
-        <button
-          type="button"
-          class="icon-btn"
-          onclick={() => void openPathEdit()}
-          aria-label="Go to folder (⌘L)"
-          title="Go to folder (⌘L / ⇧⌘G)"
-        >
-          <Icon name="edit" size={12} />
-        </button>
-        <button
-          type="button"
-          class="icon-btn"
-          disabled={!view.cwd}
-          onclick={() => view.cwd && void copyWithToast(view.cwd, 'Current path')}
-          aria-label="Copy current path"
-          title="Copy current path"
-        >
-          <Icon name="copy" size={12} />
-        </button>
-      {/if}
-    </div>
-
     {#if view.truncated && !view.loading}
       <p class="list-trunc">Showing the first 20,000 entries — this directory has more. The filter searches the loaded entries only.</p>
     {/if}
@@ -641,9 +612,11 @@
       {:else if view.error}
         <div class="pad"><LoadState what={lastRequestedPath ? `folder ${lastRequestedPath}` : 'the folder'} variant="compact" error={view.error} empty onretry={retryFolder} /></div>
       {:else if view.entries.length === 0}
-        <div class="dim pad">Empty directory.</div>
+        <EmptyState variant="panel" icon="folder" title="Empty directory" />
       {:else if shownEntries.length === 0}
-        <div class="dim pad">{query.trim() ? `No files match “${query.trim()}”.` : 'Only hidden dotfiles in this directory.'}</div>
+        {@const term = query.trim()}
+        <EmptyState variant="panel" icon={term ? 'search' : 'folder'} title={term ? `No files match “${term}”` : 'Only hidden dotfiles'}
+          body={term ? undefined : 'Turn on Dotfiles to show them.'} />
       {:else}
         <div class="head sftp-row" role="row">
           {#each SORT_COLS as c (c.col)}
@@ -738,8 +711,8 @@
         </button>
         <button
           type="button"
-          class="btn small"
-          class:active-toggle={viewerWrap}
+          class="pill-toggle"
+          class:on={viewerWrap}
           aria-pressed={viewerWrap}
           onclick={() => (viewerWrap = !viewerWrap)}
         >
@@ -771,14 +744,14 @@
   .transfers { max-height: 180px; overflow: auto; padding: 8px 12px; border-bottom: 1px solid var(--border); }
   .transfers-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); margin-block-end: var(--sp-1); font-size: var(--fs-xs); font-weight: 600; color: var(--text-dim); }
   .transfer { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 4px 0; font-size: var(--fs-s); }
-  .active-toggle { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent-text); }
-  .crumbs-bar { display: flex; align-items: center; gap: var(--sp-1); min-width: 0; }
+  .crumbs-bar { display: flex; flex: 1 1 200px; align-items: center; gap: var(--sp-1); min-inline-size: 0; }
   .crumbs-bar .crumbs { flex: 1; min-width: 0; }
   .path-form { display: flex; align-items: center; gap: var(--sp-2); flex: 1; min-width: 0; }
   .path-input { flex: 1; min-width: 0; background: var(--surface-2); border: 1px solid var(--accent-line); border-radius: var(--radius-s); color: var(--text); font-size: var(--fs-s); padding: 4px 8px; }
   .sort-btn { display: inline-flex; align-items: center; gap: var(--sp-1); border: 0; padding: 0; background: transparent; color: inherit; font: inherit; text-transform: inherit; letter-spacing: inherit; cursor: pointer; }
   .sort-btn:hover { color: var(--text); }
   .sftp-row.entry.selected { background: var(--sel-fill); }
+  .sftp :global(.pill-toggle.on), .viewer-bar :global(.pill-toggle.on) { color: var(--text); background: var(--sel-fill); border-color: var(--separator); }
   .viewer-bar { display: flex; align-items: center; gap: var(--sp-2); margin-block-end: var(--sp-2); }
   .viewer.wrapped { white-space: pre-wrap; overflow-wrap: anywhere; }
   .transfer > .ellipsis { max-width: 45%; }
@@ -805,28 +778,7 @@
     align-items: center;
     gap: 6px;
   }
-  .grow {
-    flex: 1;
-  }
-  .sftp-search {
-    width: 180px;
-    min-width: 0;
-    max-width: 100%;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    color: var(--text);
-    font-size: var(--fs-s);
-    padding: 4px 8px;
-  }
-  .sftp-search:focus {
-    outline: none;
-    border-color: var(--accent-text);
-    box-shadow: 0 0 0 3px var(--accent-soft-strong);
-  }
-  .sftp-search::placeholder {
-    color: var(--text-dim);
-  }
+  .folder-filter { inline-size: 164px; min-inline-size: 0; max-inline-size: 100%; }
   .crumbs {
     display: flex;
     align-items: center;
@@ -915,8 +867,8 @@
   .trunc { font-size: var(--fs-s); color: var(--text-dim); padding: 0 2px 8px; }
   @media (max-width: 640px) {
     .transfer > .ellipsis { flex-basis: 100%; max-width: none; white-space: normal; overflow-wrap: anywhere; }
-    .toolbar .grow { display: none; }
-    .sftp-search { flex: 1 0 100%; width: 100%; }
+    .crumbs-bar { flex-basis: 100%; }
+    .folder-filter { flex: 1 0 100%; }
     .sftp-row { grid-template-columns: minmax(0, 1fr) auto; }
     .sftp-row.head { display: none; }
     .cell.name { grid-column: 1 / -1; min-height: 36px; }

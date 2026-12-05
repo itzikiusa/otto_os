@@ -70,7 +70,7 @@ test('an all-workspaces server reaches a workspace added later until it is narro
   // Add it in A as "All workspaces": a wider scope asks first, naming what
   // is shared and who can use it.
   await open(page, a.id);
-  await page.getByRole('button', { name: 'Add server' }).first().click();
+  await page.getByTestId('page-header').getByRole('button', { name: 'Add server', exact: true }).click();
   const form = page.getByRole('dialog').filter({ hasText: 'Add MCP server' });
   await form.getByLabel('Name', { exact: true }).fill(name);
   await form.getByPlaceholder('npx').fill(process.execPath);
@@ -120,7 +120,7 @@ test('an all-workspaces server reaches a workspace added later until it is narro
 test('a direct server stays in its home: the control says why, the API refuses', async ({ page }, info) => {
   const a = await workspace(`Native A ${info.project.name}`);
   await open(page, a.id);
-  await page.getByRole('button', { name: 'Add server' }).first().click();
+  await page.getByTestId('page-header').getByRole('button', { name: 'Add server', exact: true }).click();
   const form = page.getByRole('dialog').filter({ hasText: 'Add MCP server' });
   await form.getByTestId('mcp-server-runs').selectOption('native');
   const control = form.getByLabel('Available in');

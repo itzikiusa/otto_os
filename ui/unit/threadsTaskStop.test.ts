@@ -87,6 +87,13 @@ test('asThreadSession: idle + background work maps to `running`, a turn to `work
   assert.equal(asThreadSession(base).status, 'idle');
 });
 
+test('asThreadSession preserves delegation links and prefers the actual opener over the runtime group root', () => {
+  const { asThreadSession } = loadSource(new URL('../src/modules/threads/runtime/runtimeThreads.svelte.ts', import.meta.url), harness(async () => []));
+  const row = { id: 'worker', provider: 'codex', parent_id: 'root', meta: { child_of: { id: 'coordinator', by: 'agent' } } };
+  assert.equal(asThreadSession(row).meta.parent_session_id, 'coordinator');
+  assert.equal(asThreadSession({ ...row, meta: { delegated_by: 'legacy-parent' } }).meta.delegated_by, 'legacy-parent');
+});
+
 test('a child busy only on background work says so (its Stop stops that work)', () => {
   const row = { id: 'k', status: 'idle', background_tasks: [{ id: 'b', kind: 'command', label: 'x', started_at: 'x' }] } as never;
   const st = ct.childState(row, null);
@@ -136,7 +143,7 @@ function harness(get: (p: string) => Promise<unknown>, post = async (_p: string,
     '../../../lib/stores/uiControl.svelte': { uiControl: { addSource: () => {} } },
     '../threadsStore.svelte': { threads: {} },
     '../../../lib/stores/runtimeDrafts.svelte': { runtimeDrafts: { forget: () => () => {} } },
-    './childThreads': { inWatchedFamily: ct.inWatchedFamily, isEngineThread: ct.isEngineThread },
+    './childThreads': ct,
     '../../../lib/providers': { isRuntimeProvider: () => true, RUNTIME_PROVIDERS: ['claude'], sessionProviderSlug: (r: { provider: string }) => r.provider },
   };
 }

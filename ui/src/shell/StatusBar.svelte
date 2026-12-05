@@ -216,7 +216,9 @@
     padding-inline: 12px;
     border-block-start: 1px solid var(--separator);
     font-size: var(--fs-xs);
-    color: var(--text);
+    font-variant-numeric: tabular-nums;
+    line-height: 1.2;
+    color: var(--text-dim);
     flex-shrink: 0;
     min-inline-size: 0;
     overflow: hidden;
@@ -246,14 +248,14 @@
     border: none;
     background: transparent;
     cursor: pointer;
-    font-size: var(--fs-xs);
-    color: var(--text);
+    font: inherit;
+    color: inherit;
     padding-block: 2px;
     padding-inline: 4px;
     border-radius: var(--radius-s);
-    transition: background var(--dur-fast) ease-out, color var(--dur-fast) ease-out;
+    transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
   }
-  .sb-btn:hover { background: var(--hover); }
+  .sb-btn:hover { background: var(--hover); color: var(--text); }
   .sb-btn:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
   .sb-branch {
     flex-shrink: 1;

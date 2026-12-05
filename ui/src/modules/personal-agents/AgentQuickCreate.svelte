@@ -179,9 +179,9 @@
     <details class="qc-options">
       <summary>Tone, avatar &amp; templates</summary>
       <div class="qc-starts" role="group" aria-label="Or start from">
-        {#if needsMain}<button type="button" class="qc-start" aria-pressed={start === 'main-agent'} onclick={() => pick('main-agent')}>Main agent</button>{/if}
-        {#each IDEAS as i (i.label)}<button type="button" class="qc-start" aria-pressed={!start && purpose === i.purpose} title={i.purpose} onclick={() => idea(i)}>{i.label}</button>{/each}
-        {#each TEMPLATES as t (t.id)}<button type="button" class="qc-start" aria-pressed={start === t.id} title={t.description} onclick={() => pick(t.id)}>{t.title}</button>{/each}
+        {#if needsMain}<button type="button" class="chip" aria-pressed={start === 'main-agent'} onclick={() => pick('main-agent')}>Main agent</button>{/if}
+        {#each IDEAS as i (i.label)}<button type="button" class="chip" aria-pressed={!start && purpose === i.purpose} title={i.purpose} onclick={() => idea(i)}>{i.label}</button>{/each}
+        {#each TEMPLATES as t (t.id)}<button type="button" class="chip" aria-pressed={start === t.id} title={t.description} onclick={() => pick(t.id)}>{t.title}</button>{/each}
       </div>
     <div class="field">
       <label for="{uid}-tone">Personality</label>
@@ -235,16 +235,9 @@
   .qc-glyph img { display: block; }
   .qc-glyph.on { border-color: var(--accent-line-strong); background: var(--accent-soft); }
   .qc-glyph:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 1px; }
-  @media (pointer: coarse) { .qc-glyph { inline-size: var(--hit-min); block-size: var(--hit-min); } .qc-start { min-block-size: var(--hit-min); } }
+  @media (pointer: coarse) { .qc-glyph { inline-size: var(--hit-min); block-size: var(--hit-min); } }
   .qc-hint { margin: 4px 0 0; font-size: var(--fs-s); color: var(--text-dim); }
   .qc-starts { display: flex; flex-wrap: wrap; gap: 6px; margin-block-start: 6px; }
-  .qc-start {
-    border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text-dim);
-    padding: 2px 10px; font: inherit; font-size: var(--fs-s); cursor: pointer;
-  }
-  .qc-start:hover { color: var(--text); border-color: var(--border-strong); }
-  .qc-start[aria-pressed='true'] { color: var(--accent-text); border-color: var(--accent-line-strong); background: var(--accent-soft); }
-  .qc-start:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 1px; }
   .qc-err { margin: 0; color: var(--danger); font-size: var(--fs-s); }
   .qc-actions { display: flex; gap: 8px; align-items: center; }
   .qc-gap { flex: 1; }

@@ -133,227 +133,255 @@
   <PageHeader title={sectionLabel('appearance')} subtitle="Themes apply instantly and persist per device" />
   <PageBody width="readable">
 
-  <div class="section-title">Theme</div>
-  <div class="theme-grid">
-    {#each themes as t (t.id)}
-      <button class="theme-card" class:selected={ui.theme === t.id} aria-pressed={ui.theme === t.id} onclick={() => ui.setTheme(t.id)}>
-        <div class="theme-preview" style="background: {swatches[t.id].bg}">
-          <div class="tp-bar" style="background: {swatches[t.id].acc}"></div>
-          <div class="tp-line" style="background: {swatches[t.id].fg}; opacity: 0.8"></div>
-          <div class="tp-line short" style="background: {swatches[t.id].fg}; opacity: 0.4"></div>
-        </div>
-        <div class="theme-name">{t.name}</div>
-        <div class="theme-desc">{t.desc}</div>
-      </button>
-    {/each}
-  </div>
+  <section class="appearance-group" aria-labelledby="appearance-interface">
+    <h2 class="appearance-heading" id="appearance-interface">Interface</h2>
+    <div class="appearance-row">
+      <h3 class="section-title">Theme</h3>
+      <div class="theme-grid">
+        {#each themes as t (t.id)}
+          <button class="theme-card" class:selected={ui.theme === t.id} aria-pressed={ui.theme === t.id} onclick={() => ui.setTheme(t.id)}>
+            <div class="theme-preview" style="background: {swatches[t.id].bg}">
+              <div class="tp-bar" style="background: {swatches[t.id].acc}"></div>
+              <div class="tp-line" style="background: {swatches[t.id].fg}; opacity: 0.8"></div>
+              <div class="tp-line short" style="background: {swatches[t.id].fg}; opacity: 0.4"></div>
+            </div>
+            <div class="theme-name">{t.name}</div>
+            <div class="theme-desc">{t.desc}</div>
+          </button>
+        {/each}
+      </div>
+    </div>
+    <div class="appearance-row inline-setting">
+      <h3 class="section-title">Color scheme</h3>
+      <!-- Pro Dark resolves to dark whatever the scheme says (ui.applyTheme), so
+           the picker is shown as not applying instead of silently doing nothing. -->
+      <div class="segmented" class:off={ui.theme === 'pro-dark'} role="group" aria-label="Scheme">
+        {#each schemes as s (s.id)}
+          <button
+            class:active={ui.scheme === s.id}
+            aria-pressed={ui.scheme === s.id}
+            disabled={ui.theme === 'pro-dark'}
+            title={ui.theme === 'pro-dark' ? 'Pro Dark is always dark' : undefined}
+            onclick={() => ui.setScheme(s.id)}>{s.label}</button>
+        {/each}
+      </div>
+      <p class="hint-line">
+        {ui.theme === 'pro-dark'
+          ? 'Pro Dark is always dark. Pick Native or Warm to use a light scheme.'
+          : 'Auto follows the system light/dark preference.'}
+      </p>
+    </div>
+    <div class="appearance-row inline-setting">
+      <h3 class="section-title">Direction</h3>
+      <div class="segmented" role="group" aria-label="Direction">
+        {#each directions as d (d.id)}
+          <button class:active={ui.direction === d.id} aria-pressed={ui.direction === d.id} onclick={() => ui.setDirection(d.id)}>{d.label}</button>
+        {/each}
+      </div>
+      <p class="hint-line">Right-to-left mirrors the layout for RTL languages (Hebrew, Arabic).</p>
+    </div>
+    <LazyMount lazy={LightModeSection} what="light mode settings" quiet />
 
-  <div class="section-title">Scheme</div>
-  <!-- Pro Dark resolves to dark whatever the scheme says (ui.applyTheme), so
-       the picker is shown as not applying instead of silently doing nothing. -->
-  <div class="segmented" class:off={ui.theme === 'pro-dark'} role="group" aria-label="Scheme">
-    {#each schemes as s (s.id)}
-      <button
-        class:active={ui.scheme === s.id}
-        aria-pressed={ui.scheme === s.id}
-        disabled={ui.theme === 'pro-dark'}
-        title={ui.theme === 'pro-dark' ? 'Pro Dark is always dark' : undefined}
-        onclick={() => ui.setScheme(s.id)}>{s.label}</button>
-    {/each}
-  </div>
-  <p class="hint-line">
-    {ui.theme === 'pro-dark'
-      ? 'Pro Dark is always dark. Pick Native or Warm to use a light scheme.'
-      : 'Auto follows the system light/dark preference.'}
-  </p>
+    <div class="appearance-row inline-setting">
+      <h3 class="section-title">Accent color</h3>
+      <div class="row">
+        <input
+          type="color"
+          class="accent-input"
+          value={ui.accent || (/^#[0-9a-f]{6}$/i.test(accentNow) ? accentNow : '#0a84ff')}
+          oninput={(e) => onAccentInput(e.currentTarget.value)}
+          onchange={(e) => onAccentCommit(e.currentTarget.value)}
+          aria-label="Accent color"
+        />
+        <span class="accent-val">{ui.accent ? ui.accent.toUpperCase() : 'Theme default'}</span>
+        {#if ui.accent}
+          <button class="btn small" onclick={() => ui.setAccent('')}>Reset</button>
+        {/if}
+      </div>
+    </div>
+    <div class="appearance-row">
+      <h3 class="section-title">Backdrop</h3>
+      <div class="theme-grid" role="radiogroup" aria-label="Backdrop">
+        {#each AMBIENT_MODES as m (m.id)}
+          <button
+            class="theme-card"
+            class:selected={ui.ambient === m.id}
+            role="radio" aria-checked={ui.ambient === m.id} tabindex={ui.ambient === m.id ? 0 : -1} onkeydown={radioKey}
+            data-ambient-option={m.id}
+            onclick={() => ui.setAmbient(m.id)}
+          >
+            <div class="theme-preview ambient-preview" style:background-image={previewOf(m.id)}>
+              <span class="ap-side"></span>
+              <span class="ap-card"></span>
+            </div>
+            <div class="theme-name">{m.label}</div>
+            <div class="theme-desc">{m.id === 'wallpaper' && ui.ambientPhoto ? 'Your photo' : m.desc}</div>
+          </button>
+        {/each}
+      </div>
+      <div class="row photo-row">
+        <label class="btn small" class:busy={photoBusy}>
+          <Icon name="image" size={12} />
+          {ui.ambientPhoto ? 'Change photo…' : 'Use your own photo…'}
+          <input type="file" accept="image/*" class="visually-hidden" onchange={pickPhoto} disabled={photoBusy} />
+        </label>
+        {#if ui.ambientPhoto}
+          <button class="btn small ghost" onclick={() => ui.setAmbientPhoto(null)}>Remove photo</button>
+        {/if}
+      </div>
+      <p class="hint-line">
+        The backdrop shows through the sidebar, toolbar and status bar, and fills the Home desktop.
+        Pages, tables, editors and terminals stay solid. A photo never leaves this device: Otto
+        blurs it and tones it for light and dark so the text over it stays readable.
+      </p>
+      <div class="toggle-block">
+        <SettingToggle
+          label="Reduce transparency"
+          hint="Solid sidebar, toolbar and menus with no backdrop. Otto also follows the macOS “Reduce transparency” accessibility setting."
+          checked={ui.reduceTransparency}
+          onchange={(v) => ui.setReduceTransparency(v)}
+        />
+      </div>
 
-  <div class="section-title">Direction</div>
-  <div class="segmented" role="group" aria-label="Direction">
-    {#each directions as d (d.id)}
-      <button class:active={ui.direction === d.id} aria-pressed={ui.direction === d.id} onclick={() => ui.setDirection(d.id)}>{d.label}</button>
-    {/each}
-  </div>
-  <p class="hint-line">Right-to-left mirrors the layout for RTL languages (Hebrew, Arabic).</p>
-  <LazyMount lazy={LightModeSection} what="light mode settings" quiet />
+    </div>
+  </section>
 
-  <div class="section-title">Accent color</div>
-  <div class="row">
-    <input
-      type="color"
-      class="accent-input"
-      value={ui.accent || (/^#[0-9a-f]{6}$/i.test(accentNow) ? accentNow : '#0a84ff')}
-      oninput={(e) => onAccentInput(e.currentTarget.value)}
-      onchange={(e) => onAccentCommit(e.currentTarget.value)}
-      aria-label="Accent color"
-    />
-    <span class="accent-val">{ui.accent ? ui.accent.toUpperCase() : 'Theme default'}</span>
-    {#if ui.accent}
-      <button class="btn small" onclick={() => ui.setAccent('')}>Reset</button>
-    {/if}
-  </div>
+  <section class="appearance-group" aria-labelledby="appearance-terminal">
+    <h2 class="appearance-heading" id="appearance-terminal">Terminal</h2>
+    <div class="appearance-row">
+      <h3 class="section-title">Terminal font</h3>
+      <div class="segmented" role="group" aria-label="Terminal font">
+        {#each TERM_FONT_OPTIONS as f (f.id)}
+          <button
+            class:active={ui.termFontFamily === f.id}
+            aria-pressed={ui.termFontFamily === f.id}
+            title={f.desc}
+            onclick={() => ui.setTermFontFamily(f.id)}>{f.name}</button
+          >
+        {/each}
+      </div>
+      <p class="hint-line">
+        Hebrew &amp; other right-to-left text renders crisply via the bundled Cousine font in every
+        option. Change applies to open terminals instantly.
+      </p>
+      <!-- Same store setters as the session header’s terminal controls, so the
+           two can’t drift; also the only way back when those controls are hidden. -->
+      <div class="row term-size-row" role="group" aria-label="Terminal font size">
+        <span class="term-size-label">Font size</span>
+        <button class="sb-btn" onclick={() => ui.termZoomOut()} disabled={ui.termFontSize <= 8} title="Smaller (⌘− in a terminal)" aria-label="Terminal font smaller"><Icon name="minus" size={12} /></button>
+        <span class="mono term-size-val" aria-live="polite">{ui.termFontSize}px</span>
+        <button class="sb-btn" onclick={() => ui.termZoomIn()} disabled={ui.termFontSize >= 28} title="Larger (⌘+ in a terminal)" aria-label="Terminal font larger"><Icon name="plus" size={12} /></button>
+        {#if ui.termFontSize !== 13}
+          <button class="btn small ghost" onclick={() => ui.termZoomReset()}>Reset</button>
+        {/if}
+      </div>
+      <div class="toggle-block">
+        <SettingToggle
+          label="Copy on select"
+          hint="Selecting text in a terminal copies it to the clipboard."
+          checked={ui.termCopyOnSelect}
+          onchange={(v) => ui.setTermCopyOnSelect(v)}
+        />
+        <SettingToggle
+          label="Use Option as Meta key"
+          hint="⌥ sends Meta, so ⌥← / ⌥→ jump words and ⌥⌫ deletes a word in shells and agents. Turn it off if your keyboard layout types characters such as @, braces, brackets, | or accents with ⌥."
+          checked={ui.termOptionAsMeta}
+          onchange={(v) => ui.setTermOptionAsMeta(v)}
+        />
+        <SettingToggle
+          label="Screen reader support"
+          hint="Announces terminal output to VoiceOver and lets you read the screen line by line. Uses the slower non-GPU renderer; toggling reloads open terminals."
+          checked={ui.termScreenReader}
+          onchange={(v) => ui.setTermScreenReader(v)}
+        />
+        <SettingToggle
+          label="Terminal toolbar"
+          hint="Show the font-size and copy-on-select controls on each terminal."
+          checked={ui.termToolbar}
+          onchange={(v) => ui.setTermToolbar(v)}
+        />
+      </div>
+    </div>
+    <div class="appearance-row">
+      <h3 class="section-title">Right-to-left text</h3>
+      <p class="hint-line">Bidirectional (BiDi) text layout works across Threads, Chat, Markdown, Rooms, and Terminals — each prose block aligns to its language while code, paths, and URLs stay isolated left-to-right.</p>
+      <div class="toggle-block">
+        <SettingToggle
+          label="Right-to-left text in the terminal"
+          checked={ui.rtlBidi}
+          onchange={(v) => ui.setRtlBidi(v)}
+        >
+          Lays out Hebrew and Arabic right-to-left with English embedded left-to-right, using the
+          browser’s bidi engine (it switches the terminal off the GPU renderer). Text is reflowed for
+          reading, so the monospace grid no longer lines up exactly: good for chat-style output,
+          imperfect for TUI tables or box art. Toggling reloads open terminals.
+        </SettingToggle>
+      </div>
 
-  <div class="section-title">Backdrop</div>
-  <div class="theme-grid" role="radiogroup" aria-label="Backdrop">
-    {#each AMBIENT_MODES as m (m.id)}
-      <button
-        class="theme-card"
-        class:selected={ui.ambient === m.id}
-        role="radio" aria-checked={ui.ambient === m.id} tabindex={ui.ambient === m.id ? 0 : -1} onkeydown={radioKey}
-        data-ambient-option={m.id}
-        onclick={() => ui.setAmbient(m.id)}
-      >
-        <div class="theme-preview ambient-preview" style:background-image={previewOf(m.id)}>
-          <span class="ap-side"></span>
-          <span class="ap-card"></span>
-        </div>
-        <div class="theme-name">{m.label}</div>
-        <div class="theme-desc">{m.id === 'wallpaper' && ui.ambientPhoto ? 'Your photo' : m.desc}</div>
-      </button>
-    {/each}
-  </div>
-  <div class="row photo-row">
-    <label class="btn small" class:busy={photoBusy}>
-      <Icon name="image" size={12} />
-      {ui.ambientPhoto ? 'Change photo…' : 'Use your own photo…'}
-      <input type="file" accept="image/*" class="visually-hidden" onchange={pickPhoto} disabled={photoBusy} />
-    </label>
-    {#if ui.ambientPhoto}
-      <button class="btn small ghost" onclick={() => ui.setAmbientPhoto(null)}>Remove photo</button>
-    {/if}
-  </div>
-  <p class="hint-line">
-    The backdrop shows through the sidebar, toolbar and status bar, and fills the Home desktop.
-    Pages, tables, editors and terminals stay solid. A photo never leaves this device: Otto
-    blurs it and tones it for light and dark so the text over it stays readable.
-  </p>
-  <div class="toggle-block">
-    <SettingToggle
-      label="Reduce transparency"
-      hint="Solid sidebar, toolbar and menus with no backdrop. Otto also follows the macOS “Reduce transparency” accessibility setting."
-      checked={ui.reduceTransparency}
-      onchange={(v) => ui.setReduceTransparency(v)}
-    />
-  </div>
+    </div>
+  </section>
 
-  <div class="section-title">Terminal font</div>
-  <div class="segmented" role="group" aria-label="Terminal font">
-    {#each TERM_FONT_OPTIONS as f (f.id)}
-      <button
-        class:active={ui.termFontFamily === f.id}
-        aria-pressed={ui.termFontFamily === f.id}
-        title={f.desc}
-        onclick={() => ui.setTermFontFamily(f.id)}>{f.name}</button
-      >
-    {/each}
-  </div>
-  <p class="hint-line">
-    Hebrew &amp; other right-to-left text renders crisply via the bundled Cousine font in every
-    option. Change applies to open terminals instantly.
-  </p>
-  <!-- Same store setters as the session header’s terminal controls, so the
-       two can’t drift; also the only way back when those controls are hidden. -->
-  <div class="row term-size-row" role="group" aria-label="Terminal font size">
-    <span class="term-size-label">Font size</span>
-    <button class="sb-btn" onclick={() => ui.termZoomOut()} disabled={ui.termFontSize <= 8} title="Smaller (⌘− in a terminal)" aria-label="Terminal font smaller"><Icon name="minus" size={12} /></button>
-    <span class="mono term-size-val" aria-live="polite">{ui.termFontSize}px</span>
-    <button class="sb-btn" onclick={() => ui.termZoomIn()} disabled={ui.termFontSize >= 28} title="Larger (⌘+ in a terminal)" aria-label="Terminal font larger"><Icon name="plus" size={12} /></button>
-    {#if ui.termFontSize !== 13}
-      <button class="btn small ghost" onclick={() => ui.termZoomReset()}>Reset</button>
-    {/if}
-  </div>
-  <div class="toggle-block">
-    <SettingToggle
-      label="Copy on select"
-      hint="Selecting text in a terminal copies it to the clipboard."
-      checked={ui.termCopyOnSelect}
-      onchange={(v) => ui.setTermCopyOnSelect(v)}
-    />
-    <SettingToggle
-      label="Use Option as Meta key"
-      hint="⌥ sends Meta, so ⌥← / ⌥→ jump words and ⌥⌫ deletes a word in shells and agents. Turn it off if your keyboard layout types characters such as @, braces, brackets, | or accents with ⌥."
-      checked={ui.termOptionAsMeta}
-      onchange={(v) => ui.setTermOptionAsMeta(v)}
-    />
-    <SettingToggle
-      label="Screen reader support"
-      hint="Announces terminal output to VoiceOver and lets you read the screen line by line. Uses the slower non-GPU renderer; toggling reloads open terminals."
-      checked={ui.termScreenReader}
-      onchange={(v) => ui.setTermScreenReader(v)}
-    />
-    <SettingToggle
-      label="Terminal toolbar"
-      hint="Show the font-size and copy-on-select controls on each terminal."
-      checked={ui.termToolbar}
-      onchange={(v) => ui.setTermToolbar(v)}
-    />
-  </div>
+  <section class="appearance-group" aria-labelledby="appearance-workspace">
+    <h2 class="appearance-heading" id="appearance-workspace">Workspace preferences</h2>
+    <div class="appearance-row">
+      <h3 class="section-title">Agent replies</h3>
+      <div class="toggle-block">
+        <SettingToggle label="Show emoji in agent replies" hint="Shows :rocket: as 🚀 in agent replies and pull-request comments. Off shows shortcodes exactly as written. Your own messages are unchanged." checked={agentEmoji.on} onchange={(v) => agentEmoji.set(v)} testid="agent-emoji-toggle" />
+      </div>
+    </div>
+    <div class="appearance-row">
+      <h3 class="section-title">Floating bar</h3>
+      <div class="segmented" role="radiogroup" aria-label="Floating bar">
+        {#each barPrefs as b (b.id)}
+          <button
+            role="radio" aria-checked={barStore.pref === b.id} tabindex={barStore.pref === b.id ? 0 : -1} onkeydown={radioKey}
+            class:active={barStore.pref === b.id}
+            onclick={() => barStore.setPref(b.id)}
+          >{b.label}</button>
+        {/each}
+      </div>
+      <p class="hint-line">
+        {barPrefs.find((b) => b.id === barStore.pref)?.hint} Desktop window only — phones and tablets
+        keep the ⌘K sheet. Saved per device.
+      </p>
+    </div>
+    <div class="appearance-row">
+      <h3 class="section-title">Sessions on this device</h3>
+      <div class="toggle-block">
+        <SettingToggle
+          label="Isolate sessions to this device"
+          hint="Only show sessions started on this device. Other devices' sessions stay hidden here (they still run on the daemon)."
+          checked={ui.sessionIsolation}
+          onchange={(v) => ui.setSessionIsolation(v)}
+          testid="session-isolation-toggle"
+        />
+      </div>
+    </div>
+    <div class="appearance-row">
+      <h3 class="section-title">Closing a session tab</h3>
+      <p class="hint-line">
+        Closing a tab (×, ⌘W, sidebar ×) ends the session — the same as Archive or Delete from its
+        menu. Choose what happens, or be asked each time. A remembered choice applies without asking —
+        "Always delete" also skips the confirm on a session’s Delete command. Closing or deleting
+        several sessions at once still asks once, naming the count.
+      </p>
+      <div class="radio-col" role="radiogroup" aria-label="When closing a session tab">
+        <label class="switch-row">
+          <input type="radio" name="close-tab-pref" checked={ui.closeTabPref === ''} onchange={() => ui.setCloseTabPref('')} />
+          <span>Ask every time (Archive / Delete)</span>
+        </label>
+        <label class="switch-row">
+          <input type="radio" name="close-tab-pref" checked={ui.closeTabPref === 'archive'} onchange={() => ui.setCloseTabPref('archive')} />
+          <span>Always archive — stop it, keep the history (resumable from Archived)</span>
+        </label>
+        <label class="switch-row">
+          <input type="radio" name="close-tab-pref" checked={ui.closeTabPref === 'delete'} onchange={() => ui.setCloseTabPref('delete')} />
+          <span>Always delete — stop it and remove its history for good (can’t be undone)</span>
+        </label>
+      </div>
 
-  <div class="section-title">Right-to-left text</div>
-  <p class="hint-line">Bidirectional (BiDi) text layout works across Threads, Chat, Markdown, Rooms, and Terminals — each prose block aligns to its language while code, paths, and URLs stay isolated left-to-right.</p>
-  <div class="toggle-block">
-    <SettingToggle
-      label="Right-to-left text in the terminal"
-      checked={ui.rtlBidi}
-      onchange={(v) => ui.setRtlBidi(v)}
-    >
-      Lays out Hebrew and Arabic right-to-left with English embedded left-to-right, using the
-      browser’s bidi engine (it switches the terminal off the GPU renderer). Text is reflowed for
-      reading, so the monospace grid no longer lines up exactly: good for chat-style output,
-      imperfect for TUI tables or box art. Toggling reloads open terminals.
-    </SettingToggle>
-  </div>
-
-  <div class="section-title">Agent replies</div>
-  <div class="toggle-block">
-    <SettingToggle label="Show emoji in agent replies" hint="Shows :rocket: as 🚀 in agent replies and pull-request comments. Off shows shortcodes exactly as written. Your own messages are unchanged." checked={agentEmoji.on} onchange={(v) => agentEmoji.set(v)} testid="agent-emoji-toggle" />
-  </div>
-
-  <div class="section-title">Floating bar</div>
-  <div class="segmented" role="radiogroup" aria-label="Floating bar">
-    {#each barPrefs as b (b.id)}
-      <button
-        role="radio" aria-checked={barStore.pref === b.id} tabindex={barStore.pref === b.id ? 0 : -1} onkeydown={radioKey}
-        class:active={barStore.pref === b.id}
-        onclick={() => barStore.setPref(b.id)}
-      >{b.label}</button>
-    {/each}
-  </div>
-  <p class="hint-line">
-    {barPrefs.find((b) => b.id === barStore.pref)?.hint} Desktop window only — phones and tablets
-    keep the ⌘K sheet. Saved per device.
-  </p>
-
-  <div class="section-title">Sessions on this device</div>
-  <div class="toggle-block">
-    <SettingToggle
-      label="Isolate sessions to this device"
-      hint="Only show sessions started on this device. Other devices' sessions stay hidden here (they still run on the daemon)."
-      checked={ui.sessionIsolation}
-      onchange={(v) => ui.setSessionIsolation(v)}
-      testid="session-isolation-toggle"
-    />
-  </div>
-  <div class="section-title">Closing a session tab</div>
-  <p class="hint-line">
-    Closing a tab (×, ⌘W, sidebar ×) ends the session — the same as Archive or Delete from its
-    menu. Choose what happens, or be asked each time. A remembered choice applies without asking —
-    "Always delete" also skips the confirm on a session’s Delete command. Closing or deleting
-    several sessions at once still asks once, naming the count.
-  </p>
-  <div class="radio-col" role="radiogroup" aria-label="When closing a session tab">
-    <label class="switch-row">
-      <input type="radio" name="close-tab-pref" checked={ui.closeTabPref === ''} onchange={() => ui.setCloseTabPref('')} />
-      <span>Ask every time (Archive / Delete)</span>
-    </label>
-    <label class="switch-row">
-      <input type="radio" name="close-tab-pref" checked={ui.closeTabPref === 'archive'} onchange={() => ui.setCloseTabPref('archive')} />
-      <span>Always archive — stop it, keep the history (resumable from Archived)</span>
-    </label>
-    <label class="switch-row">
-      <input type="radio" name="close-tab-pref" checked={ui.closeTabPref === 'delete'} onchange={() => ui.setCloseTabPref('delete')} />
-      <span>Always delete — stop it and remove its history for good (can’t be undone)</span>
-    </label>
-  </div>
+    </div>
+  </section>
 
   <div bind:this={belowFoldEl}>
     {#if showBelowFold}
@@ -372,17 +400,51 @@
     height: 100%;
     min-height: 0;
   }
+  .appearance-group { margin-block-end: var(--sp-8); }
+  .appearance-heading {
+    margin: 0;
+    padding-block-end: var(--sp-4);
+    border-block-end: 1px solid var(--separator);
+    font-size: var(--fs-xl);
+    font-weight: 600;
+  }
+  .appearance-row {
+    padding-block: var(--sp-5);
+    border-block-end: 1px solid var(--separator);
+  }
+  .appearance-row .section-title {
+    margin: 0 0 var(--sp-4);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    color: var(--text-dim);
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+  .appearance-row .toggle-block > :global(* + *) { border-block-start: 1px solid var(--separator); }
+  .appearance-row .segmented { flex-wrap: wrap; }
+  .appearance-row .segmented > button.active { background: var(--accent-soft); color: var(--accent-text); }
+  @media (min-width: 641px) {
+    .inline-setting {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: center;
+      gap: var(--sp-2) var(--sp-4);
+    }
+    .inline-setting .section-title, .inline-setting .hint-line { margin: 0; }
+    .inline-setting .hint-line { grid-column: 1 / -1; }
+  }
   .theme-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(145px, 100%), 1fr));
     gap: 12px;
     max-width: var(--settings-col);
   }
   .theme-card {
     text-align: start;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
+    border: 1px solid var(--separator);
+    border-radius: var(--radius-s);
     background: var(--surface);
+    box-shadow: none;
     padding: 10px;
     cursor: pointer;
     transition: border-color var(--dur-fast) ease-out;
@@ -391,11 +453,12 @@
     border-color: var(--border-strong);
   }
   .theme-card.selected {
-    border-color: var(--accent);
-    box-shadow: 0 0 0 3px var(--accent-soft-strong);
+    border-color: var(--accent-line);
+    background: var(--accent-soft);
+    color: var(--accent-text);
   }
   .theme-preview {
-    height: 72px;
+    height: 48px;
     border-radius: var(--radius-s);
     padding: 10px;
     display: flex;

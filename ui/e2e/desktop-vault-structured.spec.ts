@@ -48,11 +48,16 @@ test('typed note renders structured panels with previews and live context', asyn
   await expect(panel.getByRole('button', { name: '#security' })).toBeVisible();
   await expect(panel.getByText(/expected sections/)).toBeVisible();
 
-  // Outgoing chips: the resolved runbook link; the unresolved one is disabled.
+  // The resolved link previews the runbook. The unresolved link offers to create a note.
   const outgoing = panel.getByTestId('vault-structured-outgoing');
   const deployChip = outgoing.getByRole('button', { name: 'the deploy runbook' });
   await expect(deployChip).toBeVisible();
-  await expect(outgoing.getByRole('button', { name: 'Missing Note' })).toBeDisabled();
+  const missing = outgoing.getByRole('button', { name: 'Missing Note' });
+  await expect(missing).toHaveAttribute('title', /missing note — click to create/);
+  await missing.click();
+  const createNote = page.getByRole('dialog', { name: 'Create note' });
+  await expect(createNote).toContainText('Missing Note.md');
+  await createNote.getByRole('button', { name: 'Cancel', exact: true }).click();
   // Backlinks: Orders API and the deploy runbook link here.
   const backlinks = panel.getByTestId('vault-structured-backlinks');
   await expect(backlinks.getByRole('button', { name: 'Orders API' })).toBeVisible();
@@ -60,7 +65,7 @@ test('typed note renders structured panels with previews and live context', asyn
 
   // Hover preview: loads the target's description, stays inside the viewport.
   await deployChip.hover();
-  const tip = page.getByRole('tooltip');
+  const tip = page.getByTestId('vault-link-preview');
   await expect(tip).toContainText('How we ship.');
   await expectFullyInViewport(page, tip);
   await page.mouse.move(0, 0);
@@ -90,13 +95,15 @@ test('plain notes stay plain; the toggle hides panels and persists', async ({ pa
 
   await openNote(page, 'services', 'orders-api');
   await expect(page.getByTestId('vault-structured')).toBeVisible();
-  await page.getByRole('button', { name: 'Structured view' }).click();
+  await page.getByRole('button', { name: 'More note actions' }).click();
+  await page.getByRole('menuitem', { name: 'Hide structured panels' }).click();
   await expect(page.getByTestId('vault-structured')).toHaveCount(0);
   await page.reload();
   await openNote(page, 'services', 'orders-api');
   await expect(page.locator('.read')).toContainText('charging the customer card');
   await expect(page.getByTestId('vault-structured')).toHaveCount(0);
-  await page.getByRole('button', { name: 'Structured view' }).click();
+  await page.getByRole('button', { name: 'More note actions' }).click();
+  await page.getByRole('menuitem', { name: 'Show structured panels' }).click();
   await expect(page.getByTestId('vault-structured')).toBeVisible();
 });
 

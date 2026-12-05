@@ -91,11 +91,11 @@
 
 <svelte:element this={as} class="side-list" aria-label={label} data-testid={testid} use:findKey>
   {#if selection}
-    <header class="side-pane-head selecting">{@render selection()}</header>
+    <header class="side-pane-head section-divider selecting">{@render selection()}</header>
   {:else if ld?.phoneList || !head}
     <!-- The page header carries name · count · primary · ⋯ (one row on a phone). -->
   {:else}
-    <header class="side-pane-head" class:views={!!views}>
+    <header class="side-pane-head section-divider" class:views={!!views}>
       {#if views}
         <div class="sph-views">{@render views()}</div>
       {:else}

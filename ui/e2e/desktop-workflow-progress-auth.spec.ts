@@ -70,7 +70,7 @@ test('workflow summaries and encoded details recheck workspace access, including
     const full = await (await root.get(runUrl)).json();
     const checkpoint = full.checkpoints.find((row:{node_id:string}) => row.node_id === checkpointId);
     const node = full.nodes.find((row:{node_id:string}) => row.node_id === nodeId);
-    expect(checkpoint.output).toMatchObject({done:true,payload:marker});
+    expect(checkpoint).toMatchObject({output:null});
 
     const progressResponse = await viewer.ctx.get(`${runUrl}/progress`);
     expect(progressResponse.status(), await progressResponse.text()).toBe(200);
@@ -110,7 +110,10 @@ test('workflow summaries and encoded details recheck workspace access, including
     const checkpointResponse = await viewer.ctx.get(`${runUrl}${checkpointPath}`);
     expect(checkpointResponse.status(), await checkpointResponse.text()).toBe(200);
     const detail = await checkpointResponse.json();
-    expect(detail.body).toEqual(checkpoint);
+    const ownerCheckpoint = await root.get(`${runUrl}${checkpointPath}`);
+    expect(ownerCheckpoint.status()).toBe(200);
+    expect(detail.body).toEqual((await ownerCheckpoint.json()).body);
+    expect(detail.body).toMatchObject({node_id:checkpointId,output:{done:true,payload:marker}});
     expect(detail.detail_version).toBe(summaries.find(row => row.node_id === checkpointId).detail_version);
     expect(detail.rev).toBeGreaterThanOrEqual(progress.rev);
     const nodeResponse = await viewer.ctx.get(`${runUrl}${nodePath}`);

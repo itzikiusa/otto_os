@@ -10,7 +10,7 @@
 
   interface Props {
     views: Snippet;
-    primary: { icon: IconName; label: string; onclick: () => void };
+    primary?: { icon: IconName; label: string; onclick: () => void };
   }
   let { views, primary }: Props = $props();
 
@@ -54,6 +54,7 @@
       </div>
     </div>
   {/snippet}
+  <div role="tabpanel" id="vault-left-panel-tags" aria-labelledby="vault-left-tab-tags">
   <LoadState
     what="tags"
     loading={vault.tagsLoading}
@@ -77,6 +78,7 @@
       </SideRow>
     {/each}
   </LoadState>
+  </div>
 </ListPane>
 
 <style>

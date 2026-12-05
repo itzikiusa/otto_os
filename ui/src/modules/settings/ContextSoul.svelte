@@ -8,6 +8,7 @@
   import SectionIntro from './SectionIntro.svelte';
   import WorkspaceScope from './WorkspaceScope.svelte';
   import SettingToggle from './SettingToggle.svelte';
+  import SettingsGroup from './SettingsGroup.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   // Context & Soul settings page: per-workspace context provisioning. Pick which
   // library skills are active, which soul (persona) to use, free-form extra
@@ -291,7 +292,7 @@
   </PageHeader>
   <PageBody width="readable">
   <WorkspaceScope />
-  <SectionIntro>A workspace is the shared project for its sessions. Goals, instructions, memory and references apply across agent providers when sessions start or restart. Running conversations keep their current context.</SectionIntro>
+  <SectionIntro>Workspace goals, instructions, memory and references apply across agent providers when sessions start or restart.</SectionIntro>
 
   {#if !wsId}
     <!-- No workspace selected -->
@@ -322,113 +323,109 @@
          Settings page. -->
     <fieldset class="cs-form" disabled={!editing || saving || loading}>
       <legend class="sr-only">Workspace context</legend>
-      <h2 class="section-title">Skills &amp; soul</h2>
-      <div class="card form">
-      <!-- Active skills -->
-      <div class="field">
-        <span class="lbl" id="cs-skills-lbl">Active skills</span>
-        <SettingToggle label="All library skills active" hint="Uncheck to pick the skills this workspace’s agents get." checked={allSkills} onchange={(v) => toggleAllSkills(v)} />
-        {#if !allSkills}
-          {#if skillsError}
-            <LoadState what="the skills list" variant="compact" loading={skillsLoading} error={skillsError} empty={skills.length === 0} onretry={() => void retrySkills()} />
+      <SettingsGroup title="Skills & soul">
+        <!-- Active skills -->
+        <div class="field">
+          <span class="lbl" id="cs-skills-lbl">Active skills</span>
+          <SettingToggle label="All library skills active" hint="Turn this off to choose which skills this workspace’s agents get." checked={allSkills} onchange={(v) => toggleAllSkills(v)} />
+          {#if !allSkills}
+            {#if skillsError}
+              <LoadState what="the skills list" variant="compact" loading={skillsLoading} error={skillsError} empty={skills.length === 0} onretry={() => void retrySkills()} />
+            {/if}
+            {#if skills.length === 0 && !skillsError}
+              <span class="hint">The library has no skills yet. Add some in Settings → Context library.</span>
+            {:else if skills.length > 0}
+              <div class="skill-grid" role="group" aria-labelledby="cs-skills-lbl">
+                {#each skills as s (s.name)}
+                  <label class="skill-row" title={s.description ? `${s.name} — ${s.description}` : s.name}>
+                    <input
+                      type="checkbox"
+                      checked={selectedSkills.has(s.name)}
+                      onchange={(e) => toggleSkill(s.name, e.currentTarget.checked)}
+                    />
+                    <span class="skill-name mono">{s.name}</span>
+                    {#if s.description}
+                      <span class="skill-desc dim">{s.description}</span>
+                    {/if}
+                  </label>
+                {/each}
+              </div>
+            {/if}
+            <span class="hint">
+              {selectedSkills.size} of {skills.length} checked. Only the checked skills are injected into this workspace’s agents.
+            </span>
           {/if}
-          {#if skills.length === 0 && !skillsError}
-            <span class="hint">The library has no skills yet. Add some in Settings → Context library.</span>
-          {:else if skills.length > 0}
-            <div class="skill-grid" role="group" aria-labelledby="cs-skills-lbl">
-              {#each skills as s (s.name)}
-                <label class="skill-row" title={s.description ? `${s.name} — ${s.description}` : s.name}>
-                  <input
-                    type="checkbox"
-                    checked={selectedSkills.has(s.name)}
-                    onchange={(e) => toggleSkill(s.name, e.currentTarget.checked)}
-                  />
-                  <span class="skill-name mono">{s.name}</span>
-                  {#if s.description}
-                    <span class="skill-desc dim">{s.description}</span>
-                  {/if}
-                </label>
-              {/each}
-            </div>
+        </div>
+
+        <!-- Soul -->
+        <div class="field">
+          <label for="cs-soul">Soul</label>
+          {#if soulsError}
+            <LoadState what="the souls list" variant="compact" loading={soulsLoading} error={soulsError} empty={false} onretry={() => void retrySouls()} />
           {/if}
+          <select
+            id="cs-soul"
+            class="input soul"
+            value={cfg.soul ?? ''}
+            onchange={(e) => cfg && (cfg.soul = e.currentTarget.value === '' ? null : e.currentTarget.value)}
+          >
+            <option value="">Global default</option>
+            {#each souls as s (s.name)}
+              <option value={s.name}>{s.name}</option>
+            {/each}
+          </select>
           <span class="hint">
-            {selectedSkills.size} of {skills.length} checked. Only the checked skills are injected into this workspace’s agents.
+            The persona injected into every interaction here. “Global default” uses the default soul set in
+            Settings → Context library.
           </span>
-        {/if}
-      </div>
+        </div>
+      </SettingsGroup>
 
-      <!-- Soul -->
-      <div class="field">
-        <label for="cs-soul">Soul</label>
-        {#if soulsError}
-          <LoadState what="the souls list" variant="compact" loading={soulsLoading} error={soulsError} empty={false} onretry={() => void retrySouls()} />
-        {/if}
-        <select
-          id="cs-soul"
-          class="input soul"
-          value={cfg.soul ?? ''}
-          onchange={(e) => cfg && (cfg.soul = e.currentTarget.value === '' ? null : e.currentTarget.value)}
-        >
-          <option value="">Global default</option>
-          {#each souls as s (s.name)}
-            <option value={s.name}>{s.name}</option>
-          {/each}
-        </select>
-        <span class="hint">
-          The persona injected into every interaction here. “Global default” uses the default soul set in
-          Settings → Context library.
-        </span>
-      </div>
-      </div>
-
-      <h2 class="section-title">Project context</h2>
-      <div class="card form">
-      <div class="field">
-        <label for="cs-goal">Goal</label>
-        <textarea dir="auto" id="cs-goal" class="input" rows={2} bind:value={cfg.goal_md} maxlength="32000" placeholder="Ship the v2 billing API by March"></textarea>
-        <span class="hint">What this workspace is working toward.</span>
-      </div>
-      <!-- Extra context -->
-      <div class="field">
-        <label for="cs-extra">Shared instructions</label>
-        <textarea dir="auto"
-          id="cs-extra"
-          class="input mono"
-          rows={6}
-          bind:value={cfg.extra_context_md}
-          spellcheck="false"
-          placeholder="Always run the tests before committing."
-        ></textarea>
-        <span class="hint">Markdown, added to the context Otto hands each new or restarted agent session (kept outside the repo — your CLAUDE.md / AGENTS.md aren’t edited).</span>
-      </div>
-
-      <div class="field">
-        <label for="cs-shared-memory">Workspace memory</label>
-        <textarea dir="auto" id="cs-shared-memory" class="input" rows={4} bind:value={cfg.memory_md} maxlength="32000" placeholder="The staging database is read-only."></textarea>
-        <span class="hint">Curated facts every session should know.</span>
-      </div>
-      <div class="field">
-        <label for="cs-decisions">Decisions</label>
-        <textarea dir="auto" id="cs-decisions" class="input" rows={3} bind:value={cfg.decisions_md} maxlength="32000" placeholder="Use Postgres, not MySQL — the team already runs it."></textarea>
-        <span class="hint">Agreed decisions and their reasons.</span>
-      </div>
-      <div class="grid2">
+      <SettingsGroup title="Project context">
         <div class="field">
-          <label for="cs-references">References</label>
-          <textarea dir="ltr" id="cs-references" class="input mono" rows={3} bind:value={references} spellcheck="false" placeholder="docs/architecture.md"></textarea>
-          <span class="hint">Documents, Vault notes or repositories — one per line. Shared as text; listing a path does not read its contents.</span>
+          <label for="cs-goal">Goal</label>
+          <textarea dir="auto" id="cs-goal" class="input" rows={2} bind:value={cfg.goal_md} maxlength="32000" placeholder="Ship the v2 billing API by March"></textarea>
+          <span class="hint">What this workspace is working toward.</span>
+        </div>
+        <!-- Extra context -->
+        <div class="field">
+          <label for="cs-extra">Shared instructions</label>
+          <textarea dir="auto"
+            id="cs-extra"
+            class="input mono"
+            rows={6}
+            bind:value={cfg.extra_context_md}
+            spellcheck="false"
+            placeholder="Always run the tests before committing."
+          ></textarea>
+          <span class="hint">Markdown, added to the context Otto hands each new or restarted agent session (kept outside the repo — your CLAUDE.md / AGENTS.md aren’t edited).</span>
+        </div>
+
+        <div class="field">
+          <label for="cs-shared-memory">Workspace memory</label>
+          <textarea dir="auto" id="cs-shared-memory" class="input" rows={4} bind:value={cfg.memory_md} maxlength="32000" placeholder="The staging database is read-only."></textarea>
+          <span class="hint">Curated facts every session should know.</span>
         </div>
         <div class="field">
-          <label for="cs-artifacts">Artifacts</label>
-          <textarea dir="ltr" id="cs-artifacts" class="input mono" rows={3} bind:value={artifacts} spellcheck="false" placeholder="https://example.com/design-doc"></textarea>
-          <span class="hint">Links or paths to outputs — one per line.</span>
+          <label for="cs-decisions">Decisions</label>
+          <textarea dir="auto" id="cs-decisions" class="input" rows={3} bind:value={cfg.decisions_md} maxlength="32000" placeholder="Use Postgres, not MySQL — the team already runs it."></textarea>
+          <span class="hint">Agreed decisions and their reasons.</span>
         </div>
-      </div>
-      </div>
+        <div class="grid2">
+          <div class="field">
+            <label for="cs-references">References</label>
+            <textarea dir="ltr" id="cs-references" class="input mono" rows={3} bind:value={references} spellcheck="false" placeholder="docs/architecture.md"></textarea>
+            <span class="hint">Documents, Vault notes or repositories — one per line. Shared as text; listing a path does not read its contents.</span>
+          </div>
+          <div class="field">
+            <label for="cs-artifacts">Artifacts</label>
+            <textarea dir="ltr" id="cs-artifacts" class="input mono" rows={3} bind:value={artifacts} spellcheck="false" placeholder="https://example.com/design-doc"></textarea>
+            <span class="hint">Links or paths to outputs — one per line.</span>
+          </div>
+        </div>
+      </SettingsGroup>
 
-      <h2 class="section-title">Also include</h2>
-      <!-- Include memory / repo map -->
-      <div class="card toggles">
+      <SettingsGroup title="Also include">
         <SettingToggle
           label="Inline the workspace MEMORY.md"
           hint="Adds the workspace’s MEMORY.md file to the context, not just the curated memory above."
@@ -442,58 +439,53 @@
           testid="context-repomap"
           onchange={(v) => { if (cfg) cfg.include_repo_map = v; }}
         />
-      </div>
+      </SettingsGroup>
     </fieldset>
 
     <!-- Materialize -->
-    <h2 class="section-title">Materialize now</h2>
-    <div class="card form">
-    <p class="card-info dim">
-      Re-write the Otto-managed context files for this workspace immediately. Normally this happens
-      automatically the next time a session spawns. Uses the saved context, not unsaved edits.
-    </p>
-    <div class="actions">
-      {#each providers as p (p)}
-        <button
-          class="btn small"
-          disabled={!canMaterialize || materializing !== null}
-          title={canMaterialize ? `Write ${p}'s context files now` : 'Workspace editors and admins can materialize'}
-          onclick={() => materialize(p)}
-        >
-          {materializing === p ? 'Materializing…' : `Materialize ${p}`}
-        </button>
-      {/each}
-      {#if providers.length === 0}
-        <span class="dim">No supported agent CLIs are enabled (claude, codex or agy).</span>
-      {/if}
-    </div>
-    </div>
+    <SettingsGroup title="Materialize now">
+      <div class="actions">
+        {#each providers as p (p)}
+          <button
+            class="btn small"
+            disabled={!canMaterialize || materializing !== null}
+            title={canMaterialize ? `Write ${p}'s context files now` : 'Workspace editors and admins can materialize'}
+            onclick={() => materialize(p)}
+          >
+            {materializing === p ? 'Materializing…' : `Materialize ${p}`}
+          </button>
+        {/each}
+        {#if providers.length === 0}
+          <span class="dim">No supported agent CLIs are enabled (claude, codex or agy).</span>
+        {/if}
+      </div>
+      {#snippet footer()}
+        <p class="card-info dim">Write the saved workspace context to Otto’s files now. Otto normally writes them when a session starts, and running conversations keep their current context.</p>
+      {/snippet}
+    </SettingsGroup>
 
     <!-- Preview (dry-run) -->
     {#if providers.length > 0 && wsId}
-      <h2 class="section-title">Preview</h2>
-      <p class="card-info dim intro-line">
-        See exactly what a spawn would write — the skill files, soul, generated
-        instruction file and runtime hooks — for the current selection above,
-        before saving or materializing.
-      </p>
-      <div class="field preview-prov">
-        <label for="cs-preview-prov">Preview for</label>
-        <select id="cs-preview-prov" class="input" bind:value={previewProvider}>
-          {#each providers as p (p)}
-            <option value={p}>{p}</option>
-          {/each}
-        </select>
-      </div>
-      <div class="preview-box">
-        {#if cfg}
+      <SettingsGroup title="Preview">
+        <div class="field preview-prov">
+          <label for="cs-preview-prov">Preview for</label>
+          <select id="cs-preview-prov" class="input" bind:value={previewProvider}>
+            {#each providers as p (p)}
+              <option value={p}>{p}</option>
+            {/each}
+          </select>
+        </div>
+        <div class="preview-box">
           <ContextPreview
             {wsId}
             provider={previewProvider}
             overrides={buildPreviewOverrides(cfg)}
           />
-        {/if}
-      </div>
+        </div>
+        {#snippet footer()}
+          <p class="card-info dim">Preview the skill files, soul, instructions and runtime hooks for the current draft.</p>
+        {/snippet}
+      </SettingsGroup>
     {/if}
   {/if}
   </PageBody>
@@ -552,29 +544,10 @@
     margin: 0 0 6px;
   }
   .cs-form {
-    margin: 0;
+    margin: 0 0 16px;
     padding: 0;
     border: 0;
     min-width: 0;
-  }
-  /* The same card as the other Settings pages. */
-  .form {
-    margin: 0;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-    padding: 14px 16px;
-    max-width: var(--settings-col);
-  }
-  .toggles {
-    display: flex;
-    flex-direction: column;
-    padding: 4px 16px;
-    max-width: var(--settings-col);
-  }
-  .toggles > :global(.st + .st) {
-    border-top: 1px solid var(--border);
   }
   .sr-only {
     position: absolute;
@@ -584,7 +557,7 @@
     clip: rect(0 0 0 0);
     white-space: nowrap;
   }
-  .form .field {
+  .field {
     margin: 0;
   }
   .grid2 {
@@ -654,23 +627,14 @@
     font-size: var(--fs-s);
     max-width: var(--settings-col);
   }
-  .card-info.intro-line {
-    margin-bottom: 10px;
-  }
   .dim {
     color: var(--text-dim);
   }
   .preview-prov {
-    margin: 0 0 10px;
-    max-width: 200px;
+    max-inline-size: 200px;
   }
   .preview-box {
-    padding: 12px 14px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    background: var(--surface-2);
-    max-width: var(--settings-col);
-    min-width: 0;
+    min-inline-size: 0;
     overflow-x: auto;
   }
   @media (max-width: 640px) {

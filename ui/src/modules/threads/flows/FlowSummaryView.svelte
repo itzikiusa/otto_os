@@ -90,7 +90,7 @@
     </p>
   </section>
 
-  <section>
+  <section data-testid="thread-flow-health">
     <h4>Machine</h4>
     {#if res}
       <div class="fsv-gauges">

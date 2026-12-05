@@ -92,7 +92,7 @@ test('fix goal uses reviewed id/default target once, retries inline, and opens p
     expect(new URL(r.request().url()).pathname.endsWith('/reviews/review-adaptive/fix-goal')).toBeTruthy();
     calls.push(r.request().postDataJSON());
     if (calls.length === 1) return r.fulfill({ status: 503, json: { code: 'upstream', message: 'Temporary launch failure' } });
-    await r.fulfill({ json: { id: 'goal-review-fixture' } });
+    await r.fulfill({ json: { workflow_id: 'fix-review-fixture', run_id: 'goal-review-fixture' } });
   });
   await openReview(page);
   await page.getByRole('button', { name: 'Run agent to fix…', exact: true }).click();
@@ -108,7 +108,7 @@ test('fix goal uses reviewed id/default target once, retries inline, and opens p
   await expect(dialog).toContainText('Couldn’t start fixes');
   expect(calls).toEqual([{ target_score: 9.5 }]);
   await dialog.getByRole('button', { name: 'Retry', exact: true }).click();
-  await expect(page).toHaveURL(/#\/loops\/goal-review-fixture$/);
+  await expect(page).toHaveURL(/#\/workflows\/fix-review-fixture\/runs\/goal-review-fixture$/);
   expect(calls).toEqual([{ target_score: 9.5 }, { target_score: 9.5 }]);
 });
 

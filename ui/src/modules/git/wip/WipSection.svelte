@@ -173,7 +173,7 @@
       <Icon name={shut ? 'chevronRight' : 'chevronDown'} size={12} />
       <Icon name="folder" size={12} />
       <span class="wp-fold-label" dir="ltr">{node.name}</span>
-      <span class="wp-fold-count">{fmt(node.files.length)}</span>
+      <span class="wp-fold-count num"><Badge label={fmt(node.files.length)} /></span>
     </button>
     <button
       class="wp-discard"
@@ -192,7 +192,7 @@
       <Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} />
       <span class="wp-sec-title">{title}</span>
       {#if !lines}
-        <span class="wp-sec-count">{fmt(count)}</span>
+        <Badge><span class="num">{fmt(count)}</span></Badge>
       {:else if lineTotals}
         <span class="wp-stat" data-testid="wip-section-lines" title="{fmt(lineTotals.added)} lines added, {fmt(lineTotals.deleted)} deleted">
           <span class="wp-add">+{fmt(lineTotals.added)}</span>
@@ -287,19 +287,6 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-  .wp-sec-count {
-    flex-shrink: 0;
-    min-width: 18px;
-    padding: 0 6px;
-    border-radius: 999px;
-    background: var(--surface-2);
-    color: var(--text-dim);
-    font-size: var(--fs-xs);
-    font-weight: 500;
-    line-height: 16px;
-    text-align: center;
-    font-variant-numeric: tabular-nums;
   }
   .wp-sec-btn {
     flex-shrink: 0;
@@ -490,17 +477,8 @@
     flex-shrink: 0;
     color: var(--text-dim);
   }
-  .wp-fold-count {
-    flex-shrink: 0;
-    margin-inline-start: auto;
-    padding: 0 6px;
-    border-radius: 999px;
-    background: var(--surface-2);
-    color: var(--text-dim);
-    font-size: var(--fs-xs);
-    line-height: 16px;
-    font-variant-numeric: tabular-nums;
-  }
+
+  .wp-fold-count { margin-inline-start: auto; }
 
   /* ≤1024px (the graph stacks as an accordion): touch-height rows. */
   @media (max-width: 1024px) {

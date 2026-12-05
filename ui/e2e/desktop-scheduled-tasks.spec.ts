@@ -299,6 +299,33 @@ test.describe('scheduled tasks API (route → policy → engine → report)', ()
 });
 
 test.describe('scheduled tasks UI', () => {
+  test('Fires next expands the upcoming schedules', async ({ page }) => {
+    const { ctx } = await apiCtx();
+    const workspace = await seedWorkspace(ctx, base);
+    try {
+      for (const [name, at] of [['Morning brief', '08:30'], ['Evening review', '18:00']]) {
+        const response = await ctx.post(`${base}${V1}/workspaces/${workspace}/scheduled-tasks`, {
+          data: { name, prompt: 'Summarize changes.', schedule: { cadence: 'daily', at }, timezone: 'UTC', enabled: true },
+        });
+        expect(response.ok(), await response.text()).toBeTruthy();
+      }
+    } finally {
+      await ctx.dispose();
+    }
+    await page.addInitScript((id) => localStorage.setItem('otto_workspace', id), workspace);
+    await openPage(page, 'scheduled-tasks');
+    const radar = page.getByRole('region', { name: 'Fires next' });
+    const toggle = radar.getByRole('button', { name: 'Next 2 upcoming', exact: true });
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await toggle.click();
+    const upcoming = radar.getByRole('list');
+    await expect(upcoming.getByRole('listitem')).toHaveCount(2);
+    await expect(upcoming).toContainText('Morning brief');
+    await expect(upcoming).toContainText('Evening review');
+    await radar.getByRole('button', { name: 'Hide upcoming', exact: true }).click();
+    await expect(upcoming).toHaveCount(0);
+  });
+
   test('report formatter load failure offers recovery and keeps plain text usable', async ({ page }) => {
     let blocked = 0;
     await page.route('**/src/lib/md.ts*', async route => {

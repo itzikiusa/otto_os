@@ -122,7 +122,7 @@ test('the toolbar ⋯ holds at most 9 entries and one terminal entry', async ({ 
   // The exits say what they do, in words a touch screen shows too.
   await expect(menu.getByRole('menuitem', { name: /Close thread…/ })).toContainText('to History');
   await expect(menu.getByRole('menuitem', { name: /Delete thread…/ })).toContainText('for good');
-  await menu.getByRole('menuitem', { name: 'View' }).click();
+  await menu.getByRole('menuitem', { name: 'View', exact: true }).click();
   await expect(page.locator('.ctx-submenu').getByRole('menuitemcheckbox', { name: 'Split' })).toBeVisible();
   await shot(page, 'more-menu-1280');
 });

@@ -146,7 +146,7 @@
 <div class="settings-section">
   <PageHeader title={sectionLabel('tokens')} subtitle="For scripts, CI and the Otto CLI" />
   <PageBody width="readable">
-  <SectionIntro>Tokens are scoped to your account and <strong>inherit your permissions</strong> — anyone holding one can do what you can. Impersonation sessions can’t create tokens.</SectionIntro>
+  <SectionIntro>Anyone holding one of your tokens inherits your permissions.</SectionIntro>
 
   <!-- ── One-time secret reveal ── -->
   {#if freshSecret && freshInfo}

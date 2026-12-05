@@ -81,7 +81,7 @@
 <div class="settings-section">
   <PageHeader title={sectionLabel('snipping')} subtitle="One-gesture screenshots: capture, annotate, paste" />
   <PageBody width="readable">
-  <SectionIntro>Capture a screen region, annotate it (text, boxes, arrows, colors), and the result is <strong>already on your clipboard</strong> at every step — paste it straight into an agent session.</SectionIntro>
+  <SectionIntro>Capture and annotate a screen region, with each edit copied to your clipboard.</SectionIntro>
 
   {#if isTauri}
     <div class="card snip-card">

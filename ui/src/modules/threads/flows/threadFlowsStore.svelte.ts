@@ -13,7 +13,7 @@ import { applyFlowEvent, type FlowEvent, type MonitorTab } from './flowModel';
 import { flowRunState } from './flowRunState.svelte';
 
 const sessionRef = (r: ThreadFlowRun) => ({
-  runId: r.id, rootSessionId: r.root_session_id ?? null, status: r.status, createdAt: r.created_at, updatedAt: r.updated_at,
+  runId: r.id, rootSessionId: r.root_session_id ?? null, status: r.status, presetName: r.preset_name, createdAt: r.created_at, updatedAt: r.updated_at,
 });
 
 class ThreadFlowsStore {
@@ -98,6 +98,7 @@ class ThreadFlowsStore {
       if (sid && !this.bySession[sid] && ev.kind === 'run' && typeof ev.payload?.status === 'string') {
         flowRunState.sync(sid, {
           runId: ev.run_id, rootSessionId: sid, status: ev.payload.status as FlowRunStatus,
+          presetName: typeof ev.payload.preset_name === 'string' ? ev.payload.preset_name : undefined,
           createdAt: typeof ev.payload.created_at === 'string' ? ev.payload.created_at : undefined,
           updatedAt: typeof ev.payload.updated_at === 'string' ? ev.payload.updated_at : undefined,
         }, true);

@@ -614,28 +614,29 @@
 {#if hostsBar}<AgentDrivingBar />{/if}
 
 <style>
-  .tabbar { display: flex; align-items: center; gap: 4px; height: 38px; padding: 0 8px; border-bottom: 1px solid var(--separator); flex-shrink: 0; }
-  .tabbar.tauri-pad { padding-inline-start: 76px; }
+  .tabbar { display: flex; align-items: center; gap: 4px; block-size: var(--chrome-row-h); padding-inline: 8px; border-block-end: 1px solid var(--separator); flex-shrink: 0; font-variant-numeric: tabular-nums; }
+  .tabbar.tauri-pad { padding-inline-start: 84px; }
+  .tabbar > :global(.icon-btn) { inline-size: var(--chrome-control-h); block-size: var(--chrome-control-h); }
   .tabs { display: flex; align-items: center; gap: 2px; overflow-x: auto; scrollbar-width: none; flex: 1; min-width: 0; height: 100%; padding: 4px 0; }
   .tabs::-webkit-scrollbar { display: none; }
   /* Logical start/end overflow fades — only the scrolled side fades. */
-  .tabs.fade-start { mask-image: linear-gradient(to right, transparent 0, rgb(0 0 0) 14px, rgb(0 0 0) 100%); -webkit-mask-image: linear-gradient(to right, transparent 0, rgb(0 0 0) 14px, rgb(0 0 0) 100%); }
-  .tabs.fade-end { mask-image: linear-gradient(to right, rgb(0 0 0) 0, rgb(0 0 0) calc(100% - 14px), transparent 100%); -webkit-mask-image: linear-gradient(to right, rgb(0 0 0) 0, rgb(0 0 0) calc(100% - 14px), transparent 100%); }
-  .tabs.fade-start.fade-end { mask-image: linear-gradient(to right, transparent 0, rgb(0 0 0) 14px, rgb(0 0 0) calc(100% - 14px), transparent 100%); -webkit-mask-image: linear-gradient(to right, transparent 0, rgb(0 0 0) 14px, rgb(0 0 0) calc(100% - 14px), transparent 100%); }
-  :global([dir='rtl']) .tabs.fade-start { mask-image: linear-gradient(to left, transparent 0, rgb(0 0 0) 14px, rgb(0 0 0) 100%); -webkit-mask-image: linear-gradient(to left, transparent 0, rgb(0 0 0) 14px, rgb(0 0 0) 100%); }
-  :global([dir='rtl']) .tabs.fade-end { mask-image: linear-gradient(to left, rgb(0 0 0) 0, rgb(0 0 0) calc(100% - 14px), transparent 100%); -webkit-mask-image: linear-gradient(to left, rgb(0 0 0) 0, rgb(0 0 0) calc(100% - 14px), transparent 100%); }
-  .tab { display: flex; align-items: center; gap: 4px; height: 28px; padding-block: 0; padding-inline: 0 6px; border-radius: var(--radius-s); border: 1px solid transparent; color: var(--text-dim); font-size: var(--fs-s); cursor: pointer; white-space: nowrap; transition: background var(--dur-fast) ease-out, color var(--dur-fast) ease-out; max-width: 200px; flex-shrink: 0; }
+  .tabs.fade-start { mask-image: linear-gradient(to right, transparent 0, var(--text) 14px); }
+  .tabs.fade-end { mask-image: linear-gradient(to right, var(--text) calc(100% - 14px), transparent); }
+  :global([dir='rtl']) .tabs.fade-start { mask-image: linear-gradient(to left, transparent 0, var(--text) 14px); }
+  :global([dir='rtl']) .tabs.fade-end { mask-image: linear-gradient(to left, var(--text) calc(100% - 14px), transparent); }
+  .tabs.fade-start.fade-end { mask-image: linear-gradient(to right, transparent 0, var(--text) 14px, var(--text) calc(100% - 14px), transparent 100%); }
+  .tab { display: flex; align-items: center; gap: 4px; block-size: var(--chrome-control-h); padding-block: 0; padding-inline: 0 6px; border-radius: var(--radius-s); border: 1px solid transparent; color: var(--text-dim); font-size: var(--fs-s); cursor: pointer; white-space: nowrap; transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out); max-width: 200px; flex-shrink: 0; }
   .tab:hover { background: var(--hover); }
-  .tab.active { background: var(--surface); border-color: var(--border); color: var(--text); }
+  .tab.active { background: var(--sel-fill); border-color: var(--separator); color: var(--text); }
   .tab.resumable:not(.active) { opacity: 0.74; }
   .tab.resumable:not(.active):hover { opacity: 1; }
-  .tab.drag-over { border-inline-start: 2px solid var(--accent); }
+  .tab.drag-over { border-color: var(--accent); }
   .tab.needs-you:not(.active) { border-color: color-mix(in srgb, var(--warning) 45%, transparent); color: var(--text); }
   .tab-word { flex-shrink: 0; font-size: var(--fs-xs); color: var(--text-dim); }
   .tab-word.needs { color: var(--warning); font-weight: 600; }
   .susp-dot { display: grid; place-items: center; width: 9px; height: 9px; flex-shrink: 0; color: var(--text-dim); }
   .tab-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-  .tab-close { display: grid; place-items: center; width: 16px; height: 16px; border: none; border-radius: var(--radius-s); background: transparent; color: var(--text-dim); cursor: pointer; transition: opacity var(--dur-fast) ease-out, background var(--dur-fast) ease-out; flex-shrink: 0; }
+  .tab-close { display: grid; place-items: center; width: 16px; height: 16px; border: none; border-radius: var(--radius-s); background: transparent; color: var(--text-dim); cursor: pointer; transition: opacity var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out); flex-shrink: 0; }
   .tab.active .tab-close { opacity: 1; }
   @media (pointer: coarse) {
     .tab-close { position: relative; }
@@ -659,9 +660,10 @@
   .tab-rename.has-error { border-color: var(--danger); }
   .tab-rename:focus { border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong); }
   .tab-rename.has-error:focus { border-color: var(--danger); box-shadow: 0 0 0 3px var(--danger-soft); }
-  .view-toggle { display: flex; flex-shrink: 0; border: 1px solid var(--border); border-radius: var(--radius-s); overflow: hidden; }
-  .view-toggle button { display: grid; place-items: center; width: 26px; height: 22px; border: none; background: transparent; color: var(--text-dim); cursor: pointer; }
-  .view-toggle button.active { background: var(--surface); color: var(--accent-text); }
+  .view-toggle { display: flex; flex-shrink: 0; block-size: var(--chrome-control-h); padding: 2px; gap: 2px; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); }
+  .view-toggle button { display: grid; place-items: center; inline-size: 26px; border: 0; border-radius: var(--radius-s); background: transparent; color: var(--text-dim); cursor: pointer; transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out); }
+  .view-toggle button:hover { background: var(--hover); color: var(--text); }
+  .view-toggle button.active { background: var(--sel-fill); box-shadow: var(--sel-edge); color: var(--text); }
 </style>
 
 {#if shareSessionId}

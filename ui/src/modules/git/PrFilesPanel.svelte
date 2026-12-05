@@ -180,18 +180,15 @@
             <div class="side-search"><Icon name="search" size={14} /><input class="pfp-filter-input" type="search" dir="ltr" placeholder="Filter files" aria-label="Filter files" bind:value={filter} /></div>
           {/if}
           {#if commentedCount > 0}
-            <div class="pfp-pills">
-              <button
-                type="button"
-                class="pfp-pill"
-                class:active={commentedOnly}
-                aria-pressed={commentedOnly}
-                onclick={() => (commentedOnly = !commentedOnly)}
-                title={commentedOnly ? 'Show all files' : 'Show only files with inline comments'}
-              >
-                <Icon name="comment" size={12} /> Commented only ({commentedCount})
-              </button>
-            </div>
+            <button
+              type="button"
+              class="chip pfp-commented"
+              aria-pressed={commentedOnly}
+              onclick={() => (commentedOnly = !commentedOnly)}
+              title={commentedOnly ? 'Show all files' : 'Show only files with inline comments'}
+            >
+              <Icon name="comment" size={12} /> Commented only <span class="num">({commentedCount})</span>
+            </button>
           {/if}
         </div>
       {/if}
@@ -272,29 +269,11 @@
   .pfp-icon:disabled { opacity: var(--disabled-opacity); cursor: default; }
   .pfp-icon[aria-pressed='true'] { color: var(--accent-text); }
   .pfp-filter { flex: none; padding: 0 8px 6px; display: flex; flex-direction: column; gap: 6px; }
-  .pfp-pills { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
-  .pfp-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 2px 8px;
-    border-radius: 999px;
-    border: 1px solid var(--border);
-    background: var(--surface-2);
-    color: var(--text-dim);
-    font-size: var(--fs-xs);
-    cursor: pointer;
-  }
-  .pfp-pill:hover { color: var(--text); }
-  .pfp-pill.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-line);
-    color: var(--accent-text);
-    font-weight: 600;
-  }
+  .pfp-commented { align-self: flex-start; }
   .pfp-list { flex: 1; min-height: 0; overflow-y: auto; padding-block-end: 6px; }
   .pfp-note { margin: 0; padding: 8px 12px; font-size: var(--fs-s); color: var(--text-dim); }
   @media (pointer: coarse) {
     .pfp-icon { width: 32px; height: 32px; }
+    .pfp-commented { min-block-size: var(--hit-min); }
   }
 </style>

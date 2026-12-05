@@ -99,6 +99,12 @@ export function resolveWorkloadSelector(kind: K8sResourceKind, row: K8sRow | nul
   return kind === 'rollouts' ? stripRolloutHash(rawStatus) : rawStatus;
 }
 
+/** Show the observed pod readiness while the Deployment list reports zero replicas. */
+export function scaledDownPodStatus(kind: K8sResourceKind, row: K8sRow | null, runningReady: number | null): string | null {
+  if (kind !== 'deployments' || row?.status !== 'ScaledDown' || row.ready !== '0/0' || runningReady === null) return null;
+  return `${runningReady} ready (pods)`;
+}
+
 const REF_KIND_MAP: Record<string, { kind: K8sResourceKind; label: string }> = {
   deployment: { kind: 'deployments', label: 'Open Deployment' },
   rollout: { kind: 'rollouts', label: 'Open Rollout' },

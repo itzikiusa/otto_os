@@ -17,6 +17,8 @@ test.beforeAll(async () => {
 
 const verb = (page: Page, name: string): Locator => page.getByTestId('git-verbs-row').getByRole('button', { name: new RegExp(`^${name}\\b`) }).first();
 
+const DEFAULT_VERBS = ['Pull', 'Push', 'Stash', 'Pop'] as const;
+
 for (const s of ['synced', 'dirty', 'ahead', 'behind'] as VerbState[]) {
   test(`phone: the verbs row in the ${s} state`, async ({ page }, info) => {
     test.skip(!PHONES.includes(info.project.name), 'phone projects only');
@@ -25,7 +27,7 @@ for (const s of ['synced', 'dirty', 'ahead', 'behind'] as VerbState[]) {
       await page.goto(`/#/git/${ids[s]}/${view}`);
       await expect(page.locator('.gitpage')).toBeVisible({ timeout: 30_000 });
       await expect(page.getByTestId('git-verbs-row')).toBeVisible({ timeout: 25_000 });
-      for (const v of VERBS) {
+      for (const v of DEFAULT_VERBS) {
         const b = verb(page, v);
         await expect(b, `${s}/${view}: ${v}`).toBeVisible();
         await expect(b).toContainText(v);

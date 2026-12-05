@@ -22,6 +22,7 @@
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { repoDiffFileLoader } from '../../lib/diff/diff-load';
+  import Badge from '../../lib/components/Badge.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { ListWindow } from '../../lib/listWindow.svelte';
   import { lsGet, lsSet } from '../../lib/storage';
@@ -859,7 +860,7 @@
           <div class="wp-conflict-head">
             <Icon name="merge" size={12} />
             <span>Conflicts</span>
-            <span class="wp-ccount">{conflicted.length}</span>
+            <Badge tone="warn"><span class="num">{conflicted.length}</span></Badge>
             <span class="grow"></span>
             {#if onresolve}
               <button type="button" class="btn ghost small" onclick={() => onresolve?.()}>Open resolver</button>
@@ -1006,15 +1007,6 @@
     font-weight: 600;
   }
   .wp-conflict-head > :global(svg) { color: var(--warning); }
-  .wp-ccount {
-    padding: 0 6px;
-    border-radius: 999px;
-    background: var(--surface);
-    color: var(--text-dim);
-    font-size: var(--fs-xs);
-    font-weight: 500;
-    line-height: 16px;
-  }
   .wp-crow {
     display: flex;
     align-items: center;

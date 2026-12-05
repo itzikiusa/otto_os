@@ -36,7 +36,7 @@ import type {
 } from '../../../lib/api/types';
 import { isRuntimeProvider, RUNTIME_PROVIDERS, sessionProviderSlug } from '../../../lib/providers';
 import { threads } from '../threadsStore.svelte';
-import { inWatchedFamily, isEngineThread } from './childThreads';
+import { childOf, inWatchedFamily, isEngineThread } from './childThreads';
 
 export { isEngineThread, isRuntimeProvider, RUNTIME_PROVIDERS };
 
@@ -49,7 +49,7 @@ const SESSION_STATUS: Record<ProviderSessionStatus, RuntimeSessionStatus> = {
 };
 const ROW_META_KEYS = [
   'source', 'provider_slug', 'personal_agent', 'personal_agent_name', 'personal_agent_chat', 'flow_root', 'flow_preset',
-  'trigger', 'routine', 'agent_mode', 'run_id', 'read_only', 'delegated_by_agent', 'delegated_by_name', 'last_turn_started_at', 'root_session_id',
+  'trigger', 'routine', 'agent_mode', 'run_id', 'read_only', 'delegated_by', 'delegated_by_agent', 'delegated_by_name', 'last_turn_started_at', 'parent_session_id', 'root_session_id',
 ] as const;
 const threadSessionRowCache = new WeakMap<RuntimeSession, Session>();
 
@@ -65,7 +65,7 @@ export function asThreadSession(r: RuntimeSession): Session {
     created_by: r.created_by, created_at: r.created_at, last_active_at: r.last_active_at, archived: r.status === 'closed',
     meta: {
       ...kept, surface: 'threads', runtime: 'structured',
-      ...(r.parent_id ? { parent_session_id: r.parent_id } : {}),
+      parent_session_id: childOf(r)?.id ?? r.parent_id ?? kept.parent_session_id,
       ...(r.status === 'awaiting_permission' ? { runtime_waiting: true } : {}),
       ...(r.last_turn_status ? { last_turn_status: r.last_turn_status } : {}),
       ...(r.last_error_class ? { last_error_class: r.last_error_class } : {}),

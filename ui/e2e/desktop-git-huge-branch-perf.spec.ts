@@ -231,6 +231,11 @@ test('double-click (checkout) never requests the diff and does not re-read histo
   await expect(page.getByRole('button', { name: 'Show this commit’s changes' })).toBeVisible();
 });
 
+async function fetchFromMenu(page: Page): Promise<void> {
+  await page.locator('.git-header').getByRole('button', { name: 'More actions', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Fetch', exact: true }).click();
+}
+
 test('a Fetch that moves nothing does not re-read history (old branch tip beyond the first page)', async ({ page }) => {
   await openRepo(page);
   // The stale branch is in the sidebar but its tip is NOT in the loaded page.
@@ -242,7 +247,7 @@ test('a Fetch that moves nothing does not re-read history (old branch tip beyond
   const refsReq = page.waitForRequest((r) => /\/repos\/[^/]+\/refs(\?|$)/.test(r.url()) && r.method() === 'GET', {
     timeout: 20_000,
   });
-  await page.locator('.git-header .ph-actions').getByRole('button', { name: 'Fetch', exact: true }).click();
+  await fetchFromMenu(page);
   await refsReq; // the post-fetch re-sync ran its cheap refs check…
   await page.waitForLoadState('networkidle').catch(() => {});
   await page.waitForTimeout(500);
@@ -264,7 +269,7 @@ test('repeated refreshes do not grow the history request', async ({ page }) => {
     // moved and re-reads the log.
     git(repoDir, 'commit', '-q', '--allow-empty', '-m', `external ${i}`);
     const logReq = page.waitForRequest((r) => /\/log\?/.test(r.url()) && r.method() === 'GET', { timeout: 20_000 });
-    await page.locator('.git-header .ph-actions').getByRole('button', { name: 'Fetch', exact: true }).click();
+    await fetchFromMenu(page);
     await logReq;
     await page.waitForLoadState('networkidle').catch(() => {});
   }

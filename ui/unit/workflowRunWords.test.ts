@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ago, attentionWord, childWord, deliverableWord, deliverablesInOrder, errorParts, fromHistory, inboxFolds, orbitTime, ordinal, originIds, originLabel, originLink, retentionNote, runContext, runLine3, runTitle, runWord,
-  stepDuration, stepWord, subLine, summarizerWaitWord, waitingThreadLabel, type InboxRun,
+  runMetrics, stepDuration, stepRowTiming, stepWord, subLine, summarizerWaitWord, waitingThreadLabel, type InboxRun,
 } from '../src/modules/workflows/runs/runWords.ts';
 import type { RunOverview, RunState } from '../src/lib/api/types';
 import { at, node, T0 } from './workflowRunFixtures.ts';
@@ -36,6 +36,24 @@ test('every run state has its word and tone', () => {
 test('the oldest wait names the needs-you word', () => {
   assert.deepEqual(['approval', 'question', 'verify', 'usage_limit', 'unknown'].map(attentionWord), ['Approval', 'Question', 'Verify', 'Limited', 'Needs you']);
   assert.equal(ordinal(1) + ordinal(2) + ordinal(3) + ordinal(11) + ordinal(22), '1st2nd3rd11th22nd');
+});
+
+test('run metrics tick until finish and fall back to stored steps on old runs', () => {
+  const nodes = [node('done', 'success', 0, 300), node('active', 'running', 0, null), node('unused', 'skipped', null, null)];
+  const run = { started_at: at(0), nodes };
+  assert.equal(runMetrics(run, T0 + 14_200), '1/2 steps · 14.2s');
+  assert.equal(runMetrics({ ...run, overview: ov('running', { steps_done: 3, steps_total: 5 }) }, T0 + 15_200), '3/5 steps · 15.2s');
+  assert.equal(runMetrics({ ...run, finished_at: new Date(T0 + 14_200).toISOString() }, NOW), '1/2 steps · 14.2s');
+});
+
+test('step rows keep status separate from measured time', () => {
+  const active = node('active', 'running', 0, null, { phase: 'starting' });
+  assert.equal(stepWord(active, { now: T0 + 4200, showDuration: false }).word, 'Starting');
+  assert.equal(stepRowTiming(active, T0 + 4200), '4.2s');
+  const failed = node('failed', 'error', 0, 14_200, { error_class: 'timeout' });
+  assert.equal(stepWord(failed, { now: NOW, showDuration: false }).word, 'Timed out');
+  assert.equal(stepRowTiming(failed, NOW), '14.2s');
+  assert.equal(stepRowTiming(node('idle', 'pending', null, null), NOW), '');
 });
 
 test('step words follow phase, status and error class', () => {

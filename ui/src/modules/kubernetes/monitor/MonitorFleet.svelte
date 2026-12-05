@@ -30,6 +30,7 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import PageHeader from '../../../lib/components/PageHeader.svelte';
   import PageBody from '../../../lib/components/PageBody.svelte';
+  import Tabs from '../../../lib/components/Tabs.svelte';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import Skeleton from '../../../lib/components/Skeleton.svelte';
@@ -50,7 +51,7 @@
     { id: 'table', label: 'Table' },
     { id: 'events', label: 'Events' },
     { id: 'requests', label: 'Requests' },
-  ] as const;
+  ].map((t) => ({ ...t, testid: `k8s-fleet-tab-${t.id}` }));
   const activeTab = $derived(TABS.some((t) => t.id === tab) ? tab : 'overview');
   function goTab(id: string): void {
     router.go(`kubernetes/monitor/fleet/${id}`);
@@ -586,14 +587,17 @@
         <button role="radio" onkeydown={radioKey} aria-checked={window === w} tabindex={window === w ? 0 : -1} onclick={() => (window = w)}>{w}</button>
       {/each}
     </div>
-    <button class="icon-btn" data-icon="refresh" data-label="Refresh fleet" onclick={refresh} title="Refresh" aria-label="Refresh fleet"><Icon name="refresh" size={14} /></button>
+    <button class="icon-btn" data-icon="refresh" data-label="Refresh fleet" data-overflow="1" onclick={refresh} title="Refresh" aria-label="Refresh fleet"><Icon name="refresh" size={14} /></button>
+  {/snippet}
+  {#snippet tabs()}
+    <Tabs size="s" label="Fleet sections" tabs={TABS} value={activeTab} onchange={goTab} />
   {/snippet}
 </PageHeader>
 <PageBody>
 <div class="fleet">
 
   <!-- Filters: cluster pills (none = all) + namespace / workload / pod selects. -->
-  <div class="filters card" data-testid="k8s-fleet-filters">
+  <div class="filters f-card" data-testid="k8s-fleet-filters">
     <div class="pills" role="group" aria-label="Clusters">
       {#if clusterOpts.length === 0}
         <span class="dim small">{filtersError ? filtersError : 'No clusters have monitoring data in this window.'}</span>
@@ -615,29 +619,52 @@
       {/each}
     </div>
     <div class="selects">
-      <select class="input" bind:value={ns} aria-label="Namespace" onchange={() => { workload = ''; pod = ''; }}>
+      <select class="input fleet-filter" bind:value={ns} aria-label="Namespace" onchange={() => { workload = ''; pod = ''; }}>
         <option value="">All namespaces</option>
         {#each nsOpts as n (n)}<option value={n}>{n}</option>{/each}
       </select>
-      <select class="input" bind:value={workload} aria-label="Workload" onchange={() => (pod = '')}>
+      <select class="input fleet-filter" bind:value={workload} aria-label="Workload" onchange={() => (pod = '')}>
         <option value="">All workloads</option>
         {#each wlOpts as w (w)}<option value={w}>{w}</option>{/each}
       </select>
-      <select class="input" bind:value={pod} aria-label="Pod" disabled={podOpts.length === 0 && !pod} title={podOpts.length === 0 ? 'Pick a workload (or one cluster + namespace) to list pods' : ''}>
+      <select class="input fleet-filter" bind:value={pod} aria-label="Pod" disabled={podOpts.length === 0 && !pod} title={podOpts.length === 0 ? 'Pick a workload (or one cluster + namespace) to list pods' : ''}>
         <option value="">All pods</option>
         {#each podOpts as p (p)}<option value={p}>{p}</option>{/each}
       </select>
       {#if hasFilter}
         <button class="btn small ghost" onclick={clearFilters} data-testid="k8s-fleet-clear"><Icon name="x" size={12} /> Clear</button>
       {/if}
+      {#if activeTab === 'overview'}
+        <span class="dim small">Series per</span>
+        <div class="segmented" role="radiogroup" aria-label="Series by">
+          {#each BYS as b (b)}
+            <button role="radio" onkeydown={radioKey} aria-checked={by === b} tabindex={by === b ? 0 : -1} onclick={() => (by = b)}>{b}</button>
+          {/each}
+        </div>
+        <span class="dim small">(restarts are always per class)</span>
+      {:else if activeTab === 'table'}
+        <input dir="ltr" class="input fleet-filter" placeholder="Quick filter…" bind:value={quick} aria-label="Quick filter" />
+        <div class="segmented" role="radiogroup" aria-label="Group by">
+          <button role="radio" onkeydown={radioKey} aria-checked={group === 'workload'} tabindex={group === 'workload' ? 0 : -1} onclick={() => (group = 'workload')}>Workloads</button>
+          <button role="radio" onkeydown={radioKey} aria-checked={group === 'pod'} tabindex={group === 'pod' ? 0 : -1} onclick={() => (group = 'pod')}>Pods</button>
+        </div>
+        <span class="dim small num filter-count" data-testid="k8s-fleet-table-count">
+          {#if quickQuery && unfilteredTotal !== null}
+            {total.toLocaleString()} of {unfilteredTotal.toLocaleString()} matching {group === 'pod' ? 'pods' : 'workloads'}
+          {:else}
+            {total.toLocaleString()} {group === 'pod' ? 'pods' : 'workloads'}
+          {/if}
+        </span>
+      {:else if activeTab === 'events'}
+        <select class="input fleet-filter" bind:value={evClass} aria-label="Event class">
+          {#each CLASS_OPTIONS as c (c)}
+            <option value={c}>{c === '' ? 'Restarts + churn' : c === 'churn' ? 'Churn only' : c === 'version' ? 'New versions' : c === 'k8s_event' ? 'Raw cluster events' : classLabel(c)}</option>
+          {/each}
+        </select>
+        <span class="dim small num filter-count" data-testid="k8s-fleet-events-count">{evTotal.toLocaleString()} events</span>
+      {/if}
     </div>
   </div>
-
-  <nav class="tabs" aria-label="Fleet sections">
-    {#each TABS as t (t.id)}
-      <button class="tab" class:active={activeTab === t.id} onclick={() => goTab(t.id)} aria-current={activeTab === t.id ? 'page' : undefined} data-testid="k8s-fleet-tab-{t.id}">{t.label}</button>
-    {/each}
-  </nav>
 
   {#if activeTab === 'overview'}
     {#if tableLoading && !summary && !rows.length}
@@ -655,15 +682,6 @@
         <div class="kpi"><span class="k">Requests</span><span class="v mono">{fmtRate(kpi.rps)}</span><span class="d" class:bad={kpi.errPct >= 1}>5xx {fmtPct(kpi.errPct)}</span></div>
       </div>
     {/if}
-    <div class="toolbar">
-      <span class="dim small">Series per</span>
-      <div class="segmented" role="radiogroup" aria-label="Series by">
-        {#each BYS as b (b)}
-          <button role="radio" onkeydown={radioKey} aria-checked={by === b} tabindex={by === b ? 0 : -1} onclick={() => (by = b)}>{b}</button>
-        {/each}
-      </div>
-      <span class="dim small">(restarts are always per class)</span>
-    </div>
     {#if chartsLoading && !Object.keys(charts).length}
       <Skeleton rows={3} height={160} />
     {:else if chartsError && !Object.keys(charts).length}
@@ -674,7 +692,7 @@
       {/if}
       <div class="charts" data-testid="k8s-fleet-charts">
         {#each METRICS as m (m.id)}
-          <div class="card chart">
+          <div class="f-card chart">
             <div class="chart-head"><b>{m.label}</b><span class="dim small">{charts[m.id]?.step_secs ? `${charts[m.id]?.step_secs}s buckets` : ''}</span></div>
             <MetricChart series={chartData[m.id] ?? []} unit={m.unit} height={150} area={m.id !== 'restarts'} emptyText="No samples in this window" />
           </div>
@@ -682,21 +700,6 @@
       </div>
     {/if}
   {:else if activeTab === 'table'}
-    <div class="toolbar">
-      <input dir="ltr" class="input" placeholder="Quick filter…" bind:value={quick} aria-label="Quick filter" />
-      <div class="segmented" role="radiogroup" aria-label="Group by">
-        <button role="radio" onkeydown={radioKey} aria-checked={group === 'workload'} tabindex={group === 'workload' ? 0 : -1} onclick={() => (group = 'workload')}>Workloads</button>
-        <button role="radio" onkeydown={radioKey} aria-checked={group === 'pod'} tabindex={group === 'pod' ? 0 : -1} onclick={() => (group = 'pod')}>Pods</button>
-      </div>
-      <span class="spacer"></span>
-      <span class="dim small" data-testid="k8s-fleet-table-count">
-        {#if quickQuery && unfilteredTotal !== null}
-          {total.toLocaleString()} of {unfilteredTotal.toLocaleString()} matching {group === 'pod' ? 'pods' : 'workloads'}
-        {:else}
-          {total.toLocaleString()} {group === 'pod' ? 'pods' : 'workloads'}
-        {/if}
-      </span>
-    </div>
     {#if tableLoading && !rows.length}
       <Skeleton rows={8} height={30} />
     {:else if tableError && !rows.length}
@@ -707,7 +710,7 @@
       {#if tableError}
         <LoadState variant="compact" what="table refresh" error={`Showing snapshot from ${ageOf(tableLoadedAt) || 'earlier'} — ${tableError}`} empty={false} onretry={() => void loadTable()} />
       {/if}
-      <div class="tablewrap card">
+      <div class="tablewrap f-card">
         <div class="vt" role="table" aria-label={group === 'pod' ? 'Fleet pods' : 'Fleet workloads'} aria-rowcount={visibleRows.length + 1} data-testid="k8s-fleet-table" bind:this={tableEl}>
           <div role="rowgroup">
             <div class="vt-head" role="row" aria-rowindex={1} style="grid-template-columns:{tableCols}">
@@ -771,15 +774,6 @@
       </div>
     {/if}
   {:else if activeTab === 'events'}
-    <div class="toolbar">
-      <select class="input" bind:value={evClass} aria-label="Event class">
-        {#each CLASS_OPTIONS as c (c)}
-          <option value={c}>{c === '' ? 'Restarts + churn' : c === 'churn' ? 'Churn only' : c === 'version' ? 'New versions' : c === 'k8s_event' ? 'Raw cluster events' : classLabel(c)}</option>
-        {/each}
-      </select>
-      <span class="spacer"></span>
-      <span class="dim small" data-testid="k8s-fleet-events-count">{evTotal.toLocaleString()} events</span>
-    </div>
     {#if evLoading && !events.length}
       <Skeleton rows={8} height={28} />
     {:else if evError && !events.length}
@@ -790,7 +784,7 @@
       {#if evError}
         <LoadState variant="compact" what="events refresh" error={`Showing snapshot from ${ageOf(evLoadedAt) || 'earlier'} — ${evError}`} empty={false} onretry={() => void loadEvents()} />
       {/if}
-      <div class="tablewrap card">
+      <div class="tablewrap f-card">
         <div class="vt ev" role="table" aria-label="Fleet events" aria-rowcount={events.length + 1} data-testid="k8s-fleet-events">
           <div role="rowgroup">
             <div class="vt-head" role="row" aria-rowindex={1} style="grid-template-columns:{EV_COLS}">
@@ -835,7 +829,7 @@
         <LoadState variant="compact" what="requests refresh" error={`Showing snapshot from ${ageOf(reqLoadedAt) || 'earlier'} — ${reqError}`} empty={false} onretry={() => void loadRequests()} />
       {/if}
       {#if reqs.enabled_on.length === 0}
-        <div class="note card" data-testid="k8s-fleet-requests-off">
+        <div class="note f-card" data-testid="k8s-fleet-requests-off">
           <b>No cluster keeps request path labels yet.</b>
           <span class="dim">Per-route drill-down needs <em>Keep request path labels</em> in a cluster’s Monitor settings (it multiplies request rows per pod by the number of routes — enable it where you need it).</span>
           <span class="links">
@@ -852,7 +846,7 @@
           <EmptyState icon="clock" title="No per-route samples yet" body="Rows appear after the next collection cycle on a cluster with request labels enabled." />
         {/if}
       {:else}
-        <div class="tablewrap card">
+        <div class="tablewrap f-card">
           <table class="wl" data-testid="k8s-fleet-requests">
             <thead>
               <tr>
@@ -886,7 +880,7 @@
 <style>
   .fleet-page { display: flex; flex-direction: column; height: 100%; min-width: 0; min-height: 0; }
   .fleet { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
-  .card {
+  .f-card {
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: var(--radius-m);
@@ -903,14 +897,14 @@
     gap: 6px;
     align-items: center;
   }
-  /* Cluster filters ride the global .pill-toggle (`.on` when picked). */
+  .pills :global(.pill-toggle.on) { background: var(--sel-fill); border-color: var(--sel-edge); color: var(--text); }
   .no-data {
     opacity: 0.6;
   }
   .dot {
     display: inline-block;
-    width: 8px;
-    height: 8px;
+    inline-size: 9px;
+    block-size: 9px;
     border-radius: 50%;
     vertical-align: middle;
   }
@@ -920,40 +914,8 @@
     gap: 8px;
     align-items: center;
   }
-  .selects .input {
-    max-width: 240px;
-  }
-  .tabs {
-    display: flex;
-    gap: 2px;
-    border-bottom: 1px solid var(--border);
-  }
-  .tab {
-    background: none;
-    border: none;
-    border-bottom: 2px solid transparent;
-    padding: 6px 12px;
-    font-size: var(--fs-m);
-    color: var(--text-dim);
-    cursor: pointer;
-  }
-  .tab.active {
-    color: var(--text);
-    border-bottom-color: var(--accent);
-    font-weight: 600;
-  }
-  .toolbar {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-  .toolbar .input {
-    max-width: 260px;
-  }
-  .spacer {
-    flex: 1;
-  }
+  .fleet-filter { max-inline-size: min(240px, 100%); }
+  .filter-count { margin-inline-start: auto; }
   .kpis {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
@@ -1086,7 +1048,7 @@
   .vt-row:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--accent-line-strong); }
   .vt-td { padding: 0 10px; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .wl-row { cursor: pointer; }
-  .wl-row:hover { background: var(--accent-faint); }
+  .wl-row:hover { background: var(--hover); }
   .num { text-align: end; white-space: nowrap; }
   .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
   .small { font-size: var(--fs-xs); }

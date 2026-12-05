@@ -99,7 +99,7 @@ test('All workspaces groups sessions by default and remembers the view', async (
   await allWorkspaces();
   const current = page.getByTestId(`agents-workspace-${wsId}`);
   const another = page.getByRole('region', { name: 'Another inbox workspace', exact: true });
-  await expect(page.getByTestId('agents-list').getByRole('region').first().getByTestId(`agents-workspace-${wsId}`)).toBeVisible();
+  await expect(page.getByTestId('agents-list').getByRole('region').first()).toHaveAccessibleName('Another inbox workspace');
   await expect(current).toHaveAccessibleName('E2E WS 3');
   const otherRow = page.getByTestId(`agents-row-${otherId}`);
   await expect(another.getByTestId(`agents-row-${otherId}`)).toBeVisible();
@@ -142,10 +142,11 @@ test('select mode: Tile lays the checked sessions out side by side', async ({ pa
   await page.getByLabel('Select Seedorf').check();
   // The selection bar replaces the pane header: count · Archive · ⋯ (Tile, Delete…) · Done.
   const tools = page.getByTestId('agents-select-tools');
-  const count = (await tools.locator('.ai-count span').boundingBox())!;
+  const selectionCount = tools.getByText('2 sessions selected', { exact: true });
+  await expect(selectionCount).toBeVisible();
+  const count = (await selectionCount.boundingBox())!;
   const archive = (await page.getByTestId('agents-archive-selected').boundingBox())!;
   expect(count.x + count.width).toBeLessThanOrEqual(archive.x + 0.5);
-  await expect(tools.locator('.ai-count span')).toHaveText('2');
   await expect(page.locator('[data-testid="agents-inbox"] .side-pane-head.selecting')).toBeVisible();
   if (SHOTS) for (const s of ['light', 'dark'] as const) { await scheme(page, s); await page.screenshot({ path: `${SHOTS}/agents-select-mode-1440-${s}.png`, animations: 'disabled' }); }
   await page.getByTestId('agents-select-more').click();
@@ -193,8 +194,8 @@ test('a row opens its session; rename from the row menu; hide and show the list;
   await expect(page.getByTestId('agents-inbox')).toBeVisible();
   // ↑ ↓ Home End walk the rows (the shared listNav), Enter opens.
   const first = rows(page).first().locator('.tr-main');
-  await first.focus();
-  await page.keyboard.press('ArrowDown');
+  await expect(rows(page)).toHaveCount(3);
+  await first.press('ArrowDown');
   await expect(rows(page).nth(1).locator('.tr-main')).toBeFocused();
   await page.keyboard.press('End');
   await expect(rows(page).last().locator('.tr-main')).toBeFocused();

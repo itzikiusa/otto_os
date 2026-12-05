@@ -20,6 +20,7 @@
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import SideRow from '../../lib/components/side/SideRow.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
+  import Badge from '../../lib/components/Badge.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { toasts } from '../../lib/toast.svelte';
@@ -281,8 +282,10 @@
           {#each selected.members as mid (mid)}
             {@const a = personalAgents.agent(mid)}
             <span class="member">
-              <AgentAvatar avatar={a?.avatar} name={a?.name ?? '?'} size={18} round />
-              <span class="member-name" title={a?.name ?? 'Removed agent'}>{a?.name ?? 'Removed agent'}</span>
+              <Badge title={a?.name ?? 'Removed agent'}>
+                <AgentAvatar avatar={a?.avatar} name={a?.name ?? '?'} size={18} round />
+                <span class="member-name" dir="auto">{a?.name ?? 'Removed agent'}</span>
+              </Badge>
               {#if canEdit}<button
                 class="icon-btn unlink"
                 aria-label="Remove {a?.name ?? 'this agent'} from {selected.room.name}"
@@ -292,7 +295,7 @@
           {/each}
           {#if canEdit && nonMembers.length > 0}
             <select
-              class="add-member"
+              class="input"
               value=""
               aria-label="Add an agent to this channel"
               onchange={(e) => {
@@ -391,11 +394,8 @@
   .detail-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--text); min-width: 0; }
   .detail-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-l); }
   .members { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-  .member {
-    display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-s); color: var(--text);
-    border: 1px solid var(--border); border-radius: 999px; padding-block: 2px; padding-inline: 2px 4px;
-    background: var(--surface); max-width: 220px; min-width: 0;
-  }
+  .member { display: inline-flex; align-items: center; min-inline-size: 0; max-inline-size: min(220px, 100%); }
+  .member > :global(.badge) { flex-shrink: 1; }
   .member-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .unlink {
     color: var(--text-dim);
@@ -407,10 +407,6 @@
       min-width: var(--hit-min);
       min-height: var(--hit-min);
     }
-  }
-  .add-member {
-    background: var(--bg); color: var(--text-dim); border: 1px dashed var(--border);
-    border-radius: 999px; padding: 2px 8px; font: inherit; font-size: var(--fs-s);
   }
   .feed-wrap { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
   .feed {

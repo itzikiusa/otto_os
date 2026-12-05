@@ -74,7 +74,7 @@ async function atLeast44(el: Locator, what: string): Promise<void> {
 
 async function pickView(page: Page, name: string): Promise<void> {
   await page.getByTestId('threads-thread-menu').tap();
-  await page.locator('.ctx-menu').getByRole('menuitem', { name: 'View' }).tap();
+  await page.locator('.ctx-menu').getByRole('menuitem', { name: 'View', exact: true }).tap();
   const item = page.locator('.ctx-submenu, .ctx-menu').getByRole('menuitemcheckbox', { name });
   await item.first().scrollIntoViewIfNeeded(); // a short screen: the capped flyout scrolls
   await expectFullyInViewport(page, item.first(), name);

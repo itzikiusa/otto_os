@@ -8,51 +8,9 @@ behind each item.
 
 ## 1. What the tooling already enforces
 
-`npm run check` (from `ui/`, CI-enforced) runs these in order:
+Run the scoped repo gate. See [UI guards](../../../ui/scripts/ui-guards.mjs) and [package scripts](../../../ui/package.json) for the current checks.
 
-| Step | Fails on |
-|---|---|
-| `node scripts/ui-guards.mjs` | **Native dialogs:** any `confirm(` / `prompt(` / `alert(` call (they are silent no-ops in the Tauri WKWebView). **Undefined CSS variables:** any `var(--x)` whose `--x` isn't defined anywhere under `ui/src/`, *even with a fallback*. Plus the **ratcheted** rules listed in the script header (an increase per file fails), including `icon-size`, `inline-retry`, `local-tablist`, `smooth-scroll` and `disabled-opacity`. |
-| `node scripts/ui-guards.mjs`, layering and clipboard (quality iteration 6) | **Hard:** `lib-imports-modules`, an import in `src/lib/**` that resolves into `src/modules/**` (move the piece into `lib/`, or bind it through a port the module registers, like `lib/uiCommands/vaultPort.ts`); `icon-button-name` (hard rule 3), an `<Icon/>`-only `<button>` without both `aria-label` and `title`. **Ratcheted per file:** `cross-module-import` (a file in `modules/<a>/` importing from `modules/<b>/`); `guessed-checked` (`checked={… ?? true}` / `?? false`: a loading value shown as a setting); `clipboard-no-next-step` (a `toasts.error` / `toasts.warn` about a copy or the clipboard with no “Select … and copy it manually” or other route; use `copyWithToast` or `COPY_FAILED_BODY` from `lib/clipboard.ts`); `inserted-live-region` (a `role="status"` / `aria-live` inserted together with its text by an `{#if}`, `{:else if}` or `{:else}` branch, on the opener's line or the next two lines that mount something; use `announce()` / `announceEdge()` / `use:announceShown` from `lib/announce.svelte.ts`, or one always-mounted region); `inserted-alert` (an untoned `role="alert"` inserted the same way: kept only for a real field or form error); `announce-in-region` (`use:announceShown` on or inside a mounted `role="status"` / `aria-live` element, so the text is spoken twice; keep one); `guessed-derived` (`$derived(… ?? true)` / `?? false` rendered as a state word, `{x ? 'on' : 'off'}`: a loading value shown as known); `unit-source-regex` (a `ui/unit` test reading `.svelte` source; drive handlers through `unit/componentFunctions.ts`). The detectors are unit-tested in `ui/unit/p04-uiGuards.test.ts`. |
-| `svelte-check` (`tsconfig.app.json`) | Type errors, including **unknown icon names** (`IconName`), wrong component props, and Svelte a11y warnings that aren't suppressed |
-| `tsc` (node, e2e, unit tsconfigs) | Type errors in config, e2e specs and unit tests |
-
-About the guards:
-
-- A component-local knob counts as defined if you declare its default on the
-  component root (`--knob: 8px;`), or pass it as a `style:--x` / `--x=` prop.
-- Third-party variables are allow-listed by prefix (`EXTERNAL_PREFIXES`,
-  currently `--xy-`).
-- Escape hatch: a `ui-guards: allow` comment on the same line. Every use needs
-  a reason in the PR description. Reviewers should push back on it by default.
-
-**What the tooling does not catch.** Reviewers must look for these by hand:
-
-- literal hex and rgb colours in module styles
-- `font-size` in px, and anything below 11 px
-- invented z-index values
-- hand-rolled modals and popups
-- `outline: none` with no replacement
-- raw errors in toasts
-- new `svelte-ignore a11y_*` comments
-- contrast of tinted surfaces
-
-Quick greps over the diff:
-
-```bash
-# from the repo root, against the PR's base
-B=integration/2026-09-23-overhaul
-git diff "$B"... -- ui/src | grep -E '^\+.*#[0-9a-fA-F]{3,8}\b'                   # literal colours
-git diff "$B"... -- ui/src | grep -E '^\+.*font-size:\s*[0-9.]+px'                  # px font sizes
-git diff "$B"... -- ui/src | grep -E '^\+.*z-index:\s*[0-9]+'                       # z-index literals
-git diff "$B"... -- ui/src | grep -E '^\+.*outline:\s*(none|0)'                     # removed focus rings
-git diff "$B"... -- ui/src | grep -E '^\+.*svelte-ignore a11y'                      # new a11y suppressions
-git diff "$B"... -- ui/src | grep -E '^\+.*toasts\.error\([^)]*(String\(e|e\.message)' # raw errors as toast titles
-git diff "$B"... -- ui/src | grep -E '^\+.*(100vh|position:\s*fixed)'               # hand-rolled overlays / WKWebView 100vh trap
-```
-
-Each hit isn't automatically wrong (a brand mark may use hex, and a shadow may
-use `rgba(0,0,0,…)`), but each one needs a reason.
+Review the rendered result for contrast, usable focus, and meaningful states. Explain any new guard exception when requesting review.
 
 ## 2. The checklist
 
@@ -79,16 +37,13 @@ use `rgba(0,0,0,…)`), but each one needs a reason.
 
 ### Tokens and colour ([foundations.md](./foundations.md))
 
-- [ ] Only tokens: no hex colours in module CSS (except the documented
-      exceptions), and no fallbacks on tokens that don't exist.
 - [ ] Semantic tones for meaning (`--danger`, `--warning`, `--success`,
       `--info`, plus `-soft`). Status tokens only for dots and bars.
 - [ ] Accent used correctly: `--accent-text` for text, `--accent-solid` +
       `--accent-contrast` for fills, `--accent-soft` for selection. No literal
       accent.
-- [ ] No `--text-dim` on `--surface-3`. No text on translucent material
-      unless it uses a `--glass-*` tint (measured in `unit/ambient.test.ts`);
-      only `--text` straight on the ambient backdrop.
+- [ ] Check text contrast over the actual translucent material. Use full
+      `--text` directly on the ambient backdrop.
 - [ ] Glass only on chrome (`.sidebar-material`, `.chrome-material`,
       `.glass-raised`), never behind data, forms or Modal bodies. Content
       columns stay opaque; only Home paints the backdrop behind content.
@@ -106,12 +61,8 @@ use `rgba(0,0,0,…)`), but each one needs a reason.
 - [ ] Icons: `Icon` with a typed name, sizes 12 / 13–14 / 16 (20 only in
       phone touch chrome, 24–26 only in empty states), no glyph characters as
       icons, `ProviderIcon` for providers.
-- [ ] Disabled controls fade with `var(--disabled-opacity)`; touch sizes use
-      `var(--hit-min)`, not a local px value.
-- [ ] Failed loads use `LoadState`, in-pane tab strips use `Tabs`, JS scrolls
-      use `scrollBehavior()`.
-- [ ] Any animation has a `prefers-reduced-motion` override. Continuous
-      animation only for live state.
+- [ ] Check custom animation with reduced motion enabled. Use continuous
+      animation for live state.
 
 ### Components ([components.md](./components.md))
 
@@ -157,17 +108,11 @@ use `rgba(0,0,0,…)`), but each one needs a reason.
       be resolved.
 - [ ] Numbers and dates use `rel()`, `formatBytes`, `formatCount` and
       `formatSeconds`. No new local formatters.
-- [ ] A Copy button uses `copyWithToast(text, what)` (or `copyText` with a
-      failure toast whose body is `COPY_FAILED_BODY`): never
-      `navigator.clipboard` directly, and never a failure that only restates
-      the cause.
 
 ### Accessibility ([accessibility.md](./accessibility.md))
 
-- [ ] Every control is a real control. No `onclick` on a `div`. No new
-      `svelte-ignore a11y_*`.
-- [ ] Focus is visible everywhere. No `outline: none` without a
-      `:focus-visible` replacement.
+- [ ] Focus is visible on every surface.
+
 - [ ] Keyboard: the whole flow works without a mouse. Tablists and menus
       support arrow keys. Esc closes the top-most layer. Focus returns to the
       trigger.
@@ -179,8 +124,6 @@ use `rgba(0,0,0,…)`), but each one needs a reason.
       state. A `role="status"` region is either always mounted or absent,
       in `{:else if}` / `{:else}` branches too. `LoadState` speaks its own
       “Couldn’t refresh …” bar.
-- [ ] One voice per message: never `use:announceShown` inside (or on) a
-      mounted `role="status"` / `aria-live` element (`announce-in-region`).
 - [ ] A count that updates (search hits, “1–50 of 300”) lives in one
       always-mounted `sr-only` region; the visible count is plain text.
 - [ ] No state word from a guessed fallback: a `$derived(… ?? true)` shown as
@@ -213,39 +156,10 @@ use `rgba(0,0,0,…)`), but each one needs a reason.
 
 ## 3. Tests and evidence
 
-**E2E helpers** (`ui/e2e/helpers.ts`):
-
-| Helper | Use it for |
-|---|---|
-| `expectFullyInViewport(page, locator, what?)` | Every new menu, popover, dropdown or typeahead. **Seed enough items to overflow the window** (see `desktop-git-add-menu.spec.ts`). |
-| `expectNoHorizontalOverflow(page)` | Every new page, at phone and tablet sizes |
-| `expectContentHasHeight(page, min?)` | The page actually renders content, not a collapsed pane |
-| `expectAccessible(page)` | axe, which fails on `critical`. Also assert no `serious` `color-contrast` for new surfaces (see [accessibility.md §8](./accessibility.md#8-testing)). |
-| `openPage(page, id)` / `PAGES` | Navigate. Add a new module to `PAGES` so `pages.spec.ts` (mobile/tablet sweep), `theme.spec.ts` (light) and `rtl.spec.ts` cover it. |
-
-**Specs.**
-
-- Desktop-only specs must be named `desktop-*.spec.ts` (the `desktop-browser`
-  project only runs those).
-- New daemon routes need a fresh binary: `OTTO_E2E_BIN=target/debug/ottod`.
-- The e2e harness always starts an isolated throwaway daemon; it never touches
-  real sessions.
-- The page-chrome spec (`desktop-page-chrome.spec.ts`)
-  asserts one header per route, a fixed header height, overflow into ⋯, and
-  auto-select. Add a new route to its `ROUTES` list.
+Use the [E2E helpers](../../../ui/e2e/helpers.ts) to check overflow and accessibility on the affected flows. Seed enough items to exceed the viewport when testing a floating menu. Include new pages in the relevant route sweeps.
 
 **Light and dark.**
 
-- Force the scheme with an init script before navigating, as `theme.spec.ts`
-  does:
-
-  ```ts
-  await page.addInitScript(() => localStorage.setItem('otto_scheme', 'light')); // or 'dark'
-  // theme: localStorage 'otto_theme' = 'native' | 'pro-dark' | 'warm'
-  ```
-
-  Remember that init scripts run again on every reload, so make any reset
-  one-shot.
 - **Attach screenshots to the PR:** the new or changed surface at 1440×900 in
   **light and dark**, plus one phone screenshot. For anything tinted or
   accent-filled, add one in **Warm dark**. Reviewers compare them against the

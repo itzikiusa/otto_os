@@ -9,6 +9,7 @@
   import { formatCount } from '../../lib/metric-format';
   import { pluralNoun } from '../../lib/plural';
   import { auth } from '../../lib/stores/auth.svelte';
+  import EmptyState from '../../lib/components/EmptyState.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import CostRow from './CostRow.svelte';
@@ -134,7 +135,7 @@
     {#each providerRows as r (r.key)}
       <CostRow label={r.label} cost={r.item.cost_usd} share={r.share} title={breakdownTitle(r.item)} sub="{formatCount(r.item.total_tokens)} tokens · {formatCount(r.item.events)} {pluralNoun(r.item.events, 'event', 'events')}" />
     {:else}
-      <p class="dim small">No usage in this window. Providers appear here as agents run.</p>
+      <EmptyState variant="panel" icon="chart" title="No provider usage in this window" body="Providers appear here as agents run." headingLevel={4} />
     {/each}
     {#if unmeasuredTerminalNote(installed)}<p class="dim small note" data-testid="usage-unmeasured-note">{unmeasuredTerminalNote(installed)}</p>{/if}
   {:else if activeWhere === 'model'}
@@ -143,7 +144,7 @@
     {#each featureRows as r (r.key)}
       <CostRow label={r.label} cost={r.item.cost_usd} share={r.share} title={breakdownTitle(r.item)} sub="{formatCount(r.item.sessions)} {pluralNoun(r.item.sessions, 'session', 'sessions')} · {formatCount(r.item.total_tokens)} tokens" />
     {:else}
-      <p class="dim small">No usage in this window. Cost splits by feature (reviews, product, channels, agents…) appear here as work runs.</p>
+      <EmptyState variant="panel" icon="chart" title="No feature usage in this window" body="Cost splits by feature appear here as work runs." headingLevel={4} />
     {/each}
     {#if admin && summary.providers.length > 0}
       <div class="note"><LazyMount lazy={CostForecastChip} what="cost forecast" quiet props={{ feature: 'agent', provider: summary.providers[0].provider, lead: `Next agent run on ${usageProviderLabel(summary.providers[0].provider)} ≈` }} /></div>
@@ -171,7 +172,7 @@
   }
   h3 {
     margin: 0;
-    font-size: var(--fs-m);
+    font-size: var(--fs-xl);
     font-weight: 600;
   }
   .switch {

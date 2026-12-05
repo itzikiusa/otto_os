@@ -15,6 +15,7 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import SettingToggle from './SettingToggle.svelte';
+  import SettingsGroup from './SettingsGroup.svelte';
   import { guardUnsaved } from '../../lib/leaveGuard';
   import { DEFAULT_MANUAL_GRACE_SECS, formatGrace, policyFromSettings } from '../../lib/idleSuspend';
   import { idleSuspend } from '../../lib/stores/idleSuspend.svelte';
@@ -297,29 +298,27 @@
     <LoadState what="daemon settings" error={loadError} empty onretry={() => void load()} />
   {:else}
     {#if dirty}<p class="unsaved">Unsaved changes — Save to apply them.</p>{/if}
-    <h2 class="section-title first">Network</h2>
-    <div class="card dm-pad dm-card">
-      <SettingToggle label="Enable network listener (binds 0.0.0.0)" checked={enabled} onchange={(v) => { enabled = v; }}>
-        Served over HTTPS with a self-signed certificate. Takes effect the next time the daemon
-        starts — restart it here, or quit and reopen Otto.
-      </SettingToggle>
-      {#if restartPending && !listenerDirty}
-        <div class="pending-note indent" data-testid="listener-restart-pending" use:announceShown={'Saved, not applied until the daemon restarts.'}>
-          <Icon name="warning" size={12} />
-          <span>
-            Saved, not applied: the daemon still serves
-            {daemonStatus.posture?.network_listener ? 'on your network' : 'loopback only'} until it restarts.
-            {#if !canRestartDaemon}Quit and reopen Otto on the Mac to apply it.{/if}
-          </span>
-          {#if canRestartDaemon}
-            <button class="btn small" onclick={() => void restartDaemonNow()}>Restart daemon now</button>
-          {/if}
-        </div>
-      {/if}
-      {#if enabled}
-        <p class="warn-note indent"><Icon name="warning" size={12} /> Anyone on your network can reach the login page. Only enable on trusted networks.</p>
-      {/if}
-      <div class="field port indent">
+    <SettingsGroup title="Network">
+      <div class="setting-with-hints">
+        <SettingToggle label="Enable network listener (binds 0.0.0.0)" checked={enabled} onchange={(v) => { enabled = v; }}>
+          Served over HTTPS with a self-signed certificate. Takes effect the next time the daemon
+          starts — restart it here, or quit and reopen Otto.
+        </SettingToggle>
+        {#if restartPending && !listenerDirty}
+          <div class="pending-note" data-testid="listener-restart-pending" use:announceShown={'Saved, not applied until the daemon restarts.'}>
+            <Icon name="warning" size={12} />
+            <span>
+              Saved, not applied: the daemon still serves
+              {daemonStatus.posture?.network_listener ? 'on your network' : 'loopback only'} until it restarts.
+              {#if !canRestartDaemon}Quit and reopen Otto on the Mac to apply it.{/if}
+            </span>
+          </div>
+        {/if}
+        {#if enabled}
+          <p class="warn-note"><Icon name="warning" size={12} /> <span>Anyone on your network can reach the login page. Only enable on trusted networks.</span></p>
+        {/if}
+      </div>
+      <div class="field port">
         <label for="dm-port">Port</label>
         <input
           id="dm-port"
@@ -335,10 +334,9 @@
         />
         {#if portError}<span class="hint port-error" id="dm-port-err" use:announceShown={{ text: portError, assertive: true }}>{portError}</span>{/if}
       </div>
-    </div>
+    </SettingsGroup>
 
-    <h2 class="section-title">Process sandbox</h2>
-    <div class="card dm-pad dm-card">
+    <SettingsGroup title="Process sandbox">
       <SettingToggle label="Confine agent sessions with the OS sandbox (macOS Seatbelt)" checked={sandboxEnabled} testid="sandbox-enabled" onchange={(v) => { sandboxEnabled = v; }}>
         When on, spawned agent CLIs — custom providers included — can only write to the
         workspace, its git dir, the CLIs' own caches and temp — never the rest of your disk.
@@ -346,7 +344,7 @@
         keep the confinement they started with. Not yet confined: connection terminals and
         background agent runs (workflow steps, scheduled tasks, swarms).
       </SettingToggle>
-      <div class="field net indent">
+      <div class="field">
         <label for="dm-sandbox-net">Network</label>
         <select
           id="dm-sandbox-net"
@@ -360,33 +358,34 @@
           <option value="loopback">Loopback only</option>
           <option value="none">No network</option>
         </select>
+        {#if sandboxEnabled && sandboxNetwork !== 'full'}
+          <p class="warn-note"><Icon name="warning" size={12} /> <span>Without full network access, agent CLIs can’t reach their model API. Use this only for offline shells.</span></p>
+        {/if}
       </div>
-      {#if sandboxEnabled && sandboxNetwork !== 'full'}
-        <p class="warn-note indent"><Icon name="warning" size={12} /> Without full network access, agent CLIs can’t reach their model API — use this only for offline shells.</p>
-      {/if}
       {#if exemptOptions.length > 0}
-        <fieldset class="exempt indent" data-testid="sandbox-exempt">
-          <legend>Run unconfined</legend>
-          <p class="hint-line">
-            Ticked providers keep full disk access even with the sandbox on. Custom providers you
-            had before the sandbox covered them start out ticked.
-          </p>
-          {#each exemptOptions as p (p)}
-            <SettingToggle
-              label={p}
-              checked={sandboxExempt.includes(p)}
-              disabled={!sandboxEnabled}
-              title={sandboxEnabled ? undefined : 'Turn on the sandbox to choose which providers it skips'}
-              testid={`sandbox-exempt-${p}`}
-              onchange={(v) => setExempt(p, v)}
-            />
-          {/each}
-        </fieldset>
+        <div>
+          <fieldset class="exempt" data-testid="sandbox-exempt">
+            <legend>Run unconfined</legend>
+            <p class="hint-line">
+              Providers switched on here keep full disk access even with the sandbox enabled.
+              Custom providers added before the sandbox covered them start with full access.
+            </p>
+            {#each exemptOptions as p (p)}
+              <SettingToggle
+                label={p}
+                checked={sandboxExempt.includes(p)}
+                disabled={!sandboxEnabled}
+                title={sandboxEnabled ? undefined : 'Turn on the sandbox to choose which providers it skips'}
+                testid={`sandbox-exempt-${p}`}
+                onchange={(v) => setExempt(p, v)}
+              />
+            {/each}
+          </fieldset>
+        </div>
       {/if}
-    </div>
+    </SettingsGroup>
 
-    <h2 class="section-title">Sessions</h2>
-    <div class="card dm-pad dm-card">
+    <SettingsGroup title="Sessions">
       <SettingToggle
         label="Keep sessions running when the daemon restarts"
         checked={persistEnabled}
@@ -400,27 +399,26 @@
         from now on. Background sessions (workflows, reviews, channels) always restart with the
         daemon.
       </SettingToggle>
-      <div class="field grace">
+      <div class="field">
         <label for="dm-manual-grace">Suspend idle sessions you started after</label>
         <select
           id="dm-manual-grace"
           class="input"
           bind:value={manualGrace}
+          aria-describedby="dm-manual-grace-hint"
           data-testid="manual-idle-grace"
         >
           {#each graceOptions as secs (secs)}
             <option value={secs}>{graceLabel(secs)}</option>
           {/each}
         </select>
+        <p class="hint-line" id="dm-manual-grace-hint">
+          Counted from the last output, and only while nobody is watching, no turn is open and
+          nothing is running in the session. A suspended agent resumes its conversation when you
+          reopen it; shells are never suspended.
+        </p>
       </div>
-      <p class="hint-line">
-        Counted from the last output, and only while nobody is watching, no turn is open and
-        nothing is running in the session. A suspended agent resumes its conversation when you
-        reopen it; shells are never suspended.
-      </p>
-      <!-- One .field + .hint-line per setting: further session/resource rows
-           slot in below in the same shape. -->
-      <div class="field archive">
+      <div class="field">
         <label for="dm-archive-days">Archive sessions that have been idle for (days)</label>
         <input
           id="dm-archive-days"
@@ -434,35 +432,35 @@
           data-testid="session-auto-archive-days"
         />
         {#if archiveError}<span class="hint port-error" id="dm-archive-err" use:announceShown={archiveError}>{archiveError}</span>{/if}
+        <p class="hint-line" id="dm-archive-hint">
+          0 = never. Checked hourly; agent sessions with a live terminal, an open viewer or “keep
+          alive” are skipped. Archived sessions keep their history and stay resumable — unarchive one
+          from the sidebar’s Archived section. Nothing is deleted.
+        </p>
       </div>
-      <p class="hint-line" id="dm-archive-hint">
-        0 = never. Checked hourly; agent sessions with a live terminal, an open viewer or “keep
-        alive” are skipped. Archived sessions keep their history and stay resumable — unarchive one
-        from the sidebar’s Archived section. Nothing is deleted.
-      </p>
-    </div>
+    </SettingsGroup>
 
-    <h2 class="section-title">Machine resources</h2>
     <MachineResources bind:form={machine} errors={machineErrors} />
 
-    <h2 class="section-title">Logs</h2>
-    <div class="card dm-pad dm-card logs">
+    <SettingsGroup title="Logs">
       <div class="log-line">
         <span class="dim">Folder</span>
         <span class="mono path" dir="ltr" title={LOG_DIR}>{LOG_DIR}</span>
       </div>
-      <div class="log-line">
-        <span class="dim">Files</span>
-        <span class="mono path" dir="ltr">ottod.log.YYYY-MM-DD</span>
+      <div>
+        <div class="log-line">
+          <span class="dim">Files</span>
+          <span class="mono path" dir="ltr">ottod.log.YYYY-MM-DD</span>
+        </div>
+        <p class="hint-line">A new file each day, named by its date; older files are kept.</p>
       </div>
-      <p class="hint-line">A new file each day, named by its date; older files are kept.</p>
       <div class="log-actions">
         <button class="btn small" onclick={() => router.go('settings/logs')}>Open log viewer</button>
         <button class="btn small" onclick={() => void copyWithToast(LOG_DIR, 'the log folder path')}>
           <Icon name="copy" size={12} /> Copy folder path
         </button>
       </div>
-    </div>
+    </SettingsGroup>
   {/if}
   </PageBody>
 </div>
@@ -475,41 +473,24 @@
     height: 100%;
     min-height: 0;
   }
-  .section-title.first {
-    margin-top: 0;
-  }
   .unsaved {
     margin: 0 0 12px;
     font-size: var(--fs-s);
     color: var(--warning);
   }
-  .dm-pad {
+  .setting-with-hints {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    padding: 8px 16px 14px;
-    max-width: var(--settings-col);
+    gap: 6px;
   }
-  /* Sub-controls line up with the toggle's label text (15px box + 10px gap). */
-  .indent {
-    margin-inline-start: 24px;
-  }
-  /* margin-block only: a `margin: 0` here out-ranked `.indent` and pulled
-     Port / Network back under the checkbox instead of under its label. */
-  .dm-card .field {
+  .field {
     margin-block: 0;
   }
-  .field.port {
-    max-width: 160px;
+  .field > :is(input, select) {
+    max-inline-size: 320px;
   }
-  .field.net {
-    max-width: 320px;
-  }
-  .field.grace {
-    max-width: 320px;
-  }
-  .field.archive {
-    max-width: 320px;
+  .port > input {
+    max-inline-size: 160px;
   }
   .pending-note {
     display: flex;
@@ -533,11 +514,10 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
-    margin-block: 4px 0;
-    margin-inline-end: 0;
+    margin: 0;
     padding: 0;
     border: 0;
-    min-width: 0;
+    min-inline-size: 0;
   }
   .exempt legend {
     padding: 0;
@@ -547,11 +527,14 @@
   }
   .warn-note {
     display: flex;
-    align-items: center;
+    align-items: baseline;
     gap: 6px;
     font-size: var(--fs-s);
     color: var(--warning);
     margin: 0;
+  }
+  .warn-note :global(svg) {
+    flex-shrink: 0;
   }
   .hint-line {
     font-size: var(--fs-xs);

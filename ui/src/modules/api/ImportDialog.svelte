@@ -4,8 +4,8 @@
   // whole Postman account (every collection + environment via the Postman API).
   import Icon from '../../lib/components/Icon.svelte';
   import { announceShown } from '../../lib/announce.svelte';
-  import { onTabKey } from '../../lib/tabKeys';
   import Modal from '../../lib/components/Modal.svelte';
+  import Tabs from '../../lib/components/Tabs.svelte';
   import { apiClient, type PostmanSyncSummary } from '../../lib/stores/apiClient.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { plural } from '../../lib/plural';
@@ -18,6 +18,7 @@
     onimported?: () => void;
   }
   let { initial = 'curl', onclose, onimported }: Props = $props();
+  const idBase = $props.id();
 
   // svelte-ignore state_referenced_locally
   let mode = $state<Mode>(initial);
@@ -79,14 +80,8 @@
 </script>
 
 <Modal title="Import" width={520} {onclose}>
-  <div class="imp">
-    <div class="segmented" role="tablist" aria-label="Import from">
-      {#each MODES as m (m.id)}
-        <button role="tab" aria-selected={mode === m.id} class:active={mode === m.id} tabindex={mode === m.id ? 0 : -1}
-          onclick={() => (mode = m.id)} onkeydown={onTabKey}>{m.label}</button>
-      {/each}
-    </div>
-
+  <Tabs size="s" label="Import from" tabs={MODES} value={mode} onchange={(id) => (mode = id)} {idBase} />
+  <div class="imp" role="tabpanel" id="{idBase}-panel-{mode}" aria-labelledby="{idBase}-tab-{mode}">
     {#if mode === 'curl'}
       <p class="lead">Paste a <code>curl</code> command, for example from your browser’s dev tools (“Copy as cURL”). It opens as a new, unsaved request.</p>
       <textarea dir="ltr" class="input mono curl" rows="6" bind:value={curl} spellcheck="false" aria-label="curl command"
@@ -143,9 +138,7 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
-  }
-  .segmented {
-    align-self: flex-start;
+    padding-block-start: 10px;
   }
   .lead {
     margin: 0;

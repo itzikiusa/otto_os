@@ -18,6 +18,7 @@
   import { toasts } from '../../lib/toast.svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import EmptyState from '../../lib/components/EmptyState.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import Icon from '../../lib/components/Icon.svelte';
   import ConflictHunk from './ConflictHunk.svelte';
@@ -374,7 +375,7 @@
       </span>
     {/if}
     <button
-      class="btn small primary"
+      class="btn small primary pane-resolve"
       disabled={!canMark || saving}
       onclick={markResolved}
       title={canMark
@@ -428,16 +429,15 @@
           {/if}
         {/each}
         {#if conflictCount === 0}
-          <div class="dim" style="padding: 16px; font-size: var(--fs-s)">
-            {#if !file.ours_present || !file.theirs_present}
-              Deleted on {file.ours_present ? theirsLabel : oursLabel}, changed on {file.ours_present ? oursLabel : theirsLabel}
-              — take the changed version or delete the file above.
-            {:else if file.worktree_present}
-              No conflict markers in this file. Mark it resolved to continue.
-            {:else}
-              This file is deleted in the working tree — take a side or delete it above.
-            {/if}
-          </div>
+          {#if !file.ours_present || !file.theirs_present}
+            <EmptyState variant="panel" icon="file"
+              title="Deleted on {file.ours_present ? theirsLabel : oursLabel}"
+              body="Take the version from {file.ours_present ? oursLabel : theirsLabel} or delete the file above." />
+          {:else if file.worktree_present}
+            <EmptyState variant="panel" icon="file" title="No conflict markers" body="Mark this file resolved to continue." />
+          {:else}
+            <EmptyState variant="panel" icon="file" title="Deleted in the working tree" body="Take a side or delete the file above." />
+          {/if}
         {/if}
       {/if}
     {/if}
@@ -722,9 +722,7 @@
   }
   /* ── Touch: real targets. ── */
   @media (pointer: coarse) {
-    .pane-head .btn {
-      min-height: 40px;
-    }
+    .pane-resolve { min-block-size: var(--hit-min); }
     .context {
       font-size: var(--fs-s);
     }

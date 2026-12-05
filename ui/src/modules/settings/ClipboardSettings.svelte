@@ -71,11 +71,7 @@
 <div class="settings-section">
   <PageHeader title={sectionLabel('clipboard')} subtitle="Paste anything you copied again" />
   <PageBody width="readable">
-  <SectionIntro>
-    Otto can keep what you copy (text, links, file paths and images) on this Mac only, and bring it back with a
-    shortcut. Copies marked as passwords are never kept, and the history is never shared with agents, the daemon
-    or your phone.
-  </SectionIntro>
+  <SectionIntro>Clipboard history stays on this Mac and excludes copies marked as passwords.</SectionIntro>
 
   {#if !isTauri}
     <div class="card clip-card"><span class="row-desc">Clipboard history is available in the Otto desktop app.</span></div>

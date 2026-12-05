@@ -15,7 +15,7 @@
       {#if preview.warnings.length}<ul class="warnings">{#each preview.warnings as warning}<li>{warning}</li>{/each}</ul>{/if}
       {#if !preview.can_restore}<p class="error">This archive cannot be restored with the selected policy. Review the issues above.</p>{/if}
       <label class="reviewed"><input type="checkbox" bind:checked={reviewed} disabled={busy || !preview.can_restore} /> I reviewed the contents, conflicts, and reconnect requirements.</label>
-      <button class="btn primary" disabled={busy || !preview.can_restore || !reviewed} onclick={onrestore}>{busy ? 'Restoring…' : 'Restore new items'}</button>
+      <button class="btn" disabled={busy || !preview.can_restore || !reviewed} onclick={onrestore}>{busy ? 'Restoring…' : 'Restore new items'}</button>
     </div>
 
 <style>

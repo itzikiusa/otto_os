@@ -37,7 +37,7 @@ test('embedded and background sources are helpers (one notion with the session b
   assert.equal(threadOrigin(row({ source: 'channel' })), 'helper');
 });
 
-test('flow roots and open linked workers stay in main; closed and unlinked workers group under Flow workers', () => {
+test('flow roots and workers stay in main, including archived and unlinked workers', () => {
   const newRoot = row({ surface: 'threads', flow_root: true, run_id: 'run1' });
   const legacyRoot = row({ source: 'thread_flow', run_id: 'run2', root_session_id: null });
   const selfRoot = { id: 'root-self', title: 'x', last_active_at: '2026-11-12T10:00:00Z', archived: false, meta: { source: 'thread_flow', root_session_id: 'root-self' } };
@@ -48,11 +48,10 @@ test('flow roots and open linked workers stay in main; closed and unlinked worke
   assert.equal(threadOrigin(legacyRoot), 'main');
   assert.equal(threadOrigin(selfRoot), 'main');
   assert.equal(threadOrigin(linkedWorker), 'main');
-  assert.equal(threadOrigin(unlinkedWorker), 'helper');
-  assert.equal(threadOrigin(closedWorker), 'helper');
+  assert.equal(threadOrigin(unlinkedWorker), 'main');
+  assert.equal(threadOrigin(closedWorker), 'main');
   const groups = originGroups([newRoot, legacyRoot, linkedWorker, closedWorker, unlinkedWorker]);
-  assert.deepEqual(Array.from(groups, (g: { label: string }) => g.label), ['Flow workers']);
-  assert.deepEqual(Array.from(groups[0].items, (s: { id: string }) => s.id), [unlinkedWorker.id, closedWorker.id]);
+  assert.equal(groups.length, 0);
 });
 
 test('groups: Agent runs first, newest first; helpers by label; main threads left out', () => {

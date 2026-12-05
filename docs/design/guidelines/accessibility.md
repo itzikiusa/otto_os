@@ -36,13 +36,6 @@ in audits.
 
 ## 2. Focus
 
-- There is a global `:focus-visible` ring in `app.css`: 2 px, opaque `--accent-text`,
-  1 px offset. Inputs use a contrast-checked `--accent-text` border plus a
-  soft 3 px accent halo instead.
-- **Never remove an outline without a replacement.**
-  `outline: none` / `outline: 0` is allowed only if the same rule set also
-  styles `:focus-visible`: a ring, a border or a background. The audit found 25
-  files that remove it with no replacement; don't add more.
 - Focus must be **visible on every surface**, including translucent chrome and
   selected rows. Check that the ring shows over `--accent-soft`.
 - Focus order follows the visual order. Don't use a positive `tabindex`.
@@ -60,9 +53,6 @@ in audits.
   `<input>`, `<select>`, `<textarea>`. `onclick` on a `div`, `span`, `li`, `tr`
   or `td` is a bug; the audit found 98. If a whole row is clickable, put a
   `<button>` in it or make the row a button.
-- **Don't add `svelte-ignore a11y_*`** to make a warning go away. There are 172
-  suppressions already, and the number should only go down. Fix the markup
-  instead.
 - **Composite widgets need their keys:**
 
   | Widget | Keys |
@@ -93,21 +83,12 @@ in audits.
 - **Icon-only buttons need both `aria-label` and `title`, with the same text.**
   `PageHeader` also reads them to label the rows of its overflow menu.
 
-  ```svelte
-  <button class="icon-btn" onclick={remove} aria-label="Delete pack" title="Delete pack">
-    <Icon name="trash" size={14} />
-  </button>
-  ```
 - **Shortcuts are not part of the label.** Put a button's chord in
   `aria-keyshortcuts` (`aria-keyshortcuts="Meta+Shift+C"`), the ⌘K
   command's `shortcut`, a menu row's `hint` and the `KEYMAP` table — never
   appended to `title` ("Collapse panel (⌘J)" breaks the label = tooltip rule).
-- `Icon` renders `aria-hidden="true"`. The meaning must come from the control's
-  label or visible text, never from the SVG.
-- **Form fields have labels**: `<label for>`, a wrapping `<label>`, or
-  `aria-label`. A placeholder is not a label. `ui-guards`' `unlabeled-control`
-  rule fails any `<input>` / `<select>` / `<textarea>` without one (hidden
-  file pickers are exempt).
+- Give controls and fields an accessible name that identifies their function. A field placeholder should be an example.
+
 - **Toggles** expose their state:
   - `aria-pressed` on toggle buttons and value-segmented controls
   - `aria-selected` on tabs
@@ -115,7 +96,6 @@ in audits.
     headers do this)
   - `role="switch"` plus `aria-checked` for switches
 - **Live regions:**
-  - `Toasts` is `aria-live="polite"`.
   - Announce status text with `announce(text)` from `lib/announce.svelte.ts`
     (`{ assertive: true }` for an error that needs attention now), called at the
     state edge: where the save resolves, the copy lands or the load fails. The
@@ -128,12 +108,8 @@ in audits.
     always-mounted `sr-only` region; the visible count stays plain text.
     And one voice per message: no `use:announceShown` inside a mounted
     region (the `announce-in-region` guard).
-  - Two helpers for the common shapes, both in `lib/announce.svelte.ts`:
-    `announceEdge()` returns a tracker to call from an `$effect` with the
-    current message (it speaks only a new message; `null` re-arms it), and
-    `use:announceShown={text | { text, assertive }}` speaks a line when it is
-    inserted and again when its text changes, so the line itself carries no
-    role. `LoadState` speaks its stale “Couldn’t refresh {what}” bar this way.
+  - Use the shared announcement helpers for status derived in an effect or inserted with a row.
+
   - An inline field or form error inserted as `role="alert"` is the one
     inserted region that may stay: WebKit fires the alert event when an
     `alert` element is added, and specs find errors by that role. Keep it to
@@ -150,12 +126,8 @@ in audits.
 
 ## 5. Motion and transparency
 
-- Respect `prefers-reduced-motion: reduce`. Pulses, shimmers and sheet
-  animations stop or become instant. `app.css` has a global override that
-  collapses every animation and transition, so a plain animation is covered.
-  Add your own `@media` block only when the state needs a different treatment
-  (a busy spinner becomes a static dotted ring; the shared `.spinner` already
-  does this), see [foundations.md §8](./foundations.md#8-motion).
+- Review custom motion under reduced motion. Replace animation with a static indication when it is needed to understand state.
+
 - Respect `prefers-reduced-transparency` on translucent chrome where the engine
   supports it. The opaque fallback must look right on its own
   ([foundations.md §7](./foundations.md#7-translucency-vibrancy-and-the-ambient-backdrop)).
@@ -163,16 +135,7 @@ in audits.
 
 ## 6. Right-to-left
 
-Otto supports RTL. `ui.direction` sets `<html dir>`, and `ui/e2e/rtl.spec.ts`
-covers it. The layout mirrors itself **if you use logical properties**:
-
-| Instead of | Use |
-|---|---|
-| `margin-left` / `padding-right` | `margin-inline-start` / `padding-inline-end` |
-| `left: 0` / `right: 0` | `inset-inline-start: 0` / `inset-inline-end: 0` |
-| `border-left` | `border-inline-start` |
-| `text-align: left` | `text-align: start` |
-| `float: left` | `float: inline-start` |
+Use logical CSS properties so the same layout mirrors in right-to-left mode.
 
 - **Asymmetric shapes** need an explicit RTL override. For example, the active
   nav bar's radius:
@@ -192,10 +155,7 @@ covers it. The layout mirrors itself **if you use logical properties**:
   `<input>` that holds human language gets `dir="auto"`, so a Hebrew message
   lays out right-to-left and an English one left-to-right whatever the UI
   direction. One that holds code, a path, a URL, a command or a key gets
-  `dir="ltr"`. `ui-guards`' `bidi-dir` rule enforces it;
-  `node scripts/codemods/bidi-dir.mjs` adds the attribute to new fields.
-- About 247 physical `left`/`right` declarations remain in the tree. Convert
-  them in any file you touch.
+  `dir="ltr`.
 
 ## 7. Zoom and text size
 
@@ -210,11 +170,4 @@ covers it. The layout mirrors itself **if you use logical properties**:
 
 ## 8. Testing
 
-| Tool | What it catches | Notes |
-|---|---|---|
-| `npm run check` | Unknown icon names (`IconName`), type errors, undefined CSS variables, native dialogs | Runs in CI. It does **not** check contrast or ARIA. |
-| `expectAccessible(page)` (`ui/e2e/helpers.ts`) | axe `wcag2a`/`wcag2aa`/`wcag21a`/`wcag21aa` | **Fails only on `critical`.** It returns every violation, so assert on `serious` `color-contrast` yourself for new surfaces: `expect(v.filter(x => x.id === 'color-contrast')).toEqual([])` |
-| `ui/e2e/theme.spec.ts` | Light-mode overflow plus axe on every page | Forces light with `localStorage.setItem('otto_scheme', 'light')` in an init script |
-| `ui/e2e/rtl.spec.ts` | RTL layout | Add your page's key flows |
-| `contrastOf()` (`desktop-dialogs-tokens.spec.ts`) | Real composited contrast of one element | Use it for tinted or translucent surfaces |
-| Manual | Keyboard-only pass, VoiceOver spot check (⌘F5), reduced-motion toggle, both schemes, one custom accent | Do this before asking for review |
+Run the [review checklist](./review-checklist.md#3-tests-and-evidence), including keyboard and VoiceOver checks. Use a composited contrast assertion for new tinted or translucent surfaces.

@@ -78,7 +78,7 @@ async function arm(page: Page, thread: Locator, to: string): Promise<void> {
   await expect(picker.getByTestId('model-picker-switch-hint')).toBeVisible();
   // Browsing the rail arms nothing.
   await expect(thread.getByTestId('runtime-switch-notice')).toHaveCount(0);
-  await picker.getByRole('button', { name: 'Default model' }).click();
+  await picker.getByRole('option', { name: 'Default model', exact: true }).click();
   await expect(picker).toHaveCount(0); // a pick that arms the switch closes the picker
 }
 

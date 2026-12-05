@@ -1,15 +1,6 @@
 <script lang="ts">
-  // One on/off row for every Settings page: the checkbox on the leading side,
-  // then a title and an optional one-line hint — the `.checkbox-row`
-  // convention from docs/design/guidelines (layout.md → Settings form). Pages
-  // used to mix hand-rolled switches (with an invisible keyboard focus), bare
-  // trailing checkboxes and "☑ On" labels; this keeps them one control.
-  //
-  // It applies immediately: `onchange` gets the new value. When the handler
-  // returns a promise the box re-syncs to `checked` afterwards, so a failed
-  // save the parent reverted (or never applied) can't leave it showing a
-  // state that isn't in effect.
   import type { Snippet } from 'svelte';
+  import Switch from '../../lib/components/Switch.svelte';
 
   interface Props {
     label: string;
@@ -21,91 +12,70 @@
     title?: string;
     onchange: (checked: boolean) => void | Promise<void>;
     testid?: string;
+    id?: string;
+    accessibleLabel?: string;
     children?: Snippet;
+    actions?: Snippet;
   }
-  let { label, hint, checked, disabled = false, title, onchange, testid, children }: Props = $props();
-  // The hint is a DESCRIPTION, not part of the name: inside the wrapping
-  // <label> it would otherwise read as one long accessible name.
+  let { label, hint, checked, disabled = false, title, onchange, testid, id, accessibleLabel, children, actions }: Props = $props();
   const uid = $props.id();
-  const hasHint = $derived(!!children || !!hint);
+  const controlId = $derived(id ?? `${uid}-switch`);
+  const hintId = `${uid}-hint`;
 
-  async function change(e: Event & { currentTarget: HTMLInputElement }): Promise<void> {
-    const el = e.currentTarget;
-    const r = onchange(el.checked);
-    if (r instanceof Promise) {
-      await r;
-      el.checked = checked;
-    }
+  // Switch owns the button. Keep Settings labels, descriptions and test hooks
+  // attached to the control itself.
+  function describeSwitch(host: HTMLElement): void {
+    const button = host.querySelector('button');
+    if (!button) return;
+    $effect(() => {
+      button.id = controlId;
+      if (children || hint) button.setAttribute('aria-describedby', hintId);
+      else button.removeAttribute('aria-describedby');
+      if (testid) button.dataset.testid = testid;
+      else delete button.dataset.testid;
+    });
   }
 </script>
 
-<label class="st" class:disabled {title}>
-  <input
-    type="checkbox"
-    {checked}
-    {disabled}
-    onchange={change}
-    data-testid={testid}
-    aria-labelledby="{uid}-label"
-    aria-describedby={hasHint ? `${uid}-hint` : undefined}
-  />
-  <span class="st-text">
-    <span class="st-label" id="{uid}-label">{label}</span>
+<div class="st" class:disabled {title}>
+  <div class="st-text">
+    <label class="st-label" for={controlId}>{label}</label>
     {#if children}
-      <span class="st-hint" id="{uid}-hint">{@render children()}</span>
+      <span class="st-hint" id={hintId}>{@render children()}</span>
     {:else if hint}
-      <span class="st-hint" id="{uid}-hint">{hint}</span>
+      <span class="st-hint" id={hintId}>{hint}</span>
     {/if}
+  </div>
+  {@render actions?.()}
+  <span class="st-switch" {@attach describeSwitch}>
+    <Switch {checked} {disabled} {title} label={accessibleLabel ?? label} {onchange} />
   </span>
-</label>
+</div>
 
 <style>
   .st {
     display: flex;
-    align-items: flex-start;
-    gap: 10px;
-    padding: 8px 0;
-    cursor: pointer;
-    user-select: none;
-  }
-  /* Hairlines between stacked rows are the caller's (scoped as
-     `.list > :global(.st + .st)`, see InsightsSettings) — sibling instances
-     are separate component scopes, and a global `.st + .st` would leak into
-     other modules that use a `.st` class. */
-  /* Phone: the whole row is the toggle, at least a finger tall. */
-  @media (pointer: coarse) {
-    .st {
-      min-block-size: 44px;
-    }
-    .st input {
-      width: 20px;
-      height: 20px;
-    }
-  }
-  .st.disabled {
-    cursor: default;
-  }
-  .st input {
-    flex-shrink: 0;
-    width: 15px;
-    height: 15px;
-    margin: 1px 0 0;
-    accent-color: var(--accent);
-    cursor: inherit;
+    align-items: center;
+    gap: 12px;
+    padding-block: 8px;
   }
   .st-text {
+    flex: 1;
     display: flex;
     flex-direction: column;
     gap: 2px;
-    min-width: 0;
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
   }
   .st-label {
     font-size: var(--fs-m);
     color: var(--text);
     line-height: 1.35;
+    cursor: pointer;
   }
   .st.disabled .st-label {
     color: var(--text-dim);
+    cursor: default;
   }
   .st-hint {
     font-size: var(--fs-s);
@@ -115,5 +85,26 @@
   .st-hint :global(code) {
     font-family: var(--font-mono);
     font-size: var(--fs-xs);
+  }
+  .st-switch {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+  }
+  @media (pointer: coarse) {
+    .st {
+      min-block-size: var(--hit-min);
+    }
+    .st-switch {
+      min-inline-size: var(--hit-min);
+      min-block-size: var(--hit-min);
+    }
+    .st-switch :global(button::before) {
+      content: '';
+      position: absolute;
+      inset-block: calc((17px - var(--hit-min)) / 2);
+      inset-inline: calc((30px - var(--hit-min)) / 2);
+    }
   }
 </style>

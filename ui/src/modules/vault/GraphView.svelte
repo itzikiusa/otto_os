@@ -19,7 +19,7 @@
   import type { VaultGraphPayload, VaultSwitchHit } from '../../lib/api/types';
   import { vault } from './vault.svelte';
   import Icon from '../../lib/components/Icon.svelte';
-  import Badge from '../../lib/components/Badge.svelte';
+  import GraphOverlay from './GraphOverlay.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
@@ -34,7 +34,8 @@
   import { buildCsrAdjacency, buildGroupColors, EMPTY_GRAPH_PAYLOAD, payloadSig, truncationNote, type TruncationNote } from './graphTruncation';
   import GraphAccessList, { type GraphListItem } from './GraphAccessList.svelte';
 
-  let { local = false, onNewNote }: { local?: boolean; onNewNote?: () => void } = $props();
+  let { onNewNote }: { onNewNote?: () => void } = $props();
+  const local = $derived(vault.graphLocal && !!vault.notePath);
 
   // ── Budgets / constants ─────────────────────────────────────────────────
   const EDGE_DRAW_BUDGET = 150_000; // past this: stride-sample edges + fade
@@ -119,6 +120,7 @@
   // Reserved scaffolding (index.md / log.md) is navigation, not knowledge —
   // off by default so the graph shows real notes; the toggle brings them back.
   let showReserved = $state(false);
+  const reservedAnchor = $derived(local && vault.note?.meta.reserved === true);
   let depth = $state(2); // local mode only
 
   // ── Focus filters (client-side — every toggle re-projects, never refetches).
@@ -592,7 +594,7 @@
     const v = vault.current, curGen = gen, curRetry = retryTick, wsId = vault.wsId;
     const path = local ? vault.notePath : null;
     const q: VaultGraphQuery = local
-      ? { tags: showTags, orphans: showOrphans, ghosts: showGhosts, reserved: showReserved, mode: 'local', path: path ?? undefined, depth }
+      ? { tags: showTags, orphans: showOrphans, ghosts: showGhosts, reserved: showReserved || reservedAnchor, mode: 'local', path: path ?? undefined, depth }
       : { tags: showTags, orphans: showOrphans, ghosts: showGhosts, reserved: showReserved, mode: 'full' };
     if (!v || !wsId || (local && !path)) {
       reqSeq++; lastPayloadSig = ''; lastVaultKey = ''; lastQueryKey = ''; fetched = null;
@@ -1364,9 +1366,7 @@
     </div>
   {:else if !loading && nodeCount === 0}
     <div class="empty empty-error">
-      {#if local && !vault.notePath}
-        <EmptyState icon="share" title="No active note" body="Open a note to see its local neighborhood graph." />
-      {:else if hasFocus && rawNodeCount > 0}
+      {#if hasFocus && rawNodeCount > 0}
         <EmptyState icon="filter" title="Nothing matches this focus" body={`${rawNodeCount.toLocaleString()} nodes are filtered out.`} actionLabel="Reset focus" onaction={resetFocus} />
       {:else}
         <EmptyState icon="note" title="Nothing to graph yet" body="This vault has no notes to link together yet." actionLabel={onNewNote ? 'New note' : undefined} actionIcon={onNewNote ? 'plus' : undefined} onaction={onNewNote} />
@@ -1374,41 +1374,9 @@
     </div>
   {/if}
 
-  <!-- Status strip: counts, truncation warning, sim state, stop/resume. -->
-  <div class="statusbar">
-    <span class="counts">
-      {#if hasFocus}
-        {nodeCount.toLocaleString()} / {rawNodeCount.toLocaleString()} nodes ·
-        {edgeCount.toLocaleString()} / {rawEdgeCount.toLocaleString()} links
-      {:else}
-        {nodeCount.toLocaleString()} nodes · {edgeCount.toLocaleString()} links
-      {/if}
-    </span>
-    {#if truncated}<Badge tone="warn" label={truncated.label} title={truncated.title} />{/if}
-    {#if loading}
-      <Badge label="Loading graph…" />
-    {:else if alphaLive > 0.02 && !stopped}
-      <Badge tone="accent" label="Simulating…" />
-    {/if}
-    {#if nodeCount > 0}
-      <button class="mini" onclick={toggleSim}>{stopped ? 'Resume' : 'Stop'} layout</button>
-    {/if}
-  </div>
-
-  {#if nodeCount > 0}
-    <div class="zoom-hud" role="group" aria-label="Graph zoom controls">
-      <button type="button" class="mini" aria-label="Zoom out" title="Zoom out (-)" onclick={() => zoomBy(0.8)}><Icon name="minus" size={12} /></button>
-      <button type="button" class="mini zoom-pct" title="Reset zoom to 100% (0)" onclick={resetZoom100}>{zoomPct}%</button>
-      <button type="button" class="mini" aria-label="Zoom in" title="Zoom in (+)" onclick={() => zoomBy(1.25)}><Icon name="plus" size={12} /></button>
-      <button type="button" class="mini" title="Fit graph to view (F)" onclick={fit}>Fit</button>
-    </div>
-  {/if}
-
-  {#if !panel.open}
-    <button class="mini panel-open" onclick={() => panel.set(true)} aria-label="Graph controls" title="Graph controls: filter, focus, forces, display (⌥⌘B)" data-testid="vault-graph-controls">
-      <Icon name="filter" size={12} /> Controls
-    </button>
-  {/if}
+  <GraphOverlay {local} {nodeCount} {edgeCount} {rawNodeCount} {rawEdgeCount} {hasFocus} {truncated} {loading}
+    simulating={alphaLive > 0.02 && !stopped} {stopped} {zoomPct} controlsOpen={panel.open}
+    {toggleSim} {zoomBy} {resetZoom100} {fit} openControls={() => panel.set(true)} />
 
   <!-- Hover tooltip (title). -->
   {#if hoverIdx >= 0 && !draggingNode && hoverTip.title}
@@ -1475,7 +1443,7 @@
             </button>
           {/each}
         </div>
-        <label class="row">
+        <label class="gv-row">
           <span>Hops</span>
           <input type="range" min="0" max="3" step="1" bind:value={hops} />
           <span class="val">{hops}</span>
@@ -1576,7 +1544,7 @@
       {/if}
 
       <div class="sec">View</div>
-      <label class="row">
+      <label class="gv-row">
         <span>Roll up</span>
         <select
           value={rollup}
@@ -1600,7 +1568,7 @@
           </div>
         {/if}
       {/if}
-      <label class="row">
+      <label class="gv-row">
         <span>Color by</span>
         <select
           value={colorBy}
@@ -1615,9 +1583,10 @@
       <label class="chk"><input type="checkbox" bind:checked={showTags} /> Tag nodes</label>
       <label class="chk"><input type="checkbox" bind:checked={showOrphans} /> Orphans</label>
       <label class="chk"><input type="checkbox" bind:checked={showGhosts} /> Unresolved</label>
-      <label class="chk"><input type="checkbox" bind:checked={showReserved} /> Reserved files</label>
+      <label class="chk" title={reservedAnchor ? 'The current note is a reserved file' : undefined}><input type="checkbox"
+        checked={showReserved || reservedAnchor} disabled={reservedAnchor} onchange={(e) => (showReserved = e.currentTarget.checked)} /> Reserved files</label>
       {#if local}
-        <label class="row">
+        <label class="gv-row">
           <span>Depth</span>
           <input type="range" min="1" max="3" step="1" bind:value={depth} />
           <span class="val">{depth}</span>
@@ -1625,39 +1594,39 @@
       {/if}
 
       <div class="sec">Forces <button type="button" class="link" onclick={resetForces}>reset</button></div>
-      <label class="row">
+      <label class="gv-row">
         <span>Center</span>
         <input type="range" min="0" max="1" step="0.01" bind:value={fCenter} />
         <span class="val">{fCenter.toFixed(2)}</span>
       </label>
-      <label class="row">
+      <label class="gv-row">
         <span>Repel</span>
         <input type="range" min="0" max="2" step="0.05" bind:value={fRepel} />
         <span class="val">{fRepel.toFixed(2)}</span>
       </label>
-      <label class="row">
+      <label class="gv-row">
         <span>Link</span>
         <input type="range" min="0" max="2" step="0.05" bind:value={fLink} />
         <span class="val">{fLink.toFixed(2)}</span>
       </label>
-      <label class="row">
+      <label class="gv-row">
         <span>Distance</span>
         <input type="range" min="10" max="300" step="5" bind:value={fDist} />
         <span class="val">{fDist}</span>
       </label>
 
       <div class="sec">Display <button type="button" class="link" onclick={resetDisplay}>reset</button></div>
-      <label class="row">
+      <label class="gv-row">
         <span>Node size</span>
         <input type="range" min="0.3" max="3" step="0.1" bind:value={nodeScale} />
         <span class="val">{nodeScale.toFixed(1)}</span>
       </label>
-      <label class="row">
+      <label class="gv-row">
         <span>Link width</span>
         <input type="range" min="0.2" max="3" step="0.1" bind:value={linkWidth} />
         <span class="val">{linkWidth.toFixed(1)}</span>
       </label>
-      <label class="row">
+      <label class="gv-row">
         <span>Text fade</span>
         <input type="range" min="0.2" max="4" step="0.1" bind:value={labelZoom} />
         <span class="val">{labelZoom.toFixed(1)}</span>
@@ -1668,25 +1637,12 @@
 
 <style>
   .graph-row { display: flex; width: 100%; height: 100%; min-width: 0; min-height: 0; }
-  .panel-open { position: absolute; top: 8px; inset-inline-end: 8px; z-index: 3; display: inline-flex; align-items: center; gap: 4px; }
   .graph-root { position: relative; flex: 1; min-width: 0; height: 100%; overflow: hidden; background: var(--bg); }
   canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: pointer; }
   canvas.grabbable { cursor: grab; }
   .empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--text-dim); font-size: var(--fs-m); pointer-events: none; padding: 20px; text-align: center; }
   .empty-error { pointer-events: auto; }
-  .statusbar {
-    position: absolute; inset-inline-start: 10px; bottom: 10px; display: flex; align-items: center; gap: 8px;
-    flex-wrap: wrap; max-width: calc(100% - 220px); font-size: var(--fs-xs); color: var(--text-dim);
-    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-m); box-shadow: var(--shadow-card); padding: 4px 8px;
-  }
-  .zoom-hud {
-    position: absolute; inset-inline-end: 10px; bottom: 10px; display: inline-flex; align-items: center; gap: 4px;
-    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-m); box-shadow: var(--shadow-card); padding: 4px; z-index: 3;
-  }
-  .zoom-pct { min-width: 44px; font-variant-numeric: tabular-nums; }
   .match-bar { display: flex; align-items: center; gap: 8px; font-size: var(--fs-xs); color: var(--text-dim); padding-block: 2px; }
-  .mini { font-size: var(--fs-xs); padding: 2px 6px; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
-  .mini:hover { border-color: var(--accent); }
   .graph-error-bar { position: absolute; top: 8px; inset-inline-start: 10px; max-width: calc(100% - 20px); z-index: 3; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-m); box-shadow: var(--shadow-card); }
   .panel-body { padding-block: 10px 12px; padding-inline: 16px; font-size: var(--fs-xs); display: flex; flex-direction: column; gap: 4px; flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
   .panel-body > * { flex-shrink: 0; }
@@ -1708,10 +1664,10 @@
   .hits button:hover { background: var(--accent-soft-strong); }
   .chk { display: flex; align-items: center; gap: 6px; cursor: pointer; }
   .chk input { margin: 0; }
-  .row { display: flex; align-items: center; gap: 6px; }
-  .row > span:first-child { flex: 0 0 62px; color: var(--text-dim); }
-  .row input[type='range'] { flex: 1; min-width: 0; }
-  .row select { flex: 1; font-size: var(--fs-xs); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-s); color: var(--text); padding: 2px 4px; }
+  .gv-row { display: flex; align-items: center; gap: 6px; }
+  .gv-row > span:first-child { flex: 0 0 62px; color: var(--text-dim); }
+  .gv-row input[type='range'] { flex: 1; min-width: 0; }
+  .gv-row select { flex: 1; font-size: var(--fs-xs); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-s); color: var(--text); padding: 2px 4px; }
   .val { flex: 0 0 30px; text-align: end; color: var(--text-dim); font-variant-numeric: tabular-nums; }
   .tooltip { position: absolute; max-width: 260px; padding: 2px 8px; font-size: var(--fs-xs); color: var(--text); background: color-mix(in srgb, var(--surface) 94%, transparent); border: 1px solid var(--border); border-radius: var(--radius-s); box-shadow: var(--glass-shadow); pointer-events: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; z-index: 2; }
   .tmeta { margin-inline-start: 6px; color: var(--text-dim); }

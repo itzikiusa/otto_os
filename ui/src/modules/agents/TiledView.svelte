@@ -19,6 +19,7 @@
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   const ThreadPane = lazyComponent(() => import('./AgentsThreadPane.svelte'));
   import { EMBED_SCROLLBACK } from '../../lib/components/termFlow';
+  import Badge from '../../lib/components/Badge.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import StatusDot from '../../lib/components/StatusDot.svelte';
   import { events } from '../../lib/events.svelte';
@@ -26,8 +27,10 @@
   import { rel } from '../../lib/stores/now.svelte';
   import { sessionState, type SessionLike, type SessionStateInfo } from '../../lib/status';
   import Icon from '../../lib/components/Icon.svelte';
+  import { focusAppContent } from '../../lib/announce.svelte';
   import { splitter } from '../../lib/paneResizer';
-  import { ws } from '../../lib/stores/workspace.svelte';
+  import { ws, SCRATCH_WORKSPACE_ID } from '../../lib/stores/workspace.svelte';
+  import { git } from '../../lib/stores/git.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { winKey } from '../../lib/win';
@@ -35,31 +38,61 @@
   import { layout } from '../../lib/stores/splitLayout.svelte';
   import { liveTracks, type Tracks } from './tileTracks';
   import { createTiledMountState } from './paneMountQueue.svelte';
+  import { buildRepoPathMap, matchesQuery, sessionBranch } from './agentsInbox';
+  import { agentsInboxState } from './agentsInboxState.svelte';
+  import { startThreadFeeds } from './threadFeeds.svelte';
+
+  let { onequalize, routedTile }: {
+    onequalize?: (action: (() => void) | undefined) => void;
+    routedTile?: string;
+  } = $props();
 
   const MAX_LIVE_TILES = MAX_PANES;
   const TILE_SCROLLBACK = EMBED_SCROLLBACK;
 
-  let tileQuery = $state('');
-  let needsOnly = $state(false);
   const allOrdered = $derived(applyTileOrder([...ws.mainSessions, ...ws.threadPanes.map((id) => ({ id, thread: true as const }))], layout.tileOrder));
-  const needsCount = $derived.by(() => {
-    let count = 0;
-    for (let i = 0; i < allOrdered.length; i++) {
-      const s = allOrdered[i];
-      if (!('thread' in s) && ws.needsYou[s.id] === true) count++;
-    }
-    return count;
+  const repoByPath = $derived(buildRepoPathMap(git.allRepos, git.repos));
+  const workspaceNames = $derived(new Map(ws.workspaces.map((w) => [w.id, w.name])));
+  let threadFilters = $state.raw<Awaited<ReturnType<typeof startThreadFeeds>> | null>(null);
+  $effect(() => {
+    // Match opened chats with the same data as the Inbox, even if its list is hidden.
+    if (threadFilters || ws.threadPanes.length === 0 || (!ws.needsYouFilter && !agentsInboxState.query.trim())) return;
+    let mounted = true;
+    void startThreadFeeds().then((modules) => { if (mounted) threadFilters = modules; }, () => {});
+    return () => { mounted = false; };
   });
   const ordered = $derived.by(() => {
-    const q = tileQuery.trim().toLowerCase();
+    const q = agentsInboxState.query.trim().toLowerCase();
+    const needsOnly = ws.needsYouFilter;
     if (!needsOnly && !q) return allOrdered;
+    const [threads, nav] = threadFilters ?? [];
     return allOrdered.filter((s) => {
-      if (needsOnly && ('thread' in s || ws.needsYou[s.id] !== true)) return false;
-      if (!q) return true;
-      const title = 'thread' in s ? s.id : `${s.title ?? ''} ${s.provider ?? ''} ${s.cwd ?? ''}`;
-      return title.toLowerCase().includes(q);
+      // Opening from the phone list can clear a session's attention flag.
+      if (s.id === routedTile) return true;
+      const thread = 'thread' in s;
+      const runtime = thread ? threads?.runtimeThreads.get(s.id) : null;
+      const session = thread ? runtime && threads?.asThreadSession(runtime) : s;
+      const idMatch = thread && s.id.toLowerCase().includes(q);
+      if (!session) return !needsOnly && idMatch;
+      if (needsOnly) {
+        const waiting = thread && nav
+          ? nav.threadClass(session, ws.unread[s.id] === true && ws.activeSessionId !== s.id, nav.threadLastKnownState(session)) === 'needs'
+          : sessionState(session, ws.statusMap[s.id], ws.needsYou[s.id] === true).key === 'needs-you';
+        if (!waiting) return false;
+      }
+      if (!q || idMatch) return true;
+      const branch = sessionBranch(session, repoByPath, (id) => git.statusById[id]?.branch ?? null);
+      const workspace = !session.workspace_id || session.workspace_id === SCRATCH_WORKSPACE_ID
+        ? 'No workspace'
+        : (workspaceNames.get(session.workspace_id) ?? 'Workspace');
+      return matchesQuery(session, q, [branch, workspace]);
     });
   });
+  function clearFilters(): void {
+    agentsInboxState.query = '';
+    ws.needsYouFilter = false;
+    void focusAppContent();
+  }
 
   // Column count scales with tile count: 1→1, 2-4→2, 5-9→3, 10+→4, capped on
   // phone (1 col) and tablet (2 cols) so tiles stay readable.
@@ -260,9 +293,15 @@
   }
 
   // When a tile is maximized, show only it (zoomed in).
-  const maxed = $derived(
-    ws.maximizedId ? ordered.find((s) => s.id === ws.maximizedId) ?? null : null,
-  );
+  const zoomedId = $derived(ws.maximizedId ? ws.activeSessionId ?? ws.maximizedId : null);
+  const maxed = $derived(zoomedId ? ordered.find((s) => s.id === zoomedId) ?? null : null);
+  $effect(() => {
+    if (maxed && ws.maximizedId !== maxed.id) ws.maximizedId = maxed.id;
+  });
+  $effect(() => {
+    onequalize?.(!maxed && ordered.length > 1 && tracks[shapeKey] ? resetTracks : undefined);
+    return () => onequalize?.(undefined);
+  });
 
   // ── Drag-to-reorder tiles ────────────────────────────────────────────────
   // Same HTML5 idiom as the tab bar: the SessionView header grip (or a
@@ -373,7 +412,7 @@
   // Drop pins/visibility for sessions that no longer exist so the sets don't
   // leak and stale ids never count against the live budget.
   $effect(() => {
-    const ids = new Set(ws.mainSessions.map((s) => s.id));
+    const ids = new Set(allOrdered.map((s) => s.id));
     let pinsChanged = false;
     for (const id of [...pinned]) {
       if (!ids.has(id)) {
@@ -473,6 +512,8 @@
       onaction={() => (ui.newSessionOpen = true)}
     />
   </div>
+{:else if ordered.length === 0}
+  <EmptyState variant="panel" icon="search" title="No tiles match" actionLabel="Clear filters" actionKind="secondary" onaction={clearFilters} />
 {:else if maxed}
   <div class="tiled single">
     {#key maxed.id}
@@ -491,22 +532,6 @@
     {/key}
   </div>
 {:else}
-  <div class="tiled-wrap">
-  {#if allOrdered.length >= 2 || needsOnly || tileQuery.trim() !== ''}
-    <div class="tiled-bar">
-      <span class="tiled-stat">{liveIds.size}/{allOrdered.length} live</span>
-      {#if needsCount > 0 || needsOnly}
-        <button type="button" class="btn small ghost" class:active={needsOnly} aria-pressed={needsOnly} onclick={() => (needsOnly = !needsOnly)}>Needs you ({needsCount})</button>
-      {/if}
-      <input type="search" class="input tiled-search" dir="auto" aria-label="Filter tiles" placeholder="Filter tiles…" bind:value={tileQuery} />
-      {#if needsOnly || tileQuery.trim() !== ''}
-        <button type="button" class="btn small ghost" onclick={() => { needsOnly = false; tileQuery = ''; }}>Clear filter</button>
-      {/if}
-      {#if tracks[shapeKey]}
-        <button type="button" class="btn small ghost" title="Reset tile sizes to equal shares" onclick={resetTracks}>Equalize</button>
-      {/if}
-    </div>
-  {/if}
   <div class="tiled" class:resizing bind:this={gridEl} style={gridStyle}>
     {#each tileRows as tiles, r (r)}
       {#if r > 0}
@@ -590,7 +615,7 @@
               <StatusDot state={tileState(s)} />
               <span class="ph-title" title={s.title ?? s.id}>{s.title ?? s.id}</span>
               {#if s.last_active_at}<span class="ph-age">{rel(s.last_active_at, { compact: true })}</span>{/if}
-              <span class="chip ph-chip">{s.provider ?? '?'}</span>
+              <Badge label={s.provider ?? '?'} />
             </span>
             <span class="ph-body">
               <Icon name="terminal" size={24} />
@@ -628,14 +653,9 @@
       </div>
     {/each}
   </div>
-  </div>
 {/if}
 
 <style>
-  .tiled-wrap { display: flex; flex-direction: column; height: 100%; min-height: 0; }
-  .tiled-bar { display: flex; align-items: center; gap: 8px; padding: 4px 8px 0; flex-shrink: 0; font-size: var(--fs-xs); }
-  .tiled-stat { color: var(--text-dim); font-variant-numeric: tabular-nums; white-space: nowrap; }
-  .tiled-search { max-width: 220px; height: 24px; font-size: var(--fs-xs); margin-inline-start: auto; }
   .tiled { display: grid; grid-template-columns: minmax(0, 1fr); flex: 1 1 auto; min-height: 0; padding: 8px; overflow: auto; grid-auto-rows: minmax(220px, 1fr); }
   .trow { display: grid; min-width: 0; min-height: 0; }
   .trow > :global(*) { min-width: 0; min-height: 0; }
@@ -647,16 +667,16 @@
   .tgut::before { content: ''; position: absolute; inset: 0; }
   .tgut.col::before { inset: 0 -6px; }
   .tgut.r-gut::before { inset: -6px 0; }
-  .tgut::after { content: ''; position: absolute; inset: 0; margin: auto; background: var(--border); border-radius: 2px; transition: background var(--dur-fast) ease-out; }
-  .tgut.col::after { width: 2px; }
-  .tgut.r-gut::after { height: 2px; }
+  .tgut::after { content: ''; position: absolute; inset: 0; margin: auto; background: var(--separator); transition: background var(--dur-fast) ease-out; }
+  .tgut.col::after { inline-size: 1px; }
+  .tgut.r-gut::after { block-size: 1px; }
   .tgut:hover::after, .tgut:focus-visible::after { background: var(--accent-line-strong); }
   .tgut:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
-  .tile-corner { position: absolute; inset-inline-end: 0; bottom: 0; width: 18px; height: 18px; z-index: 9; cursor: nwse-resize; touch-action: none; }
+  .tile-corner { position: absolute; inset-inline-end: 0; inset-block-end: 0; inline-size: 18px; block-size: 18px; z-index: 9; cursor: nwse-resize; touch-action: none; }
   :global(html[dir='rtl']) .tile-corner { cursor: nesw-resize; }
   .tile-corner.w:not(.h) { cursor: ew-resize; }
   .tile-corner.h:not(.w) { cursor: ns-resize; }
-  .tile-corner::after { content: ''; position: absolute; inset-inline-end: 4px; bottom: 4px; width: 9px; height: 9px; border-inline-end: 2px solid var(--text-dim); border-bottom: 2px solid var(--text-dim); border-end-end-radius: 2px; opacity: 0.45; }
+  .tile-corner::after { content: ''; position: absolute; inset-inline-end: 4px; inset-block-end: 4px; inline-size: 9px; block-size: 9px; border-inline-end: 1px solid var(--text-dim); border-block-end: 1px solid var(--text-dim); border-end-end-radius: 2px; opacity: 0.45; }
   .tile-slot:hover .tile-corner::after, .tile-corner:hover::after { opacity: 1; border-color: var(--accent); }
   .tiled.single { display: block; height: 100%; overflow: hidden; }
   .tiled-empty { height: 100%; }
@@ -665,10 +685,9 @@
   .tile-slot > :global(*) { flex: 1; min-width: 0; min-height: 0; }
   .tile-placeholder { display: flex; flex-direction: column; min-width: 0; min-height: 0; width: 100%; padding: 0; text-align: start; border: 1px solid var(--border); border-radius: var(--radius-m); overflow: hidden; background: var(--term-bg); color: var(--text); cursor: pointer; transition: border-color var(--dur-fast) ease-out; }
   .tile-placeholder:hover { border-color: var(--accent-line-strong); }
-  .ph-head { display: flex; align-items: center; gap: 8px; height: 30px; width: 100%; padding-block: 0; padding-inline: 10px 8px; background: var(--surface); border-bottom: 1px solid var(--border); flex-shrink: 0; }
+  .ph-head { display: flex; align-items: center; gap: 8px; block-size: 30px; inline-size: 100%; padding-block: 0; padding-inline: 10px 8px; background: var(--surface); border-block-end: 1px solid var(--separator); flex-shrink: 0; }
   .ph-title { flex: 1; min-width: 0; font-size: var(--fs-s); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .ph-age { font-size: var(--fs-xs); color: var(--text-dim); font-variant-numeric: tabular-nums; flex-shrink: 0; }
-  .ph-chip { height: 16px; font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: .06em; flex-shrink: 0; }
   .ph-body { flex: 1; min-height: 0; width: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; color: var(--text-dim); }
   .ph-cta { font-size: var(--fs-s); font-weight: 600; color: var(--text); }
   .ph-hint { font-size: var(--fs-xs); color: var(--text-dim); }

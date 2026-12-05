@@ -18,42 +18,41 @@
 <div class="av-table" role="group" aria-label="Auto-Vertical by engine" data-testid="db-auto-vertical">
   {#each AUTO_VERTICAL_ENGINES as eng (eng.id)}
     {@const n = ui.dbAutoVertical[eng.id]}
-    <div class="av-row">
-      <label class="switch-row av-toggle">
-        <input
-          type="checkbox"
-          checked={n > 0}
-          onchange={(e) => ui.setDbAutoVertical(eng.id, e.currentTarget.checked ? 10 : 0)}
-        />
-        <span>{eng.label}</span>
-      </label>
-      <label class="av-num" class:off={n === 0}>
-        <span>more than</span>
-        <input
-          type="number"
-          class="input num-input mono"
-          min="1"
-          max="500"
-          step="1"
-          disabled={n === 0}
-          value={n === 0 ? '' : n}
-          placeholder="—"
-          oninput={(e) => {
-            // A cleared box is mid-edit, not "off" — keep the setting until a number lands.
-            const v = e.currentTarget.value;
-            if (v !== '' && Number(v) > 0) ui.setDbAutoVertical(eng.id, Number(v));
-          }}
-          onchange={(e) => {
-            // Leaving the box: show what was actually saved (a cleared box,
-            // 0, a decimal or a value past 500 would otherwise keep showing
-            // a number that isn’t in effect).
-            e.currentTarget.value = String(ui.dbAutoVertical[eng.id] || '');
-          }}
-          aria-label="{eng.label}: column threshold"
-        />
-        <span>columns</span>
-      </label>
-    </div>
+    <SettingToggle
+      label={eng.label}
+      accessibleLabel={`Auto-Vertical for ${eng.label}`}
+      checked={n > 0}
+      onchange={(on) => ui.setDbAutoVertical(eng.id, on ? 10 : 0)}
+    >
+      {#snippet actions()}
+        <label class="av-num" class:off={n === 0}>
+          <span>more than</span>
+          <input
+            type="number"
+            class="input num-input mono"
+            min="1"
+            max="500"
+            step="1"
+            disabled={n === 0}
+            value={n === 0 ? '' : n}
+            placeholder="—"
+            oninput={(e) => {
+              // A cleared box is mid-edit, not "off" — keep the setting until a number lands.
+              const v = e.currentTarget.value;
+              if (v !== '' && Number(v) > 0) ui.setDbAutoVertical(eng.id, Number(v));
+            }}
+            onchange={(e) => {
+              // Leaving the box: show what was actually saved (a cleared box,
+              // 0, a decimal or a value past 500 would otherwise keep showing
+              // a number that isn’t in effect).
+              e.currentTarget.value = String(ui.dbAutoVertical[eng.id] || '');
+            }}
+            aria-label="{eng.label}: column threshold"
+          />
+          <span>columns</span>
+        </label>
+      {/snippet}
+    </SettingToggle>
   {/each}
 </div>
 <p class="hint-line">
@@ -90,50 +89,27 @@
     margin: 8px 0 0;
     max-width: var(--settings-col);
   }
-  .switch-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-size: var(--fs-m);
-    color: var(--text);
-    cursor: pointer;
-    user-select: none;
-  }
-  .switch-row input {
-    width: 15px;
-    height: 15px;
-    accent-color: var(--accent);
-    cursor: pointer;
-  }
   .num-input {
-    width: 64px;
+    inline-size: 64px;
     text-align: end;
   }
-  /* Auto-Vertical per engine: toggle · "more than N columns", one row each. */
-  /* Two columns (engine · threshold) so every "more than N columns" sits in
-     one aligned column right beside its engine, instead of being flung to
-     the far edge of the box by space-between. */
   .av-table {
-    display: grid;
-    grid-template-columns: max-content max-content;
-    column-gap: 20px;
-    row-gap: 4px;
-    margin-top: 8px;
+    max-inline-size: 420px;
+    margin-block-start: var(--sp-4);
   }
-  .av-row {
-    display: contents;
-  }
-  .av-toggle {
-    min-height: 30px;
+  .av-table > :global(.st + .st) {
+    border-block-start: 1px solid var(--separator);
   }
   .av-num {
-    display: inline-flex;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
     align-items: center;
-    gap: 6px;
+    gap: var(--sp-3);
     font-size: var(--fs-s);
     color: var(--text-dim);
   }
   .av-num.off {
-    opacity: 0.55;
+    opacity: var(--disabled-opacity);
   }
 </style>

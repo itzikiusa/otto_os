@@ -20,6 +20,7 @@
     childWord,
     stepDuration,
     stepLine2,
+    stepRowTiming,
     stepWord,
     summarizerWaitWord,
     waitingThreadLabel,
@@ -249,7 +250,6 @@
       type="button"
       class="child"
       class:on={active}
-      class:live={isLive && !active}
       title={c.retried_reason || undefined}
       data-nav
       {onkeydown}
@@ -333,7 +333,6 @@
       type="button"
       class="rstep"
       class:on
-      class:live={rowLive && !on}
       data-nav
       {onkeydown}
       data-live-row={rowLive ? 'true' : undefined}
@@ -394,7 +393,9 @@
 {/snippet}
 
 {#snippet stepRow(s: StepItem)}
-  {@const w = stepWord(s.node, { now: s.node.status === 'running' ? now : 0, run: runState, kind: s.kind })}
+  {@const w = stepWord(s.node, { now, run: runState, kind: s.kind, showDuration: false })}
+  {@const timing = stepRowTiming(s.node, now)}
+  {@const phaseWord = w.glyph === 'clock' ? stepWord(s.node, { now, run: runState, kind: s.kind }).word : undefined}
   {@const meta = stepMetaById.get(s.id)}
   {@const rounds = meta?.rounds ?? null}
   {@const posLine = meta?.posLine ?? ''}
@@ -407,7 +408,6 @@
     type="button"
     class="step"
     class:on
-    class:live={stepLive && !on}
     class:failed={s.node.status === 'error'}
     data-nav
     {onkeydown}
@@ -420,10 +420,14 @@
     aria-current={on ? 'true' : undefined}
     onclick={() => onselect(s.id, null)}
   >
-    {@render glyph(w.glyph)}
+    <span class="g" aria-hidden="true"><span class="state-dot {w.glyph}"></span></span>
     <span class="main">
-      <span class="l1"><span class="name ellipsis" class:dim={w.glyph === 'dash' || w.glyph === 'pending'} dir="auto">{s.name}</span><span class="word {w.tone}">{w.word}</span></span>
-      {#if line}<span class="l2" data-testid={posLine ? 'wf-loop-position' : undefined} dir="auto">{line}</span>{/if}
+      <span class="l1">
+        <span class="name ellipsis" class:dim={w.glyph === 'dash' || w.glyph === 'pending'} dir="auto">{s.name}</span>
+        <span class="word {w.tone}" title={phaseWord}>{w.word || 'Pending'}</span>
+        {#if timing}<span class="step-time" data-testid="wf-step-time">{timing}</span>{/if}
+      </span>
+      {#if line && line !== w.word}<span class="l2" data-testid={posLine ? 'wf-loop-position' : undefined} dir="auto">{line}</span>{/if}
       {#if b}<span class="bar" aria-hidden="true"><span class="fill {s.node.status} {s.node.phase ?? ''}" style:inset-inline-start="{b.at}%" style:inline-size="{b.w}%"></span></span>{/if}
     </span>
   </button>
@@ -494,7 +498,8 @@
     justify-content: space-between;
     gap: var(--sp-2);
     padding-block: var(--sp-3);
-    padding-inline: var(--sp-2);
+    padding-inline: var(--sp-4);
+    border-block-end: 1px solid var(--separator);
     background: var(--bg);
     font-size: var(--fs-m);
     font-weight: 600;
@@ -519,8 +524,11 @@
   .vt:hover { background: var(--hover); color: var(--text); }
   .vt.on { background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
   ol { margin: 0; padding: 0; list-style: none; }
-  .steps { display: flex; flex-direction: column; gap: var(--sp-1); }
-  .group { margin-inline-start: var(--sp-3); padding-inline-start: var(--sp-4); border-inline-start: 2px solid var(--border-strong); }
+  .steps > li + li,
+  .group > ol > li + li,
+  .kid-item + .kid-item,
+  .rstep-item + .rstep-item { border-block-start: 1px solid var(--separator); }
+  .group { margin-inline-start: var(--sp-3); padding-inline-start: var(--sp-4); border-inline-start: 1px solid var(--separator); }
   .glabel { display: block; padding-block: var(--sp-2); padding-inline: var(--sp-4); font-size: var(--fs-xs); color: var(--text-dim); }
   .step,
   .child,
@@ -542,9 +550,8 @@
     text-align: start;
     cursor: pointer;
   }
-  .step {
-    min-block-size: 40px;
-  }
+  .step { min-block-size: 40px; }
+  .step, .child, .rstep { border-radius: 0; }
   .step:hover,
   .child:hover,
   .kfold:hover,
@@ -556,13 +563,9 @@
   .child.on,
   .rstep.on {
     background: var(--accent-soft);
+    color: var(--accent-text);
   }
-  .step.live,
-  .child.live,
-  .rstep.live {
-    background: var(--accent-soft);
-    border-inline-start: 2px solid var(--accent);
-  }
+  .step.on .name, .child.on .name, .rstep.on .name { color: var(--accent-text); }
   .main {
     display: flex;
     flex-direction: column;
@@ -585,6 +588,28 @@
   .word.danger { color: var(--danger); }
   .word.warning { color: var(--warning); }
   .word.success { color: var(--success); }
+  .step-time {
+    flex: none;
+    min-inline-size: 5ch;
+    text-align: end;
+    font-size: var(--fs-s);
+    font-variant-numeric: tabular-nums;
+    color: var(--text-dim);
+  }
+  .state-dot {
+    inline-size: 7px;
+    block-size: 7px;
+    border-radius: 50%;
+    background: var(--text-dim);
+  }
+  .state-dot.pending { background: transparent; border: 1px solid var(--border-strong); }
+  .state-dot.working { background: var(--info); animation: otto-pulse 1.6s ease-in-out infinite; }
+  .state-dot.clock, .state-dot.needs { background: var(--warning); }
+  .state-dot.done { background: var(--success); }
+  .state-dot.failed { background: var(--danger); }
+  @media (prefers-reduced-motion: reduce) {
+    .state-dot.working { animation: none; }
+  }
   .l2 { font-size: var(--fs-s); color: var(--text-dim); overflow-wrap: anywhere; }
   .bar { position: relative; display: block; overflow: hidden; block-size: 3px; margin-block-start: var(--sp-1); border-radius: var(--radius-s); background: var(--surface-2); }
   .fill { position: absolute; inset-block: 0; border-radius: var(--radius-s); background: var(--text-dim); }
@@ -602,10 +627,10 @@
   .child, .kfold, .round-head, .rstep { align-items: center; min-block-size: 30px; padding-block: var(--sp-2); }
   .kfold { color: var(--text-dim); font-size: var(--fs-s); }
   .rounds { display: flex; flex-direction: column; gap: var(--sp-1); margin-inline-start: var(--sp-6); padding-block-end: var(--sp-2); }
-  .round { border-inline-start: 2px solid var(--border); padding-inline-start: var(--sp-2); }
-  .round.current { border-inline-start-color: var(--accent-line); background: var(--accent-faint); border-radius: var(--radius-m); padding-block-end: var(--sp-1); }
+  .round { border-inline-start: 1px solid var(--separator); padding-inline-start: var(--sp-2); }
+  .round.current { background: var(--accent-soft); padding-block-end: var(--sp-1); }
   .round-head { gap: var(--sp-2); font-size: var(--fs-s); color: var(--text-dim); }
-  .round.current .round-head { color: var(--text); }
+  .round.current .rtitle { color: var(--accent-text); }
   .rtitle { flex: none; font-weight: 600; }
   .rsummary { flex: 1; min-inline-size: 0; color: var(--text-dim); font-variant-numeric: tabular-nums; }
   .rscore { margin-inline-start: auto; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text); }

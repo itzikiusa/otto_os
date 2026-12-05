@@ -829,7 +829,7 @@
 
 <div class="rp">
   {#if loading}
-    <div style="padding: 16px"><Skeleton rows={4} height={36} /></div>
+    <Skeleton rows={4} height={36} label="the review" />
   {:else if loadError}
     <LoadState what="this pull request’s reviews" error={loadError} empty onretry={() => void load(repoId, prNumber)} />
   {:else if !review}
@@ -994,7 +994,7 @@
               <span class="grow"></span>
               {#if c.state === 'draft'}
                 <button
-                  class="btn small"
+                  class="btn small rp-comment-action"
                   disabled={!!actionBusy[c.id] || postingAll || c.id in editingBody}
                   data-testid="rp-post-comment"
                   title={c.id in editingBody ? 'Save or cancel your edit first' : `Post this comment to ${prWhere}`}
@@ -1004,7 +1004,7 @@
                 </button>
                 {#if !(c.id in editingBody)}
                   <button
-                    class="btn small ghost"
+                    class="btn small rp-comment-action ghost"
                     disabled={!!actionBusy[c.id] || postingAll}
                     data-testid="rp-edit-comment"
                     title="Edit the drafted text before posting"
@@ -1014,7 +1014,7 @@
                   </button>
                 {/if}
                 <button
-                  class="btn small ghost"
+                  class="btn small rp-comment-action ghost"
                   disabled={!!actionBusy[c.id] || postingAll}
                   onclick={() => declineComment(c)}
                 >
@@ -1027,7 +1027,7 @@
               {:else if c.state === 'approved'}
                 <span class="chip rp-badge dim" title="Approved in Otto, but the provider refused the post">not posted</span>
                 <button
-                  class="btn small"
+                  class="btn small rp-comment-action"
                   disabled={!!actionBusy[c.id] || postingAll}
                   data-testid="rp-retry-post"
                   title="Post this comment to {prWhere} again"
@@ -1039,7 +1039,7 @@
                 <span class="chip rp-badge dim">declined</span>
                 {#if !c.posted}
                   <button
-                    class="btn small ghost"
+                    class="btn small rp-comment-action ghost"
                     disabled={!!actionBusy[c.id]}
                     data-testid="rp-restore-comment"
                     title="Move this comment back to draft"
@@ -1557,9 +1557,7 @@
       margin-top: 8px;
       min-height: var(--hit-min);
     }
-    /* Comment action buttons (Approve / Decline) span the row so they're easy
-       to tap once the head has wrapped them to their own line. */
-    .rp-comment-head .btn { flex: 1 1 auto; }
+    .rp-comment-action { flex: 1 1 auto; }
   }
 
   /* History section */

@@ -236,9 +236,9 @@ test('R1-016: local feat/x AND origin/feat/x — the force retry force-deletes t
   await expect(page.locator('.refs-panel')).toBeVisible({ timeout: 30_000 });
   await page.getByRole('button', { name: 'Delete several local branches', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'Delete branches' });
-  await dialog.getByRole('checkbox', { name: 'Select feat/x', exact: true }).check();
+  await dialog.getByRole('checkbox', { name: 'Select local feat/x', exact: true }).check();
   await dialog.getByRole('tab', { name: /^Remote/ }).click();
-  await dialog.getByRole('checkbox', { name: 'Select origin/feat/x', exact: true }).check();
+  await dialog.getByRole('checkbox', { name: 'Select remote origin/feat/x', exact: true }).check();
   await dialog.getByRole('button', { name: 'Delete 2 branches…', exact: true }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'Delete 1 remote branch', exact: true }).click();
   const rows = dialog.getByRole('list', { name: 'Delete results' }).getByRole('listitem');
@@ -281,7 +281,7 @@ test('R1-067: a forge rate limit says so, not "unreachable"; R1-030: Focus names
   await expect(page.getByText(/rate-limited this request/)).toBeVisible({ timeout: 20_000 });
   await expect(page.getByText(/unreachable/i)).toHaveCount(0);
   await go(page, '#/git/focus');
-  await expect(page.getByText('No repository is linked to a git account')).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByText(/No open pull requests across \d+ linked repositor/)).toBeVisible({ timeout: 20_000 });
 });
 
 test('UX-G1: open repo tabs shrink instead of sitting cut at the header edge; the verbs stay', async ({ page }) => {
@@ -310,14 +310,14 @@ test('UX-G1: open repo tabs shrink instead of sitting cut at the header edge; th
   });
   expect(cut, 'tabs cut at the strip edge').toEqual([]);
   const actions = page.locator('.git-header .ph-actions');
-  for (const v of [/^Fetch/, /^Pull\b/, /^(Push|Publish)\b/, /^Stash\b/, /^Pop\b/]) await expect(actions.getByRole('button', { name: v }).first()).toBeInViewport();
+  for (const v of [/^Pull\b/, /^(Push|Publish)\b/, /^Stash\b/, /^Pop\b/]) await expect(actions.getByRole('button', { name: v }).first()).toBeInViewport();
   await expect(actions.locator('.tbtn.icon-only'), 'every verb keeps its label at 1440 px').toHaveCount(0);
   await page.screenshot({ path: test.info().outputPath('git-tabs-light.png') });
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.screenshot({ path: test.info().outputPath('git-tabs-dark.png') });
 });
 
-test('Git header matrix: Fetch · Pull · Push · Stash · Pop, ⋯, Focus, + and the active repo name are never clipped (1440/1280/1100 × right panel × 1/4 tabs × a long branch)', async ({ page }) => {
+test('Git header matrix: Pull · Push · Stash · Pop, ⋯, Focus, + and the active repo name are never clipped (1440/1280/1100 × right panel × 1/4 tabs × a long branch)', async ({ page }) => {
   test.setTimeout(180_000);
   const repos = [];
   for (const n of ['payments-gateway-service', 'customer-onboarding-portal', 'wallet-ledger-reconciliation', 'bo_common_ui']) repos.push(await seedCardRepo('hdr-' + n));
@@ -325,7 +325,7 @@ test('Git header matrix: Fetch · Pull · Push · Stash · Pop, ⋯, Focus, + an
   execFileSync('git', ['-C', repos[0].dir, 'checkout', '-q', '-b', long]);
   await stubForge(page);
   const active = repos[0].id;
-  const verbs = [/^Fetch/, /^Pull\b/, /^Pull options$/, /^(Push|Publish)\b/, /^Stash\b/, /^Pop\b/, /^Stashes$/];
+  const verbs = [/^Pull\b/, /^Pull options$/, /^(Push|Publish)\b/, /^Stash\b/, /^Pop\b/, /^Stashes$/];
   for (const width of [1440, 1280, 1100]) {
     for (const panel of [true, false]) {
       for (const tabs of [1, 4]) {
@@ -339,7 +339,7 @@ test('Git header matrix: Fetch · Pull · Push · Stash · Pop, ⋯, Focus, + an
         }, [panel, repos.slice(0, tabs).map((r) => r.id), active] as const);
         await page.reload();
         const actions = page.locator('.git-header .ph-actions-wrap');
-        await expect(actions.getByRole('button', { name: /^Fetch/ })).toBeVisible({ timeout: 30_000 });
+        await expect(actions.getByRole('button', { name: /^Pull\b/ }).first()).toBeVisible({ timeout: 30_000 });
         await page.waitForTimeout(400); // ui-guards: allow — the header's fit settles over a frame or two
         // The active repo stays a named tab, and Focus and + stay whole (R2-001).
         const repo = page.locator('.git-header .git-tablist .git-tab.active');

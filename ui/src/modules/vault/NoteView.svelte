@@ -9,6 +9,8 @@
   import { buildHistoryMenuItems, cacheNoteHtml, getCachedNoteHtml, hasCachedNoteHtml, runVaultCompletions } from './noteViewHelpers';
   import LazyCodeEditor from '../../lib/components/LazyCodeEditor.svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import Badge from '../../lib/components/Badge.svelte';
+  import LoadState from '../../lib/components/LoadState.svelte';
   import Lightbox from '../../lib/components/Lightbox.svelte';
   import PaneDivider from '../../lib/components/PaneDivider.svelte';
   import { loadPaneWidth } from '../../lib/paneResizer';
@@ -60,9 +62,9 @@
   interface Props {
     refineShown: boolean;
     ontogglerefine: () => void;
-    stats?: ReturnType<typeof readingStats> | null;
+    onbacklinks: () => void;
   }
-  let { refineShown, ontogglerefine, stats: statsProp = null }: Props = $props();
+  let { refineShown, ontogglerefine, onbacklinks }: Props = $props();
 
   const noAssetUrl = (): null => null;
   function hydrateImages(root: ParentNode): () => void {
@@ -558,7 +560,11 @@
   }
 
   const crumb = $derived((vault.notePath ?? '').split('/'));
-  const stats = $derived(statsProp ?? readingStats(vault.editing ? vault.draft : (vault.note?.raw ?? '')));
+  const noteText = $derived(vault.editing ? vault.draft : (vault.note?.raw ?? ''));
+  const stats = $derived(readingStats(noteText));
+  const vaultCounts = $derived(`${(vault.status?.notes ?? vault.current?.notes ?? 0).toLocaleString()} notes · ${(vault.status?.links ?? vault.current?.links ?? 0).toLocaleString()} links`);
+  const unresolved = $derived(vault.status?.unresolved ?? 0);
+  const statsTitle = $derived(`${stats.words.toLocaleString()} words · ~${stats.minutes} min read · ${noteText.length.toLocaleString()} chars · ${vaultCounts}${unresolved ? ` · ${unresolved.toLocaleString()} unresolved` : ''}`);
   const STRUCTURED_KEY = 'otto.vault.structuredView';
   let structuredOn = $state((() => { try { return localStorage.getItem(STRUCTURED_KEY) !== 'off'; } catch { return true; } })());
   const structured = $derived(vault.note && vault.viewMode === 'read' ? structuredModel(vault.note) : null);
@@ -572,6 +578,7 @@
   function openMoreNoteActions(e: MouseEvent): void {
     const items: MenuItem[] = [
       ...(structured ? [{ label: structuredOn ? 'Hide structured panels' : 'Show structured panels', icon: 'layout' as const, action: toggleStructured }] : []),
+      { label: 'Backlinks', icon: 'link', hint: vault.backlinksTotal.toLocaleString(), action: onbacklinks },
       { label: 'Note edit history', icon: 'clock', action: () => void vault.openHistory(vault.notePath ?? '') },
       { label: refineShown ? 'Hide Refine with Otto' : 'Refine with Otto', icon: 'sparkle', action: ontogglerefine },
     ];
@@ -585,26 +592,22 @@
   <div class="note-view">
     <header>
       <div class="nav-group">
-        <button type="button" class="mode-btn" aria-label="Back" title="Back (⌘[ · right-click for history)" disabled={!vault.canGoBack} onclick={() => void vault.navigateBack()} oncontextmenu={(e) => openHistoryMenu(e, 'back')} data-testid="vault-nav-back"><Icon name="chevronLeft" size={13} /></button>
-        <button type="button" class="mode-btn" aria-label="Forward" title="Forward (⌘] · right-click for history)" disabled={!vault.canGoForward} onclick={() => void vault.navigateForward()} oncontextmenu={(e) => openHistoryMenu(e, 'forward')} data-testid="vault-nav-forward"><Icon name="chevronRight" size={13} /></button>
+        <button type="button" class="icon-btn nav-action" aria-label="Back" title="Back (⌘[ · right-click for history)" disabled={!vault.canGoBack} onclick={() => void vault.navigateBack()} oncontextmenu={(e) => openHistoryMenu(e, 'back')} data-testid="vault-nav-back"><Icon name="chevronLeft" size={13} /></button>
+        <button type="button" class="icon-btn nav-action" aria-label="Forward" title="Forward (⌘] · right-click for history)" disabled={!vault.canGoForward} onclick={() => void vault.navigateForward()} oncontextmenu={(e) => openHistoryMenu(e, 'forward')} data-testid="vault-nav-forward"><Icon name="chevronRight" size={13} /></button>
       </div>
       <nav class="crumbs" aria-label="Note path" title={vault.notePath ?? ''} oncontextmenu={openCrumbMenu}>
         {#each crumb as part, i (i)}
           {#if i < crumb.length - 1}<button type="button" class="c dim crumb-btn" title="Reveal folder in files" onclick={() => void vault.revealInTree(crumb.slice(0, i + 1).join('/'))}>{part}</button><span class="sep">/</span>{:else}<button type="button" class="c crumb-btn" title="Reveal note in files (right-click to copy wikilink)" onclick={() => vault.notePath && void vault.revealInTree(vault.notePath)}>{part.replace(/\.md$/i, '')}</button>{/if}
         {/each}
-        <button type="button" class="crumb-copy" aria-label="Copy wikilink" title={`Copy [[${(vault.notePath ?? '').replace(/\.md$/i, '')}]]`} onclick={copyNoteWikilink}><Icon name="link" size={12} /></button>
+        <button type="button" class="icon-btn nav-action" aria-label="Copy wikilink" title={`Copy [[${(vault.notePath ?? '').replace(/\.md$/i, '')}]]`} onclick={copyNoteWikilink}><Icon name="link" size={12} /></button>
       </nav>
       <div class="actions">
-        <span class="read-stats" title={`${stats.words.toLocaleString()} words · ~${stats.minutes} min read`}>{stats.label}</span>
+        <span class="read-stats num" title={statsTitle}>{stats.label}<span class="char-count"> · {noteText.length.toLocaleString()} chars</span></span>
         {#if vault.saving}<span class="save-state" use:announceShown={'Saving…'}>Saving…</span>
-        {:else if vault.saveError}<button type="button" class="save-state-btn err" title={vault.saveError} onclick={() => void vault.saveNow()}>Couldn’t save · <span>Retry</span></button>
-        {:else if vault.dirty}<button type="button" class="save-state-btn" title="Click to save now (⌘S)" onclick={() => void vault.saveNow()}>Unsaved</button>
-        {:else if savedFlash}<span class="save-state ok">Saved</span>{/if}
-        {#if structured}<button type="button" class="mode-btn secondary-action" class:refine-on={structuredOn} title={structuredOn ? 'Hide structured panels' : 'Show structured panels'} aria-label="Structured view" aria-pressed={structuredOn} onclick={toggleStructured}><Icon name="layout" size={14} /></button>{/if}
+        {:else if vault.dirty && !vault.saveError}<button type="button" class="btn small ghost" title="Save now (⌘S)" onclick={() => void vault.saveNow()}>Unsaved</button>
+        {:else if savedFlash && !vault.saveError}<span class="save-state ok">Saved</span>{/if}
         {#if vault.current && vault.notePath}<CreateStoryFromNoteButton vaultId={vault.current.id} notePath={vault.notePath} raw={vault.draft} metaTitle={vault.note.meta.title} />{/if}
-        <button type="button" class="mode-btn secondary-action" title="Note edit history" aria-label="Note edit history" onclick={() => void vault.openHistory(vault.notePath ?? '')}><Icon name="clock" size={14} /></button>
-        <button type="button" class="mode-btn secondary-action" class:refine-on={refineShown} title="Refine with Otto" aria-label="Refine with Otto" aria-pressed={refineShown} onclick={ontogglerefine}><Icon name="sparkle" size={14} /></button>
-        <button type="button" class="mode-btn more-action" title="More note actions" aria-label="More note actions" aria-haspopup="menu" onclick={openMoreNoteActions}><Icon name="more" size={14} /></button>
+        <button type="button" class="icon-btn nav-action" title="More note actions" aria-label="More note actions" aria-haspopup="menu" onclick={openMoreNoteActions}><Icon name="more" size={14} /></button>
         <div class="segmented view-seg" role="group" aria-label="Note view mode" data-testid="vault-view-mode">
           <button type="button" class:active={vault.viewMode === 'edit'} aria-pressed={vault.viewMode === 'edit'} title="Edit (⌘E)" onclick={() => switchMode('edit')}>Edit</button>
           <button type="button" class:active={vault.viewMode === 'split'} aria-pressed={vault.viewMode === 'split'} title="Split edit and preview" onclick={() => switchMode('split')}>Split</button>
@@ -613,6 +616,9 @@
       </div>
     </header>
 
+    {#if vault.saveError && !vault.conflict && !vault.saving}
+      <LoadState what="the note" errorTitle="Couldn’t save the note" variant="compact" error={vault.saveError} empty onretry={() => void vault.saveNow()} />
+    {/if}
     {#if vault.conflict}
       <div class="conflict" use:announceShown={{ text: 'This note changed on disk while you were editing. Your edits are kept until you choose.', assertive: true }}>
         <span>This note changed on disk while you were editing. Your edits are kept until you choose.</span>
@@ -639,7 +645,7 @@
         <div class="read md-body" bind:this={readEl} {@attach attachReadSurface}>
           {#if structured && structuredOn && vault.note}<StructuredNote model={structured} note={vault.note} />{/if}
           {#if plainNoteTags.length > 0}
-            <div class="fm-tags" aria-label="Note tags">{#each plainNoteTags as t (t)}<button type="button" class="fm-tag" onclick={() => vault.searchTag(t)}>#{t}</button>{/each}</div>
+            <div class="fm-tags" aria-label="Note tags">{#each plainNoteTags as t (t)}<button type="button" class="tag-action" onclick={() => vault.searchTag(t)}><Badge tone="accent" label={`#${t}`} /></button>{/each}</div>
           {/if}
           {#if renderTimedOut !== null && renderTimedOut === renderKey}
             <div class="render-timeout" use:announceShown={'Rendering this note timed out; showing plain text.'}><span>Rendering this note timed out · showing plain text.</span><button type="button" class="btn small" onclick={retryRender}>Render again</button></div>
@@ -656,48 +662,28 @@
 
 <style>
   .note-view { display: flex; flex-direction: column; min-height: 0; height: 100%; }
-  header { display: flex; align-items: center; justify-content: space-between; padding: 8px 14px; border-bottom: 1px solid var(--border); gap: 8px; flex-wrap: wrap; container-type: inline-size; }
-  .more-action { display: none; }
-  @container (max-width: 640px) {
-    .secondary-action { display: none; }
-    .more-action { display: inline-flex; }
-  }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 8px 14px; border-block-end: 1px solid var(--separator); background: var(--surface); gap: 8px; flex-wrap: wrap; container-type: inline-size; }
   .nav-group { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; }
   .crumbs { display: flex; align-items: center; gap: 4px; min-width: 110px; flex: 1; font-size: var(--fs-s); overflow: hidden; white-space: nowrap; }
   .c { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .c.dim { flex-shrink: 100; min-width: 1.5em; }
   .crumb-btn { background: none; border: none; padding: 0; color: inherit; font: inherit; cursor: pointer; text-align: start; }
+  .crumb-btn:not(.dim) { font-size: var(--fs-xl); font-weight: 600; }
   .crumb-btn:hover { color: var(--accent-text); text-decoration: underline; }
-  .crumb-copy {
-    display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px;
-    border: none; border-radius: var(--radius-s); background: none; color: var(--text-dim); cursor: pointer; flex-shrink: 0;
-  }
-  .crumb-copy:hover { background: var(--hover); color: var(--text); }
   .sep, .actions { flex-shrink: 0; }
   .c.dim, .sep { color: var(--text-dim); }
   .actions { display: flex; align-items: center; gap: 8px; }
   .read-stats { font-size: var(--fs-xs); color: var(--text-dim); white-space: nowrap; }
   .save-state { font-size: var(--fs-xs); color: var(--text-dim); }
   .save-state.ok { color: var(--success); }
-  .save-state-btn {
-    border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text-dim);
-    padding: 2px 6px; font: inherit; font-size: var(--fs-xs); cursor: pointer;
-  }
-  .save-state-btn:hover { color: var(--text); border-color: var(--accent-line); }
-  .save-state-btn.err { color: var(--danger); background: var(--danger-soft); border-color: color-mix(in srgb, var(--danger) 45%, transparent); }
-  .mode-btn {
-    background: none; border: 1px solid transparent; border-radius: var(--radius-s); color: var(--text-dim);
-    height: 28px; min-width: 28px; padding: 0 6px; cursor: pointer;
-    display: inline-flex; align-items: center; justify-content: center; gap: 4px; font: inherit; font-size: var(--fs-s);
-  }
-  .mode-btn:disabled { opacity: var(--disabled-opacity); cursor: default; }
+  @container (max-width: 640px) { .char-count { display: none; } }
+  @container (max-width: 400px) { .read-stats { display: none; } }
   @media (pointer: coarse), (max-width: 640px) {
-    .mode-btn { min-height: var(--hit-min); min-width: var(--hit-min); }
-    .read-stats { display: none; }
+    .nav-action { min-block-size: var(--hit-min); min-inline-size: var(--hit-min); }
   }
-  .mode-btn:hover:not(:disabled) { background: var(--hover); color: var(--text); }
-  .mode-btn.refine-on { border-color: var(--accent); color: var(--accent-text); background: var(--accent-soft); }
   .view-seg { flex-shrink: 0; }
+  .view-seg > button[aria-pressed='true'] { background: var(--accent-soft); color: var(--accent-text); }
+  .read :global(h1) { font-size: var(--fs-xl); font-weight: 600; }
   .conflict {
     display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 14px 0; padding: 8px 12px;
     border: 1px solid color-mix(in srgb, var(--warning) 55%, transparent); background: var(--warning-soft);
@@ -720,14 +706,11 @@
   .editor-wrap > :global(*) { flex: 1; min-width: 0; }
   .read {
     flex: 1; min-height: 0; min-width: 0; overflow-y: auto; padding: 18px 24px 60px;
-    max-width: min(1240px, 96%); width: 100%; margin: 0 auto; line-height: 1.6;
+    --read-col: 72ch; max-inline-size: calc(var(--read-col) + 48px); inline-size: 100%; margin-inline: auto; line-height: 1.6;
   }
   .fm-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
-  .fm-tag {
-    border: 1px solid var(--border); border-radius: 999px; background: var(--accent-soft); color: var(--accent-text);
-    padding: 2px 8px; font: inherit; font-size: var(--fs-xs); cursor: pointer;
-  }
-  .fm-tag:hover { border-color: var(--accent-line); }
+  .tag-action { min-inline-size: 0; padding: 0; border: 0; background: none; cursor: pointer; }
+  .tag-action:hover { filter: brightness(1.08); }
   .read :global(mark.vault-search-hit) { background: var(--warning-soft); color: var(--text); border-radius: var(--radius-s); padding-inline: 2px; }
   .render-timeout {
     display: flex; align-items: center; gap: 8px; margin-block-end: 8px; padding: 6px 10px;

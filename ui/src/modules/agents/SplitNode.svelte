@@ -509,8 +509,7 @@
     position: absolute;
     inset: 0;
     margin: auto;
-    background: var(--border);
-    border-radius: 2px;
+    background: var(--separator);
     transition: background var(--dur-fast) ease-out;
   }
   .gutter:hover::after,
@@ -521,10 +520,10 @@
     background: var(--accent-line-strong);
   }
   .split-node[data-axis='col'] > .gutter::after {
-    width: 2px;
+    inline-size: 1px;
   }
   .split-node[data-axis='row'] > .gutter::after {
-    height: 2px;
+    block-size: 1px;
   }
   /* C3a drop target. `hidden` keeps it out of the hit-test entirely unless a
      pane drag is in flight (a permanently-mounted overlay would eat every

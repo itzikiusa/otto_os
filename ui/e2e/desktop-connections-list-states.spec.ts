@@ -106,7 +106,7 @@ test('saving an edit to a connection that could not connect connects again (R1-0
   fail = false; // the edit below is the fix
   await state.getByRole('button', { name: 'Details', exact: true }).click();
   await page.getByTestId('db-conn-error-banner').getByRole('button', { name: 'Edit connection', exact: true }).click();
-  await page.getByRole('dialog').getByRole('button', { name: 'Save changes' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: /^Save changes\b/ }).click();
   await expect(state).toContainText('Connected');
   await page.getByRole('button', { name: 'All connections', exact: true }).click();
   await expect(page.locator('.conn-row', { hasText: name })).not.toContainText(/Can’t connect|Needs sign-in/);

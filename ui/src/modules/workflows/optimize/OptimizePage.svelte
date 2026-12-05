@@ -13,6 +13,7 @@
   import PageBody from '../../../lib/components/PageBody.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
+  import Badge from '../../../lib/components/Badge.svelte';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Tabs from '../../../lib/components/Tabs.svelte';
   import { api, ApiError } from '../../../lib/api/client';
@@ -254,8 +255,8 @@
                       <span class="why" dir="auto">{c.why}</span>
                       <span class="chips">
                         {#each c.nodes as id (id)}
-                          {#if phone}<span class="chip">{names.get(id) ?? id}</span>
-                          {:else}<button type="button" class="chip chip-btn" class:active={selectedNodeId === id} onclick={(e) => { e.preventDefault(); e.stopPropagation(); focusNodeChip(id); }}>
+                          {#if phone}<Badge label={names.get(id) ?? id} />
+                          {:else}<button type="button" class="chip" aria-pressed={selectedNodeId === id} onclick={(e) => { e.preventDefault(); e.stopPropagation(); focusNodeChip(id); }}>
                             {names.get(id) ?? id}
                           </button>{/if}
                         {/each}
@@ -317,6 +318,7 @@
 
 <style>
   .main {
+    font-variant-numeric: tabular-nums;
     display: flex;
     flex-direction: column;
     gap: var(--sp-4);
@@ -439,19 +441,6 @@
     gap: var(--sp-2);
     margin-block-start: var(--sp-2);
   }
-  .chip-btn {
-    cursor: pointer;
-    font: inherit;
-  }
-  .chip-btn:hover {
-    border-color: var(--accent-line);
-    color: var(--accent-text);
-  }
-  .chip-btn.active {
-    border-color: var(--accent-line);
-    background: var(--accent-soft);
-    color: var(--accent-text);
-  }
   .sel-bar {
     display: flex;
     align-items: center;
@@ -498,6 +487,7 @@
   }
   @media (max-width: 640px) {
     .main {
+    font-variant-numeric: tabular-nums;
       padding: var(--sp-5);
     }
   }

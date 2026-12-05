@@ -140,7 +140,7 @@
     {/snippet}
   </PageHeader>
   <PageBody width="readable">
-  <SectionIntro>Otto’s editors use these for completion, hover and go-to-definition. The daemon reads your shell PATH, so servers installed via <code>mise</code>, <code>asdf</code> or your shell rc files are found.</SectionIntro>
+  <SectionIntro>Otto finds language servers for editor completion and navigation on the daemon’s shell PATH.</SectionIntro>
 
   <LoadState what="language servers" {loading} {error} empty={!caps || caps.servers.length === 0} onretry={() => void load()} rows={5}>
     {#snippet emptyView()}

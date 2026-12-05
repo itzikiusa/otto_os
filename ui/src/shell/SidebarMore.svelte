@@ -115,8 +115,8 @@
         {/if}
       {:else}
         <Icon name="more" size={16} />
-        <span class="sm-label">More</span>
-        <span class="sm-count">{modules.length}</span>
+        <span class="sm-label ssh-title">More</span>
+        <span class="ssh-count">{modules.length}</span>
         <Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} />
       {/if}
     </button>
@@ -132,31 +132,27 @@
   .sm {
     display: flex;
     flex-direction: column;
-    margin-block-start: var(--sp-3);
+    margin-block-start: var(--sp-4);
     padding-block-start: var(--sp-2);
     border-block-start: 1px solid var(--separator);
   }
   .sm.rail {
     align-items: center;
     margin-block-start: var(--sp-2);
-    padding-block-start: var(--sp-2);
-    border-block-start: 1px solid var(--separator);
     inline-size: 34px;
   }
   .sm-toggle {
     position: relative;
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 6px;
     inline-size: 100%;
     block-size: 30px;
-    padding-inline: 10px 8px;
+    padding-inline: 8px 6px;
     border: none;
     border-radius: var(--radius-m);
     background: transparent;
     color: var(--text-dim);
-    font-size: var(--fs-m);
-    font-weight: 500;
     text-align: start;
     cursor: pointer;
     transition: background var(--dur-fast) ease-out, color var(--dur-fast) ease-out;
@@ -210,10 +206,6 @@
   }
   .sm-label {
     flex: 1;
-  }
-  .sm-count {
-    font-size: var(--fs-xs);
-    font-variant-numeric: tabular-nums;
   }
   @media (pointer: coarse) {
     .sm-toggle {

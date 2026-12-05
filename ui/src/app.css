@@ -8,6 +8,10 @@
 :root {
   --bp-phone-max: 640px;
   --bp-tablet-max: 1024px;
+  --chrome-row-h: 46px;
+  --chrome-control-h: 28px;
+  --chrome-title-size: 14px;
+  --detail-title-size: 20px;
   /* Mobile chrome sizing tokens, reused by BottomNav / Drawer / the mobile top
      bar so heights stay consistent across the touch shell. */
   --mobile-topbar-h: 44px;
@@ -177,6 +181,19 @@ a:hover {
   outline-offset: 1px;
 }
 
+/* Browser-drawn surfaces take the palette too: text selection is the strong
+   accent tint (text tokens are measured on it, tokenContrast.test.ts) and
+   the caret is the text-safe accent. */
+::selection {
+  background: var(--accent-soft-strong);
+  color: inherit;
+}
+input,
+textarea,
+[contenteditable='true'] {
+  caret-color: var(--accent-text);
+}
+
 /* ---------- buttons ---------- */
 
 .btn {
@@ -187,16 +204,18 @@ a:hover {
   height: 26px;
   padding: 0 10px;
   border-radius: var(--radius-s);
-  border: 1px solid var(--border);
+  border: 1px solid var(--separator);
   background: var(--surface);
   color: var(--text);
   font-size: var(--fs-m);
   font-weight: 500;
+  line-height: 1.2;
   cursor: pointer;
   transition:
-    background var(--dur-fast) ease-out,
-    border-color var(--dur-fast) ease-out,
-    opacity var(--dur-fast) ease-out;
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    opacity var(--dur-fast) var(--ease-out);
   white-space: nowrap;
 }
 /* Icons never shrink: a scoped `.btn { width: 30px }` icon button used to
@@ -205,10 +224,11 @@ a:hover {
 .icon-btn > svg {
   flex-shrink: 0;
 }
-.btn:hover {
-  background: var(--hover);
+.btn:hover:not(:disabled) {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
 }
-.btn:active {
+.btn:active:not(:disabled) {
   opacity: 0.8;
 }
 .btn:disabled {
@@ -217,18 +237,19 @@ a:hover {
 }
 .btn.primary {
   background: var(--accent-solid);
-  border-color: transparent;
+  border-color: color-mix(in srgb, var(--accent-solid) 88%, var(--on-scrim));
   color: var(--accent-contrast);
+  font-weight: 600;
 }
-.btn.primary:hover {
-  /* 12% toward pure black (the letterbox token) — a darker press shade in
-     every theme without a second accent token. */
-  background: color-mix(in srgb, var(--accent-solid) 88%, var(--media-letterbox));
+.btn.primary:hover:not(:disabled) {
+  /* Brighten the edge while preserving contrast for custom accent fills. */
+  background: var(--accent-solid);
+  border-color: color-mix(in srgb, var(--accent-solid) 74%, var(--on-scrim));
 }
 .btn.danger {
   color: var(--danger);
 }
-.btn.danger:hover {
+.btn.danger:hover:not(:disabled) {
   background: var(--danger-soft);
   border-color: color-mix(in srgb, var(--danger) 40%, transparent);
 }
@@ -239,7 +260,7 @@ a:hover {
   border-color: transparent;
   color: var(--danger-contrast);
 }
-.btn.danger-solid:hover {
+.btn.danger-solid:hover:not(:disabled) {
   filter: brightness(1.06);
 }
 .btn.small {
@@ -251,8 +272,13 @@ a:hover {
   border-color: transparent;
   background: transparent;
 }
-.btn.ghost:hover {
-  background: var(--hover);
+.btn.ghost:where(:not(.danger)) {
+  color: var(--text-dim);
+}
+.btn.ghost:hover:not(:disabled, .danger) {
+  background: var(--surface-2);
+  border-color: var(--separator);
+  color: var(--text);
 }
 
 .icon-btn {
@@ -267,11 +293,15 @@ a:hover {
   color: var(--text-dim);
   cursor: pointer;
   font-size: var(--fs-s);
-  transition: background var(--dur-fast) ease-out, color var(--dur-fast) ease-out;
+  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
   flex-shrink: 0;
 }
-.icon-btn:hover {
+.icon-btn:hover:not(:disabled) {
   background: var(--hover);
+  color: var(--text);
+}
+.icon-btn:is(:active, [aria-expanded='true']):not(:disabled) {
+  background: var(--sel-fill);
   color: var(--text);
 }
 .icon-btn:disabled {
@@ -448,6 +478,19 @@ button.chip:focus-visible {
   outline-offset: 1px;
 }
 
+/* Browser-drawn surfaces take the palette too: text selection is the strong
+   accent tint (text tokens are measured on it, tokenContrast.test.ts) and
+   the caret is the text-safe accent. */
+::selection {
+  background: var(--accent-soft-strong);
+  color: inherit;
+}
+input,
+textarea,
+[contenteditable='true'] {
+  caret-color: var(--accent-text);
+}
+
 /* The reading surface (patterns.md "Reading surface"): one centred column —
    .read-col 760 px for prose, conversations and inboxes, .list-col 1200 px
    for lists and tables (a narrower pane fills it with --sp-6 sides);
@@ -489,6 +532,14 @@ button.chip:focus-visible {
    plane is --bg: between the Navigator glass and the --surface content.
    --side-bg is the plane a sticky section head paints (a pane on --surface
    sets it). */
+.section-divider {
+  border-block-end: 1px solid var(--separator);
+}
+.detail-title {
+  font-size: var(--detail-title-size);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
 .side-list {
   --side-bg: var(--bg);
   display: flex;
@@ -504,7 +555,7 @@ button.chip:focus-visible {
   display: flex;
   align-items: center;
   gap: 2px;
-  block-size: 44px;
+  block-size: var(--chrome-row-h);
   padding-inline: 16px 6px;
 }
 .side-pane-head.views,
@@ -515,7 +566,7 @@ button.chip:focus-visible {
 .sph-title {
   margin: 0;
   min-width: 0;
-  font-size: var(--fs-l);
+  font-size: var(--chrome-title-size);
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
@@ -537,38 +588,23 @@ button.chip:focus-visible {
   overflow-x: auto;
   scrollbar-width: none;
 }
-/* Views as the header (Files | Structure, Tables | Saved): underline tabs whose
-   2 px accent line sits on the header's own hairline, which runs the pane's
-   full width — the strip drops its own short border (as the Detail pane). */
+/* The tab pill's text shares the title's start edge. The header owns the hairline. */
 .side-pane-head.views {
-  padding-inline-start: 16px;
-  box-shadow: inset 0 -1px 0 var(--separator);
+  padding-inline-start: 8px;
 }
 .side-pane-head .sph-views {
-  align-self: stretch;
+  align-items: center;
 }
 .side-pane-head .sph-views .otabs {
   flex: 1;
-  align-self: stretch;
   padding-inline: 0;
   border: 0;
 }
-.side-pane-head .sph-views .otabs .otabs-list {
-  gap: 14px;
-}
-.side-pane-head .sph-views .otabs .otab {
-  padding-block: 0;
-  padding-inline: 2px;
-  margin-block-end: 0;
-  font-size: var(--fs-m);
-  font-weight: 500;
-}
-.side-pane-head .sph-views .otabs .otab.on {
-  font-weight: 600;
+.side-pane-head :is(.icon-btn, .btn) {
+  block-size: var(--chrome-control-h);
 }
 .side-pane-head .icon-btn {
-  inline-size: 28px;
-  block-size: 28px;
+  inline-size: var(--chrome-control-h);
 }
 .side-pane-head .sph-primary {
   color: var(--text);
@@ -738,6 +774,8 @@ button.chip:focus-visible {
   color: inherit;
   font: inherit;
   cursor: pointer;
+  text-align: start;
+  transition: color var(--dur-fast) var(--ease-out);
 }
 .side-section-head .ssh-btn:hover {
   color: var(--text);
@@ -1045,11 +1083,15 @@ button.chip:focus-visible {
 
 .segmented {
   display: inline-flex;
-  background: var(--surface-2);
-  border: 1px solid var(--border);
+  background: var(--bg);
+  border: 1px solid var(--separator);
   border-radius: var(--radius-s);
   padding: 2px;
   gap: 2px;
+}
+.ph-row .segmented,
+.side-pane-head .segmented {
+  block-size: var(--chrome-control-h);
 }
 .segmented > button {
   border: none;
@@ -1060,22 +1102,59 @@ button.chip:focus-visible {
   font-size: var(--fs-s);
   color: var(--text-dim);
   cursor: pointer;
-  transition: background var(--dur-fast) ease-out, color var(--dur-fast) ease-out;
+  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
 }
-.segmented > button:hover:not(:disabled) {
+.segmented > button:where(:hover):not(:disabled) {
+  background: var(--hover);
   color: var(--text);
 }
 .segmented > button.active,
 .segmented > button[aria-pressed='true'],
 .segmented > button[aria-selected='true'],
 .segmented > button[aria-checked='true'] {
-  background: var(--surface);
+  background: var(--surface-2);
   color: var(--text);
-  box-shadow: var(--shadow-card);
+  box-shadow: inset 0 0 0 1px var(--separator);
 }
 .segmented > button:disabled {
   opacity: var(--disabled-opacity);
   cursor: default;
+}
+
+/* Tabs in shared chrome use the same neutral pills and fixed control geometry. */
+:is(.page-header-bar .otabs, .side-pane-head .otabs) .otab {
+  min-block-size: var(--chrome-control-h);
+  padding-block: 0;
+  padding-inline: 8px;
+  margin-block-end: 0;
+  border: 0;
+  border-radius: var(--radius-s);
+  font-size: var(--fs-s);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+:is(.page-header-bar .otabs, .side-pane-head .otabs) .otab:hover:not(:disabled) {
+  background: var(--hover);
+}
+:is(.page-header-bar .otabs, .side-pane-head .otabs) .otab.on {
+  background: var(--sel-fill);
+  box-shadow: var(--sel-edge);
+}
+@media (pointer: coarse) {
+  :is(.page-header-bar .otabs, .side-pane-head .otabs) .otab {
+    min-block-size: var(--hit-min);
+  }
+}
+
+/* Compact chrome shares one trailing menu position. Leave its trigger row
+   visible and scroll long choices inside the space above the keyboard. */
+@media (max-width: 640px), (max-height: 500px) and (pointer: coarse) {
+  body:has([data-customize-view][aria-expanded='true']) .ctx-menu {
+    inset-inline: auto calc(var(--safe-end) + 8px) !important;
+    inset-block: calc(var(--safe-top) + var(--chrome-row-h) + 4px) auto !important;
+    max-block-size: max(0px, calc(100dvh - var(--safe-top) - var(--safe-bottom) - var(--kb-h) - var(--chrome-row-h) - 12px)) !important;
+  }
 }
 
 /* ---------- toggle pill (palette orchestrator + settings) ---------- */
@@ -1166,6 +1245,12 @@ button.chip:focus-visible {
 .mono {
   font-family: var(--font-mono);
   font-size: var(--fs-s);
+}
+/* Numbers that line up and don't jitter as they update (table columns,
+   counters, meters): put `num` on the cell or span. A module's own scoped
+   `.num` rule (alignment) still gets this. */
+.num {
+  font-variant-numeric: tabular-nums;
 }
 
 /* ---------- markdown body ---------- */
