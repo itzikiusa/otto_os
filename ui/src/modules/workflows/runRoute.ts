@@ -1,4 +1,4 @@
-// The Workflows module's addresses (ux.md §1.1): `#/workflows` (Runs),
+// The Workflows module's addresses (ux.md §1.1): `#/workflows` (landing), `#/workflows/runs` (Runs),
 // `#/workflows/all` (the definitions), `#/workflows/<wf>` (the editor),
 // `#/workflows/<wf>/optimize` and `#/workflows/<wf>/runs/<run>[/<node>[/<child>]]`
 // (the run page — the run header's "Copy link" and every notice hand it out). Also where a run came from,
@@ -23,11 +23,12 @@ export type WorkflowsView =
   | ({ view: 'run' } & RunRoute);
 
 /** router.parts → the screen. */
-export function parseWorkflowsRoute(parts: readonly string[]): WorkflowsView {
+export function parseWorkflowsRoute(parts: readonly string[], landing = 'runs'): WorkflowsView {
   const run = parseRunRoute(parts);
   if (run) return { view: 'run', ...run };
   const [, id, sub] = parts;
-  if (!id) return { view: 'runs' };
+  if (!id) return { view: landing === 'workflows' ? 'list' : 'runs' };
+  if (id === 'runs') return { view: 'runs' };
   if (id === 'all') return { view: 'list' };
   return sub === 'optimize' ? { view: 'optimize', workflowId: id } : { view: 'editor', workflowId: id };
 }

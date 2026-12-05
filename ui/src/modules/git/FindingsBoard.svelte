@@ -303,36 +303,34 @@
     <div class="fb-filters">
       <div class="fb-filter-row" role="group" aria-label="Filter by status">
         <span class="fb-filter-label" aria-hidden="true">Status</span>
-        <button class="fb-pill" class:active={statusFilter === 'all'} aria-pressed={statusFilter === 'all'} onclick={() => (statusFilter = 'all')}>
+        <button class="chip fb-filter-button" aria-pressed={statusFilter === 'all'} onclick={() => (statusFilter = 'all')}>
           All
         </button>
         {#each STATUSES as s}
           {#if statusCounts[s]}
             <button
-              class="fb-pill status-{s}"
-              class:active={statusFilter === s}
+              class="chip fb-filter-button {statusTone(s)}"
               aria-pressed={statusFilter === s}
               onclick={() => (statusFilter = statusFilter === s ? 'all' : s)}
             >
-              {statusLabel(s)} {statusCounts[s]}
+              {statusLabel(s)} <span class="num">{statusCounts[s]}</span>
             </button>
           {/if}
         {/each}
       </div>
       <div class="fb-filter-row" role="group" aria-label="Filter by severity">
         <span class="fb-filter-label" aria-hidden="true">Severity</span>
-        <button class="fb-pill" class:active={sevFilter === 'all'} aria-pressed={sevFilter === 'all'} onclick={() => (sevFilter = 'all')}>
+        <button class="chip fb-filter-button" aria-pressed={sevFilter === 'all'} onclick={() => (sevFilter = 'all')}>
           All
         </button>
         {#each SEVERITIES as s}
           {#if sevCounts[s]}
             <button
-              class="fb-pill sev2-{s}"
-              class:active={sevFilter === s}
+              class="chip fb-filter-button {sevTone(s)}"
               aria-pressed={sevFilter === s}
               onclick={() => (sevFilter = sevFilter === s ? 'all' : s)}
             >
-              {s} {sevCounts[s]}
+              {severityLabel(s)} <span class="num">{sevCounts[s]}</span>
             </button>
           {/if}
         {/each}
@@ -340,7 +338,7 @@
       <div class="fb-filter-row" role="group" aria-label="Group findings">
         <span class="fb-filter-label" aria-hidden="true">Group</span>
         {#each GROUPS as [g, label] (g)}
-          <button class="fb-pill" class:active={groupBy === g} aria-pressed={groupBy === g} onclick={() => (groupBy = g)}>{label}</button>
+          <button class="chip fb-filter-button" aria-pressed={groupBy === g} onclick={() => (groupBy = g)}>{label}</button>
         {/each}
         <span class="grow"></span>
         <button class="icon-btn fb-keys-btn" aria-label="Keyboard shortcuts" title="Keyboard shortcuts" aria-expanded={showKeys} onclick={() => (showKeys = !showKeys)}>?</button>
@@ -536,25 +534,6 @@
     width: 56px;
     flex-shrink: 0;
   }
-  .fb-pill {
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    color: var(--text-dim);
-    border-radius: 999px;
-    font-size: var(--fs-xs);
-    padding: 2px 8px;
-    cursor: pointer;
-    text-transform: capitalize;
-    line-height: 1.6;
-  }
-  .fb-pill:hover { color: var(--text); }
-  /* Active filter pill: the accent tint every selection uses. */
-  .fb-pill.active {
-    background: var(--accent-soft);
-    color: var(--accent-text);
-    border-color: var(--accent-line);
-    font-weight: 600;
-  }
 
   /* Cards */
   .fb-list { display: flex; flex-direction: column; gap: 8px; }
@@ -677,13 +656,9 @@
 
 
 
-  /* The filter pills reuse status-/sev2- classes for their idle tint, but the
-     .active rule above (green) must win — these are lower specificity by design. */
-  .fb-pill.status-verified:not(.active) { color: var(--text); }
-
   @media (max-width: 1024px) {
     .fb-loc { max-width: 100%; }
-    .fb-pill { min-height: 30px; padding-block: 4px; }
+    .fb-filter-button { min-block-size: var(--hit-min); }
     .fb-select { inline-size: 20px; block-size: 20px; }
   }
 </style>

@@ -195,7 +195,7 @@ test('monitor switch persists immediately and preserves unsaved probe settings',
   await page.getByTestId('k8s-monitor-interval').fill('180');
   await page.getByRole('button', { name: 'Test probes', exact: true }).click();
   const dialog = page.getByRole('dialog');
-  await dialog.getByRole('button', { name: 'Run', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Save & test', exact: true }).click();
   await expect.poll(() => writes.length).toBe(2);
   await expect(dialog).toContainText('fixture');
   await page.keyboard.press('Escape');

@@ -3,10 +3,10 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import * as readline from 'node:readline';
 import { existsSync, mkdtempSync, readFileSync, unlinkSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apiCtx } from './seed';
-import { expectMcpJsonHoldsNoCredential, openPage } from './helpers';
+import { openPage } from './helpers';
 
 // API Client through MCP: route contracts, inward/outward catalogs, and the
 // agent source marker in the live History UI. Desktop-browser project only.
@@ -233,7 +233,7 @@ test('inward mcp-tools advertises the API tools and lists the seeded request', a
       method: 'GET',
       url: upstreamUrl,
     });
-    // Spawning an agent session is what renders the workspace `.mcp.json`.
+    // A shell session carries the session-scoped bridge environment.
     const session = await postJson<{ id: string }>(
       ctx,
       `${base}/api/v1/workspaces/${workspace.id}/sessions`,
@@ -248,20 +248,11 @@ test('inward mcp-tools advertises the API tools and lists the seeded request', a
     const token = readFileSync(tokenFile, 'utf8');
     unlinkSync(tokenFile);
 
-    const mcpRaw = readFileSync(join(bridgeRoot, '.mcp.json'), 'utf8');
-    const mcpDoc = JSON.parse(mcpRaw) as {
-      mcpServers?: Record<string, { command: string; args: string[]; env?: Record<string, string> }>;
-    };
-    const otto = mcpDoc.mcpServers?.otto;
-    expect(otto, '.mcp.json must contain the otto MCP server').toBeTruthy();
-    expectMcpJsonHoldsNoCredential(mcpRaw, token);
-
-    // `.mcp.json` is deliberately identity-neutral (references only — the daemon
-    // never persists a session token into a file several sessions share), so the
-    // routing env is ours to supply. Run the binary under test and point it at the
-    // isolated e2e daemon with a token/workspace that exist THERE.
+    // Workspace manifests belong to providers that read them. Start the bridge
+    // with the shell's scoped token against the isolated daemon.
+    expect(existsSync(join(bridgeRoot, '.mcp.json'))).toBe(false);
     const mcp = new McpStdio(
-      process.env.OTTO_E2E_BIN ?? otto!.command,
+      process.env.OTTO_E2E_BIN ?? join(homedir(), 'Library', 'Application Support', 'Otto', 'bin', 'ottod'),
       ['mcp-tools'],
       bridgeEnv({
         OTTO_MCP_BASE: base,

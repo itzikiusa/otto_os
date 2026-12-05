@@ -96,10 +96,15 @@
 </div>
 
 <style>
+  .run-row { border-block-end: 1px solid var(--separator); }
+  .run-row :global(.tr-row) { border-radius: 0; }
+  .run-row.kbd-focus :global(.tr-row),
+  .run-row:has(:global(.tr-main:focus-visible)) :global(.tr-row) { background: var(--accent-soft); }
+  .run-row.kbd-focus :global(.tr-title),
+  .run-row:has(:global(.tr-main:focus-visible)) :global(.tr-title) { color: var(--accent-text); }
   .run-row.kbd-focus {
     outline: 2px solid var(--accent-text);
     outline-offset: -2px;
-    border-radius: var(--radius-m);
   }
   .ctx { min-inline-size: 0; }
   .l3-wrap { display: flex; flex-direction: column; gap: 4px; min-inline-size: 0; width: 100%; }

@@ -6,6 +6,7 @@ export interface FlowSessionRef {
   runId: string;
   rootSessionId: string | null;
   status: FlowRunStatus;
+  presetName?: string;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -18,8 +19,8 @@ class FlowRunState {
     // Compare creation across runs, and revisions within one run.
     const key = cur?.runId === ref.runId ? 'updatedAt' : 'createdAt';
     if (cur && Date.parse(ref[key] ?? '') < Date.parse(cur[key] ?? '')) return;
-    if (cur?.runId === ref.runId && (!ref.createdAt || !ref.updatedAt)) {
-      ref = { ...ref, createdAt: ref.createdAt ?? cur.createdAt, updatedAt: ref.updatedAt ?? cur.updatedAt };
+    if (cur?.runId === ref.runId) {
+      ref = { ...ref, presetName: ref.presetName ?? cur.presetName, createdAt: ref.createdAt ?? cur.createdAt, updatedAt: ref.updatedAt ?? cur.updatedAt };
     }
     if (!live && cur && cur.runId === ref.runId && cur.rootSessionId === ref.rootSessionId &&
         cur.status === ref.status && cur.createdAt === ref.createdAt && cur.updatedAt === ref.updatedAt) return;

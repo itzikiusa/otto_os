@@ -1,7 +1,7 @@
 <script lang="ts">
   // Detailed Security Posture card (`E-12`): displays the overall verdict,
   // categorized diagnostic checks (sorted fail -> warn -> pass), inline/expandable
-  // remediation guidance, relative `checked_at` timestamp, and a Refresh control.
+  // remediation guidance and a relative `checked_at` timestamp.
   import type { SecurityPostureCheck, SecurityPostureResp } from '../../lib/api/types';
   import Badge from '../../lib/components/Badge.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -87,30 +87,19 @@
       </div>
     </div>
 
-    <div class="sp-header-actions">
-      {#if posture && hasChecksField && counts.total > 0}
-        <div class="sp-counts" aria-label="Check counts">
-          {#if counts.fail > 0}
-            <Badge tone="bad" label={`${counts.fail} fail`} />
-          {/if}
-          {#if counts.warn > 0}
-            <Badge tone="warn" label={`${counts.warn} warn`} />
-          {/if}
-          {#if counts.pass > 0}
-            <Badge tone="ok" label={`${counts.pass} pass`} />
-          {/if}
-        </div>
-      {/if}
-      <button
-        type="button"
-        class="btn small"
-        disabled={loading}
-        onclick={onrefresh}
-      >
-        <Icon name="refresh" size={12} />
-        {loading ? 'Refreshing…' : 'Refresh'}
-      </button>
-    </div>
+    {#if posture && hasChecksField && counts.total > 0}
+      <div class="sp-counts" aria-label="Check counts">
+        {#if counts.fail > 0}
+          <Badge tone="bad" label={`${counts.fail} fail`} />
+        {/if}
+        {#if counts.warn > 0}
+          <Badge tone="warn" label={`${counts.warn} warn`} />
+        {/if}
+        {#if counts.pass > 0}
+          <Badge tone="ok" label={`${counts.pass} pass`} />
+        {/if}
+      </div>
+    {/if}
   </header>
 
   <div class="sp-body">
@@ -214,6 +203,7 @@
   }
   .sp-card {
     margin-block-start: 12px;
+    max-inline-size: var(--settings-col);
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: var(--radius-m);
@@ -263,12 +253,6 @@
   }
   .sp-sep {
     color: var(--text-dim);
-  }
-  .sp-header-actions {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 8px;
   }
   .sp-counts {
     display: inline-flex;

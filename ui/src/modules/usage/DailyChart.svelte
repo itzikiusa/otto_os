@@ -202,11 +202,12 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
     gap: var(--sp-4);
   }
   h3 {
     margin: 0;
-    font-size: var(--fs-m);
+    font-size: var(--fs-xl);
     font-weight: 600;
   }
   .usage-chart {

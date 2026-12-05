@@ -202,14 +202,24 @@ test('a focused chat pane gets the details card in the Side panel', async ({ pag
   await expect(row(page, threadId)).toBeVisible({ timeout: 30_000 });
   await row(page, threadId).click();
   await expect(page.getByTestId(`thread-pane-${threadId}`)).toBeVisible({ timeout: 20_000 });
-  await page.locator('.rstrip').getByRole('button', { name: 'Session', exact: true }).click();
+  if (!(await page.locator('#side-panel-content').isVisible())) await page.keyboard.press('Meta+j');
+  const selectSideTab = async (name: string) => {
+    await expect(page.getByTestId('rpanel-tabs')).toBeVisible();
+    const tab = page.getByTestId('rpanel-tabs').getByRole('tab', { name, exact: true });
+    if (await tab.isVisible()) await tab.click();
+    else {
+      await page.getByTestId('rpanel-add-tab').click();
+      await page.getByRole('menuitemcheckbox', { name, exact: true }).click();
+    }
+  };
+  await selectSideTab('Session');
   const card = page.getByTestId('agents-details-card');
   await expect(card.getByTestId('thread-details-card')).toBeVisible({ timeout: 20_000 });
   await expect(card.getByTestId('details-folder')).toHaveAttribute('title', new RegExp(`${dir.split('/').pop()}$`));
   await shots(page, 'agents-thread-pane-details');
   // Outside a repository the card says so; the Git tab does not say it again (design review 2, N2).
   await expect(card).toContainText('Not a git repository', { timeout: 15_000 });
-  await page.locator('.rstrip').getByRole('button', { name: 'Git', exact: true }).click();
+  await selectSideTab('Git');
   await expect(page.locator('.rpanel')).not.toContainText('isn’t a git repository');
   await expect(page.locator('.rpanel').getByRole('button', { name: 'Open Git module' })).toHaveCount(0);
   await shots(page, 'agents-thread-pane-git');

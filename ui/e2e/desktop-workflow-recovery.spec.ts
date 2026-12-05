@@ -34,7 +34,7 @@ test('workflow preflight identifies a broken step and cron editing preserves dis
     await page.getByRole('button', { name: 'Preview / validate', exact: true }).click();
     await expect(page.locator('.add-form')).toContainText('Next fires (Asia/Jerusalem)');
     await page.getByRole('button', { name: 'Save trigger', exact: true }).click();
-    await expect(page.locator('.trig-spec')).toHaveText('Cron 15 10 * * 1-5 · Asia/Jerusalem');
+    await expect(page.locator('.trig-spec')).toHaveText('Weekdays at 10:15 · Asia/Jerusalem');
     const saved = await (await ctx.get(`${base}/api/v1/workflows/${workflow}/triggers`)).json();
     expect(saved).toHaveLength(1);
     expect(saved[0]).toMatchObject({ enabled: false, spec: { expr: '15 10 * * 1-5', timezone: 'Asia/Jerusalem', future_extension: 'preserved' } });
@@ -56,14 +56,19 @@ test('loop run exposes durable attempts and retains its pinned version after edi
     expect(started.ok(), await started.text()).toBeTruthy();
     const runId = (await started.json()).id;
     await expect.poll(async () => (await (await ctx.get(`${base}/api/v1/workflow-runs/${runId}`)).json()).status, { timeout: 30_000 }).toBe('success');
-    const run = await (await ctx.get(`${base}/api/v1/workflow-runs/${runId}`)).json();
+    const runUrl = `${base}/api/v1/workflow-runs/${runId}`;
+    const run = await (await ctx.get(runUrl)).json();
     expect(run.workflow_version).toBe(1);
     expect(run.checkpoints).toHaveLength(2);
-    expect(run.checkpoints.find((step: { node_id: string }) => step.node_id === 'loop#1.0')).toMatchObject({ status: 'success', attempts: 1, output: { done: true, _iteration: 1 } });
-    expect(run.checkpoints.find((step: { node_id: string }) => step.node_id === 'loop')).toMatchObject({ status: 'success', attempts: 1, output: { iterations: 1, satisfied: true } });
+    const step = await ctx.get(`${runUrl}/checkpoints/${encodeURIComponent('loop#1.0')}`);
+    expect(step.ok(), await step.text()).toBeTruthy();
+    expect((await step.json()).body).toMatchObject({ status: 'success', attempts: 1, output: { done: true, _iteration: 1 } });
+    const loop = await ctx.get(`${runUrl}/checkpoints/loop`);
+    expect(loop.ok(), await loop.text()).toBeTruthy();
+    expect((await loop.json()).body).toMatchObject({ status: 'success', attempts: 1, output: { iterations: 1, satisfied: true } });
     const changed = await ctx.patch(`${base}/api/v1/workflows/${workflow}`, { data: { graph: { nodes: [{ id: 'next', kind: 'log', name: 'New version' }], edges: [] } } });
     expect(changed.ok(), await changed.text()).toBeTruthy();
     expect((await changed.json()).version).toBe(2);
-    expect((await (await ctx.get(`${base}/api/v1/workflow-runs/${runId}`)).json()).workflow_version).toBe(1);
+    expect((await (await ctx.get(runUrl)).json()).workflow_version).toBe(1);
   } finally { await ctx.dispose(); }
 });

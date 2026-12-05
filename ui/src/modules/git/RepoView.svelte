@@ -11,7 +11,8 @@
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
-  import Icon from '../../lib/components/Icon.svelte';
+  import { plural } from '../../lib/plural';
+  import Notice from '../../lib/components/Notice.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { copyTextOrThrow } from '../../lib/clipboard';
   import { toasts } from '../../lib/toast.svelte';
@@ -254,21 +255,19 @@
 <div class="repoview">
   <!-- In-progress merge banner (shown when not already in the resolver). -->
   {#if merging && !resolving}
-    <div class="merge-banner">
-      <Icon name="merge" size={13} />
-      <span>
-        {#if opLabel}
-          A {opLabel} is in progress{#if conflictSeed.source}{' '}(<span class="mono">{conflictSeed.source}</span>){/if}.
-        {:else}
-          Conflicted files need resolution (e.g. from a stash pop).
-        {/if}
-        {#if conflictSeed.files.length > 0}
-          {conflictSeed.files.length === 1 ? '1 file needs' : `${conflictSeed.files.length} files need`} resolution.
-        {/if}
-      </span>
-      <span class="grow"></span>
-      <button class="btn small primary" onclick={openResolver}>Resolve conflicts</button>
-    </div>
+    <Notice
+      tone="warn"
+      icon="merge"
+      title={opLabel ? `A ${opLabel} is in progress` : 'Conflicted files need resolution'}
+      action={{ label: 'Resolve conflicts', onclick: openResolver }}
+    >
+      {#if conflictSeed.source}
+        (<span class="mono">{conflictSeed.source}</span>)
+      {/if}
+      {#if conflictSeed.files.length > 0}
+        {plural(conflictSeed.files.length, 'file')} {conflictSeed.files.length === 1 ? 'needs' : 'need'} resolution.
+      {/if}
+    </Notice>
   {/if}
 
   <div class="rv-body">
@@ -336,7 +335,7 @@
         onretry={() => loadStatus(repo.id, true)}
       />
     {:else}
-      <div style="padding: 16px"><Skeleton rows={5} height={36} /></div>
+      <Skeleton rows={5} height={36} label="repository status" />
     {/if}
   </div>
 </div>
@@ -377,27 +376,6 @@
     height: 100%;
     min-height: 0;
   }
-  .merge-banner {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 14px;
-    background: var(--warning-soft);
-    border-bottom: 1px solid var(--border);
-    color: var(--text);
-    font-size: var(--fs-s);
-  }
-  .merge-banner > :global(svg) {
-    color: var(--warning);
-    flex-shrink: 0;
-  }
-  .merge-banner .mono {
-    font-family: var(--font-mono);
-    font-weight: 600;
-  }
-  .merge-banner .grow {
-    flex: 1;
-  }
   .rv-body {
     flex: 1;
     min-height: 0;
@@ -413,7 +391,7 @@
     overflow-y: auto;
     overscroll-behavior: contain;
     -webkit-overflow-scrolling: touch;
-    padding: 0 14px;
+    padding-inline: 14px;
     box-sizing: border-box;
   }
 </style>

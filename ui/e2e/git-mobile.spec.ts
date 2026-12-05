@@ -224,23 +224,21 @@ test('graph: commit drill shows a multi-file diff that scrolls and fits', async 
   await expectDiffCodeReachable(page);
 });
 
-test('graph: Branches is a list pane — a phone pushes the graph, the detail is a sheet', async ({ page }) => {
+test('graph: phone opens directly on the commit graph, Branches opens on demand, detail is a sheet', async ({ page }) => {
   await page.goto(`/#/git/${repoId}/graph`);
   const current = page.locator('.refs-panel .ref-row.current');
-  await expect(current).toBeVisible({ timeout: 25_000 });
   const graph = page.locator('.graph-row').first();
+  await expect(graph).toBeVisible({ timeout: 25_000 });
   if (pushes(page)) {
-    // The list is the page (the checked-out branch marked); a tap pushes the
-    // graph with "‹ Branches", and Back keeps the picked branch marked.
-    await expect(graph).toBeHidden();
+    // Precision Studio opens History directly on the commit graph; "Back to Branches"
+    // reveals the Branches list, and tapping a branch returns to the graph.
+    await expect(page.getByTestId('git-detail')).toHaveCount(0);
+    await page.getByRole('button', { name: 'Back to Branches' }).tap();
+    await expect(current).toBeVisible({ timeout: 15_000 });
+    await expect(current).toHaveAttribute('aria-selected', 'true');
     await current.tap();
     await expect(graph).toBeVisible({ timeout: 15_000 });
     await expect(current).toBeHidden();
-    await expect(page.getByTestId('git-detail')).toHaveCount(0); // the graph, not a sheet over it
-    await page.getByRole('button', { name: 'Back to Branches' }).tap();
-    await expect(current).toBeVisible();
-    await expect(current).toHaveAttribute('aria-selected', 'true');
-    await current.tap();
   }
   await expect(graph).toBeVisible();
   // A commit's detail is a sheet over the graph; its Close returns to it.

@@ -889,17 +889,16 @@
   .prd-repo.link { color: var(--text-dim); } .dir-arrow { display: inline-block; } :global([dir='rtl']) .dir-arrow { transform: scaleX(-1); }
 
   @media (max-width: 1024px) {
-    /* One scroller for the whole PR: the header scrolls away with the content
-       (a fixed header left a phone in landscape 0 px for the diff), and the
-       diff's toolbar pins to the top of THIS scroller — so the diff must not
-       be a scroller of its own here (its phone default for bare hosts). */
+    /* One scroller keeps the diff toolbar sticky without trapping it under
+       a fixed PR header on short landscape screens. */
     .prd { overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; }
     .prd-head, .prd-body, .prd-code { flex: none; min-height: auto; overflow: visible; }
     .prd-code :global(.diff) { overflow-y: visible; }
     .prd-head { padding: 10px 12px 0; }
     .prd-actions { flex-wrap: wrap; flex: 1 1 100%; }
-    .prd-actions .btn { height: 44px; } /* finger-sized */
-    .prd-actions .icon-only { min-inline-size: 44px; } .prd-actions > :global(.btn:not(.icon-only)) { flex: 1 1 0; max-inline-size: 260px; justify-content: center; } /* one even row */
+    .prd-actions > button { min-block-size: var(--hit-min); }
+    .prd-actions .icon-only { min-inline-size: var(--hit-min); }
+    .prd-actions > button:not(.icon-only) { flex: 1 1 0; max-inline-size: 260px; }
     .prd-tabs button, .edit-btn { min-block-size: 44px; }
     .prd-meta { flex-wrap: wrap; }
     .prd-title-input { height: 38px; font-size: 16px; } /* ui-guards: allow — 16px stops iOS zoom-on-focus */

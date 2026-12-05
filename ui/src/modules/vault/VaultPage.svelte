@@ -1,14 +1,20 @@
 <script lang="ts">
   import { loadErrorText } from '../../lib/loadError';
-  import { announce, announceShown } from '../../lib/announce.svelte';
+  import { announce, announceShown, focusAppContent } from '../../lib/announce.svelte';
   // Vault v3 — the docs home: a list pane with Files | Search | Tags views
   // (ListDetail: push on a phone), the note or graph in the content, and Note
   // details as the page's Detail pane. Files on disk are the truth; the
   // daemon keeps a derived index.
-  import { onMount, untrack } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import { focusOnMount } from '../../lib/focusOnMount';
   import Icon from '../../lib/components/Icon.svelte';
+  import Badge from '../../lib/components/Badge.svelte';
+  import Notice from '../../lib/components/Notice.svelte';
   import { toasts } from '../../lib/toast.svelte';
+  import CustomizeViewButton, { customizeViewItems } from '../../lib/components/CustomizeViewButton.svelte';
+  import { pagePrefs } from '../../lib/stores/pagePrefs.svelte';
+  import { vaultView } from './vaultView';
+  import { openDailyNote } from './dailyNote';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -22,7 +28,7 @@
   import { pageNav } from '../../lib/components/side/pageNav.svelte';
   import { DetailOpen } from '../../lib/components/side/detailOpen.svelte';
   import Tabs from '../../lib/components/Tabs.svelte';
-  import { onTabKey } from '../../lib/tabKeys';
+  import { nextTabIndex } from '../../lib/tabKeys';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
@@ -34,13 +40,36 @@
   import { DocsAgentsLazy, FileViewerLazy, GraphLazy, NewNoteDialogLazy, RecoveryLazy, SearchPanelLazy, SwitcherLazy, TagsPanelLazy } from './lazyViews';
   import NoteView from './NoteView.svelte';
   import SearchIndexChip, { rebuildSearchIndex } from './SearchIndexChip.svelte';
-  import { clearVaultAssetCache, readingStats } from './noteDomHelpers';
+  import { clearVaultAssetCache } from './noteDomHelpers';
+  import { searchIndexChip, searchIndexNotice } from './searchIndex';
   import { vault } from './vault.svelte';
   import { handleVaultChord, openVaultSwitcherMenu, openVaultTabMenu } from './vaultTabMenu';
-  import { consumeVaultDeepLink } from './ottoRefs';
+  import { consumeVaultDeepLink, parseVaultDeepLink } from './ottoRefs';
   import { registerVaultPort } from '../../lib/uiCommands/vaultPort';
   import PathField from '../../lib/components/PathField.svelte';
   import Modal from '../../lib/components/Modal.svelte';
+
+  const tabId = $props.id();
+
+  function navigateTabs(e: KeyboardEvent, index: number): void {
+    if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+    const strip = (e.currentTarget as HTMLElement).closest('.tabstrip');
+    if (!strip) return;
+    const next = nextTabIndex(e.key, index, vault.tabs.length, { rtl: getComputedStyle(strip).direction === 'rtl' });
+    if (next < 0) return;
+    e.preventDefault();
+    strip.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus();
+    void vault.activateTab(next);
+  }
+
+  async function closeDocumentTab(index: number): Promise<void> {
+    await vault.closeTab(index);
+    await tick();
+    if (document.activeElement !== document.body) return;
+    const selected = document.getElementById(`${tabId}-${vault.activeTab}`);
+    if (selected) selected.focus();
+    else void focusAppContent();
+  }
 
   // -- Note details: the page's Detail pane ---------------------------------------
   // Beside the note (inline) it follows the person's last choice, kept under
@@ -50,7 +79,7 @@
   const details = new DetailOpen('otto_vault_right_open');
   const detailsShown = $derived(vault.centerMode === 'note' && !!vault.note && details.open);
   // The pane's two views: the note's details, or "Refine with Otto" (a live
-  // agent on this note; NoteView's sparkle button and the tree's Review + fix
+  // agent on this note; NoteView's More menu and the tree's Review + fix
   // open it). Another note starts on Details again.
   let detailView = $state<'details' | 'refine'>('details');
   const DETAIL_VIEWS = [
@@ -78,7 +107,7 @@
     });
   });
   const setDetails = (show: boolean): void => details.set(show);
-  // a11y-6-01: a backlinks refresh failure is announced at its edge (the status-bar glyph is no live region).
+  // a11y-6-01: a backlinks refresh failure is announced at its edge while a note is open.
   const backlinksError = $derived(vault.note ? (vault.backlinksError ?? '') : '');
   $effect(() => { if (backlinksError) announce(`Couldn’t refresh the backlinks. ${backlinksError}`); });
   $effect(() => registerVaultPort(vault)); // otto.ui_vault_* drive the store while the page is up (lib/uiCommands/vaultPort.ts)
@@ -149,24 +178,35 @@
       : []);
   });
 
-  /** Header ⋯: less-used views and actions (the toolbar keeps ≤5 controls).
-   *  On a phone list page the toolbar's buttons give way to the pane's
-   *  header, so its views come along here. */
+  const pinned = $derived(pagePrefs.pinnedActions(vaultView.pageId, vaultView.defaultActions));
+  const tools = $derived([
+    { id: 'new-note', label: 'New note', icon: 'plus', action: () => openNewNote('') },
+    { id: 'daily-note', label: 'Daily note', icon: 'calendar', action: () => void openDailyNote() },
+    ...(vault.centerMode === 'note' && vault.note ? [{
+      id: 'right-panel', label: 'Note details', icon: 'info', checked: detailsShown,
+      action: () => setDetails(!detailsShown),
+    } as const] : []),
+  ] as const);
   function moreItems(): MenuItem[] {
     if (!vault.current) return [];
-    const listPage = viewport.navDrawer && !phoneOpen;
     return [
-      ...(listPage
-        ? [
-            { label: 'Graph view', icon: 'share', checked: vault.centerMode === 'graph', action: toggleGraph },
-            { label: 'Docs agent', icon: 'zap', checked: vault.centerMode === 'docs-agents', action: toggleDocsAgents },
-            { label: 'Quick switcher', icon: 'search', hint: '⌘O', action: () => (vault.switcherOpen = true) },
-            { separator: true },
-          ] satisfies MenuItem[]
-        : []),
+      ...tools.filter(({ id }) => (onPhoneList && id !== 'new-note') || !pinned.includes(id)),
+      ...(onPhoneList ? [
+        { label: 'Graph view', icon: 'share', checked: vault.centerMode === 'graph', action: toggleGraph },
+        { label: 'Docs agent', icon: 'zap', checked: vault.centerMode === 'docs-agents', action: toggleDocsAgents },
+        { label: 'Quick switcher', icon: 'search', hint: '⌘O', action: () => (vault.switcherOpen = true) },
+        { label: 'Customize view', icon: 'sliders', action: () => ctxMenu.showAt(null, customizeViewItems(vaultView), { align: 'end' }) },
+        { separator: true },
+      ] satisfies MenuItem[] : []),
       { label: 'Edit history', icon: 'clock', action: () => void vault.openHistory() },
       { label: 'Trash and restore', icon: 'trash', action: () => void vault.openTrash() },
-      { label: 'Rebuild search index', icon: 'refresh', action: () => void rebuildSearchIndex() },
+      { label: 'Rebuild search index', icon: 'refresh', hint: searchIndex ? searchIndexChip(searchIndex) : undefined, title: searchIndex ? searchIndexNotice(searchIndex) : undefined, action: () => void rebuildSearchIndex() },
+      ...(scanError ? [{ label: 'Rescan vault', icon: 'refresh', action: () => void vault.rescan() }] : []),
+      ...(trackedRecovery.length ? [{ label: 'Note history is in git', icon: 'warning', action: explainTrackedRecovery }] : []),
+      ...(vault.current.okf ? [{
+        label: okfStatus, icon: 'info', disabled: vault.centerMode !== 'note',
+        action: () => openDetailSection('okf'),
+      }] : []),
     ];
   }
 
@@ -181,7 +221,6 @@
     vault.leftMode = id;
     if (id === 'tags') void vault.loadTags();
   }
-  const newNote = { icon: 'plus' as const, label: 'New note (⌘N)', onclick: () => openNewNote('') };
 
   function toggleGraph(): void {
     vault.centerMode = vault.centerMode === 'graph' ? (vault.note ? 'note' : 'empty') : 'graph';
@@ -198,18 +237,11 @@
     }
   }
 
-  // -- landing note ----------------------------------------------------------------
-  // A vault never opens onto a bare "open a note" pane: on a first visit (no
-  // saved tabs/view for this vault) its root index/README note opens by itself.
-  // Once per vault per mount, so closing it lands on the empty state instead.
   const INDEX_NAMES = ['index.md', 'readme.md', '_index.md'];
-  const indexNote = $derived.by(() => {
-    for (const name of INDEX_NAMES) {
-      const hit = vault.roots.find((r) => r.entry.kind === 'note' && r.entry.name.toLowerCase() === name);
-      if (hit) return hit.entry.path;
-    }
-    return null;
-  });
+  const rootNotes = $derived(vault.roots.filter(({ entry }) => entry.kind === 'note'));
+  const indexNote = $derived(
+    INDEX_NAMES.map((name) => rootNotes.find(({ entry }) => entry.name.toLowerCase() === name)?.entry.path).find(Boolean),
+  );
   // Phone push (ListDetail): whatever the content shows is the page; Back
   // returns to the list with the open note still marked. Only explicit open
   // intents (openIntentSeq) push again so background autosave never undoes Back.
@@ -229,31 +261,86 @@
     !!vault.current && vault.roots.length === 0 && !vault.treeLoading && !vault.treeError && (vault.status?.notes ?? vault.current.notes) === 0,
   );
 
-  let autoIndexFor: number | null = null;
-  $effect(() => {
-    if (viewport.navDrawer) return;
-    const id = vault.current?.id;
-    const path = indexNote;
-    if (id == null || !path || autoIndexFor === id) return;
-    if (vault.centerMode !== 'empty' || vault.tabs.length > 0) return;
-    // A saved view (tabs, or graph/docs-agents/trash) is restored by the
-    // store — don't race it.
-    let saved: { tabs?: unknown; mode?: unknown } = {};
+  const onPhoneList = $derived(viewport.navDrawer && !phoneOpen && !vaultEmpty);
+  const listPrimary = $derived(onPhoneList && pinned.includes('new-note') ? { icon: 'plus' as const, label: 'New note (⌘N)', onclick: () => openNewNote('') } : undefined);
+
+  let landingFor: number | undefined;
+  let landing = $state.raw<{ id: number; workspace: string } | null>(null);
+  const openingNote = $derived(landing !== null && landing.id === vault.current?.id && landing.workspace === vault.wsId);
+  let landingError = $state('');
+  let deepLinksPending = $state(0);
+
+  async function openLandingNote(id: number, preferNote = false): Promise<void> {
+    const workspace = vault.wsId;
+    let version = vault.noteNavigationVersion;
+    const request = { id, workspace };
+    const canOpen = () => landing === request && vault.current?.id === id && vault.wsId === workspace
+      && (preferNote ? vault.centerMode !== 'note' : vault.centerMode === 'empty' && !vault.tabs.length)
+      && !deepLinksPending && vault.noteNavigationVersion === version;
+    landing = request;
+    landingError = '';
+    const tryPath = async (path: string): Promise<void> => {
+      if (!canOpen()) return;
+      if (!preferNote) phoneBack = true;
+      const opening = vault.open(path, { reveal: preferNote });
+      version = vault.noteNavigationVersion;
+      await opening;
+    };
     try {
-      saved = JSON.parse(lsGet(`otto_vault_tabs:${id}`) ?? '{}') ?? {};
-    } catch {
-      /* corrupt blob — treat as a first visit */
+      const recent = vault.recentPaths[0];
+      const fallback = indexNote !== recent ? indexNote : undefined;
+      const firstRootNote = rootNotes.find(({ entry }) => entry.path !== recent)?.entry.path;
+      if (recent) await tryPath(recent);
+      if (!canOpen()) return;
+      const path = fallback ?? firstRootNote ?? (await vault.switcherQuery('')).find((hit) => hit.path !== recent)?.path;
+      if (path) await tryPath(path);
+    } catch (e) {
+      if (canOpen()) landingError = loadErrorText(e);
+    } finally {
+      if (landing === request) landing = null;
     }
-    const hasTabs = Array.isArray(saved.tabs) && saved.tabs.length > 0;
-    const mode = typeof saved.mode === 'string' ? saved.mode : 'empty';
-    if (hasTabs || (mode !== 'empty' && mode !== 'note')) return;
-    autoIndexFor = id;
-    void vault.open(path);
+  }
+
+  $effect(() => {
+    const id = vault.current?.id;
+    const deepLink = parseVaultDeepLink(router.parts);
+    if (id === undefined || vault.loading || vault.treeLoading || vault.treeError || deepLinksPending
+      || (deepLink && vault.vaults.some((v) => v.id === deepLink.vaultId))) return;
+    if (landingFor === id) return;
+    const arrival = untrack(() => pagePrefs.defaultView(vaultView.pageId, ''));
+    if (arrival === 'graph' || arrival === 'search' || arrival === 'note') {
+      landingFor = id;
+      untrack(() => {
+        if (arrival === 'graph') {
+          if (vault.centerMode !== 'graph') toggleGraph();
+        } else if (arrival === 'search') {
+          setMode('search');
+          vault.listRevealSeq += 1;
+          vault.searchFocusSeq += 1;
+        } else {
+          setMode('files');
+          const active = vault.tabs[vault.activeTab];
+          const noteIndex = active?.kind === 'note' ? vault.activeTab : vault.tabs.findIndex((tab) => tab.kind === 'note');
+          if (vault.centerMode !== 'note' && noteIndex >= 0) void vault.activateTab(noteIndex);
+          else if (vault.centerMode !== 'note') void openLandingNote(id, true);
+        }
+      });
+      return;
+    }
+    landingError = '';
+    if (!rootNotes.length && !vault.recentPaths.length && !(vault.status?.notes ?? vault.current?.notes)) return;
+    landingFor = id;
+    if (vault.centerMode === 'empty' && !vault.tabs.length && !vault.noteOpenError) untrack(() => void openLandingNote(id));
   });
 
   const scanning = $derived(vault.status?.scan_state === 'scanning');
   const scanError = $derived(vault.status?.scan_state.startsWith('error') ?? false);
   const trackedRecovery = $derived(vault.status?.tracked_recovery ?? []);
+  const searchIndex = $derived(vault.status?.search_index ?? null);
+  const runCount = $derived(vault.activeDocsRuns.length);
+  const okfStatus = $derived(vault.okfReport
+    ? vault.okfReport.conformant ? 'OKF valid' : `OKF issues (${vault.okfReport.errors.length})`
+    : 'OKF enabled');
   function explainTrackedRecovery(): void {
     const cmd = `git rm --cached -r ${trackedRecovery.join(' ')}`;
     toasts.info(
@@ -268,6 +355,7 @@
   onMount(() => {
     vault.startPolling();
     return () => {
+      landing = null;
       vault.stopPolling();
       clearVaultAssetCache();
     };
@@ -278,7 +366,6 @@
     setDetails(true);
     vault.openDetailSection(section);
   }
-  const footerStats = $derived(vault.note ? readingStats(vault.editing ? vault.draft : vault.note.raw) : null);
 
   // Leaving the Vault lands a pending autosave first (never asks: the vault
   // auto-saves and keeps a local draft). Moves inside the Vault are the
@@ -291,7 +378,13 @@
     const id = ws.current?.id ?? '';
     if (id && id !== lastWs) { lastWs = id; void vault.load(); }
   });
-  $effect(() => { if (vault.vaults.length) void consumeVaultDeepLink(router.parts, vault, router); });
+  $effect(() => {
+    const parts = router.parts;
+    if (vault.vaults.length && parseVaultDeepLink(parts)) untrack(() => {
+      deepLinksPending += 1;
+      void consumeVaultDeepLink(parts, vault, router).finally(() => { deepLinksPending -= 1; });
+    });
+  });
 </script>
 
 <svelte:window onkeydown={onKeydown} />
@@ -302,6 +395,7 @@
   <PageHeader title={vault.current?.name ?? 'Vault'} class="vault-header" more={vault.current ? moreItems : undefined}>
     {#snippet titleContent()}
       <button
+        type="button"
         class="vault-pick"
         onclick={(e) => vaultMenu(e)}
         title={vault.current ? `${vault.current.name} — switch vault` : 'Switch vault'}
@@ -313,91 +407,33 @@
       </button>
     {/snippet}
     {#snippet badge()}
-      {#if vault.current?.okf}
-        <span class="okf-chip" title="OKF (Open Knowledge Format) vault">OKF</span>
+      {#if scanning || scanError}
+        <Badge tone="bad" label={scanError ? 'Indexing failed' : 'Indexing vault…'} title={vault.status?.scan_state} />
       {/if}
-      {#if scanning}
-        <span class="scan-chip">Indexing vault…</span>
-      {:else if scanError}
-        <button class="scan-chip err" title={`${vault.status?.scan_state ?? ''} — click to rescan`} onclick={() => void vault.rescan()}>
-          <Icon name="warning" size={12} /> Indexing failed · Rescan
-        </button>
-      {/if}
-      <SearchIndexChip />
-      {#if (vault.status?.tracked_recovery?.length ?? 0) > 0}
-        <!-- S7-07: private note history / trash committed before Otto ignored
-             them keeps being pushed with the repo. -->
-        <button
-          class="scan-chip err"
-          title={`Git already tracks ${trackedRecovery.join(' and ')} (private note history). Click for the command that stops tracking it.`}
-          onclick={explainTrackedRecovery}
-        >
-          <Icon name="warning" size={12} /> Note history is in git
-        </button>
-      {/if}
-      {#if vault.activeDocsRuns.length > 0}
-        <!-- Always-visible signal that agents are writing into this vault right
-             now (runs may be launched from here, MCP, or a workflow) — clicking
-             jumps to the Docs agent view where each run can be watched. -->
-        <button
-          class="run-chip"
-          title={vault.activeDocsRuns
-            .map((r) => (r.kind === 'refine' ? `refine: ${r.note_path}` : r.prompt))
-            .join('\n')}
-          onclick={() => vault.openDocsAgents('')}
-        >
-          <Icon name="zap" size={12} />
-          {vault.activeDocsRuns.length === 1
-            ? '1 agent run active'
-            : `${vault.activeDocsRuns.length} agent runs active`}
-        </button>
+      <SearchIndexChip visible={!scanning && !scanError} />
+      {#if runCount > 0}
+        <Badge tone="accent" live label={runCount === 1 ? '1 agent run active' : `${runCount} agent runs active`}
+          title={vault.activeDocsRuns.map((r) => r.kind === 'refine' ? `refine: ${r.note_path}` : r.prompt).join('\n')} />
       {/if}
     {/snippet}
     {#snippet actions()}
       {#if vault.current}
-        <button
-          class="icon-btn vh-tool"
-          class:active={vault.centerMode === 'graph'}
-          aria-pressed={vault.centerMode === 'graph'}
-          title="Graph view"
-          aria-label="Graph view"
-          data-icon="share"
-          onclick={toggleGraph}
-        >
+        <button class="icon-btn vh-tool" aria-pressed={vault.centerMode === 'graph'} title="Graph view" aria-label="Graph view" data-icon="share" onclick={toggleGraph}>
           <Icon name="share" size={14} />
         </button>
-        <button
-          class="icon-btn vh-tool"
-          class:active={vault.centerMode === 'docs-agents'}
-          aria-pressed={vault.centerMode === 'docs-agents'}
-          title="Docs agent — have agents write documentation into this vault"
-          aria-label="Docs agent"
-          data-label="Docs agent"
-          data-icon="zap"
-          onclick={toggleDocsAgents}
-        >
+        <button class="icon-btn vh-tool" aria-pressed={vault.centerMode === 'docs-agents'} title="Docs agent — have agents write documentation into this vault" aria-label="Docs agent" data-icon="zap" onclick={toggleDocsAgents}>
           <Icon name="zap" size={14} />
         </button>
         <button class="icon-btn vh-tool" title="Quick switcher (⌘O / ⌘P)" aria-label="Quick switcher" data-icon="search" onclick={() => (vault.switcherOpen = true)}>
           <Icon name="search" size={14} />
         </button>
-        {#if vault.centerMode === 'note' && vault.note}
-          <!-- The Detail pane's toggle (⌥⌘B): what it holds, not the panel glyph. -->
-          <button
-            class="icon-btn vh-tool"
-            class:active={detailsShown}
-            aria-pressed={detailsShown}
-            title={detailsShown ? 'Hide note details (⌥⌘B)' : 'Show note details: backlinks, outline, properties (⌥⌘B)'}
-            aria-label="Note details"
-            data-icon="info"
-            data-keep
-            data-testid="vault-details-toggle"
-            onclick={() => setDetails(!detailsShown)}
-          >
-            <Icon name="info" size={14} />
-          </button>
-        {/if}
+        {#each tools.filter(({ id }) => pinned.includes(id)) as tool (tool.id)}
+          <button class="icon-btn vh-tool" aria-pressed={'checked' in tool ? tool.checked : undefined}
+            data-testid={tool.id === 'right-panel' ? 'vault-details-toggle' : undefined}
+            title={tool.label} aria-label={tool.label} data-icon={tool.icon} onclick={tool.action}><Icon name={tool.icon} size={14} /></button>
+        {/each}
       {/if}
+      <CustomizeViewButton {...vaultView} />
     {/snippet}
   </PageHeader>
 
@@ -406,7 +442,7 @@
   {:else if !vault.current && vault.loading}
     <LoadState what="vaults" variant="page" loading empty />
   {:else if !vault.current && !vault.loading}
-    <EmptyState
+    <PageBody fill padded={false}><EmptyState
       variant="page"
       icon="note"
       title="The docs home"
@@ -414,12 +450,14 @@
       actionLabel="Add a vault"
       actionIcon="plus"
       onaction={() => (createOpen = true)}
-    />
+    /></PageBody>
   {:else if vault.current}
     <PageBody fill padded={false}>
     {#if vault.noteOpenError}
       {@const failed = vault.noteOpenError}
-      <div class="note-open-error" data-testid="note-open-error"><LoadState what={failed.path} errorTitle={`Couldn’t open ${failed.path}`} variant="compact" error={failed.message} empty onretry={() => void vault.open(failed.path, failed.opts)}>{#snippet errorActions()}<button class="btn small ghost" onclick={() => (vault.noteOpenError = null)}>Dismiss</button>{/snippet}</LoadState></div>
+      <Notice tone="danger" title={`Couldn’t open ${failed.path}`} announce={`Couldn’t open ${failed.path}. ${failed.message}`}
+        testid="note-open-error" ondismiss={() => (vault.noteOpenError = null)}
+        action={{ label: 'Retry', onclick: () => void vault.open(failed.path, failed.opts) }}>{failed.message}</Notice>
     {/if}
     <ListDetail
       module="vault"
@@ -432,19 +470,18 @@
     >
       {#snippet list()}
         {#if vault.leftMode === 'files'}
-          <FileTree onNewNote={openNewNote} onpick={() => (phoneBack = false)} {views} primary={newNote} />
+          <FileTree onNewNote={openNewNote} onpick={() => (phoneBack = false)} {views} primary={listPrimary} />
         {:else if vault.leftMode === 'search'}
-          <LazyMount lazy={SearchPanelLazy} what="search" variant="panel" props={{ views, primary: newNote, onpick: () => (phoneBack = false) }} />
+          <LazyMount lazy={SearchPanelLazy} what="search" variant="panel" props={{ views, primary: listPrimary, onpick: () => (phoneBack = false) }} />
         {:else}
-          <LazyMount lazy={TagsPanelLazy} what="tags" variant="panel" props={{ views, primary: newNote }} />
+          <LazyMount lazy={TagsPanelLazy} what="tags" variant="panel" props={{ views, primary: listPrimary }} />
         {/if}
       {/snippet}
       <main class="center">
         {#if vault.tabs.length > 0}
-          <!-- Each tab is a presentational wrapper around TWO real buttons (the
-               tab + its close), so the close control isn't nested inside an
-               interactive role=tab. Middle-click closes too. -->
-          <div class="tabstrip scroll-thin" role="tablist" aria-label="Open notes"><!-- ui-guards: allow — closeable document tabstrip; keyboard-complete via onTabKey -->
+          <div class="tabstrip scroll-thin">
+            <!-- Keep close buttons outside the tablist’s accessibility tree. -->
+            <div class="sr-only" role="tablist" aria-label="Open notes" aria-owns={vault.tabs.map((_, i) => `${tabId}-${i}`).join(' ')}></div><!-- ui-guards: allow — closable document tabs with roving focus -->
             {#each vault.tabs as t, i (t.kind + ':' + t.path)}
               {@const tabName = t.kind === 'note'
                 ? (t.path.split('/').pop() ?? t.path).replace(/\.md$/i, '')
@@ -459,10 +496,11 @@
                 <button
                   class="vtab-main"
                   role="tab"
+                  id="{tabId}-{i}"
                   aria-selected={i === vault.activeTab}
-                  tabindex={i === vault.activeTab ? 0 : -1}
+                  tabindex={i === Math.max(0, vault.activeTab) ? 0 : -1}
                   title={t.path}
-                  onkeydown={onTabKey}
+                  onkeydown={(e) => navigateTabs(e, i)}
                   onclick={() => void vault.activateTab(i)}
                   onauxclick={(e) => {
                     if (e.button === 1) void vault.closeTab(i);
@@ -478,20 +516,14 @@
                   class="vtab-close"
                   title="Close tab"
                   aria-label="Close {tabName}"
-                  onclick={() => void vault.closeTab(i)}><Icon name="x" size={12} /></button
+                  onclick={() => void closeDocumentTab(i)}><Icon name="x" size={12} /></button
                 >
               </div>
             {/each}
           </div>
         {/if}
         {#if vault.centerMode === 'graph'}
-          <div class="graph-scope">
-            <label>Graph scope <select aria-label="Graph scope" bind:value={vault.graphLocal} onchange={() => vault.persistView()}>
-              <option value={false}>Whole vault</option><option value={true} disabled={!vault.notePath}>Around current note</option>
-            </select></label>
-            {#if vault.graphLocal}<span class="gs-path" title={vault.notePath ?? ''}>{vault.notePath}</span>{/if}
-          </div>
-          <LazyMount lazy={GraphLazy} what="the graph" variant="panel" props={{ local: vault.graphLocal, onNewNote: () => openNewNote('') }} />
+          <LazyMount lazy={GraphLazy} what="the graph" variant="panel" props={{ onNewNote: () => openNewNote('') }} />
         {:else if vault.centerMode === 'trash' || vault.centerMode === 'history'}
           {#key vault.centerMode}<LazyMount lazy={RecoveryLazy} what="recovery" variant="panel" props={{ mode: vault.centerMode }} />{/key}
         {:else if vault.centerMode === 'docs-agents'}
@@ -499,26 +531,18 @@
         {:else if vault.centerMode === 'file' && vault.filePath}
           <LazyMount lazy={FileViewerLazy} what="the file" variant="panel" />
         {:else if vault.centerMode === 'note' && vault.note}
-          <NoteView refineShown={detailsShown && detailView === 'refine'} ontogglerefine={toggleRefine} stats={footerStats} />
-        {:else}
-          {@const emptyVault = (vault.status?.notes ?? vault.current.notes) === 0}
+          <NoteView refineShown={detailsShown && detailView === 'refine'} ontogglerefine={toggleRefine} onbacklinks={() => openDetailSection('backlinks')} />
+        {:else if vault.treeLoading || openingNote || landingError || vault.treeError}
+          <LoadState what="the first note" variant="page" loading={vault.treeLoading || openingNote} error={landingError || vault.treeError} empty
+            onretry={() => vault.treeError ? void vault.loadRoot() : vault.current && void openLandingNote(vault.current.id)} />
+        {:else if (vault.status?.notes ?? vault.current.notes) === 0 && !rootNotes.length}
           <div class="center-empty">
-            <EmptyState
-              icon="note"
-              title={emptyVault ? 'This vault is empty' : 'No note open'}
-              body={emptyVault
-                ? 'Start a new markdown note or run the Docs agent to populate this vault.'
-                : 'Open a note from the file tree or search, press ⌘O to jump to one, or start a new note.'}
-              actionLabel="New note"
-              actionIcon="plus"
-              onaction={() => openNewNote('')}
-            >
-              {#if indexNote}
-                <button class="btn ghost" onclick={() => void vault.open(indexNote!)}>Open {indexNote}</button>
-              {:else if !emptyVault}
-                <button class="btn ghost" onclick={() => (vault.switcherOpen = true)}>Quick switcher (⌘O)</button>
-              {/if}
-            </EmptyState>
+            <EmptyState icon="note" title="This vault is empty" body="Start a markdown note or run the Docs agent to populate this vault."
+              actionLabel="New note" actionIcon="plus" onaction={() => openNewNote('')} />
+          </div>
+        {:else}
+          <div class="center-empty find-note">
+            <button type="button" class="btn" onclick={() => (vault.switcherOpen = true)}><Icon name="search" size={14} /> Open a note…</button>
           </div>
         {/if}
       </main>
@@ -551,30 +575,6 @@
       {/snippet}
     </ListDetail>
 
-    <footer class="vault-statusbar">
-      <span class="vs-counts">
-        {vault.status?.notes ?? vault.current.notes} notes · {vault.status?.links ?? vault.current.links} links{#if (vault.status?.unresolved ?? 0) > 0}{' · '}{vault.status?.unresolved} unresolved{/if}
-      </span>
-      {#if vault.note}
-        <button type="button" class="vs-btn" title="Open Backlinks in Note details" onclick={() => openDetailSection('backlinks')}>
-          {vault.backlinksTotal.toLocaleString()} backlinks{#if vault.backlinksLoading}<span class="spinner vs-inline" role="img" aria-label="Loading backlinks"></span>{:else if vault.backlinksError}<span class="vs-warn" title={vault.backlinksError}><Icon name="warning" size={12} /> couldn’t refresh</span>{/if}
-        </button>
-        {#if footerStats}
-          <span>{footerStats.words.toLocaleString()} words · ~{footerStats.minutes} min</span>
-        {/if}
-        <span>{(vault.editing ? vault.draft : vault.note.raw).length.toLocaleString()} chars</span>
-        {#if vault.current.okf && vault.okfReport}
-          <button type="button" class="vs-btn" class:ok={vault.okfReport.conformant} class:bad={!vault.okfReport.conformant}
-            title={vault.okfReport.conformant ? 'OKF valid — open details' : 'See OKF issues in Note details'}
-            onclick={() => openDetailSection('okf')}>
-            <Icon name={vault.okfReport.conformant ? 'check' : 'warning'} size={12} />
-            {vault.okfReport.conformant ? 'OKF valid' : `OKF: ${vault.okfReport.errors.length} ${vault.okfReport.errors.length === 1 ? 'issue' : 'issues'}`}
-          </button>
-        {/if}
-      {/if}
-      <span class="grow"></span>
-      <span class="dim vs-path" title={vault.current.root_path}>{vault.current.root_path}</span>
-    </footer>
     </PageBody>
   {/if}
 </div>
@@ -602,7 +602,7 @@
         OKF vault (Open Knowledge Format validation and templates)
       </label>
       {#if createError}
-        <div class="av-err" use:announceShown={{ text: `Couldn’t add the vault. ${createError}`, assertive: true }}>Couldn’t add the vault. {createError}</div>
+        <div class="field-error" use:announceShown={{ text: `Couldn’t add the vault. ${createError}`, assertive: true }}>Couldn’t add the vault. {createError}</div>
       {/if}
     </form>
     {#snippet footer()}
@@ -624,44 +624,19 @@
 {/if}
 
 <style>
-  .note-open-error {
-    flex: 0 0 auto;
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 8px;
-    padding: 8px 12px;
-    background: var(--danger-soft);
-    color: var(--text);
-    font-size: var(--fs-s);
-  }
-  .note-open-error span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-
-  .graph-scope { display: flex; align-items: center; gap: 12px; padding: 8px 12px; flex-wrap: wrap; font-size: var(--fs-s); color: var(--text-dim); border-bottom: 1px solid var(--border); }
-  .gs-path { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .graph-scope select { background: var(--bg); color: var(--text); border: 1px solid var(--border); padding: 4px; border-radius: var(--radius-s); }
   .vault-page {
     display: flex;
     flex-direction: column;
     height: 100%;
     min-height: 0;
+    font-variant-numeric: tabular-nums;
   }
+  .vault-page :global(.vault-header .ph-title) { font-size: var(--fs-xl); font-weight: 600; }
+  .vault-page :global(.dp-views .otab.on) { background: var(--accent-soft); color: var(--accent-text); border-block-end-color: transparent; border-radius: var(--radius-s); }
   .vault-pick {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    color: var(--text);
-    border-radius: var(--radius-m);
-    padding: 4px 10px;
-    font-size: var(--fs-s);
-    cursor: pointer;
-    max-width: 260px;
+    display: inline-flex; align-items: center; gap: 6px; min-inline-size: 0; max-inline-size: 260px;
+    padding: 0; border: none; background: none; color: var(--text); font: inherit; cursor: pointer;
   }
-  /* The name is a flex item: without min-width:0 it never shrinks below
-     its full text, so a long vault name pushed past the 260px cap with no
-     ellipsis (the chevron was the part that got cut). */
   .vp-name {
     min-width: 0;
     overflow: hidden;
@@ -673,67 +648,7 @@
     flex-shrink: 0;
     color: var(--text-dim);
   }
-  .okf-chip {
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    letter-spacing: .06em;
-    color: var(--text-dim);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    padding: 1px 6px;
-  }
-  .scan-chip {
-    font-size: var(--fs-xs);
-    color: var(--accent-text);
-    animation: otto-pulse 1.4s ease-in-out infinite;
-  }
-  .scan-chip.err {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    color: var(--danger);
-    background: var(--danger-soft);
-    border: none;
-    border-radius: 999px;
-    padding: 2px 8px;
-    font: inherit;
-    font-size: var(--fs-xs);
-    cursor: pointer;
-    animation: none;
-  }
-  .run-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: var(--fs-xs);
-    color: var(--accent-text);
-    background: var(--accent-soft);
-    border: 1px solid var(--accent-line);
-    border-radius: 999px;
-    padding: 2px 8px;
-    cursor: pointer;
-    white-space: nowrap;
-    animation: otto-pulse 1.4s ease-in-out infinite;
-  }
-  .run-chip:hover {
-    animation: none;
-  }
-  
-  @media (prefers-reduced-motion: reduce) {
-    .scan-chip,
-    .run-chip {
-      animation: none;
-    }
-  }
-  .grow {
-    flex: 1;
-  }
-  /* Header + sidebar-mode toggles are global .icon-btn; "on" is the quiet
-     selection tint, never the accent as text colour. */
-  .vh-tool.active {
-    background: var(--accent-soft);
-    color: var(--accent-text);
-  }
+  .vh-tool[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-text); }
   .center {
     flex: 1;
     min-width: 0;
@@ -745,20 +660,14 @@
     flex: 1;
     min-height: 0;
   }
-  /* The graph-scope bar is chrome too: under the `flex: 1` rule above it took
-     HALF the pane, pushing the graph (and its controls panel) down by ~200px
-     and off the bottom of the window. */
-  .center > .graph-scope {
-    flex: 0 0 auto;
-  }
   /* The tab strip is chrome, not content — never let it stretch. */
   .center > .tabstrip {
     flex: 0 0 auto;
     display: flex;
     align-items: stretch;
     gap: 2px;
-    padding: 4px 8px 0;
-    border-bottom: 1px solid var(--border);
+    padding: 4px 8px;
+    border-block-end: 1px solid var(--separator);
     overflow-x: auto;
   }
   .vtab {
@@ -770,8 +679,7 @@
     color: var(--text-dim);
     background: none;
     border: 1px solid transparent;
-    border-bottom: none;
-    border-radius: var(--radius-m) var(--radius-m) 0 0;
+    border-radius: var(--radius-s);
     user-select: none;
     white-space: nowrap;
     max-width: 220px;
@@ -789,22 +697,11 @@
     cursor: pointer;
     border-radius: var(--radius-s);
   }
-  .vtab:hover {
-    background: var(--hover);
-  }
-  .vtab.active {
-    color: var(--text);
-    background: var(--surface-2);
-    border-color: var(--border);
-  }
+  .vtab:hover { background: var(--hover); }
+  .vtab.active { color: var(--accent-text); background: var(--accent-soft); border-color: var(--separator); }
   .vtab-name { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
   .vtab-dirty { width: 6px; height: 6px; border-radius: 999px; background: var(--accent-solid); flex-shrink: 0; }
   .vtab-dirty.conflict { background: var(--warning); }
-  .vs-btn {
-    display: inline-flex; align-items: center; gap: 4px; border: none; background: none; padding: 1px 4px;
-    border-radius: var(--radius-s); color: inherit; font: inherit; cursor: pointer; white-space: nowrap;
-  }
-  .vs-btn:hover { background: var(--hover); color: var(--text); }
   .vtab-close {
     display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px;
     border: none; border-radius: var(--radius-s); background: none; color: var(--text-dim); flex-shrink: 0; cursor: pointer; padding: 0;
@@ -812,23 +709,12 @@
   .vtab-close:hover { background: var(--hover); color: var(--text); }
   .detail-view { flex: 1; min-height: 0; display: flex; flex-direction: column; }
   .center-empty { overflow-y: auto; }
-  .vs-inline { margin-inline-start: 6px; vertical-align: middle; }
-  .vs-warn { margin-inline-start: 6px; color: var(--warning); }
-  .vault-statusbar {
-    display: flex; flex-wrap: wrap; gap: 2px 14px; align-items: center;
-    padding: 4px 14px; border-top: 1px solid var(--border); font-size: var(--fs-xs); color: var(--text-dim);
-  }
-  .vault-statusbar > span:has(> :global(svg)) { display: inline-flex; align-items: center; gap: 4px; }
-  .vault-statusbar .ok { color: var(--success); }
-  .vault-statusbar .bad { color: var(--danger); }
-  .vault-statusbar > span { white-space: nowrap; }
-  .vault-statusbar .dim { min-width: 0; max-width: 100%; font-family: var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .find-note { display: grid; place-items: center; }
   .av-body { display: flex; flex-direction: column; }
-  .av-body .checkbox-row { margin-bottom: 4px; }
-  .av-err { margin-top: 8px; color: var(--danger); font-size: var(--fs-s); border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent); background: var(--danger-soft); border-radius: var(--radius-s); padding: 6px 10px; word-break: break-word; }
+  .av-body .checkbox-row { margin-block-end: 4px; }
+  .field-error { margin-block-start: 8px; color: var(--danger); font-size: var(--fs-s); overflow-wrap: anywhere; }
   @media (pointer: coarse), (max-width: 640px) {
-    .vtab-main { min-height: var(--hit-min); }
+    .vtab-main, .vault-pick { min-block-size: var(--hit-min); }
     .vtab-close { width: var(--hit-min); height: var(--hit-min); }
   }
-  @media (max-width: 640px) { .vs-path { display: none; } }
 </style>

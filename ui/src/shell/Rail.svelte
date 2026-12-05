@@ -365,7 +365,7 @@
     inline-size: 7px;
     cursor: col-resize;
     z-index: var(--z-sticky);
-    transition: background var(--dur-fast) ease-out;
+    transition: background var(--dur-fast) var(--ease-out);
     transition-delay: 100ms;
   }
   .rail-expand-handle:hover,
@@ -386,7 +386,7 @@
     gap: 2px;
     margin-block-start: 8px;
     flex: 1;
-    min-height: 0;
+    min-block-size: 0;
     inline-size: 100%;
     overflow-y: auto;
     scrollbar-width: none;
@@ -400,7 +400,7 @@
     flex-shrink: 0;
     inline-size: 20px;
     block-size: 1px;
-    margin-block: 4px;
+    margin-block: 2px;
     background: var(--separator);
   }
   .rail-bottom {
@@ -408,7 +408,7 @@
     flex-direction: column;
     gap: 2px;
     align-items: center;
-    padding-block-start: 6px;
+    padding-block-start: 4px;
     border-block-start: 1px solid var(--separator);
     inline-size: 34px;
   }
@@ -424,33 +424,19 @@
     color: var(--text-dim);
     cursor: pointer;
     flex-shrink: 0;
-    transition: background var(--dur-fast) ease-out, color var(--dur-fast) ease-out;
+    transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
   }
   .rail-btn:hover:not(:disabled) { background: var(--hover); color: var(--text); }
   .rail-btn:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
   .rail-btn:disabled { opacity: var(--disabled-opacity); cursor: default; }
   .rail-modules .rail-btn > :global(svg) { color: var(--t, var(--text-dim)); }
-  .t-work { --t: var(--tint-work); }
-  .t-automate { --t: var(--tint-automate); }
-  .t-build { --t: var(--tint-build); }
-  .t-infra { --t: var(--tint-infra); }
-  .t-insight { --t: var(--tint-insight); }
+  .t-work { --t: var(--tint-work); } .t-automate { --t: var(--tint-automate); } .t-build { --t: var(--tint-build); } .t-infra { --t: var(--tint-infra); } .t-insight { --t: var(--tint-insight); }
   .rail-btn.active {
-    background: var(--sel-fill);
-    box-shadow: var(--sel-edge);
-    color: var(--text);
+    background: var(--accent-soft);
+    box-shadow: inset 0 0 0 1px var(--accent-line);
+    color: var(--accent-text);
   }
   .rail-btn.side { color: var(--text); box-shadow: inset 0 0 0 1px var(--border-strong); }
-  /* Inset inside the 5px gutter so overflow-y: auto never clips the accent bar. */
-  .rail-modules .rail-btn.active::before {
-    content: '';
-    position: absolute;
-    inset-inline-start: -4px;
-    inset-block: 6px;
-    inline-size: 3px;
-    border-radius: 2px;
-    background: var(--accent);
-  }
   .rail-now {
     margin-block-start: 4px;
     background: color-mix(in srgb, var(--surface) 55%, transparent);

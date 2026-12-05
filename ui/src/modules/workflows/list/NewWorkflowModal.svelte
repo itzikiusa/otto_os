@@ -20,10 +20,11 @@
 
   interface Props {
     workspaceId: string;
+    templatesOnly?: boolean;
     oncreated: (wf: Workflow) => void;
     onclose: () => void;
   }
-  let { workspaceId, oncreated, onclose }: Props = $props();
+  let { workspaceId, templatesOnly = false, oncreated, onclose }: Props = $props();
 
   let templates = $state<WorkflowTemplate[]>([]);
   let tplLoading = $state(true);
@@ -117,14 +118,16 @@
   );
 </script>
 
-<Modal title="New workflow" width={640} onclose={cancel} dismissable={!workflowsUi.generating}>
+<Modal title={templatesOnly ? 'Workflow templates' : 'New workflow'} width={640} onclose={cancel} dismissable={!workflowsUi.generating}>
   <div class="nw" data-testid="wf-new-workflow">
+    {#if !templatesOnly}
     <label for="wf-prompt">Describe the flow</label>
     <textarea dir="auto" id="wf-prompt" rows="4" use:focusOnMount bind:value={workflowsUi.prompt}
       placeholder="e.g. Ask an agent to summarize the repo, then POST the summary to our webhook."
       onkeydown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) generate(); }}></textarea>
+    {/if}
     <div class="tpl-head">
-      <h3>Or start from a template</h3>
+      {#if !templatesOnly}<h3>Or start from a template</h3>{/if}
       {#if templates.length > 2}
         <input
           type="search"
@@ -144,7 +147,7 @@
       {#if categories.length > 2}
         <div class="tpl-cats" role="group" aria-label="Template categories">
           {#each categories as cat (cat)}
-            <button type="button" class="tpl-cat" class:on={tplCat === cat} aria-pressed={tplCat === cat} onclick={() => (tplCat = cat)}>{cat}</button>
+            <button type="button" class="chip" aria-pressed={tplCat === cat} onclick={() => (tplCat = cat)}>{cat}</button>
           {/each}
         </div>
       {/if}
@@ -174,13 +177,13 @@
     </LoadState>
   </div>
   {#snippet footer()}
-    <button type="button" class="btn ghost" disabled={busy} onclick={blank}><Icon name="plus" size={13} /> Start blank</button>
+    {#if !templatesOnly}<button type="button" class="btn ghost" disabled={busy} onclick={blank}><Icon name="plus" size={13} /> Start blank</button>{/if}
     <span class="grow"></span>
     <button type="button" class="btn" onclick={cancel}>Cancel</button>
-    <button type="button" class="btn primary" disabled={busy || workflowsUi.generating || !workflowsUi.prompt.trim()}
+    {#if !templatesOnly}<button type="button" class="btn primary" disabled={busy || workflowsUi.generating || !workflowsUi.prompt.trim()}
       title={workflowsUi.prompt.trim() ? 'Generate the workflow (⌘↵)' : 'Describe the flow first'} onclick={generate}>
       {#if workflowsUi.generating}<span class="spinner" style="--spinner-size: 11px" aria-hidden="true"></span> Building…{:else}<Icon name="zap" size={13} /> Generate{/if}
-    </button>
+    </button>{/if}
   {/snippet}
 </Modal>
 
@@ -261,18 +264,6 @@
     flex-wrap: wrap;
     gap: var(--sp-1);
   }
-  .tpl-cat {
-    padding: 2px 8px;
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    background: transparent;
-    color: var(--text-dim);
-    font: inherit;
-    font-size: var(--fs-xs);
-    cursor: pointer;
-  }
-  .tpl-cat:hover { color: var(--text); background: var(--hover); }
-  .tpl-cat.on { border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
   .tn-row {
     display: flex;
     align-items: center;

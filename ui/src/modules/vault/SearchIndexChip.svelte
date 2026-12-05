@@ -31,8 +31,10 @@
 <script lang="ts">
   // Header chip while the vault's full-text index is incomplete (after an
   // upgrade or a rebuild), and the result toast when it completes.
+  import Badge from '../../lib/components/Badge.svelte';
   import { searchIndexChip, searchIndexDone, searchIndexNotice } from './searchIndex';
 
+  let { visible = true }: { visible?: boolean } = $props();
   const ix = $derived(vault.status?.search_index ?? null);
   // The vault whose rebuild this page watched, and its last known total.
   let watched: { id: number; total: number } | null = null;
@@ -51,22 +53,6 @@
   });
 </script>
 
-{#if ix}
-  <span class="ix-chip" title={searchIndexNotice(ix)}>
-    {searchIndexChip(ix)}
-  </span>
+{#if visible && ix}
+  <Badge tone="info" title={searchIndexNotice(ix)}><span class="num">{searchIndexChip(ix)}</span></Badge>
 {/if}
-
-<style>
-  .ix-chip {
-    display: inline-flex;
-    align-items: center;
-    padding: 2px 8px;
-    border-radius: 999px;
-    background: var(--info-soft);
-    color: var(--info);
-    font-size: var(--fs-xs);
-    white-space: nowrap;
-    font-variant-numeric: tabular-nums;
-  }
-</style>

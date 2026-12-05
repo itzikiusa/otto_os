@@ -19,6 +19,8 @@
   import AgentByline from '../../lib/components/AgentByline.svelte';
   import ApprovalActions from '../../lib/components/ApprovalActions.svelte';
   import ApprovalOutcome from '../../lib/components/ApprovalOutcome.svelte';
+  import Badge from '../../lib/components/Badge.svelte';
+  import EmptyState from '../../lib/components/EmptyState.svelte';
   import RelTime from '../../lib/components/RelTime.svelte';
   import { runStateLabel, sentenceCase } from '../../lib/labels';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -46,6 +48,7 @@
     pendingNextOffset,
     pendingNextCursor,
     ondecided,
+    refreshKey = 0,
   }: {
     pendingApprovals?: McpApproval[] | null;
     pendingApprovalsError?: string | null;
@@ -54,6 +57,7 @@
     pendingNextOffset?: number;
     pendingNextCursor?: McpApprovalCursor | null;
     ondecided?: () => void;
+    refreshKey?: number;
   } = $props();
 
   let ownApprovals = $state<McpApproval[]>([]);
@@ -244,6 +248,7 @@
     }
     pageGen++;
     void showAll; // re-load when the filter flips
+    void refreshKey;
     const p = liveQuery({ run: () => load(), on: ['mcp_approval_changed'], fallbackMs: 5000, safetyMs: EVENT_COMPLETE_SAFETY_MS });
     const onFocus = (): void => p.now();
     window.addEventListener('focus', onFocus);
@@ -365,7 +370,9 @@
 >
   <div class="bar">
     <h2>Approvals</h2>
-    <span class="count chip" class:warn={!showAll && displayCount > 0}>{displayCount} {showAll ? 'total' : 'pending'}</span>
+    <Badge tone={!showAll && displayCount > 0 ? 'warn' : 'neutral'}>
+      <span class="num">{displayCount} {showAll ? 'total' : 'pending'}</span>
+    </Badge>
     {#if pendingIds.length > 0}
       <span class="kbd-hint" data-testid="mcp-approvals-kbd" aria-label="Keyboard shortcuts when queue is focused: J and K select, A approves, D denies">
         <kbd>J</kbd>/<kbd>K</kbd> select · <kbd>A</kbd> approve · <kbd>D</kbd> deny (when focused)
@@ -378,7 +385,7 @@
       <input type="checkbox" bind:checked={showAll} />
       <span>Show decided too</span>
     </label>
-    <button class="btn small" onclick={() => void load()} title="Refresh" aria-label="Refresh approvals"><Icon name="refresh" size={13} /></button>
+    <button class="icon-btn" type="button" onclick={() => void load()} title="Refresh approvals" aria-label="Refresh approvals" data-icon="refresh" data-label="Refresh" data-overflow="1"><Icon name="refresh" size={13} /></button>
   </div>
 
   <!-- One wrapper owns every state: skeleton on first load, inline error + Retry,
@@ -386,15 +393,12 @@
        security queue never silently shows old data as current. -->
   <LoadState what="approvals" {loading} error={loadError} empty={approvals.length === 0} onretry={() => void load()}>
     {#snippet emptyView()}
-      <div class="empty">
-        <Icon name="check" size={24} />
-        <p>{showAll ? 'No approvals yet.' : 'Nothing waiting on you — the queue is clear.'}</p>
-      </div>
+      <EmptyState variant="panel" icon="check" title={showAll ? 'No approvals yet' : 'No pending approvals'} />
     {/snippet}
     <div class="list">
       {#each approvals as a (a.id)}
         <div
-          class="card"
+          class="ap-card"
           class:triage-focus={a.status === 'pending' && a.id === focusedId}
           data-approval-id={a.id}
           tabindex="-1"
@@ -526,18 +530,16 @@
   }
   .bar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 10px;
     padding: 10px 14px;
-    border-bottom: 1px solid var(--border);
+    border-block-end: 1px solid var(--separator);
   }
   h2 {
     margin: 0;
     font-size: var(--fs-l);
     font-weight: 600;
-  }
-  .count {
-    font-size: var(--fs-s);
   }
   .grow {
     flex: 1;
@@ -555,9 +557,9 @@
     flex-direction: column;
     gap: 10px;
   }
-  .card {
+  .ap-card {
     border: 1px solid var(--border);
-    border-radius: var(--radius-m);
+    border-radius: var(--radius-s);
     background: var(--surface);
     padding: 10px 12px;
   }
@@ -649,15 +651,6 @@
   .outcome-line .note {
     overflow-wrap: anywhere;
   }
-  .empty {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 10px;
-    color: var(--text-dim);
-    text-align: center;
-    padding: 40px 24px;
-  }
   .kbd-hint {
     font-size: var(--fs-xs);
     color: var(--text-dim);
@@ -679,7 +672,7 @@
     justify-content: center;
     padding: 8px 14px 12px;
   }
-  .triage-focus {
+  .appr:focus-within .triage-focus {
     border-color: var(--accent-line-strong);
     box-shadow: 0 0 0 1px var(--accent-line-strong);
   }

@@ -14,6 +14,7 @@
   import { gitBridge } from '../../lib/diff/gitBridge.svelte';
   import { keyContext } from '../../lib/keys';
   import { ui } from '../../lib/stores/ui.svelte';
+  import Badge from '../../lib/components/Badge.svelte';
   import Icon from '../../lib/components/Icon.svelte';
 
   interface Props {
@@ -239,8 +240,7 @@
         spellcheck="false"
       />
       <button
-        class="gsb-chip"
-        class:on={byAuthor}
+        class="chip gsb-author-toggle"
         aria-pressed={byAuthor}
         onclick={toggleAuthor}
         title={byAuthor ? 'Matching the author — click to search commit messages instead' : 'Match the author instead of the commit message'}
@@ -264,8 +264,8 @@
         {:else}
           <!-- The daemon caps a search at 200 hits — say so rather than
                implying those are ALL the matches. -->
-          {results.length >= 200 ? '200+ matches' : `${results.length} match${results.length === 1 ? '' : 'es'}`}
-          for "{ran}"
+          <Badge><span class="num">{results.length >= 200 ? '200+ matches' : `${results.length} match${results.length === 1 ? '' : 'es'}`}</span></Badge>
+          <span class="gsb-query" title={ran}>for "{ran}"</span>
         {/if}
         <button type="button" class="gsb-link" onclick={clear}>Clear</button>
       </div>
@@ -338,20 +338,6 @@
     padding: 2px 0;
     outline: none;
   }
-  .gsb-chip {
-    border: 1px solid var(--border);
-    background: transparent;
-    color: var(--text-dim);
-    font-size: var(--fs-xs);
-    padding: 1px 6px;
-    border-radius: 999px;
-    cursor: pointer;
-  }
-  .gsb-chip.on {
-    border-color: var(--accent);
-    color: var(--accent-text);
-    background: var(--accent-soft);
-  }
   .gsb-x {
     border: none;
     background: transparent;
@@ -364,9 +350,12 @@
     display: inline-flex;
     align-items: center;
     gap: 8px;
+    min-inline-size: 0;
+    max-inline-size: 100%;
     font-size: var(--fs-xs);
     color: var(--text-dim);
   }
+  .gsb-query { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .gsb-banner.error {
     color: var(--danger);
   }
@@ -434,6 +423,9 @@
     color: var(--text-dim);
     font-size: var(--fs-xs);
     white-space: nowrap;
+  }
+  @media (pointer: coarse) {
+    .gsb-author-toggle { min-block-size: var(--hit-min); }
   }
   @media (max-width: 640px) {
     .gsb-result {

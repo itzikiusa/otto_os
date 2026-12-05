@@ -134,6 +134,8 @@ test.describe('mock rows', () => {
     await expect(side.getByTestId('thread-row-rt_par').locator('.tr-main')).toBeFocused();
     await page.keyboard.press('End');
     await page.keyboard.press('Home');
+    await expect(side.getByTestId('thread-row-rt_work').locator('.tr-main')).toBeFocused();
+    await page.keyboard.press('ArrowDown');
     await expect(side.getByTestId('thread-row-rt_wait').locator('.tr-main')).toBeFocused();
     await page.keyboard.press('ArrowDown');
     await page.keyboard.press('Enter');

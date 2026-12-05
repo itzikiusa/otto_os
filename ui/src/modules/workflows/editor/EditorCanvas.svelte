@@ -631,8 +631,8 @@
     overflow: hidden;
     contain: layout style;
     background-color: var(--bg);
-    background-image: radial-gradient(var(--border) 1px, transparent 1px);
-    background-size: 18px 18px;
+    background-image: radial-gradient(circle, var(--separator) 1px, transparent 1px);
+    background-size: 20px 20px;
     touch-action: none;
   }
   .ec:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
@@ -679,10 +679,10 @@
     inline-size: 100%;
     block-size: 100%;
     padding: 0 12px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--separator);
     border-radius: var(--radius-m);
     background: var(--surface);
-    box-shadow: var(--shadow-xs);
+    box-shadow: none;
     color: var(--text);
     font: inherit;
     text-align: start;
@@ -691,7 +691,7 @@
   .ec-node.outward .ec-main,
   .ec-node.invalid .ec-main { padding-inline-end: 24px; }
   .ec-main:hover { border-color: var(--border-strong); }
-  .ec-node.selected .ec-main { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-line); }
+  .ec-node.selected .ec-main { border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent-text); }
   .ec-node.drop-target .ec-main { border-color: var(--accent); background: var(--accent-soft); box-shadow: 0 0 0 3px var(--accent-line); }
   .ec-node.drop-invalid .ec-main { border-color: var(--danger); background: var(--danger-soft); box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 35%, transparent); }
   .ec-node.invalid .ec-main { border-color: var(--danger); }

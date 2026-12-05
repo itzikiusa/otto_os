@@ -324,12 +324,15 @@ test('ui: refine drawer mounts on an open note', async ({ page }) => {
   await tree.getByText('runbooks', { exact: true }).click();
   await tree.getByText('deploy', { exact: true }).click();
   // Refine is a view of the note's Detail pane (a sheet in this window).
-  await page.locator('button[title="Refine with Otto"]').click();
+  await page.getByRole('button', { name: 'More note actions' }).click();
+  await page.getByRole('menuitem', { name: 'Refine with Otto', exact: true }).click();
   const drawer = page.locator('.refine-drawer');
   await expect(drawer).toBeVisible();
   await expect(drawer.locator('select')).toBeVisible();
-  await drawer.locator('input[type="text"], input:not([type])').first().fill('Tighten the intro');
-  await drawer.getByRole('button', { name: /send/i }).click();
-  // Stubbed turn completes; the drawer stays open and the input re-enables.
-  await expect(drawer.locator('input').first()).toBeEnabled({ timeout: 20_000 });
+  const prompt = drawer.getByRole('textbox', { name: 'Refinement request' });
+  await prompt.fill('Tighten the intro');
+  await drawer.getByRole('button', { name: 'Send', exact: true }).click();
+  // The drawer stays open and the input re-enables after the stubbed turn.
+  await expect(prompt).toHaveValue('');
+  await expect(prompt).toBeEnabled({ timeout: 20_000 });
 });

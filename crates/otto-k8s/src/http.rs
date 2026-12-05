@@ -17,18 +17,23 @@ use otto_core::{Error, Id};
 use otto_state::{AuditRepo, NewAuditEntry};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::actions::{self, K8sActionReq};
+use crate::cli::Kubectl;
 use crate::clusters::{
-    self, Clusters, ImportK8sClusterReq, PatchK8sClusterReq, UpsertK8sClusterReq,
+    self, Clusters, ImportK8sClusterReq, K8sCapabilities, PatchK8sClusterReq, UpsertK8sClusterReq,
 };
 use crate::install::{self, InstallJob, Tool, ToolStatus};
 use crate::list_cache;
 use crate::logs::{self, LogTarget, LogsQuery, SelectorLogsQuery};
-use crate::resources::{self, Kind};
+use crate::monitor::gateway::KubeProxy;
+use crate::resources::{self, K8sRow, Kind, ListPage};
 use crate::sessions::{self, ExecReq, K9sReq};
 use crate::K8sCtx;
-use std::sync::Arc;
 
 /// Local problem-details mapper (orphan rule — mirrors otto-connections).
 pub(crate) struct ApiErr(pub Error);
@@ -485,45 +490,17 @@ async fn list_resources(
                         q.continue_token.as_deref(),
                     )
                     .await?;
-                    // When Argo Rollouts are installed and Deployments on this
-                    // page are scaled to 0 (the `workloadRef` pattern), surface
-                    // the owning Rollout's live replica counts + link on those
-                    // Deployment rows. Shared 15 s index cache keyed by
-                    // `(cluster, namespace)` prevents redundant Rollout scans
-                    // across pages/polls, bounded to 3 s so Deployments never stall.
-                    if kind == Kind::Deployments
-                        && caps.argo_rollouts
-                        && page
-                            .items
-                            .iter()
-                            .any(|r| r.extra.get("desired").map(String::as_str) == Some("0"))
-                    {
-                        if let Some(rollouts) = cached_rollouts_for_enrichment(
-                            c.id.as_str(),
-                            q.ns.as_deref(),
-                            &k,
-                            gw.as_deref(),
-                        )
-                        .await
-                        {
-                            resources::enrich_deployments_with_rollouts(&mut page.items, &rollouts);
-                        }
-                    }
-                    let kind_s = kind.as_str();
-                    let l = tokio::task::spawn_blocking(move || {
-                        list_cache::build_paged(
-                            kind_s,
-                            &page.items,
-                            page.has_metrics,
-                            page.continue_token.as_deref(),
-                            page.truncated,
-                        )
-                    })
-                    .await
-                    .map(Arc::new)
-                    .map_err(|e| Error::Internal(format!("k8s list task: {e}")))?;
-                    list_cache::put(ck, l.clone());
-                    l
+                    let enrichment_missed = enrich_resource_list(
+                        c.id.as_str(),
+                        kind,
+                        &q,
+                        &caps,
+                        &k,
+                        gw.as_deref(),
+                        &mut page,
+                    )
+                    .await;
+                    encode_resource_list(ck, kind, page, enrichment_missed).await?
                 }
             }
         }
@@ -548,75 +525,512 @@ async fn list_resources(
         .into_response())
 }
 
-/// Short-lived (15 s positive / 5 s negative) per-`(cluster, namespace)`
-/// cache of Rollout rows used to enrich scaled-down `workloadRef` Deployments
-/// without repeating a full Rollouts inventory scan on every Deployment poll or
-/// page. The 3 s budget covers BOTH single-flight lock wait and the API fetch
-/// so timed-out clusters cannot queue up Deployment pages.
+/// Warm complete Rollout inventories and overlay them on scaled-down
+/// workloadRef Deployments. Return whether the overlay was needed but unavailable.
+async fn enrich_resource_list(
+    cluster: &str,
+    kind: Kind,
+    q: &ResourcesQuery,
+    caps: &K8sCapabilities,
+    k: &Kubectl,
+    gw: Option<&KubeProxy>,
+    page: &mut ListPage,
+) -> bool {
+    let ns = q.ns.as_deref();
+    if kind == Kind::Rollouts {
+        // A filtered or partial page cannot attest that missing Rollouts don't exist.
+        if [&q.label, &q.q, &q.continue_token]
+            .into_iter()
+            .all(|v| v.as_deref().is_none_or(|s| s.trim().is_empty()))
+            && complete_rollout_page(page)
+        {
+            remember_rollout_attempt(
+                rollout_key(cluster, ns),
+                Instant::now(),
+                Some(page.items.clone()),
+            );
+            // A Deployment list may have been cached under a negative capability probe.
+            list_cache::forget_kind(cluster, Kind::Deployments.as_str());
+        }
+    } else if kind == Kind::Deployments
+        && page.items.iter().any(resources::is_scaled_down_deployment)
+        && (caps.argo_rollouts
+            || rollout_snapshot(&rollout_key(cluster, ns)).0.is_some()
+            // The stored discovery result can predate installation or a failed probe.
+            || chrono::Utc::now() - caps.checked_at >= chrono::TimeDelta::minutes(2))
+    {
+        if let Some(rollouts) = cached_rollouts_for_enrichment(cluster, ns, k, gw).await {
+            resources::enrich_deployments_with_rollouts(&mut page.items, &rollouts);
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+async fn encode_resource_list(
+    key: String,
+    kind: Kind,
+    page: ListPage,
+    enrichment_missed: bool,
+) -> otto_core::Result<Arc<list_cache::Listed>> {
+    let listed = tokio::task::spawn_blocking(move || {
+        list_cache::build_paged(
+            kind.as_str(),
+            &page.items,
+            page.has_metrics,
+            page.continue_token.as_deref(),
+            page.truncated,
+        )
+    })
+    .await
+    .map(Arc::new)
+    .map_err(|e| Error::Internal(format!("k8s list task: {e}")))?;
+    if !enrichment_missed {
+        list_cache::put(key, listed.clone());
+    }
+    Ok(listed)
+}
+
+const ROLLOUT_OK_TTL: Duration = Duration::from_secs(15);
+const ROLLOUT_ERR_TTL: Duration = Duration::from_secs(5);
+const ROLLOUT_STALE_TTL: Duration = Duration::from_secs(120);
+const ROLLOUT_BUDGET: Duration = Duration::from_secs(10);
+const ROLLOUT_CACHE_CAP: usize = 64;
+
+type RolloutKey = (String, String);
+type RolloutRows = Arc<Vec<K8sRow>>;
+type RolloutSnapshot = (Instant, RolloutRows);
+
+#[derive(Default)]
+struct RolloutEntry {
+    last_good: Option<RolloutSnapshot>,
+    failed_at: Option<Instant>,
+}
+
+fn rollout_cache() -> &'static Mutex<HashMap<RolloutKey, RolloutEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<RolloutKey, RolloutEntry>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn rollout_key(cluster: &str, ns: Option<&str>) -> RolloutKey {
+    (cluster.to_string(), ns.unwrap_or("").trim().to_string())
+}
+
+fn complete_rollout_page(page: &ListPage) -> bool {
+    !page.truncated && page.continue_token.is_none()
+}
+
+fn rollout_snapshot(key: &RolloutKey) -> (Option<RolloutSnapshot>, bool) {
+    let Ok(cache) = rollout_cache().lock() else {
+        return (None, false);
+    };
+    let scoped = cache.get(key);
+    // An all-namespace list also covers a namespace request. The workloadRef
+    // join uses each Deployment's namespace, so it cannot match another one.
+    let all = (!key.1.is_empty())
+        .then(|| cache.get(&(key.0.clone(), String::new())))
+        .flatten();
+    let last_good = scoped
+        .into_iter()
+        .chain(all)
+        .filter_map(|entry| entry.last_good.as_ref())
+        .filter(|(at, _)| at.elapsed() < ROLLOUT_STALE_TTL)
+        .max_by_key(|(at, _)| *at)
+        .cloned();
+    let cooling_down = scoped
+        .and_then(|entry| entry.failed_at)
+        .is_some_and(|at| at.elapsed() < ROLLOUT_ERR_TTL);
+    (last_good, cooling_down)
+}
+
+fn remember_rollout_attempt(key: RolloutKey, started: Instant, rows: Option<Vec<K8sRow>>) {
+    let Ok(mut cache) = rollout_cache().lock() else {
+        return;
+    };
+    if cache.len() >= ROLLOUT_CACHE_CAP && !cache.contains_key(&key) {
+        if let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, entry)| {
+                entry
+                    .failed_at
+                    .or_else(|| entry.last_good.as_ref().map(|(at, _)| *at))
+            })
+            .map(|(key, _)| key.clone())
+        {
+            cache.remove(&oldest);
+        }
+    }
+    let entry = cache.entry(key).or_default();
+    // A direct Rollouts list may have warmed this scope during the refresh.
+    if entry
+        .last_good
+        .as_ref()
+        .is_some_and(|(at, _)| *at >= started)
+    {
+        return;
+    }
+    let now = Instant::now();
+    if let Some(rows) = rows {
+        entry.last_good = Some((now, Arc::new(rows)));
+        entry.failed_at = None;
+    } else {
+        entry.failed_at = Some(now);
+    }
+}
+
 async fn cached_rollouts_for_enrichment(
     cluster_id: &str,
     ns: Option<&str>,
-    k: &crate::cli::Kubectl,
-    gw: Option<&crate::monitor::gateway::KubeProxy>,
-) -> Option<Arc<Vec<resources::K8sRow>>> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    use std::time::{Duration, Instant};
+    k: &Kubectl,
+    gw: Option<&KubeProxy>,
+) -> Option<RolloutRows> {
+    cached_rollout_rows(rollout_key(cluster_id, ns), ROLLOUT_BUDGET, async {
+        resources::list_page(k, gw, Kind::Rollouts, ns, None, None, false, None, None)
+            .await
+            .ok()
+            .filter(complete_rollout_page)
+            .map(|page| page.items)
+    })
+    .await
+}
 
-    const OK_TTL: Duration = Duration::from_secs(15);
-    const ERR_TTL: Duration = Duration::from_secs(5);
-    const BUDGET: Duration = Duration::from_secs(3);
-    type Entry = (Instant, Option<Arc<Vec<resources::K8sRow>>>);
-    type RolloutCache = Mutex<HashMap<(String, String), Entry>>;
-    static CACHE: OnceLock<RolloutCache> = OnceLock::new();
-
-    let is_fresh = |at: Instant, val: &Option<Arc<Vec<resources::K8sRow>>>| -> bool {
-        at.elapsed() < if val.is_some() { OK_TTL } else { ERR_TTL }
+/// Keep the last successful snapshot while a single request revalidates it.
+/// The deadline bounds both waiting for the flight and fetching the list.
+async fn cached_rollout_rows(
+    key: RolloutKey,
+    budget: Duration,
+    fetch: impl Future<Output = Option<Vec<K8sRow>>>,
+) -> Option<RolloutRows> {
+    let (last_good, cooling_down) = rollout_snapshot(&key);
+    if cooling_down
+        || last_good
+            .as_ref()
+            .is_some_and(|(at, _)| at.elapsed() < ROLLOUT_OK_TTL)
+    {
+        return last_good.map(|(_, rows)| rows);
+    }
+    let deadline = tokio::time::Instant::now() + budget;
+    let flight_key = format!("rollout-enrich:{}:{}", key.0, key.1);
+    let Ok(_flight) =
+        tokio::time::timeout_at(deadline, crate::monitor::cache::flight(&flight_key)).await
+    else {
+        // Only the flight owner records failures. A waiter's timeout says
+        // nothing about the list already running.
+        return rollout_snapshot(&key).0.map(|(_, rows)| rows);
     };
+    let (last_good, cooling_down) = rollout_snapshot(&key);
+    if cooling_down
+        || last_good
+            .as_ref()
+            .is_some_and(|(at, _)| at.elapsed() < ROLLOUT_OK_TTL)
+    {
+        return last_good.map(|(_, rows)| rows);
+    }
+    let started = Instant::now();
+    let rows = tokio::time::timeout_at(deadline, fetch)
+        .await
+        .ok()
+        .flatten();
+    remember_rollout_attempt(key.clone(), started, rows);
+    rollout_snapshot(&key).0.map(|(_, rows)| rows)
+}
 
-    let cache = CACHE.get_or_init(Default::default);
-    let key = (cluster_id.to_string(), ns.unwrap_or("").to_string());
-    if let Ok(guard) = cache.lock() {
-        if let Some((at, rows)) = guard.get(&key) {
-            if is_fresh(*at, rows) {
-                return rows.clone();
-            }
+#[cfg(test)]
+mod rollout_tests {
+    use super::*;
+
+    fn kubectl_script(script: &str) -> (tempfile::TempDir, crate::cli::Kubectl) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("kubectl");
+        std::fs::write(&executable, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let k = crate::cli::Kubectl {
+            program: executable.to_str().unwrap().to_string(),
+            base: vec![],
+            base_stream: vec![],
+            env: vec![],
+            api_prefix: String::new(),
+            reauth: None,
+        };
+        (dir, k)
+    }
+
+    fn caps(argo_rollouts: bool) -> K8sCapabilities {
+        K8sCapabilities {
+            server_version: None,
+            metrics_server: false,
+            argo_rollouts,
+            argocd: false,
+            checked_at: chrono::Utc::now(),
         }
     }
-    let flight_key = format!("rollout-enrich:{}:{}", key.0, key.1);
-    let work = async {
-        let _flight = crate::monitor::cache::flight(&flight_key).await;
-        if let Ok(guard) = cache.lock() {
-            if let Some((at, rows)) = guard.get(&key) {
-                if is_fresh(*at, rows) {
-                    return rows.clone();
-                }
-            }
+
+    fn inventory_item(kind: Kind) -> Value {
+        let mut item = json!({
+            "metadata": {"name": "api", "namespace": "prod"},
+            "spec": {"replicas": 0}
+        });
+        if kind == Kind::Rollouts {
+            item["metadata"]["name"] = json!("api-rollout");
+            item["spec"] = json!({
+                "replicas": 4,
+                "workloadRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "api"}
+            });
+            item["status"] = json!({
+                "phase": "Healthy", "readyReplicas": 4, "updatedReplicas": 4, "availableReplicas": 4
+            });
         }
-        let fetched =
-            resources::list_page(k, gw, Kind::Rollouts, ns, None, None, false, None, None)
+        item
+    }
+
+    fn page(kind: Kind) -> ListPage {
+        ListPage {
+            items: vec![resources::normalize(
+                kind,
+                &inventory_item(kind),
+                chrono::Utc::now(),
+            )],
+            has_metrics: false,
+            continue_token: None,
+            truncated: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_rollouts_list_can_take_more_than_three_seconds() {
+        let (_dir, k) = kubectl_script("sleep 4\nprintf '%s\\n' '{\"items\":[]}'");
+        assert!(
+            cached_rollouts_for_enrichment("slow-rollouts", Some("prod"), &k, None)
                 .await
-                .ok()
-                .map(|ro| Arc::new(ro.items));
-        if let Ok(mut guard) = cache.lock() {
-            if guard.len() > 64 {
-                guard.retain(|_, (at, val)| is_fresh(*at, val));
-                if guard.len() > 64 {
-                    guard.clear();
-                }
-            }
-            guard.insert(key.clone(), (Instant::now(), fetched.clone()));
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn rollout_refresh_keeps_last_good_on_timeout_and_error_until_it_expires() {
+        let key = rollout_key("stale-rollouts", Some("prod"));
+        let rows = page(Kind::Rollouts).items;
+        remember_rollout_attempt(key.clone(), Instant::now(), Some(rows));
+        let (_dir, failing) = kubectl_script("exit 1");
+        let initial = cached_rollouts_for_enrichment(&key.0, Some("prod"), &failing, None)
+            .await
+            .unwrap();
+        let stale_at = Instant::now() - ROLLOUT_OK_TTL;
+        rollout_cache()
+            .lock()
+            .unwrap()
+            .get_mut(&key)
+            .unwrap()
+            .last_good = Some((stale_at, initial.clone()));
+
+        let timed_out = cached_rollout_rows(key.clone(), Duration::ZERO, std::future::pending())
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&initial, &timed_out));
+        {
+            let mut cache = rollout_cache().lock().unwrap();
+            let entry = cache.get_mut(&key).unwrap();
+            assert_eq!(entry.last_good.as_ref().unwrap().0, stale_at);
+            assert!(entry.failed_at.is_some());
+            entry.failed_at = Some(Instant::now() - ROLLOUT_ERR_TTL);
         }
-        fetched
-    };
-    match tokio::time::timeout(BUDGET, work).await {
-        Ok(res) => res,
-        Err(_) => {
-            if let Ok(mut guard) = cache.lock() {
-                guard.insert(key, (Instant::now(), None));
-            }
-            None
+        let errored = cached_rollouts_for_enrichment(&key.0, Some("prod"), &failing, None)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&initial, &errored));
+        {
+            let mut cache = rollout_cache().lock().unwrap();
+            let entry = cache.get_mut(&key).unwrap();
+            assert_eq!(entry.last_good.as_ref().unwrap().0, stale_at);
+            let expired_at = Instant::now() - ROLLOUT_STALE_TTL;
+            entry.last_good = Some((expired_at, initial));
+            entry.failed_at = Some(Instant::now() - ROLLOUT_ERR_TTL);
         }
+        assert!(
+            cached_rollouts_for_enrichment(&key.0, Some("prod"), &failing, None)
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_rollouts_listing_warms_deployments_even_with_a_negative_probe() {
+        let cluster = "direct-rollouts";
+        let (_dir, failing) = kubectl_script("exit 1");
+        let q = ResourcesQuery {
+            ns: Some("prod".into()),
+            ..Default::default()
+        };
+        let key = list_cache::key(cluster, "deployments", Some("prod"), None, None, false);
+        let negative_probe = caps(false);
+        let mut deployments = page(Kind::Deployments);
+        let missed = enrich_resource_list(
+            cluster,
+            Kind::Deployments,
+            &q,
+            &negative_probe,
+            &failing,
+            None,
+            &mut deployments,
+        )
+        .await;
+        encode_resource_list(key.clone(), Kind::Deployments, deployments, missed)
+            .await
+            .unwrap();
+        assert!(list_cache::get(&key).is_some());
+
+        // An all-namespace inventory warms both scopes, while a filtered or
+        // continued request must not replace its snapshot.
+        let mut rollouts = page(Kind::Rollouts);
+        let all = ResourcesQuery::default();
+        assert!(
+            !enrich_resource_list(
+                cluster,
+                Kind::Rollouts,
+                &all,
+                &negative_probe,
+                &failing,
+                None,
+                &mut rollouts
+            )
+            .await
+        );
+        assert!(list_cache::get(&key).is_none());
+        rollouts.items.clear();
+        for query in [
+            ResourcesQuery {
+                label: Some("app=other".into()),
+                ..Default::default()
+            },
+            ResourcesQuery {
+                q: Some("other".into()),
+                ..Default::default()
+            },
+            ResourcesQuery {
+                continue_token: Some("offset".into()),
+                ..Default::default()
+            },
+        ] {
+            enrich_resource_list(
+                cluster,
+                Kind::Rollouts,
+                &query,
+                &negative_probe,
+                &failing,
+                None,
+                &mut rollouts,
+            )
+            .await;
+        }
+
+        for query in [q, all] {
+            let mut deployments = page(Kind::Deployments);
+            assert!(
+                !enrich_resource_list(
+                    cluster,
+                    Kind::Deployments,
+                    &query,
+                    &negative_probe,
+                    &failing,
+                    None,
+                    &mut deployments
+                )
+                .await
+            );
+            assert_eq!(deployments.items[0].status, "Rollout (Healthy)");
+            assert_eq!(deployments.items[0].ready.as_deref(), Some("4/4"));
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_negative_capability_allows_namespaced_rollout_discovery() {
+        let rollout_list = json!({"items": [inventory_item(Kind::Rollouts)]});
+        let (_dir, k) = kubectl_script(&format!(
+            r#"[ "$*" = 'get rollouts.argoproj.io -o json -n prod' ] || exit 1
+printf '%s\n' '{rollout_list}'"#
+        ));
+        let q = ResourcesQuery {
+            ns: Some("prod".into()),
+            ..Default::default()
+        };
+        let mut negative_probe = caps(false);
+        negative_probe.checked_at -= chrono::TimeDelta::minutes(3);
+        let mut deployments = page(Kind::Deployments);
+
+        let missed = enrich_resource_list(
+            "stale-negative-capability",
+            Kind::Deployments,
+            &q,
+            &negative_probe,
+            &k,
+            None,
+            &mut deployments,
+        )
+        .await;
+        assert!(!missed);
+        assert_eq!(deployments.items[0].status, "Rollout (Healthy)");
+    }
+
+    #[tokio::test]
+    async fn deployment_list_with_an_enrichment_miss_is_returned_uncached() {
+        let cluster = "failed-rollouts";
+        let (_dir, failing) = kubectl_script("exit 1");
+        let q = ResourcesQuery {
+            ns: Some("prod".into()),
+            ..Default::default()
+        };
+        let key = list_cache::key(cluster, "deployments", Some("prod"), None, None, false);
+        let mut deployments = page(Kind::Deployments);
+        let caps = caps(true);
+        let missed = enrich_resource_list(
+            cluster,
+            Kind::Deployments,
+            &q,
+            &caps,
+            &failing,
+            None,
+            &mut deployments,
+        )
+        .await;
+        let listed = encode_resource_list(key.clone(), Kind::Deployments, deployments, missed)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&listed.body).unwrap();
+        assert_eq!(body["items"][0]["status"], "ScaledDown");
+        assert_eq!(body["items"][0]["ready"], "0/0");
+        assert!(list_cache::get(&key).is_none());
+
+        let mut rollouts = page(Kind::Rollouts);
+        enrich_resource_list(
+            cluster,
+            Kind::Rollouts,
+            &q,
+            &caps,
+            &failing,
+            None,
+            &mut rollouts,
+        )
+        .await;
+        let mut deployments = page(Kind::Deployments);
+        let missed = enrich_resource_list(
+            cluster,
+            Kind::Deployments,
+            &q,
+            &caps,
+            &failing,
+            None,
+            &mut deployments,
+        )
+        .await;
+        let listed = encode_resource_list(key.clone(), Kind::Deployments, deployments, missed)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&listed.body).unwrap();
+        assert_eq!(body["items"][0]["status"], "Rollout (Healthy)");
+        assert!(list_cache::get(&key).is_some());
     }
 }
 

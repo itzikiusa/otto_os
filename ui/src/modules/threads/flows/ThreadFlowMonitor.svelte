@@ -16,7 +16,7 @@
   import FlowTasksView from './FlowTasksView.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { copyWithToast } from '../../../lib/clipboard';
-  import { toastError } from '../../../lib/toastError';
+  import { controlFlow, flowControlsPending, hasFlowReply } from './flowControls.svelte';
   import { monitorAlerts, runMeta, type MonitorTab } from './flowModel';
   import { threadFlows } from './threadFlowsStore.svelte';
 
@@ -42,9 +42,10 @@
   const tab = $derived(threadFlows.tabFor(runId));
   const runError = $derived(threadFlows.errorFor(runId));
   const alerts = $derived(snap ? monitorAlerts(snap, threadFlows.seenFindings[snap.run.id]) : null);
-  const stopped = $derived(snap?.run.status === 'failed' || snap?.run.status === 'paused');
+  const failed = $derived(snap?.run.status === 'failed');
+  const stopped = $derived(failed || snap?.run.status === 'paused');
   const live = $derived(snap?.agents.filter((a) => a.status === 'running' || a.status === 'waiting_lock' || a.status === 'waiting_input').length ?? 0);
-  let resuming = $state(false);
+  const busy = $derived(runId ? flowControlsPending.has(runId) : false);
   let lastRunForQuestions: string | null = null;
   // When the monitor first opens on a run that is already waiting for input
   // (and the user hasn't picked another tab for this run), land on Questions.
@@ -58,17 +59,6 @@
       threadFlows.setTab(id, 'questions');
     }
   });
-  async function resumeRun(): Promise<void> {
-    if (!snap || resuming) return;
-    resuming = true;
-    try {
-      await threadFlows.control(snap.run.id, 'resume');
-    } catch (e) {
-      toastError('Couldn’t continue the flow', e);
-    } finally {
-      resuming = false;
-    }
-  }
   // Findings already there when a run is first shown are a baseline, not news;
   // the Review tab ON SCREEN keeps every arriving finding seen.
   $effect(() => {
@@ -109,18 +99,19 @@
       body="Start one from a new thread: pick a preset under the composer, or type its shortcut (/feat, /perf, /review…)."
     />
   {:else}
+    {@const run = snap.run}
     <header class="tfm-head">
       <strong class="tfm-title ellipsis" title={snap.run.title}>{snap.run.title}</strong>
       <FlowBadge meta={runMeta(snap.run.status)} testid="flow-monitor-status" />
       {#if stopped || alerts?.questions}
         <span class="tfm-actions">
           {#if alerts?.questions && tab !== 'questions'}
-            <button type="button" class="tfm-alert" data-testid="flow-monitor-questions-alert" onclick={() => pick('questions')}>
+            <button type="button" class="btn small ghost tfm-alert" data-testid="flow-monitor-questions-alert" onclick={() => pick('questions')}>
               <Icon name="help" size={12} />{alerts.questions} waiting
             </button>
           {/if}
           {#if stopped}
-            <button type="button" class="btn small primary" disabled={resuming} data-testid="flow-monitor-resume" onclick={() => void resumeRun()}>
+            <button type="button" class="btn small primary" disabled={busy} data-testid="flow-monitor-resume" onclick={() => void controlFlow(run, 'resume')}>
               <Icon name="play" size={12} /> {snap.run.status === 'failed' ? 'Continue' : 'Resume'}
             </button>
           {/if}
@@ -136,12 +127,24 @@
         <p class="tfm-full" dir="auto">{snap.run.prompt.trim()}</p>
       </details>
     {/if}
-    {#if stopped && snap.run.error_message}
-      {@const err = snap.run.error_message}
+    {#if stopped && (run.error_message || failed)}
+      {@const err = run.error_message}
       <details class="tfm-box tfm-err" data-testid="flow-monitor-error">
-        <summary><Icon name="warning" size={12} /><span class="tfm-line ellipsis" title={err}>{err}</span></summary>
-        <p class="tfm-full">{err}</p>
-        <button type="button" class="btn small ghost tfm-copy" data-testid="flow-monitor-error-copy" onclick={() => void copyWithToast(err, 'the error')}><Icon name="copy" size={12} /> Copy error</button>
+        <summary><Icon name="warning" size={12} /><span class="tfm-label">Flow stopped</span>{#if err}<span class="tfm-line ellipsis" title={err}>{err}</span>{/if}</summary>
+        {#if err}<p class="tfm-full">{err}</p>{/if}
+        <div class="tfm-recovery">
+          {#if err}
+            <span data-testid="thread-flow-error-copy">
+              <button type="button" class="btn small ghost" data-testid="flow-monitor-error-copy" onclick={() => void copyWithToast(err, 'the error')}><Icon name="copy" size={12} /> Copy error</button>
+            </span>
+          {/if}
+          {#if failed && hasFlowReply(run)}
+            <button type="button" class="btn small ghost" disabled={busy} data-testid="thread-flow-adopt-reply" title="Import the root thread’s last JSON report into the failed step, then continue" onclick={() => void controlFlow(run, 'resume', { adoptReply: true })}>Use last reply</button>
+          {/if}
+          {#if failed}
+            <button type="button" class="btn small ghost danger" disabled={busy} data-testid="thread-flow-discard" onclick={() => void controlFlow(run, 'cancel')}>Discard…</button>
+          {/if}
+        </div>
       </details>
     {/if}
     <div class="tfm-tabs">
@@ -168,6 +171,7 @@
 
 <style>
   .tfm {
+    container: flow-monitor / inline-size;
     flex: 1;
     min-block-size: 0;
     display: flex;
@@ -203,23 +207,19 @@
     margin-inline-start: auto;
   }
   .tfm-alert {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    flex: none;
-    block-size: 20px;
-    padding-inline: 8px;
-    border: 1px solid var(--warning);
-    border-radius: 999px;
-    background: var(--warning-soft);
     color: var(--warning);
-    font: inherit;
-    font-size: var(--fs-xs);
-    cursor: pointer;
+  }
+  @container flow-monitor (max-width: 340px) {
+    .tfm-head {
+      flex-wrap: wrap;
+    }
+    .tfm-title {
+      flex: 1 1 60%;
+    }
   }
   @media (pointer: coarse) {
     .tfm-alert {
-      min-block-size: 44px;
+      min-block-size: var(--hit-min);
     }
   }
   .tfm-box {
@@ -267,8 +267,12 @@
   .tfm-err .tfm-line {
     color: var(--danger);
   }
-  .tfm-copy {
-    margin: 0 8px 6px;
+  .tfm-recovery {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    padding: 0 8px 6px;
   }
   .tfm-tabs {
     padding-inline: 8px;

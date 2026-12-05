@@ -5,6 +5,8 @@
   // Folded by default with a count; open, the newest 20, then "Show more".
   // A member that needs you opens its group (once: a person who folds it
   // again keeps it folded) and a folded group says so beside its count.
+  import { untrack } from 'svelte';
+  import { threadsChrome } from './threadsChrome.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import type { Session } from '../../lib/api/types';
   import ThreadGroupNote from './ThreadGroupNote.svelte';
@@ -26,18 +28,35 @@
   let open = $state<Record<string, boolean>>({});
   const isOpen = (g: OriginGroup): boolean => open[g.key] ?? g.items.some((s) => !s.archived && threadNeedsYou(s.id));
   let limit = $state<Record<string, number>>({});
+  let lastReveal: typeof threadsChrome.threadReveal = null;
+  $effect(() => {
+    const reveal = threadsChrome.threadReveal;
+    if (!reveal || reveal === lastReveal) return;
+    for (const group of groups) {
+      const index = group.items.findIndex((s) => s.id === reveal.id);
+      if (index < 0) continue;
+      lastReveal = reveal;
+      untrack(() => {
+        open = { ...open, [group.key]: true };
+        if (index >= (limit[group.key] ?? PAGE)) limit = { ...limit, [group.key]: Math.ceil((index + 1) / PAGE) * PAGE };
+      });
+      break;
+    }
+  });
 </script>
 
 {#each groups as g (g.key)}
   {@const expanded = isOpen(g)}
   {@const max = limit[g.key] ?? PAGE}
   <section class="og" aria-label={g.label} data-testid="threads-group-{g.key}">
-    <button type="button" class="og-toggle" aria-expanded={expanded} onclick={() => (open = { ...open, [g.key]: !expanded })}>
-      <Icon name={expanded ? 'chevronDown' : 'chevronRight'} size={12} />
-      <span class="ellipsis">{g.label}</span>
-      {#if !expanded}<ThreadGroupNote items={g.items} testid="threads-group-note-{g.key}" />{/if}
-      <span class="og-count" aria-label="{g.items.length} threads">{g.items.length}</span>
-    </button>
+    <div class="side-section-head">
+      <button type="button" class="ssh-btn og-toggle" aria-expanded={expanded} onclick={() => (open = { ...open, [g.key]: !expanded })}>
+        <span class="og-disclosure"><Icon name={expanded ? 'chevronDown' : 'chevronRight'} size={12} /></span>
+        <span class="ssh-title">{g.label}</span>
+        {#if !expanded}<ThreadGroupNote items={g.items} testid="threads-group-note-{g.key}" />{/if}
+        <span class="ssh-count og-count" aria-label="{g.items.length} threads">{g.items.length}</span>
+      </button>
+    </div>
     {#if expanded}
       <div class="og-list">
         {#each g.items.slice(0, max) as s (s.id)}
@@ -58,41 +77,12 @@
     display: flex;
     flex-direction: column;
   }
-  .og-toggle {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-    block-size: 28px;
-    padding-inline: 6px;
-    border: 0;
-    border-radius: var(--radius-s);
-    background: transparent;
-    color: var(--text-dim);
-    font: inherit;
-    font-size: var(--fs-m);
-    font-weight: 500;
-    text-align: start;
-    cursor: pointer;
-  }
-  .og-toggle:hover {
-    background: var(--hover);
-  }
-  .og-toggle :global(svg) {
-    flex-shrink: 0;
-  }
-  .og-count {
-    margin-inline-start: auto;
-    padding-inline: 6px;
-    border-radius: 999px;
-    background: var(--surface-2);
-    font-size: var(--fs-xs);
-    font-variant-numeric: tabular-nums;
-  }
+  .og-toggle { text-align: start; }
+  .og-disclosure { flex: none; }
   .og-list {
     display: flex;
     flex-direction: column;
-    gap: 1px;
+    gap: 2px;
   }
   .og-more {
     margin: 6px 8px;

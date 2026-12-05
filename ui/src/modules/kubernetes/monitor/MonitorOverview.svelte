@@ -18,6 +18,7 @@
   import LoadState from '../../../lib/components/LoadState.svelte';
   import PageHeader from '../../../lib/components/PageHeader.svelte';
   import PageBody from '../../../lib/components/PageBody.svelte';
+  import Badge from '../../../lib/components/Badge.svelte';
   import Skeleton from '../../../lib/components/Skeleton.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { formatBytes } from '../k8s-util';
@@ -106,7 +107,7 @@
       {/each}
     </div>
     <button class="btn small" onclick={() => router.go('kubernetes/monitor/fleet')} title="One dashboard over every cluster — restarts, memory, req/s, latency — read from ClickHouse only" data-testid="k8s-monitor-fleet-link"><Icon name="chart" size={12} /> Fleet dashboard</button>
-    <button class="icon-btn" data-icon="refresh" data-label="Refresh overview" onclick={() => void load()} title="Refresh" aria-label="Refresh overview"><Icon name="refresh" size={14} /></button>
+    <button class="icon-btn" data-icon="refresh" data-label="Refresh overview" data-overflow="1" onclick={() => void load()} title="Refresh" aria-label="Refresh overview"><Icon name="refresh" size={14} /></button>
   {/snippet}
 </PageHeader>
 <PageBody>
@@ -132,7 +133,7 @@
             <span class="dot" style="background: {r.cluster.color ?? 'var(--accent)'}"></span>
             <button type="button" class="name card-open" onclick={() => open(r)} data-testid="k8s-monitor-card-open">{r.cluster.name}</button>
             <EnvBadge env={r.cluster.environment} />
-            <span class="health {h.cls}" data-testid="k8s-monitor-health">{h.label}</span>
+            <Badge tone={h.cls === 'off' ? 'neutral' : h.cls} label={h.label} dot testid="k8s-monitor-health" />
           </div>
 
           {#if !r.enabled}
@@ -200,7 +201,7 @@
               <div class="rbac">
                 <span>metrics-server blocked by RBAC — ask your cluster admin to grant it:</span>
                 <code>{rbac}</code>
-                <button class="btn small" onclick={() => void copy(rbac)}>Copy</button>
+                <button class="btn small rbac-copy" onclick={() => void copy(rbac)}>Copy</button>
               </div>
             {:else if r.status?.metrics_server === 'ok'}
               <div class="dim tiny">metrics-server: CPU + memory per container available</div>
@@ -291,28 +292,6 @@
     position: relative;
     z-index: 1;
   }
-  .health {
-    flex-shrink: 0;
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    padding: 2px 8px;
-    border-radius: 999px;
-    border: 1px solid var(--border);
-    color: var(--text-dim);
-  }
-  .health.ok {
-    color: var(--success);
-    border-color: color-mix(in srgb, var(--status-working) 40%, transparent);
-  }
-  .health.warn {
-    color: orange;
-    border-color: color-mix(in srgb, orange 40%, transparent);
-  }
-  .health.bad {
-    color: var(--danger);
-    border-color: color-mix(in srgb, var(--status-exited) 40%, transparent);
-    background: color-mix(in srgb, var(--status-exited) 10%, transparent);
-  }
   .off-body {
     display: flex;
     align-items: center;
@@ -393,7 +372,7 @@
     align-items: center;
     gap: 4px;
     font-size: var(--fs-s);
-    color: orange;
+    color: var(--warning);
   }
   .status {
     font-size: var(--fs-xs);
@@ -406,8 +385,8 @@
     font-size: var(--fs-xs);
     padding: 8px;
     border-radius: var(--radius-s);
-    background: color-mix(in srgb, orange 8%, var(--surface));
-    border: 1px solid color-mix(in srgb, orange 30%, var(--border));
+    background: var(--warning-soft);
+    border: 1px solid color-mix(in srgb, var(--warning) 30%, var(--border));
   }
   .rbac code {
     font-family: var(--font-mono);
@@ -416,7 +395,7 @@
     word-break: break-word;
     user-select: all;
   }
-  .rbac .btn {
+  .rbac-copy {
     align-self: flex-start;
   }
   .dim {

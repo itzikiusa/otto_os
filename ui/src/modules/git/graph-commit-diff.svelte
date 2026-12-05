@@ -572,7 +572,7 @@
      and paint for blocks scrolled out of view; `auto` in the intrinsic size
      remembers each block's last rendered height so the scrollbar stays put. */
   .df-block {
-    border-bottom: 1px solid var(--border);
+    border-block-end: 1px solid var(--separator);
     content-visibility: auto;
     contain-intrinsic-size: auto 27px;
   }
@@ -585,7 +585,7 @@
   .df-head-row {
     display: flex;
     align-items: stretch;
-    background: var(--surface-2);
+    background: var(--surface);
   }
   .df-tools {
     display: inline-flex;
@@ -612,7 +612,7 @@
     width: 100%;
     padding: 4px 10px;
     border: none;
-    background: var(--surface-2);
+    background: transparent;
     cursor: pointer;
     font-size: var(--fs-xs);
     color: var(--text);
@@ -620,7 +620,7 @@
     transition: background var(--dur-fast);
   }
   .df-head:hover {
-    background: color-mix(in srgb, var(--accent) 7%, var(--surface-2));
+    background: var(--hover);
   }
   .df-chevron {
     display: inline-flex;

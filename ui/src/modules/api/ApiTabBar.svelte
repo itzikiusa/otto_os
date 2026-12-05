@@ -15,8 +15,10 @@
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { scrollBehavior } from '../../lib/motion';
 
+  import type { ApiPageView } from './apiPageState.svelte';
+
   interface Props {
-    viewKind: 'request' | 'environments' | 'automation';
+    viewKind: ApiPageView['kind'];
     automationName: string;
     horizontalSplit: boolean;
     onswitch: (i: number) => void;
@@ -116,10 +118,10 @@
     {/each}
     {#if viewKind !== 'request'}
       <div class="req-tab active special">
-        <button class="req-tab-main" aria-current="true">
+        <span class="req-tab-main" aria-current="true">
           <Icon name={viewKind === 'environments' ? 'globe' : 'zap'} size={12} />
-          <span class="req-tab-label">{viewKind === 'environments' ? 'Environments' : automationName}</span>
-        </button>
+          <span class="req-tab-label">{viewKind === 'environments' ? 'Environments' : automationName || 'Automations'}</span>
+        </span>
         <button class="req-tab-close icon-btn" title="Close" aria-label="Close {viewKind === 'environments' ? 'environments' : 'automation'}" onclick={onshowrequest}><Icon name="x" size={12} /></button>
       </div>
     {/if}
@@ -169,8 +171,8 @@
     background: var(--hover);
   }
   .req-tab.active {
-    background: var(--surface);
-    border-color: var(--border);
+    background: var(--sel-fill);
+    border-color: var(--separator);
     color: var(--text);
     margin-bottom: -1px;
     padding-bottom: 1px;
@@ -187,6 +189,8 @@
     background: transparent;
     color: inherit;
     font-size: var(--fs-s);
+  }
+  button.req-tab-main {
     cursor: pointer;
   }
   .req-tab-label {

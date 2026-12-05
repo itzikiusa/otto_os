@@ -2139,6 +2139,10 @@ pub async fn list_page(
     })
 }
 
+pub(crate) fn is_scaled_down_deployment(row: &K8sRow) -> bool {
+    row.extra.get("desired").map(String::as_str) == Some("0") || row.status == "ScaledDown"
+}
+
 /// Enrich Deployment rows whose `spec.replicas` is 0 because an Argo Rollout
 /// owns them via `spec.workloadRef` (`Deployment/<name>`). Standalone
 /// Deployments — and clusters without Argo Rollouts — are left untouched.
@@ -2170,9 +2174,7 @@ pub fn enrich_deployments_with_rollouts(deployments: &mut [K8sRow], rollouts: &[
                 d.extra.insert("selector".to_string(), sel.clone());
             }
         }
-        let scaled_down =
-            d.extra.get("desired").map(String::as_str) == Some("0") || d.status == "ScaledDown";
-        if scaled_down {
+        if is_scaled_down_deployment(d) {
             d.ready = ro.ready.clone();
             d.status = format!("Rollout ({})", ro.status);
             d.health = ro.health;
@@ -3370,11 +3372,19 @@ mod tests {
             normalize(Kind::Deployments, &dep_managed, now),
             normalize(Kind::Deployments, &dep_standalone, now),
         ];
+        let mut other_ns = dep_managed.clone();
+        other_ns["metadata"]["namespace"] = json!("other");
+        deps.push(normalize(Kind::Deployments, &other_ns, now));
+        assert_eq!(deps[0].status, "ScaledDown");
+        assert_eq!(deps[0].ready.as_deref(), Some("0/0"));
         enrich_deployments_with_rollouts(&mut deps, &[ro_row]);
 
         assert_eq!(deps[0].status, "Rollout (Healthy)");
         assert_eq!(deps[0].ready.as_deref(), Some("4/4"));
         assert_eq!(deps[0].health, Some(Health::Ok));
+        for count in ["desired", "updated", "ready", "available"] {
+            assert_eq!(deps[0].extra.get(count).map(String::as_str), Some("4"));
+        }
         assert_eq!(
             deps[0].extra.get("managed_by_rollout").map(String::as_str),
             Some("alea")
@@ -3388,5 +3398,19 @@ mod tests {
         assert_eq!(deps[1].status, "Available");
         assert_eq!(deps[1].ready.as_deref(), Some("2/2"));
         assert!(!deps[1].extra.contains_key("managed_by_rollout"));
+        assert_eq!(deps[2].status, "ScaledDown");
+        assert!(!deps[2].extra.contains_key("managed_by_rollout"));
+
+        let mut kind_only_ref = ro_item;
+        kind_only_ref["spec"]["workloadRef"]
+            .as_object_mut()
+            .unwrap()
+            .remove("apiVersion");
+        let mut dep = [normalize(Kind::Deployments, &dep_managed, now)];
+        enrich_deployments_with_rollouts(
+            &mut dep,
+            &[normalize(Kind::Rollouts, &kind_only_ref, now)],
+        );
+        assert_eq!(dep[0].status, "Rollout (Healthy)");
     }
 }

@@ -59,12 +59,13 @@ async function copyRuntimeTranscript(id: string): Promise<void> {
   }
 }
 
-export function runtimeThreadMenu(id: string): MenuItem[] {
+export function runtimeThreadMenu(id: string, { onselectmany }: { onselectmany?: () => void } = {}): MenuItem[] {
   const r = runtimeThreads.get(id);
   const cwd = (r?.cwd ?? '').trim().replace(/\/+$/, '');
   const status = r?.status ?? '';
   const openKids = openDescendants(Object.values(runtimeThreads.byId), id).filter((k) => k.status === 'working' || k.status === 'starting' || k.status === 'awaiting_permission' || (k.background_tasks?.length ?? 0) > 0);
   return [
+    ...(onselectmany ? [{ label: 'Select', icon: 'square' as const, action: onselectmany }] : []),
     ...(openKids.length > 0
       ? [{
           label: `Stop thread and ${openKids.length} ${openKids.length === 1 ? 'subagent' : 'subagents'}…`,

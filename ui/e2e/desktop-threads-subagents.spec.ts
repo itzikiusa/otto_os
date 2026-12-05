@@ -54,11 +54,10 @@ test('one row for the turn’s subagents and one waiting line', async ({ page },
   await expect(thread.locator('[data-testid^="runtime-child-row-"]')).toHaveCount(3);
   const done = thread.getByTestId('runtime-child-row-01M84S0000000000000000000C');
   await expect(done).toContainText('Done');
-  await expect(done).toContainText('Docs written');
   await expect(thread.getByTestId('runtime-child-row-01M84S0000000000000000000A')).toContainText('Working');
   // The full answer stays expandable inline.
   await done.locator('button[aria-expanded]').click();
-  await expect(thread.getByTestId('runtime-child-answer-01M84S0000000000000000000C')).toContainText('README and help page');
+  await expect(thread.getByTestId('runtime-child-answer-01M84S0000000000000000000C')).toContainText('Docs written: README and help page');
 
   // One line at the end of the timeline; subagents are not "background tasks".
   const wait = thread.getByTestId('runtime-bg-waiting');

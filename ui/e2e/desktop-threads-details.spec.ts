@@ -177,7 +177,7 @@ test('the details card floats beside a Claude thread, heads the right panel, and
   await expect(conv).toBeVisible({ timeout: 30_000 });
   await expect(page.getByTestId('thread-details-card')).toHaveCount(0);
   await page.getByTestId('threads-thread-menu').click();
-  await page.locator('.ctx-menu').getByRole('menuitem', { name: 'View' }).click();
+  await page.locator('.ctx-menu').getByRole('menuitem', { name: 'View', exact: true }).click();
   await page.locator('.ctx-submenu').getByRole('menuitemcheckbox', { name: 'Thread details' }).click();
   await expect(page.getByTestId('thread-details-card')).toBeVisible();
 

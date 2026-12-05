@@ -7,13 +7,18 @@
   //   `#/personal-agents/rooms`          — agent channels
   // The home keeps one conversation mounted while route-backed sheets show
   // routines, history or settings. The roster lives in the labelled switcher.
-  import AutomateTasksTabs from '../../lib/components/AutomateTasksTabs.svelte';
+  import { untrack } from 'svelte';
+  import CustomizeViewButton from '../../lib/components/CustomizeViewButton.svelte';
+  import { pagePrefs, type ViewCustomization } from '../../lib/stores/pagePrefs.svelte';
+  import Tabs from '../../lib/components/Tabs.svelte';
+  import { AUTOMATE_TASKS_TABS, type AutomateTasksTab } from '../../lib/automateTasksTabs';
   import { personalAgents } from '../../lib/stores/personalAgents.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
+  import { viewport } from '../../lib/stores/viewport.svelte';
   import { router } from '../../lib/router.svelte';
   import { registry } from '../../lib/commands.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -26,11 +31,17 @@
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
-  import { ctxMenu } from '../../lib/contextmenu.svelte';
+  import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
+  import { confirmRunAndDeliver } from '../../lib/confirmOutward';
+  import { personalAgentsApi } from '../../lib/api/personalAgents';
+  import { routineLabel } from '../../lib/personalAgentBadges';
   import { focusAgent, railOrder } from './agentHome';
   import { confirmDeleteAgent } from './confirmDelete';
+  import { confirmResume, confirmRoutineRun } from './routineDelivery';
+  import AgentAvatar from './AgentAvatar.svelte';
+  import AgentCapabilityStrip from './AgentCapabilityStrip.svelte';
   import { MASCOT } from './characters';
-  import type { PersonalAgent, RuntimeEvent } from '../../lib/api/types';
+  import type { PersonalAgent, PersonalAgentSchedule, RuntimeEvent } from '../../lib/api/types';
   import { onLive } from '../../lib/live';
   import { paListPort } from '../../lib/uiCommands/personalAgentsPort';
 
@@ -39,27 +50,63 @@
   // The Routines pane and the quick create carry the personality / template
   // catalogs: loaded when first shown, never with the page.
   const SidePanelLazy = lazyComponent(() => import('./AgentSidePanel.svelte'));
-  // The conversation (header, intro, composer) loads beside the list; its
-  // chat view is lazy again inside it.
+  // The conversation's intro and composer load separately from the header.
   const ConversationLazy = lazyComponent(() => import('./AgentConversation.svelte'));
   const RoomsLazy = lazyComponent(() => import('./RoomsView.svelte'));
   const QuickCreateLazy = lazyComponent(() => import('./AgentQuickCreate.svelte'));
 
+  const agentsRoute = 'personal-agents/agents';
+
+  const automateView = {
+    pageId: 'personal-agents',
+    actions: [
+      { id: 'new', label: 'New' },
+      { id: 'routines', label: 'Routines' },
+      { id: 'history', label: 'History' },
+    ],
+    defaultActions: ['new', 'routines', 'history'],
+    views: AUTOMATE_TASKS_TABS,
+    fallbackView: 'agents',
+  } satisfies ViewCustomization;
+
   const sub = $derived(router.parts[1] ?? '');
   const deepTab = $derived(router.parts[2] ?? '');
-  /** Deep links open a sheet over the same conversation. */
-  const deepId = $derived(sub && sub !== 'rooms' && deepTab ? sub : null);
+  const pinned = $derived(pagePrefs.pinnedActions(automateView.pageId, automateView.defaultActions));
+  const landing = $derived.by(() => {
+    if (router.module !== 'personal-agents' || sub) return null;
+    return untrack(() => pagePrefs.defaultView(automateView.pageId, automateView.fallbackView, automateView.views));
+  });
+  const goToTasks = $derived(landing === 'tasks');
+  const rooms = $derived(sub === 'rooms' || landing === 'rooms');
+  $effect(() => { if (goToTasks) router.replace('scheduled-tasks'); });
 
   // First-message drafts survive switching agents within this page.
+  async function selectTab(id: AutomateTasksTab): Promise<void> {
+    const tab = AUTOMATE_TASKS_TABS.find((item) => item.id === id);
+    if (!tab) return;
+    const path = id === 'agents' ? agentsRoute : tab.route;
+    if (!(await router.goChecked(path))) return;
+    // Wait for the routed header if the other tab lives in a lazy page.
+    for (let frame = 0; frame < 60 && location.hash === '#/' + path; frame++) {
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      const focus = document.activeElement;
+      if (focus !== document.body && !focus?.closest('[aria-label="Personal agents view"]')) return;
+      const selected = Array.from(document.querySelectorAll<HTMLElement>(
+        '[aria-label="Personal agents view"] [role="tab"][aria-selected="true"]'
+      )).find((el) => el.textContent?.trim() === tab.label && el.offsetParent);
+      if (selected) { selected.focus({ preventScroll: true }); return; }
+    }
+  }
+
   let introDrafts = $state<Record<string, string>>({});
   let creating = $state(false);
   let fullCreate = $state(false);
   // Agent UI control (lib/uiCommands/personalAgents.ts) opens the full New-agent sheet.
-  $effect(() => paListPort.bind({ openCreate: () => { if (deepId) router.go('personal-agents'); fullCreate = true; } }));
+  $effect(() => paListPort.bind({ openCreate: () => { if (deepTab || rooms) router.go(agentsRoute); fullCreate = true; } }));
 
   $effect(() => {
     const id = ws.currentId;
-    if (!id) return;
+    if (!id || goToTasks) return;
     void personalAgents.loadAgents(id);
     void personalAgents.loadThreads(id);
   });
@@ -75,17 +122,25 @@
   const primary = $derived(personalAgents.primaryOf(auth.me?.id));
   const hasMain = $derived(!!primary);
   const selected = $derived.by<PersonalAgent | null>(() => {
-    return focusAgent(agents, sub === 'rooms' ? '' : sub, primary?.id ?? null);
+    return focusAgent(agents, rooms || sub === 'agents' ? '' : sub, primary?.id ?? null);
   });
   const loadError = $derived(personalAgents.agentsError);
+  const headerAgent = $derived(ws.currentId && !rooms ? selected : null);
+  const presence = $derived(headerAgent ? personalAgents.presence(headerAgent.id) : null);
+  const STATUS = { needs_you: 'Needs you', working: 'Working…', idle: 'Active' };
+
+  function canEdit(agent: PersonalAgent): boolean {
+    const role = ws.workspaces.find((w) => w.id === agent.workspace_id)?.my_role ?? 'viewer';
+    return auth.can('scheduled_tasks', 'edit') && (auth.isRoot || ['editor', 'admin'].includes(role));
+  }
 
   // Routines (the Detail pane) and the History / Settings sheet are
   // route-backed. Opening one never replaces the conversation.
-  const routinesOpen = $derived(!!deepId && ['routines', 'schedules'].includes(deepTab));
-  const historyOpen = $derived(!!deepId && ['history', 'activity', 'runs'].includes(deepTab));
+  const routinesOpen = $derived(!rooms && ['routines', 'schedules'].includes(deepTab));
+  const historyOpen = $derived(!rooms && ['history', 'activity', 'runs'].includes(deepTab));
   $effect(() => {
     const id = personalAgents.routineFormFor;
-    if (id && !routinesOpen) router.go(`personal-agents/${id}/routines`);
+    if (router.module === 'personal-agents' && !goToTasks && id && (!routinesOpen || id !== selected?.id)) router.go(`personal-agents/${id}/routines`);
   });
   function closeSheet(): void {
     if (selected) router.go(`personal-agents/${selected.id}`);
@@ -97,13 +152,79 @@
         icon: a.id === selected?.id ? 'check' as const : 'user' as const,
         action: () => select(a.id),
       })),
-      { separator: true },
-      { label: 'New agent…', icon: 'plus', action: () => { creating = true; } },
     ]);
   }
 
   function select(id: string): void {
     router.go(`personal-agents/${id}`);
+  }
+
+  function toggleRoutines(agent: PersonalAgent): void {
+    router.go(routinesOpen ? `personal-agents/${agent.id}` : `personal-agents/${agent.id}/routines`);
+  }
+
+  async function toggleAgent(agent: PersonalAgent): Promise<void> {
+    const enable = !agent.enabled;
+    if (enable) {
+      const schedules = personalAgents.schedulesByAgent[agent.id] ?? await personalAgentsApi.schedules(agent.id).catch(() => null);
+      if (!schedules) {
+        toasts.error(`Couldn’t resume ${agent.name}`, 'Its routines couldn’t be read, so where they post is unknown. Try again.');
+        return;
+      }
+      if (!(await confirmResume(agent.name, schedules, agent.delivery))) return;
+    }
+    try {
+      await personalAgents.setEnabled(agent.id, enable);
+    } catch (e) {
+      toasts.error(enable ? `Couldn’t resume ${agent.name}` : `Couldn’t pause ${agent.name}`, loadErrorText(e));
+    }
+  }
+
+  async function runNow(agent: PersonalAgent, routine?: PersonalAgentSchedule): Promise<void> {
+    const name = routine ? routineLabel(routine.directive) : agent.name;
+    const confirmed = routine
+      ? await confirmRoutineRun(`${agent.name} · ${name}`, routine, agent.delivery)
+      : await confirmRunAndDeliver(name, agent.delivery);
+    if (!confirmed) return;
+    try {
+      await personalAgents.runNow(agent.id, routine?.id);
+      toasts.success(`${name} is running`, 'Its result is posted into this chat when it finishes.');
+    } catch (e) {
+      toasts.error(`Couldn’t run ${name}`, loadErrorText(e));
+    }
+  }
+
+  function agentMenu(): MenuItem[] {
+    const agent = headerAgent;
+    const items: MenuItem[] = [];
+    if (ws.currentId && !pinned.includes('new')) items.push({ label: 'New agent…', icon: 'plus', action: () => { creating = true; } });
+    if (!agent) return items;
+    if (!pinned.includes('routines')) items.push({ label: 'Routines', icon: 'calendar', action: () => toggleRoutines(agent) });
+    if (!pinned.includes('history')) items.push({ label: 'History', icon: 'clock', action: () => router.go(`personal-agents/${agent.id}/history`) });
+    const editable = canEdit(agent);
+    if (editable) {
+      const routines = (personalAgents.schedulesByAgent[agent.id] ?? []).map((routine) => ({
+        label: `Run “${routineLabel(routine.directive)}” now`,
+        icon: 'play',
+        action: () => void runNow(agent, routine),
+      }));
+      items.push(
+        routines.length > 1 ? { label: 'Run a routine now…', icon: 'play', children: routines }
+          : routines[0] ?? { label: 'Run now', icon: 'play', action: () => void runNow(agent) },
+        { label: agent.enabled ? 'Pause' : 'Resume', icon: agent.enabled ? 'pause' : 'refresh', action: () => void toggleAgent(agent) },
+      );
+    }
+    if (!viewport.isDesktop) items.push({ label: 'Settings', icon: 'gear', action: () => router.go(`personal-agents/${agent.id}/about`) });
+    if (agent.chat_session_id) {
+      items.push({ label: 'Open chat in Threads', icon: 'threads', action: () => router.go(`threads/${agent.chat_session_id}`) });
+    }
+    if (items.length) items.push({ separator: true });
+    items.push(
+      { label: 'Scheduled tasks', icon: 'calendar', action: () => router.go('scheduled-tasks') },
+      { label: 'Agent channels', icon: 'threads', action: () => router.go('personal-agents/rooms') },
+    );
+    if (editable) items.push({ separator: true }, { label: 'Delete…', icon: 'trash', danger: true, action: () => void remove(agent) });
+    return items;
   }
 
   // ⌘K verbs while the module is open — keyed on the agent list itself (order
@@ -124,32 +245,63 @@
     try {
       await personalAgents.remove(a.id);
       toasts.success(`Deleted ${a.name}`);
-      router.go('personal-agents');
+      router.go(agentsRoute);
     } catch (e) {
       toasts.error(`Couldn’t delete ${a.name}`, loadErrorText(e));
     }
   }
 </script>
 
-  <div class="pa-page">
-  {#if !selected || sub === 'rooms'}
+{#snippet agentTitle()}
+  {#if headerAgent}
+    <button type="button" class="btn small ghost agent-switcher" aria-label="Switch agent, current {headerAgent.name}" title="Switch agent" aria-haspopup="menu" onclick={chooseAgent} data-testid="pa-agent-switcher">
+      <AgentAvatar avatar={headerAgent.avatar} name={headerAgent.name} size={24} state={headerAgent.enabled ? presence : null} />
+      <span class="ellipsis" dir="auto">{headerAgent.name}</span><Icon name="chevronDown" size={12} />
+    </button>
+  {/if}
+{/snippet}
+
+<div class="pa-page">
   <PageHeader
-    title="Personal Agents"
+    title={headerAgent?.name ?? (rooms ? 'Agent Channels' : 'Personal Agents')}
+    subtitle={headerAgent && presence ? (headerAgent.enabled ? `${isMain(headerAgent.id) ? 'Main agent · ' : ''}${STATUS[presence]}` : 'Paused') : undefined}
+    titleContent={headerAgent ? agentTitle : undefined}
+    more={headerAgent || (ws.currentId && !pinned.includes('new')) ? agentMenu : undefined}
   >
     {#snippet tabs()}
-      <AutomateTasksTabs active={sub === 'rooms' ? 'rooms' : 'agents'} />
+      <Tabs label="Personal agents view" tabs={AUTOMATE_TASKS_TABS} value={rooms ? 'rooms' : 'agents'} onchange={(id) => void selectTab(id)} />
     {/snippet}
     {#snippet actions()}
-      <AutomateGuideButton current="personal-agents" />
+      <CustomizeViewButton {...automateView} />
+      {#if headerAgent}
+        {@const agent = headerAgent}
+        {#if pinned.includes('routines')}
+        <button type="button" class={viewport.isPhone ? 'icon-btn' : 'btn small ghost'} data-icon="calendar" data-label="Routines" data-overflow="1" data-testid="pa-panel-toggle" aria-pressed={routinesOpen} aria-label="Routines" title="Routines (⌥⌘B)" onclick={() => toggleRoutines(agent)}>
+          {#if viewport.isPhone}<Icon name="calendar" size={14} />{:else}Routines{/if}
+        </button>
+        {/if}
+        {#if pinned.includes('history')}
+        <button type="button" class={viewport.isPhone ? 'icon-btn' : 'btn small ghost'} data-icon="clock" aria-pressed={historyOpen} data-label="History" aria-label="History" title="History" onclick={() => router.go(`personal-agents/${agent.id}/history`)}>
+          {#if viewport.isPhone}<Icon name="clock" size={14} />{:else}History{/if}
+        </button>
+        {/if}
+        {#if viewport.isDesktop}
+          <button type="button" class="icon-btn" aria-label="Settings for {agent.name}" title="Settings" data-icon="gear" data-label="Settings" data-overflow="-1" onclick={() => router.go(`personal-agents/${agent.id}/about`)}><Icon name="gear" size={14} /></button>
+        {/if}
+      {:else}
+        <AutomateGuideButton current="personal-agents" />
+      {/if}
+      {#if ws.currentId && (rooms || agents.length > 0) && pinned.includes('new')}
+        <button type="button" class="btn small" data-icon="plus" onclick={() => (creating = true)}><Icon name="plus" size={12} /> New agent</button>
+      {/if}
     {/snippet}
   </PageHeader>
-  {/if}
   <PageBody fill padded={false}>
     {#if !ws.currentId}
       <EmptyState variant="page" icon="user" title="Add a workspace to get started"
         body="Personal agents and their channels belong to a workspace. Add your project folder to create them."
         actionLabel="Add workspace" actionIcon="plus" onaction={() => (ui.newWorkspaceOpen = true)} />
-    {:else if sub === 'rooms'}
+    {:else if rooms}
       {#if RoomsLazy.component}
         <RoomsLazy.component />
       {:else}
@@ -180,24 +332,30 @@
           </EmptyState>
         {/snippet}
         <div class="pa-home">
+          {#if agents.length > 1}
+            <nav class="agent-index" aria-label="Personal agents">
+              <h2>Agents</h2>
+              {#each agents as agent (agent.id)}
+                <button type="button" class="agent-row" aria-current={selected?.id === agent.id ? 'page' : undefined} onclick={() => select(agent.id)}>
+                  <AgentAvatar avatar={agent.avatar} name={agent.name} size={22} state={agent.enabled ? personalAgents.presence(agent.id) : null} />
+                  <span class="ellipsis" dir="auto">{agent.name}</span>
+                </button>
+              {/each}
+            </nav>
+          {/if}
           <div class="pa-center">
-            {#if autonomyLoaded && !hasMain}
-              <p class="pa-hint" role="note">
-                <Icon name="star" size={12} /> No main agent yet — it is the one you talk to, and it hands work to the others.
-                <button type="button" class="linklike" onclick={() => (creating = true)}>Set one up</button>
-              </p>
-            {/if}
             {#if selected}
+              {@const agent = selected}
               {#if ConversationLazy.component}
-                {#key selected.id}
-                  {@const draftOwner = selected.id}
-                  <ConversationLazy.component bind:draft={() => introDrafts[draftOwner] ?? '', (value) => introDrafts[draftOwner] = value} agent={selected} onchooseagent={chooseAgent} ondelete={(a) => void remove(a)} />
+                {#key agent.id}
+                  {@const draftOwner = agent.id}
+                  <ConversationLazy.component bind:draft={() => introDrafts[draftOwner] ?? '', (value) => introDrafts[draftOwner] = value} {agent} onsetmain={autonomyLoaded && !hasMain ? () => (creating = true) : undefined} onresume={canEdit(agent) ? () => void toggleAgent(agent) : undefined} />
                 {/key}
               {:else}
                 <LoadState what="the conversation" error={ConversationLazy.error} loading={!ConversationLazy.error} empty onretry={() => ConversationLazy.retry()} />
               {/if}
             {:else}
-              <EmptyState icon="user" title="Agent not found" body="It may have been deleted, or it belongs to another workspace." actionLabel="Back to your agents" onaction={() => router.go('personal-agents')} />
+              <EmptyState icon="user" title="Agent not found" body="It may have been deleted, or it belongs to another workspace." actionLabel="Back to your agents" onaction={() => router.go(agentsRoute)} />
             {/if}
           </div>
           {#if selected}
@@ -208,9 +366,10 @@
               title="Routines"
               open={routinesOpen}
               onclose={closeSheet}
-              ontoggle={() => router.go(routinesOpen ? `personal-agents/${agent.id}` : `personal-agents/${agent.id}/routines`)}
+              ontoggle={() => toggleRoutines(agent)}
               testid="pa-routines-pane"
             >
+              <AgentCapabilityStrip {agent} autonomy={personalAgents.autonomyById[agent.id]} schedules={personalAgents.schedulesByAgent[agent.id] ?? []} />
               {#if SidePanelLazy.component}
                 <SidePanelLazy.component {agent} />
               {:else}
@@ -222,7 +381,7 @@
       </LoadState>
     {/if}
 
-    {#if deepId && selected && !routinesOpen}
+    {#if !rooms && deepTab && selected && !routinesOpen}
       <Modal title={`${historyOpen ? 'History' : 'Settings'} · ${selected.name}`} width={820} onclose={closeSheet}>
         {#if AgentPageLazy.component}
           <AgentPageLazy.component agentId={selected.id} embedded />
@@ -251,17 +410,55 @@
       {/if}
     {/if}
   </PageBody>
-  </div>
+</div>
 
 <style>
-  .pa-page { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+  .pa-page { display: flex; flex-direction: column; block-size: 100%; min-block-size: 0; font-variant-numeric: tabular-nums; }
+  .pa-page :global(.page-header-bar) { --ph-h: 46px; background: var(--surface); }
+  .pa-page :global(.otab.on) { background: var(--accent-soft); color: var(--accent-text); border-block-end-color: transparent; border-radius: var(--radius-s); }
+  .pa-page :global(.ph-title), .agent-switcher { font-size: var(--fs-xl); font-weight: 600; }
+  .agent-switcher { min-inline-size: 0; max-inline-size: 260px; }
+  .agent-index {
+    flex: 0 0 clamp(152px, 17%, 208px);
+    overflow-y: auto;
+    border-inline-end: 1px solid var(--separator);
+    background: var(--surface);
+  }
+  .agent-index h2 {
+    margin: 0;
+    padding: var(--sp-5) var(--sp-4);
+    border-block-end: 1px solid var(--separator);
+    font-size: var(--fs-xs);
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text-dim);
+  }
+  .agent-row {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-4);
+    inline-size: 100%;
+    min-block-size: 40px;
+    padding: var(--sp-3) var(--sp-4);
+    border: 0;
+    border-block-end: 1px solid var(--separator);
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    text-align: start;
+    cursor: pointer;
+  }
+  .agent-row:hover { background: var(--hover); }
+  .agent-row[aria-current] { background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
+  .agent-row:focus-visible { outline-offset: -2px; }
+  @media (max-width: 1024px) { .agent-index { display: none; } }
+  @media (max-width: 640px) {
+    .agent-switcher { max-inline-size: 100%; gap: 4px; padding-inline: 2px; }
+  }
   .pa-mascot { display: block; margin: 24px auto 0; }
   .pa-home {
     position: relative; display: flex; flex: 1; min-block-size: 0; block-size: 100%;
     background: var(--bg);
   }
   .pa-center { flex: 1; min-inline-size: 0; display: flex; flex-direction: column; min-block-size: 0; }
-  .pa-hint { display: flex; align-items: center; gap: 6px; margin: 0; padding: 6px 12px; color: var(--text-dim); font-size: var(--fs-s); flex-wrap: wrap; border-block-end: 1px solid var(--border); }
-  .linklike { border: 0; background: none; padding: 0; color: var(--accent-text); font: inherit; font-weight: 600; cursor: pointer; }
-  .linklike:hover { text-decoration: underline; }
 </style>

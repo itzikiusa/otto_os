@@ -1,6 +1,7 @@
 <script lang="ts">
   import { rowMenu } from '../../lib/rowMenu';
-  import { SvelteSet } from 'svelte/reactivity';
+  import { ListSelection } from '../../lib/listSelection.svelte';
+  import SelectionBar from '../../lib/components/side/SelectionBar.svelte';
   import { onDestroy, tick, untrack, type Snippet } from 'svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import type { IconName } from '../../lib/components/Icon.svelte';
@@ -8,6 +9,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
+  import Badge from '../../lib/components/Badge.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { copyWithToast } from '../../lib/clipboard';
   import { lsGet, lsSet } from '../../lib/storage';
@@ -24,7 +26,7 @@
     onNewNote: (dir: string) => void;
     onpick: () => void;
     views: Snippet;
-    primary: { icon: IconName; label: string; onclick: () => void };
+    primary?: { icon: IconName; label: string; onclick: () => void };
   } = $props();
 
   type TreeSort = 'name-asc' | 'name-desc' | 'mtime-desc';
@@ -101,32 +103,27 @@
   }
   onDestroy(cancelExpandTimer);
 
-  // Multi-select using SvelteSet + Shift-click range selection.
-  const selected = new SvelteSet<string>();
-  let anchorSelectPath = $state<string | null>(null);
-
-  function toggleSelect(path: string, shift = false): void {
-    if (shift && anchorSelectPath) {
-      const a = indexByPath.get(anchorSelectPath);
-      const b = indexByPath.get(path);
-      if (a !== undefined && b !== undefined) {
-        const [lo, hi] = a <= b ? [a, b] : [b, a];
-        for (let i = lo; i <= hi; i++) {
-          if (flat[i].entry.kind !== 'dir') selected.add(flat[i].entry.path);
-        }
-        anchorSelectPath = path;
-        return;
-      }
-    }
-    if (selected.has(path)) selected.delete(path);
-    else selected.add(path);
-    anchorSelectPath = path;
-  }
+  const selected = new ListSelection();
+  const selectablePaths = $derived(flat.filter((n) => n.entry.kind !== 'dir').map((n) => n.entry.path));
+  $effect(() => {
+    const visible = new Set(selectablePaths);
+    untrack(() => selected.prune((path) => visible.has(path)));
+  });
 
   function clearSelection(): void {
     selected.clear();
-    anchorSelectPath = null;
     trashFailures = [];
+  }
+
+  function stopSelection(): void {
+    selected.stop();
+    trashFailures = [];
+    if (treeEl?.isConnected && !treeEl.contains(document.activeElement?.closest('[role="treeitem"]') ?? null)) focusRow(tabIndex);
+  }
+
+  function selectRow(path: string, e: MouseEvent | KeyboardEvent): void {
+    selected.start();
+    selected.click(e, path, selectablePaths);
   }
 
   let trashFailures = $state<{ path: string; reason: string }[]>([]);
@@ -135,7 +132,8 @@
   $effect(() => {
     void vault.current?.id;
     untrack(() => {
-      clearSelection();
+      selected.stop();
+      trashFailures = [];
       renaming = null;
       draggingPath = null;
       dragOver = null;
@@ -152,26 +150,29 @@
   }
 
   function groupReviewFix(): void {
-    vault.sendGroupToAgent([...selected], null, groupAgent());
-    clearSelection();
+    vault.sendGroupToAgent([...selected.ids], null, groupAgent());
+    stopSelection();
   }
 
   function groupSend(): void {
     const inst = groupPrompt.trim();
     if (!inst) { groupInputEl?.focus(); return; }
-    vault.sendGroupToAgent([...selected], inst, groupAgent());
+    vault.sendGroupToAgent([...selected.ids], inst, groupAgent());
     groupPrompt = '';
-    clearSelection();
+    stopSelection();
   }
 
   async function groupTrash(): Promise<void> {
-    const paths = [...selected];
+    const paths = [...selected.ids];
+    const id = vault.current?.id, workspace = vault.wsId;
     if (paths.length === 0 || trashingBulk) return;
     trashingBulk = true;
     trashFailures = [];
     try {
       const { moved, failed } = await vault.trashMany(paths);
-      for (const p of moved) selected.delete(p);
+      if (vault.current?.id !== id || vault.wsId !== workspace || !selected.active) return;
+      const trashed = new Set(moved);
+      selected.prune((path) => !trashed.has(path));
       trashFailures = failed;
     } finally {
       trashingBulk = false;
@@ -179,7 +180,7 @@
   }
 
   function isActive(n: TreeNode): boolean {
-    if (selected.size > 0) return false;
+    if (selected.active) return false;
     return vault.centerMode === 'note'
       ? vault.notePath === n.entry.path
       : vault.centerMode === 'file' && vault.filePath === n.entry.path;
@@ -187,8 +188,8 @@
 
   function rowClick(n: TreeNode, e?: MouseEvent | KeyboardEvent): void {
     if (n.entry.kind === 'dir') { void vault.toggleDir(n); return; }
-    if (e && (e.metaKey || e.ctrlKey || (e.shiftKey && selected.size > 0))) {
-      toggleSelect(n.entry.path, e.shiftKey);
+    if (e && (selected.active || e.metaKey || e.ctrlKey)) {
+      selectRow(n.entry.path, e);
       return;
     }
     onpick();
@@ -257,11 +258,6 @@
     const i = indexByPath.get(n.entry.path) ?? -1;
     const isDir = n.entry.kind === 'dir';
     const key = treeRtl && e.key === 'ArrowRight' ? 'ArrowLeft' : treeRtl && e.key === 'ArrowLeft' ? 'ArrowRight' : e.key;
-    if (e.key === 'Escape' && selected.size > 0) {
-      e.preventDefault();
-      clearSelection();
-      return;
-    }
     if (key === 'ArrowDown' || key === 'ArrowUp' || key === 'Home' || key === 'End') {
       e.preventDefault();
       focusRow(key === 'Home' ? 0 : key === 'End' ? flat.length - 1 : i + (key === 'ArrowDown' ? 1 : -1));
@@ -277,7 +273,7 @@
       if (parent >= 0) focusRow(parent);
     } else if (e.key === ' ' && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
-      if (!isDir) toggleSelect(n.entry.path, e.shiftKey);
+      if (!isDir) selectRow(n.entry.path, e);
     } else if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
       rowClick(n, e);
@@ -305,6 +301,7 @@
                   ? void vault.open(n.entry.path, { newTab: true })
                   : void vault.openFile(n.entry.path, { newTab: true }),
             },
+            { label: 'Select item', icon: 'check', action: () => selected.start(n.entry.path) },
             { label: 'Copy wikilink', icon: 'link', action: () => void copyWithToast(wikilink, 'wikilink') },
             ...(n.entry.kind === 'note'
               ? [
@@ -421,28 +418,17 @@
 </script>
 
 {#snippet selHead()}
-  <span class="sel-count">{selected.size} selected</span>
-  <button type="button" class="btn small ghost" onclick={clearSelection}>Clear</button>
-  <button
-    type="button"
-    class="btn small"
-    title="Review + fix ALL {selected.size} selected notes as one coherent set"
-    onclick={groupReviewFix}
-  >Review + fix</button>
-  <button
-    type="button"
-    class="icon-btn"
-    disabled={trashingBulk}
-    aria-label="Move selected to trash"
-    title="Move {selected.size} selected to trash"
-    onclick={() => void groupTrash()}
-  ><Icon name="trash" size={13} /></button>
+  <SelectionBar count={selected.size} total={selectablePaths.length} onall={() => selected.all(selectablePaths)}
+    onclear={clearSelection} ondone={stopSelection}
+    action={{ label: 'Review + fix', icon: 'zap', title: 'Review and fix the selected notes as a group', onclick: groupReviewFix }}
+    menu={() => [{ label: 'Move selected to trash', icon: 'trash', disabled: trashingBulk, action: () => void groupTrash() }]} />
 {/snippet}
 
 <ListPane
   {views}
   {primary}
   menu={() => [
+    { label: 'Select items', icon: 'check', disabled: !selectablePaths.length, action: () => selected.start() },
     ...(activePath ? [{ label: 'Reveal active note', icon: 'target' as const, action: () => void vault.revealInTree(activePath) }] : []),
     { label: 'Expand all', icon: 'maximize', action: () => void vault.expandAll() },
     { label: 'Collapse all', icon: 'minimize', action: () => vault.collapseAll() },
@@ -453,16 +439,18 @@
     { separator: true },
     { label: 'Rescan vault', icon: 'refresh', action: () => void vault.rescan() },
   ]}
-  selection={selected.size > 0 ? selHead : undefined}
-  loading={vault.treeLoading && flat.length === 0}
-  error={flat.length === 0 ? vault.treeError || null : null}
-  onretry={() => void vault.loadRoot()}
+  selection={selected.active ? selHead : undefined}
   testid="vault-files"
 >
-<div class="tree" role="tree" aria-label="Vault files" aria-multiselectable="true" bind:this={treeEl}>
+<div class="tree" role="tabpanel" id="vault-left-panel-files" aria-label={selected.active ? 'Files' : undefined}
+  aria-labelledby={selected.active ? undefined : 'vault-left-tab-files'} bind:this={treeEl}>
+  {#if flat.length === 0 && (vault.treeLoading || vault.treeError)}
+    <LoadState what="files" variant="compact" loading={vault.treeLoading} error={vault.treeError} empty rows={6} onretry={() => void vault.loadRoot()} />
+  {:else}
   {#if vault.treeError}
     <LoadState what="files" variant="compact" error={vault.treeError} onretry={() => void vault.loadRoot()} />
   {/if}
+  <div class="file-items" role="tree" aria-label="Vault files" aria-multiselectable={selected.active}>
   <VirtualList
     items={flat}
     estimateHeight={30}
@@ -474,14 +462,14 @@
   >
     {#snippet row(n: TreeNode)}
       <div use:rowMenu
-        class="row side-row side-row-main {n.entry.kind}"
+        class="ft-row side-row side-row-main {n.entry.kind}"
         class:selected={isActive(n) || selected.has(n.entry.path)}
         class:reserved={n.entry.reserved}
         class:drag-over={dragOver === n.entry.path}
         style:--side-depth={n.depth}
         role="treeitem"
         data-path={n.entry.path}
-        aria-selected={n.entry.kind === 'dir' ? undefined : selected.has(n.entry.path)}
+        aria-selected={selected.active && n.entry.kind !== 'dir' ? selected.has(n.entry.path) : undefined}
         aria-current={isActive(n) ? 'page' : undefined}
         aria-level={n.depth + 1}
         aria-expanded={n.entry.kind === 'dir' ? n.open : undefined}
@@ -502,19 +490,11 @@
           <span class="chev" class:open={n.open}><Icon name="chevronRight" noflip size={12} /></span>
           <Icon name="folder" size={14} />
         {:else}
-          <input
-            type="checkbox"
-            class="sel reveal-on-hover"
-            class:vis={selected.size > 0}
-            checked={selected.has(n.entry.path)}
-            tabindex="-1"
-            aria-label="Select {n.entry.kind === 'note' ? n.entry.name.replace(/\.md$/i, '') : n.entry.name}"
-            title="Select for group actions (⌘/Ctrl+Space, Shift-click range)"
-            onclick={(e) => {
-              e.stopPropagation();
-              toggleSelect(n.entry.path, e.shiftKey);
-            }}
-          />
+          {#if selected.active}
+            <span class="side-check" class:on={selected.has(n.entry.path)} aria-hidden="true">
+              {#if selected.has(n.entry.path)}<Icon name="check" size={12} />{/if}
+            </span>
+          {/if}
           <Icon name={n.entry.kind === 'note' ? 'note' : 'file'} size={14} />
         {/if}
         <span class="name" title={n.entry.reserved ? `${n.entry.path} — reserved OKF file (folder index)` : n.entry.path}>
@@ -522,7 +502,7 @@
         </span>
         {#if n.entry.kind === 'dir'}
           {@const prov = vault.draftAgentLabel(n.entry.path)}
-          {#if prov}<span class="prov" title="Writer agent">{prov}</span>{/if}
+          {#if prov}<Badge tone="accent" label={prov} title="Writer agent" />{/if}
           <button
             type="button"
             class="dir-add reveal-on-hover"
@@ -553,6 +533,7 @@
       </div>
     {/snippet}
   </VirtualList>
+  </div>
 
   <!-- Vault root drop zone (visible when dragging to move nested items back to root). -->
   <div
@@ -584,7 +565,7 @@
     </div>
   {/if}
   {#if selected.size > 0}
-    <div class="sel-bar">
+    <div class="group-composer">
       <div class="sel-row">
         <select class="sel-select" bind:value={groupProvider} title="Agent provider" aria-label="Agent provider">
           {#each agentProviders() as p (p)}<option value={p}>{p}</option>{/each}
@@ -604,20 +585,38 @@
       </div>
     </div>
   {/if}
+  {/if}
 </div>
 </ListPane>
 
 <style>
   .tree { display: flex; flex-direction: column; min-height: 0; block-size: 100%; }
-  .tree :global(.tree-list) { flex: 1; min-height: 0; overflow-y: auto; }
-  .row { position: relative; gap: 4px; user-select: none; white-space: nowrap; }
-  .row.reserved .name { color: var(--text-dim); font-style: italic; }
-  .row.drag-over { outline: 1px dashed var(--accent-text); outline-offset: -1px; background: var(--accent-soft); }
+  .file-items { display: flex; flex-direction: column; flex: 1; min-block-size: 0; }
+  .file-items :global(.tree-list) { flex: 1; min-height: 0; overflow-y: auto; }
+  .ft-row {
+    position: relative;
+    gap: 4px;
+    border-radius: 0;
+    border-block-end: 1px solid var(--separator);
+    user-select: none;
+    white-space: nowrap;
+  }
+  .ft-row::before {
+    content: '';
+    position: absolute;
+    inset-block: 0;
+    inset-inline-start: 8px;
+    inline-size: calc(var(--side-depth) * 16px);
+    background: repeating-linear-gradient(90deg, transparent 0 7px, var(--separator) 7px 8px, transparent 8px 16px);
+    pointer-events: none;
+  }
+  .ft-row.reserved .name { color: var(--text-dim); font-style: italic; }
+  .ft-row.selected { background: var(--accent-soft); box-shadow: none; }
+  .ft-row.selected .name, .ft-row.selected .chev, .ft-row.selected > :global(svg) { color: var(--accent-text); }
+  .ft-row.selected .name { font-weight: 600; }
+  .ft-row.drag-over { outline: 1px dashed var(--accent-text); outline-offset: -1px; background: var(--accent-soft); }
   .chev { display: inline-flex; flex-shrink: 0; color: var(--text-dim); transition: transform var(--dur-fast); width: 12px; }
   .chev.open { transform: rotate(90deg); }
-  .sel { width: 12px; height: 12px; margin: 0; flex-shrink: 0; opacity: 0; accent-color: var(--accent); cursor: pointer; }
-  .row:is(:hover, :focus-within) .sel, .sel:focus-visible, .sel.vis, .sel:checked { opacity: 1; }
-  @media (hover: none) { .sel { opacity: 1; } }
   .dir-add {
     display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px;
     border: none; border-radius: var(--radius-s); background: none; color: var(--text-dim); cursor: pointer; flex-shrink: 0; padding: 0;
@@ -628,10 +627,9 @@
     border-top: 1px dashed transparent;
   }
   .root-drop.over { border-top-color: var(--accent-text); background: var(--accent-soft); color: var(--accent-text); padding: 6px 8px; }
-  .sel-bar { display: flex; flex-direction: column; gap: 6px; padding: 6px 8px; border-top: 1px solid var(--border); background: var(--surface); }
+  .group-composer { display: flex; flex-direction: column; gap: 6px; padding: 6px 8px; border-top: 1px solid var(--border); background: var(--surface); }
   .trash-fail-bar { padding: 4px 8px; border-top: 1px solid var(--border); }
   .sel-row { display: flex; align-items: center; gap: 6px; }
-  .sel-count { margin-inline: 8px auto; font-size: var(--fs-m); font-weight: 600; }
   .sel-input {
     flex: 1; min-width: 0; background: var(--surface-2); border: 1px solid var(--border);
     border-radius: var(--radius-s); color: var(--text); font-size: var(--fs-xs); padding: 4px 8px;
@@ -641,11 +639,7 @@
     border-radius: var(--radius-s); color: var(--text); font-size: var(--fs-xs); padding: 4px 6px;
   }
   .name { overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0; }
-  .count { font-size: var(--fs-xs); color: var(--text-dim); }
-  .prov {
-    font-size: var(--fs-xs); color: var(--accent-text); background: var(--accent-soft); border-radius: 999px;
-    padding: 0 8px; white-space: nowrap; max-width: 110px; overflow: hidden; text-overflow: ellipsis;
-  }
+  .count { font-size: var(--fs-xs); color: var(--text-dim); font-variant-numeric: tabular-nums; }
   .rename {
     position: absolute; inset-inline-start: 40px; inset-inline-end: 8px; background: var(--surface-2);
     border: 1px solid var(--accent); border-radius: var(--radius-s); color: var(--text); font-size: var(--fs-s); padding: 2px 6px; z-index: 2;

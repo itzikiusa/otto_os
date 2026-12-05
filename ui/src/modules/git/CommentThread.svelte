@@ -322,6 +322,6 @@
   @media (max-width: 640px) {
     .cmt-body, .cmt-answers, .cmt-rx { margin-inline-start: 0; }
     .cmt-actions { margin-inline-start: 0; }
-    .cmt-actions .btn { min-height: 38px; }
+    .cmt-actions button { min-block-size: var(--hit-min); }
   }
 </style>

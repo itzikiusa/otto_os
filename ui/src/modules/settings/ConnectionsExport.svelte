@@ -7,6 +7,7 @@
   import type { ConnectionExportFormat, ConnectionExportResult } from '../../lib/api/types';
   import { downloadText } from '../../lib/components/exporters';
   import { loadErrorText } from '../../lib/loadError';
+  import SettingToggle from './SettingToggle.svelte';
 
   let formats: ConnectionExportFormat[] = $state([]);
   let workspaces: { id: string; name: string }[] = $state([]);
@@ -75,7 +76,15 @@
       <div class="workspaces" role="group" aria-label="Export workspaces">{#each workspaces as workspace}<label><input type="checkbox" checked={selectedIds.includes(workspace.id)} disabled={busy} onchange={() => toggleWorkspace(workspace.id)} />{workspace.name}</label>{:else}<p>No workspaces available.</p>{/each}</div>
     {/if}
     {#if selectedFormat}<p class="dim">{selectedFormat.description}</p>{/if}
-    <label class="password-option"><input type="checkbox" bind:checked={includePasswords} disabled={busy} onchange={clearResult} />Include saved passwords and credentials</label>
+    <SettingToggle
+      label="Include saved passwords and credentials"
+      checked={includePasswords}
+      disabled={busy}
+      onchange={(on) => {
+        includePasswords = on;
+        clearResult();
+      }}
+    />
     {#if includePasswords}
       <p class="password-note">These files will contain readable credentials. Keep them private and out of Git.</p>
       {#if selectedFormat?.password_support === 'sidecar'}<p>The target format does not carry passwords. Credentials are provided in a separate file.</p>{/if}
@@ -107,7 +116,7 @@
   .controls .field { margin: 0; max-width: 100%; }
   select { max-width: 100%; }
   .dim { color: var(--text-dim); }
-  .password-option, .workspaces label { display: flex; align-items: center; gap: 6px; font-size: var(--fs-m); margin: 0 0 6px; }
+  .workspaces label { display: flex; align-items: center; gap: 6px; font-size: var(--fs-m); margin: 0 0 6px; }
   .password-note { color: var(--warning); }
   .workspaces { display: grid; gap: 6px; max-height: 220px; overflow: auto; margin: 12px 0; }
   .result { border-top: 1px solid var(--border); margin-top: 16px; padding-top: 12px; }

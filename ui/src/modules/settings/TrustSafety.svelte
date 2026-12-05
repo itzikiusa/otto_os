@@ -17,11 +17,12 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import { router } from '../../lib/router.svelte';
-  import StatusBadge from '../../lib/components/StatusBadge.svelte';
+  import Badge from '../../lib/components/Badge.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { auth } from '../../lib/stores/auth.svelte';
   import SecretsStore from './SecretsStore.svelte';
   import SecurityPostureCard from './SecurityPostureCard.svelte';
+  import SettingsGroup from './SettingsGroup.svelte';
   import { daemonStatus } from './daemonStatus.svelte';
 
   const PAGE_SIZE = 100;
@@ -230,8 +231,12 @@
   <PageHeader title={sectionLabel('trust-safety')} subtitle="Security posture and audit log">
     {#snippet actions()}
       <button
-        class="btn small"
+        class="icon-btn"
         data-icon="refresh"
+        data-label="Refresh"
+        data-overflow="1"
+        aria-label="Refresh"
+        title="Refresh"
         disabled={logLoading || postureLoading}
         onclick={() => {
           void loadPosture();
@@ -239,11 +244,10 @@
         }}
       >
         <Icon name="refresh" size={12} />
-        {logLoading || postureLoading ? 'Refreshing…' : 'Refresh'}
       </button>
     {/snippet}
   </PageHeader>
-  <PageBody padded={false} fill>
+  <PageBody padded={false}>
 
   <!-- Secret storage: plaintext warning + "Secure secrets…" (root only) -->
   {#if auth.isRoot}<SecretsStore />{/if}
@@ -255,38 +259,43 @@
     {:else if postureError && !posture}
       <LoadState what="the security posture" error={postureError} empty variant="compact" onretry={() => void loadPosture()} />
     {:else if posture}
-      <div class="cards">
-        <div class="card posture-card">
-          <div class="card-label">Network listener</div>
-          <div class="card-value">
-            {#if posture.network_listener}
-              <StatusBadge tone="warning" label={posture.network_listener_port ? `On · port ${posture.network_listener_port}` : 'On'} />
-            {:else}
-              <StatusBadge tone="success" label="Off" />
-            {/if}
+      <SettingsGroup title="Exposure and access">
+        <div class="posture-row">
+          <div>
+            <div class="posture-label">Network listener</div>
+            <div class="posture-hint">
+              {posture.network_listener ? 'Reachable from your network' : 'Only this Mac can connect'} ·
+              <button class="link-btn" onclick={() => router.go('settings/daemon')}>Daemon settings</button>
+            </div>
           </div>
-          <div class="card-note">
-            {posture.network_listener ? 'Reachable from your network' : 'Only this Mac can connect'} ·
-            <button class="link-btn" onclick={() => router.go('settings/daemon')}>Daemon settings</button>
-            {#if posture.network_listener_restart_required}
-              <div>Saved settings differ. Restart the daemon to apply them; if this persists, check daemon logs.</div>
-            {/if}
+          <Badge
+            tone={posture.network_listener ? 'warn' : 'ok'}
+            label={posture.network_listener
+              ? (posture.network_listener_port ? `On · port ${posture.network_listener_port}` : 'On')
+              : 'Off'}
+          />
+          {#if posture.network_listener_restart_required}
+            <p class="posture-hint restart-hint">Saved settings differ. Restart the daemon to apply them, then check the daemon logs if the mismatch persists.</p>
+          {/if}
+        </div>
+        <div class="posture-row">
+          <div>
+            <div class="posture-label">Binding</div>
+            <div class="posture-hint">{posture.loopback_only ? 'Loopback only' : 'All network interfaces'}</div>
           </div>
+          <span class="mono" dir="ltr">{posture.loopback_only ? '127.0.0.1' : '0.0.0.0'}</span>
         </div>
-        <div class="card posture-card">
-          <div class="card-label">Binding</div>
-          <div class="card-value mono-val">{posture.loopback_only ? '127.0.0.1' : '0.0.0.0'}</div>
-          <div class="card-note">{posture.loopback_only ? 'Loopback only' : 'All network interfaces'}</div>
-        </div>
-        <div class="card posture-card">
-          <div class="card-label">Active API tokens</div>
-          <div class="card-value num">{posture.active_api_tokens}</div>
-          <div class="card-note">
-            Personal access tokens that can call the API ·
-            <button class="link-btn" onclick={() => router.go('settings/tokens')}>Manage</button>
+        <div class="posture-row">
+          <div>
+            <div class="posture-label">Active API tokens</div>
+            <div class="posture-hint">
+              Personal access tokens that can call the API ·
+              <button class="link-btn" onclick={() => router.go('settings/tokens')}>Manage</button>
+            </div>
           </div>
+          <span class="num">{posture.active_api_tokens}</span>
         </div>
-      </div>
+      </SettingsGroup>
       <SecurityPostureCard
         {posture}
         loading={postureLoading}
@@ -390,9 +399,7 @@
             <tr>
               <td class="col-time mono">{fmtTime(e.ts)}</td>
               <td class="col-action">
-                <span class="chip" class:bad={e.action === 'login.failure' || e.action === 'login.lockout'}>
-                  {actionLabel(e.action)}
-                </span>
+                <Badge tone={e.action === 'login.failure' || e.action === 'login.lockout' ? 'bad' : 'neutral'} label={actionLabel(e.action)} />
               </td>
               <td class="col-actor mono" title={e.user_id ?? undefined}>{actorLabel(e)}</td>
               <td class="col-target mono" title={e.target ?? ''}>{e.target ?? '—'}</td>
@@ -434,46 +441,26 @@
     white-space: nowrap;
   }
   .posture {
-    padding: 16px 20px 14px;
+    padding-block: 16px 14px;
+    padding-inline: 16px;
   }
-  .cards {
+  .posture-row {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-    gap: 12px;
-  }
-  .posture-card {
-    min-width: 0;
-    padding: 12px 14px;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .card-label {
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-    color: var(--text-dim);
-  }
-  .card-value {
-    font-size: var(--fs-l);
-    font-weight: 600;
-    display: inline-flex;
+    grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
-    gap: 6px;
-    min-height: 24px;
+    gap: 4px 12px;
   }
-  .card-value.mono-val {
-    font-family: var(--font-mono);
+  .posture-label {
     font-size: var(--fs-m);
   }
-  .card-value.num {
-    font-size: var(--fs-xl);
-    font-variant-numeric: tabular-nums;
-  }
-  .card-note {
-    font-size: var(--fs-xs);
+  .posture-hint {
+    margin-block-start: 2px;
+    font-size: var(--fs-s);
     color: var(--text-dim);
+  }
+  .restart-hint {
+    grid-column: 1 / -1;
+    margin: 0;
   }
   .toolbar {
     display: flex;
@@ -514,9 +501,7 @@
     gap: 4px;
   }
   .log-body {
-    flex: 1;
-    min-height: 0;
-    overflow: auto;
+    overflow-x: auto;
     padding: 4px 20px 32px;
   }
   .link-btn {
@@ -544,9 +529,6 @@
     font-weight: 600;
     padding: 8px;
     border-bottom: 1px solid var(--border);
-    position: sticky;
-    top: 0;
-    z-index: var(--z-sticky);
     background: var(--bg);
   }
   .audit-table td {

@@ -1,5 +1,5 @@
 <script lang="ts">
-  // At-a-glance capability strip under a personal agent's header (E-15).
+  // At-a-glance capabilities in the agent's Routines pane.
   import { router } from '../../lib/router.svelte';
   import type { PersonalAgent, PersonalAgentAutonomy, PersonalAgentSchedule } from '../../lib/api/types';
   import { agentCapabilityChips } from './agentCapabilities';
@@ -19,7 +19,7 @@
     {#each chips as c (c.id)}
       <button
         type="button"
-        class="cap-chip tone-{c.tone}"
+        class="chip {c.tone === 'warning' ? 'warn' : c.tone}"
         title={c.title}
         onclick={() => router.go(`personal-agents/${agent.id}/${c.tab}`)}
       >
@@ -34,41 +34,8 @@
     display: flex;
     align-items: center;
     flex-wrap: wrap;
-    gap: 6px;
-    padding: 6px 14px;
-    border-bottom: 1px solid var(--border);
-    background: var(--surface);
-  }
-  .cap-chip {
-    padding: 2px 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--bg);
-    color: var(--text-dim);
-    font: inherit;
-    font-size: var(--fs-xs);
-    cursor: pointer;
-  }
-  @media (pointer: coarse) {
-    .cap-chip { min-block-size: var(--hit-min); }
-  }
-  .cap-chip:hover {
-    background: var(--hover);
-    color: var(--text);
-  }
-  .cap-chip.tone-accent {
-    border-color: var(--accent-line-strong);
-    background: var(--accent-soft);
-    color: var(--accent-text);
-  }
-  .cap-chip.tone-warning {
-    border-color: color-mix(in srgb, var(--warning) 40%, transparent);
-    background: var(--warning-soft);
-    color: var(--warning);
-    font-weight: 600;
-  }
-  .cap-chip:focus-visible {
-    outline: 2px solid var(--accent-text);
-    outline-offset: 1px;
+    gap: var(--sp-3);
+    padding: var(--sp-3) var(--sp-5);
+    border-block-end: 1px solid var(--separator);
   }
 </style>

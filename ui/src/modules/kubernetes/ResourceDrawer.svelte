@@ -10,11 +10,6 @@
   import Badge from '../../lib/components/Badge.svelte';
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
   import { actionOperation } from './permissions';
-  // Detail drawer for the selected row: Overview (normalized fields + action
-  // buttons) / Manifest (YAML, read-only CodeEditor; secrets already redacted
-  // server-side) / Describe / Events, and for pods Logs / Terminal / Metrics.
-  // Detail + container list are fetched once per selection (aborted when the
-  // selection moves on).
   import { untrack } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import Tabs from '../../lib/components/Tabs.svelte';
@@ -38,7 +33,7 @@
   import { clusterContext, kubectlDescribeCmd, kubectlExecCmd, kubectlGetCmd, kubectlLogsCmd } from './cliSnippet';
   import { clipLongScalars, formatAge, formatBytes, formatMillicores, healthTone, kindDef, podContainers, rowAge } from './k8s-util';
   import { workloadKindFor } from './podHttp';
-  import { resolveHttpWorkload, resolveRelatedResource, resolveWorkloadSelector } from './resourceRelations';
+  import { resolveHttpWorkload, resolveRelatedResource, resolveWorkloadSelector, scaledDownPodStatus } from './resourceRelations';
   import { logsInstanceMismatchNote, parsePodDiagnostics, splitSelectorTerms } from './podDiagnostics';
 
   interface Props {
@@ -486,8 +481,16 @@
     return out;
   });
 
-  const statusTone = $derived(row ? healthTone(row.health, row.status) : 'neutral');
-
+  let runningReady = $state<number | null>(null);
+  let refreshingList = false;
+  const podStatus = $derived(activeTab === 'pods' ? scaledDownPodStatus(kind, row, runningReady) : null);
+  const statusTone = $derived(podStatus || !row ? 'neutral' : healthTone(row.health, row.status));
+  async function updateRunningPods(ready: number | null): Promise<void> {
+    runningReady = ready;
+    if (!podStatus || refreshingList || k8s.rowsLoading || k8s.clusterId !== clusterId || k8s.kind !== kind) return;
+    refreshingList = true;
+    try { await k8s.loadResources(true); } finally { refreshingList = false; }
+  }
 </script>
 
 <!-- The shared Detail pane (inline beside the table while it keeps 480 px,
@@ -502,9 +505,9 @@
   {/snippet}
   <div class="dr-title">
     <span class="dr-kind">{def.singular}</span>
-    <span class="dr-name mono" title={name}>{name}</span>
+    <h2 class="dr-name" title={name}>{name}</h2>
+    {#if row}<Badge tone={statusTone} label={podStatus ?? (kind === 'rollouts' && row.status === 'Healthy' ? 'Rollout Healthy' : row.status)} dot live={statusTone === 'info'} />{/if}
     {#if ns}<span class="dr-ns mono">{ns}</span>{/if}
-    {#if row}<Badge tone={statusTone} label={row.status} dot live={statusTone === 'info'} />{/if}
   </div>
 
   <div class="dr-body" role="tabpanel" id="k8s-panel-{activeTab}" aria-labelledby="k8s-tab-{activeTab}">
@@ -519,7 +522,7 @@
         {#if kind === 'deployments' && row?.extra?.managed_by_rollout}
           <div class="ro-note" data-testid="k8s-rollout-managed-note">
             <Icon name="info" size={13} />
-            <span>Controlled by Argo Rollout <b class="mono">{row.extra.managed_by_rollout}</b> — scale and restart on the Rollout.</span>
+            <span>Scale and restart on the owning Argo Rollout.</span>
           </div>
         {/if}
         {#if row}
@@ -533,7 +536,7 @@
                 <button class="btn small" disabled={!canLogs} title={canLogs ? undefined : "You don’t have permission to read logs in this namespace"} onclick={() => ontab('logs')}><Icon name="file" size={12} /> Logs</button>
               {/if}
               {#if onopenresource && relatedResource}
-                <button class="btn small" onclick={() => onopenresource(relatedResource.kind, ns, relatedResource.name)} title="{relatedResource.label}: {relatedResource.name}" data-testid="k8s-drawer-related"><Icon name="link" size={12} /> {relatedResource.label}</button>
+                <button class="btn ghost small ov-related" onclick={() => onopenresource(relatedResource.kind, ns, relatedResource.name)} title="{relatedResource.label}: {relatedResource.name}" data-testid="k8s-drawer-related"><Icon name="link" size={12} /> <span class="ell">{kind === 'deployments' ? `Rollout: ${relatedResource.name}` : relatedResource.label}</span></button>
               {/if}
               {#if onmonitor && httpWorkload}
                 <button class="btn small" onclick={() => onmonitor(ns, httpWorkload.name)} title="Open {httpWorkload.name} in the Monitor (history, restarts, req/s)" data-testid="k8s-drawer-monitor"><Icon name="gauge" size={12} /> Monitor</button>
@@ -548,7 +551,7 @@
               {/if}
             </div>
           {/if}
-          <dl class="dp-kv">
+          <dl class="dp-kv resource-facts">
             {#each facts as [k, v] (k)}
               <dt>{k}</dt>
               <dd class:mono={/ip|node|revision|repo|path|version|image/i.test(k)} title={v}>{v}</dd>
@@ -569,7 +572,7 @@
             <div class="sec">
               <div class="sec-title">Selector</div>
               <div class="labels">
-                {#each splitSelectorTerms(selector) as kv, i (`${i}:${kv}`)}<button type="button" class="chip chip-btn mono" title="Copy {kv}" onclick={() => void copyOrSay(kv, 'selector')}>{kv}</button>{/each}
+                {#each splitSelectorTerms(selector) as kv, i (`${i}:${kv}`)}<button type="button" class="label-copy mono" title="Copy {kv}" onclick={() => void copyOrSay(kv, 'selector')}><Badge variant="outline" label={kv} /></button>{/each}
               </div>
             </div>
           {/if}
@@ -577,7 +580,7 @@
             <div class="sec">
               <div class="sec-title">Labels</div>
               <div class="labels">
-                {#each Object.entries(row.labels) as [k, v] (k)}<button type="button" class="chip chip-btn mono" title="Copy {k}={v}" onclick={() => void copyOrSay(`${k}=${v}`, 'label')}>{k}={v}</button>{/each}
+                {#each Object.entries(row.labels) as [k, v] (k)}<button type="button" class="label-copy mono" title="Copy {k}={v}" onclick={() => void copyOrSay(`${k}=${v}`, 'label')}><Badge variant="outline" label="{k}={v}" /></button>{/each}
               </div>
             </div>
           {/if}
@@ -624,7 +627,7 @@
         }} />
       {/if}
     {:else if activeTab === 'pods'}
-      <LazyMount lazy={PodsLazy} what="the pods" variant="panel" props={{ clusterId, ns, selector, canEdit: canExec, onopenpod: (pod: string, t?: K8sDrawerTab) => onopenpod?.(ns, pod, t), onshowinpods: onshowinpods ? () => onshowinpods(ns, selector, name) : undefined }} />
+      <LazyMount lazy={PodsLazy} what="the pods" variant="panel" props={{ clusterId, ns, selector, canEdit: canExec, onopenpod: (pod: string, t?: K8sDrawerTab) => onopenpod?.(ns, pod, t), onshowinpods: onshowinpods ? () => onshowinpods(ns, selector, name) : undefined, onrunningpods: kind === 'deployments' ? updateRunningPods : undefined }} />
     {:else if activeTab === 'logs' && !isPod && canLogs}
       <LazyMount lazy={LogsLazy} what="the logs" variant="panel" props={{ clusterId, ns, selector, title: name, containers: templateContainers, onopenpod: (pod: string) => onopenpod?.(ns, pod, 'logs') }} />
     {:else if activeTab === 'logs' && canLogs}
@@ -656,29 +659,19 @@
 <style>
   .dr-title {
     display: flex;
-    padding: 10px 14px 0;
+    padding: 12px 14px 8px;
     align-items: center;
-    gap: 8px;
+    gap: 4px 8px;
     flex-wrap: wrap;
-    font-size: var(--fs-m);
+    border-block-end: 1px solid var(--separator);
   }
-  .dr-kind {
-    font-size: var(--fs-xs);
-    text-transform: uppercase;
-    letter-spacing: .06em;
-    color: var(--text-dim);
-  }
+  .dr-kind { order: 1; color: var(--text-dim); font-size: var(--fs-s); }
   .dr-name {
-    font-weight: 600;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    max-width: 100%;
+    margin: 0; font-size: var(--fs-xl); font-weight: 600; line-height: 1.3;
+    min-width: 0; overflow-wrap: anywhere; max-width: 100%;
   }
-  .dr-ns {
-    color: var(--text-dim);
-    font-size: var(--fs-s);
-  }
+  .dr-ns { order: 1; color: var(--text-dim); font-size: var(--fs-s); overflow-wrap: anywhere; }
+  .dr-title :global(.badge) { border-color: transparent; font-weight: 600; }
   .dr-body {
     flex: 1;
     min-height: 0;
@@ -697,6 +690,10 @@
     gap: 6px;
     flex-wrap: wrap;
   }
+  .ov-related { max-inline-size: 100%; color: var(--accent-text); }
+  .ov-related:hover .ell { text-decoration: underline; text-underline-offset: 2px; }
+  .ov .resource-facts { gap: 0 12px; border-block-start: 1px solid var(--separator); font-variant-numeric: tabular-nums; }
+  .resource-facts > :is(dt, dd) { padding-block: 6px; border-block-end: 1px solid var(--separator); }
   .sec-title {
     font-size: var(--fs-s);
     font-weight: 600;
@@ -708,22 +705,16 @@
     gap: 4px;
     flex-wrap: wrap;
   }
-  /* The global .chip is inline-flex, where text-overflow never applies to its
-     bare text — long label values were cut mid-character. Inline-block lets the
-     ellipsis render (line-height matches the chip's 20px box less borders). */
-  .labels .chip {
-    display: inline-block;
-    line-height: 18px;
-    max-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .chip-btn {
+  .label-copy {
+    display: inline-flex;
+    max-inline-size: 100%;
+    border: 0;
+    padding: 0;
+    background: none;
+    border-radius: 999px;
     cursor: pointer;
-    font: inherit;
-    text-align: start;
   }
-  .chip-btn:hover {
+  .label-copy:hover :global(.badge.outline.neutral) {
     border-color: var(--accent-text);
   }
   .img-row {
@@ -745,7 +736,7 @@
     justify-content: space-between;
     gap: 8px;
     padding: 6px 10px;
-    border-bottom: 1px solid var(--border);
+    border-block-end: 1px solid var(--separator);
     font-size: var(--fs-s);
   }
   .code {

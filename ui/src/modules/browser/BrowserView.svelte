@@ -1,6 +1,4 @@
 <script lang="ts">
-  // Browser module page: tab strip + URL bar + reader page (a thin view over a $state store).
-
   import { untrack } from 'svelte';
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';
@@ -17,7 +15,6 @@
   import { nativeBrowser, nativeBrowserAvailable, type Rect } from '../../lib/nativeBrowser';
   import * as browserApi from '../../lib/api/browser';
   import type { BrowserCredential, BrowserInspectedElement, SimDevice } from '../../lib/api/types';
-  import Icon from '../../lib/components/Icon.svelte';
   import TabStrip from './TabStrip.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   let showCredentials = $state(false);
@@ -32,7 +29,11 @@
     simulatorsPanel = import('./simulators/SimulatorPanel.svelte');
     showSimulators = true;
   }
+  import CustomizeViewButton from '../../lib/components/CustomizeViewButton.svelte';
+  import { browserView, opensNewTabLive } from './browserView';
   import PageHeader from '../../lib/components/PageHeader.svelte';
+  import PageBody from '../../lib/components/PageBody.svelte';
+  import Notice from '../../lib/components/Notice.svelte';
   import BrowserMenu from './BrowserMenu.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import ReaderView from './ReaderView.svelte';
@@ -47,7 +48,6 @@
   const AgentDockChunk = lazyComponent(() => import('./AgentDock.svelte'));
   const BrowserSummaryChunk = lazyComponent(() => import('./BrowserSummary.svelte'));
   import LazyMount from '../../lib/components/LazyMount.svelte';
-  // The live (remote engine) stage loads with the first live tab.
   const LiveBrowserStage = lazyComponent(() => import('./live/LiveBrowserStage.svelte'));
   const LiveEngineSetup = lazyComponent(() => import('./live/LiveEngineSetup.svelte')); // only before the engine is ready
   const SimulatorView = lazyComponent(() => import('./simulators/SimulatorView.svelte')); // rare: loads on first use
@@ -82,7 +82,6 @@
   let mirroredSim = $state<SimDevice | null>(null);
   let simSplit = $state(true);
 
-  // (Re)load the tab list & workspace bookmarks when the workspace changes.
   $effect(() => {
     const id = ws.currentId;
     if (id) {
@@ -239,6 +238,7 @@
   // Element picking has no remote counterpart in the live protocol yet, so
   // the target button is simply absent for a remote tab (no dead control).
   let remoteView = $state<ReturnType<typeof LiveBrowserStageView> | null>(null);
+  const detailTabsId = $props.id();
   let readerView = $state<ReturnType<typeof ReaderView> | null>(null);
   let remoteState: LiveViewState | null = $state(null);
   let urlBar = $state<ReturnType<typeof BrowserUrlBar> | null>(null);
@@ -262,9 +262,9 @@
     urlBar?.focusUrl();
   }
 
-  function chooseRenderer(e: MouseEvent): void {
+  function chooseRenderer(anchor: HTMLElement): void {
     const cur = browserLive.renderer;
-    ctxMenu.show(e, [
+    ctxMenu.showAt(anchor, [
       {
         label: "This Mac’s web view",
         icon: cur === 'native' ? 'check' : 'globe',
@@ -436,14 +436,14 @@
   const canAutofill = $derived(!!activeLive && matchedCredentials.length > 0 && hasLoginForm);
   let filling = $state(false);
 
-  function onAutofillClick(e: MouseEvent): void {
+  function onAutofillClick(anchor: HTMLElement): void {
     if (matchedCredentials.length === 0 || filling) return;
     if (matchedCredentials.length === 1) {
       void autofill(matchedCredentials[0]);
       return;
     }
-    ctxMenu.show(
-      e,
+    ctxMenu.showAt(
+      anchor,
       matchedCredentials.map((c) => ({
         label: `${c.username} (${c.domain})`,
         icon: 'key',
@@ -531,8 +531,7 @@
     if (!url) return;
     urlInput = url;
     try {
-      // On the web a first address opens live when the engine is ready (Reader otherwise).
-      if (!browser.activeTab && !nativeBrowserAvailable && browserLive.ready) { await browser.openLiveTab(url); return; }
+      if (!browser.activeTab && opensNewTabLive(embedded, liveCapable, !nativeBrowserAvailable && browserLive.ready)) { await browser.openLiveTab(url); return; }
       await browser.navigate(url);
       const tab = browser.activeTab;
       if (tab && tab.mode === 'reader') recordReaderVisit(tab.id, tab.url || url);
@@ -545,7 +544,6 @@
   const liveCapable = $derived(nativeBrowserAvailable || browserLive.supported !== false);
   function openInOwnBrowser(): void { const url = browser.activeTab?.url; if (url) window.open(url, '_blank', 'noopener,noreferrer'); }
 
-  // Codex UX #120: await mode patch before tearing down the remote Chromium renderer.
   async function toggleMode(mode: 'reader' | 'live'): Promise<void> {
     const tab = browser.activeTab;
     if (!tab) return;
@@ -583,7 +581,7 @@
     }
   }
 
-  async function doVaultSave(e: MouseEvent): Promise<void> {
+  async function doVaultSave(anchor: HTMLElement): Promise<void> {
     // Snapshot the page now: picking a vault must not save a tab switched to meanwhile.
     const url = browser.activeTab?.url;
     if (!url) return;
@@ -603,7 +601,7 @@
       icon: 'note',
       action: () => void saveToVault(v.id, url, derived),
     }));
-    ctxMenu.show(e, items);
+    ctxMenu.showAt(anchor, items);
   }
 
   function toggleDevicePreview(): void {
@@ -692,31 +690,36 @@
   {#if embedded}
     <TabStrip onnew={newTab} />
   {:else}
-    <!-- Module page: the page tabs ride inline in the unified header bar. -->
     <PageHeader title="Browser">
       {#snippet actions()}
-        <BrowserMenu
-          oncredentials={openCredentials}
-          onsimulators={openSimulators}
-          simActive={!!mirroredSim}
-        />
+        <CustomizeViewButton {...browserView} />
+        <BrowserMenu oncredentials={openCredentials} onsimulators={openSimulators} simActive={!!mirroredSim} />
       {/snippet}
       {#snippet tabs()}
         <TabStrip onnew={newTab} inbar />
       {/snippet}
     </PageHeader>
   {/if}
+  {#if embedded}
+    {@render browserContent()}
+    <AskBar sessionId={targetSessionId} unboundHint="Open an agent session to ask about this page." />
+  {:else}
+    <PageBody fill padded={false}>{@render browserContent()}</PageBody>
+  {/if}
+</div>
 
+{#snippet browserContent()}
   <BrowserUrlBar
     bind:this={urlBar}
     {urlInput}
+    customizable={!embedded}
     live={{
       activeLive,
       activeRemote,
       remoteState,
       remoteDown,
       liveCapable,
-      pickMode,
+      pickMode: activeRemote ? !!remoteView?.elementPicking() : pickMode,
       canAutofill,
       matchedCredential,
       matchedCredentialsCount: matchedCredentials.length,
@@ -732,6 +735,7 @@
       showAgent: agentShown && view === 'agent',
       readerCanBack,
       readerCanForward,
+      readerMark: readerView?.markState(),
     }}
     actions={{
       onUrlInput: (v) => (urlInput = v),
@@ -742,14 +746,16 @@
       toggleMode: (m) => void toggleMode(m),
       chooseRenderer,
       setGuard: (on) => remoteView?.setGuard(on) ?? false,
-      togglePick,
+      togglePick: () => activeRemote ? remoteView?.toggleElementPicker() : togglePick(),
       autofill: onAutofillClick,
       toggleDevice: toggleDevicePreview,
       toggleInspector,
       screenshot: () => void remoteView?.captureScreenshot('viewport'),
       simulators: embedded ? openSimulators : undefined,
       summarize: () => void doSummarize(),
-      vaultSave: (e) => void doVaultSave(e),
+      vaultSave: (anchor) => void doVaultSave(anchor),
+      toggleReaderMark: () => void readerView?.toggleMark(),
+      openExternal: liveUnavailable ? openInOwnBrowser : undefined,
       toggleMarksRail: () => toggleView('marks'),
       toggleAgent: embedded ? undefined : () => toggleView('agent'),
     }}
@@ -759,7 +765,7 @@
 
   <div class="body" class:sim-split={!!mirroredSim && simSplit}>
     {#if !fullSimActive}
-      <div class="web-pane" class:stack={liveUnavailable} id="browser-tabpanel" role="tabpanel">
+      <div class="web-pane" class:stack={!activeLive && !activeRemote} id="browser-tabpanel" role="tabpanel">
         {#if browser.tabsError || (browser.loadingTabs && !browser.tabs.length)}
           <LoadState what="browser tabs" variant="page" loading={browser.loadingTabs} error={browser.tabsError} empty
             onretry={() => ws.currentId && void browser.loadTabs(ws.currentId)} />
@@ -790,13 +796,9 @@
           <LazyMount lazy={LiveEngineSetup} what="live browsing setup" variant="panel" props={{ onreader: () => toggleMode('reader') }} />
         {:else}
           {#if liveUnavailable}
-            <div class="live-note">
-              <Icon name="globe" size={13} />
-              <span>This tab is in live mode, but this Otto daemon has no live browser. You’re seeing Reader view here.</span>
-              <span class="grow"></span>
-              <button class="btn" onclick={openInOwnBrowser}>Open in new tab</button>
-              <button class="btn ghost" onclick={() => browser.activeTab && void browser.setMode(browser.activeTab.id, 'reader')}>Switch to Reader</button>
-            </div>
+            <Notice tone="info" title="Showing Reader view" action={{ label: 'Switch to Reader', onclick: () => void toggleMode('reader') }}>
+              Live browsing is unavailable on this daemon.
+            </Notice>
           {/if}
           <ReaderView
             bind:this={readerView}
@@ -804,11 +806,9 @@
             loading={browser.loadingPage}
             error={browser.pageError}
             onopenurl={focusUrl}
+            onfocusmarktoggle={() => urlBar?.focusReaderMark()}
             onnavigate={(url) => { urlInput = url; void go(); }}
-            onretry={() => {
-              const url = browser.activeTab?.url;
-              if (url) void browser.loadPage(url, { fresh: true });
-            }}
+            onretry={() => browser.activeTab?.url && void browser.loadPage(browser.activeTab.url, { fresh: true })}
           />
         {/if}
       </div>
@@ -821,20 +821,17 @@
       <DetailPane module="browser" pane="detail" title={view === 'agent' ? 'Agent' : 'Marks'} open={showMarksRail || agentShown} bind:sheet={marksSheet}
         onclose={closePane} ontoggle={() => (showMarksRail || agentShown ? closePane() : showView(embedded ? 'marks' : 'agent'))} testid="browser-pane">
         {#snippet views()}
-          <Tabs label="Marks or agent" value={view} onchange={(v) => showView(v)} idBase="brw-pane"
+          <Tabs label="Marks or agent" value={view} onchange={(v) => showView(v)} idBase={detailTabsId}
             tabs={[...(canShowMarksRail ? [{ id: 'marks' as const, label: 'Marks', count: browser.annotations.length }] : []), ...(embedded ? [] : [{ id: 'agent' as const, label: 'Agent' }])]} />
         {/snippet}
-        <div class="pane-view" hidden={view !== 'marks'}><NotesRail annotations={browser.annotations} liveMode={!!activeLive || !!activeRemote} remote={!!activeRemote}
+        <div class="pane-view" role="tabpanel" id="{detailTabsId}-panel-marks" aria-labelledby={canShowMarksRail ? `${detailTabsId}-tab-marks` : undefined} hidden={view !== 'marks'}><NotesRail annotations={browser.annotations} liveMode={!!activeLive || !!activeRemote} remote={!!activeRemote}
           onfocusmark={!activeLive && !activeRemote && browser.page ? (sel) => readerView?.scrollToMark(sel) : undefined} /></div>
-        {#if !embedded && view === 'agent'}<div class="pane-view"><LazyMount lazy={AgentDockChunk} what="browser agent" quiet /></div>{/if}
+        {#if !embedded && view === 'agent'}<div class="pane-view" role="tabpanel" id="{detailTabsId}-panel-agent" aria-labelledby="{detailTabsId}-tab-agent"><LazyMount lazy={AgentDockChunk} what="browser agent" quiet /></div>{/if}
       </DetailPane>
     {/if}
   </div>
 
-  {#if embedded}
-    <AskBar sessionId={targetSessionId} unboundHint="Open an agent session to ask about this page." />
-  {/if}
-</div>
+{/snippet}
 
 {#if showCredentials && ws.currentId}
   <Modal title="Site credentials" width={640} onclose={() => { showCredentials = false; const id = ws.currentId; if (id) void browserApi.listCredentials(id).then(c => { if (ws.currentId === id) credentials = c; }).catch(() => {}); }}>
@@ -864,16 +861,15 @@
     {/await}
   </Modal>
 {/if}
-
 <style>
-  .browser { display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0; }
+  .browser { display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0; font-variant-numeric: tabular-nums; }
+  .browser :global(.ph-title) { font-size: var(--fs-xl); font-weight: 600; }
+  .browser :global(.dp-views .otab.on) { background: var(--accent-soft); color: var(--accent-text); border-block-end-color: transparent; border-radius: var(--radius-s); }
   .body, .web-pane { flex: 1; display: flex; min-height: 0; min-width: 0; position: relative; }
   @media (max-width: 640px) { .body.sim-split { flex-direction: column; } }
   @media (max-width: 640px), (max-height: 500px) { .web-pane { flex-direction: column; } }
   .web-pane.stack { flex-direction: column; }
   .pane-view { flex: 1; display: flex; flex-direction: column; min-height: 0; }
   .pane-view[hidden] { display: none; }
-  .live-note { margin-block: 8px 0; margin-inline: 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-block: 6px; padding-inline: 10px 8px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--info-soft); color: var(--text); font-size: var(--fs-s); }
-  .live-note .grow { flex: 1; }
   .live-host { flex: 1; min-width: 0; min-height: 0; }
 </style>

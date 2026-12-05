@@ -73,7 +73,7 @@
 <div class="jtree mono" dir="ltr">
   {#each flattened.rows as r (r.id)}
     {#if r.kind === 'container'}
-      <div class="row" class:hit={r.hit} style:padding-inline-start="{r.depth * 16}px">
+      <div class="jt-row" class:hit={r.hit} style:padding-inline-start="{r.depth * 16}px">
         <button use:rowMenu class="tog" onclick={() => toggle(r.path, r.depth)} oncontextmenu={(e) => menu(e, r.path, r.value)} aria-expanded={r.open} title={r.path}>
           <Icon name={r.open ? 'chevronDown' : 'chevronRight'} size={12} />
           {#if r.key !== null}<span class="k">{typeof r.key === 'number' ? r.key : `"${r.key}"`}</span><span class="p">:</span>{/if}
@@ -82,22 +82,22 @@
         </button>
       </div>
     {:else if r.kind === 'leaf'}
-      <div class="row" class:hit={r.hit} style:padding-inline-start="{r.depth * 16}px">
+      <div class="jt-row" class:hit={r.hit} style:padding-inline-start="{r.depth * 16}px">
         <button use:rowMenu class="leaf" oncontextmenu={(e) => menu(e, r.path, r.value)} onkeydown={(e) => { if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) menu(e, r.path, r.value); }} title={r.path}>
           {#if r.key !== null}<span class="k">{typeof r.key === 'number' ? r.key : `"${r.key}"`}</span><span class="p">:</span>{/if}
           <span class="v {r.valueKind}">{r.displayValue}</span>
         </button>
       </div>
     {:else if r.kind === 'more-branch'}
-      <div class="row" style:padding-inline-start="{r.depth * 16}px">
+      <div class="jt-row" style:padding-inline-start="{r.depth * 16}px">
         <button class="more" onclick={() => (shown[r.path] = (shown[r.path] ?? PAGE) + PAGE)}>Show {r.nextBatch} more of {r.remaining}</button>
       </div>
     {:else}
-      <div class="row close" style:padding-inline-start="{r.depth * 16 + 14}px"><span class="p">{r.isArray ? ']' : '}'}</span></div>
+      <div class="jt-row close" style:padding-inline-start="{r.depth * 16 + 14}px"><span class="p">{r.isArray ? ']' : '}'}</span></div>
     {/if}
   {/each}
   {#if flattened.budgetCapped}
-    <div class="row">
+    <div class="jt-row">
       <button class="more" onclick={() => (rowBudget += BUDGET_STEP)}>
         Showing first {flattened.rows.length} tree rows — show {BUDGET_STEP} more
       </button>
@@ -112,13 +112,13 @@
     padding: 6px 8px;
     user-select: text;
   }
-  .row {
+  .jt-row {
     display: flex;
     align-items: center;
     min-height: 20px;
     border-radius: var(--radius-s);
   }
-  .row.hit {
+  .jt-row.hit {
     background: var(--warning-soft);
   }
   .tog,

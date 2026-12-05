@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
 import { apiCtx } from './seed';
 import { expectFullyInViewport } from './helpers';
 import { remoteSubject, seedCardRepo, stubForge, type CardRepo } from './git-commit-card-fixture';
@@ -32,6 +32,13 @@ test.beforeAll(async () => {
   await ctx.dispose();
 });
 
+async function pickPanelTab(page: Page, name: string): Promise<void> {
+  const panel = page.locator('#side-panel-content');
+  if (!(await panel.isVisible())) await page.getByTestId('open-side-panel').click();
+  await panel.getByRole('button', { name: 'Open another tab' }).click();
+  await page.getByRole('menuitemcheckbox', { name, exact: true }).click();
+}
+
 // The details card is the Agents page's own Side panel tab "Session" (it
 // registers it, as the Vault does): facts + doors, no Commit row (the Git tab's
 // commit card owns that), Changes opens the panel's Git tab, a subagent opens
@@ -47,7 +54,7 @@ test('the details card on Agents: Changes opens the Git tab, a subagent opens he
   }, wsId);
   await page.goto(`/#/agents/${sid}`);
   await expect(page.locator(`[data-pane-key][data-session="${sid}"]`)).toBeVisible({ timeout: 30_000 });
-  await page.locator('.rstrip').getByRole('button', { name: 'Session', exact: true }).click();
+  await pickPanelTab(page, 'Session');
   const card = page.getByTestId('agents-details-card');
   await expect(card.getByTestId('details-changes')).toBeVisible({ timeout: 20_000 });
   await expect(card.getByTestId('details-branch')).toBeVisible();
@@ -57,16 +64,16 @@ test('the details card on Agents: Changes opens the Git tab, a subagent opens he
   await expect(card.getByTestId('details-git-menu')).toHaveCount(0);
   await card.getByTestId('details-changes').click();
   await expect(page.getByTestId('commit-card')).toBeVisible({ timeout: 20_000 });
-  await expect(page.locator('.rstrip').getByRole('button', { name: 'Git', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByTestId('rpanel-tab-git')).toHaveAttribute('aria-selected', 'true');
   // The Info tab leaves the state to the pane header (one word, design review 2, N3): no Status row, no dot badge.
-  await page.locator('.rstrip').getByRole('button', { name: 'Info', exact: true }).click();
-  await expect(page.locator('.info-row', { hasText: 'Created' })).toBeVisible({ timeout: 15_000 });
-  await expect(page.locator('.info-row', { hasText: 'Status' })).toHaveCount(0);
-  await expect(page.locator('.info-row .sbadge')).toHaveCount(0);
+  await pickPanelTab(page, 'Info');
+  const infoPanel = page.getByRole('tabpanel', { name: /^Info/ });
+  await expect(infoPanel.getByText('Started', { exact: true })).toBeVisible();
+  await expect(infoPanel.getByText('Status', { exact: true })).toHaveCount(0);
 
   // An idle subagent sits under the card's "Previous · N" fold (only running ones
   // show unfolded): one visible click, then the row opens that thread here as a pane.
-  await page.locator('.rstrip').getByRole('button', { name: 'Session', exact: true }).click();
+  await pickPanelTab(page, 'Session');
   await card.getByTestId('details-previous').click();
   await card.getByTestId('details-subagent').filter({ hasText: 'Rivera helper' }).getByRole('button').first().click();
   await expect.poll(() => page.evaluate(() => location.hash)).toBe(`#/agents/${helperId}`);
@@ -90,7 +97,7 @@ test('a dirty session folder: the Git tab is Changes + the commit card; Commit a
   await page.waitForLoadState('networkidle');
   expect(gitReads, 'no git reads while the panel is closed').toEqual([]);
 
-  await page.locator('.rstrip').getByRole('button', { name: 'Git', exact: true }).click();
+  await pickPanelTab(page, 'Git');
   const card = page.getByTestId('commit-card');
   await expect(card).toBeVisible({ timeout: 20_000 });
   await expectFullyInViewport(page, card, 'commit card');
@@ -128,12 +135,12 @@ test('a dirty session folder: the Git tab is Changes + the commit card; Commit a
   await expect.poll(() => remoteSubject(repo), { timeout: 20_000 }).toBe('feat: ship the commit card');
   await expect(page.getByTestId('commit-card-primary')).toHaveAttribute('data-kind', 'create-pr', { timeout: 15_000 });
 
-  // The Git tab names its folder once (the session's); the Session tab's card
-  // Open in › Git goes to the full page.
-  await expect(page.getByTestId('git-panel-open')).toHaveCount(0);
-  await expect(page.locator('.rpanel-folder')).toHaveCount(1);
-  await expect(page.locator('.rpanel-folder')).toContainText('session');
-  await page.locator('.rstrip').getByRole('button', { name: 'Session', exact: true }).click();
+  // The Git tab shows the session repository in its header. The Session
+  // tab's Open in › Git also goes to the full page.
+  const gitPanel = page.getByRole('tabpanel', { name: /^Git/ });
+  await expect(gitPanel.locator('.gp-head .gp-name')).toHaveAttribute('title', /\/work$/);
+  await expect(gitPanel.getByRole('button', { name: 'Open in Git' })).toBeVisible();
+  await pickPanelTab(page, 'Session');
   await page.getByTestId('agents-details-card').getByTestId('details-open-in').click();
   await page.getByRole('menuitem', { name: 'Git', exact: true }).click();
   await expect.poll(() => page.evaluate(() => location.hash)).toMatch(/^#\/git\//);

@@ -116,9 +116,13 @@
   // or active phone pane never broadcasts to hidden panes).
   const maxLeaf = $derived(
     ws.maximizedId && layout.leaves.length > 1
-      ? (layout.leaves.find((l) => l.ref.id === ws.maximizedId) ?? null)
+      ? layout.focusedLeaf
       : null,
   );
+  // Opening another tab while zoomed should replace the visible pane.
+  $effect(() => {
+    if (maxLeaf && ws.maximizedId !== maxLeaf.ref.id) ws.maximizedId = maxLeaf.ref.id;
+  });
   const phoneLeaf = $derived(
     viewport.isPhone && layout.leaves.length > 1
       ? (layout.leaves[layout.focusedIndex] ?? layout.leaves[0] ?? null)
@@ -222,7 +226,7 @@
   {#if broadcastTargets.length >= 2 && !broadcastable}
     <p class="hint">Broadcast requires every selected session to belong to the same workspace.</p>
   {/if}
-  {#if ws.panes.length >= 2}
+  {#if ws.panes.length >= 2 && !visibleLeaf}
     <div class="broadcast-bar-wrap">
       {#if broadcastTargets.length >= 2 && broadcastable}
         <button
@@ -291,6 +295,7 @@
     gap: 6px;
     padding: 4px 0 4px 0;
     flex-shrink: 0;
+    font-variant-numeric: tabular-nums;
   }
   .broadcast-toggle {
     gap: 4px;
@@ -299,9 +304,9 @@
     flex: 1;
   }
   .broadcast-toggle.active {
-    border-color: var(--accent);
-    color: var(--accent-text);
-    background: var(--accent-soft);
+    border-color: var(--border);
+    color: var(--text);
+    background: var(--sel-fill);
   }
   .broadcast-input {
     flex: 1;
@@ -310,7 +315,7 @@
     padding: 0 8px;
     font-size: var(--fs-s);
     background: var(--surface);
-    border: 1px solid var(--accent);
+    border: 1px solid var(--border);
     border-radius: var(--radius-s);
     color: var(--text);
   }

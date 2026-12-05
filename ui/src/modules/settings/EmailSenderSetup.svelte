@@ -176,7 +176,7 @@
 <div class="settings-section">
   <PageHeader title={sectionLabel('sharing')} subtitle="Emails one-time codes to guests of shared sessions" />
   <PageBody width="readable">
-  <SectionIntro>Configure a Gmail sender so Otto can email a one-time code to each guest before they attach to a shared session. A leaked link alone is useless without the guest’s mailbox.</SectionIntro>
+  <SectionIntro>Use a Gmail sender to verify each guest by email before they join a shared session.</SectionIntro>
 
   <!-- ── Every live share link, across sessions ── -->
   <ActiveShareLinks />

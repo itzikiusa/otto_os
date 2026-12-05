@@ -27,7 +27,7 @@ async function seed(page: Page): Promise<void> {
   await page.evaluate(() => {
     const m = (window as unknown as { __mockRuntime: Hooks }).__mockRuntime;
     m.seed({ id: 'rt_ph_lead', title: 'Plan the release', provider: 'claude', last_active_at: '2026-11-12T10:09:00Z' });
-    m.seed({ id: 'rt_ph_kid', title: 'Check the changelog', provider: 'codex', parent_id: 'rt_ph_lead', last_active_at: '2026-11-12T10:08:00Z', meta: { child_of: { id: 'rt_ph_lead', by: 'person' } } });
+    m.seed({ id: 'rt_ph_kid', title: 'Check the changelog', provider: 'codex', parent_id: 'rt_ph_lead', last_active_at: '2026-11-12T10:08:00Z', last_turn_status: 'completed', meta: { child_of: { id: 'rt_ph_lead', by: 'person' } } });
     m.say('rt_ph_lead', ['Here is the release plan.']);
     m.say('rt_ph_kid', ['The changelog misses two fixes.']);
     location.hash = '#/threads/rt_ph_lead';
@@ -43,7 +43,9 @@ test('a child thread on a phone: its row in the parent, Open, and back', async (
   await page.evaluate(() => (window as unknown as { __mockRuntime: Hooks }).__mockRuntime.childDone('rt_ph_kid', 'The changelog misses two fixes.'));
   // Its start is not in this timeline: the finished notice draws its row.
   const row = lead.getByTestId('runtime-child-row-rt_ph_kid');
-  await expect(row).toContainText('The changelog misses two fixes.');
+  await expect(row).toContainText('Done');
+  await row.locator('button[aria-expanded]').tap();
+  await expect(lead.getByTestId('runtime-child-answer-rt_ph_kid')).toContainText('The changelog misses two fixes.');
   await expectNoHorizontalOverflow(page);
 
   await row.getByTestId('runtime-item-open').tap();
@@ -55,6 +57,16 @@ test('a child thread on a phone: its row in the parent, Open, and back', async (
 
   await back.tap();
   await expect(page.getByTestId('runtime-thread-rt_ph_lead')).toBeVisible();
+
+  const strip = page.getByTestId('thread-pane-rt_ph_lead').getByRole('region', { name: 'Delegated work' });
+  const external = strip.getByRole('button', { name: /Check the changelog.*External · Codex.*Done/ });
+  await expectFullyInViewport(page, external);
+  await external.tap();
+  await expect(page.getByTestId('thread-pane-rt_ph_kid')).toBeVisible();
+  await expect(back).toHaveText('Back to Plan the release');
+  await expectNoHorizontalOverflow(page);
+  await back.tap();
+  await expect(lead).toBeVisible();
 });
 
 test('Ask another agent opens its agent menu on a phone', async ({ page }) => {
@@ -66,7 +78,7 @@ test('Ask another agent opens its agent menu on a phone', async ({ page }) => {
   await expect(picker).toBeVisible();
   await expectFullyInViewport(page, picker);
   await picker.getByTestId('model-picker-provider-codex').click();
-  await picker.getByRole('button', { name: 'Default model' }).click();
+  await picker.getByRole('option', { name: 'Default model', exact: true }).click();
   await expect(lead.getByTestId('runtime-ask-targets')).toContainText('Codex');
   await expectNoHorizontalOverflow(page);
 });

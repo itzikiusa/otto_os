@@ -159,6 +159,19 @@ export function findRepoByPath(cwd: string | null | undefined, map: ReadonlyMap<
   return null;
 }
 
+/** Use the session's branch when known, otherwise the matching repository. */
+export function sessionBranch(
+  s: Session,
+  repos: ReadonlyMap<string, Repo>,
+  branchForRepo: (id: string) => string | null,
+): string | null {
+  const meta = s.meta;
+  const branch = meta?.git_branch ?? meta?.branch ?? meta?.worktree_branch;
+  if (typeof branch === 'string' && branch.trim()) return branch.trim();
+  const repo = findRepoByPath(s.cwd, repos);
+  return repo ? branchForRepo(repo.id) : null;
+}
+
 /** Pick the next session that needs attention after `activeId` (wrapping around),
  *  never returning `activeId` itself when another session needs attention. */
 export function nextNeedsYouSession(

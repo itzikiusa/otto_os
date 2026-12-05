@@ -145,12 +145,14 @@ export function buildSidebarLegacyThreadMenu(
     onreopen: (s: Session, beside: boolean) => void;
     onstartroom: (sessionId: string) => void;
     onselect?: () => void;
+    onselectmany?: () => void;
   },
 ): MenuItem[] {
   const pinned = threads.isPinned(s.id);
   const settled = threads.isSettled(s.id);
   const cwd = (s.cwd ?? '').trim().replace(/\/+$/, '');
   return [
+    ...(opts.onselectmany ? [{ label: 'Select', icon: 'square' as const, action: opts.onselectmany }] : []),
     {
       label: pinned ? 'Unpin thread' : 'Pin thread',
       icon: 'star',

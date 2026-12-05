@@ -15,6 +15,7 @@
   // read-only server, outward otto.* tools) writes one redacted row here. The
   // table is filterable by server, tool, and decision; rows show the decision,
   // ok/error, latency, bytes, and time.
+  import Badge from '../../lib/components/Badge.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -29,8 +30,9 @@
 
   interface Props {
     servers: McpServerDetail[];
+    refreshKey?: number;
   }
-  let { servers }: Props = $props();
+  let { servers, refreshKey = 0 }: Props = $props();
 
   let rows = $state<McpCallLogRow[]>([]);
   let loading = $state(false);
@@ -55,6 +57,8 @@
   let seenIds: Set<string> | undefined;
   let windowStart = $state(0);
   const visibleRows = $derived(rows.slice(windowStart, windowStart + MAX_RENDERED_ROWS));
+  const rowCount = $derived(hasMore ? `${rows.length}+ rows` : plural(rows.length, 'row'));
+  const windowRange = $derived(`Showing ${windowStart + 1}–${Math.min(rows.length, windowStart + MAX_RENDERED_ROWS)} of ${rows.length}`);
 
   /** The filters of the rows on screen: Load more pages THEM, never a tool
    *  name typed into the box but not yet applied. */
@@ -144,7 +148,7 @@
     } catch (e) {
       if (gen === generation) {
         moreError = loadErrorText(e);
-        // Spoken here: the inline line below is inserted with its text.
+        // Keep the pagination failure announcement at the request edge.
         announce(`Couldn’t load more rows: ${moreError}`, { assertive: true });
       }
     } finally {
@@ -156,6 +160,7 @@
     // Server + decision selects apply immediately; the tool box applies on submit.
     void fServer;
     void fDecision;
+    void refreshKey;
     // untrack: load() reads the tool box, which applies on Enter / Apply —
     // tracked, every keystroke reloaded the ledger.
     untrack(() => void load());
@@ -171,69 +176,73 @@
 </script>
 
 <div class="audit" data-testid="mcp-audit">
+  <span class="sr-only" aria-live="polite" aria-atomic="true">
+    {view === 'log' && !loading && !loadError ? (rows.length > MAX_RENDERED_ROWS ? windowRange : rowCount) : ''}
+  </span>
   <div class="head">
     <h2>Audit</h2>
-    <span class="grow"></span>
     {#if view === 'log'}
-      <span class="count">{hasMore ? `${rows.length}+ rows` : plural(rows.length, 'row')}</span>
+      <Badge><span class="count num">{rowCount}</span></Badge>
+      {#if rows.length > MAX_RENDERED_ROWS}
+        <div class="window-nav" role="group" aria-label="Visible audit rows">
+          <span class="window-range num">{windowRange}</span>
+          <button class="btn small ghost" disabled={windowStart === 0} onclick={() => (windowStart = Math.max(0, windowStart - MAX_RENDERED_ROWS))}>Newer</button>
+          <button class="btn small ghost" disabled={windowStart + MAX_RENDERED_ROWS >= rows.length} onclick={() => (windowStart = Math.min(rows.length - MAX_RENDERED_ROWS, windowStart + MAX_RENDERED_ROWS))}>Older</button>
+        </div>
+      {/if}
     {/if}
-    <div class="views" role="group" aria-label="Audit view">
-      <button
-        class:on={view === 'log'}
-        aria-pressed={view === 'log'}
-        onclick={() => (view = 'log')}
-      >
-        Log
-      </button>
-      <button
-        class:on={view === 'stats'}
-        data-testid="mcp-audit-bytool"
-        aria-pressed={view === 'stats'}
-        onclick={() => (view = 'stats')}
-      >
-        By tool
-      </button>
+    <div class="head-actions">
+      {#if view === 'log'}
+        <button
+          class="btn small ghost"
+          aria-expanded={filtersOpen}
+          onclick={() => (filtersOpen = !filtersOpen)}
+        >
+          Filters
+          <Icon name={filtersOpen ? 'chevronDown' : 'chevronRight'} size={12} />
+        </button>
+      {/if}
+      <div class="segmented" role="group" aria-label="Audit view">
+        <button aria-pressed={view === 'log'} onclick={() => (view = 'log')}>Log</button>
+        <button
+          data-testid="mcp-audit-bytool"
+          aria-pressed={view === 'stats'}
+          onclick={() => (view = 'stats')}
+        >
+          By tool
+        </button>
+      </div>
     </div>
   </div>
 
   {#if view === 'stats'}
-    <StatsTab />
+    <StatsTab {refreshKey} />
   {:else}
-    <div class="filters">
-      <button
-        class="filter-toggle"
-        aria-expanded={filtersOpen}
-        onclick={() => (filtersOpen = !filtersOpen)}
-      >
-        Filters
-        <Icon name={filtersOpen ? 'chevronDown' : 'chevronRight'} size={12} />
-      </button>
-      {#if filtersOpen}
-        <div class="bar">
-          <select aria-label="Server" bind:value={fServer}>
-            <option value="">All servers</option>
-            {#each servers as s (s.id)}<option value={s.id}>{s.name}</option>{/each}
-          </select>
-          <input dir="ltr" aria-label="Filter by tool"
-            bind:value={fTool}
-            placeholder="Filter tool…"
-            class="mono"
-            onkeydown={(e) => e.key === 'Enter' && void load()}
-          />
-          <select aria-label="Decision" bind:value={fDecision}>
-            <option value="">All decisions</option>
-            <option value="allowed">{sentenceCase('allowed')}</option>
-            <option value="approved">{sentenceCase('approved')}</option>
-            <option value="auto_approved">{sentenceCase('auto_approved')}</option>
-            <option value="denied">{sentenceCase('denied')}</option>
-            <option value="dry_run">{sentenceCase('dry_run')}</option>
-            <option value="pending_approval">{sentenceCase('pending_approval')}</option>
-            <option value="error">{sentenceCase('error')}</option>
-          </select>
-          <button class="btn small" onclick={() => void load()}>Apply</button>
-        </div>
-      {/if}
-    </div>
+    {#if filtersOpen}
+      <div class="filter-fields">
+        <select class="input filter-field" aria-label="Server" bind:value={fServer}>
+          <option value="">All servers</option>
+          {#each servers as s (s.id)}<option value={s.id}>{s.name}</option>{/each}
+        </select>
+        <input dir="ltr" aria-label="Filter by tool"
+          bind:value={fTool}
+          placeholder="Filter tool…"
+          class="input mono filter-field"
+          onkeydown={(e) => e.key === 'Enter' && void load()}
+        />
+        <select class="input filter-field" aria-label="Decision" bind:value={fDecision}>
+          <option value="">All decisions</option>
+          <option value="allowed">{sentenceCase('allowed')}</option>
+          <option value="approved">{sentenceCase('approved')}</option>
+          <option value="auto_approved">{sentenceCase('auto_approved')}</option>
+          <option value="denied">{sentenceCase('denied')}</option>
+          <option value="dry_run">{sentenceCase('dry_run')}</option>
+          <option value="pending_approval">{sentenceCase('pending_approval')}</option>
+          <option value="error">{sentenceCase('error')}</option>
+        </select>
+        <button class="btn small" onclick={() => void load()}>Apply</button>
+      </div>
+    {/if}
     <LoadState what="the audit log" {loading} error={loadError} empty={rows.length === 0} onretry={() => void load()}>
       {#snippet emptyView()}
         {#if filtered}
@@ -253,13 +262,6 @@
           <span class="num">Latency</span>
           <span class="num">Bytes</span>
         </div>
-        {#if rows.length > MAX_RENDERED_ROWS}
-          <div class="window-bar">
-            <span class="count">Showing {windowStart + 1}–{Math.min(rows.length, windowStart + MAX_RENDERED_ROWS)} of {rows.length}</span>
-            <button class="btn small" disabled={windowStart === 0} onclick={() => (windowStart = Math.max(0, windowStart - MAX_RENDERED_ROWS))}>Newer</button>
-            <button class="btn small" disabled={windowStart + MAX_RENDERED_ROWS >= rows.length} onclick={() => (windowStart = Math.min(rows.length - MAX_RENDERED_ROWS, windowStart + MAX_RENDERED_ROWS))}>Older</button>
-          </div>
-        {/if}
         {#each visibleRows as r (r.id)}
           <!-- Each cell carries its column name (`.cl`): visually hidden while the
                header row shows, inline once rows stack on a phone. -->
@@ -289,11 +291,11 @@
         {/each}
       </div>
     </LoadState>
-    {#if !loading && !loadError && (hasMore || moreError)}
+    <LoadState what="more audit rows" variant="compact" loading={loadingMore && !!moreError} error={moreError} empty onretry={loadMore} />
+    {#if !loading && !loadError && hasMore && !moreError}
       <div class="more">
-        {#if moreError}<span class="bad-text">{moreError}</span>{/if}
-        {#if rows.length === 0 && hasMore && !moreError}
-          <span class="count">No visible rows in this batch — more entries exist in the ledger.</span>
+        {#if rows.length === 0}
+          <span class="more-note">No visible rows in this batch — more entries exist in the ledger.</span>
         {/if}
         <button
           class="btn small"
@@ -301,7 +303,7 @@
           disabled={loadingMore}
           onclick={() => void loadMore()}
         >
-          {loadingMore ? 'Loading more rows…' : moreError ? 'Retry' : 'Load more'}
+          {loadingMore ? 'Loading more rows…' : 'Load more'}
         </button>
       </div>
     {/if}
@@ -317,72 +319,38 @@
   .head {
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 10px 14px;
-    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+    gap: var(--sp-4);
+    padding: var(--sp-4) var(--sp-5);
+    border-block-end: 1px solid var(--border);
   }
   h2 {
     margin: 0;
     font-size: var(--fs-l);
     font-weight: 600;
   }
-  .views {
-    display: inline-flex;
-    padding: 2px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--bg);
-  }
-  .views button {
-    border: 0;
-    border-radius: var(--radius-s);
-    background: transparent;
-    color: var(--text-dim);
-    padding: 4px 8px;
-    font-size: var(--fs-s);
-    cursor: pointer;
-  }
-  .views button.on {
-    background: var(--surface);
-    color: var(--text);
-  }
-  .filters {
-    border-bottom: 1px solid var(--border);
-  }
-  .filter-toggle {
+  .head-actions,
+  .window-nav,
+  .filter-fields {
     display: flex;
     align-items: center;
-    gap: 6px;
-    border: 0;
-    background: transparent;
-    color: var(--text-dim);
-    padding: 8px 14px;
-    font-size: var(--fs-s);
-    cursor: pointer;
-  }
-  .bar {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 10px 14px;
-    border-top: 1px solid var(--border);
     flex-wrap: wrap;
+    gap: var(--sp-4);
   }
-  .grow {
-    flex: 1;
+  .head-actions {
+    margin-inline-start: auto;
   }
-  .count {
+  .filter-fields {
+    padding: var(--sp-4) var(--sp-5);
+    border-block-end: 1px solid var(--border);
+  }
+  .filter-field {
+    max-inline-size: 100%;
+  }
+  .window-range,
+  .more-note {
     font-size: var(--fs-s);
     color: var(--text-dim);
-  }
-  select,
-  input {
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    color: var(--text);
-    padding: 6px 8px;
-    font-size: var(--fs-m);
   }
   .grid {
     overflow: auto;
@@ -460,6 +428,7 @@
     text-align: end;
   }
   .when {
+    font-variant-numeric: tabular-nums;
     font-size: var(--fs-xs);
     color: var(--text-dim);
   }
@@ -497,20 +466,9 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 10px;
-    padding: 12px 14px;
-  }
-  .window-bar {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 14px;
-    border-bottom: 1px solid var(--border);
-    background: var(--surface-2);
-  }
-  .bad-text {
-    color: var(--danger);
-    font-size: var(--fs-s);
+    flex-wrap: wrap;
+    gap: var(--sp-4);
+    padding: var(--sp-5);
   }
 
   @media (max-width: 640px) {

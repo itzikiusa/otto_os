@@ -81,7 +81,7 @@ async function startSlow(thread: Locator, secs: number): Promise<void> {
 
 async function pickView(page: Page, name: string): Promise<void> {
   await page.getByTestId('threads-thread-menu').click();
-  await page.locator('.ctx-menu').getByRole('menuitem', { name: 'View' }).click();
+  await page.locator('.ctx-menu').getByRole('menuitem', { name: 'View', exact: true }).click();
   await page.locator('.ctx-submenu').getByRole('menuitemcheckbox', { name }).click();
 }
 

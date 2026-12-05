@@ -20,6 +20,7 @@ test.beforeEach(async ({ page }, testInfo) => {
 test('a push while the PR is open: the files follow the new head and the reader is told', async ({ page }) => {
   await page.clock.install();
   await page.goto('/#/git/rep_otto/pr/51');
+  await page.getByRole('tab', { name: 'Files', exact: true }).click();
   const prd = page.locator('.prd');
   await expect(prd).toHaveAttribute('data-diff-head', /^c1fac680/, { timeout: 15_000 });
   await expect(page.getByTestId('pr-head-moved')).toHaveCount(0);
@@ -44,8 +45,8 @@ test('Changes since your review: offered after a push, shows only the range', as
     localStorage.setItem('otto_mock_pr_pushed', '51');
   });
   await page.goto('/#/git/rep_otto/pr/51');
-  await expect(page.locator('.prd')).toHaveAttribute('data-diff-head', /^c7e57a11/, { timeout: 15_000 });
   await page.getByRole('tab', { name: 'Files', exact: true }).click();
+  await expect(page.locator('.prd')).toHaveAttribute('data-diff-head', /^c7e57a11/, { timeout: 15_000 });
   const since = page.getByTestId('pr-since-review');
   await expect(since).toBeVisible();
   await since.click();
@@ -63,6 +64,7 @@ test('Changes since your review: offered after a push, shows only the range', as
 
 test('approving records the head you reviewed at; nothing is offered until a push', async ({ page }) => {
   await page.goto('/#/git/rep_otto/pr/51');
+  await page.getByRole('tab', { name: 'Files', exact: true }).click();
   await expect(page.locator('.prd')).toHaveAttribute('data-diff-head', /^c1fac680/, { timeout: 15_000 });
   const head = page.locator('.prd-actions');
   await page.locator('.prd-actions').getByTestId('pr-review').click(); await page.locator('.ctx-menu').getByText('Approve…', { exact: true }).click();

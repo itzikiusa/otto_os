@@ -27,9 +27,10 @@
 
   interface Props {
     wsId: string | null;
+    refreshKey?: number;
   }
 
-  let { wsId }: Props = $props();
+  let { wsId, refreshKey = 0 }: Props = $props();
 
   let status = $state<McpOttoServerStatus | null>(null);
   let loading = $state(false);
@@ -165,10 +166,12 @@
   }
 
   $effect(() => {
+    void refreshKey;
     void load();
   });
 
   $effect(() => {
+    void refreshKey;
     const id = wsId;
     attachGeneration++; gatewaySeq++;
     attachBusy = false;
@@ -231,7 +234,7 @@
     </label>
   </section>
 
-  <AutoApprovePanel {isMcpAdmin} revision={rulesRevision} onchange={() => void load()} />
+  <AutoApprovePanel {isMcpAdmin} revision={rulesRevision + refreshKey} onchange={() => void load()} />
 
   {#if loading && !status}
     <LoadState what="Otto’s tools" loading empty rows={3} />

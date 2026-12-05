@@ -1,6 +1,6 @@
 <script lang="ts">
   // Kubernetes console module. Routes: `#/kubernetes` (clusters overview),
-  // `#/kubernetes/<clusterId>` (workspace, last kind), `#/kubernetes/<clusterId>/<kind>`
+  // `#/kubernetes/<clusterId>` (workspace, preferred kind), `#/kubernetes/<clusterId>/<kind>`
   // and `#/kubernetes/<clusterId>/<kind>/<ns>/<name>` (row selected → drawer;
   // `-` stands in for an empty namespace on cluster-scoped kinds), and
   // `#/kubernetes/<clusterId>/monitor[/<tab>]` — the same cluster workspace in
@@ -17,12 +17,13 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
+  import PageBody from '../../lib/components/PageBody.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import ClustersOverview from './ClustersOverview.svelte';
   import ClusterWorkspace from './ClusterWorkspace.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
-  import { isKind } from './k8s-util';
+  import { arrivalKind } from './clusterViewPrefs';
   import { monitorPath, parseK8sRoute } from '../../lib/k8s/viewState';
   import { registry } from '../../lib/commands.svelte';
 
@@ -82,7 +83,7 @@
       // The overview / Monitor overview / Fleet keep the last cluster's state.
       if (!id) return;
       k8s.selectCluster(id);
-      if (isKind(kind)) k8s.setKind(kind);
+      k8s.setKind(arrivalKind(kind));
       if (name !== undefined && ns !== undefined) {
         const targetNs = ns === '-' ? '' : ns;
         if (targetNs && k8s.namespace !== '' && k8s.namespace !== targetNs) k8s.setNamespace(targetNs);
@@ -124,58 +125,83 @@
 <div class="k8s-page" data-testid="k8s-page">
   {#if k8s.unavailable}
     <PageHeader title="Kubernetes" />
-    <EmptyState
-      variant="page"
-      icon="helm"
-      title="Kubernetes console isn’t available"
-      body="This daemon doesn’t serve /k8s/* yet. Update Otto (or restart the daemon after upgrading) and reopen this page."
-    />
-  {:else if !k8s.status && k8s.statusError}
-    <PageHeader title="Kubernetes" />
-    <LoadState variant="page" what="Kubernetes" error={k8s.statusError} empty onretry={() => void k8s.loadStatus()} />
-  {:else if !k8s.status}
-    <PageHeader title="Kubernetes" />
-    <div class="k8s-boot"><Skeleton rows={4} height={48} /></div>
-  {:else if needsInstall}
-    <PageHeader title="Kubernetes" />
-    <div class="k8s-scroll"><LazyMount lazy={InstallPanelLazy} what="the kubectl setup guide" props={{ tool: 'kubectl', oncontinue: () => (skipInstall = true) }} /></div>
-  {:else if isFleet}
-    <LazyMount lazy={MonitorFleetLazy} what="the Fleet dashboard" props={{ tab: fleetTab }} />
-  {:else if isMonitor && monitorClusterId}
-    {#if monitorCluster}
-      {#key monitorCluster.id}<LazyMount lazy={MonitorClusterLazy} what="the cluster Monitor" props={{ cluster: monitorCluster, tab: monitorTab }} />{/key}
-    {:else if k8s.clustersLoaded}
-      <PageHeader title="Monitor" crumbs={[{ label: 'Kubernetes', onclick: () => router.go('kubernetes') }]} />
+    <PageBody padded={false}>
       <EmptyState
         variant="page"
         icon="helm"
-        title="Cluster not found"
-        body="It may have been removed. Pick another cluster from the Monitor overview."
-        actionLabel="Back to Monitor"
-        onaction={() => router.go('kubernetes/monitor')}
+        title="Kubernetes console isn’t available"
+        body="This daemon doesn’t serve /k8s/* yet. Update Otto (or restart the daemon after upgrading) and reopen this page."
       />
+    </PageBody>
+  {:else if !k8s.status && k8s.statusError}
+    <PageHeader title="Kubernetes" />
+    <PageBody padded={false}>
+      <LoadState variant="page" what="Kubernetes" error={k8s.statusError} empty onretry={() => void k8s.loadStatus()} />
+    </PageBody>
+  {:else if !k8s.status}
+    <PageHeader title="Kubernetes" />
+    <PageBody><Skeleton rows={4} height={48} /></PageBody>
+  {:else if needsInstall}
+    <PageHeader title="Kubernetes" />
+    <PageBody padded={false}><LazyMount lazy={InstallPanelLazy} what="the kubectl setup guide" props={{ tool: 'kubectl', oncontinue: () => (skipInstall = true) }} /></PageBody>
+  {:else if isFleet}
+    {#if MonitorFleetLazy.component}
+      <MonitorFleetLazy.component tab={fleetTab} />
+    {:else}
+      <PageHeader title="Fleet" />
+      <PageBody padded={false}><LazyMount lazy={MonitorFleetLazy} what="the Fleet dashboard" props={{ tab: fleetTab }} /></PageBody>
+    {/if}
+  {:else if isMonitor && monitorClusterId}
+    {#if monitorCluster}
+      {#key monitorCluster.id}
+        {#if MonitorClusterLazy.component}
+          <MonitorClusterLazy.component cluster={monitorCluster} tab={monitorTab} />
+        {:else}
+          <PageHeader title={monitorCluster.name} />
+          <PageBody padded={false}><LazyMount lazy={MonitorClusterLazy} what="the cluster Monitor" props={{ cluster: monitorCluster, tab: monitorTab }} /></PageBody>
+        {/if}
+      {/key}
+    {:else if k8s.clustersLoaded}
+      <PageHeader title="Monitor" crumbs={[{ label: 'Kubernetes', onclick: () => router.go('kubernetes') }]} />
+      <PageBody padded={false}>
+        <EmptyState
+          variant="page"
+          icon="helm"
+          title="Cluster not found"
+          body="It may have been removed. Pick another cluster from the Monitor overview."
+          actionLabel="Back to Monitor"
+          onaction={() => router.go('kubernetes/monitor')}
+        />
+      </PageBody>
     {:else}
       <PageHeader title="Monitor" crumbs={[{ label: 'Kubernetes', onclick: () => router.go('kubernetes') }]} />
-      <div class="k8s-boot"><Skeleton rows={6} height={40} /></div>
+      <PageBody><Skeleton rows={6} height={40} /></PageBody>
     {/if}
   {:else if isMonitor}
-    <LazyMount lazy={MonitorOverviewLazy} what="the Monitor overview" />
+    {#if MonitorOverviewLazy.component}
+      <MonitorOverviewLazy.component />
+    {:else}
+      <PageHeader title="Monitor" />
+      <PageBody padded={false}><LazyMount lazy={MonitorOverviewLazy} what="the Monitor overview" /></PageBody>
+    {/if}
   {:else if routeClusterId}
     {#if cluster}
       {#key `${cluster.id}/${k8s.accessRevision}`}<ClusterWorkspace {cluster} />{/key}
     {:else if k8s.clustersLoaded}
       <PageHeader title="Kubernetes" />
-      <EmptyState
-        variant="page"
-        icon="helm"
-        title="Cluster not found"
-        body="It may have been removed. Pick another cluster from the overview."
-        actionLabel="Back to clusters"
-        onaction={() => router.go('kubernetes')}
-      />
+      <PageBody padded={false}>
+        <EmptyState
+          variant="page"
+          icon="helm"
+          title="Cluster not found"
+          body="It may have been removed. Pick another cluster from the overview."
+          actionLabel="Back to clusters"
+          onaction={() => router.go('kubernetes')}
+        />
+      </PageBody>
     {:else}
       <PageHeader title="Kubernetes" />
-      <div class="k8s-boot"><Skeleton rows={6} height={40} /></div>
+      <PageBody><Skeleton rows={6} height={40} /></PageBody>
     {/if}
   {:else}
     {#key k8s.accessRevision}<ClustersOverview />{/key}
@@ -190,13 +216,7 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
+    font-variant-numeric: tabular-nums;
   }
-  .k8s-boot {
-    padding: 18px 20px;
-  }
-  .k8s-scroll {
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
-  }
+  .k8s-page :global(.page-header-bar.compact-top) { --ph-h: 46px; }
 </style>

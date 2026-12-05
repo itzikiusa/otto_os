@@ -52,6 +52,8 @@
   import { toastError } from '../../lib/toastError';
   import { plural } from '../../lib/plural';
   import Icon from '../../lib/components/Icon.svelte';
+  import Badge from '../../lib/components/Badge.svelte';
+  import EmptyState from '../../lib/components/EmptyState.svelte';
   import Tabs from '../../lib/components/Tabs.svelte';
   import LazyCodeEditor from '../../lib/components/LazyCodeEditor.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
@@ -480,6 +482,15 @@
       { label: 'Add to Docs as example', icon: 'note', action: addAsExample, disabled: !resp || resp.too_large || isImage },
       { label: 'Download response…', icon: 'download', action: () => void saveToDisk(), disabled: !canDownload },
     ];
+    if (resp && isBodyFiltered) {
+      const disabled = resp.too_large || isImage || copyingBody;
+      const preview = resp.truncated && !canFetchFullBody;
+      items.unshift(
+        { label: 'Copy shown', icon: 'copy', action: () => void copyBody(false), disabled, title: 'Copy only the filtered lines currently shown' },
+        { label: preview ? 'Copy preview' : 'Copy full body', icon: 'copy', action: () => void copyBody(true), disabled, title: preview ? 'Copy the unfiltered preview (full response is truncated)' : 'Copy the full unfiltered response body' },
+        { separator: true },
+      );
+    }
     if (ws.current) items.push({ separator: true }, { label: 'Send to an agent…', icon: 'send', action: () => (sendToAgentOpen = true) });
     ctxMenu.show(e, items);
   }
@@ -543,35 +554,27 @@
       </div>
     </div>
   {:else if !resp}
-    <div class="empty">
+    <div class="response-empty">
       {#if apiClient.sending}
-        <p class="empty-title" use:announceShown={'Sending…'}>Sending… <span class="elapsed mono">{(sendingElapsedMs / 1000).toFixed(1)}s</span></p>
+        <p use:announceShown={'Sending…'}>Sending… <span class="meta mono num">{(sendingElapsedMs / 1000).toFixed(1)}s</span></p>
       {:else}
-        <Icon name="send" size={compact ? 24 : 24} />
-        <p class="empty-title">Send the request to see the response here</p>
-        {#if !compact}<p class="empty-sub">Press <kbd>⌘</kbd><kbd>↵</kbd> or click Send. You’ll see the status, timing, headers and body.</p>{/if}
+        <EmptyState variant="panel" icon="send" title="Send the request to see the response here"
+          body={compact ? undefined : 'Press ⌘↵ or click Send. You’ll see the status, timing, headers and body.'} />
       {/if}
     </div>
   {:else}
     {#if fromHistory}{@render historyBanner(fromHistory)}{/if}
     <div class="head">
       <StatusChip status={resp.status} text={resp.status_text} />
-      <span class="chip" title="Total time">{formatSeconds(resp.duration_ms / 1000)}</span>
-      <span class="chip" title="Response size">{formatBytes(resp.size_bytes)}</span>
+      <Badge title="Total time"><span class="num">{formatSeconds(resp.duration_ms / 1000)}</span></Badge>
+      <Badge title="Response size"><span class="num">{formatBytes(resp.size_bytes)}</span></Badge>
       {#if resp.content_type}<span class="meta mono ct" title={resp.content_type}>{resp.content_type}</span>{/if}
       {#if apiClient.sending}<span class="meta mono">Sending again… {(sendingElapsedMs / 1000).toFixed(1)}s</span>{/if}
       <span class="grow"></span>
       <button class="btn small ghost" onclick={hasDiff && tab !== 'diff' ? () => (tab = 'diff') : pinBaseline} disabled={resp.too_large || isImage} title={hasDiff && tab !== 'diff' ? 'Open response diff vs baseline / previous' : 'Pin this response as a diff baseline'}>
         <Icon name={hasDiff && tab !== 'diff' ? 'columns' : 'pin'} size={12} />{hasDiff && tab !== 'diff' ? 'Diff' : 'Pin'}
       </button>
-      {#if isBodyFiltered}
-        <button class="btn small ghost" onclick={() => void copyBody(false)} disabled={resp.too_large || isImage || copyingBody} title="Copy only the filtered lines currently shown">
-          <Icon name="copy" size={12} />Copy shown
-        </button>
-        <button class="btn small ghost" onclick={() => void copyBody(true)} disabled={resp.too_large || isImage || copyingBody} title={resp.truncated && !canFetchFullBody ? 'Copy the unfiltered preview (full response is truncated)' : 'Copy the full unfiltered response body'}>
-          {resp.truncated && !canFetchFullBody ? 'Copy preview' : 'Copy full body'}
-        </button>
-      {:else}
+      {#if !isBodyFiltered}
         <button class="btn small ghost" onclick={() => void copyBody(false)} disabled={resp.too_large || isImage || copyingBody} title={resp.too_large ? 'Too large to copy — download it from More response actions' : isImage ? 'Images can’t be copied as text — download it from More response actions' : resp.truncated && !canFetchFullBody ? 'Copy the shown preview (full response is truncated)' : 'Copy the body'}>
           <Icon name="copy" size={12} />{resp.truncated && !canFetchFullBody ? 'Copy preview' : 'Copy'}
         </button>
@@ -767,10 +770,7 @@
 
 <style>
   .viewer { display: flex; flex-direction: column; min-height: 0; height: 100%; }
-  .empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; color: var(--text-dim); text-align: center; padding: 16px; }
-  .empty-title { margin: 0; font-size: var(--fs-m); color: var(--text); }
-  .empty-sub { margin: 0; font-size: var(--fs-s); }
-  kbd { font-family: var(--font-ui); font-size: var(--fs-xs); padding: 1px 4px; border: 1px solid var(--border); border-bottom-width: 2px; border-radius: var(--radius-s); background: var(--surface); color: var(--text); }
+  .response-empty { flex: 1; display: flex; flex-direction: column; justify-content: safe center; overflow: auto; text-align: center; }
   .empty-line { margin: 0; padding: 8px 2px; font-size: var(--fs-s); color: var(--text-dim); }
   .failure { display: flex; gap: 10px; padding: 14px; margin-top: 4px; border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent); border-radius: var(--radius-m); background: var(--danger-soft); }
   .failure > :global(svg) { color: var(--danger); flex-shrink: 0; margin-top: 1px; }
@@ -781,13 +781,12 @@
   .f-actions { display: flex; gap: 6px; }
   .history-banner { display: flex; align-items: center; gap: 6px; padding: 6px 10px; margin-block-end: 8px; border-radius: var(--radius-s); background: var(--info-soft); color: var(--text); font-size: var(--fs-xs); }
   .history-banner :global(svg) { color: var(--info); flex-shrink: 0; }
-  .head { display: flex; align-items: center; gap: 8px; padding: 2px 0 8px; flex-wrap: wrap; }
+  .head { display: flex; align-items: center; gap: 8px; padding: 2px 0 8px; flex-wrap: wrap; border-block-end: 1px solid var(--separator); font-variant-numeric: tabular-nums; }
   .meta { font-size: var(--fs-xs); color: var(--text-dim); }
   @media (max-width: 640px) { .ct { display: none; } }
   .ct { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .segmented.view { align-self: center; }
   .body-tools { display: inline-flex; align-items: center; gap: 6px; }
-  .elapsed { font-variant-numeric: tabular-nums; color: var(--text-dim); font-size: var(--fs-s); }
   .rbody { flex: 1; min-height: 0; overflow: auto; padding-top: 8px; display: flex; flex-direction: column; gap: 8px; }
   .filter { display: flex; align-items: center; gap: 6px; height: 27px; padding-block: 0; padding-inline: 8px 4px; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text-dim); flex-shrink: 0; }
   .filter:focus-within { border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong); }

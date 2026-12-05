@@ -38,7 +38,7 @@
   let { repoId }: Props = $props();
 
   let refs: RefsResp | null = $state(null);
-  let refsLoading = $state(false);
+  let refsLoading = $state(true);
   let selectedBase = $state('');
   let review: Review | null = $state(null);
   let history: Review[] = $state([]);
@@ -119,6 +119,8 @@
     alive = true;
     starting = false;
     cancelling = false;
+    refs = null;
+    selectedBase = '';
     void loadRefs(rid);
     void loadExisting(rid);
     repoCfg = null;
@@ -431,7 +433,7 @@
         <button type="button" class="btn small" onclick={closePinned}>Show local reviews</button>
       </header>
       {#if pinnedLoading && !pinned}
-        <div style="padding: 16px"><Skeleton rows={3} height={36} /></div>
+        <Skeleton rows={3} height={36} label="the linked review" />
       {:else if pinnedError}
         <LoadState what="the review" error={pinnedError} empty onretry={() => focusId && void loadPinned(focusId)} />
       {:else if pinned}
@@ -489,18 +491,14 @@
 
   <!-- Body -->
   {#if reviewLoading}
-    <div style="padding: 16px"><Skeleton rows={4} height={36} /></div>
+    <Skeleton rows={4} height={36} label="local reviews" />
   {:else if historyError && !review}
     <LoadState what="past local reviews" error={historyError} empty onretry={() => void loadExisting(repoId)} />
   {:else if !review}
     {#if pastRuns.length > 0}
       <p class="lrp-idle-note"><strong>No active review.</strong> Review your current changes, or inspect an earlier run below.</p>
     {:else}
-    <EmptyState
-      icon="zap"
-      title="No active review"
-      body="Select a base branch and click 'Review changes' to run AI agents on your current uncommitted work."
-    />
+      <EmptyState icon="zap" title="No active review" body="Use Review changes to run review agents on your uncommitted work." />
     {/if}
   {:else if review.status === 'running'}
     <div class="lrp-running-header">
@@ -686,7 +684,7 @@
     align-items: flex-start;
     gap: 12px;
     padding-bottom: 8px;
-    border-bottom: 1px solid var(--border);
+    border-block-end: 1px solid var(--separator);
   }
   .lrp-pinned-title { flex: 1; min-width: 0; }
   .lrp-pinned-title h3 { margin: 0; font-size: var(--fs-m); }
@@ -969,23 +967,16 @@
   @media (max-width: 1024px) {
     .lrp-select { min-width: 0; flex: 1 1 160px; max-width: 100%; }
     .lrp-handoff-bar { flex-wrap: wrap; }
-    /* Touch targets across the panel's action rows — incl. the Select all/None
-       findings-header buttons (a real tablet/landscape concern, not phone-only). */
-    .lrp-toolbar .btn,
-    .lrp-findings-header .btn,
-    .lrp-handoff-bar .btn { min-height: 36px; }
-    /* The "Past reviews" disclosure is a zero-padding text button — give it real
-       tap height without changing its desktop look. */
-    .lrp-history-toggle { padding: 6px 0; min-height: 36px; }
+    .lrp-toolbar > button,
+    .lrp-sel-btns > button,
+    .lrp-handoff-bar > button,
+    .lrp-history-toggle { min-block-size: var(--hit-min); }
+    .lrp-history-toggle { padding-block: 6px; }
   }
   @media (max-width: 640px) {
     .lrp-cfg-note { margin-inline-start: 0; flex-basis: 100%; }
-    .lrp-toolbar .btn,
-    .lrp-findings-header .btn,
-    .lrp-handoff-bar .btn { min-height: 38px; }
-    /* Stretch the primary handoff actions so they're easy to tap. */
     .lrp-handoff-bar { gap: 8px; }
-    .lrp-handoff-bar .btn.primary { flex: 1 1 auto; }
+    .lrp-handoff-bar > button { flex: 1 1 auto; }
     .lrp-loc { max-width: 100%; }
     .lrp-chk { width: 18px; height: 18px; }
   }

@@ -109,7 +109,7 @@ async function sameAfterReload(page: Page, set: string, what: string): Promise<v
 const closeBtn = (page: Page, i: number) => page.locator('.git-tablist').getByRole('button', { name: `Close ${repos[i].name}`, exact: true });
 
 test('at the "+N" limit: switch, close the active, close another, pick from "+N", rapid closes — the strip settles', async ({ page }) => {
-  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.setViewportSize({ width: 1600, height: 800 });
   await openTabs(page, 8);
   await expect(page.getByTestId('git-tabs-overflow')).toBeVisible();
   let set = await settles(page, 'load');
@@ -121,9 +121,12 @@ test('at the "+N" limit: switch, close the active, close another, pick from "+N"
   await closeBtn(page, 1).click();
   await expect(page.locator('.git-tab.active [data-repo-id]')).toHaveAttribute('data-repo-id', repos[2].id);
   set = await settles(page, 'close active');
-  // Close a tab that isn't active.
-  await closeBtn(page, 0).click();
-  await expect(closeBtn(page, 0)).toHaveCount(0);
+  // Close a visible inactive tab. Which one fits depends on the header width.
+  const { shown, active } = await strip(page);
+  const inactive = shown.find((id) => id !== active);
+  expect(inactive, 'there is an inactive tab in the strip').toBeDefined();
+  await closeBtn(page, repos.findIndex(({ id }) => id === inactive)).click();
+  expect((await strip(page)).open).not.toContain(inactive);
   set = await settles(page, 'close another');
   // Pick a hidden one from "+N": it becomes the active, shown tab.
   await page.getByTestId('git-tabs-overflow').click();

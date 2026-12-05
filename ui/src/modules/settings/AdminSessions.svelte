@@ -222,8 +222,8 @@
   </PageHeader>
   <PageBody width="readable">
   <SectionIntro>
-    <strong>Terminate</strong> kills a live session’s process and keeps its row and history; <strong>Delete</strong>
-    removes the session and its history for good.
+    Use <strong>Terminate</strong> to stop a live process and keep its session and history, or
+    <strong>Delete</strong> to remove the session and its history permanently.
   </SectionIntro>
 
   {#if sessions.length > 0 && exitedCount > 0 && liveCount > 0}

@@ -126,9 +126,7 @@ export function columnsFor(
     cols.push(ex(k, k.replace(/_/g, ' '), 'minmax(90px, 1fr)'));
   }
   cols.push(kind === 'events' ? { ...AGE, label: 'Last seen', width: '80px' } : AGE);
-  // The health status follows the name (and fits its longest word): with the
-  // drawer open or on a phone the columns past the first few are clipped, and
-  // the one that says what is wrong must not be among them.
+  // Keep health next to the name so both are visible before scrolling across.
   const at = cols.findIndex((c) => c.width === STATUS.width && c.status);
   if (at > 0) cols.splice(1, 0, { ...cols.splice(at, 1)[0], width: statusWidth(rows) });
   return cols;
@@ -144,4 +142,9 @@ export function statusWidth(rows: K8sRow[]): string {
 
 export function gridTemplate(cols: Column[]): string {
   return cols.map((c) => c.width).join(' ');
+}
+
+export function minimumGridWidth(cols: Column[], gap: number, padding: number): string {
+  const tracks = cols.map(({ width }) => width.startsWith('minmax(') ? width.slice(7, width.lastIndexOf(',')) : width);
+  return `calc(${tracks.join(' + ')} + ${gap * Math.max(cols.length - 1, 0) + padding * 2}px)`;
 }

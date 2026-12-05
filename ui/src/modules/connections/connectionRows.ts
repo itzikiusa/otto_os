@@ -14,7 +14,8 @@ export { KIND_LABEL };
 export type RowKind = Connection['kind'] | 'kafka';
 
 /** The filter menu's kind order. */
-export const KIND_ORDER: RowKind[] = ['mysql', 'postgres', 'clickhouse', 'mongodb', 'redis', 'ssh', 'kafka', 'custom'];
+export const DATABASE_KINDS: Connection['kind'][] = ['mysql', 'postgres', 'clickhouse', 'mongodb', 'redis'];
+export const KIND_ORDER: RowKind[] = [...DATABASE_KINDS, 'ssh', 'kafka', 'custom'];
 
 export interface ListItem {
   id: Id;
@@ -183,7 +184,7 @@ export function shortReason(msg: string): string | null {
 
 export interface ListFilter {
   q: string;
-  /** 'all' or one kind. */
+  /** 'all', a group (database or broker), or one kind. */
   kind: string;
   /** null = every section; '' = ungrouped only. */
   section: Id | null;
@@ -288,7 +289,9 @@ export function scoreMatch(
   sections: readonly ConnectionSection[],
   sectionIndex?: SectionIndex,
 ): number | null {
-  if (f.kind !== 'all' && item.kind !== f.kind) return null;
+  if (f.kind === 'database') {
+    if (item.kind === 'kafka' || !DATABASE_KINDS.includes(item.kind)) return null;
+  } else if (f.kind !== 'all' && item.kind !== (f.kind === 'broker' ? 'kafka' : f.kind)) return null;
   const idx = sectionIndex ?? (f.section !== null || f.q.trim().length > 0 ? buildSectionIndex(sections) : null);
   if (f.section !== null) {
     if (f.section === '' ? !!item.sectionId && idx!.known.has(item.sectionId) : !inSectionIndex(item.sectionId, f.section, idx!.parents)) return null;

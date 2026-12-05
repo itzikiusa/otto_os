@@ -140,7 +140,7 @@ test('api: write, conflict, rename rewrites links on disk, trash', async () => {
 // UI vertical
 // ---------------------------------------------------------------------------
 
-test('ui: tree, reading view, wikilink nav, backlinks, status bar', async ({ page }) => {
+test('ui: tree, reading view, wikilink nav, backlinks, reading stats', async ({ page }) => {
   await openPage(page, 'vault');
   await expectNoHorizontalOverflow(page);
 
@@ -156,13 +156,14 @@ test('ui: tree, reading view, wikilink nav, backlinks, status bar', async ({ pag
   await expect(read.locator('span.tag', { hasText: '#jwt' })).toBeVisible();
   await expect(read.locator('a.internal-link.unresolved')).toHaveCount(1);
 
-  // Status bar: backlinks/words/chars.
-  await expect(page.locator('.vault-statusbar')).toContainText('words');
-  await expect(page.locator('.vault-statusbar')).toContainText('backlinks');
+  // The note header shows the reading statistics.
+  await expect(page.locator('.note-view .read-stats')).toHaveAttribute('title', /\d+ words.*\d+ chars/);
 
   // Wikilink navigation → deploy runbook opens, backlinks list the linker.
   await read.locator('a.internal-link', { hasText: 'the deploy runbook' }).click();
-  await expect(page.locator('.crumbs')).toContainText('deploy');
+  await expect(page.getByRole('navigation', { name: 'Note path' })).toHaveAttribute('title', 'runbooks/deploy.md');
+  await page.getByRole('button', { name: 'More note actions' }).click();
+  await page.getByRole('menuitem', { name: /^Backlinks\b/ }).click();
   await expect(page.locator('.right .item .t', { hasText: 'Auth API' })).toBeVisible();
 });
 
@@ -180,7 +181,7 @@ test('ui: Note details is the Vault\'s Detail pane; hiding it is remembered', as
   const toggle = page.getByTestId('vault-details-toggle');
   const pane = page.getByTestId('vault-details');
   await expect(toggle).toHaveAttribute('aria-pressed', 'true');
-  await expect(pane.getByRole('heading', { name: 'Note details' })).toBeVisible();
+  await expect(pane.getByRole('tab', { name: 'Details', exact: true })).toHaveAttribute('aria-selected', 'true');
   await expect(pane.locator('.right')).toContainText('Backlinks');
   // The Detail pane is the page's own: the shell Side panel stays as it was.
   expect(await page.evaluate(() => [localStorage.getItem('otto_right_open'), localStorage.getItem('otto_right_tab')])).toEqual(['0', 'git']);
@@ -198,7 +199,7 @@ test('ui: Note details is the Vault\'s Detail pane; hiding it is remembered', as
   await expect(pane).toHaveCount(0);
   // The toggle brings them back (and remembers that); the pane's Close hides them.
   await toggle.click();
-  await expect(pane.getByRole('heading', { name: 'Note details' })).toBeVisible();
+  await expect(pane.getByRole('tab', { name: 'Details', exact: true })).toHaveAttribute('aria-selected', 'true');
   expect(await page.evaluate(() => localStorage.getItem('otto_vault_right_open'))).toBe('1');
   await pane.getByRole('button', { name: 'Close Note details' }).click();
   await expect(pane).toHaveCount(0);
@@ -212,7 +213,7 @@ test('ui: edit + autosave persists to disk', async ({ page }) => {
   await tree.getByText('deploy', { exact: true }).click();
 
   // Switch to edit mode and type at the end of the doc.
-  await page.locator('.mode-btn[title^="Edit"]').click();
+  await page.getByTestId('vault-view-mode').getByRole('button', { name: 'Edit', exact: true }).click();
   const editor = page.locator('.cm-content');
   await expect(editor).toBeVisible();
   await editor.click();
@@ -230,7 +231,7 @@ test('ui: search panel, tags panel, quick switcher', async ({ page }) => {
   // Search with FTS.
   const views = page.getByRole('tablist', { name: 'Vault views' });
   await views.getByRole('tab', { name: 'Search' }).click();
-  const query = page.getByRole('searchbox', { name: 'Search this vault' });
+  const query = page.getByRole('combobox', { name: 'Search this vault' });
   await query.fill('charging customer');
   await query.press('Enter');
   await expect(page.locator('.hit .t', { hasText: 'Orders API' })).toBeVisible();
@@ -315,9 +316,11 @@ test('ui: OKF panel validates and reports', async ({ page }) => {
   await tree.getByText('services', { exact: true }).click();
   await tree.getByText('auth-api', { exact: true }).click();
 
-  // OKF chip visible on an OKF vault; validate from the right panel.
-  await expect(page.locator('.okf-chip')).toBeVisible();
-  await page.locator('.right .hdr', { hasText: 'OKF' }).click();
+  // The vault switcher shows whether OKF is enabled. Validation is in Note details.
+  await page.getByTestId('page-header').getByTitle(/ — switch vault$/).click();
+  await expect(page.getByRole('menuitemcheckbox', { name: 'OKF mode (validation + templates)', exact: true })).toHaveAttribute('aria-checked', 'true');
+  await page.keyboard.press('Escape');
+  await page.getByTestId('vault-details').getByRole('button', { name: /^OKF\b/ }).click();
   await page.locator('.okf-actions').getByRole('button', { name: 'Validate', exact: true }).click();
   // The conformance tick is an icon now, not a ✓ glyph in the text.
   await expect(page.locator('.right .none.ok')).toContainText('OKF conformant (');

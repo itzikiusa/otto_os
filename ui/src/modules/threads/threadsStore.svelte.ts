@@ -76,8 +76,8 @@ class ThreadsStore {
   /** Project folders added from the sidebar's "Add project" before they have a thread. */
   extraProjects = $state<string[]>([]);
   scriptsByProject = $state<Record<string, ProjectScript[]>>({});
-  /** The sidebar's "Group by project" (filter menu): folders per project instead of one inbox. */
-  groupByProject = $state(false);
+  private savedProjectGrouping = $state(false);
+  get groupByProject(): boolean { return threadsChrome.projectGroupingOverride ?? this.savedProjectGrouping; }
   /** Persisted sidebar search, fold states, and Split divider ratio. */
   sidebarSearch = $state('');
   historyExpanded = $state(false);
@@ -150,7 +150,7 @@ class ThreadsStore {
       this.pinnedProjects = p.pinnedProjects.filter((x): x is string => typeof x === 'string');
     }
     if (typeof p.lastProject === 'string') this.lastProject = p.lastProject;
-    if (typeof p.groupByProject === 'boolean') this.groupByProject = p.groupByProject;
+    if (typeof p.groupByProject === 'boolean') this.savedProjectGrouping = p.groupByProject;
     if (p.scriptsByProject && typeof p.scriptsByProject === 'object') {
       this.scriptsByProject = p.scriptsByProject;
     }
@@ -203,7 +203,7 @@ class ThreadsStore {
         sidebarOpen: this.sidebarOpen, rightOpen: this.inspectorOpen, collapseNav: this.collapseNav,
         inspectorTab: this.inspectorTab, openFilesByWorkspace: this.openFilesByWorkspace,
         extraProjects: this.extraProjects, scriptsByProject: this.scriptsByProject, pinnedProjects: this.pinnedProjects,
-        lastProject: this.lastProject, groupByProject: this.groupByProject, sidebarSearch: this.sidebarSearch,
+        lastProject: this.lastProject, groupByProject: this.savedProjectGrouping, sidebarSearch: this.sidebarSearch,
         historyExpanded: this.historyExpanded, workingExpanded: this.workingExpanded,
         foldedFamilies: this.foldedFamilies, splitRatio: this.splitRatio,
       };
@@ -557,7 +557,6 @@ class ThreadsStore {
       : [...this.projectFilters, key];
   }
 
-  /** Whether a thread folder falls under the active project filter. */
   inProjectFilter(cwd: string | null | undefined): boolean {
     if (this.projectFilters.length === 0) return true;
     const c = worktreeProjects.root(cwd);
@@ -565,7 +564,8 @@ class ThreadsStore {
   }
 
   setGroupByProject(on: boolean): void {
-    this.groupByProject = on;
+    this.savedProjectGrouping = on;
+    threadsChrome.projectGroupingOverride = null;
     this.save();
   }
 

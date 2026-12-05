@@ -14,6 +14,7 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { toastError } from '../../lib/toastError';
+  import Badge from '../../lib/components/Badge.svelte';
   import Icon, { type IconName } from '../../lib/components/Icon.svelte';
   import ApprovalActions from '../../lib/components/ApprovalActions.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -229,8 +230,8 @@
         {@const run = data.now.run}
         <div class="now-row">
           <StatusBadge status={runStatus(run.status)} variant="text" />
-          <span class="chip">{modeLabel(run)}</span>
-          {#if run.read_only}<span class="chip pa-ichip"><Icon name="lock" size={12} /> Read-only</span>{/if}
+          <Badge label={modeLabel(run)} />
+          {#if run.read_only}<Badge><Icon name="lock" size={12} /> Read-only</Badge>{/if}
           <span class="meta">Started <RelTime iso={run.started_at} /></span>
           {#if data.now.session_status}<span class="meta">Session: {sessionLabel(data.now.session_status)}</span>{/if}
           {#if run.session_id}
@@ -254,7 +255,7 @@
                 <strong>{approvalWhat(a)}</strong>
                 <p class="detail" title="otto.{a.tool}">{agentName} is waiting for you to allow {toolName(a.tool)}.</p>
                 {#if a.detail}<p class="detail">{a.detail}</p>{/if}
-                {#if a.risk_label === 'sensitive'}<span class="chip pa-ichip pa-warn">Sensitive</span>{:else if a.risk_label === 'agent_rule'}<span class="chip">Agent rule</span>{/if}
+                {#if a.risk_label === 'sensitive'}<Badge tone="warn" label="Sensitive" />{:else if a.risk_label === 'agent_rule'}<Badge label="Agent rule" />{/if}
                 {#if full?.args_redacted_json && full.args_redacted_json !== '{}'}
                   <pre class="args" dir="ltr">{prettyArgs(full.args_redacted_json)}</pre>
                 {:else if detailsLoading && !full}
@@ -304,7 +305,7 @@
                 <Icon name="play" size={13} />
                 <span>{modeLabel(e.run)} run</span>
                 <StatusBadge status={runStatus(e.run.status)} variant="text" />
-                {#if e.run.read_only}<span class="chip pa-ichip"><Icon name="lock" size={12} /> Read-only</span>{/if}
+                {#if e.run.read_only}<Badge><Icon name="lock" size={12} /> Read-only</Badge>{/if}
                 <span class="detail grow" title={e.run.summary || e.run.error || undefined}>{e.run.summary || e.run.error || ''}</span>
                 <span class="meta"><RelTime iso={e.at} /></span>
               </li>
@@ -336,8 +337,6 @@
   .ev.ask > :global(svg) { color: var(--warning); }
   .ev .detail { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .meta { color: var(--text-dim); font-size: var(--fs-s); white-space: nowrap; }
-  .pa-ichip { display: inline-flex; align-items: center; gap: 4px; }
-  .pa-warn { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 35%, transparent); }
   .args { margin: 6px 0 0; font-family: var(--font-mono); font-size: var(--fs-s); background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-s); padding: 8px; max-height: 180px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
   .wait-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
   .wait-actions .link { margin-top: 0; }

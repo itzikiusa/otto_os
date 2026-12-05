@@ -99,12 +99,12 @@
     align-items: center;
     gap: 4px;
     padding: 6px 8px;
-    border-bottom: 1px solid var(--border);
+    border-block-end: 1px solid var(--separator);
     min-width: 0;
   }
   .strip.inbar {
     padding: 0;
-    border-bottom: none;
+    border-block-end: none;
     max-width: 100%;
   }
   .tabs-scroll {
@@ -132,9 +132,10 @@
     background: var(--surface);
   }
   .tab.active {
-    background: var(--surface);
-    border-color: var(--border);
-    color: var(--text);
+    background: var(--accent-soft);
+    border-color: var(--separator);
+    color: var(--accent-text);
+    font-weight: 600;
   }
   .tab-main {
     display: flex;

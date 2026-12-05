@@ -29,12 +29,14 @@ function classOf(s: Session): InboxClass {
 }
 
 function live(): { s: Session; cls: InboxClass; id: string; lastActive: string }[] {
-  const list = [...ws.sessions.filter((s) => !s.archived && isThreadSession(s)), ...runtimeThreads.rows()].filter((s) => threadOrigin(s) === 'main');
+  const list = [...ws.sessions.filter((s) => !s.archived && (isThreadSession(s) || s.meta?.source === 'thread_flow')), ...runtimeThreads.rows()].filter((s) => threadOrigin(s) === 'main');
   return list.map((s) => ({ s, cls: classOf(s), id: s.id, lastActive: s.last_active_at }));
 }
 
-export const threadSwitcherSource: PaletteThreadSource = {
-  label: 'Threads',
+// The palette unregisters by identity. A class instance stays unproxied in its state.
+class ThreadSwitcherSource implements PaletteThreadSource {
+  readonly label = 'Threads';
+
   rows() {
     return switcherOrder(live(), threadNav.order).map(({ s, cls }) => {
       const word =
@@ -46,18 +48,26 @@ export const threadSwitcherSource: PaletteThreadSource = {
         }) ?? rel(s.last_active_at);
       return { id: s.id, title: s.title, project: s.cwd ? projectName(s.cwd, '') : '', word, tone: wordTone(word) };
     });
-  },
-  open(id, beside) {
-    if (beside && threads.layoutMode !== 'single' && threads.paneIds.length > 1) threads.openBeside(id);
-    else threads.selectThread(id);
-  },
-  newThread(draft) {
+  }
+
+  open(id: string, beside: boolean): void {
+    void import('./threadReveal').then(({ revealThread }) => {
+      revealThread(id);
+      if (beside && threads.layoutMode !== 'single' && threads.paneIds.length > 1) threads.openBeside(id);
+      else threads.selectThread(id);
+    });
+  }
+
+  newThread(draft: string): void {
     threads.startNewThread({ workspaceId: ws.currentId, draft });
-  },
-  warm() {
+  }
+
+  warm(): void {
     for (const { s, cls } of live()) if (isRuntimeThread(s) && cls === 'needs') inboxLive.ensure(s.id);
-  },
-};
+  }
+}
+
+export const threadSwitcherSource = new ThreadSwitcherSource();
 
 /** Install the source; returns the uninstall. */
 export function installThreadSwitcher(): () => void {

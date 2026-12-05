@@ -11,8 +11,8 @@
   import { vault } from './vault.svelte';
   import { extractSearchMatchText, wrapExactPhraseQuery } from './vaultNavigation';
   import { escapeHtml } from '../../lib/html';
-  import Icon from '../../lib/components/Icon.svelte';
   import Badge from '../../lib/components/Badge.svelte';
+  import Icon from '../../lib/components/Icon.svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { lsGet, lsSet } from '../../lib/storage';
@@ -30,7 +30,7 @@
 
   interface Props {
     views: Snippet;
-    primary: { icon: IconName; label: string; onclick: () => void };
+    primary?: { icon: IconName; label: string; onclick: () => void };
     /** A hit was opened (a phone pushes it). */
     onpick: () => void;
   }
@@ -212,8 +212,7 @@
         {@const on = hasPredicate(vault.searchQuery, p.token)}
         <button
           type="button"
-          class="pred-chip"
-          class:on
+          class="chip"
           aria-pressed={on}
           title={p.title}
           data-testid="vault-pred-{p.id}"
@@ -223,27 +222,28 @@
       {#each PREFIX_OPERATORS as op (op.id)}
         <button
           type="button"
-          class="pred-chip op"
+          class="chip"
           title={op.title}
           onclick={() => onInsertPrefix(op.prefix)}
         >{op.label}</button>
       {/each}
       <button
         type="button"
-        class="pred-chip op"
+        class="chip"
         title="Wrap in quotes for exact phrase search"
         onclick={onInsertExactPhrase}
       >"Exact phrase"</button>
       {#if activeCount > 0}
         <button
           type="button"
-          class="pred-chip clear"
+          class="btn small ghost"
           title="Clear structured filters"
           onclick={onClearPredicates}
         >Clear</button>
       {/if}
     </div>
   {/snippet}
+  <div role="tabpanel" id="vault-left-panel-search" aria-labelledby="vault-left-tab-search">
   {#if vault.searching && vault.searchHits.length === 0}
     <div class="dim">Searching…</div>
   {:else if vault.searchError}
@@ -262,7 +262,7 @@
       </div>
       <div class="recent-list">
         {#each recentSearches as rq (rq)}
-          <button type="button" class="pred-chip" onclick={() => { vault.searchQuery = rq; runSearchNow(); }}>{rq}</button>
+          <button type="button" class="recent-action" onclick={() => { vault.searchQuery = rq; runSearchNow(); }}><Badge label={rq} title={rq} /></button>
         {/each}
       </div>
     </div>
@@ -312,6 +312,7 @@
     {/if}
     </div>
   {/if}
+  </div>
 </ListPane>
 
 <style>
@@ -337,33 +338,8 @@
     flex-wrap: wrap;
     gap: 4px;
   }
-  .pred-chip {
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    background: var(--surface-2);
-    color: var(--text-dim);
-    font-size: var(--fs-xs);
-    padding: 2px 8px;
-    cursor: pointer;
-    line-height: 1.4;
-  }
-  .pred-chip:hover {
-    color: var(--text);
-    border-color: var(--border-strong);
-  }
-  .pred-chip.on {
-    background: var(--accent-soft);
-    border-color: var(--accent);
-    color: var(--accent-text);
-    font-weight: 500;
-  }
-  .pred-chip.op {
-    font-family: var(--font-mono);
-  }
-  .pred-chip.clear {
-    background: transparent;
-    border-style: dashed;
-  }
+  .recent-action { min-inline-size: 0; padding: 0; border: 0; background: none; cursor: pointer; }
+  .recent-action:hover { filter: brightness(1.08); }
   .dim {
     color: var(--text-dim);
     font-size: var(--fs-s);

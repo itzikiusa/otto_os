@@ -1,0 +1,134 @@
+<script lang="ts">
+  import type { Session } from '../../lib/api/types';
+  import Icon from '../../lib/components/Icon.svelte';
+  import ProviderIcon from '../../lib/components/ProviderIcon.svelte';
+  import { viewport } from '../../lib/stores/viewport.svelte';
+  import { wordTone } from '../../lib/statusWords';
+  import { openFlowThread } from './flows/flowNav';
+  import { externalSessionKind, nativeTaskKind } from './threadDelegation';
+  import { delegatedSessions, openThreadNativeTask, threadNativeTasks } from './threadDelegation.svelte';
+  import { subagentWord } from './threadInbox';
+  import { threadClass, threadRowState } from './threadNav.svelte';
+  import ThreadParentChip from './runtime/ThreadParentChip.svelte';
+
+  let { session }: { session: Session } = $props();
+  let folded = $state(false);
+  const listId = $props.id();
+  const native = threadNativeTasks(() => session.id, () => true);
+  const kids = $derived(delegatedSessions.byParent.get(session.id) ?? []);
+  const count = $derived(native.tasks.length + kids.length);
+
+  function status(child: Session): string {
+    const state = threadRowState(child);
+    const cls = threadClass(child, false, state);
+    return subagentWord(cls === 'needs' ? 'needs-you' : state.key, { limited: state.label === 'Limited' });
+  }
+</script>
+
+{#snippet statusDot(word: string)}
+  <span class="tsd-dot {wordTone(word)}" class:working={word === 'Working'} aria-hidden="true"></span>
+{/snippet}
+
+<ThreadParentChip {session} />
+
+{#if count}
+  <section class="tsd-strip" aria-label="Delegated work" data-testid="thread-subagents-strip">
+    <button type="button" class="tsd-control" aria-expanded={!folded} aria-controls={listId}
+      onclick={() => { folded = !folded; }}>
+      <Icon name={folded ? 'chevronRight' : 'chevronDown'} size={12} />
+      Delegated work <span class="tsd-count">{count}</span>
+    </button>
+    <ul id={listId} class="tsd-list" hidden={folded}>
+      {#each native.tasks as task (task.id)}
+        <li class="tsd-row">
+          <button type="button" class="tsd-open" title={task.label} data-testid={`thread-strip-native-${task.id}`}
+            onclick={() => openThreadNativeTask(session.id, task.itemId ?? task.id, task.label)}>
+            {@render statusDot(task.word)}
+            <span class="tsd-label">
+              <span class="tsd-title ellipsis" dir="auto">{task.label}</span>
+              <span class="tsd-kind ellipsis">{nativeTaskKind.label}</span>
+            </span>
+            <span class="tsd-status {wordTone(task.word)}">{task.word}</span>
+          </button>
+        </li>
+      {/each}
+      {#each kids as child (child.id)}
+        {@const kind = externalSessionKind(child.provider, session.provider)}
+        {@const word = status(child)}
+        <li class="tsd-row">
+          <button type="button" class="tsd-open" title={`${child.title} · ${kind.title}`} data-testid={`thread-strip-external-${child.id}`}
+            onclick={() => void openFlowThread(child.id)}>
+            {@render statusDot(word)}
+            <ProviderIcon provider={child.provider} size={12} />
+            <span class="tsd-label">
+              <span class="tsd-title ellipsis" dir="auto">{child.title}</span>
+              <span class="tsd-kind ellipsis">{kind.label}</span>
+            </span>
+            <span class="tsd-status {wordTone(word)}">{word}</span>
+          </button>
+          {#if !viewport.isPhone}
+            <button type="button" class="icon-btn tsd-split" title="Open beside" aria-label={`Open ${child.title} beside`}
+              onclick={() => void openFlowThread(child.id, { split: true })}>
+              <Icon name="split" size={13} />
+            </button>
+          {/if}
+        </li>
+      {/each}
+    </ul>
+  </section>
+{/if}
+
+<style>
+  .tsd-strip {
+    flex: none;
+    min-inline-size: 0;
+    padding-inline: var(--sp-4);
+    border-bottom: 1px solid var(--separator);
+    background: color-mix(in srgb, var(--surface) 45%, transparent);
+  }
+  .tsd-control, .tsd-open {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    border: 0;
+    border-radius: var(--radius-s);
+    background: transparent;
+    padding: 0 var(--sp-2);
+    font: inherit;
+    font-size: var(--fs-s);
+    text-align: start;
+    cursor: pointer;
+  }
+  .tsd-control { min-block-size: 32px; color: var(--text); font-weight: 600; }
+  .tsd-control:hover, .tsd-open:hover { background: var(--hover); color: var(--text); }
+  .tsd-count { color: var(--text-dim); font-variant-numeric: tabular-nums; }
+  .tsd-list {
+    max-block-size: min(calc(128px + var(--sp-2)), 22dvh);
+    margin: 0;
+    padding: 0 0 var(--sp-2);
+    list-style: none;
+    overflow: auto;
+    overscroll-behavior: contain;
+  }
+  .tsd-row { display: flex; align-items: center; gap: var(--sp-1); }
+  .tsd-row + .tsd-row { box-shadow: inset 0 1px var(--separator); }
+  .tsd-open { flex: 1; min-block-size: 32px; color: var(--text); }
+  .tsd-open :global(svg) { flex: none; }
+  .tsd-label { flex: 1; display: flex; align-items: center; gap: var(--sp-3); min-inline-size: 0; }
+  .tsd-title { font-size: var(--fs-m); font-weight: 600; }
+  .tsd-kind { max-inline-size: 45%; flex-shrink: 0; font-size: var(--fs-xs); }
+  .tsd-kind, .tsd-status { color: var(--text-dim); }
+  .tsd-status { flex: none; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .tsd-dot { flex: none; inline-size: var(--sp-3); block-size: var(--sp-3); border-radius: 50%; background: currentColor; color: var(--text-dim); }
+  .tsd-dot.working { background: var(--status-working); }
+  .tsd-strip .warning { color: var(--warning); }
+  .tsd-strip .danger { color: var(--danger); }
+  .tsd-strip .success { color: var(--success); }
+  .tsd-split { flex: none; }
+  .tsd-list:has(.tsd-split) .tsd-row:not(:has(.tsd-split)) { padding-inline-end: calc(var(--chrome-control-h) + var(--sp-1)); }
+  @media (pointer: coarse) {
+    .tsd-control, .tsd-open { min-block-size: var(--hit-min); }
+  }
+</style>

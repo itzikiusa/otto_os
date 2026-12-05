@@ -11,12 +11,14 @@
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { onDestroy } from 'svelte';
-  import PageHeader from '../../lib/components/PageHeader.svelte';
+  import PageHeader, { type PageHeaderHost } from '../../lib/components/PageHeader.svelte';
+  import CustomizeViewButton, { type ViewCustomization } from '../../lib/components/CustomizeViewButton.svelte';
+  import { pagePrefs } from '../../lib/stores/pagePrefs.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent, type LazyComponent } from '../../lib/lazy-component.svelte';
-  import { setContext, type Component, type Snippet } from 'svelte';
+  import { setContext, untrack, type Component, type Snippet } from 'svelte';
   import {
     SETTINGS_GROUPS,
     availableSections,
@@ -34,7 +36,7 @@
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import PhoneBack from '../../lib/components/side/PhoneBack.svelte';
-  import { HEADER_HOST, pageNav, type HeaderHost } from '../../lib/components/side/pageNav.svelte';
+  import { HEADER_HOST, pageNav } from '../../lib/components/side/pageNav.svelte';
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { daemonStatus } from './daemonStatus.svelte';
   import { settingsUi } from './settingsUiState.svelte';
@@ -74,11 +76,12 @@
   // "Settings / <section>", with the nav's ⋯ rows in its ⋯; the nav starts
   // with its filter. A phone keeps the two levels (and a sheet its own head).
   let hostedBar = $state.raw<Snippet | null>(null);
-  setContext<HeaderHost>(HEADER_HOST, {
+  setContext<PageHeaderHost>(HEADER_HOST, {
     get active() {
       return !viewport.navDrawer && !sheet;
     },
     crumbs: [{ label: 'Settings', onclick: () => router.go('settings') }],
+    customize,
     more: () => [
       ...(pageNav.show ? [] : [{ label: 'Hide Settings', icon: 'sidebar' as const, hint: '⌘B', action: () => pageNav.toggle?.() }]),
       ...paneMenu(),
@@ -143,10 +146,24 @@
     sessions: lazyComponent(() => import('./AdminSessions.svelte')),
   };
 
+  const sections = $derived(availableSections(auth));
+  const customization = $derived({
+    pageId: 'settings',
+    views: sections.map(({ id, label }) => ({ id, label })),
+    fallbackView: 'appearance',
+  } satisfies ViewCustomization);
   const routedId = $derived(sheet ? settingsUi.sheetPage : (router.parts[1] ?? ''));
-  const pageId = $derived(routedId || 'appearance');
+  const openingView = $derived.by(() => {
+    if (sheet || (routedId && !router.remembered)) return '';
+    const { pageId, views } = customization;
+    // Changing a preference in the open header applies on the next visit.
+    return untrack(() => pagePrefs.defaultView(pageId, '', views));
+  });
+  const pageId = $derived(openingView || routedId || customization.fallbackView);
+  const wideSection = $derived(['access-groups', 'users', 'sessions', 'logs'].includes(pageId));
   $effect(() => {
-    phoneOpen = !!routedId;
+    phoneOpen = !!(routedId || openingView);
+    if (openingView && routedId && openingView !== routedId) untrack(() => router.replace(`settings/${openingView}`));
   });
   const section = $derived(findSection(pageId));
   // A routed section is openable, known-but-forbidden (a stale link or a role
@@ -154,7 +171,6 @@
   // silently rendering Appearance with nothing selected in the nav.
   const View = $derived(section && canOpenSection(section, auth) ? VIEWS[section.id] : null);
 
-  const sections = $derived(availableSections(auth));
   // Grouped like the main sidebar (a macOS source list); sections the role
   // can't open are simply absent.
   const groups = $derived(
@@ -290,6 +306,10 @@
   }
 </script>
 
+{#snippet customize()}
+  <CustomizeViewButton {...customization} />
+{/snippet}
+
 {#snippet navRow(s: SettingsSection, detail?: string)}
   {@const match = settingsUi.query.trim() ? matchedSetting(s, settingsUi.query) : null}
   {@const current = pageId === s.id}
@@ -342,7 +362,10 @@
          Side panel (the section's own PageHeader is hidden with it). -->
     <PageHeader title="Settings" />
   {/if}
-  {#if hostedBar && !viewport.navDrawer && !sheet}{@render hostedBar()}{/if}
+  {#if !viewport.navDrawer && !sheet}
+    {#if hostedBar}{@render hostedBar()}
+    {:else}<div class="settings-head-placeholder chrome-material" aria-hidden="true"></div>{/if}
+  {/if}
   <ListDetail module="settings" name="Settings" open={phoneOpen} onback={() => (phoneOpen = false)} defaultWidth={240}>
     {#snippet list()}
       <div class="settings-nav">
@@ -387,7 +410,7 @@
       </div>
     {/snippet}
 
-    <div class="settings-body">
+    <div class="settings-body" class:wide={wideSection}>
       {#if sheet && viewport.navDrawer}
         <!-- A sheet has no page header of its own: the one Back sits on top. -->
         <div class="settings-back"><PhoneBack label="Settings" onclick={() => (phoneOpen = false)} /></div>
@@ -433,12 +456,36 @@
     flex-direction: column;
     height: 100%;
     min-height: 0;
+    font-variant-numeric: tabular-nums;
   }
   .settings-nav {
     flex: 1;
     display: flex;
     flex-direction: column;
     min-height: 0;
+  }
+  .settings-nav :global(.side-section-head) { text-align: start; }
+  .settings-nav-heading {
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+  .settings-nav .side-row {
+    border-radius: 0;
+    border-block-end: 1px solid var(--separator);
+  }
+  .settings-nav .side-row.selected {
+    background: var(--accent-soft);
+    box-shadow: none;
+  }
+  .settings-nav-item[aria-current] .settings-nav-label,
+  .settings-nav-item[aria-current] > :global(svg) { color: var(--accent-text); }
+  .settings-head-placeholder {
+    flex: none;
+    block-size: var(--chrome-row-h);
+    border-block-end: 1px solid var(--separator);
   }
   /* Filter field: a quiet search box pinned above the (scrolling) list. */
   .settings-nav-detail,
@@ -475,6 +522,10 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
+  }
+  .settings-body :global(.ph-title) { font-size: var(--fs-xl); font-weight: 600; }
+  .settings-body:not(.wide) :global(.page-body-inner.readable) {
+    max-inline-size: var(--settings-col);
   }
 
   /* app.css gives .section-title an 18px top margin; a page that opens on

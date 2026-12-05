@@ -96,7 +96,7 @@ class VaultStore {
   // Open note.
   note = $state.raw<VaultNote | null>(null);
   notePath = $state<string | null>(null);
-  noteOpenError = $state<{ path: string; message: string; opts: { edit?: boolean; newTab?: boolean } } | null>(null);
+  noteOpenError = $state<{ path: string; message: string; opts: { edit?: boolean; newTab?: boolean; reveal?: boolean } } | null>(null);
   editing = $state(false);
   viewMode = $state<VaultNoteViewMode>('read');
   lastEditMode: 'edit' | 'split' = 'edit';
@@ -251,6 +251,7 @@ class VaultStore {
   okfBusy = $state(false);
 
   private noteLoadSeq = 0;
+  get noteNavigationVersion(): number { return this.noteLoadSeq; }
   private searchSeq = 0;
   private savePromise: Promise<boolean> | null = null;
 
@@ -635,13 +636,11 @@ class VaultStore {
     this.revealRequest = { path, seq: ++this.revealSeq };
   }
 
-  // -- note open / edit / save -----------------------------------------------------
-
-  async open(path: string, opts: { edit?: boolean; newTab?: boolean; matchText?: string; fromHistory?: boolean } = {}): Promise<void> {
+  async open(path: string, opts: { edit?: boolean; newTab?: boolean; matchText?: string; fromHistory?: boolean; reveal?: boolean } = {}): Promise<void> {
     await this.openChecked(path, opts);
   }
 
-  private async openChecked(path: string, opts: { edit?: boolean; newTab?: boolean; matchText?: string; fromHistory?: boolean } = {}): Promise<boolean> {
+  private async openChecked(path: string, opts: { edit?: boolean; newTab?: boolean; matchText?: string; fromHistory?: boolean; reveal?: boolean } = {}): Promise<boolean> {
     if (!this.current) return false;
     const prevPath = this.notePath;
     if (!(await this.openNoteInPlace(path, opts))) return false;
@@ -723,7 +722,7 @@ class VaultStore {
   }
 
   /** Commit navigation only after a successful save and read. */
-  private async openNoteInPlace(path: string, opts: { edit?: boolean; newTab?: boolean } = {}): Promise<boolean> {
+  private async openNoteInPlace(path: string, opts: { edit?: boolean; newTab?: boolean; reveal?: boolean } = {}): Promise<boolean> {
     if (!this.current) return false;
     const id = this.current.id, wsId = this.wsId, seq = ++this.noteLoadSeq;
     const current = () => this.current?.id === id && this.wsId === wsId && this.noteLoadSeq === seq;
@@ -765,7 +764,7 @@ class VaultStore {
         }
       } catch { /* invalid recovery entry does not prevent reading */ }
       this.centerMode = 'note';
-      this.openIntentSeq += 1;
+      if (opts.reveal !== false) this.openIntentSeq += 1;
       if (opts.edit !== undefined) this.setView(opts.edit);
       if (this.dirty) this.setView(true);
       void this.reloadBacklinks();

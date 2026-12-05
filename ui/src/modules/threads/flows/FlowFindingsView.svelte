@@ -5,12 +5,11 @@
   // evidence and verdict, its file, and the reviewer's / fixer's thread.
   import type { FlowRunSnapshot, ThreadFlowFinding } from '../../../lib/api/types';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
-  import Icon from '../../../lib/components/Icon.svelte';
   import { activatePathLink } from '../../../lib/pathLinks/open';
   import FlowAgentCard from './FlowAgentCard.svelte';
   import FlowBadge from './FlowBadge.svelte';
+  import FlowThreadLink from './FlowThreadLink.svelte';
   import { FINDING_STATUS, SEVERITY, findingMeta, severityMeta } from './flowModel';
-  import { openFlowThread } from './flowNav';
 
   let { snap }: { snap: FlowRunSnapshot } = $props();
   const REVIEW_ROLES = new Set(['task_reviewer', 'lens_reviewer', 'skeptic', 'fixer', 'plan_reviewer']);
@@ -83,8 +82,8 @@
             {#if f.verifier_note}<p dir="auto"><strong>Verifier</strong> {f.verifier_note}</p>{/if}
             {#if f.reviewer_session_id || f.fixer_session_id}
               <p class="ffv-meta">
-                {#if f.reviewer_session_id}{@const sid = f.reviewer_session_id}<button type="button" class="ffv-link" onclick={() => void openFlowThread(sid)}><Icon name="external" size={12} />Reviewer’s thread</button>{/if}
-                {#if f.fixer_session_id}{@const sid = f.fixer_session_id}<button type="button" class="ffv-link" onclick={() => void openFlowThread(sid)}><Icon name="external" size={12} />Fixer’s thread</button>{/if}
+                {#if f.reviewer_session_id}<FlowThreadLink sessionId={f.reviewer_session_id} label="Reviewer’s thread" />{/if}
+                {#if f.fixer_session_id}<FlowThreadLink sessionId={f.fixer_session_id} label="Fixer’s thread" />{/if}
               </p>
             {/if}
           </div>
@@ -113,8 +112,7 @@
     font-size: var(--fs-xs);
     color: var(--text-dim);
   }
-  .ffv-path,
-  .ffv-link {
+  .ffv-path {
     display: inline-flex;
     align-items: center;
     gap: 4px;
@@ -128,14 +126,12 @@
     overflow-wrap: anywhere;
     cursor: pointer;
   }
-  .ffv-path:hover,
-  .ffv-link:hover {
+  .ffv-path:hover {
     text-decoration: underline;
   }
   @media (pointer: coarse) {
-    .ffv-path,
-    .ffv-link {
-      min-block-size: 44px;
+    .ffv-path {
+      min-block-size: var(--hit-min);
     }
   }
   .ffv-filters {

@@ -184,7 +184,7 @@
     gap: 10px;
     flex-shrink: 0;
     inline-size: calc(100% - 16px);
-    block-size: 44px;
+    block-size: 46px;
     margin-block: 0 6px;
     margin-inline: 8px;
     padding-inline: 6px 8px;

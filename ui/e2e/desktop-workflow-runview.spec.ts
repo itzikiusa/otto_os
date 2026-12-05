@@ -147,11 +147,10 @@ test('run page: un-clipped step rows, the pane\'s maximize, and a step\'s full o
   await pane.getByTestId('wf-step-tab-output').click();
   await expect(pane.getByText('deposit_bonus')).toBeVisible({ timeout: 10_000 });
 
-  // R6: maximize folds the run column behind "Run"; it comes back.
+  // R6: maximize hides the run column; the header brings it back.
   await pane.getByRole('button', { name: 'Maximize conversation' }).click();
-  await expect(stepRow(page, 'set')).toHaveCount(0);
-  await expect(pane.getByRole('button', { name: 'Show the run' })).toBeVisible();
-  await page.getByRole('button', { name: 'Run', exact: true }).click();
+  await expect(stepRow(page, 'set')).toBeHidden();
+  await page.getByTestId('page-header').getByRole('button', { name: 'Show Run', exact: true }).click();
   await expect(stepRow(page, 'set')).toBeVisible();
   await expect(pane.getByRole('button', { name: 'Maximize conversation' })).toBeVisible();
 });
@@ -205,7 +204,7 @@ test('stop a running run from its page (R7)', async ({ page }) => {
     .toBe('canceled');
   await expect(page.locator(`[data-testid="wf-run-page"][data-run-id="${runId}"]`)).toHaveAttribute('data-state', 'canceled', { timeout: 10_000 });
   // The Running fold lets go of it.
-  await page.getByRole('button', { name: 'Back to runs' }).click();
+  await page.getByTestId('page-header').getByRole('button', { name: 'Workflows', exact: true }).click();
   await expect(running.locator(`[data-testid="wf-run-row"][data-run-id="${runId}"]`)).toHaveCount(0, { timeout: 10_000 });
 });
 

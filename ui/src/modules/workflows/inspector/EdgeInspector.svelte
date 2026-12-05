@@ -85,7 +85,7 @@
     <p class="ei-hint">Evaluated against the source step’s output (for example <code>result == true</code>).</p>
     <div class="ei-chips" role="group" aria-label="Quick output fields">
       {#each fieldChips as chip (chip)}
-        <button type="button" class="ei-chip" class:on={normalized === chip} aria-pressed={normalized === chip} onclick={() => setCondition(chip)}>{chip}</button>
+        <button type="button" class="chip" aria-pressed={normalized === chip} onclick={() => setCondition(chip)}><span class="mono">{chip}</span></button>
       {/each}
     </div>
   </div>
@@ -177,25 +177,6 @@
     display: flex;
     flex-wrap: wrap;
     gap: var(--sp-1);
-  }
-  .ei-chip {
-    padding: 2px 8px;
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    background: var(--surface-2);
-    color: var(--text-dim);
-    font-family: var(--font-mono);
-    font-size: var(--fs-xs);
-    cursor: pointer;
-  }
-  .ei-chip:hover {
-    color: var(--text);
-    border-color: var(--border-strong);
-  }
-  .ei-chip.on {
-    border-color: var(--accent-line);
-    background: var(--accent-soft);
-    color: var(--accent-text);
   }
   .ei-foot {
     padding-block-start: var(--sp-3);

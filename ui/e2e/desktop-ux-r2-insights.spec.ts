@@ -97,7 +97,7 @@ test('Usage ignores stale initial summary errors after changing window and scope
     if (url.pathname.endsWith('/status')) return r.fulfill({ json: { available: true, enabled: true, retention_days: 180, metrics_interval_secs: 60, usage_rows: 2, metric_rows: 0, disk_bytes: 0 } });
     if (url.pathname.endsWith('/summary')) {
       if (initial) { initial = false; await new Promise<void>(resolve => { release = resolve; }); return r.fulfill({ status: 503, json: { code: 'upstream', message: 'Stale thirty-day failure' } }); }
-      return r.fulfill({ json: { days: 7, total_events: 2, total_input_tokens: 100, total_output_tokens: 100, total_cache_read_tokens: 0, total_cache_write_tokens: 0, total_tokens: 200, total_cost_usd: 7, providers: [{ provider: url.searchParams.get('otto_only') === 'false' ? 'codex' : 'claude', ...tokens }], daily: [], sessions: [], by_kind: [] } });
+      return r.fulfill({ json: { days: 7, total_events: 2, total_input_tokens: 100, total_output_tokens: 100, total_cache_read_tokens: 0, total_cache_write_tokens: 0, total_tokens: 200, total_cost_usd: 7, session_count: 1, providers: [{ provider: url.searchParams.get('otto_only') === 'false' ? 'codex' : 'claude', ...tokens }], daily: [], sessions: [], by_kind: [] } });
     }
     if (url.pathname.endsWith('/budgets')) return r.fulfill({ json: { config: { enforce: false, block_on_exceed: false, window_days: 30, providers: [], workspaces: [] }, window_days: 30, rows: [] } });
     return r.fulfill({ json: [] });
@@ -105,7 +105,8 @@ test('Usage ignores stale initial summary errors after changing window and scope
   await page.goto('/#/usage');
   await expect.poll(() => !!release).toBe(true);
   await page.getByRole('group', { name: 'Time window' }).getByRole('button', { name: '7d', exact: true }).click();
-  await page.getByRole('group', { name: 'Sessions to count' }).getByRole('button', { name: 'All', exact: true }).click();
+  await page.getByTestId('page-header').getByRole('button', { name: 'More actions', exact: true }).click();
+  await page.getByRole('menuitemcheckbox', { name: 'Otto sessions only', exact: true }).click();
   release();
   await expect(page.getByText('Stale thirty-day failure', { exact: false })).toHaveCount(0);
   await expect(page.getByTestId('usage-where').getByText('Codex', { exact: true })).toBeVisible();

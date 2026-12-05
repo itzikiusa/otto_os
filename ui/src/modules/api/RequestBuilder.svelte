@@ -23,6 +23,7 @@
   import { loadErrorText } from '../../lib/loadError';
   import { runOAuthTokenFlow } from './oauthFlow';
   import Tabs from '../../lib/components/Tabs.svelte';
+  import Switch from '../../lib/components/Switch.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { focusAfterRowRemoval, rowListOf } from '../../lib/rowFocus';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -757,23 +758,17 @@
     cookiesOpen = true;
     void apiClient.loadCookies();
   }
-  /** Settings → "Allow private addresses". Turning it ON relaxes the SSRF guard
-   *  (metadata + the daemon stay blocked) for everyone, so it asks first — the same confirm as the
-   *  response pane's "Allow private addresses" button. A failed save puts the
-   *  box back and says why (not always "admins only"). */
-  async function setAllowLocal(input: HTMLInputElement): Promise<void> {
-    const on = input.checked;
+  /** Turning this on relaxes the guard for the whole workspace, so ask first. */
+  async function setAllowLocal(on: boolean): Promise<void> {
+    const workspaceId = ws.currentId;
     if (on && !(await confirmer.ask(
       'API requests in this workspace will be able to reach localhost and private-network addresses (10.x, 192.168.x, …). Cloud-metadata addresses (169.254.x) and Otto’s own port (7700) stay blocked. Use this for local development servers. Everyone in the workspace is affected; you can block them again here.',
       { title: 'Allow private addresses?', confirmLabel: 'Allow private addresses', danger: false },
-    ))) {
-      input.checked = false;
-      return;
-    }
+    ))) return;
+    if (ws.currentId !== workspaceId) return;
     try {
       await apiClient.setAllowLocal(on);
     } catch (e) {
-      input.checked = !on;
       toasts.error('Couldn’t change the setting', loadErrorText(e) || 'Only a workspace admin can change it.');
     }
   }
@@ -884,7 +879,7 @@
         </span>
       {/if}
       <span class="grow"></span>
-      <button class="btn small" onclick={() => void save()} title={canEdit ? 'Save request (⌘S)' : 'Viewers can’t save requests'} disabled={!canEdit}>Save</button>
+      <button class="btn small ghost" onclick={() => void save()} title={canEdit ? 'Save request (⌘S)' : 'Viewers can’t save requests'} disabled={!canEdit}>Save</button>
       <button class="icon-btn" onclick={moreMenu} aria-label="More request actions" title="More request actions"><Icon name="more" size={14} /></button>
   </div>
 
@@ -910,7 +905,6 @@
     </div>
   {/if}
 
-  <!-- type + method + URL + Send -->
   <div class="urlbar">
     {#if draft.kind !== 'http'}<select class="kind" value={draft.kind} aria-label="Request type" title={REQUEST_KINDS.find((k) => k.id === draft.kind)?.title}
       onchange={(e) => setKind((e.currentTarget as HTMLSelectElement).value as ApiRequestKind)}>
@@ -1279,16 +1273,8 @@
             <span class="set-unit">milliseconds · empty = 60 seconds</span>
           </span>
         </label>
-        <label class="set-row toggle">
-          <input type="checkbox" checked={settings.follow_redirects} onchange={(e) => setSetting('follow_redirects', (e.currentTarget as HTMLInputElement).checked)} />
-          <span class="set-label">Follow redirects</span>
-          <span class="set-unit">Up to 10; each hop is checked like the original URL.</span>
-        </label>
-        <label class="set-row toggle">
-          <input type="checkbox" checked={settings.verify_ssl} onchange={(e) => setSetting('verify_ssl', (e.currentTarget as HTMLInputElement).checked)} />
-          <span class="set-label">Verify TLS certificates</span>
-          <span class="set-unit">{settings.verify_ssl ? 'Turn off only for self-signed development servers.' : 'This request trusts any TLS certificate. Turn verification back on when you finish testing.'}</span>
-        </label>
+        {@render settingSwitch('Follow redirects', 'Up to 10; each hop is checked like the original URL.', settings.follow_redirects, (on) => setSetting('follow_redirects', on))}
+        {@render settingSwitch('Verify TLS certificates', settings.verify_ssl ? 'Turn off only for self-signed development servers.' : 'This request trusts any TLS certificate. Turn verification back on when you finish testing.', settings.verify_ssl, (on) => setSetting('verify_ssl', on))}
         {#if draft.kind === 'http'}
           <label class="set-row">
             <span class="set-label">Send through</span>
@@ -1306,16 +1292,19 @@
         {/if}
         <div class="ws-setting">
           <div class="section-title">Workspace</div>
-          <label class="set-row toggle">
-            <input type="checkbox" checked={apiClient.allowLocal} onchange={(e) => void setAllowLocal(e.currentTarget)} />
-            <span class="set-label">Allow private addresses</span>
-            <span class="set-unit">Lets API requests reach localhost and private networks (10.x, 192.168.x…). Cloud-metadata addresses (169.254.x) and Otto’s own port (7700) stay blocked. Off by default; admins only; applies to everyone in this workspace.</span>
-          </label>
+          {@render settingSwitch('Allow private addresses', 'Lets API requests reach localhost and private networks (10.x, 192.168.x…). Cloud-metadata addresses (169.254.x) and Otto’s own port (7700) stay blocked. Off by default; admins only; applies to everyone in this workspace.', apiClient.allowLocal, setAllowLocal)}
         </div>
       </div>
     {/if}
   </div>
 </div>
+
+{#snippet settingSwitch(label: string, hint: string, checked: boolean, onchange: (on: boolean) => void)}
+  <div class="set-toggle">
+    <div class="set-toggle-text"><span>{label}</span><span class="set-unit">{hint}</span></div>
+    <Switch {label} {checked} {onchange} title={hint} />
+  </div>
+{/snippet}
 
 {#snippet kvEditor(which: 'headers' | 'query', rows: ApiKeyVal[])}
   <div class="kv-list">
@@ -1429,8 +1418,8 @@
 <style>
   .builder { display: flex; flex-direction: column; min-height: 0; gap: 10px; container-type: inline-size; }
   .name-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
-  .name-input { flex: 0 1 auto; min-width: 80px; max-width: 60%; height: 26px; padding: 0 6px; margin-inline-start: -6px; border: 1px solid transparent; border-radius: var(--radius-s); background: transparent; color: var(--text); font-size: var(--fs-l); font-weight: 600; }
-  .compact .name-input { font-size: var(--fs-m); width: auto; flex: 1; }
+  .name-input { flex: 0 1 auto; min-width: 80px; max-width: 60%; height: 32px; padding: 0 6px; margin-inline-start: -6px; border: 1px solid transparent; border-radius: var(--radius-s); background: transparent; color: var(--text); font-size: var(--fs-xl); font-weight: 600; }
+  .compact .name-input { width: auto; flex: 1; }
   .name-input:hover { border-color: var(--border); }
   .name-input:focus { outline: none; border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong); background: var(--surface-2); }
   .name-input::placeholder { color: var(--text-dim); }
@@ -1443,7 +1432,7 @@
   .urlbar { display: flex; gap: 6px; align-items: stretch; }
   .kind, .method { height: 32px; border-radius: var(--radius-s); border: 1px solid var(--border); background: var(--surface-2); color: var(--text); font-size: var(--fs-s); font-weight: 600; padding: 0 6px; cursor: pointer; flex-shrink: 0; }
   .kind { font-weight: 500; }
-  .method { font-family: var(--font-mono); }
+  .method { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
   .url-wrap { position: relative; flex: 1; min-width: 0; }
   .url-layer { height: 32px; line-height: 30px; padding: 0 10px; font-family: var(--font-mono); font-size: var(--fs-s); letter-spacing: 0; white-space: pre; overflow: hidden; border: 1px solid transparent; border-radius: var(--radius-s); box-sizing: border-box; }
   .url-input { width: 100%; border-color: var(--border); background: transparent; color: var(--text); position: relative; z-index: 1; }
@@ -1456,14 +1445,14 @@
   .stop { height: 32px; flex-shrink: 0; }
   .tip, .tab-help { margin: 0; font-size: var(--fs-s); line-height: 1.45; color: var(--text-dim); }
   .tab-help.inline { display: inline; }
-  .full-url { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); }
+  .full-url { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 6px 0; border-block-end: 1px solid var(--separator); }
   .full-url-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
   .full-url-label { font-size: var(--fs-xs); font-weight: 600; color: var(--text-dim); }
   .full-url-text { display: block; max-height: 120px; overflow-y: auto; font-size: var(--fs-s); line-height: 1.45; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
   .full-url-var { color: var(--accent-text); }
   code { font-family: var(--font-mono); font-size: var(--fs-s); color: var(--text); }
   .dim-text { font-size: var(--fs-s); color: var(--text-dim); }
-  .grpc-panel { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); }
+  .grpc-panel { display: flex; flex-direction: column; gap: 8px; padding-block: 8px; border-block-end: 1px solid var(--separator); }
   .grpc-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .grpc-method { flex: 1; min-width: 160px; }
   .file-btn { cursor: pointer; min-width: 0; }
@@ -1512,8 +1501,8 @@
   .script-editor { height: 140px; border: 1px solid var(--border); border-radius: var(--radius-s); overflow: hidden; }
   .settings-pane { display: flex; flex-direction: column; gap: 12px; padding: 2px; }
   .set-row { display: flex; align-items: center; gap: 10px; font-size: var(--fs-m); color: var(--text); flex-wrap: wrap; }
-  .set-row.toggle { cursor: pointer; }
-  .set-row.toggle input { accent-color: var(--accent); flex-shrink: 0; margin: 0; }
+  .set-toggle { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .set-toggle-text { display: flex; flex-direction: column; gap: 2px; min-inline-size: 0; }
   .set-label { min-width: 150px; }
   .set-control { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .set-num { width: 110px; }
@@ -1527,9 +1516,6 @@
   .cookie-table th { text-align: start; color: var(--text-dim); font-weight: 600; font-size: var(--fs-xs); padding: 4px 6px; border-bottom: 1px solid var(--border); }
   .cookie-table td { padding: 4px 6px; border-bottom: 1px solid var(--border); max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   @container (max-width: 560px) {
-    .urlbar { flex-wrap: wrap; }
-    .url-wrap { flex: 1 1 100%; order: 3; }
-    .send { margin-inline-start: auto; }
     .kv-key, .kv-val { flex: 1 1 0; min-width: 0; }
     .kv-head > span:not(.kv-check-h):not(.kv-type-h):not(.kv-x-h) { flex: 1 1 0; min-width: 0; }
     .field-row { flex-wrap: wrap; }
@@ -1538,5 +1524,9 @@
     .name-input { flex: 1 1 60%; max-width: none; }
     .where { order: 3; flex: 1 1 100%; }
   }
-  @container (max-width: 360px) { .send { padding: 0 12px; } }
+  @container (max-width: 400px) {
+    .urlbar { flex-wrap: wrap; }
+    .url-wrap { flex: 1 1 100%; order: 3; }
+    .send { margin-inline-start: auto; padding: 0 12px; }
+  }
 </style>

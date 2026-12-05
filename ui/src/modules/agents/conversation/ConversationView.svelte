@@ -989,7 +989,7 @@
         <div class="live-artifacts">
           {#each conv.liveArtifacts as a (a.id)}
             <button
-              class="chip"
+              class="chip live-artifact"
               dir="ltr"
               title={a.url ?? a.path ?? a.label}
               onclick={() => (a.url ? openUrl(a.url) : a.path ? openPreview({ kind: 'file', path: a.path }) : undefined)}
@@ -1218,12 +1218,8 @@
     gap: 6px;
     padding: 6px 0;
   }
-  .live-artifacts .chip {
-    gap: 4px;
+  .live-artifact {
     color: var(--text);
-    font: inherit;
-    font-size: var(--fs-xs);
-    cursor: pointer;
     unicode-bidi: isolate;
   }
   .jump-pill {

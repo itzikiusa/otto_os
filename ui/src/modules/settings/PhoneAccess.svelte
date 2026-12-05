@@ -10,6 +10,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import SectionIntro from './SectionIntro.svelte';
+  import SettingsGroup from './SettingsGroup.svelte';
   import PhoneHandoffModal from '../../lib/components/PhoneHandoffModal.svelte';
   import { sectionLabel } from './sections';
   import { phoneApi } from '../../lib/api/phone';
@@ -188,23 +189,18 @@
   </PageHeader>
   <PageBody width="readable">
     {#if phoneDevice.isPairedPhone && phoneDevice.device}
-      <div class="card s-card">
+      <SettingsGroup>
         <EmptyState icon="phone" variant="panel" title="You’re on a paired phone"
-          body={`Signed in as “${phoneDevice.device.name}”. Pairing, approving phones and turning Phone access on or off are done on the Mac.`} />
-        <div class="row-end">
+          body={`Signed in as “${phoneDevice.device.name}”. Pairing, approving phones and turning Phone access on or off are done on the Mac.`}>
           <button class="btn danger" onclick={() => void unpairSelf()}>Unpair this phone</button>
-        </div>
-      </div>
+        </EmptyState>
+      </SettingsGroup>
     {:else}
-      <SectionIntro>
-        Otto stays on <code>127.0.0.1</code>. Tailscale serves it only to devices in <strong>your tailnet</strong>
-        (WireGuard-encrypted, never the public internet). A phone is paired once with a QR code you approve here,
-        then signs in without a password. You can revoke it any time.
-      </SectionIntro>
+      <SectionIntro>Pair a phone with a QR code to use Otto over your encrypted Tailscale network.</SectionIntro>
 
-      <LoadState what="phone access" {loading} error={loadError} onretry={() => void load()} rows={3}>
+      <LoadState what="phone access" {loading} error={loadError} empty={!status} onretry={() => void load()} rows={3}>
         {#if status && !status.installed}
-          <div class="card s-card">
+          <SettingsGroup title="Tailscale">
             <EmptyState icon="phone" variant="panel" title="Tailscale isn’t installed">
               <ol class="steps">
                 <li>Install Tailscale on this Mac: <code>brew install --cask tailscale</code> or the Mac App Store.</li>
@@ -214,10 +210,9 @@
               </ol>
               <button class="btn" onclick={() => void load()}><Icon name="refresh" size={12} /> Check again</button>
             </EmptyState>
-          </div>
+          </SettingsGroup>
         {:else if status}
-          <div class="section-title">Tailscale</div>
-          <div class="card s-card kv">
+          <SettingsGroup title="Tailscale">
             <div class="kv-row"><span class="k">Status</span><span class="v">
               {#if status.logged_in}<Badge tone="ok" label="Signed in" />{:else}<Badge tone="bad" label="Not signed in" />{/if}
               {#if status.backend_state}<span class="dim"> · {status.backend_state}</span>{/if}
@@ -227,20 +222,26 @@
             {#if status.self_ips.length}<div class="kv-row"><span class="k">Tailnet IP</span><span class="v mono" dir="ltr">{status.self_ips.join(', ')}</span></div>{/if}
             {#if !status.magic_dns}<div class="kv-row"><span class="k">MagicDNS</span><span class="v warn">Off — turn it on in the Tailscale admin console</span></div>{/if}
             {#if status.error}<div class="pa-err">{status.error}</div>{/if}
-          </div>
+          </SettingsGroup>
 
-          <div class="section-title">Serving</div>
-          <div class="card s-card">
-            {#if status.serving}
-              <div class="serve-row">
+          <SettingsGroup title="Serving">
+            <div class="serve-row">
+              {#if status.serving}
                 <Badge tone="ok" label="On" />
                 <Badge tone={status.serving.https ? 'ok' : 'info'} label={status.serving.https ? 'HTTPS' : 'HTTP over Tailscale'} />
                 <a class="mono url" dir="ltr" href={status.serving.url} target="_blank" rel="noreferrer">{status.serving.url}</a>
-              </div>
-            {:else}
-              <div class="serve-row"><Badge label="Off" /><span class="dim">Otto isn’t reachable from your phone.</span></div>
-            {/if}
-            {#if status.note}<p class="note"><Icon name="info" size={12} /> {status.note}</p>{/if}
+              {:else}
+                <Badge label="Off" /><span class="dim">Otto isn’t reachable from your phone.</span>
+              {/if}
+              {#if status.can_manage}
+                {#if status.serving}
+                  <button class="btn danger serve-action" disabled={switching} onclick={() => void setServing(false)}>{switching ? 'Turning off…' : 'Turn off'}</button>
+                {:else}
+                  <button class="btn serve-action" disabled={switching || !status.logged_in} onclick={() => void setServing(true)}>{switching ? 'Turning on…' : 'Turn on'}</button>
+                {/if}
+              {/if}
+            </div>
+            {#if status.note}<p class="note"><Icon name="info" size={12} /> <span>{status.note}</span></p>{/if}
             {#if httpsFailed}
               <p class="note">
                 No padlock: HTTPS needs a Let’s Encrypt certificate, which tailscaled fetches through DNS. If another VPN
@@ -248,23 +249,17 @@
                 end-to-end encrypted by WireGuard; only passkeys (which need HTTPS) are unavailable.
               </p>
             {/if}
-            {#if status.other_serves}<p class="note"><Icon name="warning" size={12} /> Other Tailscale serve entries exist on this Mac — Otto leaves them alone.</p>{/if}
-            {#if status.can_manage}
-              <div class="row-end">
-                {#if status.serving}
-                  <button class="btn danger" disabled={switching} onclick={() => void setServing(false)}>{switching ? 'Turning off…' : 'Turn off'}</button>
-                {:else}
-                  <button class="btn" disabled={switching || !status.logged_in} onclick={() => void setServing(true)}>{switching ? 'Turning on…' : 'Turn on'}</button>
-                {/if}
-              </div>
-            {:else if !status.serving}
+            {#if status.other_serves}<p class="note"><Icon name="warning" size={12} /> <span>Other Tailscale serve entries exist on this Mac — Otto leaves them alone.</span></p>{/if}
+            {#if !status.can_manage && !status.serving}
               <p class="note">Only the Otto owner (root) can turn Phone access on.</p>
             {/if}
-          </div>
+            {#snippet footer()}
+              <p class="note"><span>Otto listens on <code>127.0.0.1</code>, and Tailscale shares it only with devices in your tailnet.</span></p>
+            {/snippet}
+          </SettingsGroup>
 
           {#if status.devices.length}
-            <div class="section-title">Devices in your tailnet</div>
-            <div class="card s-card list">
+            <SettingsGroup title="Devices in your tailnet">
               {#each status.devices as d (d.dns_name ?? d.name)}
                 <div class="dev">
                   <span class="dot" class:on={d.online} aria-hidden="true"></span>
@@ -273,26 +268,23 @@
                   <span class="sr-only">{d.online ? 'online' : 'offline'}</span>
                 </div>
               {/each}
-            </div>
+            </SettingsGroup>
           {/if}
         {/if}
       </LoadState>
 
-      <div class="head-row">
-        <div class="section-title">Paired phones</div>
-        {#if devices.length > 1}
-          <button class="btn small danger" onclick={() => void revokeAll()}>Revoke all…</button>
-        {/if}
-      </div>
-      <LoadState what="paired phones" loading={devicesLoading} error={devicesError} empty={devices.length === 0}
-        onretry={() => void loadDevices()} rows={2}>
-        {#snippet emptyView()}
-          <div class="card s-card">
+      <SettingsGroup title="Paired phones" role={devices.length ? 'list' : undefined} aria-label={devices.length ? 'Paired phones' : undefined}>
+        {#snippet actions()}
+          {#if devices.length > 1}
+            <button class="btn small danger" onclick={() => void revokeAll()}>Revoke all…</button>
+          {/if}
+        {/snippet}
+        <LoadState what="paired phones" loading={devicesLoading} error={devicesError} empty={devices.length === 0}
+          onretry={() => void loadDevices()} rows={2}>
+          {#snippet emptyView()}
             <EmptyState icon="phone" variant="panel" title="No paired phones"
               body={status?.serving ? 'Use Pair phone to sign a phone in with a QR code.' : 'Turn on Phone access, then pair a phone.'} />
-          </div>
-        {/snippet}
-        <div class="card s-card list" role="list" aria-label="Paired phones">
+          {/snippet}
           {#each devices as d (d.id)}
             <div class="pd" role="listitem">
               <div class="pd-main">
@@ -306,8 +298,11 @@
               </div>
             </div>
           {/each}
-        </div>
-      </LoadState>
+        </LoadState>
+        {#snippet footer()}
+          <p class="note">Approve pairing on this Mac to let your phone sign in without a password.</p>
+        {/snippet}
+      </SettingsGroup>
     {/if}
   </PageBody>
 </div>
@@ -323,16 +318,6 @@
     height: 100%;
     min-height: 0;
   }
-  .s-card {
-    padding: 12px 16px;
-    max-width: var(--settings-col);
-  }
-  .kv,
-  .list {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
   .kv-row {
     display: flex;
     gap: 12px;
@@ -340,11 +325,11 @@
     flex-wrap: wrap;
   }
   .k {
-    min-width: 96px;
+    min-inline-size: 96px;
     color: var(--text-dim);
   }
   .v {
-    min-width: 0;
+    min-inline-size: 0;
     overflow-wrap: anywhere;
   }
   .warn {
@@ -365,22 +350,20 @@
     flex-wrap: wrap;
   }
   .url {
-    min-width: 0;
+    min-inline-size: 0;
     overflow-wrap: anywhere;
     font-size: var(--fs-s);
   }
   .note {
-    display: flex;
-    gap: 6px;
-    align-items: baseline;
-    margin: 8px 0 0;
+    margin: 0;
     font-size: var(--fs-s);
     color: var(--text-dim);
   }
-  .row-end {
-    display: flex;
-    justify-content: flex-end;
-    margin-top: 10px;
+  .note :global(svg) {
+    vertical-align: middle;
+  }
+  .serve-action {
+    margin-inline-start: auto;
   }
   .steps {
     text-align: start;
@@ -411,31 +394,24 @@
     align-items: center;
     font-weight: 500;
   }
-  .head-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    max-width: var(--settings-col);
-  }
   .pd {
     display: flex;
     align-items: center;
     gap: 10px;
-    padding-block: 6px;
-  }
-  .pd + .pd {
-    border-top: 1px solid var(--border);
+    flex-wrap: wrap;
   }
   .pd-main {
     display: flex;
     flex-direction: column;
     gap: 2px;
-    flex: 1;
-    min-width: 0;
+    flex: 1 1 160px;
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
   }
   .pd-actions {
     display: flex;
     gap: 6px;
+    margin-inline-start: auto;
   }
   .sr-only {
     position: absolute;

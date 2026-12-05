@@ -18,6 +18,8 @@
   import CustomProviderModal from './CustomProviderModal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import SettingToggle from './SettingToggle.svelte';
+  import SettingsGroup from './SettingsGroup.svelte';
+  import Badge from '../../lib/components/Badge.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { plural } from '../../lib/plural';
@@ -441,11 +443,10 @@
     {/snippet}
   </PageHeader>
   <PageBody width="readable">
-  <SectionIntro>Built-ins are always available; add any other CLI (kilo, aider, …) under Custom. Every change here applies immediately to new sessions.</SectionIntro>
+  <SectionIntro>Choose an agent CLI for new sessions, or register one under Custom.</SectionIntro>
   <div class="providers-body">
-
   {#if !auth.isRoot}
-    <p class="hint" role="note">
+    <p class="hint owner-note" role="note">
       The default agent, custom providers, automatic updates and permissions apply to the whole
       Otto daemon — only Otto’s owner can view or change them. You can still update the CLIs and
       refresh the model catalog.
@@ -453,191 +454,169 @@
   {:else if loading || loadError}
     <LoadState what="provider settings" {loading} error={loadError || null} empty rows={4} onretry={() => void loadSettings()} />
   {:else}
-    <section class="section">
-      <h2 class="section-title">Default agent</h2>
-      <div class="card set-card">
-        <div class="field">
-          <label for="prov-default">Agent for new sessions and channel replies</label>
-          <select
-            id="prov-default"
-            class="input select"
-            bind:value={defaultProvider}
-            onchange={saveDefaultProvider}
-            disabled={saving}
-          >
-            <option value="">Auto (claude)</option>
-            {#each providers as p (p)}
-              <option value={p}>{p}</option>
-            {/each}
-            <!-- A saved default that's since been removed, renamed or hidden:
-                 without its own option the select showed “Auto” for it. -->
-            {#if defaultProvider !== '' && !providers.includes(defaultProvider)}
-              <option value={defaultProvider}>{defaultProvider} (unavailable)</option>
-            {/if}
-          </select>
-          <span class="hint">Used unless a session, workflow or channel picks another agent.</span>
-        </div>
-        <div class="field">
-          <label for="prov-draft">PR &amp; commit draft model</label>
-          <select id="prov-draft" class="input select" bind:value={draftModel} onchange={saveDraftModel} disabled={saving}>
-            <option value="">Fastest (haiku)</option>
-            {#each DRAFT_MODELS as m (m)}
-              <option value={m}>{m}</option>
-            {/each}
-          </select>
-          <span class="hint">
-            Only for drafting a PR title/description or a commit message from a diff — a short job that blocks the
-            dialog you’re looking at, so it doesn’t inherit the agent’s model and skips MCP servers and tools. Raise
-            it if drafts come out thin.
-          </span>
-        </div>
+    <SettingsGroup title="Default agent">
+      <div class="field">
+        <label for="prov-default">Agent for new sessions and channel replies</label>
+        <select
+          id="prov-default"
+          class="input select"
+          bind:value={defaultProvider}
+          onchange={saveDefaultProvider}
+          disabled={saving}
+        >
+          <option value="">Auto (claude)</option>
+          {#each providers as p (p)}
+            <option value={p}>{p}</option>
+          {/each}
+          <!-- A saved default that's since been removed, renamed or hidden:
+               without its own option the select showed “Auto” for it. -->
+          {#if defaultProvider !== '' && !providers.includes(defaultProvider)}
+            <option value={defaultProvider}>{defaultProvider} (unavailable)</option>
+          {/if}
+        </select>
+        <span class="hint">Used unless a session, workflow or channel picks another agent.</span>
       </div>
-    </section>
+      <div class="field">
+        <label for="prov-draft">PR &amp; commit draft model</label>
+        <select id="prov-draft" class="input select" bind:value={draftModel} onchange={saveDraftModel} disabled={saving}>
+          <option value="">Fastest (haiku)</option>
+          {#each DRAFT_MODELS as m (m)}
+            <option value={m}>{m}</option>
+          {/each}
+        </select>
+        <span class="hint">
+          Only for drafting a PR title/description or a commit message from a diff — a short job that blocks the
+          dialog you’re looking at, so it doesn’t inherit the agent’s model and skips MCP servers and tools. Raise
+          it if drafts come out thin.
+        </span>
+      </div>
+    </SettingsGroup>
 
-    <section class="section">
-      <h2 class="section-title">Automatic updates</h2>
-      <div class="card set-card tfirst">
+    <SettingsGroup title="Automatic updates">
+      <SettingToggle
+        label="Update all CLIs automatically, every day"
+        checked={autoUpdate.enabled}
+        disabled={savingAuto}
+        onchange={(v) => { autoUpdate.enabled = v; return saveAutoUpdate(); }}
+      >
+        Runs each CLI’s update command on a schedule. Default 03:00 UTC, when new versions are usually
+        published; a missed window (Mac asleep or off) runs at the next opportunity.
+        {#if lastRun}<span title={new Date(lastRun).toLocaleString()}>Last run {rel(lastRun)}.</span>{/if}
+      </SettingToggle>
+      {#if autoUpdate.enabled}
+        <div class="prow wrap">
+          <label class="inline" for="prov-time">At</label>
+          <input
+            id="prov-time"
+            class="input time"
+            type="time"
+            dir="ltr"
+            bind:value={autoUpdate.time_of_day}
+            onchange={saveAutoUpdate}
+            disabled={savingAuto}
+            aria-invalid={timeError ? 'true' : undefined}
+            aria-describedby={timeError ? 'prov-time-err' : undefined}
+          />
+          <select class="input tz" bind:value={autoUpdate.use_utc} onchange={saveAutoUpdate} disabled={savingAuto} aria-label="Time zone">
+            <option value={true}>UTC</option>
+            <option value={false}>Local time</option>
+          </select>
+        </div>
+        {#if timeError}<p class="field-err" id="prov-time-err" use:announceShown={{ text: timeError, assertive: true }}>{timeError}</p>{/if}
         <SettingToggle
-          label="Update all CLIs automatically, every day"
-          checked={autoUpdate.enabled}
+          label="Reload open sessions onto the new version"
+          hint="Reloaded sessions resume their conversation on the new binary."
+          checked={autoUpdate.reload_sessions}
           disabled={savingAuto}
-          onchange={(v) => { autoUpdate.enabled = v; return saveAutoUpdate(); }}
-        >
-          Runs each CLI’s update command on a schedule. Default 03:00 UTC, when new versions are usually
-          published; a missed window (Mac asleep or off) runs at the next opportunity.
-          {#if lastRun}<span title={new Date(lastRun).toLocaleString()}>Last run {rel(lastRun)}.</span>{/if}
-        </SettingToggle>
-        {#if autoUpdate.enabled}
-          <div class="prow wrap indent">
-            <label class="inline" for="prov-time">At</label>
-            <input
-              id="prov-time"
-              class="input time"
-              type="time"
-              bind:value={autoUpdate.time_of_day}
-              onchange={saveAutoUpdate}
-              disabled={savingAuto}
-              aria-invalid={timeError ? 'true' : undefined}
-              aria-describedby={timeError ? 'prov-time-err' : undefined}
-            />
-            <select class="input tz" bind:value={autoUpdate.use_utc} onchange={saveAutoUpdate} disabled={savingAuto} aria-label="Time zone">
-              <option value={true}>UTC</option>
-              <option value={false}>Local time</option>
-            </select>
-          </div>
-          {#if timeError}<p class="field-err indent" id="prov-time-err" use:announceShown={{ text: timeError, assertive: true }}>{timeError}</p>{/if}
-          <div class="indent">
-            <SettingToggle
-              label="Reload open sessions onto the new version"
-              hint="Reloaded sessions resume their conversation on the new binary."
-              checked={autoUpdate.reload_sessions}
-              disabled={savingAuto}
-              onchange={(v) => { autoUpdate.reload_sessions = v; return saveAutoUpdate(); }}
-            />
-          </div>
-        {/if}
-      </div>
-    </section>
+          onchange={(v) => { autoUpdate.reload_sessions = v; return saveAutoUpdate(); }}
+        />
+      {/if}
+    </SettingsGroup>
 
-    <section class="section">
-      <h2 class="section-title">Permissions</h2>
-      <div class="card set-card tfirst">
-        <SettingToggle
-          label="Skip permission prompts — run agents unattended"
-          checked={skipPermissions}
-          disabled={savingSkip}
-          onchange={(v) => { skipPermissions = v; return saveSkipPermissions(); }}
-        >
-          On (default): built-in agents launch with their bypass flag
-          (<code class="flag">--dangerously-skip-permissions</code>; codex
-          <code class="flag">--dangerously-bypass-approvals-and-sandbox</code>) so tool use never blocks.
-          Off: each CLI’s own permission mode (ask / auto) — tool use prompts in the session terminal.
-          Applies to new sessions; running ones are unchanged. Background agent runs (workflow steps,
-          scheduled tasks, swarms, self-improvement) still skip prompts — nobody is at their terminal to answer.
-        </SettingToggle>
-      </div>
-    </section>
+    <SettingsGroup title="Permissions">
+      <SettingToggle
+        label="Skip permission prompts — run agents unattended"
+        checked={skipPermissions}
+        disabled={savingSkip}
+        onchange={(v) => { skipPermissions = v; return saveSkipPermissions(); }}
+      >
+        On (default): built-in agents launch with their bypass flag
+        (<code>--dangerously-skip-permissions</code>; codex
+        <code>--dangerously-bypass-approvals-and-sandbox</code>) so tool use never blocks.
+        Off: each CLI’s own permission mode (ask / auto) — tool use prompts in the session terminal.
+        Applies to new sessions; running ones are unchanged. Background agent runs (workflow steps,
+        scheduled tasks, swarms, self-improvement) still skip prompts — nobody is at their terminal to answer.
+      </SettingToggle>
+    </SettingsGroup>
 
     <!-- Enable/exclude toggle shared by built-in + custom rows. Excluding a
          provider hides it from every picker (it may be installed but unwanted);
          existing sessions on it keep working. `shell` is never excludable. -->
     {#snippet enableToggle(pname: string)}
-      <label
-        class="checkbox-row tgl"
-        title={disabled.has(pname)
-          ? `${pname} is hidden from every picker — check to show it`
-          : `${pname} is shown in pickers — uncheck to hide it`}
-      >
-        <input
-          type="checkbox"
-          checked={!disabled.has(pname)}
-          aria-label={`Show ${pname} in pickers`}
-          onchange={(e) => toggleProvider(pname, e.currentTarget.checked)}
-        />
-        {disabled.has(pname) ? 'Hidden' : 'Enabled'}
-      </label>
+      <SettingToggle
+        label="Show in pickers"
+        accessibleLabel={`Show in pickers: ${pname}`}
+        title={disabled.has(pname) ? 'Show in provider pickers' : 'Hide from provider pickers'}
+        checked={!disabled.has(pname)}
+        onchange={(enabled) => toggleProvider(pname, enabled)}
+      />
     {/snippet}
 
-    <section class="section">
-      <h2 class="section-title">Built-in</h2>
-      <div class="list">
-        <!-- An overridden built-in is listed once, under Custom. -->
-        {#each BUILTINS.filter((b) => !custom[b.name]) as b (b.name)}
-          <div class="item" class:off={disabled.has(b.name)}>
-            <span class="mono name">{b.name}</span>
-            {#if b.updateCmd}
-              <span class="dim sm mono meta" title="Update command">{b.updateCmd}</span>
-            {/if}
-            <span class="grow"></span>
-            {#if b.name !== 'shell'}
-              {@render enableToggle(b.name)}
-            {:else}
-              <span class="dim sm" title="Plain terminals need the shell provider">Always on</span>
-            {/if}
-          </div>
-        {/each}
-      </div>
-      <p class="hint">
-        Uncheck <strong>Enabled</strong> to hide a provider from every picker (Default agent, New session,
-        workflows, …) — useful when a CLI is installed but you don’t want to use it. Sessions already using it
-        keep working.
-      </p>
-    </section>
+    <SettingsGroup title="Built-in">
+      <!-- An overridden built-in is listed once, under Custom. -->
+      {#each BUILTINS.filter((b) => !custom[b.name]) as b (b.name)}
+        <div class="item" class:off={disabled.has(b.name)}>
+          <span class="mono name">{b.name}</span>
+          {#if b.updateCmd}
+            <span class="dim sm mono meta" title="Update command">{b.updateCmd}</span>
+          {/if}
+          <span class="grow"></span>
+          {#if b.name !== 'shell'}
+            {@render enableToggle(b.name)}
+          {:else}
+            <span class="dim sm" title="Plain terminals need the shell provider">Always on</span>
+          {/if}
+        </div>
+      {/each}
+      {#snippet footer()}
+        <p class="hint">
+          Turn off a provider to hide it from pickers. Its running sessions continue.
+        </p>
+      {/snippet}
+    </SettingsGroup>
 
-    <section class="section">
-      <div class="prow between">
-        <h2 class="section-title">Custom</h2>
+    <SettingsGroup title="Custom">
+      {#snippet actions()}
         <button class="btn small" data-icon="plus" onclick={openNew}><Icon name="plus" size={12} /> Add provider…</button>
-      </div>
-      <div class="list">
-        {#each Object.entries(custom) as [n, p] (n)}
-          <div class="item" class:off={disabled.has(n)}>
-            <span class="mono name">{n}</span>
-            <span class="dim sm mono meta" title={`${p.cmd} ${joinArgs(p.args)}`}>{p.cmd} {joinArgs(p.args)}</span>
-            <span class="grow"></span>
-            {#if BUILTINS.some((b) => b.name === n)}<span class="chip" title="Replaces the built-in {n} provider">Overrides built-in</span>{/if}
-            {#if p.model_family}<span class="chip" title={`CLI family: ${p.model_family}`}>{p.model_family}</span>{/if}
-            {#if p.resume_args?.length}<span class="chip" title="Resume arguments set">resume</span>{/if}
-            {#if p.update_command}<span class="chip" title={`Update command: ${p.update_command}`}>update</span>{/if}
-            {#if p.model_args?.length}<span class="chip" title={`Model flag: ${joinArgs(p.model_args)}`}>model</span>{/if}
-            {@render enableToggle(n)}
-            <button class="btn small ghost" onclick={() => openEdit(n)}>Edit…</button>
-            <button class="btn small danger" onclick={() => remove(n)} disabled={saving}>Remove…</button>
-          </div>
-        {:else}
-          <div class="empty">No custom providers yet — Add provider… registers any other agent CLI.</div>
-        {/each}
-      </div>
-      <p class="hint">
-        <code>{'{sid}'}</code> and <code>{'{cwd}'}</code> expand in arguments; <code>{'{model}'}</code> in the
-        model flag template.
-      </p>
-    </section>
+      {/snippet}
+      {#each Object.entries(custom) as [n, p] (n)}
+        <div class="item" class:off={disabled.has(n)}>
+          <span class="mono name">{n}</span>
+          <span class="dim sm mono meta" title={`${p.cmd} ${joinArgs(p.args)}`}>{p.cmd} {joinArgs(p.args)}</span>
+          <span class="grow"></span>
+          {#if BUILTINS.some((b) => b.name === n)}<Badge label="Overrides built-in" title="Replaces the built-in {n} provider" />{/if}
+          {#if p.model_family}<Badge label={p.model_family} title={`CLI family: ${p.model_family}`} />{/if}
+          {#if p.resume_args?.length}<Badge label="Resume" title="Resume arguments set" />{/if}
+          {#if p.update_command}<Badge label="Update" title={`Update command: ${p.update_command}`} />{/if}
+          {#if p.model_args?.length}<Badge label="Model" title={`Model flag: ${joinArgs(p.model_args)}`} />{/if}
+          {@render enableToggle(n)}
+          <button class="btn small ghost" onclick={() => openEdit(n)}>Edit…</button>
+          <button class="btn small danger" onclick={() => remove(n)} disabled={saving}>Remove…</button>
+        </div>
+      {:else}
+        <div class="empty">No custom providers yet — Add provider… registers any other agent CLI.</div>
+      {/each}
+      {#snippet footer()}
+        <p class="hint">
+          <code>{'{sid}'}</code> and <code>{'{cwd}'}</code> expand in arguments; <code>{'{model}'}</code> in the
+          model flag template.
+        </p>
+      {/snippet}
+    </SettingsGroup>
 
   {/if}
-    <section class="section">
-      <div class="prow between">
-        <h2 class="section-title">Models catalog</h2>
+    <SettingsGroup title="Models catalog">
+      {#snippet actions()}
         <button
           class="btn small"
           data-icon="refresh"
@@ -646,42 +625,42 @@
         >
           <Icon name="refresh" size={12} /> {refreshingModels === '*' ? 'Refreshing…' : 'Refresh all'}
         </button>
-      </div>
-      <div class="list">
-        {#each Object.entries(catalog).sort() as [prov, cat] (prov)}
-          <div class="item">
-            <span class="mono name">{prov}</span>
-            <span class="dim sm">{plural(cat.models.length, 'model')}</span>
-            {#if cat.stale}<span class="chip warn" title={cat.last_error ?? 'The last refresh failed; showing the last good list'}>Stale</span>{/if}
-            <span class="grow"></span>
-            <span
-              class="dim sm meta"
-              title={cat.fetched_at ? `Fetched ${new Date(cat.fetched_at).toLocaleString()}${cat.last_error ? ` · ${cat.last_error}` : ''}` : cat.last_error}
-            >
-              {cat.fetched_at ? `Fetched ${rel(cat.fetched_at)}` : 'Never fetched'}{#if cat.last_error}&nbsp;· {cat.last_error}{/if}
-            </span>
-            <button
-              class="btn small ghost"
-              onclick={() => refreshModels(prov)}
-              disabled={refreshingModels !== null}
-              aria-label={`Refresh ${prov} models`}
-            >
-              {refreshingModels === prov ? 'Refreshing…' : 'Refresh'}
-            </button>
-          </div>
+      {/snippet}
+      {#each Object.entries(catalog).sort() as [prov, cat] (prov)}
+        <div class="item">
+          <span class="mono name">{prov}</span>
+          <span class="dim sm">{plural(cat.models.length, 'model')}</span>
+          {#if cat.stale}<Badge tone="warn" label="Stale" title={cat.last_error ?? 'The last refresh failed; showing the last good list'} />{/if}
+          <span class="grow"></span>
+          <span
+            class="dim sm meta"
+            title={cat.fetched_at ? `Fetched ${new Date(cat.fetched_at).toLocaleString()}${cat.last_error ? ` · ${cat.last_error}` : ''}` : cat.last_error}
+          >
+            {cat.fetched_at ? `Fetched ${rel(cat.fetched_at)}` : 'Never fetched'}{#if cat.last_error}&nbsp;· {cat.last_error}{/if}
+          </span>
+          <button
+            class="btn small ghost"
+            onclick={() => refreshModels(prov)}
+            disabled={refreshingModels !== null}
+            aria-label={`Refresh ${prov} models`}
+          >
+            {refreshingModels === prov ? 'Refreshing…' : 'Refresh'}
+          </button>
+        </div>
+      {:else}
+        {#if catalogError}
+          <LoadState what="the model catalog" variant="compact" loading={catalogLoading} error={catalogError} empty={true} onretry={loadCatalog} />
         {:else}
-          {#if catalogError}
-            <LoadState what="the model catalog" variant="compact" loading={catalogLoading} error={catalogError} empty={true} onretry={loadCatalog} />
-          {:else}
-            <div class="empty">No catalog yet — Refresh all to discover models.</div>
-          {/if}
-        {/each}
-      </div>
-      <p class="hint">
-        Model ids discovered at runtime from each provider’s CLI or public docs (no API keys). Model pickers
-        across Otto offer these; a failed refresh keeps the last good list and marks it Stale.
-      </p>
-    </section>
+          <div class="empty">No catalog yet — Refresh all to discover models.</div>
+        {/if}
+      {/each}
+      {#snippet footer()}
+        <p class="hint">
+          Model ids discovered at runtime from each provider’s CLI or public docs (no API keys). Model pickers
+          across Otto offer these; a failed refresh keeps the last good list and marks it Stale.
+        </p>
+      {/snippet}
+    </SettingsGroup>
   </div>
   </PageBody>
 </div>
@@ -714,7 +693,6 @@
   .providers-body {
     display: flex;
     flex-direction: column;
-    gap: 18px;
     max-width: var(--settings-col);
   }
   .dim {
@@ -727,28 +705,8 @@
     font-family: var(--font-mono);
     font-size: var(--fs-s);
   }
-  .section {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-  .section .section-title {
+  .providers-body .field {
     margin: 0;
-  }
-  .section .field {
-    margin: 0;
-  }
-  /* Same card as Daemon / Insights / Self-improvement. */
-  .set-card {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    padding: 12px 16px 14px;
-  }
-  /* A card that opens on a SettingToggle: the row brings its own 8px. */
-  .set-card.tfirst {
-    padding-top: 4px;
-    gap: 8px;
   }
   .hint {
     margin: 0;
@@ -757,31 +715,22 @@
     line-height: 1.5;
     color: var(--text-dim);
   }
-  /* Hints and sub-controls under a toggle line up with its label text
-     (SettingToggle: 15px box + 10px gap). */
-  .indent {
-    padding-inline-start: 24px;
+  .owner-note {
+    margin-block-end: 16px;
   }
   .field-err {
     margin: 0;
     font-size: var(--fs-s);
     color: var(--danger);
   }
-  .list {
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    overflow: hidden;
-    background: var(--surface);
-  }
   .item {
     display: flex;
     align-items: center;
     gap: 10px;
-    min-height: 36px;
-    padding: 4px 12px;
+    flex-wrap: wrap;
   }
-  .item + .item {
-    border-top: 1px solid var(--border);
+  .item > :global(.st) {
+    padding-block: 0;
   }
   .item .name {
     flex-shrink: 0;
@@ -799,17 +748,6 @@
   .item.off > .dim {
     opacity: 0.55;
   }
-  .tgl {
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-    cursor: pointer;
-    user-select: none;
-    white-space: nowrap;
-    flex-shrink: 0;
-  }
-  .tgl input {
-    cursor: pointer;
-  }
   .grow {
     flex: 1;
     min-width: 0;
@@ -819,7 +757,6 @@
     align-items: center;
     justify-content: center;
     gap: 8px;
-    padding: 12px;
     font-size: var(--fs-s);
     color: var(--text-dim);
   }
@@ -827,9 +764,6 @@
     display: flex;
     align-items: center;
     gap: 8px;
-  }
-  .prow.between {
-    justify-content: space-between;
   }
   .prow.wrap {
     flex-wrap: wrap;
@@ -847,20 +781,11 @@
   .select {
     max-width: 320px;
   }
-  /* A flag is one token — never break it mid-word across lines. */
-  code.flag {
-    white-space: nowrap;
-  }
   code {
     font-family: var(--font-mono);
     font-size: var(--fs-xs);
     background: var(--surface-2);
     padding: 1px 4px;
     border-radius: var(--radius-s);
-  }
-  @media (max-width: 640px) {
-    .item {
-      flex-wrap: wrap;
-    }
   }
 </style>

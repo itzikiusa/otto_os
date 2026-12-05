@@ -217,13 +217,19 @@ export function createGraphViewport(h: GraphViewportHost) {
   /** Focus the commit row for `sha` once the next render has it (the WIP row
    *  for null), else the scroller itself — the successor of a control that
    *  removed itself (the detail pane's close). */
-  async function focusRow(sha: string | null): Promise<void> {
+  async function focusRow(sha: string | null, reveal = false): Promise<void> {
     await tick();
     const el = panelEl;
     if (!el) return;
-    const target = sha
-      ? el.querySelector<HTMLElement>(`[data-sha="${CSS.escape(sha)}"] .graph-select`)
-      : el.querySelector<HTMLElement>('.wip-row');
+    const selector = sha ? `[data-sha="${CSS.escape(sha)}"] .graph-select` : '.wip-row';
+    let target = el.querySelector<HTMLElement>(selector);
+    if (reveal && sha && !target) {
+      scrollToCommit(sha);
+      await tick();
+      target = el.querySelector<HTMLElement>(selector);
+    } else if (reveal && target) {
+      target.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+    }
     (target ?? el).focus({ preventScroll: true });
   }
 
@@ -234,6 +240,7 @@ export function createGraphViewport(h: GraphViewportHost) {
     set topSpacerEl(v: HTMLDivElement | null) { topSpacerEl = v; },
     get rowH() { return rowH; },
     get laneRows() { return laneRows; },
+    rowIndex: (sha: string | null) => sha ? (rowIndexBySha.get(sha) ?? -1) : -1,
     get visibleRows() { return visibleRows; },
     get wipCol() { return wipCol; },
     colOf,

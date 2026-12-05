@@ -174,12 +174,20 @@ pub fn put(key: String, v: Arc<Listed>) {
 /// Drop every cached list of `cluster` — after a write (an action changed
 /// what the next list would show, so a poll must not be served the old one).
 pub fn forget_cluster(cluster: &str) {
-    let prefix = format!("res:{cluster}\u{1f}");
+    forget_prefix(&format!("res:{cluster}\u{1f}"));
+    crate::resources::clear_pod_metrics_cache();
+}
+
+/// Drop cached lists of one kind when related inventory changes their rows.
+pub(crate) fn forget_kind(cluster: &str, kind: &str) {
+    forget_prefix(&format!("res:{cluster}\u{1f}{kind}\u{1f}"));
+}
+
+fn forget_prefix(prefix: &str) {
     if let Ok(mut state) = map().lock() {
-        state.entries.retain(|k, _| !k.starts_with(&prefix));
+        state.entries.retain(|k, _| !k.starts_with(prefix));
         state.total_bytes = state.entries.values().map(|e| e.bytes).sum();
     }
-    crate::resources::clear_pod_metrics_cache();
 }
 
 /// Serialise a list answer and stamp its content version (blocking-pool

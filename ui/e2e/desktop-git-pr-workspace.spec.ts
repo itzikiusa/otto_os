@@ -38,7 +38,6 @@ test('a PR deep link opens in the workspace with header, stats and timeline', as
   // One PR open: no tab strip; its header starts with the Detail pane's toggles.
   await expect(page.locator('.prw-tabs')).toHaveCount(0);
   await expect(page.locator('.prd-head').getByTestId('pr-details-toggle')).toBeVisible();
-  await expect(page.locator('.prd-stats')).toContainText('23 files');
   // One primary that follows state (the mock's CI fails), one secondary, ⋯ — Merge waits in ⋯.
   await expect(page.getByTestId('pr-primary')).toHaveText('Fix checks');
   await expect(page.locator('.prd-actions').getByTestId('pr-review')).toHaveText(/Review/);
@@ -57,6 +56,8 @@ test('a PR deep link opens in the workspace with header, stats and timeline', as
   await expect(page.locator('.tlw')).toContainText('opened this pull request');
   await expect(page.locator('.tlw')).toContainText('pushed 1 commit');
   await expect(page.locator('.prd-code')).toBeHidden();
+  await page.getByRole('tab', { name: 'Files', exact: true }).click();
+  await expect(page.locator('.prd-stats')).toContainText('23 files');
   await expectNoHorizontalOverflow(page);
 });
 
@@ -186,6 +187,7 @@ test('Merge after a push you have not read asks first; Reload the diff clears it
   await page.goto('/#/git/rep_otto/pr/51');
   const prd = page.locator('.prd');
   // The diff you read was loaded at the PR's head.
+  await page.getByRole('tab', { name: 'Files', exact: true }).click();
   await expect(prd).toHaveAttribute('data-diff-head', /^c1fac680/, { timeout: 15_000 });
   // Someone pushes while you're still on the page.
   await page.evaluate(() => localStorage.setItem('otto_mock_pr_pushed', '51'));

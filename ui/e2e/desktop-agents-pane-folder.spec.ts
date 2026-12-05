@@ -58,11 +58,14 @@ test('Git and Files follow the focused chat pane into its own folder, and back t
   await expect(pane).toBeVisible({ timeout: 20_000 });
   await pane.locator('.tpane-title').click();
 
-  const rail = page.locator('.rstrip');
-  await rail.getByRole('button', { name: 'Git', exact: true }).click();
+  await page.getByTestId('open-side-panel').click();
+  const addTab = page.getByRole('button', { name: 'Open another tab' });
+  await addTab.click();
+  await page.getByRole('menuitemcheckbox', { name: 'Git', exact: true }).click();
   // The thread's checkout (dirty), not the workspace folder (no repository).
   await expect(page.getByTestId('commit-card')).toBeVisible({ timeout: 20_000 });
-  await rail.getByRole('button', { name: 'Files', exact: true }).click();
+  await addTab.click();
+  await page.getByRole('menuitemcheckbox', { name: 'Files', exact: true }).click();
   const body = page.locator('.rpanel-body');
   await expect(body.getByText('app.txt', { exact: true })).toBeVisible({ timeout: 15_000 });
   await expect(body.getByText('only-in-workspace.txt', { exact: true })).toHaveCount(0);

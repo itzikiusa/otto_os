@@ -64,6 +64,7 @@
   // header (open tabs + "+" picker + "⋯" actions + "✕" close), resizable width
   // with per-tab memory and snap-to-collapse, and lazy-loaded tab bodies.
   import Icon from '../lib/components/Icon.svelte';
+  import Badge from '../lib/components/Badge.svelte';
   import Skeleton from '../lib/components/Skeleton.svelte';
   import LazyMount from '../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../lib/lazy-component.svelte';
@@ -100,7 +101,6 @@
   const shownTab = $derived(tabs.find((t) => t.id === shown) ?? null);
   const pageTab = $derived(rightPanel.pageTabs.find((t) => t.id === shown) ?? null);
   const open = $derived((ui.rightOpenNow || forceOpen) && shown !== null);
-  const compactHead = $derived(!forceOpen && rightPanel.module === 'agents');
 
   // Ensure any tab opened programmatically (⌘K, file link, StatusBar) joins openTabs.
   $effect(() => {
@@ -484,7 +484,7 @@
         use:paneResizer={{ value: panelWidth, min: RIGHT_MIN, max: maxWidth, invert: true, onChange: onWidthStep, onReset: resetCurrentWidth, onDragStart: startResize, text: pxWide }}
       ></div>
     {/if}
-    <header class="rpanel-head sidebar-material" class:compact-head={compactHead}>
+    <header class="rpanel-head sidebar-material">
       <div class="rp-tabs" class:fade={tabsFade} bind:this={tabsEl} role="tablist" aria-label="Open panels" data-testid="rpanel-tabs"><!-- ui-guards: allow — closable side panel tabs with sibling × buttons -->
         {#each openTabs as t (t.id)}
           {@const selected = shown === t.id}
@@ -511,7 +511,7 @@
               <span class="ellipsis">{t.label}</span>
               {#if selected && contextSub}<span class="rp-sub ellipsis">{contextSub}</span>{/if}
               {#if b?.kind === 'count'}
-                <span class="rp-cnt" class:warn={b.tone === 'warn'} aria-hidden="true">{b.n > 99 ? '99+' : b.n}</span>
+                <span class="num" aria-hidden="true"><Badge tone={b.tone} label={b.n > 99 ? '99+' : String(b.n)} /></span>
               {:else if b?.kind === 'dot'}
                 <span class="rp-dot tone-{b.tone}" aria-hidden="true"></span>
               {/if}
@@ -605,13 +605,8 @@
             spellcheck="false"
           ></textarea>
           <div class="notes-foot">
-            <div class="notes-alert" role="alert">
-              {#if saveState === 'error'}
-                <div class="notes-error"><span>Notes not saved. {notesError}</span>
-                  <button type="button" class="btn small" onclick={() => void flushNotes()}>Retry</button>
-                </div>
-              {/if}
-            </div>
+            <LoadState what="workspace notes" errorTitle="Notes not saved" variant="compact"
+              error={saveState === 'error' ? notesError : null} empty onretry={() => void flushNotes()} />
             {#if !canEditNotes}<span class="dim">Workspace admins can edit this.</span>{/if}
             {#if saveState === 'saving'}<span class="dim">Saving…</span>
             {:else if saveState === 'saved'}<span class="dim">Saved</span>
@@ -631,28 +626,26 @@
   .rpanel[hidden], .browser-host[hidden] { display: none; }
   .rpanel.resizing { user-select: none; animation: none; }
   .rpanel.embedded { flex: 1; inline-size: 100%; border-inline-start: none; animation: none; }
-  .resize-handle { position: absolute; inset-inline-start: -3px; inset-block: 0; inline-size: 7px; cursor: col-resize; z-index: 5; transition: background var(--dur-fast) ease-out; transition-delay: 100ms; }
+  .resize-handle { position: absolute; inset-inline-start: -3px; inset-block: 0; inline-size: 7px; cursor: col-resize; z-index: 5; transition: background var(--dur-fast) var(--ease-out); transition-delay: 100ms; }
   .resize-handle:hover, .rpanel.resizing .resize-handle { background: linear-gradient(to right, transparent 0, var(--accent-line) 45%, var(--accent-line) 55%, transparent 100%); }
   .rpanel.resizing .resize-handle { transition-delay: 0ms; }
-  .rpanel-head { flex: none; display: flex; align-items: stretch; gap: 4px; block-size: 46px; padding-inline: 8px 6px; border-block-end: 1px solid var(--separator); color: var(--text-dim); }
-  .rpanel-head.compact-head { block-size: 38px; }
-  .rp-tabs { display: flex; align-items: stretch; gap: 2px; flex: 1; min-inline-size: 0; overflow-x: auto; scrollbar-width: none; }
+  .rpanel-head { flex: none; display: flex; align-items: stretch; gap: 4px; block-size: var(--chrome-row-h); padding-inline: 8px 6px; border-block-end: 1px solid var(--separator); color: var(--text-dim); font-variant-numeric: tabular-nums; }
+  .rp-tabs { display: flex; align-items: center; gap: 2px; flex: 1; min-inline-size: 0; overflow-x: auto; scrollbar-width: none; }
   .rp-tabs::-webkit-scrollbar { display: none; }
-  .rp-tab { display: inline-flex; align-items: center; flex: none; max-inline-size: 156px; border-block-end: 2px solid transparent; border-radius: var(--radius-s) var(--radius-s) 0 0; }
-  .rp-tab.selected { border-block-end-color: var(--accent-text); max-inline-size: 240px; }
+  .rp-tab { display: inline-flex; align-items: center; flex: none; block-size: var(--chrome-control-h); max-inline-size: 156px; border-radius: var(--radius-s); transition: background var(--dur-fast) var(--ease-out); }
+  .rp-tab:hover { background: var(--hover); }
+  .rp-tab.selected { background: var(--sel-fill); box-shadow: var(--sel-edge); max-inline-size: 240px; }
   .rp-sub { min-inline-size: 0; max-inline-size: 96px; color: var(--text-dim); font-size: var(--fs-xs); font-weight: 400; }
   .rp-tabs.fade { mask-image: linear-gradient(to right, var(--bg) calc(100% - 24px), transparent); }
   :global([dir='rtl']) .rp-tabs.fade { mask-image: linear-gradient(to left, var(--bg) calc(100% - 24px), transparent); }
-  .rp-tab-btn { display: inline-flex; align-items: center; gap: 4px; min-inline-size: 0; block-size: 100%; padding-block: 0; padding-inline: 8px 2px; border: 0; background: transparent; color: var(--text-dim); font: inherit; font-size: var(--fs-s); font-weight: 500; cursor: pointer; white-space: nowrap; }
+  .rp-tab-btn { display: inline-flex; align-items: center; gap: 4px; min-inline-size: 0; block-size: 100%; padding-block: 0; padding-inline: 8px 2px; border: 0; background: transparent; color: var(--text-dim); font: inherit; font-size: var(--fs-s); font-weight: 500; cursor: pointer; white-space: nowrap; transition: color var(--dur-fast) var(--ease-out); }
   .rp-tab.selected .rp-tab-btn, .rp-tab-btn:hover { color: var(--text); }
   .rp-tab-btn:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; border-radius: var(--radius-s); }
   .rp-tab-x { flex: none; inline-size: 18px; block-size: 18px; margin-inline-end: 2px; color: var(--text-dim); }
   .rp-tab-x:hover { color: var(--text); }
   @media (pointer: coarse) { .rp-tab-x { inline-size: var(--hit-min); block-size: var(--hit-min); } }
   .rp-head-actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
-  .rp-head-actions > :global(.icon-btn) { inline-size: 28px; block-size: 28px; flex-shrink: 0; }
-  .rp-cnt { padding-inline: 6px; border-radius: 999px; background: var(--surface-2); color: var(--text-dim); font-size: var(--fs-xs); font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.4; }
-  .rp-cnt.warn { background: var(--badge-solid-needs); color: var(--badge-solid-text); }
+  .rp-head-actions > :global(.icon-btn) { inline-size: var(--chrome-control-h); block-size: var(--chrome-control-h); flex-shrink: 0; }
   .rp-dot { inline-size: 6px; block-size: 6px; border-radius: 50%; flex-shrink: 0; }
   .rp-dot.tone-working { background: var(--status-working); }
   .rp-dot.tone-error { background: var(--badge-solid-fail); }
@@ -661,9 +654,7 @@
   .browser-host { block-size: 100%; min-block-size: 0; display: flex; flex-direction: column; }
   .browser-host > :global(*) { flex: 1; min-block-size: 0; }
   .notes-wrap { display: flex; flex-direction: column; block-size: 100%; }
-  .notes { flex: 1; border: none; resize: none; background: transparent; padding: 12px; font-family: var(--font-mono); font-size: var(--fs-s); line-height: 1.6; color: var(--text); outline: none; }
-  .notes-error { display: flex; align-items: center; gap: 8px; color: var(--danger); overflow-wrap: anywhere; }
-  .notes-error span { flex: 1; min-inline-size: 0; }
+  .notes { flex: 1; border: none; resize: none; background: transparent; padding: 12px; font-family: var(--font-ui); font-size: var(--fs-m); line-height: 1.6; color: var(--text); outline: none; }
   .notes:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
   .notes-foot { padding-block: 4px 8px; padding-inline: 12px; font-size: var(--fs-xs); }
   @media (prefers-reduced-motion: reduce) { .rpanel { animation: none; } }

@@ -21,7 +21,6 @@ const HELPER_LABELS: Readonly<Record<string, string>> = {
   'pr-draft': 'Pull requests',
   'connection-diagnose': 'Connections',
   db_assist: 'Connections',
-  thread_flow: 'Flow workers',
 };
 
 export type ThreadOrigin = 'main' | 'run' | 'helper';
@@ -31,12 +30,13 @@ const sourceOf = (s: Session): string | null => {
   return typeof v === 'string' && v !== '' ? v : null;
 };
 
-/** Flow workers may carry their root link without a delegated-thread parent. */
+/** Flow workers group under their flow root. Other sessions can use the root link as a fallback. */
 export function threadParentId(s: (Session & { parent_id?: string | null }) | null | undefined): string | null {
   if (!s) return null;
-  const root = s.meta?.root_session_id;
-  if (s.meta?.source === 'thread_flow' && typeof root === 'string' && root && root !== s.id) return root;
-  return delegatedParentId(s) ?? s.parent_id ?? null;
+  const root = typeof s.meta?.root_session_id === 'string' ? s.meta.root_session_id.trim() : '';
+  if (s.meta?.source === 'thread_flow' && root && root !== s.id) return root;
+  const parent = delegatedParentId(s) ?? s.parent_id ?? root;
+  return parent && parent !== s.id ? parent : null;
 }
 
 /** The focused thread's parents stay open so the selected row is visible. */
@@ -56,7 +56,7 @@ export function isFlowRootSession(s: Pick<Session, 'id' | 'meta'> & { parent_id?
 
 export function threadOrigin(s: Session): ThreadOrigin {
   const src = sourceOf(s);
-  if (isFlowRootSession(s) || (src === 'thread_flow' && !s.archived && threadParentId(s))) return 'main';
+  if (src === 'thread_flow' || isFlowRootSession(s)) return 'main';
   if (src && (EMBEDDED_THREAD_SOURCES.has(src) || BACKGROUND_SOURCES.has(src))) return 'helper';
   // A personal agent's thread that is not its chat: a routine / manual /
   // proactive run, or work another agent delegated to it.
@@ -92,4 +92,9 @@ export function originGroups(list: readonly Session[]): OriginGroup[] {
   const out: OriginGroup[] = runs.length ? [{ key: 'agent-runs', label: 'Agent runs', items: runs.sort(byRecent) }] : [];
   for (const [label, items] of helpers) out.push({ key: `helpers-${label.toLowerCase().replace(/\s+/g, '-')}`, label, items: items.sort(byRecent) });
   return out;
+}
+
+export function flowPresetName(s: Pick<Session, 'meta'>): string | undefined {
+  const name = s.meta?.flow_preset;
+  return typeof name === 'string' ? name.trim() || undefined : undefined;
 }

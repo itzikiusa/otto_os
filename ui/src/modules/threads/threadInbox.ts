@@ -108,14 +108,18 @@ export function filterFolded(rows: readonly FamilyRow[], folded: (id: string) =>
 }
 
 /** Follow the rendered rows, including lazy groups' own folds and page limits. */
-export function observeThreadRows(body: HTMLElement, setOrder: (ids: string[]) => void): () => void {
+export function observeThreadRows(body: HTMLElement, setOrder: (ids: string[]) => void, setSelectionOrder?: (ids: string[]) => void): () => void {
   const syncOrder = (): void => {
     const rows = [...body.querySelectorAll<HTMLElement>('[data-thread-nav-id]')];
     setOrder([...new Set(rows.map((row) => row.dataset.threadNavId!))]);
+    if (setSelectionOrder) {
+      const selectable = body.querySelectorAll<HTMLElement>('[data-thread-row-id]');
+      setSelectionOrder([...new Set([...selectable].map((row) => row.dataset.threadRowId!))]);
+    }
   };
   syncOrder();
   const observer = new MutationObserver(syncOrder);
-  observer.observe(body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-thread-nav-id'] });
+  observer.observe(body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-thread-nav-id', 'data-thread-row-id'] });
   return () => observer.disconnect();
 }
 

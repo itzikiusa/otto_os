@@ -145,7 +145,7 @@ test('⌘K in Threads opens on what needs you; typing filters; New thread and be
   await page.evaluate((h) => { location.hash = h; }, `#/threads/${recent}`);
   await expect(page.getByTestId(`runtime-thread-${recent}`)).toBeVisible({ timeout: 30_000 });
   await page.getByTestId('threads-thread-menu').click();
-  await page.locator('.ctx-menu').getByRole('menuitem', { name: 'View' }).click();
+  await page.locator('.ctx-menu').getByRole('menuitem', { name: 'View', exact: true }).click();
   await page.locator('.ctx-submenu').getByRole('menuitemcheckbox', { name: 'Split' }).click();
   await expect(page.getByTestId('threads-canvas')).toHaveAttribute('data-layout', 'split');
   // A freshly mounted pane may take the focus back once (its composer):

@@ -128,7 +128,7 @@ test.describe('connections list — responsive', () => {
     await expect(row(page, globalDbName)).toBeVisible();
     await expect(page.locator('.conn-row', { hasText: 'prod-web-bastion' })).toHaveCount(0);
     await page.getByRole('button', { name: 'Clear the MySQL filter' }).click();
-    await page.getByRole('searchbox', { name: 'Search connections' }).fill('bastion');
+    await page.getByRole('combobox', { name: 'Search connections' }).fill('bastion');
     await expect(row(page, 'prod-web-bastion')).toBeVisible();
     await expect(page.locator('.conn-row', { hasText: 'my-custom-cli' })).toHaveCount(0);
     await assertFitsWidth(page);
@@ -184,7 +184,7 @@ test.describe('connections list — responsive', () => {
     expect(small).toEqual([]);
     await bar.getByRole('button', { name: 'More result actions' }).click();
     const menu = page.getByRole('menu');
-    await expect(menu.getByRole('menuitem', { name: /^Download CSV/ })).toBeVisible();
+    await expect(menu.getByRole('menuitem', { name: 'Download 12 rows as CSV', exact: true })).toBeVisible();
     await expect(menu.getByText('Filter row', { exact: true })).toBeVisible();
     await expect(menu).not.toContainText('⌘', { useInnerText: true });
     await page.keyboard.press('Escape');

@@ -44,6 +44,8 @@ class ThreadsChrome {
   sheet = $state<'settings' | 'usage' | null>(null);
   /** The stage shows this instead of the thread / new-thread view. */
   stageView = $state<'prs' | null>(null);
+  /** Explicit sidebar navigation, separate from changes in pane focus. */
+  threadReveal = $state.raw<{ id: string; filters: string } | null>(null);
   /** Floating project card on the stage (top-bar toggle, remembered). */
   cardVisible = $state(true);
   /** Bottom terminal drawer under the stage. */
@@ -72,6 +74,8 @@ class ThreadsChrome {
   gridRowRatio = $state(50);
   /** Collapsed project folders in Group-by-project sidebar view (persisted). */
   closedFolders = $state<Record<string, boolean>>({});
+  /** The page's auto-open view overrides the remembered grouping during this visit. */
+  projectGroupingOverride = $state<boolean | null>(null);
   /** Sidebar quick filter: show only threads waiting on you (session-only). */
   onlyNeedsYou = $state(false);
 

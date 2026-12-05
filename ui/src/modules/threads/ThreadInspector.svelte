@@ -443,11 +443,10 @@
     align-items: center;
     flex: none;
     max-inline-size: 160px;
-    border-bottom: 2px solid transparent;
-    border-radius: var(--radius-s) var(--radius-s) 0 0;
+    border-radius: var(--radius-s);
   }
   .ti-tab.selected {
-    border-bottom-color: var(--accent-text);
+    background: var(--sel-fill);
   }
   .ti-tab-btn {
     display: inline-flex;
@@ -489,6 +488,8 @@
   }
   .ti-panel {
     flex: 1;
+    display: flex;
+    flex-direction: column;
     min-width: 0;
     min-height: 0;
     display: flex;

@@ -18,6 +18,8 @@
   import { plural } from '../../lib/plural';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
+  import SelectionBar from '../../lib/components/side/SelectionBar.svelte';
+  import { ListSelection } from '../../lib/listSelection.svelte';
   import { gitPhoneMenu } from './gitPhoneMenu.svelte';
   import { invalidatePr, prListCache, prListKey } from './pr-cache';
   import { accountCause, ciOf, groupPrs, hasClientFilter, isMine, matchesPr, mergeRefreshed, parsePrQuery, sortPrs, SORT_LABEL, type PrGroup } from './pr-query';
@@ -26,7 +28,6 @@
   import { PrStatsLoader } from './pr-stats.svelte';
   import PrListRow from './PrListRow.svelte';
   import { CLEARED_FILTERS, DEFAULT_PREFS, activeFilters, authorItems, filterItems, listToken, prListUrl, readPrefs, sortItems, writePrefs, type PrListPrefs } from './pr-list-prefs';
-  import { SvelteSet } from 'svelte/reactivity';
   import { untrack } from 'svelte';
   import { pollWhileVisible } from '../../lib/poll';
 
@@ -68,6 +69,7 @@
 
   // ── Search (debounced parse; `is:` overrides the state chips) ───────────
   let query = $state('');
+  let searchEl = $state<HTMLInputElement | null>(null);
   let parsedSource = $state('');
   $effect(() => {
     const v = query;
@@ -121,7 +123,7 @@
     refreshing = false;
     error = '';
     moreError = '';
-    untrack(() => selected.clear());
+    selection.stop();
     // Stale-while-revalidate: paint the last answer at once; a fresh one
     // (<45 s, not a Retry) needs no request at all.
     const key = prListKey(id, st, 1);
@@ -368,57 +370,40 @@
   }
 
   // ── Opening + selection ─────────────────────────────────────────────────
-  const selected = new SvelteSet<number>();
-  let anchor: number | null = null;
+  const selection = new ListSelection();
+  const visibleIds = $derived(flat.map((pr) => String(pr.number)));
+  $effect(() => {
+    const visibleSet = new Set(visibleIds);
+    untrack(() => selection.prune((id) => visibleSet.has(id)));
+  });
 
   function open(pr: PrSummary, background: boolean): void {
     if (onopen) onopen(pr, { background });
     else router.go(`git/${repoId}/pr/${pr.number}`);
   }
 
-  function selectRange(to: number): void {
-    const order = flat.map((p) => p.number);
-    const a = anchor !== null ? order.indexOf(anchor) : -1;
-    const b = order.indexOf(to);
-    if (a < 0 || b < 0) {
-      selected.add(to);
-    } else {
-      for (let i = Math.min(a, b); i <= Math.max(a, b); i++) selected.add(order[i]);
-    }
-    anchor = to;
-  }
-
   function toggleSelect(pr: PrSummary, shift: boolean): void {
-    if (shift) {
-      selectRange(pr.number);
-      return;
-    }
-    if (selected.has(pr.number)) selected.delete(pr.number);
-    else selected.add(pr.number);
-    anchor = pr.number;
+    selection.start();
+    selection.click({ shiftKey: shift }, String(pr.number), visibleIds);
   }
 
   function onRowClick(e: MouseEvent, pr: PrSummary): void {
     // While picking several, a click (a tap) adds or removes the row.
-    if (selected.size > 0 && !e.metaKey && !e.ctrlKey) {
-      toggleSelect(pr, e.shiftKey);
-      return;
-    }
-    if (e.shiftKey) {
+    if (e.shiftKey || (selection.active && !e.metaKey && !e.ctrlKey)) {
       e.preventDefault();
-      selectRange(pr.number);
+      toggleSelect(pr, e.shiftKey);
       return;
     }
     open(pr, e.metaKey || e.ctrlKey);
   }
 
   function openSelected(): void {
-    const rows = flat.filter((p) => selected.has(p.number));
+    const rows = flat.filter((p) => selection.has(String(p.number)));
     if (rows.length === 0) return;
     if (onopenmany) onopenmany(rows);
     else if (onopen) rows.forEach((p, i) => onopen(p, { background: i > 0 }));
     else open(rows[0], false);
-    selected.clear();
+    selection.stop();
   }
 
   // The pane walks the rows (use:listNav on .tr-main); ⌘Enter opens one in the background.
@@ -439,20 +424,23 @@
     query = '';
     parsedSource = '';
   }
+  function doneSelecting(): void {
+    selection.stop();
+    searchEl?.focus();
+  }
 </script>
 
 {#snippet selBar()}
-  <span class="pr-selcount">{selected.size} selected</span>
-  <span class="grow"></span>
-  <button class="btn small ghost" onclick={() => selected.clear()}>Clear</button>
-  <button class="btn small primary" onclick={openSelected}>Open {selected.size} together</button>
+  <SelectionBar count={selection.size} total={visibleIds.length} noun="pull request"
+    onall={() => selection.all(visibleIds)} onclear={() => selection.clear()} ondone={doneSelecting}
+    action={{ label: selection.size ? `Open ${selection.size} together` : 'Open together', onclick: openSelected }} />
 {/snippet}
 
 <ListPane
   count={loading || error ? null : visible.length}
   primary={{ icon: 'plus', label: 'New pull request', onclick: () => (createOpen = true) }}
   menu={paneMenu}
-  selection={selected.size > 0 ? selBar : undefined}
+  selection={selection.active ? selBar : undefined}
   {loading}
   error={error ? failText(errorCause, error) : null}
   onretry={() => retryRev++}
@@ -464,6 +452,7 @@
       <div class="side-search pr-search-field">
       <Icon name="search" size={14} />
       <input
+        bind:this={searchEl}
         dir="auto"
         class="pr-search"
         type="search"
@@ -513,8 +502,8 @@
           <PrListRow
             {pr}
             stat={stats?.get(pr) ?? null}
-            active={selected.size === 0 && activeNumber === pr.number}
-            selected={selected.has(pr.number)}
+            active={!selection.active && activeNumber === pr.number}
+            selected={selection.has(String(pr.number))}
             needs={strong}
             openTab={openSet.has(pr.number)}
             observe={stats ? stats.observe(pr) : null}
@@ -618,10 +607,6 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-  .pr-selcount {
-    font-size: var(--fs-s);
-    font-weight: 600;
   }
   .pr-rows {
     display: flex;

@@ -22,6 +22,7 @@
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { rel } from '../../lib/stores/now.svelte';
+  import { plural } from '../../lib/plural';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { waitingWord, wordTone } from '../../lib/statusWords';
   import { toasts } from '../../lib/toast.svelte';
@@ -32,8 +33,10 @@
 
   interface Props {
     wsId: string | null;
+    refreshKey?: number;
     approvals: McpApproval[] | null;
     approvalsError: string | null;
+    pendingTotal: number;
     servers: McpServerDetail[];
     serversLoaded: boolean;
     serversError: string | null;
@@ -42,7 +45,7 @@
     /** A decision landed: refresh the approvals now. */
     ondecided: () => void;
   }
-  let { wsId, approvals, approvalsError, servers, serversLoaded, serversError, onretry, ondecided }: Props = $props();
+  let { wsId, refreshKey = 0, approvals, approvalsError, pendingTotal, servers, serversLoaded, serversError, onretry, ondecided }: Props = $props();
 
   const ApprovalActionsLazy = lazyComponent(() => import('../../lib/components/ApprovalActions.svelte'));
 
@@ -60,7 +63,7 @@
     const failed = [s, r, d].find((x) => x.status === 'rejected') as PromiseRejectedResult | undefined;
     if (failed) ownError = loadErrorText(failed.reason);
   }
-  $effect(() => untrack(() => void load()));
+  $effect(() => { void refreshKey; untrack(() => void load()); });
 
   /** One outage, one line (the first failure says why). */
   const outage = $derived(approvalsError ?? serversError ?? ownError);
@@ -137,16 +140,32 @@
     <div data-testid="mcp-outage"><LoadState what="the MCP control plane" variant="compact" error={outage} empty onretry={retry} /></div>
   {/if}
 
+  {#if approvals !== null}
+    <section class="summary-strip" aria-label="Control plane status">
+      <span class:attention={pendingTotal > 0}>
+        <Icon name={pendingTotal > 0 ? 'clock' : 'check'} size={14} />
+        {pendingTotal ? plural(pendingTotal, 'pending approval') : 'No pending approvals'}
+      </span>
+      {#if wsId && serversLoaded && !serversError}
+        <span><Icon name="server" size={14} />{plural(servers.length, 'external server')}</span>
+      {/if}
+      {#if status}
+        <span><Icon name="server" size={14} />{plural(status.tools.length, 'Otto tool')}</span>
+      {/if}
+    </section>
+  {/if}
+
   {#if approvals === null && !approvalsError}
     <LoadState what="approvals" loading empty rows={2} />
   {:else if approvals !== null}
     {#if actionablePending.length > 0}
       <InboxFold label="Waiting for you">
         {#each actionablePending as a (a.id)}
-          <div class="appr" data-testid="mcp-home-approval">
+          <div class="appr" class:selected={open?.id === a.id} data-testid="mcp-home-approval">
             <InboxRow
               onPage
               strong
+              selected={open?.id === a.id}
               title={a.detail ?? a.title}
               word={word(a)}
               tone={wordTone(word(a))}
@@ -174,9 +193,10 @@
     {#if readOnlyPending.length > 0}
       <InboxFold label="Pending (view only)">
         {#each readOnlyPending as a (a.id)}
-          <div class="appr" data-testid="mcp-home-approval">
+          <div class="appr" class:selected={open?.id === a.id} data-testid="mcp-home-approval">
             <InboxRow
               onPage
+              selected={open?.id === a.id}
               title={a.detail ?? a.title}
               word={word(a)}
               tone={wordTone(word(a))}
@@ -253,6 +273,22 @@
     gap: 10px;
     padding: 14px 16px;
   }
+  .summary-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-3) var(--sp-6);
+    padding: var(--sp-4) var(--sp-5);
+    background: var(--surface);
+    border: 1px solid var(--separator);
+    box-shadow: none;
+    font-variant-numeric: tabular-nums;
+  }
+  .summary-strip > span { display: inline-flex; align-items: center; gap: var(--sp-3); }
+  .summary-strip > span > :global(svg) { color: var(--text-dim); }
+  .summary-strip > .attention > :global(svg) { color: var(--warning); }
+  .appr.selected, .appr.selected > :global(.tr-row) { background: var(--accent-soft); box-shadow: none; }
+  .appr.selected :global(.tr-title) { color: var(--accent-text); }
   .appr {
     display: flex;
     align-items: center;
@@ -261,6 +297,7 @@
   }
   .appr > :global(.tr-row) {
     flex: 1;
+    border-radius: 0;
     min-inline-size: 0;
   }
   .appr-act {
@@ -281,7 +318,9 @@
     font-family: var(--font-mono);
   }
   .calm p {
-    margin: 0 0 var(--sp-5);
+    margin: 0;
+    padding-block: var(--sp-4);
+    border-block-end: 1px solid var(--separator);
   }
   .lead {
     display: flex;

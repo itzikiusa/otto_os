@@ -257,7 +257,7 @@
       <label for="ho-focus">What should the agent focus on? <span class="dim">(optional)</span></label>
       <textarea dir="auto"
         id="ho-focus"
-        class="input"
+        class="input handover-text"
         bind:value={focus}
         rows="3"
         placeholder="e.g. The auth refactor is done — focus on wiring the new endpoint into the UI; don’t touch the DB layer."
@@ -302,7 +302,7 @@
       <label for="ho-brief">Handover brief</label>
       <textarea dir="auto"
         id="ho-brief"
-        class="input mono brief"
+        class="input mono handover-text brief"
         bind:value={brief}
         rows="14"
         placeholder="The brief is empty — type what the agent should know, or just rely on your focus note."
@@ -475,9 +475,8 @@
     white-space: nowrap;
   }
 
-  textarea.input {
-    width: 100%;
-    resize: vertical;
+  .handover-text {
+    inline-size: 100%;
     font: inherit;
     line-height: 1.45;
   }

@@ -3,10 +3,9 @@
   // stalled), agent · model, lens, active vs lock-wait time, what it is doing
   // now, and a jump into its thread.
   import type { ThreadFlowAgent } from '../../../lib/api/types';
-  import Icon from '../../../lib/components/Icon.svelte';
   import FlowBadge from './FlowBadge.svelte';
+  import FlowThreadLink from './FlowThreadLink.svelte';
   import { FLOW_ROLES, agentMeta, durationLabel } from './flowModel';
-  import { openFlowThread } from './flowNav';
   import { harnessLabel, modelLabel } from './flowProviders';
 
   let { a }: { a: ThreadFlowAgent } = $props();
@@ -26,12 +25,7 @@
     <span title="Active time vs heavy-lock wait">{durationLabel(a.active_secs)} active{a.lock_wait_secs || a.status === 'waiting_lock' ? ` · ${durationLabel(a.lock_wait_secs)} lock wait` : ''}</span>
   </div>
   {#if a.activity}<p class="fac-act ellipsis" dir="auto" title={a.activity}>{a.activity}</p>{/if}
-  {#if a.session_id}
-    {@const sid = a.session_id}
-    <button type="button" class="fac-link" data-testid="flow-agent-open-{a.id}" onclick={() => void openFlowThread(sid)}>
-      <Icon name="external" size={12} />Open thread
-    </button>
-  {/if}
+  <FlowThreadLink sessionId={a.session_id} testid="flow-agent-open-{a.id}" />
 </li>
 
 <style>
@@ -62,28 +56,7 @@
   }
   .fac-act {
     margin: 0;
-    font-size: var(--fs-xs);
+    font-size: var(--fs-s);
     color: var(--text);
-  }
-  .fac-link {
-    align-self: flex-start;
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 0;
-    border: 0;
-    background: none;
-    color: var(--accent-text);
-    font: inherit;
-    font-size: var(--fs-xs);
-    cursor: pointer;
-  }
-  .fac-link:hover {
-    text-decoration: underline;
-  }
-  @media (pointer: coarse) {
-    .fac-link {
-      min-block-size: 44px;
-    }
   }
 </style>

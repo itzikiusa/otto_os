@@ -114,7 +114,7 @@
                     >
                       {#if left !== null}<div class="used" style="inline-size: {Math.max(0, Math.min(100, 100 - left))}%"></div>{/if}
                     </div>
-                    <span class="win-text small" class:dim={stale || reset}>{text}</span>
+                    <span class="win-text small num" class:dim={stale || reset}>{text}</span>
                   </div>
                 {/each}
               </div>
@@ -134,8 +134,11 @@
 
 <style>
   .limits {
+    font-variant-numeric: tabular-nums;
+    box-shadow: none;
+    background: var(--surface);
+    border: 1px solid var(--separator);
     padding: 14px 16px;
-    margin: 0 0 14px;
     min-width: 0;
   }
   .limits-head {
@@ -146,7 +149,7 @@
     margin-bottom: 10px;
   }
   .limits-head h3 {
-    font-size: var(--fs-m);
+    font-size: var(--fs-xl);
     font-weight: 600;
     margin: 0;
     color: var(--text);
@@ -224,8 +227,8 @@
   .wins {
     display: flex;
     flex-direction: column;
-    gap: 6px;
   }
+  .win + .win { border-block-start: 1px solid var(--separator); }
   /* Name · bar · text on one line on desktop; on a phone the text wraps to a
      line of its own under the bar (grid areas, no horizontal scroll). */
   .win {
@@ -233,6 +236,7 @@
     grid-template-columns: minmax(64px, max-content) minmax(80px, 1fr) minmax(0, auto);
     align-items: center;
     gap: 4px 10px;
+    padding-block: var(--sp-2);
     min-width: 0;
   }
   .win-name {
@@ -245,9 +249,9 @@
     overflow-wrap: anywhere;
   }
   .bar {
-    block-size: 8px;
+    block-size: 4px;
     border-radius: var(--radius-s);
-    background: var(--surface-2);
+    background: var(--separator);
     overflow: hidden;
     min-width: 0;
   }
@@ -275,7 +279,8 @@
   .win.reset .bar {
     background: var(--surface-3);
   }
-  @media (max-width: 640px) {
+  .limits { container-type: inline-size; }
+  @container (max-width: 360px) {
     .win {
       grid-template-columns: minmax(56px, max-content) minmax(0, 1fr);
     }

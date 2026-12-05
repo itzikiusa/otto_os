@@ -53,6 +53,6 @@ test('a cron schedule reads in words; Fires next folds the repeated list', async
   await expect(page.locator('code.cron')).toHaveCount(0);
   const radar = page.getByTestId('fires-next-radar');
   await expect(radar.locator('.radar-list')).toHaveCount(0);
-  await radar.getByRole('button', { name: /All \d+ upcoming/ }).click();
+  await radar.getByRole('button', { name: /Next \d+ upcoming/ }).click();
   await expect(radar.locator('.radar-list')).toBeVisible();
 });

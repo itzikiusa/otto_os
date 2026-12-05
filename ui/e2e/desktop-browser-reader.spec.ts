@@ -152,7 +152,7 @@ test('send-to-session posts the annotation id + chosen session', async ({ page }
   const marksTab = page.getByRole('tab', { name: /^Marks/ });
   if (await marksTab.isVisible()) await marksTab.click();
 
-  const row = page.locator('.notes-rail .row', { hasText: 'send me' });
+  const row = page.locator('.notes-rail .nr-row', { hasText: 'send me' });
   const sendReq = page.waitForRequest(
     (req) => req.url().includes('/annotations/') && req.url().includes('/send') && req.method() === 'POST',
   );

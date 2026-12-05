@@ -13,6 +13,7 @@
   import { router } from '../../lib/router.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
+  import Badge from '../../lib/components/Badge.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -195,7 +196,7 @@
     try {
       await personalAgents.remove(agentId);
       toasts.success(`Deleted ${name}`);
-      router.go('personal-agents');
+      router.go('personal-agents/agents');
     } catch (e) {
       toasts.error(`Couldn’t delete ${name}`, loadErrorText(e));
     }
@@ -385,15 +386,15 @@
 <PageHeader
   title={agent?.name ?? 'Personal agent'}
   crumbs={viewport.isPhone ? [] : [
-    { label: 'Personal Agents', onclick: () => router.go('personal-agents') },
+    { label: 'Personal Agents', onclick: () => router.go('personal-agents/agents') },
     ...(agent ? [{ label: agent.name, onclick: () => router.go(`personal-agents/${agentId}`) }] : []),
   ]}
   tabsPlacement="below"
 >
   {#snippet badge()}
     {#if agent}
-      {#if !agent.enabled}<span class="chip pa-warn" title={PAUSE_TIP}>Paused</span>{/if}
-      {#if autonomy?.primary && !viewport.isPhone}<span class="chip pa-accent" title="Your main agent — creates agents, delegates to them, and they report back to it"><Icon name="star" size={12} /> Main agent</span>{/if}
+      {#if !agent.enabled}<Badge tone="warn" label="Paused" title={PAUSE_TIP} />{/if}
+      {#if autonomy?.primary && !viewport.isPhone}<Badge tone="accent" title="Your main agent — creates agents, delegates to them, and they report back to it"><Icon name="star" size={12} /> Main agent</Badge>{/if}
     {/if}
   {/snippet}
   {#snippet actions()}
@@ -401,7 +402,9 @@
       {#if !agent.enabled}
         <button class="btn small primary" data-icon="refresh" disabled={busy} aria-label="Resume {agent.name}" onclick={toggleAgent} title="Let its routines run again"><Icon name="refresh" size={12} /> Resume</button>
       {/if}
-      <button class="btn small" data-keep aria-label="Back to chat with {agent.name}" title="Back to chat" onclick={() => router.go(`personal-agents/${agentId}`)}><Icon name="chevronLeft" size={12} />{#if !viewport.isPhone} Back to chat{/if}</button>
+      {#if viewport.isPhone}
+        <button class="btn small" data-icon="chevronLeft" data-label="Back to chat" aria-label="Back to chat with {agent.name}" title="Back to chat" onclick={() => router.go(`personal-agents/${agentId}`)}><Icon name="chevronLeft" size={12} /> Back to chat</button>
+      {/if}
       <button class="btn small" data-icon="play" disabled={busy} aria-label="Run now {agent.name}" onclick={() => runNow()}><Icon name="play" size={12} /> Run now</button>
       <button class="icon-btn" data-keep aria-label="More for {agent.name}" title="Pause, reset or delete" onclick={moreMenu}><Icon name="more" size={14} /></button>
     {/if}
@@ -439,7 +442,7 @@
         title="Agent not found"
         body="It may have been deleted, or it belongs to another workspace."
         actionLabel="Back to Personal Agents"
-        onaction={() => router.go('personal-agents')}
+        onaction={() => router.go('personal-agents/agents')}
       />
     {/if}
   {:else if tab === 'about'}
@@ -543,14 +546,14 @@
           <li class="run" data-run-id={r.id}>
             <StatusBadge status={runStatus(r.status)} variant="text" />
             <span class="run-when"><RelTime iso={r.started_at} /></span>
-            <span class="chip clip-chip" title={name}>{name}</span>
-            {#if r.read_only}<span class="chip" title="This run could read and report, but not change anything"><Icon name="lock" size={12} /> Read-only</span>{/if}
+            <Badge label={name} title={name} />
+            {#if r.read_only}<Badge title="This run could read and report, but not change anything"><Icon name="lock" size={12} /> Read-only</Badge>{/if}
             {#if duration(r)}<span class="meta">{duration(r)}</span>{/if}
             <span class="run-sum" dir="auto" title={sum}>{sum}</span>
-            {#if (r.attempts ?? 1) > 1}<span class="chip pa-warn">{r.attempts} attempts</span>{/if}
-            {#if r.delivered}<span class="chip ok">Delivered</span>{/if}
-            {#if r.skipped_delivery}<span class="chip" title="The result didn’t change since the last run, so nothing was sent">No change</span>{/if}
-            {#if r.delivery_error}<span class="chip bad" title={r.delivery_error}>Delivery failed</span>{/if}
+            {#if (r.attempts ?? 1) > 1}<Badge tone="warn" label="{r.attempts} attempts" />{/if}
+            {#if r.delivered}<Badge tone="ok" label="Delivered" />{/if}
+            {#if r.skipped_delivery}<Badge label="No change" title="The result didn’t change since the last run, so nothing was sent" />{/if}
+            {#if r.delivery_error}<Badge tone="bad" label="Delivery failed" title={r.delivery_error} />{/if}
             {#if r.report_rel}
               <button class="btn small" onclick={() => viewReport(r)}>Result</button>
             {/if}
@@ -606,14 +609,12 @@
 <style>
   .agent-page.embedded { height: auto; }
   .sheet-tools { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-block-end: 16px; }
-  .agent-page { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+  .agent-page { display: flex; flex-direction: column; height: 100%; min-height: 0; font-variant-numeric: tabular-nums; }
   .pa-accent-text { display: inline-flex; align-items: center; gap: 4px; color: var(--accent-text); }
   .pa-more { margin-top: 16px; }
   .pa-more > summary { cursor: pointer; font-size: var(--fs-m); font-weight: 600; color: var(--text); padding: 6px 0; }
   .pa-more > summary:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; }
   .pa-stack { display: flex; flex-direction: column; gap: 16px; }
-  .pa-accent { color: var(--accent-text); border-color: var(--accent-line); display: inline-flex; align-items: center; gap: 4px; }
-  .clip-chip { display: inline-block; max-width: 100%; white-space: normal; overflow-wrap: anywhere; vertical-align: middle; }
   .mono { font-family: var(--font-mono); }
   .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .tab-picker { display: none; }
@@ -639,9 +640,9 @@
   .who-t h2 { margin: 0; }
   .who h3 { margin: 0 0 4px; font-size: var(--fs-s); font-weight: 600; color: var(--text-dim); }
   .soul.clamped { display: -webkit-box; -webkit-line-clamp: 6; line-clamp: 6; -webkit-box-orient: vertical; overflow: hidden; }
-  .pa-panel { border: 1px solid var(--border); background: var(--surface); border-radius: var(--radius-m); padding: 12px 14px; color: var(--text); min-width: 0; }
+  .pa-panel { border: 1px solid var(--separator); background: var(--surface); box-shadow: none; border-radius: var(--radius-s); padding: 12px 14px; color: var(--text); min-width: 0; }
   .muted { color: var(--text-dim); font-size: var(--fs-m); }
-  .pa-panel h2 { margin: 0 0 8px; font-size: var(--fs-l); font-weight: 600; color: var(--text); }
+  .pa-panel h2 { margin: 0 0 8px; font-size: var(--fs-xl); font-weight: 600; color: var(--text); }
   .soul-edit { inline-size: 100%; resize: vertical; font-size: var(--fs-m); line-height: 1.5; }
   .about-note { margin: 0 0 8px; }
   .soul { white-space: pre-wrap; word-break: break-word; font-family: inherit; font-size: var(--fs-m); line-height: 1.5; margin: 0; color: var(--text); }
@@ -654,15 +655,14 @@
   .link { border: 0; background: none; padding: 0; margin-inline-start: 6px; font: inherit; color: var(--accent-text); cursor: pointer; }
   .who .link { margin: 6px 0 0; font-size: var(--fs-s); }
   .link:hover { text-decoration: underline; }
-  .rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+  .rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; border-block-start: 1px solid var(--separator); }
   .meta { color: var(--text-dim); font-size: var(--fs-s); }
   .run {
     display: flex; align-items: center; gap: 8px; font-size: var(--fs-s); flex-wrap: wrap; color: var(--text);
-    border: 1px solid var(--border); background: var(--surface); border-radius: var(--radius-m); padding: 8px 12px;
+    border-block-end: 1px solid var(--separator); padding: 8px 12px;
   }
   .run-when { color: var(--text-dim); font-variant-numeric: tabular-nums; }
   .run-sum { flex: 1; min-width: 12ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .run-err { flex-basis: 100%; margin: 0; font-size: var(--fs-xs); color: var(--danger); overflow-wrap: anywhere; }
   .run-err.warn { color: var(--warning); }
-  .pa-warn { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 35%, transparent); }
 </style>

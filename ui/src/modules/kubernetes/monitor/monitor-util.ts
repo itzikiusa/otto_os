@@ -13,7 +13,7 @@ export function isWindow(s: string | undefined): s is Window {
 }
 
 /** Badge label + CSS modifier for an overview row's health. */
-export function healthLabel(h: K8sMonitorHealth): { label: string; cls: string } {
+export function healthLabel(h: K8sMonitorHealth): { label: string; cls: 'ok' | 'warn' | 'bad' | 'off' } {
   switch (h) {
     case 'healthy':
       return { label: 'Healthy', cls: 'ok' };

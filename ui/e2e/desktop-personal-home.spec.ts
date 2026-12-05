@@ -47,7 +47,7 @@ async function setup(page: Page): Promise<string> {
     agent(MAIN, 'Otto', { avatar: 'char:chief', soul_md: '<!-- otto-template:main-agent -->\nIâ€™m your main agent: your one point of contact.' }),
   ];
   const schedule = { id: 'sch-1', agent_id: SCOUT, schedule: { cadence: 'cron', expr: '0 9 * * 0,1,2,3,4' }, timezone: 'Asia/Jerusalem', directive: 'Morning brief\nSummarise failing builds', enabled: true, permission: 'directed', last_run_at: null, next_run_at: NEXT_RUN, created_at: '', updated_at: '' };
-  await page.route(`**/api/v1/workspaces/${ws}/personal-agents`, (r) => r.fulfill({ json: agents }));
+  await page.route((url) => url.pathname === `/api/v1/workspaces/${ws}/personal-agents`, (r) => r.fulfill({ json: agents }));
   await page.route('**/api/v1/personal-agents/*/autonomy', (r) => {
     const main = r.request().url().includes(MAIN);
     return r.fulfill({ json: { primary: main, proactive: { enabled: false, runs_per_day: 4, max_minutes: 10 }, goals: [], rules: [], personality: { preset: main ? '' : 'nerdy', note: '' } } });
@@ -72,11 +72,13 @@ async function setup(page: Page): Promise<string> {
     id, workspace_id: ws, provider: 'claude', title, cwd, status, access_mode: 'approval-required', created_by: 'root',
     created_at: RAN_START, last_active_at: LAST_ACTIVE, last_sequence: 1, parent_id: parent, meta,
   });
-  await page.route(`**/api/v1/workspaces/${ws}/runtime-sessions`, (r) => r.fulfill({ json: [
+  const threads = [
     thread('thr-chat', 'Chat: Otto', dir(MAIN), { source: 'personal_agent', personal_agent: MAIN, personal_agent_chat: true }),
     thread('thr-run', 'Agent: Scout', dir(SCOUT), { source: 'personal_agent', personal_agent: SCOUT, personal_agent_name: 'Scout', run_id: 'run-1', trigger: 'schedule', routine: 'Morning brief', agent_mode: 'scheduled' }),
     thread('thr-del', 'Agent: Scout', dir(SCOUT), { source: 'personal_agent', personal_agent: SCOUT, personal_agent_name: 'Scout', delegated_by_agent: MAIN, delegated_by_name: 'Otto' }, 'working', 'thr-chat'),
-  ] }));
+  ];
+  await page.route(`**/api/v1/workspaces/${ws}/runtime-sessions`, (r) => r.fulfill({ json: threads }));
+  await page.route('**/api/v1/runtime-sessions', (r) => r.fulfill({ json: threads }));
   return ws;
 }
 
@@ -89,12 +91,15 @@ test('Focus keeps one conversation with agent switching and contextual sheets â€
   await expect(page.getByTestId('pa-rail')).toHaveCount(0);
   await expect(page.getByTestId('pa-side-panel')).toHaveCount(0);
   await expect(page.locator('h1')).toHaveCount(1);
+  await picker.click();
+  await expect(page.getByRole('menuitem').first()).toContainText('Otto');
+  await expectFullyInViewport(page, page.getByRole('menu'));
+  await page.getByRole('menuitem', { name: /Otto Â· Main agent/ }).click();
+  await expect(page).toHaveURL(new RegExp(`#/personal-agents/${MAIN}$`));
   await page.getByRole('button', { name: 'What are my agents up to?' }).click();
   await expect(page.getByTestId('pa-composer')).toHaveValue('What are my agents up to?');
   await expect(page.getByTestId('pa-handoffs')).toContainText('Scout');
   await picker.click();
-  await expect(page.getByRole('menuitem').first()).toContainText('Otto');
-  await expectFullyInViewport(page, page.getByRole('menu'));
   await page.getByRole('menuitem', { name: 'Scout Â· Working' }).click();
   await expect(page).toHaveURL(new RegExp(`#/personal-agents/${SCOUT}$`));
   await expect(page.getByTestId('pa-composer')).toHaveAttribute('aria-label', 'Message Scout');
@@ -150,8 +155,7 @@ test('Focus keeps one conversation with agent switching and contextual sheets â€
     await page.keyboard.press('Escape');
   }
 
-  await picker.click();
-  await page.getByRole('menuitem', { name: 'New agentâ€¦' }).click();
+  await page.getByTestId('page-header').getByRole('button', { name: 'New agent', exact: true }).click();
   const create = page.getByRole('dialog', { name: 'New agent', exact: true });
   await expect(create.getByLabel('Name', { exact: true })).toBeVisible();
   await expect(create.getByLabel('What it does')).toBeVisible();
@@ -162,11 +166,20 @@ test('Focus keeps one conversation with agent switching and contextual sheets â€
 
   for (const width of [1024, 390, 320]) {
     await page.setViewportSize({ width, height: 844 });
-    await expect(page.getByRole('button', { name: 'Routines', exact: true })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'History', exact: true })).toBeVisible();
     await expectFullyInViewport(page, picker);
     await expectNoHorizontalOverflow(page);
-    await page.getByRole('button', { name: 'Routines', exact: true }).click();
+    const routinesAction = page.getByRole('button', { name: 'Routines', exact: true });
+    const historyAction = page.getByRole('button', { name: 'History', exact: true });
+    await page.getByTestId('page-header').getByRole('button', { name: 'More actions', exact: true }).click();
+    const overflow = page.getByRole('menu');
+    await expect(historyAction.or(overflow.getByText('History', { exact: true }))).toBeVisible();
+    const routinesOverflow = overflow.getByText('Routines', { exact: true });
+    if (await routinesOverflow.isVisible()) {
+      await routinesOverflow.click();
+    } else {
+      await page.keyboard.press('Escape');
+      await routinesAction.click();
+    }
     await expectFullyInViewport(page, routines);
     await page.getByTestId('pa-routines-pane-close').click();
     await expect(routines).toBeHidden();
@@ -180,8 +193,8 @@ test('phone Focus keeps settings, memory, history and nested routine forms usabl
     await page.setViewportSize({ width, height });
     await page.goto(`/#/personal-agents/${SCOUT}`);
     await page.getByTestId('pa-composer').fill('Keep my phone draft');
-    await page.getByRole('button', { name: 'More for Scout', exact: true }).click();
-    await page.getByRole('menuitem', { name: 'Settings', exact: true }).click();
+    await page.getByTestId('page-header').getByRole('button', { name: 'More actions', exact: true }).click();
+    await page.getByRole('menu').getByRole('menuitem', { name: 'Settings', exact: true }).click();
     const settings = page.getByRole('dialog').filter({ has: page.getByRole('tablist', { name: 'Agent sections', exact: true }) });
     for (const name of ['Memory', 'Runs', 'About']) {
       await settings.getByRole('tab', { name, exact: true }).click();

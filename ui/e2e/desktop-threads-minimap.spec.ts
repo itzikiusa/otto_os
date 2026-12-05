@@ -44,7 +44,7 @@ test('a long thread has a minimap: marks, hover label, click jumps, the current 
   // Following the bottom: the last turn is lit.
   await expect(ticks.nth(9)).toHaveAttribute('aria-current', 'location');
   await ticks.nth(1).hover();
-  await expect(rail.getByTestId('runtime-minimap-label')).toHaveText('Question number 2: what about part 2?');
+  await expect(rail.getByTestId('runtime-minimap-label')).toHaveText('2/10 · Question number 2: what about part 2?');
   await ticks.nth(1).click();
   const u2 = thread.locator('[data-rt-msg="u2"]');
   await expect(u2).toBeInViewport();

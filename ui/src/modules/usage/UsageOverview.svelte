@@ -44,8 +44,6 @@
 <div class="ov-wrap">
 <div class="ov">
   <div class="ov-main">
-    <RemainingLimits />
-
     {#if gate}
       {@render gate()}
     {:else if usage.summaryError}
@@ -57,7 +55,13 @@
     {#if gate}
       <!-- the gate says it -->
     {:else if summary && !hasUsage}
-      <EmptyState icon="chart" title="No usage in this window" body="Choose a longer window or All sessions to include activity outside Otto. New agent activity will appear here." />
+      <EmptyState
+        icon="chart"
+        title="No usage in this window"
+        body={admin && usage.ottoOnly
+          ? 'Choose a longer window or turn off Otto sessions only in More actions.'
+          : 'Choose a longer window. New agent activity will appear here.'}
+      />
     {:else if summary}
       <section class="spend read-prose" aria-label="Spend" data-testid="usage-spend">
         {#if outlook}
@@ -87,17 +91,17 @@
       </button>
     {/if}
   </div>
-  {#if !gate}
-    <aside class="ov-side" aria-label="Usage details">
-      <LazyMount lazy={UsageDetailsLazy} what="usage details" variant="compact" props={{ admin, floating: true }} />
-    </aside>
-  {/if}
+  <aside class="ov-side" aria-label="Limits and budgets">
+    <RemainingLimits />
+    {#if !gate}
+      <LazyMount lazy={UsageDetailsLazy} what="usage details" variant="compact" props={{ admin, floating: false }} />
+    {/if}
+  </aside>
 </div>
 </div>
 
 <style>
-  /* The reading column (760 px) with the details card beside it when the pane
-     has room for both; below that the card follows the column. */
+  /* Keep metrics and limits side by side when both columns have room. */
   .ov-wrap {
     container-type: inline-size;
   }
@@ -115,19 +119,23 @@
     min-inline-size: 0;
   }
   .ov-side {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-5);
     min-inline-size: 0;
   }
-  @container (min-width: 1100px) {
+  .ov-side :global([data-testid="usage-details"]) { background: var(--surface); border: 1px solid var(--separator); box-shadow: none; }
+  @container (min-width: 780px) {
     .ov {
-      grid-template-columns: minmax(0, var(--read-col)) 300px;
-    }
-    .ov-side {
-      position: sticky;
-      inset-block-start: 0;
-      align-self: start;
+      grid-template-columns: minmax(0, var(--read-col)) minmax(300px, 0.75fr);
+      max-inline-size: 1200px;
+      margin-inline: auto;
+      align-items: start;
     }
   }
   .spend {
+    border-block: 1px solid var(--separator);
+    padding-block: var(--sp-4);
     display: flex;
     flex-direction: column;
     gap: var(--sp-2);
@@ -136,11 +144,12 @@
     margin: 0;
   }
   .headline {
-    font-size: var(--fs-xl);
+    font-size: var(--fs-m);
     font-weight: 500;
     font-variant-numeric: tabular-nums;
   }
   .headline strong {
+    font-size: var(--fs-xl);
     font-weight: 600;
   }
   .sub {

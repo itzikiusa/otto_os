@@ -1,12 +1,12 @@
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
 import { apiCtx, seedWorkspace, seedShellSession } from './seed';
-import { openPage, openRightPanelTab } from './helpers';
+import { openPage } from './helpers';
 
 // Browser ⇄ agent embedding:
 //  - the Browser page hosts an agent dock (attach/start a session, its
 //    terminal, and an ask bar that submits page + marks + question);
-//  - the agent-mode right panel's Browser tab carries a v1/v2 switch, and v2
-//    embeds the Browser module with an ask bar targeting the active session.
+//  - the right panel embeds the Browser module with an ask bar aimed at the
+//    active session. The classic panel requires the native desktop shell.
 //
 // The reader-mode page fetch is mocked in the browser context (see
 // desktop-browser-reader.spec.ts for why — the daemon's fetch is netguard-
@@ -179,12 +179,21 @@ test('browser page: "New agent" creates a session bound to the dock without leav
   }
 });
 
-test('agent mode: the Session panel Browser tab embeds the module; Settings → Browser picks the classic panel', async ({ page }) => {
+async function openBrowserPanel(page: Page): Promise<void> {
+  const panel = page.locator('#side-panel-content');
+  if (!(await panel.isVisible())) await page.getByTestId('open-side-panel').click();
+  await panel.getByRole('button', { name: 'Open another tab' }).click();
+  await page.getByRole('menuitemcheckbox', { name: /^Browser(?: \d+)?$/ }).click();
+  await expect(page.getByTestId('rpanel-tab-browser')).toHaveAttribute('aria-selected', 'true');
+}
+
+test('agent mode: the Side panel stays on the Browser module in a web session', async ({ page }) => {
+  await page.route('**/api/v1/workspaces/*/browser/tabs', (route) => route.fulfill({ json: [] }));
   await openPage(page, 'agents');
   await page.getByRole('button', { name: /E2E Shell/ }).first().click();
   const panel = page.locator('.rpanel');
   await expect(panel).toBeVisible();
-  await openRightPanelTab(page, 'Browser');
+  await openBrowserPanel(page);
 
   // No version switch inside the panel any more — the choice is a setting.
   await expect(panel.getByRole('group', { name: 'Browser version' })).toHaveCount(0);
@@ -194,32 +203,21 @@ test('agent mode: the Session panel Browser tab embeds the module; Settings → 
   await expect(panel.getByPlaceholder('Search or enter URL…')).toHaveCount(0);
   const ask = panel.getByLabel('Ask the agent about this page');
   await expect(ask).toBeVisible();
+  await expect(ask).toBeDisabled();
   // No page open yet → disabled with the "open a page" hint, not the
   // "attach a session" one (the session is the pane beside it).
   await expect(ask).toHaveAttribute('placeholder', /Open a page first/);
   // No embedded dock inside the panel — the session IS the main pane.
   await expect(panel.getByRole('region', { name: 'Browser agent' })).toHaveCount(0);
 
-  // Settings → Browser: the classic per-session panel.
+  // The classic panel uses native tabs. A web session keeps the module even
+  // when this device has the classic preference.
   await openPage(page, 'settings/browser');
-  const classic = page.getByRole('radio', { name: /Classic session browser/ });
-  await classic.check();
-  await expect(classic).toBeChecked();
-
-  // The choice persists across a reload and the panel shows the classic browser.
+  await page.getByRole('radio', { name: /Classic session browser/ }).check();
   await page.reload();
-  await expect(page.locator('.shell')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByRole('radio', { name: /The Browser module/ })).toBeChecked();
   await openPage(page, 'agents');
   await page.getByRole('button', { name: /E2E Shell/ }).first().click();
-  await openRightPanelTab(page, 'Browser');
-  await expect(page.locator('.rpanel').getByPlaceholder('Search or enter URL…')).toBeVisible();
-  await expect(page.locator('.rpanel').getByPlaceholder('e.g. https://example.com', { exact: true })).toHaveCount(0);
-
-  // Back to the module restores it.
-  await openPage(page, 'settings/browser');
-  await page.getByRole('radio', { name: /The Browser module/ }).check();
-  await openPage(page, 'agents');
-  await page.getByRole('button', { name: /E2E Shell/ }).first().click();
-  await openRightPanelTab(page, 'Browser');
-  await expect(page.locator('.rpanel').getByPlaceholder('e.g. https://example.com', { exact: true })).toBeVisible();
+  await openBrowserPanel(page);
+  await expect(panel.getByPlaceholder('e.g. https://example.com', { exact: true })).toBeVisible();
 });

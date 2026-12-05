@@ -4,6 +4,7 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import InboxFold from '../../../lib/components/InboxFold.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
+  import { focusAppContent } from '../../../lib/announce.svelte';
   import { api } from '../../../lib/api/client';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { liveQuery, type LiveEvent } from '../../../lib/live';
@@ -171,14 +172,23 @@
   const allRows = $derived([...folds.needs, ...folds.running, ...folds.recent]);
   const focusedIdx = $derived(focusedRunId ? allRows.findIndex((r) => r.id === focusedRunId) : -1);
   const filtered = $derived(!!q || statusFilter !== 'all' || !!workflowFilter);
+  const noMatches = $derived(filtered && allRows.length === 0);
   const filterName = $derived(workflows.find((w) => w.id === workflowFilter)?.name ?? 'All workflows');
   const nothing = $derived(!loading && !error && !filtered && folds.needs.length + folds.running.length + folds.recent.length === 0);
+  const recentEmptyTitle = $derived.by(() => {
+    if (statusFilter === 'running') return noMatches ? 'No runs are running' : 'Running runs show above';
+    if (q) return `No finished runs match “${q}”`;
+    if (filtered) return 'No finished runs match these filters';
+    return next ? 'No finished runs in this batch' : 'No finished runs yet';
+  });
 
   // Perf: 1-minute tick for Needs you & Recent; 1 Hz tick ONLY for Running when >0 running.
   const calmNow = $derived(nowMinute());
   const liveNow = $derived(folds.running.length > 0 ? clockNow() : calmNow);
 
   function clearFilters(): void {
+    if (allRows.length) searchEl?.focus({ preventScroll: true });
+    else void focusAppContent();
     query = '';
     q = '';
     statusFilter = 'all';
@@ -260,7 +270,7 @@
     <button type="button" class="chip wfchip" aria-pressed={!!workflowFilter} data-testid="wf-runs-filter-workflow" onclick={pickWorkflow}>
       <span class="ellipsis">{filterName}</span><Icon name="chevronDown" size={12} />
     </button>
-    {#if filtered}
+    {#if filtered && (!noMatches || loading || error)}
       <button type="button" class="btn small ghost" onclick={clearFilters}>Clear</button>
     {/if}
   </div>
@@ -293,10 +303,8 @@
         {#if viewport.isPhone}{@render tools()}{/if}
         <LoadState what="runs" {loading} {error} empty={folds.recent.length === 0} onretry={() => reload++} rows={4}>
           {#snippet emptyView()}
-            <p class="none">
-              {statusFilter === 'running' ? (folds.running.length + folds.needs.length ? 'Running runs show above.' : 'No runs are running.') : q ? `No runs match “${q}”.` : filtered ? 'No runs match these filters.' : next ? 'No finished runs in this batch.' : 'No finished runs yet.'}
-              {#if filtered}<button type="button" class="btn small ghost" onclick={clearFilters}>Clear filters</button>{/if}
-            </p>
+            <EmptyState variant="panel" icon={filtered ? 'search' : 'play'} title={recentEmptyTitle}
+              actionLabel={noMatches ? 'Clear filters' : undefined} actionKind="secondary" onaction={clearFilters} />
           {/snippet}
           {#each folds.recent as run (run.id)}<RunRow {run} unread={isUnread(run)} now={calmNow} focused={focusedRunId === run.id} onopen={openRow} {menu} />{/each}
         </LoadState>
@@ -312,17 +320,19 @@
 </div>
 
 <style>
-  .runs-inbox { display: flex; flex-direction: column; gap: var(--sp-6); padding-block: var(--sp-6); }
+  .runs-inbox { display: flex; flex-direction: column; gap: var(--sp-4); padding-block: var(--sp-6); }
+  .runs-inbox > div + div { border-block-start: 1px solid var(--separator); padding-block-start: var(--sp-4); }
   .tools { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: var(--sp-2); min-inline-size: 0; }
-  .status-chips { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+  .status-chips { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); }
   .search {
     display: flex; align-items: center; gap: var(--sp-3); inline-size: 200px; max-inline-size: 100%; block-size: 28px;
     padding-inline: var(--sp-4); border: 1px solid var(--border-strong); border-radius: var(--radius-m); background: var(--surface); color: var(--text-dim);
   }
   .search:focus-within { border-color: var(--accent-line); box-shadow: 0 0 0 2px var(--accent-soft); }
   .search input { flex: 1; min-inline-size: 0; border: 0; background: transparent; color: var(--text); font: inherit; font-size: var(--fs-m); outline: none; }
+  .status-chips > button[aria-pressed='true'],
+  .wfchip[aria-pressed='true'] { background: var(--accent-soft); color: var(--accent-text); }
   .wfchip { max-inline-size: 180px; }
-  .none { margin: 0; padding: var(--sp-5); color: var(--text-dim); font-size: var(--fs-m); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .more { display: flex; justify-content: center; padding-block: var(--sp-4); }
   @media (max-width: 640px) {
     .runs-inbox { padding-inline: var(--sp-4); }

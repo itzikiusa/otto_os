@@ -138,9 +138,10 @@ test('monitor failed trends show an inline retry and recover', async ({ page }) 
   await page.route('**/monitor/series?*', r => failed ? r.fulfill({ status: 503, json: { code: 'upstream', message: 'Synthetic collector unavailable' } }) : r.fulfill({ json: { metric: 'recovered-metric', kind: 'gauge', step_secs: 60, points: [] } }));
   await openPage(page, 'kubernetes/monitor/ux-cluster/workloads');
   await page.locator('.wl-row').filter({ hasText: 'checkout-api' }).click();
-  await expect(page.getByTestId('k8s-monitor-workloads').getByText("Couldn’t load trends")).toBeVisible();
+  const workloads = page.getByTestId('k8s-monitor-workloads');
+  await expect(workloads.getByText("Couldn’t load trends")).toBeVisible();
   failed = false;
-  await page.getByRole('button', { name: 'Retry trends' }).click();
+  await workloads.getByRole('button', { name: 'Retry', exact: true }).click();
   await expect(page.locator('.detail')).toContainText('recovered-metric');
 });
 

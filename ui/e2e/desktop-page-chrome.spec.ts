@@ -43,7 +43,7 @@ const ROUTES = [
   'insights',
   'usage',
   'walkthroughs',
-  'settings/appearance',
+  'settings',
   'settings/users',
   'brokers',
 ];
@@ -58,7 +58,7 @@ test.beforeAll(async () => {
     data: {
       name: 'Chrome overflow workflow',
       description: 'e2e',
-      graph: { nodes: [{ id: 'a', kind: 'agent', name: 'a', x: 0, y: 0, params: null }], edges: [] },
+      graph: { nodes: [{ id: 'a', kind: 'agent_prompt', name: 'Review', x: 0, y: 0, params: { prompt: 'Review the latest changes' } }], edges: [] },
     },
   });
   expect(wf.ok(), await wf.text()).toBeTruthy();
@@ -90,6 +90,10 @@ test('every top-level page renders exactly one PageHeader at one height', async 
     await gotoRoute(page, route);
     await expect(header.first(), `${route}: page header`).toBeVisible({ timeout: 20_000 });
     await expect(header, `${route}: exactly one page header`).toHaveCount(1);
+    if (route === 'settings') {
+      await expect(header.getByRole('heading', { level: 1 })).toContainText('Appearance');
+      await expect(page.getByTestId('settings-nav').locator('[aria-current="page"]')).toHaveAccessibleName('Appearance');
+    }
     const title = (await header.locator('h1').first().textContent())?.trim() ?? '';
     expect(title.length, `${route}: header title`).toBeGreaterThan(0);
     // The fixed bar row (tabs placed "below" add a second row under it).
@@ -112,10 +116,10 @@ test('the Agents page keeps its session TabBar instead of a PageHeader', async (
 
 test('header actions overflow into a ⋯ menu that stays inside the viewport', async ({ page }) => {
   await page.setViewportSize({ width: 1100, height: 700 });
-  await gotoRoute(page, 'workflows');
-  // The workflow auto-opens (single item) → the editor's action row.
-  const header = page.locator('[data-testid="page-header"]');
-  await expect(header.locator('h1')).toContainText('Chrome overflow workflow', { timeout: 20_000 });
+  await gotoRoute(page, 'workflows/all');
+  await page.getByTestId('wf-workflow-row').getByRole('button', { name: /^Chrome overflow workflow/ }).click();
+  const header = page.getByTestId('page-header');
+  await expect(header.getByRole('heading', { level: 1 })).toContainText('Chrome overflow workflow');
 
   // Actions never wrap: the bar keeps its single-row height…
   const row = await header.locator('.ph-row').boundingBox();
@@ -138,10 +142,10 @@ test('header actions overflow into a ⋯ menu that stays inside the viewport', a
   await more.click();
   const menu = page.locator('.ctx-menu');
   await expect(menu).toBeVisible();
-  await page.waitForTimeout(100); // post-render clamp (rAF)
-  await expectFullyInViewport(page, menu, 'header overflow menu');
-  // The collapsed controls are real menu rows, labelled from their buttons.
-  await expect(menu.getByRole('menuitem', { name: 'Tidy' })).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: 'Validate', exact: true })).toBeVisible();
+  await expect(async () => {
+    await expectFullyInViewport(page, menu, 'header overflow menu');
+  }).toPass({ timeout: 2_000 });
   await page.keyboard.press('Escape');
   await expect(menu).toHaveCount(0);
 
@@ -196,8 +200,10 @@ test('ambient backdrop shows through chrome only; reduce transparency goes opaqu
   expect(await page.evaluate(() => localStorage.getItem('otto_ambient'))).toBe('wallpaper');
 
   // Reduce transparency: opaque sidebar, no blur, no backdrop anywhere.
-  const reduce = page.getByRole('checkbox', { name: 'Reduce transparency' });
-  await reduce.check();
+  const reduce = page.getByRole('switch', { name: 'Reduce transparency' });
+  await expect(reduce).not.toBeChecked();
+  await reduce.click();
+  await expect(reduce).toBeChecked();
   await expect(html).toHaveAttribute('data-transparency', 'reduced');
   expect(await art()).toBe('none');
   const opaque = await paint('.sidebar-material');
@@ -205,7 +211,8 @@ test('ambient backdrop shows through chrome only; reduce transparency goes opaqu
   expect(opaque.color).not.toMatch(translucent);
 
   // None: plain window colours, persisted across a reload.
-  await reduce.uncheck();
+  await reduce.click();
+  await expect(reduce).not.toBeChecked();
   await page.locator('[data-ambient-option="none"]').click();
   await page.reload();
   await expect(page.locator('.shell')).toBeVisible({ timeout: 30_000 });

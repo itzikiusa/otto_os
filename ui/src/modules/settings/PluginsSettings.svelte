@@ -213,10 +213,7 @@
     {/snippet}
   </PageHeader>
   <PageBody width="readable">
-  <SectionIntro>
-    Install from a local folder or a git URL, then enable it to run. A plugin runs as its own process on this Mac —
-    install only code you trust. Grant non-root users access to a plugin in <strong>Settings → Users</strong>.
-  </SectionIntro>
+  <SectionIntro>Install trusted plugins from a local folder or Git URL, then grant access under <strong>Settings → Users</strong>.</SectionIntro>
 
   <div class="install">
     <label class="sr-only" for="plugin-source">Plugin source</label>
@@ -282,7 +279,7 @@
           </div>
           <div class="pactions">
             {#if stopped(p)}
-              <button class="btn small primary" onclick={() => void startAgain(p)} disabled={busy !== null}>
+              <button class="btn small" onclick={() => void startAgain(p)} disabled={busy !== null}>
                 {busy === p.slug ? 'Starting…' : 'Start again'}
               </button>
             {:else if p.enabled && p.exec.length > 0}

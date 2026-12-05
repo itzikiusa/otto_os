@@ -297,8 +297,7 @@
         <div class="ag-content">
           <section class="access-groups" aria-label="Groups">
             <SectionIntro>
-              Groups grant access to resources, not pages: <strong>users still need page access in Settings → Users.</strong>
-              Role presets are reusable sets of operations you copy into a resource rule.
+              Groups grant access to resources for users with page access in <strong>Settings → Users</strong>.
             </SectionIntro>
             {#if error}<p class="error" use:announceShown={{ text: error, assertive: true }}><Icon name="warning" size={12} /> {error}</p>{/if}
         <fieldset disabled={busy} class="detail">
@@ -373,7 +372,7 @@
         <div class="ag-content">
           <section class="access-groups" aria-label="Role presets">
             <p class="hint">
-              Copy a preset into a resource rule. Editing a preset does not change existing rules.
+              Copy a reusable set of operations into a resource rule. Editing a preset does not change existing rules.
             </p>
             {#if error}<p class="error" use:announceShown={{ text: error, assertive: true }}><Icon name="warning" size={12} /> {error}</p>{/if}
         <fieldset disabled={busy} class="detail">

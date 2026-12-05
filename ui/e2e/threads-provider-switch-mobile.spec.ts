@@ -80,7 +80,7 @@ test('codex → claude on a 390 px phone: arm in the sheet, the line and the div
   await expectFullyInViewport(page, picker, 'model picker');
   await picker.getByTestId('model-picker-provider-claude').tap();
   await expect(picker.getByTestId('model-picker-switch-hint')).toBeVisible();
-  await picker.getByRole('button', { name: 'Default model' }).tap();
+  await picker.getByRole('option', { name: 'Default model', exact: true }).tap();
   await expect(picker).toHaveCount(0); // a pick that arms the switch closes the picker
   const notice = thread.getByTestId('runtime-switch-notice');
   await expect(notice).toContainText('Next message continues on Claude Code');

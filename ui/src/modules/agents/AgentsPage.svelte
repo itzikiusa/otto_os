@@ -15,6 +15,8 @@
   import { activity } from '../../lib/stores/activity.svelte';
   import { router } from '../../lib/router.svelte';
   import { lsGet, lsSet } from '../../lib/storage';
+  import { initialSelection, rememberSelection } from '../../lib/lastSelection';
+  import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import Splits from './Splits.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { startThreadFeeds, threadFeeds } from './threadFeeds.svelte';
@@ -24,7 +26,7 @@
   import { sessionVerbsApply } from '../../lib/stores/sessionScope';
   import { registry } from '../../lib/commands.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
-  import { nextNeedsYouSession, visibleInboxThreads } from './agentsInbox';
+  import { byRecent, nextNeedsYouSession, visibleInboxThreads } from './agentsInbox';
   import { agentsInboxState } from './agentsInboxState.svelte';
   import { isForeground } from '../../lib/stores/sessionBuckets';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -32,6 +34,11 @@
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { rightPanel } from '../../lib/stores/rightPanel.svelte';
+  import AgentsToolbar, { type AgentToolbarAction } from './AgentsToolbar.svelte';
+  import PageBody from '../../lib/components/PageBody.svelte';
+  import { customizeViewItems, type ViewCustomization } from '../../lib/components/CustomizeViewButton.svelte';
+  import { pagePrefs } from '../../lib/stores/pagePrefs.svelte';
+  import { layout } from '../../lib/stores/splitLayout.svelte';
 
   const TiledView = lazyComponent(() => import('./TiledView.svelte'));
   const FirstRunCoach = lazyComponent(() => import('./FirstRunCoach.svelte'));
@@ -75,9 +82,71 @@
   });
 
   const tiled = $derived(ws.viewMode === 'tiled');
+  let wasTiled = untrack(() => tiled);
+  $effect.pre(() => {
+    if (tiled && !wasTiled) ws.maximizedId = null;
+    wasTiled = tiled;
+  });
+  let equalizeTiles = $state.raw<(() => void) | undefined>();
+  const tileMenuItem: MenuItem | undefined = $derived(
+    tiled && equalizeTiles ? { label: 'Equalize tiles', icon: 'grid', action: equalizeTiles } : undefined,
+  );
+  function setEqualizeTiles(action: (() => void) | undefined): void {
+    equalizeTiles = action;
+  }
+
+  const agentView = {
+    pageId: 'agents',
+    actions: [
+      { id: 'next-needs-you', label: 'Next session that needs you' },
+      { id: 'focus-tab', label: 'Focus active tab' },
+      { id: 'split-view', label: 'Show split view' },
+      { id: 'equalize-tiles', label: 'Equalize tiles' },
+    ],
+    defaultActions: ['next-needs-you'],
+    views: [
+      { id: 'single', label: 'Focused Tab' },
+      { id: 'split', label: 'Split View' },
+      { id: 'tiled', label: 'Tiled Grid' },
+    ],
+    fallbackView: 'single',
+  } satisfies ViewCustomization;
+  type AgentView = 'single' | 'split' | 'tiled';
+  const preferredView = untrack(() => pagePrefs.defaultView(agentView.pageId, ''));
+  let defaultApplied = false;
+
+  function showLayout(view: AgentView): void {
+    defaultApplied = true;
+    ws.maximizedId = null;
+    ws.setViewMode(view === 'tiled' ? 'tiled' : 'tabs');
+    const active = ws.activeSessionId;
+    if (!active) return;
+    if (view === 'single' && ws.panes.length > 1) ws.maximizedId = active;
+    if (view === 'split' && ws.panes.length === 1 && !viewport.navDrawer) {
+      const beside = byRecent(ws.mainSessions).find((s) => s.id !== active);
+      if (beside) {
+        ws.openInSplit(beside.id);
+        ws.openSession(active);
+      } else {
+        layout.splitFocused('col');
+      }
+    }
+  }
+
+  const toolbarControls: AgentToolbarAction[] = $derived([
+    { id: 'next-needs-you', label: 'Next session that needs you', icon: 'hand', action: (): void => void openNextNeedsYou() },
+    { id: 'focus-tab', label: 'Focus active tab', icon: 'square', checked: !tiled && (ws.panes.length === 1 || !!ws.maximizedId), disabled: !ws.activeSessionId, action: () => showLayout('single') },
+    { id: 'split-view', label: 'Show split view', icon: 'split', checked: !tiled && ws.panes.length > 1 && !ws.maximizedId, disabled: !ws.activeSessionId, action: () => showLayout('split') },
+    ...(equalizeTiles && tiled ? [{ id: 'equalize-tiles', label: 'Equalize tiles', icon: 'grid' as const, action: equalizeTiles }] : []),
+  ]);
+  const phoneMenu = (): MenuItem[] => [
+    toolbarControls[0],
+    { label: 'Customize view', icon: 'sliders', action: () => ctxMenu.showAt(null, customizeViewItems(agentView), { align: 'end' }) },
+  ];
 
   /** Phone: `#/agents` is the list, `#/agents/<id>` the session (pushed). */
   const sessionRouted = $derived(!!router.parts[1]);
+  const routedTile = $derived(viewport.navDrawer && router.module === 'agents' ? router.parts[1] : undefined);
   onMount(() =>
     foldNavWhileMounted({
       get: () => lsGet('otto_agents_fold_nav') !== '0',
@@ -210,40 +279,61 @@
     return () => window.removeEventListener('keydown', onKey);
   });
 
-  // Never open onto a "pick one" void when there are sessions: once per
-  // workspace, if its restored layout has no panes, open the most recently
-  // active session. Only on ARRIVAL — closing the last tab later leaves the
-  // empty state alone (the user just chose that). An arrival that already
-  // names its session (`#/agents/<id>` — a Home box, a notification, ⌘K) is
-  // never overridden: its pane may not exist yet when this runs, and opening
-  // the latest session here used to jump away from the one just clicked.
-  let autoOpenedFor: string | null | undefined = undefined;
+  const selectionKey = $derived(`agents.${ws.currentId ?? SCRATCH_WORKSPACE_ID}`);
+  const openableSessions = $derived(ws.currentId === null ? ws.mainSessions : [...ws.mainSessions, ...ws.scratchSessions]);
+  $effect(() => {
+    if (defaultApplied || !ws.layoutReady || ws.sessionsLoading || pageKeyOf(router.parts) !== 'agents') return;
+    const preferred = preferredView;
+    if (preferred !== 'single' && preferred !== 'split' && preferred !== 'tiled') {
+      defaultApplied = true;
+      return;
+    }
+    // Let a deep link finish opening its tab before focusing or splitting it.
+    if (preferred !== 'tiled' && !viewport.navDrawer) {
+      const target = router.parts[1];
+      if (target ? ws.activeSessionId !== target : !ws.activeSessionId && openableSessions.length > 0) return;
+    }
+    untrack(() => showLayout(preferred));
+  });
+  $effect(() => {
+    if (ws.layoutReady && ws.activeSessionId) rememberSelection(selectionKey, ws.activeSessionId);
+  });
+
+  // Restore a remembered session when arriving at a workspace with no panes.
+  // Once the page has a pane, closing it is intentional and must not reopen it.
+  let autoOpenedFor: string | undefined;
   $effect(() => {
     if (!ws.layoutReady || ws.sessionsLoading || ws.sessionsError) return;
-    const key = ws.currentId;
+    const key = selectionKey;
     if (autoOpenedFor === key) return;
-    // Read the hash, not the router: it already names the next page (or
-    // session) while that hashchange is queued or the page's chunk loads, and
-    // opening a session then overwrote it and pulled the person back.
+    // The hash may already name the next page or session while hashchange is
+    // queued. Wait on a named session; if stale, the router drops it to Agents.
     const target = window.location.hash.replace(/^#\/?/, '').split('/');
-    // A named session not open yet is not the arrival: a remembered one
-    // deleted since is dropped for `#/agents`, which then opens the latest.
-    if (target[1] && router.parts[1] === target[1] && ws.activeSessionId !== target[1]) return;
+    if (pageKeyOf(router.parts) !== 'agents' || pageKeyOf(target) !== 'agents') return;
+    if (target[1]) {
+      if (ws.activeSessionId === target[1]) autoOpenedFor = key;
+      return;
+    }
+    if (ws.panes.length > 0) {
+      autoOpenedFor = key;
+      return;
+    }
+    if (viewport.navDrawer || ctxMenu.open || ui.overlayOpen || (tiled && (defaultApplied || preferredView === 'tiled'))) return;
+    const id = initialSelection(key, byRecent(openableSessions), (s) => s.id);
+    if (!id) return;
     autoOpenedFor = key;
-    if (untrack(() => pageKeyOf(target)) !== 'agents' || target[1] || viewport.isPhone) return;
-    if (ws.panes.length > 0 || tiled) return;
-    const latest = [...ws.mainSessions].sort(
-      (a, b) => Date.parse(b.last_active_at) - Date.parse(a.last_active_at),
-    )[0];
-    if (latest) ws.navigateToSession(latest.id);
+    ws.navigateToSession(id);
   });
 </script>
 
 <div class="agents-page">
 {#if viewport.navDrawer && !sessionRouted}
   <!-- Phone: the list page's one header row (☰ · Sessions N · New · ⋯ · Side panel). -->
-  {#if PhoneHeader.component}<PhoneHeader.component title="Agents" />{/if}
+  {#if PhoneHeader.component}<PhoneHeader.component title="Agents" more={phoneMenu} />{/if}
+{:else if !viewport.navDrawer}
+  <AgentsToolbar view={agentView} controls={toolbarControls} />
 {/if}
+<PageBody width="full" padded={false} fill>
 <div class="agents">
   <ListDetail
     module="agents"
@@ -253,7 +343,7 @@
     empty={listEmpty}
     legacy={{ w: 'agents.inboxW', hidden: () => (lsGet('otto_agents_inbox_hidden') === '1' ? true : null) }}
   >
-    {#snippet list()}<AgentsInbox />{/snippet}
+    {#snippet list()}<AgentsInbox {tileMenuItem} />{/snippet}
   <div class="agents-body">
   <!-- Scratch-session discovery can begin after the no-workspace coach has
        accepted a draft. Keep that form mounted; real workspace navigation
@@ -264,31 +354,19 @@
   {#if ws.sessionsError && !ws.layoutReady}
     <!-- A failed selection must not mount another workspace's panes. -->
   {:else if ws.sessionsLoading && ws.sessions.length === 0 && !preserveCoachDraft}
-    <div style="padding: 16px">
-      <Skeleton rows={3} height={48} />
-    </div>
+    <Skeleton rows={3} height={48} label="sessions" />
   {:else if tiled}
-    <LazyMount lazy={TiledView} what="the tiled view" variant="panel" />
+    <LazyMount lazy={TiledView} what="the tiled view" variant="panel" props={{ onequalize: setEqualizeTiles, routedTile }} />
   {:else if ws.panes.length === 0}
     {#if showCoach}
       <LazyMount lazy={FirstRunCoach} what="the getting-started guide" variant="panel" props={{ ondismiss: () => (coachDismissed = true) }} />
     {:else if coachPending}
-      <div style="padding: 16px"><Skeleton rows={3} height={48} /></div>
+      <Skeleton rows={3} height={48} label="sessions" />
     {:else if ws.activeSessions.length === 0}
       <EmptyState
         icon="terminal"
         title="No sessions yet"
         body="Start an agent (Claude, Codex) or a plain shell in this workspace (⌘T). Sessions keep running even when you close the app."
-        variant="page"
-        actionIcon="plus"
-        actionLabel="New session…"
-        onaction={() => (ui.newSessionOpen = true)}
-      />
-    {:else}
-      <EmptyState
-        icon="terminal"
-        title="No open tabs"
-        body="Pick a session in the list, switch to tiled view, or start a new one (⌘T)."
         variant="page"
         actionIcon="plus"
         actionLabel="New session…"
@@ -301,6 +379,7 @@
   </div>
   </ListDetail>
 </div>
+</PageBody>
 </div>
 
 <style>

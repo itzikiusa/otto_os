@@ -1,14 +1,10 @@
 import { test, expect, type Locator, type Page } from '@playwright/test';
-import { EXPECT, VERBS, VERB_STATES, seedVerbRepos, type VerbState } from './git-header-verbs-fixture';
+import { EXPECT, VERB_STATES, seedVerbRepos, type VerbState } from './git-header-verbs-fixture';
 import { expectNoHorizontalOverflow } from './helpers';
 
-// The everyday verbs stay one visible click away (the owner's rule: "pull,
-// push, stash, pop — they always should be visible"). 0.5.0 moved all but
-// Fetch into the header's ⋯. On four real repositories (local bare remotes,
-// a real-length branch name, four repo tabs open) the header shows Fetch ·
-// Pull · Push · Stash · Pop as labelled buttons in one row, each enabled only
-// when it can do something; a narrow window turns labels into icons
-// (Stash, Pop, Fetch first) and never moves them into ⋯.
+// Pull, Push, Stash and Pop are pinned by default. Fetch starts in
+// More actions and can be pinned from Customize view.
+const VERBS = ['Pull', 'Push', 'Stash', 'Pop'] as const;
 
 test.use({ serviceWorkers: 'block' });
 const SHOTS = process.env.OTTO_E2E_SHOTS;
@@ -24,13 +20,13 @@ const verb = (page: Page, name: string): Locator => header(page).getByRole('butt
 async function open(page: Page, state: VerbState, view = 'graph'): Promise<void> {
   // Every repo open as a tab (the strip a daily user has), this one active.
   await page.addInitScript(() => localStorage.setItem('otto_firstrun_dismissed', '1'));
-  await page.goto(`/#/git/${ids[state]}/${view}`);
+  await page.goto(`/#/git/${ids[state]}${view ? '/' + view : ''}`);
   await expect(page.locator('.gitpage')).toBeVisible({ timeout: 30_000 });
   // The views are the page's sections row under the header (design.md §7.14).
   await expect(page.locator('.gitpage .git-views')).toBeVisible({ timeout: 25_000 });
 }
 
-test('the five verbs are visible, labelled and enabled by state at 1440', async ({ page }) => {
+test('the four pinned verbs are visible, labelled and enabled by state at 1440', async ({ page }) => {
   test.setTimeout(120_000);
   await page.setViewportSize({ width: 1440, height: 900 });
   // Open all four as tabs first.
@@ -41,7 +37,7 @@ test('the five verbs are visible, labelled and enabled by state at 1440', async 
     const xs = await Promise.all(VERBS.map((v) => verb(page, v).boundingBox()));
     for (const [i, v] of VERBS.entries()) {
       const b = verb(page, v);
-      // In Fetch · Pull · Push · Stash · Pop order; Pull and Push always say their word.
+      // In Pull · Push · Stash · Pop order; Pull and Push always say their word.
       if (v === 'Pull' || v === 'Push') await expect(b, `${s}: ${v} labelled`).not.toHaveClass(/icon-only/);
       if (i > 0) expect(xs[i]!.x, `${v} after ${VERBS[i - 1]}`).toBeGreaterThan(xs[i - 1]!.x);
       const want = EXPECT[s][v];
@@ -58,11 +54,13 @@ test('the five verbs are visible, labelled and enabled by state at 1440', async 
     expect(Math.round(row!.height)).toBeLessThanOrEqual(46);
     expect(await page.locator('.git-header .ph-actions-wrap').evaluate((w) => w.scrollWidth - w.clientWidth)).toBeLessThanOrEqual(1);
     await expectNoHorizontalOverflow(page);
-    // ⋯ keeps only the rare ones: no duplicates of the visible verbs.
+    // Fetch is in the menu alongside the less frequent actions.
     await page.locator('.git-header .ph-more').click();
     const menu = page.locator('.ctx-menu');
     await expect(menu.getByRole('menuitem', { name: /^New branch/ })).toBeVisible();
-    await expect(menu.getByRole('menuitem', { name: /^(Pull|Push|Publish|Stash changes|Pop stash|Fetch)\b/ })).toHaveCount(0);
+    await expect(verb(page, 'Fetch')).toHaveCount(0);
+    await expect(menu.getByRole('menuitem', { name: 'Fetch', exact: true })).toBeEnabled();
+    await expect(menu.getByRole('menuitem', { name: /^(Pull|Push|Publish|Stash|Pop)$/ })).toHaveCount(0);
     await page.keyboard.press('Escape');
     if (SHOTS) {
       for (const scheme of ['light', 'dark'] as const) {
@@ -92,7 +90,7 @@ test('Pull keeps its modes on the caret; Pop lists the stashes', async ({ page }
   await page.keyboard.press('Escape');
 });
 
-test('narrow window: labels turn into icons (Stash, Pop, Fetch first), nothing moves into ⋯', async ({ page }) => {
+test('narrow window: pinned verbs stay in the toolbar as labels collapse', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   for (const s of VERB_STATES) await open(page, s);
   await open(page, 'behind');
@@ -105,14 +103,44 @@ test('narrow window: labels turn into icons (Stash, Pop, Fetch first), nothing m
     await expect(header(page).locator('[data-ph-hidden]')).toHaveCount(0);
     const labelled = await Promise.all(VERBS.map(async (v) => !/icon-only/.test((await verb(page, v).getAttribute('class')) ?? '')));
     const at = Object.fromEntries(VERBS.map((v, i) => [v, labelled[i]]));
-    console.log('LABELS', w, JSON.stringify(at));
-    // Collapse order: Stash, then Pop, then Fetch; Pull and Push keep their labels longest.
-    if (!at.Pull || !at.Push) expect(at.Fetch || at.Stash || at.Pop, `${w}: Pull/Push lost labels first`).toBe(false);
-    if (at.Stash) expect(at.Pop && at.Fetch, `${w}: Stash collapses first`).toBe(true);
-    if (at.Pop) expect(at.Fetch, `${w}: Pop before Fetch`).toBe(true);
+    // Stash collapses first, then Pop. Pull and Push keep their labels longest.
+    if (!at.Pull || !at.Push) expect(at.Stash || at.Pop, `${w}: both stash verbs collapse before Pull and Push`).toBe(false);
+    if (at.Stash) expect(at.Pop, `${w}: Stash collapses before Pop`).toBe(true);
     const row = await page.locator('.git-header .ph-row').boundingBox();
     expect(Math.round(row!.height)).toBeLessThanOrEqual(46);
     await expectNoHorizontalOverflow(page);
   }
 });
 
+
+test('Customize view pins Fetch, persists it, and restores defaults', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, 'synced');
+  const customize = header(page).getByRole('button', { name: 'Customize view' });
+  const fetchChoice = page.getByRole('menuitemcheckbox', { name: 'Fetch', exact: true });
+  await expect(verb(page, 'Pull')).toBeVisible();
+  await expect(verb(page, 'Fetch')).toHaveCount(0);
+  await customize.click();
+  await expect(fetchChoice).toHaveAttribute('aria-checked', 'false');
+  await fetchChoice.click();
+  await expect(verb(page, 'Fetch')).toBeEnabled();
+  await page.reload();
+  await expect(verb(page, 'Fetch')).toBeEnabled();
+  await customize.click();
+  await expect(fetchChoice).toHaveAttribute('aria-checked', 'true');
+  await page.getByRole('menuitem', { name: 'Reset to defaults' }).click();
+  await expect(verb(page, 'Fetch')).toHaveCount(0);
+  await expect(verb(page, 'Pull')).toBeVisible();
+});
+
+test('phone width: opening a repository lands on the History graph', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(() => localStorage.setItem('otto_rail_expanded', '0'));
+  await open(page, 'synced', '');
+  const history = page.getByTestId('git-history');
+  await expect(page.getByRole('tab', { name: 'History' })).toHaveAttribute('aria-selected', 'true');
+  await expect(history.locator('.graph-row[data-sha]').first()).toBeVisible();
+  await expect(history.locator('.refs-panel')).toBeHidden();
+  await page.getByTestId('page-header').getByRole('button', { name: 'Back to Branches' }).click();
+  await expect(history.locator('.refs-panel')).toBeVisible();
+});

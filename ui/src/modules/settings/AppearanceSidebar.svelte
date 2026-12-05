@@ -1,6 +1,7 @@
 <script lang="ts">
   // Settings › Appearance › Sidebar (lazy: below the fold).
   import Icon from '../../lib/components/Icon.svelte';
+  import SettingToggle from './SettingToggle.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { plugins } from '../../lib/stores/plugins.svelte';
@@ -93,45 +94,49 @@
     </div>
     {#each sec.modules as m, i (m.id)}
       {@const fav = sidebarFavIds.includes(m.id)}
-      <div class="sidebar-row" class:row-hidden={ui.sidebarHidden.includes(m.id)}>
+      {@const hidden = ui.sidebarHidden.includes(m.id)}
+      <div class="sidebar-row" class:row-hidden={hidden}>
         <Icon name={m.icon} size={14} />
-        <span class="grow">{m.label}</span>
-        <button
-          class="sb-btn sb-star"
-          class:on={fav}
-          onclick={() => ui.toggleSidebarFavorite(m.id)}
-          title={fav ? 'Remove from Favorites' : 'Add to Favorites'}
-          aria-label={`Favorite ${m.label}`}
-          aria-pressed={fav}
+        <SettingToggle
+          label={m.label}
+          accessibleLabel={`Show ${m.label}`}
+          title={hidden ? 'Hidden' : 'Shown'}
+          checked={!hidden}
+          onchange={() => ui.toggleSidebarHidden(m.id)}
         >
-          <Icon name="star" size={13} />
-        </button>
-        <button
-          class="sb-btn"
-          onclick={() => moveSidebarItem(m.id, -1)}
-          disabled={i === 0}
-          title="Move up"
-          aria-label={`Move ${m.label} up`}
-        >
-          <Icon name="arrowUp" size={12} />
-        </button>
-        <button
-          class="sb-btn"
-          onclick={() => moveSidebarItem(m.id, 1)}
-          disabled={i === sec.modules.length - 1}
-          title="Move down"
-          aria-label={`Move ${m.label} down`}
-        >
-          <Icon name="arrowDown" size={12} />
-        </button>
-        <label class="sb-toggle" title={ui.sidebarHidden.includes(m.id) ? 'Hidden' : 'Shown'}>
-          <input
-            type="checkbox"
-            checked={!ui.sidebarHidden.includes(m.id)}
-            onchange={() => ui.toggleSidebarHidden(m.id)}
-            aria-label={`Show ${m.label}`}
-          />
-        </label>
+          {#snippet actions()}
+            <div class="sb-actions">
+              <button
+                class="sb-btn sb-star"
+                class:on={fav}
+                onclick={() => ui.toggleSidebarFavorite(m.id)}
+                title={fav ? 'Remove from Favorites' : 'Add to Favorites'}
+                aria-label={`Favorite ${m.label}`}
+                aria-pressed={fav}
+              >
+                <Icon name="star" size={13} />
+              </button>
+              <button
+                class="sb-btn"
+                onclick={() => moveSidebarItem(m.id, -1)}
+                disabled={i === 0}
+                title="Move up"
+                aria-label={`Move ${m.label} up`}
+              >
+                <Icon name="arrowUp" size={12} />
+              </button>
+              <button
+                class="sb-btn"
+                onclick={() => moveSidebarItem(m.id, 1)}
+                disabled={i === sec.modules.length - 1}
+                title="Move down"
+                aria-label={`Move ${m.label} down`}
+              >
+                <Icon name="arrowDown" size={12} />
+              </button>
+            </div>
+          {/snippet}
+        </SettingToggle>
       </div>
     {/each}
   {/each}
@@ -162,8 +167,8 @@
   .sidebar-row {
     display: flex;
     align-items: center;
-    gap: 8px;
-    height: 32px;
+    gap: var(--sp-4);
+    min-block-size: 32px;
     padding-block: 0; padding-inline: 8px 4px;
     border-radius: var(--radius-s);
     font-size: var(--fs-m);
@@ -197,9 +202,8 @@
     height: 22px;
   }
   .sidebar-group-label .sb-btn:last-child {
-    /* align with the rows' down arrow: skip the Show checkbox column
-       (row gap 8px + the 19px checkbox label) */
-    margin-inline-end: 28px;
+    /* Match the switch and gap so the arrows share the same column. */
+    margin-inline-end: 36px;
   }
   .sb-group-star {
     display: grid;
@@ -216,9 +220,13 @@
   .sidebar-group-label:first-child {
     padding-top: 2px;
   }
-  .sidebar-row .grow {
+  .sidebar-row > :global(.st) {
     flex: 1;
-    min-width: 0;
+    min-inline-size: 0;
+    column-gap: var(--sp-3);
+    padding-block: 0;
+  }
+  .sidebar-row :global(.st-label) {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -247,19 +255,14 @@
     opacity: var(--disabled-opacity);
     cursor: default;
   }
-  .sb-toggle {
-    display: grid;
-    place-items: center;
-    cursor: pointer;
-    padding-inline-start: 4px;
+  .sb-actions {
+    display: flex;
+    flex: none;
+    gap: var(--sp-4);
   }
-  .sb-toggle input {
-    /* No UA margins (they differ between WebKit and Chromium): the section
-       arrows' column offset above depends on this column's exact width. */
-    margin: 0;
-    width: 15px;
-    height: 15px;
-    accent-color: var(--accent);
-    cursor: pointer;
+  @media (pointer: coarse) {
+    .sidebar-group-label .sb-btn:last-child {
+      margin-inline-end: calc(var(--hit-min) + var(--sp-3));
+    }
   }
 </style>

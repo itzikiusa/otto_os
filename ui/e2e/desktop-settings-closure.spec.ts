@@ -35,9 +35,10 @@ for (const scheme of ['light', 'dark']) {
     await expect(page.getByLabel('Gmail address')).toBeDisabled();
     await expect(page.getByText('Choose Replace… below to change the app password and sender address together.')).toBeVisible();
     const links = page.getByTestId('active-share-links');
-    await links.scrollIntoViewIfNeeded();
     await expect(links.getByText('View only')).toBeVisible();
-    await expect(links.getByRole('button', { name: 'Revoke', exact: true })).toBeVisible();
+    const revoke = links.getByRole('button', { name: 'Revoke', exact: true });
+    await revoke.scrollIntoViewIfNeeded();
+    await expect(revoke).toBeInViewport();
     const row = links.locator('tbody tr').first();
     expect(await row.evaluate(el => getComputedStyle(el).display)).toBe('grid');
     expect(await row.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);

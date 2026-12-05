@@ -12,6 +12,7 @@
   import LoadState from '../../../lib/components/LoadState.svelte';
   import PageBody from '../../../lib/components/PageBody.svelte';
   import PageHeader from '../../../lib/components/PageHeader.svelte';
+  import StatusBadge from '../../../lib/components/StatusBadge.svelte';
   import { api, ApiError, baseUrl } from '../../../lib/api/client';
   import { events } from '../../../lib/events.svelte';
   import { copyWithToast } from '../../../lib/clipboard';
@@ -33,7 +34,7 @@
   import StepList from './StepList.svelte';
   import StepPane from './StepPane.svelte';
   import { cancelQueued, pauseRun, rereview, resumeRun, retryStep, steerRun, stopRun } from './runActions';
-  import { fallbackState, runTitle, runWord, stepDuration } from './runWords';
+  import { fallbackState, runMetrics, runTitle, runWord, stepDuration } from './runWords';
   import { annotateRetriedChildren, defaultSelection, entrySteps, loopChildren, mergeStepChildren, orderSteps, RESULT, reuseMergedNode, settledNodes, stepNumber, type MergedNodeCacheEntry, type StepChild } from './stepOrder';
   import { markRunOpened } from './seenRuns';
   import { registry } from '../../../lib/commands.svelte';
@@ -42,6 +43,7 @@
   interface Props {
     workspaceId: string;
     workflowId: string;
+    workflowLabel?: string;
     runId: string;
     nodeId?: string | null;
     childId?: string | null;
@@ -52,7 +54,7 @@
     /** "Run again…": the start form, pre-filled from this run's input. */
     onrunagain?: (run: WorkflowRun) => void;
   }
-  let { workspaceId, runId, nodeId = null, childId = null, onselect, onback, onopenworkflow, onrunagain }: Props = $props();
+  let { workspaceId, workflowLabel, runId, nodeId = null, childId = null, onselect, onback, onopenworkflow, onrunagain }: Props = $props();
 
   const sync = new RunSync();
   sync.track();
@@ -326,7 +328,15 @@
   const nodeName = (id: string) => steps.find((s) => s.id === id)?.name ?? id;
   const criteria = $derived(graphCriteria(graph));
   const failedNode = $derived(run?.overview?.failed_step?.node_id ?? run?.nodes.find((n) => n.status === 'error')?.node_id ?? null);
-  const title = $derived(run ? runTitle({ overview: run.overview ?? null, message: null, branch: null, repo: null, pr: null, workflowName: workflowName || 'Workflow' }) : 'Run');
+  const workflowTitle = $derived(workflowName || workflowLabel || 'Workflow');
+  const title = $derived(run ? runTitle({ overview: run.overview ?? null, message: null, branch: null, repo: null, pr: null, workflowName: workflowTitle }) : 'Run');
+  const runLabel = $derived(run ? `Run #${run.id.slice(-8)}` : 'Run');
+  const metrics = $derived(run ? runMetrics(run, now) : undefined);
+  const badgeWord = $derived(run && !stale ? runWord(run.overview ?? { state: runState, attention: [] }, { raw: run.status }) : word);
+  const crumbs = $derived(viewport.isPhone ? [] : [
+    { label: 'Workflows', onclick: onback },
+    ...(onopenworkflow ? [{ label: workflowTitle, onclick: onopenworkflow }] : []),
+  ]);
 
   function select(node: string, child: string | null): void {
     askedTab = null;
@@ -438,28 +448,28 @@
   }
 </script>
 
-<PageHeader title={pushed ? (openStep?.name ?? 'Result') : title} crumbs={workflowName && onopenworkflow && !viewport.isPhone ? [{ label: workflowName, onclick: onopenworkflow }] : []} {more}>
-  {#snippet leading()}
-    {#if !viewport.navDrawer}
-      <button type="button" class="icon-btn" aria-label="Back to runs" title="Back to runs" onclick={onback}><Icon name="chevronLeft" size={16} /></button>
-    {/if}
+<PageHeader title={pushed ? (openStep?.name ?? 'Result') : runLabel} subtitle={metrics} class="wf-run-header" {crumbs} {more}>
+  {#snippet titleContent()}
+    {#if pushed}{openStep?.name ?? 'Result'}{:else}<span title={run ? `${title} · ${run.id}` : undefined}>{runLabel}</span>{/if}
   {/snippet}
   {#snippet badge()}
-    {#if run && !viewport.isPhone}<span class="rword {word.tone}">{word.word}</span>{/if}
+    {#if run}
+      <StatusBadge status={{ key: runState, label: badgeWord.word, tone: badgeWord.tone || (runState === 'running' && !stale ? 'info' : 'neutral'), live: runState === 'running' && !stale }} testid="wf-run-status" />
+    {/if}
   {/snippet}
   {#snippet actions()}
     {#if run}
-      {#if !viewport.isPhone}<button type="button" class="icon-btn" data-overflow="1" aria-label="Copy link" title="Copy link" onclick={() => void copyWithToast(runDeepLink(window.location, run.workflow_id, run.id), 'Run link')}><Icon name="link" size={13} /></button>{/if}
+      {#if !viewport.isPhone}<button type="button" class="icon-btn" data-overflow="1" data-icon="link" data-label="Copy link" aria-label="Copy link" title="Copy link" onclick={() => void copyWithToast(runDeepLink(window.location, run.workflow_id, run.id), 'Run link')}><Icon name="link" size={13} /></button>{/if}
       {#if runState === 'queued'}
-        <button type="button" class="btn" data-testid="wf-run-cancel" onclick={() => void cancelQueued(run.id)}>Cancel run</button>
+        <button type="button" class="btn" data-testid="wf-run-cancel" data-icon="x" data-label="Cancel run" onclick={() => void cancelQueued(run.id)}>Cancel run</button>
       {:else if showStop}
-        <button type="button" class="btn danger" data-testid="wf-run-stop" data-label="Stop run…" onclick={() => void stopRun(run.id)}><Icon name="stop" size={13} />Stop run…</button>
+        <button type="button" class="btn danger" data-testid="wf-run-stop" data-label="Stop run…" data-overflow="-1" data-icon="stop" onclick={() => void stopRun(run.id)}><Icon name="stop" size={13} />Stop run…</button>
       {/if}
       {#if runState === 'failed' && onrunagain && !viewport.isPhone}
-        <button type="button" class="btn" data-testid="wf-run-edit-rerun" onclick={() => onrunagain(run)}>Edit inputs &amp; re-run…</button>
+        <button type="button" class="btn" data-testid="wf-run-edit-rerun" data-icon="edit" data-label="Edit inputs & re-run…" onclick={() => onrunagain(run)}>Edit inputs &amp; re-run…</button>
       {/if}
       {#if primary}
-        <button type="button" class="btn primary" data-testid="wf-run-primary" data-action={primary.action} onclick={primary.go}><Icon name={primary.icon} size={13} />{primary.label}</button>
+        <button type="button" class="btn primary" aria-label={primary.label} title={primary.label} data-testid="wf-run-primary" data-action={primary.action} onclick={primary.go}><Icon name={primary.icon} size={13} />{#if !viewport.isPhone}{primary.label}{/if}</button>
       {/if}
     {/if}
   {/snippet}
@@ -476,7 +486,7 @@
            Hide Run (⋯ / ⌘B, or the step's Maximize) gives the step the page. -->
       <ListDetail module="workflows" pane="run" name="Run" wide open={pushed} onback={() => onselect(null, null)}>
         {#snippet list()}
-          <ListPane testid="wf-run-column">
+          {#snippet runList()}
             <div class="col">
               {#if sync.checkpointsError}
                 <LoadState what="the loop history" variant="compact" error={sync.checkpointsError} empty onretry={() => sync.retryCheckpoints()} />
@@ -498,7 +508,13 @@
                 limits={run.limits}
               />
             </div>
-          </ListPane>
+          {/snippet}
+          {#if viewport.navDrawer}
+            <!-- The run owns the phone header so its badge and actions stay visible. -->
+            <aside class="run-list" aria-label="Run" data-testid="wf-run-column">{@render runList()}</aside>
+          {:else}
+            <ListPane testid="wf-run-column">{@render runList()}</ListPane>
+          {/if}
         {/snippet}
         <div class="pane-col">
           <StepPane {run} {sync} {workspaceId} {runState} cardNode={pushed || runState !== 'failed' ? null : failedNode} step={openStep} childId={selected.child} stepNo={openStep ? stepNumber(steps, openStep) : null} stepCount={steps.length} {now} tab={askedTab} {criteria} onselectchild={openStep ? selectChild : undefined} onprev={goPrevStep} onnext={goNextStep} hasPrev={hasPrevStep} hasNext={hasNextStep} />
@@ -509,7 +525,10 @@
 </PageBody>
 
 <style>
+  :global(.wf-run-header .ph-title-text) { font-size: var(--fs-xl); font-weight: 600; }
+  :global(.wf-run-header .ph-sub) { font-variant-numeric: tabular-nums; }
   .layout {
+    font-variant-numeric: tabular-nums;
     display: flex;
     flex: 1;
     min-block-size: 0;
@@ -525,6 +544,12 @@
   .col {
     padding-block: var(--sp-3) var(--sp-6);
   }
+  .run-list {
+    flex: 1;
+    min-block-size: 0;
+    overflow-y: auto;
+    padding-inline: var(--sp-4);
+  }
   .pane-col {
     flex: 1;
     min-inline-size: 0;
@@ -535,20 +560,6 @@
      ONLY Threads' own `.rt-scroll` scrolls — no nested scroller fighting it. */
   .pane-col:has(:global([data-conv-thread='1'])) {
     overflow: hidden;
-  }
-  .rword {
-    font-size: var(--fs-m);
-    font-weight: 600;
-    color: var(--text-dim);
-  }
-  .rword.danger {
-    color: var(--danger);
-  }
-  .rword.warning {
-    color: var(--warning);
-  }
-  .rword.success {
-    color: var(--success);
   }
   @media (max-width: 640px) {
     .pane-col {

@@ -308,17 +308,19 @@
     <div class="envs">
       {#if selected}
         <section class="editor" aria-label="Variables in {selected.name}">
-          <div class="ed-head">
-            <h3>{selected.name}</h3>
-            {#if selected.is_active}
-              <span class="dim">Active: requests use these values</span>
-            {:else}
-              <button class="btn small" onclick={() => void apiClient.activateEnvironment(selected.id)} disabled={!canEdit}>Make active</button>
-            {/if}
-            <span class="grow"></span>
-            <button class="icon-btn" onclick={(e) => menu(e, selected)} aria-label="Environment options" title="Environment options"><Icon name="more" size={14} /></button>
-            <button class="btn small primary" onclick={save} disabled={!canEdit || !dirty || saving || hasDuplicates} title={hasDuplicates ? 'Resolve duplicate variable names before saving' : 'Save changes (⌘S)'}>{saving ? 'Saving…' : 'Save changes'}</button>
-          </div>
+          <header class="ed-head">
+            <div class="ed-title">
+              <h2>{selected.name}</h2>
+              {#if selected.is_active}<span class="ed-status">Active: requests use these values</span>{/if}
+            </div>
+            <div class="ed-actions">
+              {#if !selected.is_active}
+                <button class="btn small" onclick={() => void apiClient.activateEnvironment(selected.id)} disabled={!canEdit}>Make active</button>
+              {/if}
+              <button class="btn small primary" onclick={save} disabled={!canEdit || !dirty || saving || hasDuplicates} title={hasDuplicates ? 'Resolve duplicate variable names before saving' : 'Save changes (⌘S)'}>{saving ? 'Saving…' : 'Save changes'}</button>
+              <button class="icon-btn" onclick={(e) => menu(e, selected)} aria-label="Environment options" title="Environment options"><Icon name="more" size={14} /></button>
+            </div>
+          </header>
 
           <p class="intro">
             Reusable values such as a base URL or a token. Write <code>{'{{name}}'}</code> in a URL, header, body or auth
@@ -351,7 +353,7 @@
                   oninput={(e) => updateRow(i, { value: (e.currentTarget as HTMLInputElement).value })}
                 />
                 <span class="vt-secret">
-                  <button class="icon-btn" class:on={row.secret} disabled={!canEdit}
+                  <button class="icon-btn" disabled={!canEdit}
                     title="Keep the value in the Keychain"
                     aria-label="Keep the value in the Keychain" aria-pressed={row.secret} onclick={() => void toggleSecret(i)}>
                     <Icon name={row.secret ? 'lock' : 'unlock'} size={14} />
@@ -406,15 +408,25 @@
   .ed-head {
     display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: 10px;
     flex-wrap: wrap;
   }
-  h3 {
+  .ed-title, .ed-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-inline-size: 0;
+  }
+  h2 {
     margin: 0;
     font-size: var(--fs-m);
     font-weight: 600;
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
   }
-  .dim {
+  .ed-status {
     font-size: var(--fs-s);
     color: var(--text-dim);
   }
@@ -453,7 +465,7 @@
     font-size: var(--fs-xs);
     color: var(--danger);
   }
-  .icon-btn.on {
+  .vt-secret > button[aria-pressed='true'] {
     color: var(--accent-text);
     background: var(--accent-soft);
   }

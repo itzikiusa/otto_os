@@ -39,11 +39,14 @@
     /** Last list-load failure (human text) — inline with Retry, never "no servers". */
     error?: string | null;
     selectedServerId: string | null;
+    rulesOpen: boolean;
+    showRulesButton: boolean;
+    onToggleRules: () => void;
     onReload: () => Promise<void> | void;
     onPatch: (s: McpServerDetail) => void;
     onSelect: (id: string) => void;
   }
-  let { wsId, servers, loading, error = null, selectedServerId, onReload, onPatch, onSelect }: Props = $props();
+  let { wsId, servers, loading, error = null, selectedServerId, rulesOpen, showRulesButton, onToggleRules, onReload, onPatch, onSelect }: Props = $props();
 
   let accessId = $state<string | null>(null);
   const can = (id: string, op: string) => resourceAccess.can('mcp_server',id,op,'mcp','admin');
@@ -61,10 +64,8 @@
       void resourceAccess.load('mcp_server', server.id);
     }
   });
-  let formOpen = $state(false);
   let editing = $state<McpServerDetail | null>(null);
   let editingGoverned = $state<McpServerDetail | null>(null);
-  let rulesOpen = $state(false);
   $effect(() => {
     void wsId;
     editing = null;
@@ -91,6 +92,8 @@
         (s.command?.toLowerCase().includes(q) ?? false),
     );
   });
+  const unhealthy = $derived(servers.filter((s) => s.enabled && serverRuns(s) === 'governed' && s.health_status === 'unhealthy').length);
+  const count = $derived(serverQuery.trim() ? `${filteredServers.length} of ${servers.length}` : plural(servers.length, 'server'));
 
   function bumpToolsRev(id: string): void {
     toolsRev = { ...toolsRev, [id]: (toolsRev[id] ?? 0) + 1 };
@@ -207,7 +210,6 @@
 
   /** Tooltip for a greyed-out row action — never a disabled button with no reason. */
   const NO_CONFIGURE = 'You need configure access to this server';
-  const ROOT_ONLY = 'Only an Otto admin can add MCP servers';
 
   function rowMenu(e: MouseEvent, s: McpServerDetail): void {
     onSelect(s.id);
@@ -293,26 +295,21 @@
 <div class="srv-row">
 <div class="servers">
   <div class="bar">
-    <span class="count">{serverQuery.trim() ? `${filteredServers.length} of ${servers.length}` : plural(servers.length, 'server')}</span>
+    <span class="num count">{count}</span>
+    {#if unhealthy > 0}<span class="unhealthy"><Icon name="warning" size={13} /> {unhealthy} unhealthy</span>{/if}
+    <span class="sr-only" aria-live="polite">{count}</span>
     {#if servers.length > 0}
       <input
         type="search"
         dir="auto"
-        class="search-input"
+        class="input server-filter"
         bind:value={serverQuery}
         placeholder="Filter servers…"
         aria-label="Filter servers"
       />
     {/if}
-    <span class="grow"></span>
-    <button class="btn small" data-testid="mcp-rules-btn" aria-pressed={rulesOpen} onclick={() => (rulesOpen = !rulesOpen)}>Rules</button>
-    <button class="btn small" onclick={() => void onReload()} title="Refresh">
-      <Icon name="refresh" size={13} /> Refresh
-    </button>
-    {#if servers.length > 0 || error || loading}
-    <button class="btn primary small" data-testid="mcp-add-server" disabled={!auth.isRoot} title={auth.isRoot ? undefined : ROOT_ONLY} onclick={() => (formOpen = true)}>
-      <Icon name="plus" size={13} /> Add server
-    </button>
+    {#if showRulesButton}
+      <button type="button" class="btn small" data-testid="mcp-rules-btn" aria-pressed={rulesOpen} onclick={onToggleRules}>Rules</button>
     {/if}
   </div>
 
@@ -329,12 +326,9 @@
       icon="server"
       title="No external servers yet"
       body="Add an MCP server for this workspace’s agents: governed through Otto’s gateway (policies, approvals, audit) or native (the agent CLI launches it). Otto’s own tools live under Tools."
-      actionLabel={auth.isRoot ? 'Add server' : undefined}
-      actionIcon="plus"
-      onaction={auth.isRoot ? () => (formOpen = true) : undefined}
     />
   {:else if filteredServers.length === 0}
-    <p class="dim pad-msg">No servers match “{serverQuery}”.</p>
+    <EmptyState variant="panel" icon="search" title={`No servers match “${serverQuery}”`} />
   {:else}
     <div class="grid">
       <div class="thead">
@@ -454,7 +448,7 @@
   {/if}
 </div>
 {#if rulesOpen}
-  <RulesDrawer {wsId} {servers} onClose={() => (rulesOpen = false)} />
+  <RulesDrawer {wsId} {servers} onClose={onToggleRules} />
 {/if}
 </div>
 
@@ -488,18 +482,16 @@
   <ServerForm {wsId} server={editingGoverned} onclose={() => (editingGoverned = null)} onsaved={() => void onReload()} />
 {/if}
 
-{#if formOpen}
-  <ServerForm {wsId} onclose={() => (formOpen = false)} onsaved={() => void onReload()} />
-{/if}
-
 <style>
   .srv-row {
     display: flex;
     height: 100%;
     min-height: 0;
+    font-variant-numeric: tabular-nums;
   }
   .servers {
     flex: 1;
+    container-type: inline-size;
     min-width: 0;
     display: flex;
     flex-direction: column;
@@ -508,33 +500,17 @@
   .bar {
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 10px 14px;
-    border-bottom: 1px solid var(--border);
+    gap: var(--sp-4);
+    padding: var(--sp-4) var(--sp-6);
+    flex-wrap: wrap;
+    background: var(--surface);
+    border-block-end: 1px solid var(--separator);
   }
-  .count {
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  .search-input {
-    width: 180px;
-    max-width: 100%;
-    height: 28px;
-    padding: 0 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--bg);
-    color: var(--text);
-    font: inherit;
-    font-size: var(--fs-s);
-  }
-  .pad-msg {
-    margin: 0;
-    padding: 16px 14px;
-    font-size: var(--fs-s);
-  }
-  .grow {
-    flex: 1;
+  .count { font-size: var(--fs-m); font-weight: 600; }
+  .unhealthy { display: inline-flex; align-items: center; gap: var(--sp-2); color: var(--warning); }
+  .server-filter {
+    inline-size: 180px;
+    min-inline-size: 0;
   }
   .grid {
     flex: 1;
@@ -544,7 +520,7 @@
   .thead,
   .srow {
     display: grid;
-    grid-template-columns: minmax(220px, 1fr) 80px 120px 56px 96px 64px 124px;
+    grid-template-columns: minmax(160px, 1fr) 70px 112px 42px 76px 58px 108px;
     align-items: center;
     gap: 8px;
     padding: 8px 14px;
@@ -553,14 +529,16 @@
     position: sticky;
     top: 0;
     background: var(--surface);
-    border-bottom: 1px solid var(--border);
+    border-block-end: 1px solid var(--separator);
     font-size: var(--fs-xs);
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
     font-weight: 600;
     color: var(--text-dim);
     z-index: 1;
   }
   .srow {
-    border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+    border-block-end: 1px solid var(--separator);
   }
   .srow:hover {
     background: var(--hover);
@@ -568,6 +546,7 @@
   .srow.selected {
     background: var(--accent-soft);
   }
+  .srow.selected .nm { color: var(--accent-text); }
   .srow.selected:hover {
     background: var(--accent-soft-strong);
   }
@@ -655,6 +634,9 @@
     gap: 6px;
     min-width: 0;
   }
+  .cell.num {
+    justify-content: flex-end;
+  }
   .transport {
     font-size: var(--fs-xs);
     font-family: var(--font-mono);
@@ -675,8 +657,8 @@
     grid-column: 1 / -1;
     min-width: 0;
     margin: 4px -14px -8px;
-    border-top: 1px solid var(--border);
-    background: var(--bg);
+    border-block-start: 1px solid var(--separator);
+    background: var(--surface);
   }
   .mono {
     font-family: var(--font-mono);
@@ -690,7 +672,7 @@
     white-space: nowrap;
   }
 
-  @media (max-width: 1024px) {
+  @container (max-width: 720px) {
     .thead {
       display: none;
     }
@@ -710,6 +692,7 @@
       color: var(--text-dim);
     }
     .cell.num {
+      justify-content: flex-start;
       text-align: start;
     }
   }

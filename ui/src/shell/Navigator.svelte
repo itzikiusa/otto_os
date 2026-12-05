@@ -4,6 +4,7 @@
   // Expanded 240px navigator: workspace switcher, quick jump, pinned Now block,
   // foldable macOS source-list sections, and one footer row.
   import { navBadge, type NavBadge } from '../lib/navBadge';
+  import Badge from '../lib/components/Badge.svelte';
   import NavWorkspace from './NavWorkspace.svelte';
   import NavNowSlot from './NavNowSlot.svelte';
   import NavFoot from './NavFoot.svelte';
@@ -448,12 +449,11 @@
     aria-keyshortcuts="Meta+K"
     data-testid="nav-quick-jump"
   >
-    <Icon name="search" size={13} />
-    <span class="nav-search-label">Quick jump…</span>
+    <Icon name="search" size={16} />
+    <span class="grow ellipsis">Quick jump…</span>
     <kbd>⌘K</kbd>
   </button>
   <NavNowSlot />
-
   <div
     class="nav-scroll"
     class:fade-top={canScrollTop}
@@ -532,19 +532,19 @@
               title={pinned ? undefined : open ? `Hide ${sec.group.label}` : `Show ${sec.group.label}`}
               data-testid={`sidebar-group-head-${sec.group.id}`}
             >
-              <span class="group-label">{sec.group.label}</span>
+              <span class="group-label ssh-title">{sec.group.label}</span>
               {#if fav}<span class="group-star" aria-hidden="true"><Icon name="star" size={12} /></span>{/if}
               {#if !open}
-                {#if gBadge}{@render badge(gBadge)}{:else}<span class="group-cnt" aria-hidden="true">{sec.modules.length}</span>{/if}
+                {#if gBadge}{@render badge(gBadge)}{:else}<span class="group-cnt ssh-count" aria-hidden="true">{sec.modules.length}</span>{/if}
               {/if}
               {#if !pinned}
-                <span class="group-chev"><Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} /></span>
+                <span class="group-chev reveal-on-hover"><Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} /></span>
               {/if}
             </button>
             {#if secMovable}
               <button
                 type="button"
-                class="row-action mv"
+                class="icon-btn move-action reveal-on-hover"
                 onclick={() => moveSection(sec.group.id, -1, sectionBtn(sec.group.label, 'up'), sectionBtn(sec.group.label, 'down'))}
                 disabled={!canMoveSection(sec.group.id, -1)}
                 title="Move section up"
@@ -554,7 +554,7 @@
               </button>
               <button
                 type="button"
-                class="row-action mv"
+                class="icon-btn move-action reveal-on-hover"
                 onclick={() => moveSection(sec.group.id, 1, sectionBtn(sec.group.label, 'down'), sectionBtn(sec.group.label, 'up'))}
                 disabled={!canMoveSection(sec.group.id, 1)}
                 title="Move section down"
@@ -580,10 +580,8 @@
       <SidebarMore modules={split.more} row={simpleRow} active={activeId} />
     </div>
   </div>
-
   <NavFoot {extras} />
 </nav>
-
 {#snippet sideMark(id: string)}
   {#if sidePane.active && sidePane.key === id}
     <span class="side-mark" role="img" title="Open in the side pane" aria-label="Open in the side pane" data-testid={`side-mark-${id}`}>
@@ -619,7 +617,7 @@
   {@const fav = isFav(m.id)}
   <div use:rowMenu
     role="presentation"
-    class="edit-row t-{m.group}"
+    class="edit-row reveal-host t-{m.group}"
     class:hidden-row={isHidden(m.id)}
     class:dragging={dragId === m.id}
     class:drop-before={dragOverId === m.id && dropSide === 'before'}
@@ -645,7 +643,7 @@
     <span class="edit-actions">
       <button
         type="button"
-        class="row-action star-toggle"
+        class="icon-btn star-toggle"
         class:on={fav}
         onclick={() => toggleFavorite(m.id)}
         title={fav ? 'Remove from Favorites' : 'Add to Favorites'}
@@ -657,7 +655,7 @@
       </button>
       <button
         type="button"
-        class="row-action mv"
+        class="icon-btn move-action reveal-on-hover"
         onclick={() => move(m, -1)}
         disabled={first}
         title={`Move ${m.label} up`}
@@ -668,7 +666,7 @@
       </button>
       <button
         type="button"
-        class="row-action mv"
+        class="icon-btn move-action reveal-on-hover"
         onclick={() => move(m, 1)}
         disabled={last}
         title={`Move ${m.label} down`}
@@ -679,7 +677,7 @@
       </button>
       <button
         type="button"
-        class="row-action"
+        class="icon-btn"
         onclick={() => ui.toggleSidebarHidden(m.id)}
         title={isHidden(m.id) ? `Show ${m.label}` : `Hide ${m.label}`}
         aria-label={isHidden(m.id) ? `Show ${m.label}` : `Hide ${m.label}`}
@@ -704,9 +702,9 @@
 
 {#snippet label(m: SidebarModule)}
   {#if m.label.endsWith(' (Beta)')}
-    <span class="grow">{m.label.slice(0, -7)}</span><span class="sr-only"> (</span><span class="beta">Beta</span><span class="sr-only">)</span>
+    <span class="grow ellipsis">{m.label.slice(0, -7)}</span><span class="sr-only"> (</span><Badge variant="outline" label="Beta" /><span class="sr-only">)</span>
   {:else}
-    <span class="grow">{m.label}</span>
+    <span class="grow ellipsis">{m.label}</span>
   {/if}
 {/snippet}
 
@@ -739,7 +737,7 @@
       {...favRowProps(m.id)}
     >
       <Icon name="terminal" size={16} />
-      <span class="grow">Agents</span>
+      <span class="grow ellipsis">Agents</span>
       {@render sideMark('agents')}
       {@render badge(b)}
     </button>
@@ -747,7 +745,16 @@
 {/snippet}
 
 <style>
-  .navigator { width: 100%; max-width: 100%; min-width: 0; height: 100%; display: flex; flex-direction: column; border-inline-end: 1px solid var(--separator); position: relative; }
+  .navigator { --nav-label-inset: 10px; inline-size: 100%; max-inline-size: 100%; min-inline-size: 0; block-size: 100%; display: flex; flex-direction: column; border-inline-end: 1px solid var(--separator); position: relative; font-variant-numeric: tabular-nums; }
+  .nav-search, .nav-item, .group-head, .edit-row, .navigator :global(.ws-switch), .navigator :global(.sm-toggle), .navigator :global(.now-h), .navigator :global(.now-row), .navigator :global(.now-more), .navigator :global(.me) { display: flex; align-items: center; justify-content: flex-start; text-align: start; }
+  :is(.nav-search, .nav-item, .edit-row) > .grow, .group-label, .navigator :global(.ws-text), .navigator :global(.sm-label), .navigator :global(.me-t) { flex: 1; min-width: 0; text-align: start; }
+  .navigator :global(.ws-switch) { gap: var(--sp-3); block-size: 40px; margin-block-start: 6px; border: 1px solid var(--separator); border-radius: var(--radius-s); background: transparent; box-shadow: none; transition: background var(--dur-fast) var(--ease-out); }
+  .navigator :global(.ws-switch:hover) { background: var(--hover); box-shadow: none; }
+  .navigator :global(.ws-tile) { inline-size: var(--sp-8); block-size: var(--sp-8); border-radius: var(--radius-s); box-shadow: none; }
+  .navigator :global(.sm-toggle) { padding-inline-start: 10px; gap: 10px; }
+  .navigator :global(.now-h) { padding-inline-start: var(--nav-label-inset); }
+  .navigator :global(.now-more) { padding-inline-start: calc(var(--nav-label-inset) - var(--sp-2)); }
+  .navigator :global(.me) { padding-inline-start: var(--sp-2); }
   .navigator.snap-collapse { opacity: 0.72; }
   .rail-resize {
     position: absolute;
@@ -756,7 +763,7 @@
     inline-size: 7px;
     cursor: col-resize;
     z-index: var(--z-sticky);
-    transition: background var(--dur-fast) ease-out;
+    transition: background var(--dur-fast) var(--ease-out);
     transition-delay: 100ms;
   }
   .rail-resize:hover,
@@ -769,42 +776,36 @@
     align-items: center;
     gap: 2px;
     flex-shrink: 0;
-    block-size: 44px;
-    padding-block-start: 4px;
-    padding-inline: 10px 8px;
+    block-size: var(--chrome-row-h);
+    padding-inline: 10px 8px; border-block-end: 1px solid var(--separator);
   }
-  .nav-head > :global(.icon-btn) { inline-size: 24px; block-size: 24px; }
-  .nav-head :global(.icon-btn:disabled) { opacity: var(--disabled-opacity); cursor: default; }
+  .nav-head :global(:is(.icon-btn, .bell-btn)) { inline-size: var(--chrome-control-h); block-size: var(--chrome-control-h); }
   .nav-search {
-    display: flex;
-    align-items: center;
-    gap: 8px;
+    gap: 10px;
     flex-shrink: 0;
     inline-size: calc(100% - 16px);
-    block-size: 28px;
+    block-size: 30px;
     margin-block: 0 6px;
     margin-inline: 8px;
-    padding-inline: 8px;
+    padding-inline: 10px 8px;
     border: none;
     border-radius: var(--radius-m);
     background: var(--field-fill);
     color: var(--text-dim);
     font: inherit;
-    font-size: var(--fs-s);
-    text-align: start;
+    font-size: var(--fs-m);
     cursor: pointer;
-    transition: background var(--dur-fast) ease-out, color var(--dur-fast) ease-out;
+    transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
   }
   .nav-search:hover { background: var(--hover); color: var(--text); }
   .nav-search:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
-  .nav-search-label { flex: 1; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .nav-search kbd {
     flex-shrink: 0;
     padding-block: 1px;
     padding-inline: 4px;
     border-radius: var(--radius-s);
     background: color-mix(in srgb, var(--surface) 60%, transparent);
-    box-shadow: inset 0 0 0 0.5px var(--border);
+    box-shadow: inset 0 0 0 1px var(--border);
     font-family: var(--font-ui);
     font-size: var(--fs-xs);
     font-weight: 500;
@@ -827,49 +828,32 @@
   .nav-item-row .nav-item { flex: 1; }
   .nav-item {
     position: relative;
-    display: flex;
-    align-items: center;
     gap: 10px;
     inline-size: 100%;
-    block-size: 30px;
+    block-size: 28px;
     padding-block: 0;
     padding-inline: 10px 8px;
     border: none;
     background: transparent;
-    border-radius: var(--radius-m);
+    border-radius: var(--radius-s);
     color: var(--text);
     font-size: var(--fs-m);
     font-weight: 500;
     cursor: pointer;
-    text-align: start;
-    transition: background var(--dur-fast) ease-out;
+    transition: background var(--dur-fast) var(--ease-out);
   }
   .nav-item:hover { background: var(--hover); }
   .nav-item:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
-  .nav-item > :global(svg),
-  .edit-row > :global(svg) { flex-shrink: 0; color: var(--t, var(--text-dim)); }
-  .t-work { --t: var(--tint-work); }
-  .t-automate { --t: var(--tint-automate); }
-  .t-build { --t: var(--tint-build); }
-  .t-infra { --t: var(--tint-infra); }
-  .t-insight { --t: var(--tint-insight); }
-  .nav-item > .grow { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .nav-search > :global(svg) { flex-shrink: 0; color: var(--text-dim); }
+  .nav-item > :global(svg), .edit-row > :global(svg) { flex-shrink: 0; color: var(--t, var(--text-dim)); }
+  .t-work { --t: var(--tint-work); } .t-automate { --t: var(--tint-automate); } .t-build { --t: var(--tint-build); } .t-infra { --t: var(--tint-infra); } .t-insight { --t: var(--tint-insight); }
   .nav-item.active {
-    background: var(--sel-fill);
-    box-shadow: var(--sel-edge);
-    color: var(--text);
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    box-shadow: inset 0 0 0 1px var(--accent-line);
     font-weight: 600;
   }
   .side-mark { display: inline-flex; flex-shrink: 0; color: var(--text-dim); }
-  .nav-item.active::before {
-    content: '';
-    position: absolute;
-    inset-inline-start: 2px;
-    inset-block: 6px;
-    inline-size: 3px;
-    border-radius: 2px;
-    background: var(--accent);
-  }
   .bd {
     display: inline-flex;
     align-items: center;
@@ -892,75 +876,40 @@
     border-block-start-color: var(--status-working);
     animation-duration: 1.1s;
   }
-  .beta {
-    flex-shrink: 0;
-    padding-block: 1px;
-    padding-inline: 4px;
-    border-radius: var(--radius-s);
-    box-shadow: inset 0 0 0 1px var(--border);
-    color: var(--text-dim);
-    font-size: var(--fs-xs);
-    font-weight: 600;
-  }
   /* ── Sections (macOS source-list headers) ───────────────────────────── */
-  .nav-group + .nav-group { margin-block-start: 10px; }
+  .nav-group + .nav-group { margin-block-start: 8px; }
   .group-head {
-    display: flex;
-    align-items: center;
     gap: 6px;
     inline-size: 100%;
-    block-size: 22px;
+    block-size: 28px;
     padding-block: 0;
-    padding-inline: 8px 6px;
+    padding-inline: var(--nav-label-inset) 6px;
     border: none;
     background: transparent;
     border-radius: var(--radius-s);
     color: var(--text-dim);
     cursor: pointer;
-    text-align: start;
-    transition: background var(--dur-fast) ease-out, color var(--dur-fast) ease-out;
+    transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
   }
+  .group-label { font-size: var(--fs-xs); font-weight: 600; color: var(--text-dim); }
   .group-head.pinned { cursor: default; }
   .group-head:not(.pinned):hover { background: var(--hover); color: var(--text); }
   .group-head:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
-  .group-head-row { display: flex; align-items: center; gap: 2px; border-radius: var(--radius-s); }
+  .group-head-row { position: relative; display: flex; align-items: center; gap: var(--sp-1); border-radius: var(--radius-s); }
   .group-head-row > .group-head { flex: 1; min-inline-size: 0; }
   .group-head-row[draggable='true'] { cursor: grab; }
   .group-head-row[draggable='true']:hover { background: var(--hover); }
-  .group-head-row .row-action { inline-size: 22px; block-size: 20px; opacity: 1; }
-  .group-head-row .row-action:last-child { margin-inline-end: 28px; }
+  .group-head-row .move-action { block-size: 20px; }
+  .group-head-row .move-action:last-child { margin-inline-end: 28px; }
   .nav-section.modules { container: navmods / inline-size; }
   @container navmods (max-width: 220px) {
-    .edit-row > :global(svg) { display: none; }
-    .edit-actions .row-action, .group-head-row .row-action { inline-size: 20px; }
-    .group-head-row .row-action:last-child { margin-inline-end: 24px; }
+    .edit-row, .group-head-row { --nav-action-size: 20px; }
+    .group-head-row .move-action:last-child { margin-inline-end: 24px; }
   }
-  .group-head-row .row-action:disabled { opacity: var(--disabled-opacity); cursor: default; }
-  .sec-grip { display: grid; place-items: center; flex-shrink: 0; margin-inline-start: 4px; color: var(--text-dim); }
-  .group-head-row .sec-grip + .group-head { padding-inline-start: 2px; }
-  .group-star { display: grid; place-items: center; flex-shrink: 0; color: var(--text-dim); margin-inline-end: auto; }
-  .group-label {
-    min-inline-size: 0;
-    margin-inline-end: auto;
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .group-label:has(+ .group-star) { margin-inline-end: 0; }
-  .group-cnt {
-    flex-shrink: 0;
-    font-size: var(--fs-xs);
-    font-weight: 500;
-    font-variant-numeric: tabular-nums;
-    color: var(--text-dim);
-  }
-  .group-chev { display: grid; place-items: center; opacity: 0; transition: opacity var(--dur-fast) ease-out; }
-  .group-head:hover .group-chev,
-  .group-head:focus-visible .group-chev,
+  .sec-grip { position: absolute; inset-inline-start: var(--sp-4); display: grid; place-items: center; color: var(--text-dim); cursor: grab; }
+  .group-star { display: grid; place-items: center; flex-shrink: 0; color: var(--text-dim); }
+  .group-cnt { flex-shrink: 0; }
+  .group-chev { display: grid; place-items: center; }
   .group-head[aria-expanded='false'] .group-chev { opacity: 1; }
   /* ── Sidebar edit mode ──────────────────────────────────────────────── */
   .edit-hint {
@@ -1013,65 +962,36 @@
     border-radius: var(--radius-m);
     color: var(--text-dim);
     font-size: var(--fs-xs);
-    transition: background var(--dur-fast) ease-out, border-color var(--dur-fast) ease-out;
+    transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
   }
   .fav-drop-empty.over { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-text); }
   .edit-row {
-    display: flex;
-    align-items: center;
-    gap: 10px;
+    gap: var(--sp-1);
     block-size: 30px;
     padding-block: 0;
-    padding-inline: 10px 8px;
+    padding-inline: var(--sp-1) var(--sp-4);
     border-radius: var(--radius-m);
     color: var(--text);
     font-size: var(--fs-m);
     cursor: grab;
-    border: 1px solid transparent;
   }
-  .edit-row .row-action.mv,
-  .group-head-row .row-action.mv { inline-size: 0; min-inline-size: 0; padding: 0; opacity: 0; overflow: hidden; }
-  .edit-row:hover .row-action.mv,
-  .edit-row:focus-within .row-action.mv,
-  .group-head-row:hover .row-action.mv,
-  .group-head-row:focus-within .row-action.mv { inline-size: 22px; opacity: 1; }
-  .edit-row:hover .row-action.mv:disabled,
-  .edit-row:focus-within .row-action.mv:disabled,
-  .group-head-row:hover .row-action.mv:disabled,
-  .group-head-row:focus-within .row-action.mv:disabled { opacity: var(--disabled-opacity); }
-  @media (hover: none) {
-    .edit-row .row-action.mv, .group-head-row .row-action.mv { inline-size: 22px; opacity: 1; }
-    .edit-row .row-action.mv:disabled, .group-head-row .row-action.mv:disabled { opacity: var(--disabled-opacity); }
+  .edit-actions :global(.icon-btn), .move-action { inline-size: var(--nav-action-size, 22px); padding: 0; }
+  .edit-actions :global(.icon-btn) { block-size: 22px; }
+  @media (hover: hover) {
+    :is(.edit-row, .group-head-row):not(:hover, :focus-within) .move-action { inline-size: 0; overflow: hidden; }
   }
+  .nav-section .move-action:disabled { opacity: var(--disabled-opacity); }
   .edit-row:hover { background: var(--hover); }
   .drop-before { box-shadow: inset 0 2px 0 var(--accent); }
   .drop-after { box-shadow: inset 0 -2px 0 var(--accent); }
   .edit-row.dragging, .nav-item.dragging, .nav-item-row.dragging, .nav-group.sec-dragging { opacity: 0.5; }
-  .edit-row .grow { min-inline-size: 0; }
   .edit-actions { display: flex; align-items: center; flex-shrink: 0; }
   .star-toggle.on { color: var(--accent-text); }
   .star-toggle.on :global(svg path), .group-star :global(svg path) { fill: currentColor; }
-  .edit-row.hidden-row { opacity: 0.45; }
+  .edit-row.hidden-row { opacity: var(--disabled-opacity); }
   .edit-row .grip { display: grid; place-items: center; color: var(--text-dim); cursor: grab; flex-shrink: 0; }
-  .edit-row .row-action { opacity: 1; }
-  .edit-row .row-action:disabled { opacity: var(--disabled-opacity); cursor: default; }
-  .row-action {
-    display: grid;
-    place-items: center;
-    inline-size: 22px;
-    block-size: 22px;
-    border: none;
-    background: transparent;
-    color: var(--text-dim);
-    border-radius: var(--radius-s);
-    cursor: pointer;
-    opacity: 0;
-    transition: opacity var(--dur-fast) ease-out;
-  }
-  .row-action:focus-visible { opacity: 1; outline: 2px solid var(--accent-text); outline-offset: -2px; }
-  .row-action:hover { background: var(--hover); color: var(--text); }
-  .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   @media (pointer: coarse), (max-width: 640px) {
+    .navigator :global(.ws-switch) { min-block-size: 44px; }
     .nav-item { block-size: auto; min-block-size: 44px; font-size: var(--fs-l); }
   }
 </style>

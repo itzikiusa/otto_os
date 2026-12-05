@@ -122,7 +122,7 @@ test('focus survives a reload (sticky per vault)', async ({ page }) => {
   // The center mode is part of the persisted view ("come back to my page"), so
   // the graph re-opens by itself. Never click the toggle here: the restore lands
   // after the tree loads, and a click racing it turned the graph back OFF.
-  await expect(page.locator('button[title="Graph view"]')).toHaveClass(/\bactive\b/, { timeout: 15_000 });
+  await expect(page.getByRole('button', { name: 'Graph view', exact: true })).toHaveAttribute('aria-pressed', 'true', { timeout: 15_000 });
   await expect(page.locator('.center canvas')).toBeVisible({ timeout: 15_000 });
   await expect.poll(() => nodeCount(page), { timeout: 20_000 }).toBe(filtered);
 });

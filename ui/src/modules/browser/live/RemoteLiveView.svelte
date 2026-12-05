@@ -425,8 +425,6 @@
     untrack(() => send({ type: 'devtools', enabled: want }));
   });
 
-  // ── approvals ──────────────────────────────────────────────────────────
-
   async function onApproval(id: string, status: 'pending' | 'approved' | 'denied', title: string, meta: ApprovalWireMeta): Promise<void> {
     if (status !== 'pending') {
       if (approval?.id === id) { approval = null; deciding = false; }
@@ -1003,7 +1001,7 @@
     <div class="center ended" data-testid="live-ended">
       <h2>The live session ended</h2>
       <p>{conn.reason || closedReason('closed')}</p>
-      <div class="row">
+      <div class="rl-row">
         <button class="btn primary" onclick={retryNow}><Icon name="refresh" size={13} /> Reconnect</button>
         {#if onreader}<button class="btn ghost" onclick={onreader}>Switch to Reader</button>{/if}
       </div>
@@ -1117,7 +1115,7 @@
   }
   .ended h2 { margin: 0; font-size: var(--fs-l); font-weight: 600; }
   .ended p { margin: 0; color: var(--text-dim); max-width: 44ch; }
-  .ended .row { display: flex; gap: 6px; margin-top: 4px; }
+  .ended .rl-row { display: flex; gap: 6px; margin-block-start: 4px; }
   .banner {
     position: absolute; inset-inline: 12px; top: 12px;
     display: flex; align-items: center; gap: 8px;

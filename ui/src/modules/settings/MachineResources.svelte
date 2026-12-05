@@ -5,6 +5,7 @@
   // disk is low. Edits the page's form (saved by the page's one Save); the
   // live line reads the same poller as the status-bar chip.
   import SettingToggle from './SettingToggle.svelte';
+  import SettingsGroup from './SettingsGroup.svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import { machineStatus } from './machineStatus.svelte';
   import { statusLine } from './machineStatusText';
@@ -40,7 +41,7 @@
   });
 </script>
 
-<div class="card mr-card" data-testid="machine-resources">
+<SettingsGroup title="Machine resources" testid="machine-resources">
   <!-- Not a live region: it changes every few seconds. -->
   <p class="live" class:warn={status?.busy || status?.low_disk} data-testid="machine-status-line">
     {#if status}
@@ -79,8 +80,8 @@
       data-testid="agent-background-max-live"
     />
     {#if errors.maxLive}<span class="hint err" id="mr-max-live-err" use:announceShown={errors.maxLive}>{errors.maxLive}</span>{/if}
+    <p class="hint-line" id="mr-max-live-hint">Blank = automatic ({autoLive}); 0 = no limit. More wait their turn.</p>
   </div>
-  <p class="hint-line" id="mr-max-live-hint">Blank = automatic ({autoLive}); 0 = no limit. More wait their turn.</p>
 
   <div class="field num">
     <label for="mr-floor">Wait for a busy Mac from this many running</label>
@@ -98,11 +99,11 @@
       data-testid="agent-admission-pressure-floor"
     />
     {#if errors.pressureFloor}<span class="hint err" id="mr-floor-err" use:announceShown={errors.pressureFloor}>{errors.pressureFloor}</span>{/if}
+    <p class="hint-line" id="mr-floor-hint">
+      Load or memory pressure holds a new background agent only while at least this many are running.
+      Blank = automatic ({autoFloor}); 0 = always.
+    </p>
   </div>
-  <p class="hint-line" id="mr-floor-hint">
-    Load or memory pressure holds a new background agent only while at least this many are running.
-    Blank = automatic ({autoFloor}); 0 = always.
-  </p>
 
   <SettingToggle
     label="Run background agents at lower priority"
@@ -136,11 +137,11 @@
       {/if}
     </div>
     {#if errors.buildWorkers}<span class="hint err" use:announceShown={errors.buildWorkers}>{errors.buildWorkers}</span>{/if}
+    <p class="hint-line">
+      How many jobs cargo, go, make and cmake inside an agent session may run. Automatic shares the
+      cores between the agents running (at least 2). A value you set in your shell profile still wins.
+    </p>
   </div>
-  <p class="hint-line">
-    How many jobs cargo, go, make and cmake inside an agent session may run. Automatic shares the
-    cores between the agents running (at least 2). A value you set in your shell profile still wins.
-  </p>
 
   <div class="field num">
     <label for="mr-bg-archive">Archive finished background agent sessions after (days)</label>
@@ -156,12 +157,12 @@
       data-testid="session-auto-archive-background-days"
     />
     {#if errors.bgArchiveDays}<span class="hint err" id="mr-bg-archive-err" use:announceShown={errors.bgArchiveDays}>{errors.bgArchiveDays}</span>{/if}
+    <p class="hint-line" id="mr-bg-archive-hint">
+      Default {DEFAULT_BG_ARCHIVE_DAYS}; 0 = never. Reviews, workflow steps and other sessions Otto
+      started on its own leave the sidebar once idle this long. Archiving deletes nothing: history
+      stays and the session can be unarchived and resumed.
+    </p>
   </div>
-  <p class="hint-line" id="mr-bg-archive-hint">
-    Default {DEFAULT_BG_ARCHIVE_DAYS}; 0 = never. Reviews, workflow steps and other sessions Otto
-    started on its own leave the sidebar once idle this long. Archiving deletes nothing: history
-    stays and the session can be unarchived and resumed.
-  </p>
 
   <div class="field num">
     <label for="mr-low-disk">Warn when free disk drops below (GB)</label>
@@ -178,11 +179,11 @@
       data-testid="machine-low-disk-gb"
     />
     {#if errors.lowDiskGb}<span class="hint err" id="mr-low-disk-err" use:announceShown={errors.lowDiskGb}>{errors.lowDiskGb}</span>{/if}
+    <p class="hint-line" id="mr-low-disk-hint">
+      Blank = {DEFAULT_LOW_DISK_GB}; 0 = no warning. The status bar and the notifications say so;
+      nothing is held back or deleted.
+    </p>
   </div>
-  <p class="hint-line" id="mr-low-disk-hint">
-    Blank = {DEFAULT_LOW_DISK_GB}; 0 = no warning. The status bar and the notifications say so;
-    nothing is held back or deleted.
-  </p>
 
   <details class="advanced">
     <summary>Advanced</summary>
@@ -202,11 +203,11 @@
         data-testid="agent-admission-max-load-per-core"
       />
       {#if errors.maxLoadPerCore}<span class="hint err" id="mr-load-err" use:announceShown={errors.maxLoadPerCore}>{errors.maxLoadPerCore}</span>{/if}
+      <p class="hint-line" id="mr-load-hint">
+        Blank = {DEFAULT_MAX_LOAD_PER_CORE}. Background agents wait while the load per core is above
+        this{loadLimit}, or memory pressure is high, once enough of them run (above).
+      </p>
     </div>
-    <p class="hint-line" id="mr-load-hint">
-      Blank = {DEFAULT_MAX_LOAD_PER_CORE}. Background agents wait while the load per core is above
-      this{loadLimit}, or memory pressure is high, once enough of them run (above).
-    </p>
     <div class="field num">
       <label for="mr-wait">Longest wait for a busy Mac (seconds)</label>
       <input
@@ -223,28 +224,22 @@
         data-testid="agent-admission-max-wait-secs"
       />
       {#if errors.maxWaitSecs}<span class="hint err" id="mr-wait-err" use:announceShown={errors.maxWaitSecs}>{errors.maxWaitSecs}</span>{/if}
+      <p class="hint-line" id="mr-wait-hint">
+        Blank = {DEFAULT_MAX_WAIT_SECS}. After this an agent starts anyway (one a minute at most); at
+        the running-agents limit it waits four times as long. Critical memory pressure never gives
+        way: an agent then starts only when no other one runs.
+      </p>
     </div>
-    <p class="hint-line" id="mr-wait-hint">
-      Blank = {DEFAULT_MAX_WAIT_SECS}. After this an agent starts anyway (one a minute at most); at
-      the running-agents limit it waits four times as long. Critical memory pressure never gives
-      way: an agent then starts only when no other one runs.
-    </p>
   </details>
-</div>
+</SettingsGroup>
 
 <style>
-  .mr-card {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding: 8px 16px 14px;
-    max-width: var(--settings-col);
-  }
-  .mr-card .field {
+  .field {
     margin-block: 0;
   }
-  .field.num {
-    max-width: 360px;
+  .field > input,
+  .mr-row {
+    max-inline-size: 360px;
   }
   .mr-row {
     display: flex;
@@ -259,7 +254,7 @@
     flex: 0 0 96px;
   }
   .live {
-    margin: 4px 0;
+    margin: 0;
     font-size: var(--fs-s);
     color: var(--text-dim);
     overflow-wrap: anywhere;
@@ -283,8 +278,5 @@
   }
   .advanced .field {
     margin-block-start: 8px;
-  }
-  .advanced .hint-line {
-    margin-block-start: 6px;
   }
 </style>

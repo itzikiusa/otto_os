@@ -576,9 +576,16 @@
   }
   .vrow {
     height: calc(var(--request-row-height) + 1px);
-    padding-bottom: 1px;
+    border-block-end: 1px solid var(--separator);
     box-sizing: border-box;
   }
+  .vrow .side-row { border-radius: 0; }
+  .req-row.selected {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+  .req-row.selected:not(:focus-within) { box-shadow: none; }
+  .req-row.selected .rname { color: var(--accent-text); }
   .vrow .side-row-main {
     block-size: var(--request-row-height);
     min-block-size: 0;
@@ -590,10 +597,12 @@
     box-sizing: border-box;
   }
   .col-name {
-    font-weight: 500;
+    color: var(--text);
+    font-weight: 600;
   }
   .count {
     margin-inline-start: auto;
+    font-variant-numeric: tabular-nums;
   }
   .empty-folder {
     inline-size: 100%;
@@ -640,8 +649,8 @@
     background: var(--hover);
   }
   .mchip.on {
-    color: var(--accent-text);
-    background: var(--accent-soft);
-    border-color: var(--accent-line);
+    color: var(--text);
+    background: var(--sel-fill);
+    border-color: var(--separator);
   }
 </style>

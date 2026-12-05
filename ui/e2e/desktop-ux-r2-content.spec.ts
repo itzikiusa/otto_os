@@ -31,8 +31,13 @@ for (const [theme, scheme, width, rtl] of [['native','light',1440,false],['nativ
     await page.getByPlaceholder('e.g. https://example.com').fill('https://example.invalid/keyboard');
     await page.getByPlaceholder('e.g. https://example.com').press('Enter');
     await expect(page.locator('.reader .page-title')).toHaveText('Keyboard reader');
-    await page.getByRole('button',{name:'Mark passage',exact:true}).focus();
-    await page.keyboard.press('Enter');
+    const mark = page.getByRole('button', {name:'Mark passage', exact:true});
+    const tools = page.getByRole('button', {name:'More browser tools', exact:true});
+    const markControl = width <= 640 ? tools : mark;
+    await markControl.press('Enter');
+    if (width <= 640) {
+      await page.getByRole('menuitemcheckbox', {name:'Mark passage', exact:true}).press('Enter');
+    }
     await page.keyboard.press('Tab');
     await page.keyboard.press('ArrowDown');
     await page.keyboard.press('Enter');
@@ -42,7 +47,7 @@ for (const [theme, scheme, width, rtl] of [['native','light',1440,false],['nativ
     await composer.fill('Keyboard evidence');
     await page.keyboard.press('Control+Enter');
     await expect(page.locator('.reader p.marked')).toBeVisible();
-    await expect(page.getByRole('button',{name:'Mark passage',exact:true})).toBeFocused();
+    await expect(markControl).toBeFocused();
     await expect(page.locator('.reader pre')).toHaveCSS('direction','ltr');
     await expectNoHorizontalOverflow(page);
     await page.screenshot({path:`/tmp/otto-ux-r2-content-browser-${theme}-${scheme}.png`});
@@ -101,18 +106,18 @@ test('Vault failed note opens preserve current content with persistent Retry and
   const tree=page.locator('.tree');
   await tree.getByText('services',{exact:true}).click();
   await tree.getByText('auth-api',{exact:true}).click();
-  await expect(page.locator('.note-view')).toContainText('services/auth-api');
+  await expect(page.getByRole('navigation', { name: 'Note path' })).toHaveAttribute('title', 'services/auth-api.md');
   let failing=true;
   await page.context().route('**/note?path=services%2Forders-api.md', route => failing ? route.fulfill({status:503,json:{code:'upstream',message:'Note storage temporarily unavailable'}}) : route.continue());
   await tree.getByText('orders-api',{exact:true}).click();
   const error=page.getByTestId('note-open-error');
   await expect(error).toContainText('orders-api.md');
-  await expect(page.locator('.note-view')).toContainText('services/auth-api');
+  await expect(page.getByRole('navigation', { name: 'Note path' })).toHaveAttribute('title', 'services/auth-api.md');
   expect((await error.boundingBox())!.height).toBeLessThan(100);
   await page.screenshot({path:'/tmp/otto-ux-r2-content-vault-retry.png'});
   failing=false;
   await error.getByRole('button',{name:'Retry',exact:true}).click();
-  await expect(page.locator('.note-view')).toContainText('services/orders-api');
+  await expect(page.getByRole('navigation', { name: 'Note path' })).toHaveAttribute('title', 'services/orders-api.md');
   await expect(error).toHaveCount(0);
   let release!:()=>void;
   const held=new Promise<void>(resolve => {release=resolve;});
@@ -121,7 +126,7 @@ test('Vault failed note opens preserve current content with persistent Retry and
   await page.context().route('**/note?path=services%2Fauth-api.md',async route=>{started();await held;await route.fulfill({status:503,json:{code:'upstream',message:'Old request failed'}});});
   await tree.getByText('auth-api',{exact:true}).click(); await requested;
   await tree.getByText('orders-api',{exact:true}).click();
-  await expect(page.locator('.note-view')).toContainText('services/orders-api');
+  await expect(page.getByRole('navigation', { name: 'Note path' })).toHaveAttribute('title', 'services/orders-api.md');
   release(); await page.waitForTimeout(250);
   await expect(error).toHaveCount(0);
   await expect(page.locator('.toasts')).not.toContainText('Old request failed');
@@ -196,7 +201,7 @@ test('Vault retains edits typed during a delayed note open when saving fails',as
   const tree=page.locator('.tree');
   await tree.getByText('services',{exact:true}).click();
   await tree.getByText('auth-api',{exact:true}).click();
-  await page.locator('.mode-btn[title^="Edit"]').click();
+  await page.getByTestId('vault-view-mode').getByRole('button', {name:'Edit', exact:true}).click();
   let release!:()=>void,started!:()=>void;
   const held=new Promise<void>(resolve=>{release=resolve;});
   const requested=new Promise<void>(resolve=>{started=resolve;});

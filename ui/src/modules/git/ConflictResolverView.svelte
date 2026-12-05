@@ -239,7 +239,7 @@
 
 <div class="resolver">
   {#if loading}
-    <div style="padding: 16px; flex: 1"><Skeleton rows={6} height={28} /></div>
+    <Skeleton rows={6} height={28} label="the merge status" />
   {:else if loadError && allFiles.length === 0}
     <!-- The seed is empty, so there is nothing to fall back on: the repo
          may still be mid-merge, so this must not read as "nothing to do". -->
@@ -382,8 +382,6 @@
     font-family: var(--font-mono);
   }
   @media (pointer: coarse) {
-    .resolver-foot .btn {
-      min-height: 40px;
-    }
+    .resolver-foot > button { min-block-size: var(--hit-min); }
   }
 </style>

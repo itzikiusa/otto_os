@@ -26,6 +26,8 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import PageHeader from '../../../lib/components/PageHeader.svelte';
   import PageBody from '../../../lib/components/PageBody.svelte';
+  import Tabs from '../../../lib/components/Tabs.svelte';
+  import Badge from '../../../lib/components/Badge.svelte';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import Skeleton from '../../../lib/components/Skeleton.svelte';
@@ -54,7 +56,7 @@
     { id: 'events', label: 'Events' },
     { id: 'insights', label: 'Insights' },
     { id: 'settings', label: 'Settings' },
-  ];
+  ].map((t) => ({ ...t, testid: `k8s-monitor-tab-${t.id}` }));
   const activeTab = $derived(TABS.some((t) => t.id === tab) ? tab : 'workloads');
   const canEdit = $derived(auth.can('kubernetes', 'edit'));
 
@@ -424,33 +426,31 @@
 <div class="mon-page" data-testid="k8s-monitor-cluster">
 <PageHeader
   title={cluster.name}
-  crumbs={[
-    { label: 'Kubernetes', onclick: () => router.go('kubernetes') },
-    { label: 'All clusters (Monitor)', onclick: () => router.go('kubernetes/monitor') },
-  ]}
+  more={viewport.navDrawer ? () => [{ label: 'All clusters (Monitor)', icon: 'chevronLeft', action: () => router.go('kubernetes/monitor') }] : undefined}
   subtitle={collectorLine(status, enabled, rel)}
-  tabsPlacement="below"
+  tabsPlacement={viewport.navDrawer ? 'below' : 'inline'}
 >
+  {#snippet leading()}
+    {#if !viewport.navDrawer}<button class="icon-btn" onclick={() => router.go('kubernetes/monitor')} title="All clusters (Monitor)" aria-label="Back to Monitor overview"><Icon name="chevronLeft" size={14} /></button>{/if}
+    <span class="dot" style="background:{cluster.color || 'var(--accent)'}"></span>
+  {/snippet}
   {#snippet titleContent()}
-    <button class="cluster-pick" onclick={clusterMenu} title="Switch cluster" data-testid="k8s-monitor-cluster-pick">
-      <span class="dot" style="background: {cluster.color ?? 'var(--accent)'}"></span>
-      {cluster.name}
-      <EnvBadge env={cluster.environment} />
-      <Icon name="chevronDown" size={12} />
+    <button type="button" class="btn small ghost cluster-sel" aria-haspopup="menu" aria-label="Cluster: {cluster.name}" title="Switch cluster" data-value={cluster.id} onclick={clusterMenu} data-testid="k8s-monitor-cluster-pick">
+      <span class="cluster-name" dir="auto">{cluster.name}</span><Icon name="chevronDown" size={12} />
     </button>
   {/snippet}
+  {#snippet badge()}<EnvBadge env={cluster.environment} />{/snippet}
   {#snippet actions()}
-    {#if !viewport.isPhone && (activeTab === 'workloads' || activeTab === 'events')}
-      {@render windowPicker()}
+    {#if activeTab === 'workloads' || activeTab === 'events'}
+      {#if !viewport.isPhone}{@render windowPicker()}{/if}
+      <button class="icon-btn" data-icon="refresh" data-label="Refresh" data-overflow="1" onclick={() => void (activeTab === 'events' ? loadEvents() : loadWorkloads())} aria-label="Refresh {activeTab}" title="Refresh {activeTab}"><Icon name="refresh" size={14} /></button>
     {/if}
   {/snippet}
   {#snippet tabs()}
-    <K8sViewSwitch clusterId={cluster.id} view="monitor" />
-    <nav class="tabs" aria-label="Monitor sections">
-      {#each TABS as t (t.id)}
-        <button class="tab" class:active={activeTab === t.id} onclick={() => goTab(t.id)} aria-current={activeTab === t.id ? 'page' : undefined} data-testid="k8s-monitor-tab-{t.id}">{t.label}</button>
-      {/each}
-    </nav>
+    <div class="monitor-tabs">
+      <K8sViewSwitch clusterId={cluster.id} view="monitor" />
+      <Tabs size="s" label="Monitor sections" tabs={TABS} value={activeTab} onchange={goTab} />
+    </div>
   {/snippet}
 </PageHeader>
 <PageBody>
@@ -468,7 +468,6 @@
           <option value={c}>{c === '' ? 'Restarts + churn' : c === 'k8s_event' ? 'Raw cluster events' : classLabel(c)}</option>
         {/each}
       </select>
-      <button class="btn ghost small" onclick={() => void loadEvents()} aria-label="Refresh events" title="Refresh events"><Icon name="refresh" size={13} /></button>
     </div>
     {#if eventsLoading && !events.length}
       <Skeleton rows={6} height={28} />
@@ -489,14 +488,12 @@
         </select>
       {/if}
       {#if rbacMessage(status?.metrics_server)}
-        <span class="chip" title={rbacMessage(status?.metrics_server) ?? ''}>metrics-server: RBAC denied — CPU unavailable</span>
-      {:else if credentialsRejected(status?.metrics_server)}<span class="chip" title={status?.metrics_server}>metrics-server: credentials rejected — reconnecting</span>
-      {:else if status?.metrics_server === 'ok'}<span class="chip ok">metrics-server ok</span>
+        <Badge tone="warn" title={rbacMessage(status?.metrics_server) ?? ''} label="metrics-server: RBAC denied — CPU unavailable" />
+      {:else if credentialsRejected(status?.metrics_server)}<Badge tone="warn" title={status?.metrics_server} label="metrics-server: credentials rejected — reconnecting" />
+      {:else if status?.metrics_server === 'ok'}<Badge tone="ok" label="metrics-server ok" />
       {:else if status?.metrics_server === 'disabled'}
-        <span class="chip" title="Metrics-server probing is off in Settings">metrics-server off</span>
+        <Badge title="Metrics-server probing is off in Settings" label="metrics-server off" />
       {/if}
-      <span class="spacer"></span>
-      <button class="btn ghost small" onclick={() => void loadWorkloads()} aria-label="Refresh workloads" title="Refresh workloads"><Icon name="refresh" size={13} /></button>
     </div>
     {#if !enabled && !loading}
       <EmptyState icon="helm" title="Monitoring is off" body="Enable it in Settings: pick a preset, adjust ports, test the probes, save." actionLabel={canEdit ? 'Open settings' : undefined} onaction={canEdit ? () => goTab('settings') : undefined} />
@@ -538,7 +535,7 @@
               <tr use:rowMenuKeys class="wl-row" aria-rowindex={win ? win.start + j + 2 : undefined} class:open={expanded === key} onclick={() => void toggle(r)} oncontextmenu={(e) => rowMenu(e, r)}>
                 <td>
                   <div class="wlname"><button class="workload-toggle" aria-expanded={expanded === key} onclick={(e) => { e.stopPropagation(); void toggle(r); }}>{r.workload}</button><span class="dim small"> {r.kind}{namespaces.length > 1 ? ` · ${r.namespace}` : ''}</span></div>
-                  {#if r.crashloop}<span class="chip bad">CrashLoopBackOff ×{r.crashloop}</span>{/if}
+                  {#if r.crashloop}<Badge tone="bad" label="CrashLoopBackOff ×{r.crashloop}" />{/if}
                 </td>
                 <td class="num mono">{r.ready}<span class="dim">/{r.pods}</span></td>
                 <td class="num mono">
@@ -565,7 +562,7 @@
                 <td class="num mono" class:bad={r.err_pct >= 1 && r.err_pct >= 3 * Math.max(r.err_pct_baseline, 0.1)}>{r.rps > 0 ? fmtPct(r.err_pct, 2) : '—'}</td>
                 <td class="num mono" class:bad={r.latency_ms > 0 && r.latency_baseline_ms > 0 && r.latency_ms >= 3 * r.latency_baseline_ms}>{r.latency_ms > 0 ? `${fmtMs(r.latency_ms)} ${r.latency_kind}` : '—'}</td>
                 <td>
-                  {#each r.versions as v (v)}<span class="chip" class:accent={r.versions.length > 1}>{v}</span>{/each}
+                  {#each r.versions as v (v)}<Badge tone={r.versions.length > 1 ? 'accent' : 'neutral'} label={v} />{/each}
                 </td>
               </tr>
               {#if expanded === key}
@@ -591,13 +588,13 @@
                               {/if}
                             </td>
                             <td class="mono dim">{p.node || '—'}</td>
-                            <td>{#if p.crashloop}<span class="chip bad">CrashLoopBackOff</span>{:else}<span class="chip" class:ok={p.ready}>{p.ready ? 'Ready' : p.phase}</span>{/if}</td>
+                            <td><Badge tone={p.crashloop ? 'bad' : p.ready ? 'ok' : 'neutral'} label={p.crashloop ? 'CrashLoopBackOff' : p.ready ? 'Ready' : p.phase} /></td>
                             <td class="num mono">
                               {#if p.mem_bytes > 0}{formatBytes(p.mem_bytes)}{#if p.mem_limit > 0}<div class="pct" class:warn={p.mem_pct >= 85}>{fmtPct(p.mem_pct, 0)} of {formatBytes(p.mem_limit)}</div>{/if}{:else}<span class="dim">—</span>{/if}
                             </td>
                             <td class="num mono" class:bad={pr > 0}>{pr}{#if pr}<div class="pct">{#if p.restarts.oom}oom {p.restarts.oom} {/if}{#if p.restarts.crash}crash {p.restarts.crash} {/if}{#if p.restarts.probe}probe {p.restarts.probe} {/if}{#if p.restarts.unknown}? {p.restarts.unknown}{/if}</div>{/if}</td>
                             <td class="num mono dim">{p.restarts_lifetime}</td>
-                            <td>{#if p.version}<span class="chip" class:accent={r.versions.length > 1 && p.version !== r.versions[0]}>{p.version}</span>{:else}<span class="dim">—</span>{/if}</td>
+                            <td>{#if p.version}<Badge tone={r.versions.length > 1 && p.version !== r.versions[0] ? 'accent' : 'neutral'} label={p.version} />{:else}<span class="dim">—</span>{/if}</td>
                             <td class="num mono dim">{formatAge(p.age_seconds)}</td>
                           </tr>
                         {/each}
@@ -657,45 +654,17 @@
     gap: 12px;
   }
   .window-bar { display: flex; justify-content: flex-end; }
-  .cluster-pick {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    background: none;
-    border: 1px solid transparent;
-    border-radius: var(--radius-s);
-    padding: 2px 6px;
-    font: inherit;
-    color: inherit;
-    cursor: pointer;
-  }
-  .cluster-pick:hover {
-    border-color: var(--border);
-    background: var(--hover);
-  }
+  .cluster-sel { max-inline-size: 240px; font-weight: 600; }
+  .cluster-name { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .dot {
     width: 9px;
     height: 9px;
     border-radius: 50%;
+    flex-shrink: 0;
   }
-  .tabs {
-    display: flex;
-    gap: 2px;
-  }
-  .tab {
-    background: none;
-    border: none;
-    border-bottom: 2px solid transparent;
-    padding: 6px 12px;
-    font-size: var(--fs-m);
-    color: var(--text-dim);
-    cursor: pointer;
-  }
-  .tab.active {
-    color: var(--text);
-    border-bottom-color: var(--accent);
-    font-weight: 600;
-  }
+  .monitor-tabs { display: flex; gap: 8px; inline-size: 100%; min-inline-size: 0; }
+  .monitor-tabs :global(.otabs) { border-block-end: 0; }
+  .monitor-tabs :global(.otabs:last-child) { flex: 1; }
   .toolbar {
     display: flex;
     align-items: center;
@@ -704,9 +673,6 @@
   }
   .toolbar .input {
     max-width: 260px;
-  }
-  .spacer {
-    flex: 1;
   }
   .tablewrap {
     overflow-x: auto;
@@ -768,10 +734,10 @@
     cursor: pointer;
   }
   .wl-row:hover {
-    background: var(--accent-faint);
+    background: var(--hover);
   }
   .wl-row.open {
-    background: var(--surface-2);
+    background: var(--sel-fill);
   }
   /* Windowing spacers (perf K8s R5): reserve the off-screen rows' height. */
   .wl tr.spacer td {
@@ -834,12 +800,9 @@
   }
   .pods td {
     padding: 4px 8px;
-    border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+    border-block-end: 1px solid var(--separator);
     vertical-align: top;
     background: transparent;
-  }
-  .pod-row.bad td:first-child {
-    box-shadow: inset 3px 0 0 var(--status-exited);
   }
   .charts {
     display: flex;

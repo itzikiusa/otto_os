@@ -71,7 +71,7 @@ test('create, rename and delete in one window show up in the other without a rel
   await a.keyboard.press('Enter');
   await a.getByRole('menuitem', { name: 'Edit', exact: true }).click();
   await a.getByRole('dialog').getByLabel('Name', { exact: true }).fill(`${name}-renamed`);
-  await a.getByRole('button', { name: 'Save changes' }).click();
+  await a.getByRole('button', { name: /^Save changes\b/ }).click();
   await expect(rowB(`${name}-renamed`)).toBeVisible();
   expect(reads()).toBeGreaterThanOrEqual(2);
   expect(reads()).toBeLessThanOrEqual(evs());

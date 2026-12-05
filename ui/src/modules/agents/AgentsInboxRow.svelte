@@ -1,12 +1,6 @@
 <script lang="ts">
-  // One Agents inbox row on the shared InboxRow (patterns.md §10): the
-  // workspace's badge and name (only when the list spans workspaces or the row
-  // is another workspace's — the picker names the one in scope; without it the
-  // row is two lines, the word at the title's end) … the status WORD (lib/statusWords.ts); the
-  // title; branch or folder · provider · terminal / chat. Select mode puts a
-  // checkbox before it; the Manual sort makes it a drag source. Everything a
-  // row can do is in its menu (right-click / long-press), the same menu the
-  // tab and pane carry.
+  // Title and status lead. The source and location sit on one secondary line.
+  // Select mode adds a checkbox and Manual sort makes the row a drag source.
   import InboxRow from '../../lib/components/InboxRow.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import ProviderIcon, { hasProviderIcon } from '../../lib/components/ProviderIcon.svelte';
@@ -17,6 +11,7 @@
   interface Props {
     session: Session;
     project: string | null;
+    child?: boolean;
     status: StatusWord;
     strong: boolean;
     /** `chat` — a structured thread; `archived` — in History. */
@@ -35,7 +30,7 @@
     close?: { title: string; onclose: () => void } | null;
   }
 
-  let { session: s, project, status, strong, kind, branch = null, selected, inPane, tip, stateKey, select = null, drag = null, onclick, onmenu, onrename, close = null }: Props = $props();
+  let { session: s, project, child = false, status, strong, kind, branch = null, selected, inPane, tip, stateKey, select = null, drag = null, onclick, onmenu, onrename, close = null }: Props = $props();
   // A shell running an agent CLI names the agent (meta.nested_provider).
   const agent = $derived(typeof s.meta?.nested_provider === 'string' ? s.meta.nested_provider : s.provider);
   const provider = $derived(agent ? agent.charAt(0).toUpperCase() + agent.slice(1) : '');
@@ -61,9 +56,10 @@
     <input type="checkbox" class="ai-check" checked={select.checked} onchange={select.ontoggle} aria-label="Select {s.title}" />
   {/if}
   <InboxRow
+    compact
     title={s.title}
     {project}
-    twoLine={!project}
+    {child}
     word={status.word}
     tone={status.tone}
     time={rel(s.last_active_at)}
@@ -85,13 +81,15 @@
       {/if}
     {/snippet}
     {#snippet line3()}
-      <Icon name={branch ? 'branch' : 'folder'} size={12} />
-      <span class="ellipsis" dir="auto">{where}</span>
-      <span class="ai-dim" aria-hidden="true">·</span>
       {#if hasProviderIcon(agent)}<ProviderIcon provider={agent} size={12} />{/if}
-      <span class="ai-prov">{provider}</span>
-      <span class="ai-dim" aria-hidden="true">·</span>
-      <span class="ai-kind">{kind === 'chat' ? 'chat' : kind === 'archived' ? 'closed' : 'terminal'}</span>
+      {#if !child}
+        <span class="ai-prov">{provider}</span>
+        <span class="ai-kind">{kind === 'chat' ? 'Chat' : kind === 'archived' ? 'Closed' : 'Terminal'}</span>
+        {#if where !== project}
+          <span aria-hidden="true">·</span>
+          <span class="ellipsis" dir="auto">{where}</span>
+        {/if}
+      {/if}
     {/snippet}
   </InboxRow>
 </div>
@@ -106,8 +104,10 @@
   .ai-row > :global(.tr-row) {
     flex: 1;
   }
+  .ai-row :global(.tr-main) { text-align: start; }
+  .ai-row :global(.tr-row.in-pane) { --tr-tint: var(--hover); }
   .ai-row.drag-over {
-    box-shadow: inset 0 2px 0 var(--accent);
+    box-shadow: inset 0 1px 0 var(--border-strong);
   }
   .ai-row[draggable='true'] :global(.tr-main) {
     cursor: grab;
@@ -115,9 +115,6 @@
   .ai-check {
     flex: none;
     margin-inline: var(--sp-3) 0;
-  }
-  .ai-dim {
-    flex: none;
   }
   .ai-prov,
   .ai-kind {

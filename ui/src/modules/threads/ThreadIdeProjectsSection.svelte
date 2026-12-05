@@ -3,6 +3,9 @@
   // Surfaces Named IDE Projects (`otto.ide.namedProjects.v1`), active IDE roots,
   // and multi-repo IDE projects so every IDE thread appears in one unified place
   // with 1-click `+ New thread` and `Open in IDE` actions.
+  import { untrack } from 'svelte';
+  import EmptyState from '../../lib/components/EmptyState.svelte';
+  import { threadsChrome } from './threadsChrome.svelte';
   import type { Session } from '../../lib/api/types';
   import Icon from '../../lib/components/Icon.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
@@ -22,7 +25,7 @@
 
   interface Props {
     groups: OrderedIdeProjectGroup[];
-    foldedFamilies: Record<string, boolean>;
+    isFolded: (id: string) => boolean;
     ontogglefamily: (id: string) => void;
     onnewthread: (cwd: string) => void;
     onrowclick: (e: MouseEvent, s: Session) => void;
@@ -33,7 +36,7 @@
 
   let {
     groups,
-    foldedFamilies,
+    isFolded,
     ontogglefamily,
     onnewthread,
     onrowclick,
@@ -44,6 +47,19 @@
 
   let sectionClosed = $state(false);
   let closedProjects = $state<Record<string, boolean>>({});
+
+  let lastReveal: typeof threadsChrome.threadReveal = null;
+  $effect(() => {
+    const reveal = threadsChrome.threadReveal;
+    if (!reveal || reveal === lastReveal) return;
+    const group = groups.find((g) => g.items.some((s) => s.id === reveal.id));
+    if (!group) return;
+    lastReveal = reveal;
+    sectionClosed = false;
+    untrack(() => {
+      if (closedProjects[group.project.id]) closedProjects = { ...closedProjects, [group.project.id]: false };
+    });
+  });
 
   const totalThreads = $derived(groups.reduce((acc, g) => acc + g.items.length, 0));
 
@@ -153,7 +169,7 @@
                     family={{
                       kids: item.kids,
                       detached: item.detached,
-                      folded: foldedFamilies[item.session.id] !== false,
+                      folded: isFolded(item.session.id),
                       ontoggle: () => ontogglefamily(item.session.id),
                     }}
                     {onrowclick}
@@ -162,7 +178,7 @@
                     {onselect}
                   />
                 {:else}
-                  <p class="th-ide-empty">No threads yet</p>
+                  <EmptyState variant="panel" title="No threads yet" />
                 {/each}
               </div>
             {/if}
@@ -279,15 +295,8 @@
   .th-ide-threads {
     display: flex;
     flex-direction: column;
-    gap: 1px;
+    gap: 2px;
     padding-inline-start: 8px;
-  }
-  .th-ide-empty {
-    margin: 0;
-    padding-block: 4px;
-    padding-inline: 24px 8px;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
   }
   @media (pointer: coarse) {
     .th-ide-toggle,

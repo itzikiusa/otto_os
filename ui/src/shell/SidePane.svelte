@@ -8,12 +8,11 @@
   // cover shaped like the page (a header row + skeleton) stands in, with a
   // Close button; a pane that never boots says so, with Retry.
   import { untrack } from 'svelte';
-  import { announceShown } from '../lib/announce.svelte';
   import { nativePane, nativePaneAvailable } from '../lib/nativePane';
   import { paneBounds, LatestPaneLayout, type PaneBounds } from '../lib/nativePanePolicy';
   import { ctxMenu } from '../lib/contextmenu.svelte';
   import Icon from '../lib/components/Icon.svelte';
-  import Skeleton from '../lib/components/Skeleton.svelte';
+  import LoadState from '../lib/components/LoadState.svelte';
   import { sidePane } from '../lib/stores/sidePane.svelte';
   import { ui, isTauri } from '../lib/stores/ui.svelte';
 
@@ -104,7 +103,7 @@
   {#if sidePane.status !== 'ready'}
     <div class="sp-cover" data-testid="side-pane-cover">
       <div class="sp-head chrome-material" class:tauri-pad={padTraffic}>
-        <span class="sp-title">{label}</span>
+        <span class="sp-title ellipsis">{label}</span>
         <span class="sp-grow"></span>
         <button
           class="icon-btn"
@@ -115,25 +114,16 @@
           <Icon name="x" size={14} />
         </button>
       </div>
-      {#if sidePane.status === 'loading'}
-        <!-- Skeleton is the named status region itself: a busy wrapper would
-             defer its delayed "Loading" text until it unmounts (never spoken). -->
-        <div class="sp-skeleton">
-          <Skeleton rows={6} height={28} {label} />
-        </div>
-      {:else}
-        <div class="sp-error" use:announceShown={{ text: `Couldn’t load ${label}. The side pane didn’t start.`, assertive: true }}>
-          <span class="sp-error-icon"><Icon name="warning" size={24} /></span>
-          <h3>Couldn’t load {label}</h3>
-          <p>The side pane didn’t start. Everything in the main pane is unaffected.</p>
-          <div class="sp-error-actions">
-            <button class="btn" onclick={() => sidePane.retry()}>
-              <Icon name="refresh" size={13} /> Retry
-            </button>
+      <div class="sp-status" class:failed={sidePane.status === 'error'}>
+        <LoadState what={label} loading={sidePane.status === 'loading'} empty rows={6}
+          error={sidePane.status === 'error' ? 'The side pane didn’t start.' : null}
+          onretry={() => sidePane.retry()}
+        >
+          {#snippet errorActions()}
             <button class="btn" onclick={() => sidePane.close()}>Close pane</button>
-          </div>
-        </div>
-      {/if}
+          {/snippet}
+        </LoadState>
+      </div>
     </div>
   {/if}
 </section>
@@ -159,7 +149,7 @@
     display: block;
     background: var(--bg);
     opacity: 0;
-    transition: opacity var(--dur-enter) ease-out;
+    transition: opacity var(--dur-fast) var(--ease-out);
   }
   iframe.ready {
     opacity: 1;
@@ -179,21 +169,21 @@
      hairline), so the pane doesn't jump when it's ready. */
   .sp-head {
     flex-shrink: 0;
-    height: 46px;
+    block-size: var(--chrome-row-h);
     display: flex;
     align-items: center;
     gap: 8px;
     padding-inline: 20px 16px;
-    border-bottom: 1px solid var(--separator);
+    border-block-end: 1px solid var(--separator);
   }
   .sp-head.tauri-pad {
     padding-inline-start: 84px;
   }
+  .sp-head :global(.icon-btn) {
+    inline-size: var(--chrome-control-h);
+    block-size: var(--chrome-control-h);
+  }
   .sp-title {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
     font-size: var(--fs-l);
     font-weight: 600;
     color: var(--text);
@@ -201,45 +191,14 @@
   .sp-grow {
     flex: 1;
   }
-  .sp-skeleton {
-    padding: 18px 20px;
-    max-width: 560px;
-  }
-  .sp-error {
+  .sp-status {
     flex: 1;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
-    padding: 24px;
-    text-align: center;
+    min-block-size: 0;
+    overflow-y: auto;
   }
-  .sp-error-icon {
+  .sp-status.failed {
     display: grid;
-    place-items: center;
-    width: 48px;
-    height: 48px;
-    border-radius: var(--radius-l);
-    background: var(--surface-2);
-    color: var(--warning);
-  }
-  .sp-error h3 {
-    margin: 4px 0 0;
-    font-size: var(--fs-l);
-    font-weight: 600;
-    color: var(--text);
-  }
-  .sp-error p {
-    margin: 0;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-    max-width: 320px;
-  }
-  .sp-error-actions {
-    display: flex;
-    gap: 8px;
-    margin-top: 6px;
+    align-content: safe center;
   }
   @media (prefers-reduced-motion: reduce) {
     iframe {

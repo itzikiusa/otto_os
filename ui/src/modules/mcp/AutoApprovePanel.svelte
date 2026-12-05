@@ -5,6 +5,7 @@
   // call is still audited ("Auto approved", naming the rule). Irreversible
   // tools need a per-tool rule plus a second confirmation.
   import Icon from '../../lib/components/Icon.svelte';
+  import Badge from '../../lib/components/Badge.svelte';
   import { toastError } from '../../lib/toastError';
   import LoadState from '../../lib/components/LoadState.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -112,7 +113,7 @@
     <div class="title">
       <Icon name="shield" size={14} />
       <h4 class="sec">Auto-approve</h4>
-      {#if activeCount}<span class="count">{activeCount} on</span>{/if}
+      {#if activeCount}<Badge tone="warn" label={`${activeCount} on`} />{/if}
     </div>
     <button
       class="btn small"
@@ -141,6 +142,8 @@
     {/snippet}
     <ul class="rules">
       {#each rules as rule (rule.id)}
+        {@const target = targetLabel(rule)}
+        {@const scope = scopeLabel(rule)}
         <li class="rule" class:off={!rule.enabled} data-testid={`mcp-auto-approve-rule-${rule.target}`}>
           <label class="switch" title={rule.enabled ? 'On — runs without asking' : 'Off — asks before each call'}>
             <input
@@ -154,10 +157,10 @@
           <span class="meta">
             <span class="name">{rule.name}</span>
             <span class="chips">
-              <span class="aa-chip mono">{targetLabel(rule)}</span>
-              <span class="aa-chip">{scopeLabel(rule)}</span>
-              {#if rule.allow_irreversible}<span class="aa-chip danger">Irreversible allowed</span>{/if}
-              {#if rule.irreversible && !rule.allow_irreversible}<span class="aa-chip">Inactive — irreversible not confirmed</span>{/if}
+              <span class="target mono"><Badge label={target} title={target} /></span>
+              <Badge label={scope} title={scope} />
+              {#if rule.allow_irreversible}<Badge tone="bad" label="Irreversible allowed" />{/if}
+              {#if rule.irreversible && !rule.allow_irreversible}<Badge label="Inactive — irreversible not confirmed" />{/if}
             </span>
           </span>
           <button
@@ -215,13 +218,6 @@
     letter-spacing: .06em;
     color: var(--text-dim);
   }
-  .count {
-    font-size: var(--fs-xs);
-    color: var(--warning);
-    background: var(--warning-soft);
-    border-radius: 999px;
-    padding: 0 6px;
-  }
   .intro {
     margin: 0;
   }
@@ -265,20 +261,9 @@
     flex-wrap: wrap;
     gap: 4px;
   }
-  .aa-chip {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    background: var(--surface-2);
-    border-radius: 999px;
-    padding: 1px 6px;
-    overflow-wrap: anywhere;
-  }
-  .aa-chip.danger {
-    color: var(--danger);
-    background: var(--danger-soft);
-  }
-  .mono {
-    font-family: var(--font-mono);
+  .target {
+    min-inline-size: 0;
+    max-inline-size: 100%;
   }
   .muted {
     color: var(--text-dim);

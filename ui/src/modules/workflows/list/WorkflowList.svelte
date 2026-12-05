@@ -4,6 +4,7 @@
   import InboxFold from '../../../lib/components/InboxFold.svelte';
   import InboxRow from '../../../lib/components/InboxRow.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
+  import { focusAppContent } from '../../../lib/announce.svelte';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { nowMinute } from '../../../lib/stores/now.svelte';
   import type { Workflow } from '../../../lib/api/types';
@@ -23,6 +24,7 @@
 
   const NAME_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
   let query = $state('');
+  let searchEl = $state<HTMLInputElement>();
   let sortMode = $state<'last-run' | 'name'>('last-run');
   let goalsOpen = $state(false);
   const now = $derived(nowMinute());
@@ -41,6 +43,12 @@
   const split = $derived(splitGoals(shown));
   // Auto-expand Goals when a search query matches goals.
   const goalsExpanded = $derived(goalsOpen || (Boolean(query.trim()) && split.goals.length > 0));
+
+  function clearFilter(): void {
+    query = '';
+    if (workflows.length > 4) searchEl?.focus({ preventScroll: true });
+    else void focusAppContent();
+  }
 
   function openMenu(e: MouseEvent, wf: Workflow): void {
     e.preventDefault();
@@ -68,11 +76,12 @@
     {#snippet emptyView()}
       <EmptyState variant="page" icon="workbench" title="No workflows yet" body="A workflow chains agent steps, checks and messages into one run." actionLabel={onnew ? 'New workflow' : undefined} onaction={onnew} headingLevel={2} />
     {/snippet}
-    {#if workflows.length > 4}
+    {#if workflows.length > 4 || query}
       <div class="wf-bar">
         <span class="search">
           <Icon name="search" size={13} />
           <input
+            bind:this={searchEl}
             type="search"
             dir="auto"
             bind:value={query}
@@ -81,8 +90,8 @@
             onkeydown={(e) => { if (e.key === 'Escape' && query) { e.preventDefault(); query = ''; } }}
           />
         </span>
-        {#if query}
-          <button type="button" class="btn small ghost" onclick={() => (query = '')}>Clear</button>
+        {#if query && (split.workflows.length || !query.trim())}
+          <button type="button" class="btn small ghost" onclick={clearFilter}>Clear</button>
         {/if}
         <div class="segmented" role="group" aria-label="Sort workflows">
           <button type="button" class:active={sortMode === 'last-run'} aria-pressed={sortMode === 'last-run'} onclick={() => (sortMode = 'last-run')}>Last run</button>
@@ -93,10 +102,9 @@
     <InboxFold label="Workflows" count={split.workflows.length}>
       {#each split.workflows as wf (wf.id)}{@render row(wf)}{/each}
       {#if !split.workflows.length}
-        <p class="none">
-          {query.trim() ? `No workflows match “${query.trim()}”.` : 'Only goals so far.'}
-          {#if query.trim()}<button type="button" class="btn small ghost" onclick={() => (query = '')}>Clear filter</button>{/if}
-        </p>
+        <EmptyState variant="panel" icon={query.trim() ? 'search' : 'workbench'}
+          title={query.trim() ? `No workflows match “${query.trim()}”` : 'Only goals so far'}
+          actionLabel={query.trim() ? 'Clear filter' : undefined} actionKind="secondary" onaction={clearFilter} />
       {/if}
     </InboxFold>
     {#if split.goals.length}
@@ -116,7 +124,6 @@
   }
   .search:focus-within { border-color: var(--accent-line); box-shadow: 0 0 0 2px var(--accent-soft); }
   .search input { flex: 1; min-inline-size: 0; border: 0; background: transparent; color: var(--text); font: inherit; font-size: var(--fs-m); outline: none; }
-  .none { margin: 0; padding: var(--sp-5); color: var(--text-dim); font-size: var(--fs-m); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   @media (max-width: 640px) {
     .wf-list { padding-inline: var(--sp-4); }
     .search { block-size: 40px; }

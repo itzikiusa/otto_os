@@ -61,6 +61,10 @@ test('properties edit preserves note body and the local graph is reachable', asy
   // A sheet covers the note: close it (Esc) before using the toolbar.
   if (await page.getByRole('dialog', {name: 'Note details'}).isVisible()) await page.keyboard.press('Escape');
   await page.getByTitle('Graph view', {exact: true}).click();
-  await page.getByLabel('Graph scope', {exact: true}).selectOption({label: 'Around current note'});
-  await expect(page.locator('.graph-scope')).toContainText('services/auth-api.md');
+  const scope = page.getByRole('group', {name: 'Graph scope'});
+  await expect(scope.getByRole('button', {name: 'Whole vault'})).toHaveAttribute('aria-pressed', 'true');
+  const around = scope.getByRole('button', {name: 'Around note'});
+  await around.click();
+  await expect(around).toHaveAttribute('aria-pressed', 'true');
+  await expect(around).toHaveAttribute('title', 'services/auth-api.md');
 });

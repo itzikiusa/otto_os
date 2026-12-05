@@ -12,6 +12,8 @@
   import { loadPtyConversationView } from '../../lib/runtimeThreadPort';
   import { lsGet, lsRemove, lsSet } from '../../lib/storage';
   import Icon from '../../lib/components/Icon.svelte';
+  import StatusDot from '../../lib/components/StatusDot.svelte';
+  import Badge from '../../lib/components/Badge.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import SessionNetworkStatus from '../connections/SessionNetworkStatus.svelte';
   import { mcpProfiles } from '../../lib/stores/mcp-profiles.svelte';
@@ -592,11 +594,7 @@
   class:current={kbFocused}
   use:attendPane
 >
-  <!-- ONE row (A3): status word · title · folder or branch (dim) ·
-       [Terminal | Chat] · ⋯, adapted to the PANE width by the `@container
-       pane` rules below (full ≥720 · compact 420–719 · minimal 200–419 ·
-       micro <200). The word, the title and ⋯ never go; everything else is in
-       ⋯. `data-tier` mirrors the script's twin of the breakpoints for tests. -->
+  <!-- Container queries move secondary controls into the pane menu as width shrinks. -->
   <header style:height={!viewport.isDesktop ? 'var(--mobile-topbar-h)' : undefined} class="pane-head" class:touch={!viewport.isDesktop} class:grip-on={gripOn} data-tier={tier} bind:clientWidth={headW} bind:this={headEl}>
     {#if gripOn}
       <!-- C3a: drag this pane onto another to swap (centre) or move (edge). It
@@ -617,6 +615,7 @@
       </button>
     {/if}
     <PanePhoneRow part="lead" /><!-- phone: ‹ Sessions (the session is pushed over #/agents) -->
+    <StatusDot state={paneState} />
     <span class="pane-word {word.tone}" data-testid="pane-status" data-state={paneState.key} title={suspendNote ?? paneState.hint ?? paneState.label}>{word.word}</span>
     {#if renaming}
       <input dir="auto"
@@ -655,12 +654,11 @@
       >{session?.title ?? sessionId}</button>
     {/if}
     {#if summary && summary.total > 0}
-      <span
-        class="task-chip"
-        class:done={summary.done === summary.total}
-        class:active={summary.in_progress != null}
+      <span class="pane-tasks num"><Badge
+        tone={summary.done === summary.total ? 'ok' : summary.in_progress != null ? 'accent' : 'neutral'}
+        label={`${summary.done}/${summary.total}`}
         title={summary.in_progress ? `Now: ${summary.in_progress}` : `${summary.done}/${summary.total} tasks done`}
-      >{summary.done}/{summary.total}</span>
+      /></span>
     {/if}
     {#if handoverFromId}
       <button
@@ -678,9 +676,9 @@
     <span class="grow"></span>
     {#if chatOk}
       <!-- Terminal ⇄ Chat (A2): the transcript view of this session. -->
-      <div class="pane-view" role="group" aria-label="View" data-testid="pane-view">
-        <button type="button" class:on={view === 'terminal'} aria-pressed={view === 'terminal'} onmousedown={(e) => e.stopPropagation()} onclick={() => setView('terminal')}>Terminal</button>
-        <button type="button" class:on={view === 'chat'} aria-pressed={view === 'chat'} onpointerenter={() => ChatView.prefetch()} onmousedown={(e) => e.stopPropagation()} onclick={() => setView('chat')}>Chat</button>
+      <div class="segmented" role="group" aria-label="View" data-testid="pane-view">
+        <button type="button" aria-pressed={view === 'terminal'} onmousedown={(e) => e.stopPropagation()} onclick={() => setView('terminal')}>Terminal</button>
+        <button type="button" aria-pressed={view === 'chat'} onpointerenter={() => ChatView.prefetch()} onmousedown={(e) => e.stopPropagation()} onclick={() => setView('chat')}>Chat</button>
       </div>
     {/if}
     {#if uiToggleInline}
@@ -702,8 +700,8 @@
         class="icon-btn pane-zoom"
         onmousedown={(e) => e.stopPropagation()}
         onclick={() => ws.toggleMaximize(sessionId)}
-        title={maximized ? 'Restore tiled view' : 'Zoom in on this session'}
-        aria-label={maximized ? 'Restore tiled view' : 'Zoom in on this session'}
+        title={maximized ? (ws.viewMode === 'tiled' ? 'Restore tiled view' : 'Restore split view') : 'Zoom in on this session'}
+        aria-label={maximized ? (ws.viewMode === 'tiled' ? 'Restore tiled view' : 'Restore split view') : 'Zoom in on this session'}
       >
         <Icon name={maximized ? 'minimize' : 'maximize'} size={13} />
       </button>
@@ -843,9 +841,7 @@
        (SwarmPage `.session-panel > .pane`). */
     container: pane / inline-size;
   }
-  .pane.focused {
-    border-color: var(--accent-line-strong);
-  }
+  .pane.focused { border-color: var(--border-strong); }
   .pane-head {
     position: relative;
     display: flex;
@@ -853,11 +849,11 @@
     gap: 6px;
     /* Constant at every tier — it is chrome; the tiers change WHAT is shown,
        never the height. */
-    height: 30px;
+    height: var(--chrome-row-h);
     padding-block: 0;
     padding-inline: 10px 4px;
-    background: var(--surface);
-    border-bottom: 1px solid var(--border);
+    background: var(--bg-sidebar);
+    border-block-end: 1px solid var(--separator);
     flex-shrink: 0;
     /* Belt and braces: the title is the only flexible item and it ellipsizes,
        so the row always fits (e2e asserts scrollWidth − clientWidth ≤ 2). */
@@ -883,22 +879,17 @@
     outline: 2px solid var(--accent-text);
     outline-offset: 1px;
   }
-  /* The active pane reads at full contrast; the others step back (dim title,
-     quieter controls until hovered) — distinguishable without extra chrome. */
-  /* …but the title stays the strongest text in the header in both themes:
-     a step down from --text, never as dim as the status word beside it. */
   .pane:not(.current) .pane-title {
     color: color-mix(in srgb, var(--text) 82%, transparent);
-    font-weight: 500;
   }
   .pane:not(.current) .pane-word:not(.warning, .danger, .success) {
     opacity: 0.75;
   }
-  .pane:not(.current) .pane-head > :is(.ui-ctl, .pane-view, .pane-zoom, .pane-more, .pane-close) {
+  .pane:not(.current) .pane-head > :is(.ui-ctl, .segmented, .pane-zoom, .pane-more, .pane-close) {
     opacity: 0.7;
     transition: opacity var(--dur-fast) ease-out;
   }
-  .pane:not(.current) .pane-head:is(:hover, :focus-within) > :is(.ui-ctl, .pane-view, .pane-zoom, .pane-more, .pane-close) {
+  .pane:not(.current) .pane-head:is(:hover, :focus-within) > :is(.ui-ctl, .segmented, .pane-zoom, .pane-more, .pane-close) {
     opacity: 1;
   }
   /* C3a drag handle: in the leading padding, visible on hover/focus only. The
@@ -906,7 +897,7 @@
   .pane-head > .pane-grip {
     position: absolute;
     inset-inline-start: 2px;
-    inset-block-start: 5px;
+    inset-block-start: calc(50% - 10px);
     width: 12px;
     height: 20px;
     opacity: 0;
@@ -974,57 +965,16 @@
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer;
   }
   .pane-where:hover { background: var(--hover); color: var(--text); }
+  .pane-where::before { content: '·'; margin-inline-end: var(--sp-3); }
   /* Phone / tablet header: ⋯ is finger-sized (44 px). */
   .pane-head.touch > .pane-more {
     inline-size: 44px;
     block-size: 44px;
   }
-  /* Terminal | Chat. */
-  .pane-view {
-    flex-shrink: 0;
-    display: inline-flex;
-    padding: 1px;
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-  }
-  .pane-view button {
-    block-size: 20px;
-    padding-inline: var(--sp-3);
-    border: 0;
-    border-radius: var(--radius-s);
-    background: transparent;
-    color: var(--text-dim);
-    font: inherit;
-    font-size: var(--fs-xs);
-    cursor: pointer;
-  }
-  .pane-head.touch .pane-view button { min-block-size: var(--hit-min); } /* finger-sized on touch */
-  .pane-view button.on {
-    background: var(--bg);
-    color: var(--text);
-    box-shadow: var(--shadow-xs);
-  }
-  /* Per-session task roll-up "done/total" — matches the sidebar chip. */
-  .task-chip {
-    flex-shrink: 0;
-    padding: 0 4px;
-    height: 16px;
-    line-height: 16px;
-    border-radius: 999px;
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    font-variant-numeric: tabular-nums;
-    color: var(--text-dim);
-    background: var(--surface-2);
-  }
-  .task-chip.active {
-    color: var(--accent-text);
-    background: var(--accent-soft);
-  }
-  .task-chip.done {
-    color: var(--success);
-    background: var(--success-soft);
-  }
+  .pane-head > :is(.segmented, .pane-tasks) { flex-shrink: 0; }
+  .pane-head > .segmented { border-color: var(--separator); }
+  .pane-head .segmented button[aria-pressed='true'] { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent-line); }
+  .pane-head.touch .segmented button { min-block-size: var(--hit-min); }
   .handover-crumb {
     flex: 0 100 auto;
     display: inline-flex;
@@ -1113,8 +1063,8 @@
   }
   @container pane (width < 420px) {
     .pane-head .pane-where,
-    .pane-head .pane-view,
-    .pane-head .task-chip,
+    .pane-head .segmented,
+    .pane-head .pane-tasks,
     .pane-head .handover-crumb,
     .pane-head .handover-pending,
     .pane-head .ui-ctl,

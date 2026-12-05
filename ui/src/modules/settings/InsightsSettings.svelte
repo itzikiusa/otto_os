@@ -177,7 +177,7 @@
 <div class="settings-section">
   <PageHeader title={sectionLabel('insights')} subtitle="Scheduled HTML reports about your Otto activity" />
   <PageBody width="readable">
-  <SectionIntro>These are <strong>opt-in</strong> and <strong>off by default</strong> — turn on only the cadences you want. Runs are <strong>catch-up</strong>: if the app was closed at the scheduled time, the report is generated the next time the app is open, so a scheduled report is never missed.</SectionIntro>
+  <SectionIntro>Enable the reports you want, and Otto will catch up on any that were due while it was closed.</SectionIntro>
 
   {#if !cfg}
     <LoadState what="insights settings" loading={loading || !loadError} error={loadError || null} empty rows={3} onretry={() => void load()} />

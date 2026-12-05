@@ -90,7 +90,7 @@
   --dur-enter: 160ms;
   --ease-out: cubic-bezier(0.2, 0.7, 0.2, 1);
 
-  --accent: #0a84ff;
+  --accent: #3b82f6;
   /* Text/icon colour on an --accent-solid fill (see the warm/dark override). */
   --accent-contrast: #ffffff;
 
@@ -178,10 +178,10 @@
   --cat-5: #ff8fb1;
   --cat-6: #5ad1d1;
 
-  /* Sidebar redesign (sidebars/redesign.md "New tokens"). Dark values here,
-     light below; each theme that differs sets its own --sel-fill.
-     --sel-fill / --sel-edge  the raised neutral selection pill (Navigator,
-                              Rail, list-pane rows, Side-panel strip): a state
+  /* Sidebar redesign (sidebars/redesign.md "New tokens"). Native Dark values
+     here; other themes set their own --sel-fill.
+     --sel-fill / --sel-edge  the raised neutral selection pill (Rail,
+                              list-pane rows, Side-panel strip): a state
                               carried by weight + edge too, never fill alone
      --field-fill             the quiet filled search field (no border)
      --tint-<group>           Navigator group icon tints — aliases of --cat-*
@@ -191,7 +191,7 @@
                               --status-working)
      --env-dev / --env-prod   the workspace environment dot (always with the word)
      --badge-*                live Navigator / Rail / BottomNav badges */
-  --sel-fill: #38383f;
+  --sel-fill: #272732;
   --sel-edge: inset 0 0 0 0.5px rgba(255, 255, 255, 0.07);
   --field-fill: rgba(255, 255, 255, 0.07);
   --tint-work: var(--cat-1);
@@ -283,58 +283,59 @@ html[data-scheme='light']:not([data-theme='pro-dark']) {
 /* ---------- Native theme (default) ---------- */
 
 html[data-theme='native'][data-scheme='light'] {
-  --bg: #f5f5f7;
-  --bg-sidebar: #ececf1;
+  --bg: #f8f8fa;
+  --bg-sidebar: #f0f0f4;
   --surface: #ffffff;
-  --surface-2: #f0f0f4;
-  --surface-3: #e6e6ec;
-  --border: rgba(0, 0, 0, 0.1);
-  --text: #1d1d1f;
+  --surface-2: #f3f3f7;
+  --surface-3: #e8e8ef;
+  --border: rgba(15, 15, 20, 0.09);
+  --text: #141418;
   /* --text-dim and --accent-text are measured to clear 4.5:1 on every
      surface AND on the --accent-soft / --accent-soft-strong tints over them
      (a selected row on --surface-3) — tokenContrast.test.ts. */
-  --text-dim: #56565b;
+  --text-dim: #535360;
+  --accent: #0066e6;
   --accent-text: color-mix(in srgb, var(--accent) 56%, var(--text));
   --term-bg: #fbfbfd;
   --control-border: #86868b;
 }
 
 html[data-theme='native'][data-scheme='dark'] {
-  --bg: #1e1e23;
-  --bg-sidebar: #232328;
-  --surface: #2a2a30;
-  --surface-2: #323238;
-  --surface-3: #3a3a41;
-  --border: rgba(255, 255, 255, 0.1);
-  --text: #f2f2f5;
+  --bg: #141418;
+  --bg-sidebar: #18181e;
+  --surface: #1e1e25;
+  --surface-2: #25252e;
+  --surface-3: #2d2d37;
+  --border: rgba(255, 255, 255, 0.08);
+  --text: #f3f3f6;
   /* --text-dim and --accent-text are measured to clear 4.5:1 on every
      surface AND on the --accent-soft / --accent-soft-strong tints over them
      (a selected row on --surface-3) — tokenContrast.test.ts. */
-  --text-dim: #b9b9bf;
+  --text-dim: #b4b4c0;
   --accent-text: color-mix(in srgb, var(--accent) 47%, var(--text));
-  --term-bg: #131318;
-  --control-border: #808089;
+  --term-bg: #101014;
+  --control-border: #7a7a88;
 }
 
 /* ---------- Pro Dark theme ---------- */
 
 html[data-theme='pro-dark'][data-scheme='light'],
 html[data-theme='pro-dark'][data-scheme='dark'] {
-  --bg: #16161c;
-  --bg-sidebar: #1c1c23;
-  --surface: #1f1f27;
-  --surface-2: #26262f;
-  --surface-3: #2e2e38;
+  --bg: #111116;
+  --bg-sidebar: #15151c;
+  --surface: #1b1b23;
+  --surface-2: #22222c;
+  --surface-3: #2a2a36;
   --border: rgba(255, 255, 255, 0.08);
-  --text: #e8e8ee;
+  --text: #eff0f6;
   /* --text-dim and --accent-text are measured to clear 4.5:1 on every
      surface AND on the --accent-soft / --accent-soft-strong tints over them
      (a selected row on --surface-3) — tokenContrast.test.ts. */
-  --text-dim: #a8a8b5;
+  --text-dim: #a9a9b8;
   --accent-text: color-mix(in srgb, var(--accent) 51%, var(--text));
-  --term-bg: #0f0f14;
+  --term-bg: #0c0c10;
   --accent: #6c5ce7;
-  --sel-fill: #2e2e38;
+  --sel-fill: #262632;
 }
 
 /* ---------- Warm theme ---------- */
@@ -358,20 +359,20 @@ html[data-theme='warm'][data-scheme='light'] {
 }
 
 html[data-theme='warm'][data-scheme='dark'] {
-  --bg: #211f1b;
-  --bg-sidebar: #262420;
-  --surface: #2c2a25;
-  --surface-2: #33312b;
-  --surface-3: #3b3832;
-  --border: rgba(255, 245, 225, 0.1);
-  --text: #e8e4da;
+  --bg: #151412;
+  --bg-sidebar: #191815;
+  --surface: #201e1a;
+  --surface-2: #272520;
+  --surface-3: #302d27;
+  --border: rgba(255, 245, 225, 0.08);
+  --text: #f2eee6;
   /* Lighter than the other dark themes' dim: the green tint lifts a selected
      row on --surface-3 the most (tokenContrast.test.ts). */
-  --text-dim: #c5c0b5;
+  --text-dim: #c2bdb2;
   --accent-text: color-mix(in srgb, var(--accent) 48%, var(--text));
-  --term-bg: #1a1916;
+  --term-bg: #11100e;
   --accent: #2bb673;
-  --sel-fill: #3b3832;
+  --sel-fill: #2d2a24;
   /* White on this bright green is 2.61:1 — fill with the accent itself and
      put dark text on it instead (6.8:1). */
   --accent-solid: var(--accent);
@@ -463,14 +464,17 @@ html[data-theme='pro-dark'] {
    values already apply). */
 html[data-scheme='light']:not([data-theme='pro-dark']) .otto-force-dark {
   color-scheme: dark;
-  --bg: #1e1e23;
-  --surface: #2a2a30;
-  --surface-2: #323238;
-  --surface-3: #3a3a41;
-  --border: rgba(255, 255, 255, 0.1);
-  --text: #f2f2f5;
-  --text-dim: #b9b9bf;
-  --term-bg: #131318;
+  --bg: #141418;
+  --bg-sidebar: #18181e;
+  --surface: #1e1e25;
+  --surface-2: #25252e;
+  --surface-3: #2d2d37;
+  --border: rgba(255, 255, 255, 0.08);
+  --text: #f3f3f6;
+  --text-dim: #b4b4c0;
+  --term-bg: #101014;
+  --sel-fill: #272732;
+  --sel-edge: inset 0 0 0 0.5px rgba(255, 255, 255, 0.07);
   --danger: #ffa49f;
   --warning: #e3b64a;
   --success: #5dd372;
@@ -492,7 +496,8 @@ html[data-scheme='light']:not([data-theme='pro-dark']) .otto-force-dark {
   --accent-text: color-mix(in srgb, var(--accent) 47%, var(--text));
   --hover: color-mix(in srgb, var(--text) 7%, transparent);
   --border-strong: color-mix(in srgb, var(--text) 22%, transparent);
-  --control-border: color-mix(in srgb, var(--text) 34%, transparent);
+  --control-border: #7a7a88;
+  --separator: color-mix(in srgb, var(--text) 8%, transparent);
   --glass-border: color-mix(in srgb, var(--text) 10%, transparent);
   --glass-shadow:
     0 0 0 0.5px rgba(0, 0, 0, 0.5),

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { plural } from '../../../lib/plural';
   // The body of History's Detail pane (arch-1-09: split out of GraphView.svelte):
   // the WIP staging panel when the working-tree row is selected, otherwise the
   // selected commit's header (sha, refs, subject, author, the "on <branch>"
@@ -97,6 +98,10 @@
 
 <div class="detail-panel">
   {#if wipSelected}
+    <header class="detail-header">
+      <h2 class="detail-subject">Working tree</h2>
+      <div class="detail-meta">{plural(status.changes.length, 'changed file')}</div>
+    </header>
     <!-- Every change counts as included (the message is drafted only on request), the first
          file's diff opens beside the list (an inline pane). The pane's Close
          closes it. -->
@@ -112,9 +117,11 @@
     {/if}
     <div class="detail-header">
       <div class="detail-header-main">
-        <!-- One line that never wraps: sha, then the refs (each ellipsizes its
-             own label, the group shrinks first). -->
-        <div class="detail-title-row">
+        <h2 class="detail-subject" dir="auto">{commitMessage.subject}</h2>
+        {#if commitMessage.body}
+          <pre class="detail-body">{commitMessage.body}</pre>
+        {/if}
+        <div class="detail-meta">
           <button
             type="button"
             class="mono detail-sha"
@@ -122,6 +129,8 @@
             aria-label="Copy commit SHA {selectedCommit.short_sha}"
             onclick={(e) => copySha(e, selectedCommit)}
           >{selectedCommit.short_sha}</button>
+          <span class="detail-author" title={selectedCommit.author}>{selectedCommit.author}</span>
+          <span class="dim detail-date" title={fmtDateTitle(selectedCommit.date)}>{fmtDate(selectedCommit.date)}</span>
           <span class="detail-refs">
             {#each chips as chip}
               <RefChip
@@ -134,6 +143,11 @@
                     : chip.label}
               />
             {/each}
+            {#if selectedBranch && !chips.some((c) => c.label === selectedBranch)}
+              <span class="on-branch-hint" title="On branch {selectedBranch}">
+                <Icon name="branch" size={12} /><span class="chip-label">{selectedBranch}</span>
+              </span>
+            {/if}
           </span>
           {#if oncommitmenu}
             <button
@@ -144,20 +158,6 @@
               title="Commit actions"
               onclick={(e) => oncommitmenu?.(e, selectedCommit)}
             ><Icon name="more" size={14} /></button>
-          {/if}
-        </div>
-        <div class="detail-subject">{commitMessage.subject}</div>
-        {#if commitMessage.body}
-          <pre class="detail-body">{commitMessage.body}</pre>
-        {/if}
-        <div class="detail-meta">
-          <span class="detail-author">{selectedCommit.author}</span>
-          <span class="dim detail-dot">·</span>
-          <span class="dim detail-date" title={fmtDateTitle(selectedCommit.date)}>{fmtDate(selectedCommit.date)}</span>
-          {#if selectedBranch && !chips.some((c) => c.label === selectedBranch)}
-            <span class="on-branch-hint" title="On branch {selectedBranch}">
-              <Icon name="branch" size={12} /><span class="chip-label">{selectedBranch}</span>
-            </span>
           {/if}
         </div>
       </div>
@@ -178,6 +178,7 @@
     flex-direction: column;
     background: var(--surface);
   }
+  .detail-panel > :global(.wip-panel) { flex: 1; height: auto; }
   .detail-empty {
     display: flex;
     flex-direction: column;
@@ -198,20 +199,14 @@
   }
   .detail-header {
     flex-shrink: 0;
-    padding: 10px 12px 8px;
-    border-bottom: 1px solid var(--border);
-    background: var(--surface-2);
+    padding: 12px 14px 8px;
+    border-block-end: 1px solid var(--separator);
+    background: var(--surface);
   }
   .detail-header-main {
     display: flex;
     flex-direction: column;
     gap: 4px;
-  }
-  .detail-title-row {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
   }
   .detail-sha {
     flex-shrink: 0;
@@ -222,7 +217,7 @@
     font-size: var(--fs-xs);
     color: var(--accent-text);
     font-weight: 600;
-    letter-spacing: .06em;
+    font-variant-numeric: tabular-nums;
     cursor: pointer;
   }
   .detail-sha:hover {
@@ -238,12 +233,9 @@
   }
   .detail-body {
     margin: 2px 0 0;
-    padding: 6px 8px;
+    padding: 2px 0;
     max-height: 160px;
     overflow: auto;
-    border-radius: var(--radius-s);
-    background: var(--surface);
-    border: 1px solid var(--border);
     color: var(--text-dim);
     font-family: var(--font-mono);
     font-size: var(--fs-xs);
@@ -264,18 +256,22 @@
     min-width: 0;
   }
   .detail-subject {
-    font-size: var(--fs-m);
+    margin: 0;
+    font-size: var(--fs-xl);
     font-weight: 600;
     color: var(--text);
     line-height: 1.35;
-    word-break: break-word;
+    overflow-wrap: anywhere;
   }
   .detail-meta {
     display: flex;
     align-items: center;
     gap: 6px;
     min-width: 0;
+    padding-block-start: 4px;
+    color: var(--text-dim);
     font-size: var(--fs-xs);
+    font-variant-numeric: tabular-nums;
   }
   .detail-author {
     color: var(--text-dim);
@@ -284,10 +280,6 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     min-width: 0;
-  }
-  .detail-dot {
-    font-size: var(--fs-xs);
-    flex-shrink: 0;
   }
   .detail-date {
     font-size: var(--fs-xs);
