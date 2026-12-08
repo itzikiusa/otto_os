@@ -1958,17 +1958,39 @@ async fn nl_to_sql(
         node: req.node.clone(),
     };
 
-    let outcome = crate::nl::drive_nl_to_sql(
+    let draft = crate::nl::drive_nl_to_sql(
         engine,
         &req.question,
         &summary,
         drafter.as_ref(),
         &validator,
         req.max_attempts.unwrap_or(3),
-    )
-    .await?;
+    );
+    let outcome = draft_within(draft, !summary.trim().is_empty(), NL_TO_SQL_DEADLINE).await?;
 
     Ok(Json(outcome).into_response())
+}
+
+/// Wall-clock cap on one NL-to-SQL request (every draft and validation): the
+/// drafter's own watchdog only catches a model that stops making progress.
+const NL_TO_SQL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Run `draft` within `deadline`, and warn when it ran without the schema.
+async fn draft_within(
+    draft: impl std::future::Future<Output = otto_core::Result<crate::nl::NlToSqlOutcome>>,
+    schema_known: bool,
+    deadline: std::time::Duration,
+) -> otto_core::Result<crate::nl::NlToSqlOutcome> {
+    let mut outcome = tokio::time::timeout(deadline, draft).await.map_err(|_| {
+        Error::Upstream(format!("NL-to-SQL gave up after {} s", deadline.as_secs()))
+    })??;
+    if !schema_known {
+        outcome.warnings.push(
+            "The schema could not be read, so table and column names were guessed: check them."
+                .into(),
+        );
+    }
+    Ok(outcome)
 }
 
 async fn completion(
@@ -2907,5 +2929,36 @@ mod tests {
         super::fit_agent_budget(&mut narrow);
         assert_eq!(narrow.rows.len(), 200);
         assert_eq!(narrow.truncated_reason, None);
+    }
+
+    /// NL-to-SQL has a wall-clock cap and says when it ran without the
+    /// schema (C-615).
+    #[tokio::test]
+    async fn nl_to_sql_is_bounded_and_warns_without_schema() {
+        use std::time::Duration;
+        let hung = std::future::pending::<otto_core::Result<crate::nl::NlToSqlOutcome>>();
+        let err = super::draft_within(hung, true, Duration::from_millis(20))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("gave up"), "{err}");
+        let done = |sql: &str| crate::nl::NlToSqlOutcome {
+            sql: sql.into(),
+            plan: String::new(),
+            attempts: 1,
+            warnings: vec![],
+        };
+        let blind = super::draft_within(
+            async { Ok(done("SELECT 1")) },
+            false,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert!(blind.warnings[0].contains("schema could not be read"));
+        let seen =
+            super::draft_within(async { Ok(done("SELECT 1")) }, true, Duration::from_secs(1))
+                .await
+                .unwrap();
+        assert!(seen.warnings.is_empty());
     }
 }
