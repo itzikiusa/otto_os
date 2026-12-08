@@ -245,6 +245,14 @@ async fn each_review_step_is_refused_to_a_user_without_its_authority() {
     assert_eq!(s, 403, "execute after the approver lost authority: {body}");
     let (_, detail) = api.get(&root_t, &format!("/database-changes/{id}")).await;
     assert_eq!(detail["change"]["status"], "approved", "{detail}");
+    // The detail names its people, not their ids (C-009).
+    assert_eq!(detail["people"][author.id.as_str()], "Author", "{detail}");
+    assert_eq!(
+        detail["people"][reviewer.id.as_str()],
+        "Reviewer",
+        "{detail}"
+    );
+    assert_eq!(detail["people"][root.id.as_str()], "Root", "{detail}");
     assert_eq!(detail["attempts"], json!([]), "no attempt row: {detail}");
 
     // 4. History never shows `peer` a revision that targeted a connection it

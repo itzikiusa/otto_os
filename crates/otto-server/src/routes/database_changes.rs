@@ -43,6 +43,9 @@ struct Detail {
     change: DatabaseChange,
     attempts: Vec<ChangeAttempt>,
     history: Vec<ChangeEvent>,
+    /// Display names of the people the change names (author, executor,
+    /// approver, attempt executors and history actors), by user id.
+    people: std::collections::BTreeMap<String, String>,
 }
 #[derive(Deserialize)]
 struct Revision {
@@ -121,10 +124,28 @@ async fn detail(
         }
         history.push(item);
     }
+    let attempts = repo.attempts(&id).await?;
+    let ids = [&change.author_id, &change.real_author_id]
+        .into_iter()
+        .chain(change.executor_id.iter())
+        .chain(change.approved_by.iter())
+        .chain(change.approved_real_by.iter())
+        .chain(attempts.iter().map(|a| &a.executor_id))
+        .chain(history.iter().flat_map(|e| [&e.actor_id, &e.real_actor_id]));
+    let mut people = std::collections::BTreeMap::new();
+    let users = UsersRepo::new(ctx.pool.clone());
+    for id in ids {
+        if !people.contains_key(id.as_str()) {
+            if let Ok(user) = users.get(id).await {
+                people.insert(id.to_string(), user.display_name);
+            }
+        }
+    }
     Ok(Json(Detail {
         change,
-        attempts: repo.attempts(&id).await?,
+        attempts,
         history,
+        people,
     }))
 }
 async fn create(

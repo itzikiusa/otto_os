@@ -13,6 +13,9 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import { plural } from '../../lib/plural';
   import { loadErrorText } from '../../lib/loadError';
+  import { confirmer } from '../../lib/confirm.svelte';
+  import EnvBadge from '../../lib/components/EnvBadge.svelte';
+  import { connectionName, executeMessage, personName } from './database-changes';
   let {connectionId,node=null}:{connectionId:string;node?:string|null}=$props();
   let changes:DatabaseChange[]=$state([]);
   let detail:ChangeDetail|null=$state(null);
@@ -70,7 +73,7 @@
     await Promise.all(change.targets.map(t=>resourceAccess.load('connection',t.connection_id,t.node.replace(/^db:/,''))));
   }
   async function select(change:DatabaseChange) {
-    editing=false;error='';const mine=++generation;
+    editing=false;error='';note='';const mine=++generation;
     try {
       const next=await changesApi.get(change.id);
       if(mine!==generation)return;
@@ -117,6 +120,12 @@
     void perform('save',()=>selected ? changesApi.revise(selected.id,selected.revision,input):changesApi.create(input));
   }
   function action(which:'submit'|'approve'|'reject'|'execute'|'cancel') {if(selected)void perform(which,()=>changesApi.action(selected!.id,selected!.revision,which,note));}
+  async function execute() {
+    if(!selected)return;
+    const ok=await confirmer.ask(executeMessage(selected.revision,selected.targets,database.connections),{title:'Execute approved revision?',confirmLabel:'Execute',danger:true});
+    if(ok)action('execute');
+  }
+  const who=(id:string|null|undefined)=>personName(detail,id);
   $effect(()=>{
     const id=connectionId;
     const currentChild=child;
@@ -194,15 +203,15 @@
       {:else if selected && detail}
         <div class="title"><h3>{selected.title}</h3><Badge tone={badgeTone(runStatus(selected.status).tone)} label={sentenceCase(selected.status)} /></div>
         <p>{selected.description}</p>
-        <p class="hint">Revision {selected.revision} · Author {selected.author_id}</p>
+        <p class="hint">Revision {selected.revision} · Author {who(selected.author_id)}</p>
         <div class="targets">
-          {#each selected.targets as target, ti (`${target.connection_id}:${target.node}:${ti}`)}<span>{target.node.replace(/^db:/,'')} <small>({target.connection_id})</small></span>{/each}
+          {#each selected.targets as target, ti (`${target.connection_id}:${target.node}:${ti}`)}<span>{target.node.replace(/^db:/,'')} <small>{connectionName(database.connections,target.connection_id)}</small> <EnvBadge env={database.connections.find(c=>c.id===target.connection_id)?.environment} /></span>{/each}
         </div>
         <pre class="approved-script">{selected.script}</pre>
         {#if selected.content_hash}
           <details>
             <summary>Approval binding</summary>
-            <p>Executor: {selected.executor_id}</p>
+            <p>Executor: {who(selected.executor_id)}</p>
             <code>{selected.content_hash}</code>
             <p>Approval covers this revision, target set, current resource policies and executor credentials. Changes require fresh review.</p>
           </details>
@@ -231,7 +240,7 @@
         {/if}
         {#if selected.status==='approved' && can('change_execute')}
           <p class="hint">Execution can change data or schema. Only the selected executor can run this approved script.</p>
-          <button class="btn primary" disabled={busy || selected.executor_id!==auth.me?.id} onclick={()=>action('execute')}>{label('execute','Execute approved revision')}</button>
+          <button class="btn primary" disabled={busy || selected.executor_id!==auth.me?.id} onclick={()=>void execute()}>{label('execute','Execute approved revision')}</button>
         {/if}
         <div class="actions">
           {#if owner && ['draft','validated','awaiting_review','approved','rejected'].includes(selected.status) && can('change_submit')}
@@ -263,7 +272,7 @@
         <details>
           <summary>History ({detail.history.length})</summary>
           {#each detail.history as event, hi (`${event.created_at}:${event.action}:${event.actor_id}:${hi}`)}
-            <p>{new Date(event.created_at).toLocaleString()} · {sentenceCase(event.action)} · {event.actor_id}{event.real_actor_id!==event.actor_id ? ` (via ${event.real_actor_id})` : ''}</p>
+            <p>{new Date(event.created_at).toLocaleString()} · {sentenceCase(event.action)} · {who(event.actor_id)}{event.real_actor_id!==event.actor_id ? ` (via ${who(event.real_actor_id)})` : ''}</p>
           {/each}
         </details>
       {:else if !loading && !loadError}

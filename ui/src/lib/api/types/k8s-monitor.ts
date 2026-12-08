@@ -408,7 +408,8 @@ export type ChangeInput = {title:string;description:string;script:string;targets
 export type DatabaseChange = ChangeInput & {id:string;author_id:string;real_author_id:string;revision:number;status:string;content_hash:string;executor_id:string|null;validation:unknown;approved_by:string|null;approved_real_by:string|null;approval_hash:string|null;cancellation_requested:boolean;created_at:string;updated_at:string};
 export type ChangeAttempt = {id:string;change_id:string;connection_id:string;node:string|null;state:string;executor_id:string;ordinal:number;summary:string|null;started_at:string|null;finished_at:string|null};
 export type ChangeEvent = {id:string;revision:number;action:string;actor_id:string;real_actor_id:string;data:unknown;created_at:string};
-export type ChangeDetail = {change:DatabaseChange;attempts:ChangeAttempt[];history:ChangeEvent[]};
+/** `people`: display names by user id for everyone the change names (older daemons omit it). */
+export type ChangeDetail = {change:DatabaseChange;attempts:ChangeAttempt[];history:ChangeEvent[];people?:Record<string,string>};
 
 // Git recovery tools (otto-git/recovery.rs).
 export interface GitRecoveryEntry { sha: string; selector: string; subject: string }

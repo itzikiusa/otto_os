@@ -6528,7 +6528,9 @@ recorded in history. Root must also obtain an independent artifact approval.
   `{title,description,script,targets:[{connection_id,node:"db:shop"}]}`. Targets
   are canonicalized, deduplicated, sorted, and limited to 20 MySQL/PostgreSQL
   databases. Script limit is 256 KiB. SQL remains review content until execution.
-- `GET /database-changes/{id}` returns `{change,attempts,history}`. Change fields
+- `GET /database-changes/{id}` returns `{change,attempts,history,people}`; `people` maps
+  every user id the change names (author, executor, approver, attempts, history) to
+  its display name. Change fields
   include the input, `id`, `author_id`, `real_author_id`, `revision`, `status`,
   `content_hash`, `executor_id`, `validation`, `approved_by`, `approved_real_by`,
   `approval_hash`, `cancellation_requested`, `created_at`, and `updated_at`.
