@@ -258,3 +258,22 @@ test('a lost run keeps being polled past five failures and installs its result (
   assert.equal(t.ran_statement, 'SELECT 1');
   assert.ok(!t.pending, 'the marker is cleared');
 });
+
+test('a plan belongs to its tab, and one that lands after a tab switch is dropped (C-132)', async () => {
+  const h = setup();
+  h.db.capabilities = { sql: true, engine: 'mysql' };
+  h.setPlan(async () => ({ engine: 'mysql', root: {} }));
+  await h.db.runs.explainPlan({ statement: 'SELECT 1' });
+  const first = h.db.tab.uid;
+  assert.equal(h.db.runs.planTabUid, first, 'the plan names the explained tab');
+  h.db.closePlan();
+  const pending = deferred<unknown>();
+  h.setPlan(() => pending.promise);
+  const run = h.db.runs.explainPlan({ statement: 'SELECT 1' });
+  h.db.newTab('SELECT 2');
+  assert.notEqual(h.db.tab.uid, first);
+  pending.resolve({ engine: 'mysql', root: {} });
+  await run;
+  assert.equal(h.db.planOpen, false, 'a late plan does not pop open over the other tab');
+  assert.equal(h.db.queryPlan, null);
+});

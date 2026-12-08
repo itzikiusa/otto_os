@@ -662,12 +662,14 @@
   // results area up by a third of the window at the exact moment the rows
   // appeared (the "table jumps when I open it" bug); shrinking at Run time
   // lets the results frame (loading skeleton → rows) sit still.
+  // The plan panel belongs to the tab that was explained (C-132).
+  const planShown = $derived(database.planOpen && !!database.queryPlan && database.runs.planTabUid === tab?.uid);
   let lastTabId = -1;
   let lastHadResult = false;
   $effect(() => {
     const id = tab?.id ?? -1;
     // Explain also needs the output pane before this tab has run a query.
-    const hasResult = !!(tab?.result || tab?.running || tab?.error || database.planOpen);
+    const hasResult = !!(tab?.result || tab?.running || tab?.error || planShown);
     if (id !== lastTabId) {
       lastTabId = id;
       lastHadResult = hasResult;
@@ -961,7 +963,7 @@
   const hasResult = $derived(!!tab.result || !!tab.error);
   // A first Explain is itself the output. The idle grid's empty-state sizing
   // must not compete with it; real rows/errors/loading still share the pane.
-  const planOnly = $derived(database.planOpen && !!database.queryPlan && !tab.result && !tab.error && !tab.running);
+  const planOnly = $derived(planShown && !tab.result && !tab.error && !tab.running);
 
   // ── Keyboard shortcuts (active only while the DB query view owns focus) ───────
   // Registered on window but gated to fire only when focus is inside this editor
@@ -1466,7 +1468,7 @@
     </button>
   {/if}
   <div class="qe-results" class:qe-collapsed={viewport.isPhone && !resultsOpen}>
-    {#if database.planOpen && database.queryPlan}
+    {#if planShown && database.queryPlan}
       <div class="qe-plan" class:standalone={planOnly}>
         <LazyMount lazy={PlanViewLazy} what="the query plan" variant="panel" props={{ plan: database.queryPlan, onclose: () => database.closePlan() }} />
       </div>
