@@ -13,8 +13,8 @@
   // the diagram three ways, all writing the SAME `canvas.d2` file: (1) the agent
   // via "Ask Otto", (2) directly in the Code panel, (3) — nothing is converted to
   // Mermaid/Excalidraw; this stays D2. Pan/zoom the preview.
-  import { PAN_LABEL } from './panKeys';
-  import { CANVAS_PAN_HELP, PanZoom, type Transform } from './pointerZoom';
+  import { PAN_LABEL } from '../../lib/canvas/panKeys';
+  import { CANVAS_PAN_HELP, PanZoom, type Transform } from '../../lib/canvas/pointerZoom';
   import { toastAgentEdit } from './agentUndo';
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';
