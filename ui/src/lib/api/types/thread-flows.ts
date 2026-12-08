@@ -211,7 +211,6 @@ export interface ThreadFlowTask {
   updated_at: string;
   /** Blueprint notes and read-first files for this task. */
   context: string;
-  check_ids: Id[];
   /** Moonshot bets only. */
   bet: FlowTaskBet | null;
 }

@@ -7780,7 +7780,7 @@ started under the 600 s default lifts its unfinished 600 s steps the same way.
 for persisted JSON travel without their database `_json` suffix. A run also
 carries `goal` (string or null) and `pull_requests`
 (`[{repo_id, number, url, branch, title, created_at}]`). A task also carries
-`context` (string), `check_ids` and `bet` (null, or `{hypothesis, expected,
+`context` (string) and `bet` (null, or `{hypothesis, expected,
 cost, kill_if, measured, kept, note}` on Moonshot bets). Older rows read
 `null`, `[]` and `""`. Run metrics
 include `tokens_in`, `tokens_out`, `tokens_cached`, `tokens_saved_estimate`,

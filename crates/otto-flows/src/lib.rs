@@ -4,6 +4,7 @@ mod api;
 mod engine;
 pub mod executor;
 pub mod heavy_lock;
+mod playbooks;
 pub mod presets;
 mod service;
 mod store;

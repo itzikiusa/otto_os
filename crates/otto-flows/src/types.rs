@@ -543,8 +543,6 @@ pub struct ThreadFlowTask {
     pub updated_at: DateTime<Utc>,
     #[serde(default, deserialize_with = "null_or_default")]
     pub context: String,
-    #[serde(default, deserialize_with = "null_or_default")]
-    pub check_ids: Vec<Id>,
     pub bet: Option<TaskBet>,
 }
 

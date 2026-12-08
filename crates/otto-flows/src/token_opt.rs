@@ -9,7 +9,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::types::{ReportFlowFindingReq, ThreadFlowFinding, ThreadFlowRun, ThreadFlowTask};
+use crate::types::{
+    CheckStatus, ReportFlowFindingReq, ThreadFlowCheck, ThreadFlowFinding, ThreadFlowRun,
+    ThreadFlowTask,
+};
 
 fn command(cwd: &Path) -> tokio::process::Command {
     let mut cmd = otto_git_cmd::hardened_command();
@@ -124,7 +127,7 @@ fn digest_path(path: &str) -> bool {
             .any(|part| matches!(part, "node_modules" | "target" | ".git" | "vendor"))
 }
 
-const DIGEST_MAX_BYTES: usize = 8_192;
+const DIGEST_MAX_BYTES: usize = 32 * 1024;
 
 // Bound the JSON string on the wire, including quoting and escaping paths.
 fn digest_text(text: &str, limit: usize) -> &str {
@@ -143,8 +146,7 @@ fn digest_text(text: &str, limit: usize) -> &str {
 }
 
 pub(crate) async fn build_context_digest(cwd: &str, git_cwd: Option<&str>) -> Result<Value> {
-    let mut digest =
-        json!({"cwd":digest_text(cwd, 768), "branch":null, "repo_tree":[], "manifests":[]});
+    let mut digest = json!({"cwd":digest_text(cwd, 768), "branch":null, "repo_tree":[], "dirs":[], "manifests":[]});
     if let Some(root) = git_cwd {
         // Paths relative to the flow folder, as agents and task ownership see them.
         let path = Path::new(cwd);
@@ -163,7 +165,7 @@ pub(crate) async fn build_context_digest(cwd: &str, git_cwd: Option<&str>) -> Re
                     "--others",
                     "--exclude-standard"
                 ],
-                64_000
+                1_000_000
             ),
         )?;
         digest["branch"] = json!(digest_text(String::from_utf8_lossy(&branch).trim(), 160));
@@ -198,8 +200,22 @@ pub(crate) async fn build_context_digest(cwd: &str, git_cwd: Option<&str>) -> Re
         {
             push_digest(&mut digest, "manifests", path);
         }
-        for path in paths.into_iter().take(160) {
-            push_digest(&mut digest, "repo_tree", path);
+        // A directory-level tree (three levels deep) before the file list.
+        let mut dirs = std::collections::BTreeMap::<&str, usize>::new();
+        for path in &paths {
+            for (end, _) in path.match_indices('/').take(3) {
+                *dirs.entry(&path[..end]).or_default() += 1;
+            }
+        }
+        for (dir, files) in dirs {
+            if !push_digest(&mut digest, "dirs", &format!("{dir}/ ({files} files)")) {
+                break;
+            }
+        }
+        for path in paths {
+            if !push_digest(&mut digest, "repo_tree", path) {
+                break;
+            }
         }
     } else {
         let mut dirs = tokio::fs::read_dir(cwd)
@@ -227,13 +243,13 @@ pub(crate) async fn build_context_digest(cwd: &str, git_cwd: Option<&str>) -> Re
     Ok(digest)
 }
 
-fn push_digest(digest: &mut Value, field: &str, value: &str) {
+fn push_digest(digest: &mut Value, field: &str, value: &str) -> bool {
     let item = json!(clip(value, 240));
-    if digest.to_string().len() + item.to_string().len() < DIGEST_MAX_BYTES
-        && let Some(items) = digest.get_mut(field).and_then(Value::as_array_mut)
-    {
+    let fits = digest.to_string().len() + item.to_string().len() < DIGEST_MAX_BYTES;
+    if fits && let Some(items) = digest.get_mut(field).and_then(Value::as_array_mut) {
         items.push(item);
     }
+    fits
 }
 
 pub(crate) fn task_digest(digest: &Value) -> String {
@@ -241,18 +257,47 @@ pub(crate) fn task_digest(digest: &Value) -> String {
         .as_array()
         .into_iter()
         .flatten()
-        .take(5)
         .filter_map(Value::as_str)
         .map(|manifest| digest_text(manifest, 100))
         .collect();
-    json!({"branch":digest["branch"], "manifests":manifests}).to_string()
+    json!({"branch":digest["branch"], "manifests":manifests, "dirs":digest["dirs"]}).to_string()
 }
 
-pub(crate) fn slice_brief(run: &ThreadFlowRun, task: &ThreadFlowTask) -> String {
+/// A worker's brief: the whole request, its task with the blueprint's
+/// context, and the checks linked to it.
+pub(crate) fn slice_brief(
+    run: &ThreadFlowRun,
+    task: &ThreadFlowTask,
+    checks: &[ThreadFlowCheck],
+) -> String {
+    let linked: Vec<_> = checks
+        .iter()
+        .filter(|c| {
+            c.task_ids.contains(&task.id)
+                && !matches!(c.status, CheckStatus::NotRelevant | CheckStatus::Skipped)
+        })
+        .map(|c| {
+            json!({"title": c.title, "detail": c.detail, "kind": c.kind, "priority": c.priority,
+                "command": c.command, "how": c.how, "expect": c.expect})
+        })
+        .collect();
+    let linked = if linked.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nChecks this task must make pass (run them yourself and report the commands): {}",
+            json!(linked)
+        )
+    };
+    let context = if task.context.is_empty() {
+        String::new()
+    } else {
+        format!("\n{}", task.context)
+    };
     format!(
-        "Shared context: thread flow {}. Overall request: {}\nExternal evidence links: {}\nTask {}: {}\n{}\nOwned files (only these may be changed): {}\n         Skills: {}. Enforce skill evaluations: {}. Report checks with skill, kind (skill or eval), passed (true, false, or null), and detail with concrete validation evidence.\n         User instructions: {}",
+        "Shared context: thread flow {}. Overall request: {}\nExternal evidence links: {}\nTask {}: {}\n{}{context}{linked}\nOwned files (only these may be changed): {}\n         Skills: {}. Enforce skill evaluations: {}. Report checks with skill, kind (skill or eval), passed (true, false, or null), and detail with concrete validation evidence.\n         User instructions: {}",
         run.id,
-        clip(&run.prompt, 4_000),
+        clip(&run.prompt, 32_000),
         clip(&json!(run.external_links).to_string(), 2_000),
         task.seq,
         task.title,

@@ -98,7 +98,7 @@ row!(ThreadFlowTask, "thread_flow_tasks", "seq, id";
     assigned_provider, assigned_model, assigned_session_id, worktree_path,
     required_skills_json: Json => required_skills, skill_checks_json: Json => skill_checks,
     review_notes, fix_attempts, tokens_used, created_at, updated_at, context,
-    check_ids_json: Json => check_ids, bet_json: Json => bet,
+    bet_json: Json => bet,
 );
 
 row!(ThreadFlowCheck, "thread_flow_checks", "seq, id";

@@ -623,7 +623,7 @@ async fn escaped_git_paths_cannot_exceed_the_digest_budget() {
     fixture_repo(&repo).await;
     let root = repo.to_str().unwrap();
     let digest = build_context_digest(root, Some(root)).await.unwrap();
-    assert!(digest.to_string().len() <= 8192);
+    assert!(digest.to_string().len() <= 32 * 1024);
     assert!(
         digest["cwd"]
             .as_str()
@@ -635,7 +635,7 @@ async fn escaped_git_paths_cannot_exceed_the_digest_budget() {
 #[tokio::test]
 async fn worktree_tasks_integrate_disjoint_changes_and_keep_the_callers_index() {
     let executor = MockFlowExecutor::new(|turn, _| match turn.role {
-        AgentRole::Planner => json!({"tasks":[
+        AgentRole::Planner => json!({"checklist":[{"title":"Tests pass"}],"tasks":[
             {"title":"A","description":"update A","owned_files":["a.txt"]},
             {"title":"B","description":"update B","owned_files":["b.txt"]}
         ]}),
@@ -1218,7 +1218,7 @@ async fn a_skipped_build_gate_step_lets_the_review_run_without_a_gate() {
 async fn a_worktree_task_builds_on_preexisting_dirty_files_and_keeps_the_index() {
     let executor = MockFlowExecutor::new(|turn, _| {
         if turn.role == AgentRole::Planner {
-            return json!({"tasks":[{"title":"Update settings","owned_files":["user.txt"]}]});
+            return json!({"checklist":[{"title":"Tests pass"}],"tasks":[{"title":"Update settings","owned_files":["user.txt"]}]});
         }
         std::fs::write(turn.cwd.join("user.txt"), "worker overwrote this\n").unwrap();
         json!({"summary":"updated"})
@@ -1262,7 +1262,7 @@ async fn a_worktree_task_builds_on_preexisting_dirty_files_and_keeps_the_index()
 async fn a_task_refuses_owned_files_the_caller_changed_after_dispatch() {
     let executor = MockFlowExecutor::new(|turn, _| {
         if turn.role == AgentRole::Planner {
-            return json!({"tasks":[{"title":"Update A","owned_files":["a.txt"]}]});
+            return json!({"checklist":[{"title":"Tests pass"}],"tasks":[{"title":"Update A","owned_files":["a.txt"]}]});
         }
         std::fs::write(turn.cwd.join("a.txt"), "worker change\n").unwrap();
         // The person edits the same file in their checkout meanwhile.
@@ -1305,7 +1305,9 @@ async fn a_task_refuses_owned_files_the_caller_changed_after_dispatch() {
 #[tokio::test]
 async fn an_unowned_path_failure_discards_the_skill_repair_receipt() {
     let executor = MockFlowExecutor::new(|turn, _| match turn.role {
-        AgentRole::Planner => json!({"tasks":[{"title":"Update A","owned_files":["a.txt"]}]}),
+        AgentRole::Planner => {
+            json!({"checklist":[{"title":"Tests pass"}],"tasks":[{"title":"Update A","owned_files":["a.txt"]}]})
+        }
         AgentRole::Implementer if turn.prompt.contains("SKILL CHECK CORRECTION") => {
             json!({"skill_checks":[
                 {"skill":"skill-a","kind":"skill","passed":true,"detail":"read skill"},
@@ -1359,7 +1361,9 @@ async fn an_unowned_path_failure_discards_the_skill_repair_receipt() {
 #[tokio::test]
 async fn a_failed_fix_cannot_inherit_passing_skill_evidence_from_an_earlier_attempt() {
     let executor = MockFlowExecutor::new(|turn, _| match turn.role {
-        AgentRole::Planner => json!({"tasks":[{"title":"Update A","owned_files":["a.txt"]}]}),
+        AgentRole::Planner => {
+            json!({"checklist":[{"title":"Tests pass"}],"tasks":[{"title":"Update A","owned_files":["a.txt"]}]})
+        }
         AgentRole::Implementer => json!({"skill_checks":[
             {"skill":"skill-a","kind":"skill","passed":true,"detail":"read skill"},
             {"skill":"skill-a","kind":"eval","passed":true,"detail":"ran eval"},
@@ -1396,7 +1400,9 @@ async fn a_failed_fix_cannot_inherit_passing_skill_evidence_from_an_earlier_atte
 #[tokio::test]
 async fn a_skill_check_repair_turn_rescues_a_task_in_the_same_thread() {
     let executor = MockFlowExecutor::new(|turn, _| match turn.role {
-        AgentRole::Planner => json!({"tasks":[{"title":"Update A","owned_files":["a.txt"]}]}),
+        AgentRole::Planner => {
+            json!({"checklist":[{"title":"Tests pass"}],"tasks":[{"title":"Update A","owned_files":["a.txt"]}]})
+        }
         AgentRole::Implementer if turn.prompt.contains("SKILL CHECK CORRECTION") => {
             json!({"summary":"checked","skill_checks":[
                 {"skill":"skill-a","kind":"skill","passed":true,"detail":"read the skill"},
@@ -1436,7 +1442,9 @@ async fn a_skill_check_repair_turn_rescues_a_task_in_the_same_thread() {
 #[tokio::test]
 async fn interrupted_task_fix_is_retried_before_review() {
     let mut executor = MockFlowExecutor::new(|turn, n| match turn.role {
-        AgentRole::Planner => json!({"tasks":[{"title":"Update A","owned_files":["a.txt"]}]}),
+        AgentRole::Planner => {
+            json!({"checklist":[{"title":"Tests pass"}],"tasks":[{"title":"Update A","owned_files":["a.txt"]}]})
+        }
         AgentRole::Implementer | AgentRole::Fixer => json!({"summary":"implemented"}),
         AgentRole::TaskReviewer => json!({"approved": n != 3, "summary":"review"}),
         role => panic!("unexpected role: {role:?}"),
@@ -1509,7 +1517,7 @@ async fn interrupted_task_fix_is_retried_before_review() {
 #[tokio::test]
 async fn a_task_patch_cannot_enqueue_review_for_unintegrated_work() {
     let mut executor = MockFlowExecutor::new(|turn, _| match turn.role {
-        AgentRole::Planner => json!({"tasks":[
+        AgentRole::Planner => json!({"checklist":[{"title":"Tests pass"}],"tasks":[
             {"title":"Update A","owned_files":["a.txt"]},
             {"title":"Update B","owned_files":["b.txt"]},
         ]}),
@@ -1884,7 +1892,7 @@ async fn integration_rejects_a_branch_switch_even_with_identical_source() {
         calls: Mutex::new(Vec::new()),
         script: Box::new(|turn, _| {
             if turn.role == AgentRole::Planner {
-                return json!({"tasks":[{"title":"Update A","owned_files":["a.txt"]}]});
+                return json!({"checklist":[{"title":"Tests pass"}],"tasks":[{"title":"Update A","owned_files":["a.txt"]}]});
             }
             std::fs::write(turn.cwd.join("a.txt"), "worker change\n").unwrap();
             json!({"summary":"updated"})
@@ -2637,7 +2645,7 @@ async fn performance_optimization_multi_repo_external_paths_and_wrapped_gate_com
                 }
                 body.push_str("MARKER_END_OF_BASELINE_TABLE");
                 json!({"summary": body})
-            } else if turn.label.starts_with("Task List") {
+            } else if turn.label.starts_with("Blueprint") {
                 if turn.prompt.contains("MARKER_END_OF_BASELINE_TABLE") {
                     *self.saw_full_baseline_in_tasks.lock().unwrap() = true;
                 }
@@ -2646,6 +2654,7 @@ async fn performance_optimization_multi_repo_external_paths_and_wrapped_gate_com
                     // Self-healed to repo-relative path for writable Git flow.
                     json!({
                         "summary": "In-repo perf task",
+                        "checklist": [{"title": "p99 under 200 ms"}],
                         "tasks": [
                             {"title": "Optimize hot path", "description": "Update a.txt", "owned_paths": ["./a.txt"]}
                         ]
@@ -2655,13 +2664,14 @@ async fn performance_optimization_multi_repo_external_paths_and_wrapped_gate_com
                     // (accepted in read-only mode).
                     json!({
                         "summary": "Multi-repo perf plan",
+                        "checklist": [{"title": "p99 under 200 ms"}],
                         "tasks": [
                             {"title": "Shared libs", "description": "Audit go_utilities", "owned_files": ["~/go_utilities/"]},
                             {"title": "Sinatra games", "description": "Audit sinatra-games-go", "owned_paths": ["~/sinatra-games-go/"]}
                         ]
                     })
                 }
-            } else if turn.label.starts_with("Implement") {
+            } else if turn.label.starts_with("Build") {
                 let p = turn.cwd.join("a.txt");
                 if p.exists() {
                     let _ = std::fs::write(&p, "optimized\n");
@@ -2669,7 +2679,7 @@ async fn performance_optimization_multi_repo_external_paths_and_wrapped_gate_com
                 json!({"summary": "Optimized hot path"})
             } else if turn.label.starts_with("Per-Task Review") {
                 json!({"approved": true, "summary": "Optimization verified"})
-            } else if turn.label.starts_with("Build Gate") {
+            } else if turn.label.starts_with("Verify") {
                 completed_commands = vec![
                     r#"CARGO_INCREMENTAL=0 scripts/check.sh"#.into(),
                     r#"CARGO_INCREMENTAL=0 cargo fmt --all --check >/tmp/fmt.out 2>&1"#.into(),
@@ -2824,8 +2834,8 @@ async fn all_ten_builtin_presets_complete_end_to_end_in_git_repo() {
             AgentRole::Scanner | AgentRole::PlanReviewer | AgentRole::Summarizer => {
                 json!({"summary": format!("done {}", turn.label)})
             }
-            AgentRole::Planner if turn.label.starts_with("Task List") => {
-                json!({"summary":"tasks","tasks":[{"title":"Update a","description":"edit a","owned_files":["./a.txt"]}]})
+            AgentRole::Planner if turn.label.starts_with("Blueprint") => {
+                json!({"summary":"tasks","checklist":[{"title":"Tests pass"}],"tasks":[{"title":"Update a","description":"edit a","owned_files":["./a.txt"]}]})
             }
             AgentRole::Planner | AgentRole::Conductor => json!({"summary":"plan ready"}),
             AgentRole::Implementer | AgentRole::Fixer => {
@@ -2946,7 +2956,7 @@ async fn self_healing_repairs_prose_overlaps_missing_approved_and_skeptic_omissi
                     .to_string()
                 } else {
                     assert!(turn.prompt.contains("VALIDATION CORRECTION"));
-                    json!({"summary":"good","tasks":[{"title":"T1","owned_files":["a.txt"]}]})
+                    json!({"summary":"good","checklist":[{"title":"Tests pass"}],"tasks":[{"title":"T1","owned_files":["a.txt"]}]})
                         .to_string()
                 }
             } else if turn.role == AgentRole::Implementer {
@@ -3801,7 +3811,7 @@ fn reports_accept_common_shape_slips() {
     })
     .to_string();
     let report = parse_report(&raw).unwrap();
-    assert_eq!(report.tasks[0].owned_files, vec!["a.txt"]);
+    assert_eq!(report.tasks[0].task.owned_files, vec!["a.txt"]);
     assert_eq!(report.questions[0].options, vec!["staging"]);
     assert!(report.questions[1].options.is_empty());
     assert!(report.questions[1].context.is_empty());
@@ -3820,7 +3830,7 @@ fn reports_with_raw_newlines_or_trailing_commas_are_repaired() {
     let raw = "{\"summary\":\"line one\nline two\",\"tasks\":[{\"title\":\"A\",\"owned_files\":[\"a.txt\",],},],}";
     let report = parse_report(raw).unwrap();
     assert_eq!(report.summary, "line one\nline two");
-    assert_eq!(report.tasks[0].owned_files, vec!["a.txt"]);
+    assert_eq!(report.tasks[0].task.owned_files, vec!["a.txt"]);
     let fenced = "Report:\n```json\n{\"summary\":\"a\tb\",}\n```";
     assert_eq!(parse_report(fenced).unwrap().summary, "a\tb");
     // Escaped quotes and backslashes pass through the repair untouched.
@@ -3837,7 +3847,7 @@ fn reports_with_raw_newlines_or_trailing_commas_are_repaired() {
 async fn prior_phase_summaries_stay_in_order_with_the_first_pinned() {
     let executor = MockFlowExecutor::new(|turn, _| match turn.role {
         AgentRole::Planner => {
-            json!({"summary": format!("PLAN-START {} PLAN-END", "§".repeat(15_000))})
+            json!({"summary": format!("PLAN-START {} PLAN-END", "§".repeat(40_000))})
         }
         AgentRole::Scanner => json!({"summary":"second phase notes"}),
         _ => json!({"summary":"wrapped up"}),
@@ -3867,9 +3877,9 @@ async fn prior_phase_summaries_stay_in_order_with_the_first_pinned() {
         .find("notes: second phase notes")
         .expect("later phases follow in full");
     assert!(plan < notes);
-    // Of two phases the first keeps half of the 24 000-byte budget.
+    // Of two phases the first keeps half of the 60 000-byte budget.
     let kept = prompt.matches('§').count();
-    assert!((5_900..=6_000).contains(&kept), "{kept}");
+    assert!((14_900..=15_000).contains(&kept), "{kept}");
     assert!(!prompt.contains("PLAN-END"));
 }
 
@@ -4428,7 +4438,7 @@ async fn baseline_gate_failures_are_excused_later_but_new_failures_still_fail() 
                 }
                 json!({"summary":"gate","checks":checks})
             }
-            AgentRole::Planner => json!({"tasks":[
+            AgentRole::Planner => json!({"checklist":[{"title":"Tests pass"}],"tasks":[
                 {"title":"A","description":"update A","owned_files":["a.txt"]}
             ]}),
             _ => {
@@ -4609,7 +4619,6 @@ async fn checks_and_new_run_and_task_fields_round_trip_through_the_store() {
                 created_at: now,
                 updated_at: now,
                 context: "read src/ledger.rs first".into(),
-                check_ids: vec!["check-1".into()],
                 bet: Some(TaskBet {
                     hypothesis: "the read dominates".into(),
                     expected: "2x".into(),
@@ -4632,7 +4641,6 @@ async fn checks_and_new_run_and_task_fields_round_trip_through_the_store() {
     assert_eq!(snap.run.pull_requests[0].number, 7);
     let task = snap.tasks.iter().find(|t| t.id == task_id).unwrap();
     assert_eq!(task.context, "read src/ledger.rs first");
-    assert_eq!(task.check_ids, vec!["check-1".to_string()]);
     assert_eq!(task.bet.as_ref().unwrap().measured, Some(1.4));
 }
 
@@ -4972,5 +4980,283 @@ async fn rows_written_before_the_checklist_load_with_defaults() {
         FlowRoleAssignment::default()
     );
     let task = &snap.tasks[0];
-    assert!(task.context.is_empty() && task.check_ids.is_empty() && task.bet.is_none());
+    assert!(task.context.is_empty() && task.bet.is_none());
+}
+
+#[test]
+fn builtin_presets_share_the_goal_loop_pipeline() {
+    let tail = [
+        "task_list",
+        "implement",
+        "verify",
+        "review",
+        "final_summary",
+    ];
+    for preset in crate::presets::builtins() {
+        let keys: Vec<_> = preset.config.steps.iter().map(|s| s.key.as_str()).collect();
+        assert_eq!(keys[keys.len() - 5..], tail, "{}", preset.id);
+        assert!(preset.config.review_fix_iterations > 0, "{}", preset.id);
+        let head = &keys[..keys.len() - 5];
+        match preset.id.as_str() {
+            "feature-implementation" | "refactor-migration" => {
+                assert_eq!(head, ["plan", "plan_review"])
+            }
+            "bug-hunt-fix" => assert_eq!(head, ["repro_scan", "plan_review"]),
+            // Findings are verified before they become tasks.
+            "security-audit" => assert_eq!(head, ["security_scan", "verify_findings"]),
+            id => assert_eq!(head.len(), 1, "{id}"),
+        }
+    }
+}
+
+/// A planner reply with a goal, one task and the given checklist and stages.
+fn blueprint(checklist: Value, stages: Value) -> Value {
+    json!({"summary":"blueprint","goal":"Balance keeps its currency","checklist":checklist,"stages":stages,
+        "tasks":[{"title":"Update A","owned_files":["a.txt"],"read_first":["b.txt"],
+            "notes":"Keep the response format","checks":[0, 1, 9]}]})
+}
+
+#[tokio::test]
+async fn a_blueprint_records_goal_tasks_checks_links_and_stage_choices() {
+    let request_text = format!("{}END-OF-REQUEST", "r".repeat(20_000));
+    let expected = request_text.clone();
+    let executor = MockFlowExecutor::new(move |turn, _| match turn.role {
+        AgentRole::Planner => blueprint(
+            json!([
+                {"title":"Tests pass","kind":"command","priority":"high","command":"check"},
+                {"title":"The skill rule holds","kind":"unheard-of","priority":"urgent","skill":"skill-a"},
+                {"title":"","kind":"command"},
+                {"title":"p95 is fast","kind":"metric"},
+            ]),
+            json!({"build":true,"task_review":{"run":true},"review":{"run":false,"reason":"Docs only"},
+                "lenses":["tests","bogus"]}),
+        ),
+        AgentRole::Implementer => {
+            assert!(turn.prompt.contains(&expected), "the whole request");
+            assert!(turn.prompt.contains("Read first: b.txt"));
+            assert!(turn.prompt.contains("Plan notes: Keep the response format"));
+            assert!(
+                turn.prompt.contains("Tests pass") && turn.prompt.contains("The skill rule holds")
+            );
+            assert!(turn.prompt.contains("Method: Read the listed files"));
+            std::fs::write(turn.cwd.join("a.txt"), "worker change\n").unwrap();
+            json!({"summary":"implemented","skill_checks":[
+                {"skill":"skill-a","kind":"skill","passed":true,"detail":"read the skill"},
+                {"skill":"skill-a","kind":"eval","passed":true,"detail":"ran its eval"},
+            ]})
+        }
+        AgentRole::TaskReviewer => json!({"approved":true,"summary":"fine"}),
+        _ => json!({"summary":"done"}),
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let mut req = request(
+        &repo,
+        vec![
+            step("tasks", StepKind::TaskList),
+            step("implement", StepKind::Implement),
+            step("review", StepKind::FullReview),
+            step("skeptic", StepKind::VerifyFindings),
+            step("fix", StepKind::FixLoop),
+            step("summary", StepKind::FinalSummary),
+        ],
+        json!({"review_lenses":["correctness","tests"]}),
+    );
+    req.prompt = request_text;
+    req.skills = vec!["skill-a".into()];
+    let run = svc.start("w".into(), "u".into(), req).await.unwrap();
+    let done = until(&svc, &run.run.id, RunStatus::Completed).await;
+    assert_eq!(done.run.goal.as_deref(), Some("Balance keeps its currency"));
+    let task = &done.tasks[0];
+    assert_eq!(task.status, TaskStatus::Done);
+    assert_eq!(
+        task.context,
+        "Read first: b.txt\nPlan notes: Keep the response format"
+    );
+    // The untitled check and the metric check without a metric are dropped;
+    // the link to check 9 does not exist and is dropped too.
+    assert_eq!(done.checks.len(), 2);
+    let (tests, skill) = (&done.checks[0], &done.checks[1]);
+    assert_eq!(
+        (tests.seq, tests.kind, tests.priority),
+        (1, CheckKind::Command, CheckPriority::High)
+    );
+    assert_eq!(tests.command.as_deref(), Some("check"));
+    assert_eq!(tests.source, "plan");
+    assert_eq!(
+        (skill.kind, skill.priority),
+        (CheckKind::Inspect, CheckPriority::Medium)
+    );
+    assert_eq!(skill.source, "skill:skill-a");
+    for check in &done.checks {
+        assert_eq!(check.task_ids, vec![task.id.clone()]);
+        assert_eq!(
+            (check.status, check.rounds_allowed),
+            (CheckStatus::Pending, 3)
+        );
+    }
+    for index in 2..5 {
+        assert_eq!(done.steps[index].status, StepStatus::Skipped);
+        assert_eq!(
+            done.steps[index].output_summary.as_deref(),
+            Some("Docs only")
+        );
+    }
+    let board = done.steps[0].output_summary.as_deref().unwrap();
+    assert!(
+        board.starts_with("1 tasks and 2 checks recorded."),
+        "{board}"
+    );
+    assert!(board.contains("Not needed: review (Docs only)"), "{board}");
+    assert_eq!(done.run.config.review_lenses, ["tests"]);
+    let calls = executor.calls.lock().unwrap();
+    // Per-task review ran inside Build because the plan asked for it.
+    assert!(calls.iter().any(|t| t.role == AgentRole::TaskReviewer));
+    assert!(calls.iter().all(|t| t.role != AgentRole::LensReviewer));
+    let planner = calls.iter().find(|t| t.role == AgentRole::Planner).unwrap();
+    assert_eq!(planner.assignment.effort.as_deref(), Some("high"));
+    assert!(
+        planner
+            .prompt
+            .contains("would this check fail if the work were broken?")
+    );
+    let worker = calls
+        .iter()
+        .find(|t| t.role == AgentRole::Implementer)
+        .unwrap();
+    assert_eq!(worker.assignment.effort, None);
+}
+
+#[tokio::test]
+async fn a_blueprint_without_checks_gets_one_repair_then_falls_back_to_the_gate() {
+    let executor = MockFlowExecutor::new(|turn, _| match turn.role {
+        AgentRole::Planner => json!({"summary":"no checks","tasks":[]}),
+        _ => json!({"summary":"done"}),
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let req = request(
+        fs.path(),
+        vec![
+            step("tasks", StepKind::TaskList),
+            step("summary", StepKind::FinalSummary),
+        ],
+        json!({}),
+    );
+    let run = svc.start("w".into(), "u".into(), req).await.unwrap();
+    let done = until(&svc, &run.run.id, RunStatus::Completed).await;
+    assert!(done.checks.is_empty());
+    let board = done.steps[0].output_summary.as_deref().unwrap();
+    assert!(board.contains("so Verify runs the build gate"), "{board}");
+    let calls = executor.calls.lock().unwrap();
+    let planner: Vec<_> = calls
+        .iter()
+        .filter(|t| t.role == AgentRole::Planner)
+        .collect();
+    assert_eq!(planner.len(), 2);
+    assert!(planner[1].prompt.contains("VALIDATION CORRECTION"));
+    assert!(planner[1].prompt.contains("the checklist has no checks"));
+}
+
+#[tokio::test]
+async fn blueprint_checks_over_the_run_limit_are_refused() {
+    let executor = MockFlowExecutor::new(|turn, _| match turn.role {
+        AgentRole::Planner => {
+            let checks: Vec<_> = (0..201)
+                .map(|n| json!({"title": format!("Check {n}")}))
+                .collect();
+            json!({"summary":"many","tasks":[],"checklist":checks})
+        }
+        _ => json!({"summary":"done"}),
+    });
+    let (svc, _, fs) = setup(executor).await;
+    let req = request(
+        fs.path(),
+        vec![
+            step("tasks", StepKind::TaskList),
+            step("summary", StepKind::FinalSummary),
+        ],
+        json!({}),
+    );
+    let run = svc.start("w".into(), "u".into(), req).await.unwrap();
+    let done = until(&svc, &run.run.id, RunStatus::Completed).await;
+    assert_eq!(done.checks.len(), 200);
+    assert_eq!(done.checks[199].title, "Check 199");
+    let board = done.steps[0].output_summary.as_deref().unwrap();
+    assert!(
+        board.contains("1 checks over the limit of 200 were refused"),
+        "{board}"
+    );
+}
+
+#[tokio::test]
+async fn a_read_only_flow_never_builds_whatever_the_plan_says() {
+    let executor = MockFlowExecutor::new(|turn, _| match turn.role {
+        AgentRole::Planner => blueprint(
+            json!([{"title":"Report lists the risks"}]),
+            json!({"build":true}),
+        ),
+        AgentRole::Implementer => panic!("a read-only flow must not build"),
+        _ => json!({"summary":"done"}),
+    });
+    let (svc, _, fs) = setup(executor).await;
+    let req = request(
+        fs.path(),
+        vec![
+            step("tasks", StepKind::TaskList),
+            step("implement", StepKind::Implement),
+            step("summary", StepKind::FinalSummary),
+        ],
+        json!({"read_only":true}),
+    );
+    let run = svc.start("w".into(), "u".into(), req).await.unwrap();
+    let done = until(&svc, &run.run.id, RunStatus::Completed).await;
+    assert_eq!(done.steps[1].status, StepStatus::Skipped);
+    assert_eq!(
+        done.steps[1].output_summary.as_deref(),
+        Some("Read-only flow: nothing is built.")
+    );
+    assert_eq!(done.tasks[0].status, TaskStatus::Skipped);
+}
+
+#[tokio::test]
+async fn pause_after_planning_waits_for_the_person_then_resumes() {
+    let executor = MockFlowExecutor::new(|turn, _| match turn.role {
+        AgentRole::Planner => blueprint(json!([{"title":"Tests pass"}]), json!({"build":false})),
+        _ => json!({"summary":"wrapped up"}),
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let req = request(
+        fs.path(),
+        vec![
+            step("tasks", StepKind::TaskList),
+            step("implement", StepKind::Implement),
+            step("summary", StepKind::FinalSummary),
+        ],
+        json!({"pause_after_planning":true}),
+    );
+    let run = svc.start("w".into(), "u".into(), req).await.unwrap();
+    let id = &run.run.id;
+    let waiting = until(&svc, id, RunStatus::WaitingInput).await;
+    assert_eq!(waiting.steps[0].status, StepStatus::WaitingInput);
+    assert_eq!(waiting.checks.len(), 1);
+    let question = &waiting.questions[0];
+    assert_eq!(question.question, "Review the checklist, then continue");
+    assert!(question.blocking);
+    assert_eq!(executor.calls.lock().unwrap().len(), 1);
+    svc.answer(
+        id,
+        &question.id,
+        "u",
+        AnswerFlowQuestionReq {
+            answer: "Continue".into(),
+            dismiss: false,
+        },
+    )
+    .await
+    .unwrap();
+    let done = until(&svc, id, RunStatus::Completed).await;
+    assert_eq!(done.steps[0].status, StepStatus::Completed);
+    assert_eq!(done.questions.len(), 1);
+    assert_eq!(executor.calls.lock().unwrap().len(), 2);
 }

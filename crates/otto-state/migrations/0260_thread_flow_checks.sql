@@ -32,5 +32,4 @@ ALTER TABLE thread_flow_runs ADD COLUMN goal TEXT;
 ALTER TABLE thread_flow_runs ADD COLUMN pull_requests_json TEXT NOT NULL DEFAULT '[]';
 
 ALTER TABLE thread_flow_tasks ADD COLUMN context TEXT NOT NULL DEFAULT '';
-ALTER TABLE thread_flow_tasks ADD COLUMN check_ids_json TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE thread_flow_tasks ADD COLUMN bet_json TEXT;

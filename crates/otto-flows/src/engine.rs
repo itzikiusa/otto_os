@@ -28,7 +28,7 @@ pub(crate) struct Report {
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) summary: String,
     #[serde(deserialize_with = "null_as_default")]
-    pub(crate) tasks: Vec<TaskDraft>,
+    pub(crate) tasks: Vec<PlannedTask>,
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) questions: Vec<QuestionDraft>,
     #[serde(deserialize_with = "null_as_default")]
@@ -43,6 +43,84 @@ pub(crate) struct Report {
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) comparison: Vec<ComparisonMetric>,
     pub(crate) answer: Option<String>,
+    /// Blueprint fields (`task_list` steps).
+    pub(crate) goal: Option<String>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) checklist: Vec<CheckDraft>,
+    pub(crate) stages: Option<StageChoices>,
+}
+
+/// A blueprint task: the task plus what its worker should know.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct PlannedTask {
+    #[serde(flatten)]
+    pub(crate) task: TaskDraft,
+    #[serde(deserialize_with = "crate::types::lenient_strings")]
+    pub(crate) read_first: Vec<String>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) notes: String,
+    /// Indexes into the blueprint's `checklist`.
+    #[serde(deserialize_with = "crate::types::lenient_strings")]
+    pub(crate) checks: Vec<String>,
+}
+
+/// A blueprint check; words the engine does not know fall back to defaults.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct CheckDraft {
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) title: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) detail: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) kind: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) priority: String,
+    pub(crate) command: Option<String>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) how: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) expect: String,
+    pub(crate) skill: Option<String>,
+    pub(crate) metric: Option<Value>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct StageChoices {
+    pub(crate) build: StageChoice,
+    pub(crate) task_review: StageChoice,
+    pub(crate) review: StageChoice,
+    #[serde(deserialize_with = "crate::types::lenient_strings")]
+    pub(crate) lenses: Vec<String>,
+}
+
+/// `true`, `false` or `{run, reason}`; `run` is unset when not stated.
+#[derive(Clone, Debug, Default, Serialize)]
+pub(crate) struct StageChoice {
+    pub(crate) run: Option<bool>,
+    pub(crate) reason: String,
+}
+
+impl<'de> Deserialize<'de> for StageChoice {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Ok(match Option::<Value>::deserialize(d)? {
+            Some(Value::Bool(run)) => Self {
+                run: Some(run),
+                reason: String::new(),
+            },
+            Some(Value::Object(map)) => Self {
+                run: map.get("run").and_then(Value::as_bool),
+                reason: map
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            },
+            _ => Self::default(),
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -337,9 +415,11 @@ impl Stage<'_> {
             Plan | Scan => self.plan_or_scan().await,
             PlanReview => self.one(AgentRole::PlanReviewer, "review-plan",
                 "Review the plan or diagnosis against the actual repository. Give a corrected plan and evidence.").await,
-            TaskList => self.make_tasks().await,
-            Implement => self.implement().await,
-            TaskReview => self.review_tasks().await,
+            // Boxed: their nested task futures are deep enough to overflow
+            // a test thread's stack inline.
+            TaskList => Box::pin(self.make_tasks()).await,
+            Implement => Box::pin(self.implement()).await,
+            TaskReview => Box::pin(self.review_tasks()).await,
             Summary => self.one(AgentRole::Summarizer, "summary",
                 "Summarize the implemented changes, validations, risks, and pending items.").await,
             FullReview => {
@@ -524,11 +604,11 @@ impl Stage<'_> {
             .map(|r| r.report.summary))
     }
 
-    /// Earlier phases' summaries in order, within about 24 000 bytes. The
+    /// Earlier phases' summaries in order, within about 60 000 bytes. The
     /// first phase (usually the plan) anchors the rest, so it keeps at least
     /// a third of the budget; the others share what remains evenly.
     async fn prior_summaries(&self) -> Result<String> {
-        const BUDGET: usize = 24_000;
+        const BUDGET: usize = 60_000;
         let snap = self.service.store.snapshot(&self.run.id).await?;
         let items: Vec<(&str, &str)> = snap
             .steps
@@ -793,6 +873,9 @@ fn has_report_keys(v: &Value) -> bool {
             "answer",
             "approved",
             "skill_checks",
+            "goal",
+            "checklist",
+            "stages",
         ]
         .iter()
         .any(|k| obj.contains_key(*k))
