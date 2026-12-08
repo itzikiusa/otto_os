@@ -30,6 +30,8 @@ export interface StartLaunch {
   /** ⌘↵: a council's seats start in the background instead of opening in panes. */
   background: boolean;
   model: string | null;
+  /** The named provider account (`meta.account_id`); null = the CLI's default login. */
+  accountId: string | null;
   /** Null when the provider takes no effort. */
   effort: EffortLevel | null;
   interactionMode: InteractionMode;

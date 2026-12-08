@@ -8,6 +8,7 @@
   import { formatEffortShort, formatModelLabel } from '../../../lib/providerModels';
   import { agentProviders, harnessLabel, isRuntimeProvider, orderThreadHarnesses, providerReadiness } from '../../../lib/providers';
   import { auth } from '../../../lib/stores/auth.svelte';
+  import { providerAccounts } from '../../../lib/stores/providerAccounts.svelte';
   import type { RuntimeSession } from '../../../lib/api/types';
   import type { EffortLevel } from '../../../lib/providerModels';
   import { resolveEffectiveDraftModel } from './runtimeComposer';
@@ -41,10 +42,12 @@
   const targets = $derived(
     switchTargets(provider, orderThreadHarnesses(agentProviders()), (p) => isRuntimeProvider(p, auth.meta) && providerReadiness(p).available),
   );
+  // The named account the thread signs in with (none on the default login).
+  const account = $derived(session?.meta?.account_id && !armed ? providerAccounts().find((a) => a.id === session.meta?.account_id)?.label : undefined);
   const label = $derived.by(() => {
     const name = chosen ? formatModelLabel(shown, chosen, auth.meta) : harnessLabel(shown);
     const effort = draft.effort ?? (armed ? null : session?.effort ?? null); // the pick, else what the thread stored
-    return effort ? `${name} · ${formatEffortShort(effort)}` : name;
+    return [name, effort && formatEffortShort(effort), account].filter(Boolean).join(' · ');
   });
   // The context meter waits for the thread's first paint (whenIdle).
   let meterIdle = $state(false);

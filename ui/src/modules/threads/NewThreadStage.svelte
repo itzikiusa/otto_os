@@ -378,6 +378,7 @@
         interaction_mode: req.interactionMode,
         ...(req.model ? { model: req.model } : {}),
         ...(req.effort ? { effort: req.effort } : {}),
+        ...(req.accountId ? { account_id: req.accountId } : {}),
       };
       const title = placeholderTitle(req.titleSeed, `${harnessLabel(provider)} thread`);
       const opts = { scratch: launchScratch };
@@ -390,6 +391,7 @@
               titleAuto: !!req.titleSeed,
               cwd: dir || null,
               model: req.model,
+              accountId: req.accountId,
               effort: req.effort ?? undefined,
               plan: req.plan,
               accessMode: req.accessMode ?? undefined,
