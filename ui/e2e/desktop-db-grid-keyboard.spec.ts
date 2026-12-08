@@ -261,3 +261,36 @@ test('the footer shows stats of the selected range', async ({ page }, info) => {
   await page.keyboard.press('ArrowUp');
   await expect(page.getByTestId('range-stats')).toHaveCount(0);
 });
+
+// C-103 / C-215: a batch lists every statement in Messages; the failed one is marked and opens its set.
+test('Messages lists every statement of a batch and opens one', async ({ page }, info) => {
+  test.skip(info.project.name !== 'desktop-browser', 'desktop-browser only');
+  const set = (statement: string, extra: Record<string, unknown> = {}) => ({ columns: [{ name: 'n' }], rows: [[1]], stats: { row_count: 1, duration_ms: 7 }, truncated: false, statement, ...extra });
+  const { ctx, base } = await apiCtx();
+  const workspaceId = await seedWorkspace(ctx, base);
+  const name = `grid-msgs-${Date.now()}`;
+  let connId: string;
+  try { connId = await seedMockDbConnection(ctx, base, workspaceId, name); } finally { await ctx.dispose(); }
+  await mockDbRoutes(page, connId);
+  await page.route(new RegExp(`/connections/${connId}/db/query$`), (route) => route.fulfill({ json: {
+    ...set('-- active users SELECT * FROM users'),
+    more_results: [set('SELECT * FROM orders o JOIN users u ON u.id = o.uid'), { ...set('UPDATE accounts SET a = 1'), columns: [], rows: [], rows_affected: 4 },
+      set('SET x=1'), { ...set('SELECT * FROM missing'), columns: [], rows: [], errored: true, message: "Table 'shop.missing' doesn't exist" }],
+  } }));
+  await page.addInitScript((id) => { localStorage.setItem('otto_workspace', id); localStorage.setItem('otto_rail_expanded', '0'); }, workspaceId);
+  await page.goto('/#/database');
+  await page.locator('.conn-list .tr-title', { hasText: name }).click();
+  await page.locator('.qe-edit .cm-content').click();
+  await page.keyboard.insertText('SELECT 1; SELECT 2');
+  await page.locator('.btn.small.primary', { hasText: 'Run' }).first().click();
+  await expect(page.locator('.rg-switch .rg-seg')).toHaveText([/active users/, /orders/, /accounts/, /Result 4/, /missing/, 'Messages']);
+  await page.getByRole('tab', { name: 'Messages' }).click();
+  const lines = page.locator('.rg-msgs .rg-msg');
+  await expect(lines).toHaveCount(5);
+  await expect(lines.nth(2)).toContainText('4 affected · 7 ms');
+  await expect(lines.nth(4)).toHaveClass(/err/);
+  await expect(lines.nth(4)).toContainText("Table 'shop.missing' doesn't exist");
+  await lines.nth(1).click();
+  await expect(page.locator('.rg-msgs')).toHaveCount(0);
+  await expect(page.locator('.rg-switch .rg-seg').nth(1)).toHaveAttribute('aria-selected', 'true');
+});

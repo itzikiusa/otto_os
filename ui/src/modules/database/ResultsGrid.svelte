@@ -20,7 +20,7 @@
 <script lang="ts">
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { formatBytes } from '../../lib/metric-format';
-  import { pluralNoun } from '../../lib/plural';
+  import { plural, pluralNoun } from '../../lib/plural';
   // Result view orchestrator (GridView / JsonView / VerticalView) with
   // toolbar search, copy/export, quick-filter chips, selection, pending edits and footer.
   import { onDestroy, untrack } from 'svelte';
@@ -209,6 +209,7 @@
   // picks which set is shown; everything below reads `result` (the SHOWN set), so
   // Grid/Vertical/JSON, export, editing and the footer all follow the selection.
   let resultIdx = $state(0);
+  let showMessages = $state(false); // C-103: one line per statement of the batch
   const resultSets = $derived<QueryResult[]>(
     resultProp ? [resultProp, ...(resultProp.more_results ?? [])] : [],
   );
@@ -217,6 +218,7 @@
   $effect(() => {
     void resultProp;
     resultIdx = 0;
+    showMessages = false;
   });
 
   // What to say when a result carries no columns. SQL engines return column
@@ -1569,14 +1571,14 @@
     {#each resultSets as rs, i (i)}
       <button
         class="rg-seg"
-        class:on={resultIdx === i}
+        class:on={resultIdx === i && !showMessages}
         class:err={rs.errored}
         role="tab"
-        aria-selected={resultIdx === i}
-        tabindex={resultIdx === i ? 0 : -1}
+        aria-selected={resultIdx === i && !showMessages}
+        tabindex={resultIdx === i && !showMessages ? 0 : -1}
         onkeydown={onTabKey}
         title={rs.statement ?? `Result ${i + 1}`}
-        onclick={() => (resultIdx = i)}
+        onclick={() => { resultIdx = i; showMessages = false; }}
       >
         {#if rs.errored}<span class="rg-seg-dot" aria-hidden="true"></span>{/if}
         {resultSetLabel(rs.statement, i)}
@@ -1586,9 +1588,21 @@
         {#if rs.errored}<span class="sr-only">, failed</span>{/if}
       </button>
     {/each}
+    <button class="rg-seg" class:on={showMessages} role="tab" aria-selected={showMessages} tabindex={showMessages ? 0 : -1} onkeydown={onTabKey} onclick={() => (showMessages = true)} title="Every statement of the run: outcome, time and error">Messages</button>
   </div>
 {/if}
-{#if error}
+{#if showMessages && resultSets.length > 1}
+  <ol class="rg-msgs" aria-label="Messages">
+    {#each resultSets as rs, i (i)}
+      <li><button class="rg-msg" class:err={rs.errored} onclick={() => { resultIdx = i; showMessages = false; }}>
+        <strong>{resultSetLabel(rs.statement, i)}</strong>
+        <span class="mono rg-msg-stmt">{rs.statement}</span>
+        <span class="rg-seg-meta">{rs.errored ? 'failed' : rs.columns.length > 0 ? plural(rs.stats.row_count, 'row') : rs.rows_affected != null ? `${rs.rows_affected.toLocaleString()} affected` : 'ok'} · {rs.stats.duration_ms.toLocaleString()} ms</span>
+        {#if rs.errored && rs.message}<span class="mono rg-msg-err">{rs.message}</span>{/if}
+      </button></li>
+    {/each}
+  </ol>
+{:else if error}
   {#if mini}
     <div class="grid-error mono">
       <Icon name="x" size={14} />
@@ -2757,6 +2771,12 @@
   .msg { color: var(--text-dim); font-style: italic; }
   .edit-note { color: var(--text-dim); font-style: italic; opacity: 0.85; }
   .grow { flex: 1; }
+  .rg-msgs { list-style: none; margin: 0; padding: 0; overflow: auto; min-block-size: 0; }
+  .rg-msg { display: flex; flex-wrap: wrap; gap: var(--sp-1) var(--sp-2); inline-size: 100%; text-align: start; padding: var(--sp-1) var(--sp-2); border: 0; border-block-end: 1px solid var(--border); background: none; color: var(--text); cursor: pointer; }
+  .rg-msg:hover, .rg-msg:focus-visible { background: var(--surface-2); }
+  .rg-msg.err strong, .rg-msg-err { color: var(--danger); }
+  .rg-msg-stmt { color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 1 12rem; min-inline-size: 0; }
+  .rg-msg-err { flex-basis: 100%; white-space: pre-wrap; font-size: var(--fs-xs); }
   .rg-seg-meta { color: var(--text-dim); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; margin-inline-start: var(--sp-1); }
   .foot-stats { border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text); padding: 0 var(--sp-2); height: 18px; font-size: var(--fs-xs); font-variant-numeric: tabular-nums; cursor: pointer; max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .foot-stats:hover { border-color: var(--accent-line); color: var(--accent-text); }
