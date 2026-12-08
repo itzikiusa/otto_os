@@ -352,7 +352,7 @@ export interface FileChange {
   orig_path: string | null;
   kind: 'modified' | 'added' | 'deleted' | 'renamed' | 'untracked' | 'conflicted';
   staged: boolean;
-  unstaged: boolean;
+  unstaged: boolean; xy?: string; // git's index+worktree letters: "AM", ".T", "UD" (absent: untracked, older daemons)
 }
 
 /** Multi-step git operation a worktree can be in the middle of. */
@@ -514,9 +514,9 @@ export interface RefBranch {
   name: string;
   is_current: boolean;
   upstream: string | null;
+  upstream_gone?: boolean; // upstream deleted on the remote: 0/0 is not "in sync" (absent when false)
   remote: boolean;
-  /** Commits relative to this local branch's upstream; zero without a live
-   *  upstream and for remote refs. Optional for older daemon responses. */
+  /** Commits vs this local branch's upstream; 0 without a live upstream, for remote refs, older daemons. */
   ahead?: number;
   behind?: number;
   /** True when this branch's tip is already contained in the repo's cleanup base
@@ -712,7 +712,7 @@ export interface DiffLine {
   origin: LineOrigin;
   content: string;
   old_line: number | null;
-  new_line: number | null;
+  new_line: number | null; eol?: 'crlf' | 'lf'; // set only on a -/+ pair whose line endings differ (G-122)
 }
 
 export interface Hunk {

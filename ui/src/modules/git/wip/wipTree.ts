@@ -47,6 +47,15 @@ export const KIND_WORD: Record<FileChange['kind'], string> = {
   conflicted: 'Conflicted',
 };
 
+/** A conflict's kind from git's two status letters (G-064), e.g. "deleted by them". */
+export function conflictWord(xy: string | undefined): string {
+  const words: Record<string, string> = {
+    UU: 'both modified', AA: 'both added', DD: 'both deleted',
+    AU: 'added by us', UA: 'added by them', DU: 'deleted by us', UD: 'deleted by them',
+  };
+  return (xy && words[xy]) ?? '';
+}
+
 // One collator for every compare: `localeCompare` re-resolves the locale
 // per call, which dominated sorting a 20k-file tree.
 const collator = new Intl.Collator();

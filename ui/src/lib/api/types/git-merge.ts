@@ -62,6 +62,18 @@ export interface MergeConflictStatus {
   /** Ours side when it isn't the checked-out branch (what a rebase replays onto). */
   ours?: string | null;
   conflicted_files: string[];
+  /** Where a paused rebase is (G-253); absent for other operations and older daemons. */
+  step?: OpStep;
+}
+
+/** A paused rebase's position: commit `index` of `total` and why it stopped. */
+export interface OpStep {
+  index: number;
+  total: number;
+  sha?: string;
+  subject?: string;
+  /** 'conflict' | 'edit' (a planned edit stop) | 'stop' (break, exec, …). */
+  reason: string;
 }
 
 /** One segment of a conflicted file. */
@@ -78,6 +90,10 @@ export interface ConflictFile {
   path: string;
   is_binary: boolean;
   segments: ConflictSegment[];
+  /** The sides as git's index holds them (base/ours/theirs), independent of the
+   *  markers in the working file (G-254). A side is null when absent, binary or
+   *  over 1 MiB; the whole field is absent on older daemons. */
+  stages?: { base: string | null; ours: string | null; theirs: string | null };
 }
 
 /** `POST /repos/{id}/conflict/resolve` — send `content` (the rebuilt file), or

@@ -4686,6 +4686,7 @@ impl LocalGit {
                 source: None,
                 ours: None,
                 conflicted_files: Vec::new(),
+                step: None,
             });
         }
         let (rebase_theirs, ours) = match op.as_deref() {
@@ -4707,12 +4708,20 @@ impl LocalGit {
             Some("rebase") => rebase_theirs.or_else(|| Some("rebase".to_string())),
             _ => None,
         };
+        let step = match op.as_deref() {
+            Some("rebase") => {
+                let conflicted = !conflicted_files.is_empty();
+                crate::plumbing::rebase_step(self.repo_path.clone(), conflicted).await
+            }
+            _ => None,
+        };
         Ok(MergeConflictStatus {
             merging: true,
             op,
             source,
             ours,
             conflicted_files,
+            step,
         })
     }
 
@@ -4776,6 +4785,7 @@ impl LocalGit {
                 } else {
                     crate::parse::parse_conflict_segments(&String::from_utf8_lossy(&bytes))
                 },
+                stages: crate::plumbing::conflict_stages(self.repo_path.clone(), path.into()).await,
             },
             fingerprint,
         ))

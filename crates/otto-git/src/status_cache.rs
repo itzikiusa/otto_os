@@ -84,6 +84,15 @@ pub(crate) fn bump(key: &str) {
     });
 }
 
+/// After a write route ran: a stage-like write keeps the ref caches.
+pub(crate) fn bump_after_write(key: &str, worktree_only: bool) {
+    if worktree_only {
+        bump_worktree(key)
+    } else {
+        bump(key)
+    }
+}
+
 /// Invalidate only `key`'s worktree status memo (file edit, stage/unstage, index change)
 /// without invalidating commit-history caches.
 pub(crate) fn bump_worktree(key: &str) {

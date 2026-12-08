@@ -2279,3 +2279,28 @@ async fn clone_into_workspace_rejects_unsafe_names_and_broad_destinations_before
         "broad destination check must run before create_dir_all"
     );
 }
+
+/// G-050: a write the client abandons still bumps the status generation once
+/// its handler finishes, so the memo can't serve the tree from before it.
+#[tokio::test]
+async fn a_dropped_write_still_bumps_the_status_generation() {
+    use tower::ServiceExt;
+    let id = "g050-repo";
+    let app = Router::new()
+        .route(
+            "/repos/{id}/slow",
+            axum::routing::post(|| async {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }),
+        )
+        .layer(axum::middleware::from_fn(invalidate_status_after_write));
+    let before = crate::status_cache::generation(id);
+    let req = axum::http::Request::post(format!("/repos/{id}/slow"))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let dropped =
+        tokio::time::timeout(std::time::Duration::from_millis(20), app.oneshot(req)).await;
+    assert!(dropped.is_err(), "the client gave up first");
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(crate::status_cache::generation(id) > before);
+}

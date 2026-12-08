@@ -9,6 +9,7 @@
   import { rel } from '../../../lib/stores/now.svelte';
   import { git } from '../../../lib/stores/git.svelte';
   import { copyWithToast } from '../../../lib/clipboard';
+  import { gitApi } from '../../../lib/api/git';
   import { forgeLabel, prStepPossible } from '../../../lib/gitNextStep';
   import { router } from '../../../lib/router.svelte';
   import LazyMount from '../../../lib/components/LazyMount.svelte';
@@ -81,10 +82,22 @@
     return Number.isNaN(d.getTime()) ? '' : d.toLocaleString();
   }
 
+  // The list row carries only the subject; the body comes from the commit's
+  // own record (G-159), read once per sha.
+  let detail = $state<{ sha: string; body: string } | null>(null);
+  $effect(() => {
+    const sha = selectedCommit?.sha;
+    if (!sha) return;
+    void gitApi.commitDetail(repoId, sha).then(
+      (d) => { if (selectedCommit?.sha === sha) detail = { sha, body: d.body }; },
+      () => {},
+    );
+  });
+
   /** Split optional multi-line commit message/body from the subject. */
   const commitMessage = $derived.by(() => {
     if (!selectedCommit) return { subject: '', body: '' };
-    const extraBody = (selectedCommit as CommitInfo & { body?: string | null }).body?.trim() ?? '';
+    const extraBody = detail?.sha === selectedCommit.sha ? detail.body.trim() : '';
     const nl = selectedCommit.subject.indexOf('\n');
     if (nl === -1) return { subject: selectedCommit.subject, body: extraBody };
     const head = selectedCommit.subject.slice(0, nl).trim();

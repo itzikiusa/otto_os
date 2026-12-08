@@ -213,11 +213,14 @@
       const result = await git.completeMerge(repoId);
       if (git.primary?.id === repoId) git.primaryStatus = result.repo_status;
       if (result.status === 'conflicts') {
-        // Still conflicting (shouldn't normally happen) — refresh in place.
+        // A rebase stops at every conflicting commit: the next stop, not a
+        // failure. Re-read the status so the footer shows the new step.
         pending = [...result.conflicted_files];
         resolved = new Set();
         selected = result.conflicted_files[0] ?? null;
-        toasts.warn('Still conflicting', 'Some files still have conflicts.');
+        reloadKey++;
+        if (opName === 'rebase') toasts.info('Next commit has conflicts', 'The rebase moved on and stopped at the next commit.');
+        else toasts.warn('Still conflicting', 'Some files still have conflicts.');
       } else if (result.repo_status.op_in_progress) {
         pending = [];
         resolved = new Set();
@@ -263,6 +266,10 @@
               <span class="ellipsis" title={sourceLabel}>· {opName === 'merge' ? 'merging' : opName === 'rebase' ? 'rebasing' : 'from'} <span class="mono">{sourceLabel}</span></span>
             {:else if op === null}
               <span class="ellipsis" title="From a stash pop or squash — resolutions are staged as you go">· from a stash pop</span>
+            {/if}
+            {#if status?.step}
+              {@const st = status.step}
+              <span class="ellipsis" title={st.subject ?? ''}>· commit {st.index} of {st.total}{st.subject ? ` — ${st.subject}` : ''}</span>
             {/if}
           {/snippet}
         </ListPane>

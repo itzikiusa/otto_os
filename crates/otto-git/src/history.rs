@@ -12,7 +12,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::routing::get;
 use axum::{Extension, Router};
-use otto_core::api::CommitInfo;
+use otto_core::api::{CommitDetail, CommitInfo};
 use otto_core::auth::AuthUser;
 use otto_core::domain::WorkspaceRole;
 use otto_core::{Error, Id, Result};
@@ -493,9 +493,64 @@ async fn repo_blame(
     Ok(crate::http::json_off_runtime(resp, est).await?)
 }
 
+/// One commit's full message, author and committer (G-159), read in-process.
+/// `sha` is 4–64 hex chars; anything else is a 400, a miss a 404.
+pub(crate) async fn commit_detail(root: std::path::PathBuf, sha: String) -> Result<CommitDetail> {
+    if !(4..=64).contains(&sha.len()) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::Invalid(format!("not a commit sha: {sha}")));
+    }
+    crate::local::off_runtime(usize::MAX, move || {
+        let repo = git2::Repository::open(&root)
+            .map_err(|e| Error::Upstream(format!("open git repo: {e}")))?;
+        let c = repo
+            .revparse_single(&sha)
+            .and_then(|o| o.peel_to_commit())
+            .map_err(|_| Error::NotFound(format!("commit {sha}")))?;
+        let msg = String::from_utf8_lossy(c.message_bytes()).into_owned();
+        let (subject, body) = msg.split_once('\n').unwrap_or((msg.as_str(), ""));
+        let when =
+            |t: git2::Time| chrono::DateTime::from_timestamp(t.seconds(), 0).unwrap_or_default();
+        let who = |s: git2::Signature| {
+            let name = String::from_utf8_lossy(s.name_bytes()).into_owned();
+            let email = String::from_utf8_lossy(s.email_bytes()).into_owned();
+            (name, email, when(s.when()))
+        };
+        let (author_name, author_email, author_date) = who(c.author());
+        let (committer_name, committer_email, committer_date) = who(c.committer());
+        Ok(CommitDetail {
+            sha: c.id().to_string(),
+            subject: subject.trim_end().to_string(),
+            body: body.trim().to_string(),
+            author_name,
+            author_email,
+            author_date,
+            committer_name,
+            committer_email,
+            committer_date,
+            parents: c.parent_ids().map(|p| p.to_string()).collect(),
+        })
+    })
+    .await?
+}
+
+async fn repo_commit_detail(
+    State(s): State<Arc<dyn GitCtx>>,
+    Extension(user): Extension<AuthUser>,
+    Path((id, sha)): Path<(Id, String)>,
+) -> ApiResult<axum::Json<CommitDetail>> {
+    let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Viewer).await?;
+    Ok(axum::Json(commit_detail(git.repo_path.clone(), sha).await?))
+}
+
 /// Routes owned by this module (merged into `crate::http::router`).
 pub fn router() -> Router<Arc<dyn GitCtx>> {
-    Router::new().route("/repos/{id}/blame", get(repo_blame))
+    Router::new()
+        .route("/repos/{id}/blame", get(repo_blame))
+        .route("/repos/{id}/commits/{sha}", get(repo_commit_detail))
+        .route(
+            "/repos/{id}/file/raw",
+            get(crate::http::file_routes::repo_file_raw),
+        )
 }
 
 /// The validated `until` target: 4–64 hex chars (a sha or a prefix), lower-
@@ -550,6 +605,48 @@ mod tests {
         sh_git(&dir, &["config", "user.name", "Otto Test"]);
         sh_git(&dir, &["config", "commit.gpgsign", "false"]);
         (tmp, dir)
+    }
+
+    #[tokio::test]
+    async fn commit_detail_returns_the_whole_message_and_both_people() {
+        let (_tmp, dir) = repo();
+        let msg = "Subject line\n\nFirst paragraph.\n\nSecond paragraph.\n\nThird paragraph.\n";
+        let out = std::process::Command::new("git")
+            .current_dir(&dir)
+            .env("GIT_COMMITTER_NAME", "Rebaser")
+            .env("GIT_COMMITTER_EMAIL", "rebaser@test.local")
+            .args(["commit", "-q", "--allow-empty", "-m", msg])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let d = commit_detail(dir.clone(), "HEAD".into()).await;
+        assert!(matches!(d, Err(Error::Invalid(_))), "only a hex sha: {d:?}");
+        let sha = String::from_utf8(
+            std::process::Command::new("git")
+                .current_dir(&dir)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let d = commit_detail(dir.clone(), sha[..10].to_string())
+            .await
+            .unwrap();
+        assert_eq!(d.sha, sha.trim());
+        assert_eq!(d.subject, "Subject line");
+        assert_eq!(
+            d.body,
+            "First paragraph.\n\nSecond paragraph.\n\nThird paragraph."
+        );
+        assert_eq!(
+            (d.author_name.as_str(), d.author_email.as_str()),
+            ("Otto Test", "otto@test.local")
+        );
+        assert_eq!(d.committer_name, "Rebaser");
+        assert!(d.parents.is_empty());
+        let miss = commit_detail(dir, "deadbeef".into()).await;
+        assert!(matches!(miss, Err(Error::NotFound(_))), "{miss:?}");
     }
 
     /// `--follow` must walk THROUGH a rename: the file's pre-rename commits are

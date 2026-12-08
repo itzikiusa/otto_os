@@ -291,6 +291,9 @@
         {#if tracking.behind > 0}<span class="ab-behind">↓{tracking.behind}</span>{/if}
       </span>
     {/if}
+    {#if b.upstream_gone}
+      <span class="ref-age dim" title="{b.upstream} was deleted on the remote">remote deleted</span>
+    {/if}
     {#if b.upstream}
       {#if b.upstream.endsWith(`/${b.name}`)}
         <!-- Default same-named tracking (e.g. origin/<branch>): redundant,

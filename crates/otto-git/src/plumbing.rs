@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::{FixedOffset, TimeZone};
 use git2::{BranchType, ObjectType, Oid, Repository, Sort, TreeWalkMode, TreeWalkResult};
-use otto_core::api::{CommitInfo, RefBranch, RefTag, RefsResp, StashInfo, WorktreeInfo};
+use otto_core::api::{
+    CommitInfo, ConflictStages, OpStep, RefBranch, RefTag, RefsResp, StashInfo, WorktreeInfo,
+};
 use otto_core::{Error, Result};
 
 use crate::local::{is_full_oid, off_runtime, LocalGit, ResolvedBase};
@@ -315,6 +317,109 @@ pub(crate) async fn op_in_progress_fs(root: PathBuf) -> Option<&'static str> {
             }
         }
         None
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Where a paused rebase is (G-253): commit commands done / total from the
+/// todo files (`rebase-merge`), or `next` / `last` (`rebase-apply`), the
+/// stopped commit and why it stopped. `None` when no rebase is underway.
+pub(crate) async fn rebase_step(root: PathBuf, conflicted: bool) -> Option<OpStep> {
+    off_runtime(usize::MAX, move || {
+        let gd = git_dir_fs(&root)?;
+        let dir = ["rebase-merge", "rebase-apply"]
+            .map(|d| gd.join(d))
+            .into_iter()
+            .find(|d| d.is_dir())?;
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).ok();
+        let commits = |text: Option<String>| {
+            let is_commit = |l: &&str| {
+                matches!(
+                    l.split_whitespace().next(),
+                    Some(
+                        "pick"
+                            | "p"
+                            | "reword"
+                            | "r"
+                            | "edit"
+                            | "e"
+                            | "squash"
+                            | "s"
+                            | "fixup"
+                            | "f"
+                    )
+                )
+            };
+            text.map_or(0, |t| t.lines().filter(is_commit).count() as u32)
+        };
+        let (index, total) = match read("done") {
+            Some(done) => {
+                let index = commits(Some(done));
+                (index, index + commits(read("git-rebase-todo")))
+            }
+            None => (
+                read("next")?.trim().parse().ok()?,
+                read("last")?.trim().parse().ok()?,
+            ),
+        };
+        let sha = read("stopped-sha")
+            .or_else(|| read("original-commit"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let subject = sha.as_deref().and_then(|s| {
+            let repo = Repository::open(&root).ok()?;
+            let c = repo.revparse_single(s).ok()?.peel_to_commit().ok()?;
+            c.summary_bytes()
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+        });
+        let reason = if conflicted {
+            "conflict"
+        } else if dir.join("amend").exists() {
+            "edit"
+        } else {
+            "stop"
+        };
+        Some(OpStep {
+            index,
+            total,
+            sha,
+            subject,
+            reason: reason.to_string(),
+        })
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// A conflicted path's index stages as text (G-254), read with libgit2 so the
+/// sides survive hand-edited or deleted markers. `None` when `path` is not
+/// conflicted.
+pub(crate) async fn conflict_stages(root: PathBuf, path: String) -> Option<ConflictStages> {
+    const CAP: usize = 1 << 20;
+    off_runtime(usize::MAX, move || {
+        let repo = Repository::open(&root).ok()?;
+        let index = repo.index().ok()?;
+        let c = index.conflicts().ok()?.flatten().find(|c| {
+            [&c.ancestor, &c.our, &c.their]
+                .into_iter()
+                .flatten()
+                .any(|e| e.path == path.as_bytes())
+        })?;
+        let text = |e: &Option<git2::IndexEntry>| {
+            let blob = repo.find_blob(e.as_ref()?.id).ok()?;
+            let bytes = blob.content();
+            (bytes.len() <= CAP && !bytes.contains(&0))
+                .then(|| std::str::from_utf8(bytes).ok().map(str::to_string))
+                .flatten()
+        };
+        Some(ConflictStages {
+            base: text(&c.ancestor),
+            ours: text(&c.our),
+            theirs: text(&c.their),
+        })
     })
     .await
     .ok()
@@ -932,6 +1037,7 @@ pub(crate) async fn refs_summary(root: PathBuf, base_override: Option<String>) -
             name: String,
             is_current: bool,
             upstream: Option<String>,
+            upstream_gone: bool,
             ahead: u32,
             behind: u32,
             oid: Oid,
@@ -968,7 +1074,7 @@ pub(crate) async fn refs_summary(root: PathBuf, base_override: Option<String>) -
                     let tip_author = commit.author().name().unwrap_or("").to_string();
                     let is_current = head_ref_name.as_deref() == Some(full.as_str());
                     let branch = git2::Branch::wrap(r);
-                    let (upstream, ahead, behind) = match branch.upstream() {
+                    let (upstream, ahead, behind, upstream_gone) = match branch.upstream() {
                         Ok(up) => {
                             let up_full = up.get().name().unwrap_or("");
                             let up_short = up_full
@@ -983,7 +1089,7 @@ pub(crate) async fn refs_summary(root: PathBuf, base_override: Option<String>) -
                                 .and_then(|c| cached_ahead_behind(&repo, oid, c.id()))
                                 .map(|(a, b)| (a as u32, b as u32))
                                 .unwrap_or((0, 0));
-                            ((!up_short.is_empty()).then_some(up_short), a, b)
+                            ((!up_short.is_empty()).then_some(up_short), a, b, false)
                         }
                         Err(_) => {
                             // Upstream configured in `.git/config` whose remote ref is gone.
@@ -995,13 +1101,15 @@ pub(crate) async fn refs_summary(root: PathBuf, base_override: Option<String>) -
                                     .unwrap_or(s);
                                 (!short.is_empty()).then(|| short.to_string())
                             });
-                            (up_short, 0, 0)
+                            let gone = up_short.is_some();
+                            (up_short, 0, 0, gone)
                         }
                     };
                     locals.push(LocalRow {
                         name: name.to_string(),
                         is_current,
                         upstream,
+                        upstream_gone,
                         ahead,
                         behind,
                         oid,
@@ -1230,6 +1338,7 @@ pub(crate) async fn refs_summary(root: PathBuf, base_override: Option<String>) -
                     name: l.name,
                     is_current: l.is_current,
                     upstream: l.upstream,
+                    upstream_gone: l.upstream_gone,
                     remote: false,
                     ahead: l.ahead,
                     behind: l.behind,
@@ -1254,6 +1363,7 @@ pub(crate) async fn refs_summary(root: PathBuf, base_override: Option<String>) -
                     name: r.name,
                     is_current: false,
                     upstream: None,
+                    upstream_gone: false,
                     remote: true,
                     ahead: 0,
                     behind: 0,
@@ -1937,4 +2047,120 @@ pub(crate) async fn log_fast(
     .await
     .ok()
     .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["-c", "user.email=o@t.l", "-c", "user.name=O"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    #[tokio::test]
+    async fn a_paused_rebase_says_which_commit_it_stopped_at() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("repo");
+        git(tmp.path(), &["init", "-q", "-b", "main", "repo"]);
+        std::fs::write(dir.join("f"), "base\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-qm", "base"]);
+        git(&dir, &["switch", "-qc", "feat"]);
+        for i in 1..=5 {
+            if i == 3 {
+                std::fs::write(dir.join("f"), "feat\n").unwrap();
+            } else {
+                std::fs::write(dir.join(format!("c{i}")), "x").unwrap();
+            }
+            git(&dir, &["add", "-A"]);
+            git(&dir, &["commit", "-qm", &format!("c{i}")]);
+        }
+        git(&dir, &["switch", "-q", "main"]);
+        std::fs::write(dir.join("f"), "main\n").unwrap();
+        git(&dir, &["commit", "-qam", "main moves"]);
+        git(&dir, &["switch", "-q", "feat"]);
+        let out = std::process::Command::new("git")
+            .current_dir(&dir)
+            .args(["-c", "user.email=o@t.l", "-c", "user.name=O"])
+            .args(["-c", "commit.gpgsign=false", "rebase", "main"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "the rebase stops at c3");
+
+        let st = crate::local::LocalGit::new(&dir)
+            .merge_status()
+            .await
+            .unwrap();
+        let step = st.step.expect("a rebase step");
+        assert_eq!((step.index, step.total), (3, 5));
+        assert_eq!(step.subject.as_deref(), Some("c3"));
+        assert_eq!(step.reason, "conflict");
+        assert!(super::rebase_step(tmp.path().to_path_buf(), false)
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn conflict_sides_come_from_the_index_not_the_markers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("repo");
+        git(tmp.path(), &["init", "-q", "-b", "main", "repo"]);
+        std::fs::write(dir.join("f"), "base\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-qm", "base"]);
+        git(&dir, &["switch", "-qc", "feat"]);
+        std::fs::write(dir.join("f"), "theirs\n").unwrap();
+        git(&dir, &["commit", "-qam", "feat"]);
+        git(&dir, &["switch", "-q", "main"]);
+        std::fs::write(dir.join("f"), "ours\n").unwrap();
+        git(&dir, &["commit", "-qam", "main"]);
+        let merge = std::process::Command::new("git")
+            .current_dir(&dir)
+            .args(["-c", "merge.conflictStyle=zdiff3", "merge", "feat"])
+            .output()
+            .unwrap();
+        assert!(!merge.status.success(), "conflicts");
+        // The person deletes the markers by hand.
+        std::fs::write(dir.join("f"), "hand edit\n").unwrap();
+
+        let cf = crate::local::LocalGit::new(&dir)
+            .conflict_file("f")
+            .await
+            .unwrap();
+        let s = cf.stages.expect("three sides from the index");
+        assert_eq!(s.base.as_deref(), Some("base\n"));
+        assert_eq!(s.ours.as_deref(), Some("ours\n"));
+        assert_eq!(s.theirs.as_deref(), Some("theirs\n"));
+        assert!(super::conflict_stages(dir, "other".into()).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn refs_summary_marks_a_branch_whose_upstream_was_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (bare, dir) = (tmp.path().join("origin.git"), tmp.path().join("repo"));
+        git(tmp.path(), &["init", "-q", "--bare", "origin.git"]);
+        git(tmp.path(), &["init", "-q", "-b", "main", "repo"]);
+        git(&dir, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        git(&dir, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        git(&dir, &["push", "-q", "-u", "origin", "main"]);
+        git(&dir, &["switch", "-q", "-c", "feat"]);
+        git(&dir, &["push", "-q", "-u", "origin", "feat"]);
+        // Merged PR: the remote branch is deleted, the next fetch prunes it.
+        git(&dir, &["push", "-q", "origin", "--delete", "feat"]);
+        git(&dir, &["fetch", "-q", "--prune"]);
+
+        let refs = super::refs_summary(dir, None).await.unwrap();
+        let row = |n: &str| refs.local.iter().find(|b| b.name == n).unwrap().clone();
+        assert!(row("feat").upstream_gone);
+        assert_eq!(row("feat").upstream.as_deref(), Some("origin/feat"));
+        assert!(!row("main").upstream_gone);
+    }
 }

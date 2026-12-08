@@ -464,6 +464,10 @@ export type OttoEvent =
        *  unknown (index/HEAD/branch-ref move, a rescan, > 64 paths): assume
        *  anything changed. Present and empty: only remote refs/tags moved. */
       paths?: string[];
+      /** The burst moved refs, HEAD, the stash reflog, remotes or operation
+       *  state: branch / graph / stash lists re-read exactly then. Absent from
+       *  an older daemon (then guessed from `paths`). */
+      refs?: boolean;
     }
   | {
       /** A browser tab was created or navigated (a reader-mode navigation

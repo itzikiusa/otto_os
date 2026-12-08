@@ -1630,18 +1630,22 @@ repository's working tree, index or refs change on disk: an editor save, a CLI
 `git add`, commit, checkout or branch update.
 
 ```json
-{ "type": "repo_status_changed", "workspace_id": "<Id>", "repo_id": "<Id>", "paths": ["src/a.rs"] }
+{ "type": "repo_status_changed", "workspace_id": "<Id>", "repo_id": "<Id>", "paths": ["src/a.rs"], "refs": false }
 ```
 
 - What is watched: a repo becomes watched on `GET /repos/{id}/status` or
   `POST /repos/{id}/fetch`. It stops after 15 min with neither request, or when
   it is unregistered. At most 32 repos are watched at once (LRU). The OS
-  watcher is FSEvents on macOS and inotify on Linux.
+  watcher is FSEvents on macOS and inotify on Linux. A linked worktree also
+  watches its common git dir's `refs/` and `packed-refs`. A repo folder
+  replaced at the same path (new device/inode) is re-armed on the next request.
 - Filtering: these changes are ignored:
   - `.git` internals other than `index`, `HEAD`, `packed-refs`, `refs/`,
-    `MERGE_HEAD`/`CHERRY_PICK_HEAD`/`REVERT_HEAD`/`REBASE_HEAD` and
-    `rebase-merge`/`rebase-apply`;
-  - `node_modules`;
+    `MERGE_HEAD`/`CHERRY_PICK_HEAD`/`REVERT_HEAD`/`REBASE_HEAD`,
+    `rebase-merge`/`rebase-apply`, `config`, `logs/refs/stash`,
+    `BISECT_LOG` and `sequencer`;
+  - `node_modules` (build folders such as `target`, `dist`, `build` are
+    left to `.gitignore`: a tracked file there still counts);
   - paths ignored by the top-level and first-level `.gitignore` files, or by
     `info/exclude`.
 - Timing: one event per burst, 150 ms after the first change, and at most one
@@ -1654,6 +1658,10 @@ repository's working tree, index or refs change on disk: an editor save, a CLI
   refs or tags moved. Clients re-read `GET /repos/{id}/status` either way; it
   is local and lock-free (`GIT_OPTIONAL_LOCKS=0`), so it can't retrigger the
   watcher.
+- Payload: `refs` (always sent; absent from an older daemon) is true when the
+  burst moved refs, `HEAD`, the stash reflog, `config` (remotes, upstreams)
+  or operation state. Clients re-read branch / graph / stash lists exactly
+  then; without the field they guess (paths absent or empty → refs moved).
 - Scope: `Workspace`. The status read applies the per-repo role check.
 - UI routing: `events.svelte.ts` → `git.applyRepoChanged()`.
   - Refresh: the store re-reads status for any repo it shows, one read at a
@@ -1664,7 +1672,7 @@ repository's working tree, index or refs change on disk: an editor save, a CLI
     contains the file (or a parent directory), and only in the focused window:
     a visible but unfocused window marks the diff stale and re-reads it once
     on its next focus/visibility.
-- TypeScript type: `{ type: 'repo_status_changed'; workspace_id: Id; repo_id: Id; paths?: string[] }`.
+- TypeScript type: `{ type: 'repo_status_changed'; workspace_id: Id; repo_id: Id; paths?: string[]; refs?: boolean }`.
 
 ### `ide_fs_changed`
 

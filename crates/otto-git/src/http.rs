@@ -284,7 +284,7 @@ pub fn router(ctx: Arc<dyn GitCtx>) -> Router {
 /// Every non-GET under `/repos/{id}/…` (stage, commit, checkout, stash, PR
 /// merge, …) invalidates that repo's status memo once it has run, so the
 /// status read right after a mutation never comes from before it — without
-/// waiting for the watcher's event.
+/// waiting for the watcher's event. Detached, so a dropped request still bumps.
 async fn invalidate_status_after_write(
     req: axum::extract::Request,
     next: axum::middleware::Next,
@@ -299,16 +299,16 @@ async fn invalidate_status_after_write(
         || path.ends_with("/discard")
         || path.ends_with("/stage-hunk")
         || path.ends_with("/conflict/resolve");
-    let id = write.then(|| repo_id_of(path)).flatten();
-    let resp = next.run(req).await;
-    if let Some(id) = id {
-        if worktree_only {
-            crate::status_cache::bump_worktree(&id);
-        } else {
-            crate::status_cache::bump(&id);
-        }
-    }
-    resp
+    let Some(id) = write.then(|| repo_id_of(path)).flatten() else {
+        return next.run(req).await;
+    };
+    let run = tokio::spawn(async move {
+        let resp = next.run(req).await;
+        crate::status_cache::bump_after_write(&id, worktree_only);
+        resp
+    });
+    run.await
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 /// The `{id}` of a `…/repos/{id}/…` request path.
@@ -4028,7 +4028,7 @@ async fn pr_commits(
 // ---------------------------------------------------------------------------
 
 #[path = "http_file.rs"]
-mod file_routes;
+pub(crate) mod file_routes;
 pub use file_routes::RepoFileResp;
 
 #[path = "http_gitops.rs"]
