@@ -120,7 +120,7 @@ use serde_json::json;
 pub(crate) struct Fx {
     pub(crate) svc: DbViewerService,
     pub(crate) user: Id,
-    pool: sqlx::SqlitePool,
+    pub(crate) pool: sqlx::SqlitePool,
 }
 
 pub(crate) async fn fixture() -> Fx {

@@ -1,6 +1,7 @@
-//! Batched-import tests over a real (in-memory) state DB and a stub driver:
-//! every batch goes through `DbViewerService::run_with`, so these exercise the
-//! failing-row probe, row counts, Postgres sequences, cancel and history.
+//! Service tests over a real (in-memory) state DB and a stub driver: every
+//! statement goes through `DbViewerService::run_with`, so these exercise the
+//! import's failing-row probe, row counts, Postgres sequences, cancel, and
+//! which runs land in history.
 
 use super::multirun::tests::{fixture, Fx};
 use super::*;
@@ -282,4 +283,36 @@ async fn canceled_upload_keeps_its_count_in_history() {
         .as_deref()
         .unwrap_or("")
         .contains("canceled"));
+}
+
+/// C-207: a widget refresh writes no history row.
+#[tokio::test]
+async fn widget_refreshes_write_no_history() {
+    let (fx, _stub, conn) = setup(Engine::Mysql, ConnectionKind::Mysql).await;
+    let ws = otto_core::new_id();
+    sqlx::query("INSERT INTO workspaces (id, name, root_path, created_at) VALUES (?, 'w', '/tmp/w', '2026-01-01T00:00:00Z')")
+        .bind(&ws)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let widget = fx
+        .svc
+        .repo
+        .create_widget(otto_state::NewWidget {
+            workspace_id: ws,
+            dashboard_id: None,
+            connection_id: conn.clone(),
+            title: "n".into(),
+            statement: "SELECT 1".into(),
+            viz: "table".into(),
+            mapping: json!({}),
+            options: json!({}),
+            created_by: fx.user.clone(),
+        })
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        fx.svc.run_widget(&widget.id, &fx.user).await.unwrap();
+    }
+    assert!(fx.svc.list_history(&conn, 10).await.unwrap().is_empty());
 }

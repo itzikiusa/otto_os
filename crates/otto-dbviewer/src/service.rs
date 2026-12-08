@@ -4049,6 +4049,9 @@ mod tests {
     #[test]
     fn widgets_run_read_only_and_refuse_writes_at_save() {
         assert!(widget_request("SELECT 1".into()).read_only);
+        assert!(widget_request("SELECT 1".into())
+            .timeout_ms
+            .is_some_and(|ms| ms > 0 && ms <= 30_000));
         for sql in [
             "UPDATE counters SET n = n + 1",
             "DELETE FROM sessions WHERE expired",
@@ -4544,8 +4547,6 @@ mod tests {
 }
 
 #[cfg(test)]
-mod import_tests;
-#[cfg(test)]
 mod lifecycle_tests;
 #[cfg(test)]
 mod native_owner_tests;
@@ -4555,3 +4556,5 @@ mod perf_budget_tests;
 mod read_only_execution_tests;
 #[cfg(test)]
 mod scoped_metadata_tests;
+#[cfg(test)]
+mod stub_run_tests;

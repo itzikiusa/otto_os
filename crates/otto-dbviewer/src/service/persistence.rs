@@ -343,13 +343,15 @@ impl DbViewerService {
         self.repo.delete_widget(id).await
     }
 
-    /// Run a widget's query for rendering.
-    ///
-    /// `user_id` is threaded through to history recording (since migration 0042).
+    /// Run a widget's query for rendering: read-only, and never a history row
+    /// (each tile re-runs on the dashboard's cadence), like the IDE watch.
     pub async fn run_widget(&self, id: &Id, user_id: &Id) -> Result<QueryResult> {
         let widget = self.repo.get_widget(id).await?;
+        self.ensure_widget_statement_reads(&widget.connection_id, &widget.statement)
+            .await?;
         let req = widget_request(widget.statement);
-        self.run(&widget.connection_id, user_id, &req).await
+        self.run_with(&widget.connection_id, user_id, &req, true, false)
+            .await
     }
 }
 
@@ -361,6 +363,9 @@ pub(super) fn widget_request(statement: String) -> QueryRequest {
         statement,
         max_rows: Some(5000),
         read_only: true,
+        // No query id, so nothing KILLs a tile's query when the dashboard
+        // closes: bound it instead.
+        timeout_ms: Some(30_000),
         ..Default::default()
     }
 }
