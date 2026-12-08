@@ -3060,6 +3060,14 @@ async fn detached_write_is_killed_at_its_budget_after_the_caller_left() {
         git.run(&["commit", "-m", "x"]),
     );
     assert!(caller.await.is_err(), "the caller gives up first");
+    // Under a loaded test run the shim may record its pids only now.
+    for _ in 0..50 {
+        let n = std::fs::read_to_string(dir.join("shim-pids")).map_or(0, |s| s.lines().count());
+        if n == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     let pids = shim_pids(&dir.join("shim-pids"));
     assert_eq!(pids.len(), 2);
     wait_dead(&pids, SHIM_BUDGET + std::time::Duration::from_secs(4)).await;
