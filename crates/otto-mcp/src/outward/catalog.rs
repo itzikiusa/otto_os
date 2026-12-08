@@ -2210,7 +2210,12 @@ pub fn dangerous_detail(tool: &str, args: &Value) -> String {
             args.get("run_id").and_then(Value::as_str).unwrap_or("?")
         ),
         "query_db" => {
-            let stmt = preview(args.get("statement").and_then(Value::as_str).unwrap_or(""), 400);
+            // The whole statement (as for a Slack post): a destructive part
+            // past a short preview would be approved unseen.
+            let stmt = preview(
+                args.get("statement").and_then(Value::as_str).unwrap_or(""),
+                40_000,
+            );
             format!(
                 "Run a database statement that may write, on connection '{}'{}: {stmt}",
                 args.get("connection_id").and_then(Value::as_str).unwrap_or("?"),
