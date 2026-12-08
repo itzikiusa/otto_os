@@ -367,3 +367,22 @@ async fn repo_picker_reaches_private_repos_and_subgroups() {
         .await;
     assert!(gl.list_repos("busy", None).await.is_err());
 }
+
+/// G-382: GitLab's test reports the PAT's scopes, and a read-only token is
+/// named as such (GitHub's classic token without `repo` too).
+#[tokio::test]
+async fn token_test_reports_scopes_and_a_missing_write_scope() {
+    use otto_core::domain::GitProviderKind;
+    let server = MockServer::start().await;
+    ok_json(&server, "GET", "/api/v4/user", json!({ "username": "dev" })).await;
+    ok_json(&server, "GET", "/api/v4/personal_access_tokens/self", json!({ "scopes": ["read_api"] })).await;
+    let gl = super::gitlab::Gitlab::new("tok".into(), Some(server.uri()));
+    let t = gl.verify_token().await.unwrap();
+    assert_eq!((t.login.as_str(), t.scopes.clone()), ("dev", vec!["read_api".to_string()]));
+    let w = super::write_scope_warning(GitProviderKind::Gitlab, &t.scopes).unwrap();
+    assert!(w.contains("`api`"), "{w}");
+    assert!(super::write_scope_warning(GitProviderKind::Gitlab, &["api".into()]).is_none());
+    assert!(super::write_scope_warning(GitProviderKind::Github, &["public_repo".into()]).is_some());
+    assert!(super::write_scope_warning(GitProviderKind::Github, &["repo".into(), "read:org".into()]).is_none());
+    assert!(super::write_scope_warning(GitProviderKind::Github, &[]).is_none(), "fine-grained: unknown");
+}

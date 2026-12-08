@@ -1080,6 +1080,10 @@ pub struct GitAccountTestResp {
     pub scopes: Vec<String>,
     #[serde(default)]
     pub error: Option<String>,
+    /// Set when `ok` but the scopes show the token cannot write (no `repo`
+    /// on a classic GitHub token, no `api` on GitLab).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// `POST /repos/{id}/prs/{number}/request-changes`

@@ -1185,14 +1185,26 @@ impl super::GitProvider for Gitlab {
 
     /// `GET /user` with the bound token: proves authentication. GitLab exposes
     /// no scopes header on this call — scopes stay empty.
+    /// `GET /user` proves the token; its scopes come from the PAT
+    /// introspection (best effort — an OAuth token has none to read).
     async fn verify_token(&self) -> Result<super::TokenCheck> {
-        let v = self
-            .http
-            .json(self.req(reqwest::Method::GET, "/user"))
-            .await?;
+        let (v, pat) = tokio::join!(
+            self.http.json(self.req(reqwest::Method::GET, "/user")),
+            self.http
+                .json(self.req(reqwest::Method::GET, "/personal_access_tokens/self")),
+        );
+        let scopes = pat.map_or_else(
+            |_| Vec::new(),
+            |p| {
+                varr(&p, &["scopes"])
+                    .iter()
+                    .filter_map(|s| s.as_str().map(str::to_string))
+                    .collect()
+            },
+        );
         Ok(super::TokenCheck {
-            login: vstr(&v, &["username"]),
-            scopes: Vec::new(),
+            login: vstr(&v?, &["username"]),
+            scopes,
         })
     }
 

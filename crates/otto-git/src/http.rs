@@ -976,11 +976,15 @@ async fn delete_account(
 /// Map a `verify_token` outcome to the wire response. Auth/provider failures
 /// come back `ok: false` + error text under HTTP 200 so the form renders them
 /// inline instead of tripping generic error toasts.
-fn test_resp(r: Result<crate::providers::TokenCheck>) -> GitAccountTestResp {
+fn test_resp(
+    kind: GitProviderKind,
+    r: Result<crate::providers::TokenCheck>,
+) -> GitAccountTestResp {
     match r {
         Ok(t) => GitAccountTestResp {
             ok: true,
             login: Some(t.login),
+            warning: crate::providers::write_scope_warning(kind, &t.scopes),
             scopes: t.scopes,
             error: None,
         },
@@ -989,6 +993,7 @@ fn test_resp(r: Result<crate::providers::TokenCheck>) -> GitAccountTestResp {
             login: None,
             scopes: Vec::new(),
             error: Some(e.to_string()),
+            warning: None,
         },
     }
 }
@@ -1006,7 +1011,7 @@ async fn test_account(
     authorize_owner(&account, &user.0)?;
     let token = account_token(&s, &account).await?;
     let provider = make_provider(&account, token);
-    Ok(Json(test_resp(provider.verify_token().await)))
+    Ok(Json(test_resp(account.provider, provider.verify_token().await)))
 }
 
 /// `POST /git/accounts/test` — verify a not-yet-saved account form. The draft
@@ -1041,7 +1046,7 @@ async fn test_account_draft(
         created_at: chrono::Utc::now(),
     };
     let provider = make_provider(&account, token.to_string());
-    Ok(Json(test_resp(provider.verify_token().await)))
+    Ok(Json(test_resp(provider_kind, provider.verify_token().await)))
 }
 
 // ---------------------------------------------------------------------------

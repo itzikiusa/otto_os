@@ -48,7 +48,7 @@
   function testLabel(r: GitAccountTestResp): string {
     if (!r.ok) return `Couldn’t connect: ${r.error ?? 'the provider refused the token'}`;
     const scopes = r.scopes?.length ? ` · scopes: ${r.scopes.join(', ')}` : '';
-    return `Connected as ${r.login ?? 'an unknown user'}${scopes}`;
+    return `Connected as ${r.login ?? 'an unknown user'}${scopes}${r.warning ? ` — ${r.warning}` : ''}`;
   }
 
   /** Provider ids → their proper names (GitHub, not "github"). */
@@ -306,7 +306,7 @@
               <!-- Inserted with its text: spoken by announceShown (a failure
                    interrupts), never a role="status" mounted with its words. -->
               <div class="test-result" use:announceShown={{ text: r === 'busy' ? 'Testing…' : testLabel(r), assertive: r !== 'busy' && !r.ok }} class:ok={r !== 'busy' && r.ok} class:bad={r !== 'busy' && !r.ok}>
-                {#if r !== 'busy'}<Icon name={r.ok ? 'check' : 'warning'} size={12} />{/if}
+                {#if r !== 'busy'}<Icon name={r.ok && !r.warning ? 'check' : 'warning'} size={12} />{/if}
                 {r === 'busy' ? 'Testing…' : testLabel(r)}
               </div>
             {/if}
@@ -396,7 +396,7 @@
 
     {#if formTest}
       <div class="test-result form-test" use:announceShown={{ text: formTest === 'busy' ? 'Testing…' : testLabel(formTest), assertive: formTest !== 'busy' && !formTest.ok }} class:ok={formTest !== 'busy' && formTest.ok} class:bad={formTest !== 'busy' && !formTest.ok}>
-        {#if formTest !== 'busy'}<Icon name={formTest.ok ? 'check' : 'warning'} size={12} />{/if}
+        {#if formTest !== 'busy'}<Icon name={formTest.ok && !formTest.warning ? 'check' : 'warning'} size={12} />{/if}
         {formTest === 'busy' ? 'Testing…' : testLabel(formTest)}
       </div>
     {/if}

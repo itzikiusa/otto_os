@@ -96,6 +96,8 @@ export interface GitAccountTestResp {
   login?: string | null;
   scopes?: string[];
   error?: string | null;
+  /** Connected, but the scopes cannot write (no `repo` / `api`). */
+  warning?: string | null;
 }
 
 // ---------------------------------------------------------------------------

@@ -86,6 +86,24 @@ pub struct TokenCheck {
     pub scopes: Vec<String>,
 }
 
+/// "Test connection" passed a token that can read but not write, and the
+/// first comment or approval then failed: name the missing write scope.
+/// Empty `scopes` (fine-grained / OAuth tokens) says nothing either way.
+pub fn write_scope_warning(kind: GitProviderKind, scopes: &[String]) -> Option<String> {
+    let has = |s: &str| scopes.iter().any(|x| x == s);
+    match kind {
+        GitProviderKind::Github if !scopes.is_empty() && !has("repo") => Some(
+            "this token has no `repo` scope: comments, approvals and merges on private \
+             repositories will be refused",
+        ),
+        GitProviderKind::Gitlab if !scopes.is_empty() && !has("api") => {
+            Some("this token has no `api` scope: GitLab refuses comments, approvals and merges")
+        }
+        _ => None,
+    }
+    .map(str::to_string)
+}
+
 /// One page of a provider's PR list. `has_more` is the provider's OWN next-page
 /// signal (`Link rel="next"`, `x-next-page`, Bitbucket's `next` cursor) — never
 /// `items.len() == per_page`, which lies on a perfectly full last page.
