@@ -179,3 +179,19 @@ test('Delete over a range: NULL on nullable cells, NOT NULL non-text and key cel
   assert.equal(f.pending.get(0).cells.get(1), '');
   assert.equal(f.editing, null);
 });
+
+// C-277: leaving the cell viewer parks a changed draft instead of dropping it.
+test('closing the viewer parks a changed draft; an unchanged one parks nothing', () => {
+  const f = flow();
+  f.openCell('a', 0, 1);
+  f.startViewerEdit();
+  f.closeViewer();
+  assert.equal(f.pending.size, 0);
+  assert.equal(f.viewer, null);
+  f.openCell('a', 0, 1);
+  f.startViewerEdit();
+  f.viewerDraft = 'long text';
+  f.closeViewer();
+  assert.equal(f.pending.get(0)?.cells.get(1), 'long text');
+  assert.equal(f.viewer, null);
+});

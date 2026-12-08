@@ -1029,6 +1029,7 @@ export class EditFlow {
   } | null = $state(null);
   viewerEditing: boolean = $state(false);
   viewerDraft: string = $state('');
+  private viewerSeed = '';
   viewerErr: string | null = $state(null);
   readonly viewerText: string = $derived(
     this.viewer?.formatted && this.viewer.sql ? formatSql(this.viewer.raw) : (this.viewer?.raw ?? ''),
@@ -1066,12 +1067,17 @@ export class EditFlow {
     const prev = this.liveRows[this.viewer.edit.rowIdx]?.[this.viewer.edit.colIdx];
     // Seed the draft with what the cell actually holds: pretty JSON for
     // complex values, the raw string for scalars, empty for NULL.
-    this.viewerDraft =
+    this.viewerDraft = this.viewerSeed =
       draft ?? (prev === null || prev === undefined ? '' : isComplex(prev) ? prettyJson(prev) : cellStr(prev));
     this.viewerErr = null;
     this.viewerEditing = true;
   }
 
+  /** Leaving the viewer (Esc, close): a changed draft is parked as a pending change, not thrown away (C-277). */
+  closeViewer(): void {
+    if (this.viewerEditing && this.viewer?.edit && this.viewerDraft !== this.viewerSeed) return this.saveViewerEdit();
+    [this.viewer, this.viewerEditing] = [null, false];
+  }
   /** Validate + hand the viewer draft to the normal cell-edit review flow
    *  (commitEdit builds the engine-correct UPDATE / updateOne). */
   saveViewerEdit(): void {
