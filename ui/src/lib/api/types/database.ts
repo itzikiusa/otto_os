@@ -562,6 +562,9 @@ export interface DbHistoryEntry {
   /** Present when a history LIST clipped `statement` to a 16 KiB preview: the
    *  full length (chars). Fetch `GET …/db/history/{id}` for the whole text. */
   statement_len?: number;
+  /** What ran it: `agent` (an agent's read-only query), `import`, `export`
+   *  or `multirun`. Absent for the person's own run and for older rows. */
+  origin?: 'agent' | 'import' | 'export' | 'multirun';
 }
 
 /** `POST …/db/completion` reply. `truncated` (omitted when false) means the

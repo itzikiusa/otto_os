@@ -54,6 +54,7 @@ impl DbViewerService {
                 elapsed as i64,
                 rows,
                 err.as_deref(),
+                Some("export"),
             )
             .await;
     }

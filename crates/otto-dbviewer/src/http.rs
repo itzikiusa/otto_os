@@ -1720,7 +1720,9 @@ struct ImportUploadQuery {
 /// Import a file uploaded from the caller's computer (the browser's "From my
 /// computer"). Unlike `import_query` it reads no daemon-host path, so it is not
 /// root-only: `Editor` on the connection plus every write gate in
-/// `DbViewerService::import_upload`. Answers `{done,rows,batches}` JSON.
+/// `DbViewerService::import_upload`. Answers `{done,rows,batches}` JSON. The
+/// import runs in its own task: a dropped request cancels it at the next
+/// batch, and its summary history row is still written.
 async fn import_upload(
     State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
@@ -1733,23 +1735,36 @@ async fn import_upload(
     if q.table.trim().is_empty() {
         return Err(ApiErr(Error::Invalid("table is required".into())));
     }
-    let node = q.node.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let node = q
+        .node
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     use futures_util::TryStreamExt as _;
     let stream = body.into_data_stream().map_err(std::io::Error::other);
-    let counts = ctx
-        .db()
-        .import_upload(
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let _cancel_on_drop = CancelOnDrop(cancel);
+    let db = ctx.db().clone();
+    // An agent credential's `confirm_write` is not a person's (S6-304).
+    let confirm = crate::service::person_confirmed(q.confirm_write);
+    let counts = tokio::spawn(otto_core::auth::carry_request_credential(async move {
+        db.import_upload(
             &id,
             &user.id,
             q.format,
             q.table.trim(),
-            node,
+            node.as_deref(),
             q.batch_size.unwrap_or(500).clamp(1, 5000),
-            // An agent credential's `confirm_write` is not a person's (S6-304).
-            crate::service::person_confirmed(q.confirm_write),
+            confirm,
             stream,
+            Some(task_cancel),
         )
-        .await?;
+        .await
+    }))
+    .await
+    .map_err(|e| Error::Internal(format!("import task failed: {e}")))??;
     Ok(Json(
         serde_json::json!({ "done": true, "rows": counts.rows, "batches": counts.batches }),
     ))

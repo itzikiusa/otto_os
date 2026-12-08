@@ -82,9 +82,10 @@ pub fn fuzzy_contains(label: &str, word: &str) -> bool {
 
 /// Bound a completion response for the word being typed at the end of `prefix`:
 /// drop items that can't match it (see [`fuzzy_contains`]), then keep at most
-/// [`MAX_COMPLETION_ITEMS`] — highest score first, a prefix match before a
-/// scattered one, shorter labels first — and flag `truncated` when anything was
-/// cut. Applied centrally by the service to every engine's answer.
+/// [`MAX_COMPLETION_ITEMS`] — by match quality first (exact, prefix, inside,
+/// scattered), so a kind's score can never push a prefix match past the cap,
+/// then highest score, shorter labels first — and flag `truncated` when
+/// anything was cut. Applied centrally by the service to every engine's answer.
 pub fn finalize(resp: &mut crate::types::CompletionResponse, prefix: &str) {
     let word = typed_word(prefix);
     if !word.is_empty() {
@@ -93,17 +94,24 @@ pub fn finalize(resp: &mut crate::types::CompletionResponse, prefix: &str) {
     if resp.items.len() <= MAX_COMPLETION_ITEMS {
         return;
     }
-    let starts = |label: &str| {
-        !word.is_empty()
-            && label
-                .get(..word.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(&word))
+    let w = word.as_bytes();
+    let tier = |label: &str| -> u8 {
+        let l = label.as_bytes();
+        match l
+            .windows(w.len().max(1))
+            .position(|s| s.eq_ignore_ascii_case(w))
+        {
+            _ if w.is_empty() => 0,
+            Some(0) if l.len() == w.len() => 3,
+            Some(0) => 2,
+            Some(_) => 1,
+            None => 0,
+        }
     };
     let cmp = |a: &crate::types::CompletionItem, b: &crate::types::CompletionItem| {
-        b.score
-            .unwrap_or(0)
-            .cmp(&a.score.unwrap_or(0))
-            .then_with(|| starts(&b.label).cmp(&starts(&a.label)))
+        tier(&b.label)
+            .cmp(&tier(&a.label))
+            .then_with(|| b.score.unwrap_or(0).cmp(&a.score.unwrap_or(0)))
             .then_with(|| a.label.len().cmp(&b.label.len()))
     };
     // O(N) partition for top-K + O(K log K) sort on the kept slice instead of
@@ -1080,6 +1088,23 @@ mod tests {
         finalize(&mut resp, "WHERE a");
         assert!(resp.truncated);
         assert_eq!(resp.items[0].label, "amount");
+    }
+
+    /// C-145: a prefix match outranks higher-scored scattered matches at the cap.
+    #[test]
+    fn finalize_ranks_match_quality_before_score_when_capping() {
+        let mut all = items(2_000, score::PK, "record_details_");
+        all.push(
+            crate::types::CompletionItem::new("orders", crate::types::CompletionKind::Table)
+                .scored(score::TABLE),
+        );
+        let mut resp = crate::types::CompletionResponse {
+            items: all,
+            ..Default::default()
+        };
+        finalize(&mut resp, "SELECT * FROM ord");
+        assert!(resp.truncated);
+        assert_eq!(resp.items[0].label, "orders");
     }
 
     #[test]

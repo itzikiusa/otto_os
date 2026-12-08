@@ -1115,7 +1115,7 @@ impl DbViewerService {
         };
         let started = Instant::now();
         let outcome = tokio::select! {
-            r = self.run(&conn_id, user_id, &req) => Some(r),
+            r = HISTORY_ORIGIN.scope("multirun", self.run(&conn_id, user_id, &req)) => Some(r),
             _ = async {
                 // A dropped sender never cancels (the job owns it while running).
                 if cancel.wait_for(|c| *c).await.is_err() {
@@ -1287,6 +1287,16 @@ impl DbViewerService {
     /// runs cancelled and signal the running ones (each issues the
     /// engine-native cancel for its own query). Idempotent; a finished job is
     /// returned unchanged.
+    /// Multi-runs still running (they live only in daemon memory).
+    pub(super) fn running_multi_runs(&self) -> usize {
+        let store = self.multi_runs.lock().unwrap_or_else(|p| p.into_inner());
+        store
+            .jobs
+            .values()
+            .filter(|j| lock(j).status == JobStatus::Running)
+            .count()
+    }
+
     pub fn multi_run_cancel(
         &self,
         user_id: &Id,
@@ -1319,4 +1329,4 @@ fn target_label(conn: &Connection, node: Option<&str>) -> String {
 
 #[cfg(test)]
 #[path = "multirun_tests.rs"]
-mod tests;
+pub(super) mod tests;
