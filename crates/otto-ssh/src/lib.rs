@@ -575,6 +575,22 @@ pub async fn free_local_port() -> Result<u16> {
     Ok(port)
 }
 
+/// macOS: a key passphrase saved once with `ssh-add --apple-use-keychain`
+/// unlocks a passphrase-protected key without a prompt (every tunnel, mux
+/// master and SFTP session runs with `BatchMode=yes`, so ssh cannot ask).
+pub(crate) const KEYCHAIN_OPTS: &[&str] = if cfg!(target_os = "macos") {
+    &[
+        "-o",
+        "IgnoreUnknown=UseKeychain",
+        "-o",
+        "UseKeychain=yes",
+        "-o",
+        "AddKeysToAgent=yes",
+    ]
+} else {
+    &[]
+};
+
 /// The shared `ssh` options every tunnel uses: no remote command (`-N`),
 /// non-interactive auth (`BatchMode`), trust-on-first-use host keys
 /// (`StrictHostKeyChecking=accept-new`), fail fast if the forward can't bind
@@ -624,6 +640,7 @@ fn base_args(cfg: &SshTunnelConfig) -> Vec<String> {
         "-p".into(),
         cfg.port.to_string(),
     ];
+    args.extend(KEYCHAIN_OPTS.iter().map(|s| s.to_string()));
     let identity = cfg.identity_file.as_deref().filter(|s| !s.is_empty());
     if let Some(identity) = identity {
         args.push("-i".into());
@@ -782,6 +799,10 @@ mod tests {
         assert!(args.iter().any(|a| a == "ExitOnForwardFailure=yes"));
         assert!(args.iter().any(|a| a == "ServerAliveCountMax=2"));
         assert!(args.iter().any(|a| a == "IdentitiesOnly=yes"));
+        #[cfg(target_os = "macos")]
+        for opt in ["IgnoreUnknown=UseKeychain", "UseKeychain=yes", "AddKeysToAgent=yes"] {
+            assert!(args.iter().any(|a| a == opt), "{opt}");
+        }
         assert_no_multiplexing(&args);
         assert_eq!(
             args[args.iter().position(|a| a == "-p").unwrap() + 1],

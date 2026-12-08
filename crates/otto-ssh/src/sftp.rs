@@ -185,6 +185,7 @@ impl SftpSession {
         if let Some(port) = p.port {
             args.extend(["-P".into(), port.to_string()]);
         }
+        args.extend(crate::KEYCHAIN_OPTS.iter().map(|s| s.to_string()));
         let identity = p.identity_file.as_deref().filter(|s| !s.is_empty());
         if let Some(identity) = identity {
             args.push("-i".into());

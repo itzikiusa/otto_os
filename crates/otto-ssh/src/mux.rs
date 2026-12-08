@@ -485,6 +485,7 @@ pub(crate) fn master_args(cfg: &SshTunnelConfig, ctl_path: &Path) -> Vec<String>
         "-p".into(),
         cfg.port.to_string(),
     ];
+    args.extend(crate::KEYCHAIN_OPTS.iter().map(|s| s.to_string()));
     let identity = cfg.identity_file.as_deref().filter(|s| !s.is_empty());
     if let Some(identity) = identity {
         args.push("-i".into());
