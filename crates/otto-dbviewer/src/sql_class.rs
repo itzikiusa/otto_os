@@ -177,6 +177,24 @@ impl ReadClass {
     }
 }
 
+/// Whether any statement of `sql` creates, alters, renames or drops an
+/// object, so cached schema metadata may be stale (SQL engines).
+pub(crate) fn changes_schema(engine: Engine, sql: &str) -> bool {
+    use crate::split::{split_statements, SqlDialect};
+    let dialect = match engine {
+        Engine::Mysql => SqlDialect::Mysql,
+        Engine::Postgres => SqlDialect::Postgres,
+        Engine::Clickhouse => SqlDialect::Clickhouse,
+        _ => return false,
+    };
+    split_statements(sql, dialect).iter().any(|s| {
+        matches!(
+            first_keyword(&s.text).as_str(),
+            "CREATE" | "ALTER" | "DROP" | "RENAME"
+        )
+    })
+}
+
 /// MySQL run path: also skip `#` line comments and leading `(`, so
 /// `(SELECT …) UNION (SELECT …)` and a `# header` query take the capped read
 /// path.
@@ -402,6 +420,15 @@ mod tests {
             ReadClass::Read
         );
         assert_eq!(ReadClass::of(Engine::Redis, "GET k"), ReadClass::Unknown);
+        assert!(changes_schema(
+            Engine::Postgres,
+            "SELECT 1; -- c\ndrop table t"
+        ));
+        assert!(!changes_schema(
+            Engine::Mysql,
+            "INSERT INTO t VALUES ('drop table x')"
+        ));
+        assert!(!changes_schema(Engine::Mongodb, "db.c.drop()"));
         for sql in [
             "(SELECT 1) UNION (SELECT 2)",
             "# note\nSELECT 1",

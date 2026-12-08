@@ -56,7 +56,18 @@ impl Driver for Stub {
         unreachable!()
     }
     async fn object_detail(&self, _: &ResolvedConfig, _: &NodePath) -> Result<ObjectDetail> {
-        unreachable!()
+        self.ran.lock().unwrap().push("object_detail".into());
+        Ok(ObjectDetail {
+            name: "orders".into(),
+            kind: crate::types::NodeKind::Table,
+            columns: vec![],
+            primary_key: vec![],
+            indexes: vec![],
+            foreign_keys: vec![],
+            ddl: None,
+            row_count: None,
+            extra: Value::Null,
+        })
     }
     async fn run(&self, _: &ResolvedConfig, req: &QueryRequest) -> Result<QueryResult> {
         let s = req.statement.clone();
@@ -381,4 +392,47 @@ async fn restart_impact_counts_running_queries() {
         _ = run => panic!("the parked run finished"),
         () = check => {}
     }
+}
+
+/// C-324: DDL run outside the editor (here: an agent-style run) drops the
+/// cached object detail; a plain read does not.
+#[tokio::test]
+async fn ddl_runs_drop_cached_metadata() {
+    let (fx, stub, conn) = setup(Engine::Mysql, ConnectionKind::Mysql).await;
+    let path = "db:shop/table:orders";
+    let detail_reads = || {
+        stub.ran
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| *s == "object_detail")
+            .count()
+    };
+    let run = |sql: &str| QueryRequest {
+        statement: sql.into(),
+        ..QueryRequest::default()
+    };
+    fx.svc
+        .object_detail(&conn, &fx.user, path, false)
+        .await
+        .unwrap();
+    fx.svc.run(&conn, &fx.user, &run("SELECT 1")).await.unwrap();
+    fx.svc
+        .object_detail(&conn, &fx.user, path, false)
+        .await
+        .unwrap();
+    assert_eq!(detail_reads(), 1, "a read keeps the cache");
+    fx.svc
+        .run(
+            &conn,
+            &fx.user,
+            &run("SELECT 1; ALTER TABLE orders ADD c INT"),
+        )
+        .await
+        .unwrap();
+    fx.svc
+        .object_detail(&conn, &fx.user, path, false)
+        .await
+        .unwrap();
+    assert_eq!(detail_reads(), 2, "DDL drops the cache");
 }

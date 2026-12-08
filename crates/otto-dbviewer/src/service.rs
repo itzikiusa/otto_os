@@ -2938,6 +2938,11 @@ impl DbViewerService {
                     .await;
             }
         }
+        // Whoever ran it (agent, multi-run, workflow, another tab), and even
+        // when it failed part-way: the cached schema may no longer be true.
+        if crate::sql_class::changes_schema(r.config.engine, &req.statement) {
+            self.drop_cached_metadata(&r, conn_id).await;
+        }
         result
     }
 

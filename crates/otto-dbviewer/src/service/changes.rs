@@ -244,7 +244,12 @@ impl DbViewerService {
         let mut interval = tokio::time::interval(Duration::from_millis(500));
         loop {
             tokio::select! {
-                result = &mut execution => return result,
+                result = &mut execution => {
+                    if crate::sql_class::changes_schema(r.config.engine, &attempt.script) {
+                        self.drop_cached_metadata(&r, &attempt.connection_id).await;
+                    }
+                    return result;
+                }
                 _ = interval.tick() => {
                     if !matches!(self.approved_attempt(change_id, attempt_id, user_id).await, Ok(ref current) if current == &attempt) {
                         if let Some(handle) = token.handle() { let _ = r.driver.cancel(&r.config, &handle).await; }
