@@ -102,3 +102,33 @@ test('G-353 / G-351: the account form asks for what the forges issue today', asy
   assert.doesNotMatch(text, /App password/);
   assert.match(text, /placeholder="https:\/\/gitlab\.example\.com"/);
 });
+
+import { markSeen, reduceSeen } from '../src/modules/git/worktreeSeen.ts';
+import type { WorktreeInfo } from '../src/lib/api/types';
+
+const wt = (path: string, head: string, changes = 0, dirty_known = true) => ({ path, head, changes, untracked: 0, dirty_known, prunable: false }) as WorktreeInfo;
+
+test('G-291: first sight marks nothing; a later move marks the row until it is opened', () => {
+  const first = reduceSeen({}, [wt('/a', 'h1'), wt('/b', 'h1')], '/a');
+  assert.equal(first.unseen.size, 0);
+  const moved = reduceSeen(first.seen, [wt('/a', 'h1'), wt('/b', 'h2')], '/a');
+  assert.deepEqual([...moved.unseen], ['/b']);
+  // Still marked on the next load (the remembered state is what you saw).
+  assert.deepEqual([...reduceSeen(moved.seen, [wt('/b', 'h2')], '/a').unseen], ['/b']);
+  const opened = markSeen(moved.seen, wt('/b', 'h2'));
+  assert.equal(reduceSeen(opened, [wt('/b', 'h2')], '/a').unseen.size, 0);
+});
+
+test('G-291: the current checkout is never marked; uncommitted edits count', () => {
+  const seen = reduceSeen({}, [wt('/a', 'h1'), wt('/b', 'h1')], '/a').seen;
+  const r = reduceSeen(seen, [wt('/a', 'h9'), wt('/b', 'h1', 3)], '/a');
+  assert.deepEqual([...r.unseen], ['/b']);
+  assert.equal(r.seen['/a'], 'h9|0|0');
+});
+
+test('G-291: a list without status changes nothing', () => {
+  const seen = reduceSeen({}, [wt('/b', 'h1')], '').seen;
+  const r = reduceSeen(seen, [wt('/b', 'h2', 0, false)], '');
+  assert.equal(r.unseen.size, 0);
+  assert.deepEqual(r.seen, seen);
+});

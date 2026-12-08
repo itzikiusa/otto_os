@@ -21,6 +21,7 @@
   import { plural } from '../../lib/plural';
   import { normPath } from './ref-menus';
   import { worktreeFacts, worktreeName, worktreeRemovePlan, worktreeSummary } from './gitopsPlan';
+  import { loadSeen, markSeen, reduceSeen, saveSeen } from './worktreeSeen';
 
   interface Props {
     repoId: string;
@@ -34,6 +35,8 @@
   let loadError = $state<string | null>(null);
   let loading = $state(false);
   let loadedFor = '';
+  /** Worktrees that moved since you last opened them on this device (G-291). */
+  let unseen = $state(new Set<string>());
 
   const currentNorm = $derived(normPath(repoPath));
   const staleCount = $derived(worktrees.filter((w) => w.prunable).length);
@@ -48,6 +51,9 @@
       if (repoId === id) {
         worktrees = list;
         loadError = null;
+        const seen = reduceSeen(loadSeen(id), list, list.find((w) => normPath(w.path) === currentNorm)?.path ?? '');
+        saveSeen(id, seen.seen);
+        unseen = seen.unseen;
       }
     } catch (e) {
       if (repoId === id) loadError = loadErrorText(e);
@@ -95,6 +101,8 @@
 
   async function openWorktree(w: WorktreeInfo): Promise<void> {
     if (w.prunable || busyPath !== '') return;
+    saveSeen(repoId, markSeen(loadSeen(repoId), w));
+    unseen = new Set([...unseen].filter((p) => p !== w.path));
     const norm = normPath(w.path);
     const existing = git.allRepos.find((r) => normPath(r.path) === norm);
     if (existing) {
@@ -270,6 +278,9 @@
                 >
                   <span class="gp-wt-name ellipsis">{worktreeName(w)}</span>
                   <span class="gp-wt-badges">
+                    {#if unseen.has(w.path)}
+                      <span class="gp-wt-new" role="img" aria-label="Changed since you last opened it" title="Changed since you last opened it"></span>
+                    {/if}
                     {#if f.changes + f.untracked > 0}
                       <span class="gp-wt-dirty" title={`${plural(f.changes, 'uncommitted change')}, ${plural(f.untracked, 'untracked file')}`}>●{f.changes + f.untracked}</span>
                     {/if}
@@ -422,6 +433,13 @@
   .gp-wt-dirty {
     color: var(--warning);
     font-family: var(--font-mono);
+  }
+  .gp-wt-new {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    align-self: center;
   }
   .gp-wt-flag {
     color: var(--text-dim);
