@@ -318,3 +318,11 @@ export function fileMatchesFast(f: FileDiff, qLower: string): boolean {
   }
   return false;
 }
+
+/** The hunk being read at row `idx` (the top of the view): the hunk it sits
+ *  in, or — on a file header — the next hunk below. Keyboard staging (⌥S). */
+export function hunkRowNear(l: Pick<BlockLayout, 'rowAtIdx' | 'findNextHunk'>, idx: number): Extract<Row, { kind: 'hunk' }> | null {
+  let i = l.rowAtIdx(idx)?.kind === 'file' ? l.findNextHunk(idx, 1) : idx;
+  for (let r = l.rowAtIdx(i); r && r.kind !== 'file'; r = l.rowAtIdx(--i)) if (r.kind === 'hunk') return r;
+  return null;
+}

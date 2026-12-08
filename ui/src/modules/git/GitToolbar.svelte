@@ -23,6 +23,7 @@
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { stateWords } from '../../lib/gitNextStep';
+  import { toastStashDropped } from './stashUndo';
   // Code-split: loaded on the first open, not with the toolbar.
   const StashBrowser = lazyComponent(() => import('./StashBrowser.svelte'));
 
@@ -358,6 +359,8 @@
       const conflicts = st.changes.filter((c) => c.kind === 'conflicted').length;
       if (conflicts > 0 && op !== 'drop') {
         toasts.warn(`${DONE[op]} with conflicts`, `${needResolution(conflicts)} — open "Resolve conflicts". The stash entry was kept.`);
+      } else if (op === 'drop' && s) {
+        toastStashDropped(repoId, s, (u) => { onstatus(u); onrefresh?.(); void loadStashes().catch(() => {}); });
       } else {
         toasts.success(DONE[op], s?.ref);
       }

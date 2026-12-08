@@ -81,6 +81,8 @@ Git is where you work with repositories without leaving Otto. You can stage and 
 | `Esc` | Close the search results, then clear the search |
 | `]` or `n` | Next file in a diff |
 | `[` or `⇧N` | Previous file in a diff |
+| `⌥S` | Stage (in the Staged view: unstage) the hunk at the top of a working-tree diff |
+| `w` / `i` | Wrap long lines / hide whitespace changes in a diff (hunk staging is off while whitespace is hidden) |
 | `Esc` | Cancel the new-branch box |
 
 ## Tips and limits

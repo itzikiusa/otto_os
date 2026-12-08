@@ -55,6 +55,7 @@ function setup(opts: { checkout?: (body: Record<string, unknown>) => Promise<unk
     },
     '../../../lib/stores/workspace.svelte': { ws: { currentId: 'w1' } },
     '../pullFlow': { runPull: async () => { log.push('pull'); } },
+    '../stashUndo': { toastStashDropped: () => {} },
   };
   const mod = loadSource(new URL('../src/modules/git/graph/graphActions.svelte.ts', import.meta.url), imports);
   const busy: string[] = [];

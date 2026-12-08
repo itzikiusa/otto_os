@@ -18,6 +18,7 @@
   import { TableWindow } from '../tableWindow.svelte';
   import { ensureHljs, langFromPath } from '../hl';
   import { DeferredHighlighter } from './diff-highlight.svelte';
+  import { BLAME_WRAP_MAX, blameBeforeLine } from './blameAnchor';
 
   interface Props {
     repoId: string;
@@ -27,8 +28,10 @@
     /** Omitted where the host draws its own Close (Git History's Detail pane). */
     onclose?: () => void;
     onfocuscommit?: (sha: string) => void;
+    /** Line to open at (where the person was reading); default the top. */
+    line?: number;
   }
-  let { repoId, path, rev, onclose, onfocuscommit }: Props = $props();
+  let { repoId, path, rev, onclose, onfocuscommit, line }: Props = $props();
 
   /** "Blame before this change" hops, newest last; empty = the props target. */
   let hops = $state<{ rev: string; path: string; fromLine: number }[]>([]);
@@ -40,7 +43,7 @@
     void path;
     void rev;
     hops = [];
-    pendingLine = null;
+    pendingLine = line ?? null;
   });
   const target = $derived(hops.at(-1) ?? { rev: rev ?? 'HEAD', path });
   const rootRevLabel = $derived(rev ? (rev.length === 40 ? rev.slice(0, 8) : rev) : 'HEAD');
@@ -89,7 +92,7 @@
   // Windowed: a generated or long-lived file blames to 20k+ runs, and every
   // run was a real <tr> (≈670 ms to mount). Past 400 runs only the rows in
   // view (+ overscan) render between two spacer rows (`TableWindow`).
-  const tw = new TableWindow(400, 15);
+  const tw = new TableWindow(BLAME_WRAP_MAX, 15);
   let bodyEl = $state<HTMLDivElement | undefined>();
   const lines = $derived(blame?.lines ?? []);
   /** One display row per SOURCE line (uniform height, which `TableWindow`
@@ -112,6 +115,7 @@
     return out;
   });
   const win = $derived(tw.range(rows.length));
+  const wrapOk = $derived(rows.length <= BLAME_WRAP_MAX); // windowed rows must stay one line tall
   $effect(() => {
     void win;
     tw.measure(bodyEl);
@@ -160,7 +164,7 @@
 
   function blameBefore(l: BlameLine, lineNum: number): void {
     if (!l.previous) return;
-    pendingLine = lineNum;
+    pendingLine = blameBeforeLine(l, lineNum);
     hops = [...hops, { rev: l.previous.sha, path: l.previous.path, fromLine: lineNum }];
   }
 
@@ -226,9 +230,10 @@
     <button
       type="button"
       class="icon-btn bl-wrap"
-      aria-pressed={wrapLines}
+      aria-pressed={wrapLines && wrapOk}
+      disabled={!wrapOk}
       onclick={() => (wrapLines = !wrapLines)}
-      title={wrapLines ? 'Long lines wrap — click to scroll horizontally' : 'Long lines scroll horizontally — click to wrap'}
+      title={!wrapOk ? `Wrapping is off past ${BLAME_WRAP_MAX} lines, where rows are windowed` : wrapLines ? 'Long lines wrap — click to scroll horizontally' : 'Long lines scroll horizontally — click to wrap'}
       aria-label={wrapLines ? 'Disable line wrapping' : 'Wrap long lines'}
     >
       <Icon name="wrap" size={13} />
@@ -248,7 +253,7 @@
     {:else if !blame || lines.length === 0}
       <p class="bl-msg">Nothing to blame — the file is empty at this revision.</p>
     {:else}
-      <table class="bl-table" class:wrap={wrapLines} style="--bl-gutter:{gutterCh}ch">
+      <table class="bl-table" class:wrap={wrapLines && wrapOk} style="--bl-gutter:{gutterCh}ch">
         <tbody>
           {#if win.top}<tr class="tw-spacer" aria-hidden="true"><td colspan="4" style="height:{win.top}px"></td></tr>{/if}
           {#each rows.slice(win.start, win.end) as r, j (`${r.run.sha}-${r.n}-${win.start + j}`)}

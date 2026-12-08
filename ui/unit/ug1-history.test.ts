@@ -196,6 +196,7 @@ function actions(post: (url: string, body: Record<string, unknown>) => unknown, 
     '../../../lib/stores/git.svelte': { git: {} },
     '../../../lib/stores/workspace.svelte': { ws: {} },
     '../pullFlow': {},
+    '../stashUndo': { toastStashDropped: () => {} },
   });
   const a = mod.createGraphActions({
     repoId: 'r1', refKnowledge: { currentBranch: 'main', localNames: new Set(), remoteNames: new Set() },

@@ -10,7 +10,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import { plural } from '../../lib/plural';
   import { ListWindow } from '../../lib/listWindow.svelte';
-  import { fileStat } from '../../lib/diff/diff-model';
+  import { fileRowLabel, fileStat } from '../../lib/diff/diff-model';
   import { fileStatus, type NavDir } from './diff-pr';
 
   interface Props {
@@ -135,6 +135,12 @@
       btn?.scrollIntoView({ block: 'nearest' });
     });
   }
+  /** Arrow keys move between the rows' buttons (roving tabindex); the
+   *  container is a labelled group of buttons, not a tree. */
+  function keys(n: HTMLElement): () => void {
+    n.addEventListener('keydown', onTreeKeydown);
+    return () => n.removeEventListener('keydown', onTreeKeydown);
+  }
   function onTreeKeydown(e: KeyboardEvent): void {
     const target = e.target as HTMLElement | null;
     const navEl = target?.closest<HTMLElement>('[data-nav-key]');
@@ -223,7 +229,7 @@
         aria-label="Mark {file.path} as viewed"
       />
     </span>
-    <button class="nav-file-open" data-nav-key={`f:${file.path}`} tabindex={focusableKey === `f:${file.path}` ? 0 : -1} aria-label="Go to {file.path}{picked?.has(file.path) ? ' (selected)' : ''}" aria-current={current === file.path ? 'true' : undefined}
+    <button class="nav-file-open" data-nav-key={`f:${file.path}`} tabindex={focusableKey === `f:${file.path}` ? 0 : -1} aria-label={fileRowLabel(file.path, st?.label ?? null, stats.add, stats.del, cCount, isViewed, !!picked?.has(file.path))} aria-current={current === file.path ? 'true' : undefined}
       onfocus={() => (activeKey = `f:${file.path}`)}
       onclick={(e) => ((e.metaKey || e.ctrlKey) && onpick ? onpick(file.path) : onjump(file.path))}
       oncontextmenu={onfilemenu ? (e) => onfilemenu(e, file.path) : undefined}>
@@ -273,7 +279,7 @@
   </button>
 {/snippet}
 
-<div class="nav-rows" bind:this={rowsHost} role="tree" aria-label="Changed files" tabindex="-1" onkeydown={onTreeKeydown} {@attach win.attach} {@attach trackHover}>
+<div class="nav-rows" bind:this={rowsHost} role="group" aria-label="Changed files" tabindex="-1" {@attach keys} {@attach win.attach} {@attach trackHover}>
   {#if range.top > 0}<div style="height:{range.top}px" aria-hidden="true"></div>{/if}
   {#each rows.slice(range.start, range.end) as r (r.key)}
     {#if r.kind === 'dir'}

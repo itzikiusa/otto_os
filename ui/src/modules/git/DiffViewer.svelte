@@ -33,7 +33,7 @@
     composerDraftKey, dispatchDiffKeydown, fileNavDelta,
     lineTapRow, onComposerKeydown, revealComposer, stageErrorToast,
   } from './diff-dom';
-  import { buildBlockLayout, buildFileBlock, fileMatchesFast, type FileBlock } from './diffBlockLayout';
+  import { buildBlockLayout, buildFileBlock, fileMatchesFast, hunkRowNear, type FileBlock } from './diffBlockLayout';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { PREF_HIDE_TESTS, PREF_SPLIT, PREF_WRAP, fileStatus, readPref, writePref } from './diff-pr';
   const DiffPrToolbarLazy = lazyComponent(() => import('./DiffPrToolbar.svelte'));
@@ -54,7 +54,7 @@
   import { gitBridge } from '../../lib/diff/gitBridge.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import CommentThread from './CommentThread.svelte';
-  import { prDiffCacheNearCap, prIgnoreWhitespace, setPrIgnoreWhitespace, type DiffFileLoader } from '../../lib/diff/diff-load';
+  import { localWs, prDiffCacheNearCap, prIgnoreWhitespace, setPrIgnoreWhitespace, type DiffFileLoader } from '../../lib/diff/diff-load';
   import {
     COLLAPSE_ALL_FILES,
     COLLAPSE_ALL_LINES,
@@ -69,10 +69,12 @@
     needsHunks,
     isGenerated,
     prefetchable,
+    filePatch,
     type ComposerAt,
     type Row,
   } from '../../lib/diff/diff-model';
   import { findScroller } from '../../lib/diff/diff-virtual';
+  import { readingLine } from '../../lib/diff/blameAnchor';
   import { carryViewState, carryViewed, unchangedPaths } from '../../lib/diff/diff-viewstate';
   import { registerFindProvider } from '../../lib/findProviders';
   import { DeferredHighlighter } from '../../lib/diff/diff-highlight.svelte';
@@ -124,7 +126,7 @@
      *  is pinned to the file's status + line counts (+ patch hash once loaded),
      *  so a push that changes the file drops it; an untouched one stays viewed. */
     viewedStorageKey?: string;
-    /** PR mode: offer "Hide whitespace changes" (the host's loaders follow it). */
+    /** Offer "Hide whitespace changes" (host loaders follow it; outside PR mode: the local switch, no hunk staging). */
     canIgnoreWs?: boolean;
     /** PR mode: inline AI review draft comments & persisted findings overlay (E-08). */
     aiOverlay?: DiffAiOverlayData;
@@ -155,13 +157,13 @@
   // ── PR-mode view preferences (persisted; helpers in diff-pr.ts) ──────────
   /** Test files filtered out of rows, tree and counts — PR mode. */
   let hideTests = $state(readPref(PREF_HIDE_TESTS, false));
-  /** Soft-wrap long code lines (desktop; ≤1024 always wraps). */
-  let wrapLines = $state(readPref(PREF_WRAP, true));
+  let wrapLines = $state(readPref(PREF_WRAP, true)); // soft-wrap long lines (desktop; ≤1024 always wraps)
   function toggleHideTests(): void { hideTests = !hideTests; writePref(PREF_HIDE_TESTS, hideTests); }
   function toggleWrap(): void { wrapLines = !wrapLines; writePref(PREF_WRAP, wrapLines); }
   /** Whitespace-only changes left out (diff-load.ts; the host re-reads its diff). */
-  let ignoreWs = $state(prIgnoreWhitespace());
-  function toggleWs(): void { ignoreWs = !ignoreWs; setPrIgnoreWhitespace(ignoreWs); }
+  let ignoreWs = $state(untrack(() => (prMode ? prIgnoreWhitespace() : localWs.get())));
+  function toggleWs(): void { ignoreWs = !ignoreWs; (prMode ? setPrIgnoreWhitespace : localWs.set)(ignoreWs); }
+  const wsNoStage = $derived(!prMode && canIgnoreWs && ignoreWs); // a -w patch can't be staged by hunk index
   /** The files this view shows: everything, minus test files when hidden (PR mode). */
   const visibleFiles = $derived(prMode && hideTests ? diff.files.filter((f) => !isTestPath(f.path)) : diff.files);
   const hiddenTests = $derived(diff.files.length - visibleFiles.length);
@@ -889,16 +891,9 @@
   function fileToolsMenu(e: MouseEvent, file: FileDiff): void {
     if (!repoId) return;
     ctxMenu.show(e, [
-      {
-        label: 'History',
-        icon: 'note',
-        action: () => gitBridge.openFileTool({ kind: 'history', repoId, path: file.path }),
-      },
-      {
-        label: 'Blame',
-        icon: 'note',
-        action: () => gitBridge.openFileTool({ kind: 'blame', repoId, path: file.path }),
-      },
+      { label: 'History', icon: 'note', action: () => gitBridge.openFileTool({ kind: 'history', repoId, path: file.path }) },
+      { label: 'Blame', icon: 'note', action: () => gitBridge.openFileTool({ kind: 'blame', repoId, path: file.path, line: readingLine(layout.rowAtIdx(layout.rowAt(view.top + 1)), file) }) },
+      { label: 'Copy as patch', icon: 'copy', disabled: !(vs.loaded.get(file.path) ?? file).hunks.length, action: () => void copyWithToast(filePatch(vs.loaded.get(file.path) ?? file), 'Patch') },
     ]);
   }
 
@@ -1065,10 +1060,15 @@
     navFocusIdx = Math.max(0, Math.min(files.length - 1, (curIdx >= 0 ? curIdx : navFocusIdx) + delta));
     void scrollToFile(files[navFocusIdx].path);
   }
+  /** ⌥S: stage (Staged view: unstage) the hunk being read; the scroll stays, so the next hunk moves up. */
+  function stageHunkAtTop(e: KeyboardEvent): void {
+    const h = wip && !wsNoStage && !applying && !(e.target as HTMLElement).closest('input, textarea') ? hunkRowNear(layout, layout.rowAt(view.top + 16)) : null;
+    if (h) { e.preventDefault(); void applyHunk(h.eff, h.hi, h.hunk, wip!.target === 'staged' ? 'unstage' : 'stage'); }
+  }
   function onDiffKeydown(e: KeyboardEvent): void {
     const d = fileNavDelta(e);
     if (d !== 0) { e.preventDefault(); navToFile(d); return; }
-    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.metaKey || e.ctrlKey || e.altKey) { if (e.altKey && e.code === 'KeyS') stageHunkAtTop(e); return; }
     const cur = () => layout.rowAt(view.top + 16);
     dispatchDiffKeydown(e, {
       prMode, isMobile, canIgnoreWs, currentPath,
@@ -1096,7 +1096,7 @@
 <div
   class="diff-root"
   class:pr={prMode}
-  class:nowrap={prMode && !wrapLines}
+  class:nowrap={!wrapLines}
   bind:this={rootEl}
   {@attach (el) => { el.addEventListener('keydown', onDiffKeydown); return () => el.removeEventListener('keydown', onDiffKeydown); }}
   role="region"
@@ -1246,13 +1246,13 @@
           <span class="grow"></span>
           <button
             class="hunk-btn"
-            disabled={applying}
+            disabled={applying || wsNoStage} title={wsNoStage ? 'Show whitespace changes to stage parts of a file' : undefined}
             onclick={() => void applyHunk(r.eff, r.hi, r.hunk, w.target === 'staged' ? 'unstage' : 'stage')}
           >{selLabel(w.target === 'staged' ? 'Unstage' : 'Stage', r.file.path, r.hi)}</button>
           {#if w.target === 'worktree'}
             <button
               class="hunk-btn danger"
-              disabled={applying}
+              disabled={applying || wsNoStage} title={wsNoStage ? 'Show whitespace changes to discard parts of a file' : undefined}
               onclick={() => void applyHunk(r.eff, r.hi, r.hunk, 'discard')}
             >{selLabel('Discard', r.file.path, r.hi)}</button>
           {/if}
@@ -1260,7 +1260,7 @@
       </div>
     {:else if r.kind === 'line'}
       {@const lang = langOf(r.file.path)}
-      {@const pick = !!wip && r.line.origin !== 'context'}
+      {@const pick = !!wip && !wsNoStage && r.line.origin !== 'context'}
       {@const act = wip ? (pick ? (e: MouseEvent) => selectLine(e, r.file.path, r.hi, r.li, r.line, (vs.loaded.get(r.file.path) ?? r.file).hunks[r.hi]?.lines) : null) : prMode && onAddComment ? () => gutterClick(r.file.path, r.line) : null}
       {@const picked = pick ? isSelected(r.file.path, r.hi, r.li) : undefined}
       <div
@@ -1391,15 +1391,15 @@
           {#if search}<span class="toolbar-match-count">{matchCount} match{matchCount === 1 ? '' : 'es'}</span>{/if}
           {#if rawSearch}<button type="button" class="toolbar-search-clear" aria-label="Clear search" title="Clear search" onclick={() => { rawSearch = ''; search = ''; }}><Icon name="x" size={12} /></button>{/if}
         </div>
-      {#if diff.files.length > 1}
-        <button class="btn small ghost" onclick={() => setAllCollapsed(!allCollapsed)} title={allCollapsed ? 'Expand every file (only the rows on screen render)' : 'Collapse every file'}>{allCollapsed ? 'Expand all' : 'Collapse all'}</button>
-      {/if}
+      {#if diff.files.length > 1}<button class="btn small ghost" onclick={() => setAllCollapsed(!allCollapsed)} title={allCollapsed ? 'Expand every file (only the rows on screen render)' : 'Collapse every file'}>{allCollapsed ? 'Expand all' : 'Collapse all'}</button>{/if}
       {#if !isMobile}
         <div class="segmented" role="group" aria-label="Diff layout">
           <button class:active={mode === 'unified'} aria-pressed={mode === 'unified'} onclick={() => (mode = 'unified')}>Unified</button>
           <button class:active={mode === 'split'} aria-pressed={mode === 'split'} onclick={() => (mode = 'split')}>Side by side</button>
         </div>
+        <button class="icon-btn" aria-pressed={wrapLines} aria-label="Wrap long lines" title={wrapLines ? 'Long lines wrap (w) — click to scroll them sideways instead' : 'Long lines scroll sideways (w) — click to wrap them'} onclick={toggleWrap}><Icon name="wrap" size={14} /></button>
       {/if}
+      {#if canIgnoreWs}<button class="icon-btn" aria-pressed={ignoreWs} aria-label="Hide whitespace changes" title={ignoreWs ? 'Whitespace-only changes hidden, hunk staging off (i) — click to show them' : 'Hide whitespace-only changes (i)'} onclick={toggleWs}><Icon name="format" size={14} /></button>{/if}
     </div>
 
     {/if}

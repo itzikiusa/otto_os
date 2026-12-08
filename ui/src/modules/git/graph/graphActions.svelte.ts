@@ -18,6 +18,7 @@ import { copyTextOrThrow } from '../../../lib/clipboard';
 import { git } from '../../../lib/stores/git.svelte';
 import { ws } from '../../../lib/stores/workspace.svelte';
 import { runPull } from '../pullFlow';
+import { toastStashDropped } from '../stashUndo';
 
 /** What the refs tree knows about branch names (GraphView's `refKnowledge`). */
 export interface RefKnowledge {
@@ -338,12 +339,17 @@ export function createGraphActions(h: GraphActionsHost) {
 
   async function stashDrop(s: StashInfo): Promise<void> {
     const ok = await confirmer.ask(
-      `Drop ${s.ref} — “${stashShortMsg(s)}”? This discards the stash and cannot be undone.`,
+      `Drop ${s.ref} — “${stashShortMsg(s)}”? Its changes leave the stash list; the toast offers Undo.`,
       { title: 'Drop stash', confirmLabel: 'Drop', danger: true },
     );
     if (!ok) return;
-    // SHA-anchored drop — irreversible, so never trust a stale positional index.
-    await mutate('/stash', { op: 'drop', sha: s.sha }, 'Stash dropped', s.ref);
+    // SHA-anchored drop — never trust a stale positional index.
+    try {
+      await refreshAfter(await api.post<RepoStatusResp>(`/repos/${h.repoId}/stash`, { op: 'drop', sha: s.sha }));
+      toastStashDropped(h.repoId, s, refreshAfter);
+    } catch (e) {
+      toastError('Couldn’t drop the stash', e);
+    }
   }
 
   /** Display name for a worktree: the last path segment. */

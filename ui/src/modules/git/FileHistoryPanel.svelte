@@ -3,9 +3,16 @@
   // One file's history, opened from a diff header's ⋯ menu (via `gitBridge`)
   // in History's Detail pane (its header carries the title and Close).
   // `follow=true` walks THROUGH renames — a history that stops at the rename is
-  // the reason the flag exists. Clicking a commit selects it in the graph.
-  import type { CommitInfo } from '../../lib/api/types';
-  import { api } from '../../lib/api/client';
+  // the reason the flag exists. Clicking a commit selects it in the graph and
+  // shows what it did to this file under the list (↑/↓ step through them).
+  import type { CommitInfo, DiffResp } from '../../lib/api/types';
+  import { api, isAbortError } from '../../lib/api/client';
+  import DiffViewer from '../../lib/diff/DiffViewer.svelte';
+  import { repoDiffFileLoader } from '../../lib/diff/diff-load';
+  import { listNav } from '../../lib/components/side/listNav';
+  import { toasts } from '../../lib/toast.svelte';
+  import { toastError } from '../../lib/toastError';
+  import { fileLogUrl } from '../../lib/api/git';
   import { copyWithToast } from '../../lib/clipboard';
   import { rel } from '../../lib/stores/now.svelte';
   import { gitBridge } from '../../lib/diff/gitBridge.svelte';
@@ -25,14 +32,30 @@
   let loading = $state(true);
   let error = $state<string | null>(null);
   let retryRev = $state(0);
+  /** The entry whose change to this file shows under the list. */
+  let selected = $state<string | null>(null);
+  let shown = $state.raw<DiffResp | null>(null);
+  let diffError = $state<string | null>(null);
+  let diffRetry = $state(0);
+  $effect(() => {
+    const [id, p, sha] = [repoId, path, selected, diffRetry];
+    shown = null;
+    diffError = null;
+    if (!sha) return;
+    const ctl = new AbortController();
+    api.get<DiffResp>(`/repos/${id}/diff?target=${encodeURIComponent(`commit:${sha}`)}&path=${encodeURIComponent(p)}`, ctl.signal).then(
+      (d) => void (shown = d),
+      (e: unknown) => void (!ctl.signal.aborted && !isAbortError(e) && (diffError = loadErrorText(e))),
+    );
+    return () => ctl.abort();
+  });
   /** One page of the log. A full page means there may be more — say so and
    *  offer "Load more" instead of silently stopping at the page size. */
   const PAGE = 200;
   let hasMore = $state(false);
   let moreBusy = $state(false);
   let moreError = $state<string | null>(null);
-  const logUrl = (id: string, p: string, skip: number): string =>
-    `/repos/${id}/log?all=true&limit=${PAGE}&skip=${skip}&follow=true&path=${encodeURIComponent(p)}`;
+  const logUrl = (id: string, p: string, skip: number): string => fileLogUrl(id, p, PAGE, skip);
 
   const filteredCommits = $derived.by(() => {
     const q = filter.trim().toLowerCase();
@@ -51,6 +74,7 @@
     const id = repoId;
     const p = path;
     filter = '';
+    selected = null;
     loading = true;
     error = null;
     hasMore = false;
@@ -91,6 +115,19 @@
       if (id === repoId && p === path) moreError = loadErrorText(e);
     } finally {
       moreBusy = false;
+    }
+  }
+
+  /** "Restore this version": the working copy takes this commit's content;
+   *  Undo restores it from the backup the daemon made first. */
+  async function restore(c: CommitInfo): Promise<void> {
+    const id = repoId, p = path;
+    const post = (rev?: string) => api.post<{ backup_stash?: string | null }>(`/repos/${id}/restore-file`, { path: p, rev });
+    try {
+      const r = await post(c.sha);
+      toasts.push('success', `Restored ${p.split('/').pop()} from ${c.short_sha}`, 'Not staged or committed yet.', 10_000, { action: { label: 'Undo', run: async () => void (await post(r.backup_stash ?? undefined)) } });
+    } catch (e) {
+      toastError('Couldn’t restore the file', e);
     }
   }
 
@@ -146,10 +183,10 @@
       {#if filteredCommits.length === 0}
         <p class="fh-msg">No loaded commits match “{filter}”.</p>
       {:else}
-        <ul class="fh-list">
+        <ul class="fh-list" use:listNav={{ rows: '.fh-row' }}>
           {#each filteredCommits as c (c.sha)}
             <li class="fh-item">
-              <button type="button" class="fh-row" onclick={() => gitBridge.focusCommit(repoId, c.sha)}>
+              <button type="button" class="fh-row" class:sel={selected === c.sha} aria-current={selected === c.sha} onfocus={() => (selected = c.sha)} onclick={() => { selected = c.sha; gitBridge.focusCommit(repoId, c.sha); }}>
                 <span class="fh-subject" title={c.subject}>{c.subject}</span>
                 <span class="fh-meta">
                   <span class="mono">{c.short_sha}</span>
@@ -164,6 +201,9 @@
                 aria-label="Copy commit SHA {c.short_sha}"
               >
                 <Icon name="copy" size={12} />
+              </button>
+              <button type="button" class="icon-btn fh-copy" onclick={() => void restore(c)} title="Restore this version to the working copy (Undo in the toast)" aria-label="Restore this version from {c.short_sha}">
+                <Icon name="undo" size={12} />
               </button>
             </li>
           {/each}
@@ -180,6 +220,19 @@
       {/if}
     {/if}
   </div>
+  {#if selected}
+    <div class="fh-diff" aria-label="This commit’s change to the file">
+      {#if diffError}
+        <div class="fh-pad"><LoadState what="this change" error={diffError} empty onretry={() => diffRetry++} variant="compact" /></div>
+      {:else if !shown}
+        <div class="fh-pad"><Skeleton rows={4} height={18} /></div>
+      {:else if shown.files.length === 0}
+        <p class="fh-msg">This commit changed the file under an earlier name — open it in the graph to see it.</p>
+      {:else}
+        <DiffViewer diff={shown} {repoId} loadFile={repoDiffFileLoader(repoId, `commit:${selected}`)} />
+      {/if}
+    </div>
+  {/if}
 </section>
 
 <style>
@@ -233,6 +286,15 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
+  }
+  .fh-diff {
+    flex: 1.6;
+    min-height: 0;
+    overflow-y: auto;
+    border-block-start: 1px solid var(--border);
+  }
+  .fh-row.sel {
+    background: var(--accent-soft);
   }
   .fh-pad {
     padding: 10px;

@@ -4231,6 +4231,36 @@ impl LocalGit {
         crate::stash_identity::drop_selected(self, &self.repo_path, sha).await
     }
 
+    /// Overwrite one file in the working tree with its content at `rev` (the
+    /// index when `None`); the index is left alone.
+    pub async fn restore_file(&self, path: &str, rev: Option<&str>) -> Result<()> {
+        Self::guard_path(path)?;
+        let source = rev
+            .map(|r| Self::guard_ref(r).map(|()| format!("--source={r}")))
+            .transpose()?;
+        let mut args = vec!["restore", "--worktree"];
+        args.extend(source.as_deref());
+        args.extend(["--", path]);
+        self.run(&args).await.map(drop)
+    }
+
+    /// Put a dropped stash commit back at `stash@{0}` under `message` (its
+    /// old reflog subject) — the Undo of [`Self::stash_drop`].
+    pub async fn stash_store(&self, sha: &str, message: &str) -> Result<String> {
+        if !is_full_oid(sha) {
+            return Err(Error::Invalid(
+                "stash restore needs a full commit id".into(),
+            ));
+        }
+        let (ok, out, err, code) = self
+            .run_raw_retry_lock(&["stash", "store", "-m", message, sha])
+            .await?;
+        if ok {
+            return Ok(out.trim().to_string());
+        }
+        Err(upstream_err(&err, &out, code))
+    }
+
     // -- merge + conflict resolution ----------------------------------------
 
     /// True when a merge is in progress (`MERGE_HEAD` exists).
