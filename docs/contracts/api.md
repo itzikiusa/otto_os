@@ -7765,9 +7765,9 @@ the preceding Git source checkpoint.
 `keep_only_measured_wins` (default false), `min_gain_pct` (0..=1000, default
 5), `explore_rounds` (0..=20, default 4) and `checks` (default `[]`, at
 most 100): a preset's standing checks, each `{title, detail?, kind, priority,
-command?, how?, expect?, metric?, method?}`, validated like a check a person
-adds (a `command`, `api` or `metric` check needs its command, a `metric`
-check its `metric`; 400 otherwise). Every run starts with them as checks of
+command?, how?, expect?, metric?, requests?, method?}`, validated like a check a
+person adds (a `command` or `metric` check needs its command, an `api` check
+its command or its `requests`, a `metric` check its `metric`; 400 otherwise). Every run starts with them as checks of
 source `preset`; the blueprint links them to its tasks and may set one to
 `not_relevant` with `decision` `{decision: "not_relevant", note: <its reason>,
 by: "plan"}`, never editing or removing one; a person reopens it with `status:
