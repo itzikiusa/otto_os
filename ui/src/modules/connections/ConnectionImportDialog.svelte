@@ -3,12 +3,15 @@
   import { loadErrorText } from '../../lib/loadError';
   import Badge from '../../lib/components/Badge.svelte';
   import { plural } from '../../lib/plural';
-  // Import connections from another DB tool. No file picker, no path config: the
-  // daemon reads each tool's config from its own standard location. Three steps —
-  //   1. pick a tool (cheap availability probe first; scan only on selection),
+  // Import connections from another DB tool. The daemon reads each tool's config
+  // from its own standard location, or parses a file the person picks (Navicat
+  // .ncx, an Otto export, RedisInsight, a copied tool config). Steps —
+  //   1. pick a tool or a file (cheap availability probe first; scan on selection),
   //   2. scan it and preview the parsed connections (indexed, windowed, with
-  //      explicit update target + endpoint diff preview),
-  //   3. create/update the kept ones (keeping failed rows open with inline Retry).
+  //      explicit update target + endpoint diff preview, and which passwords
+  //      go to the Keychain),
+  //   3. create/update the kept ones (keeping failed rows open with inline Retry),
+  //   4. when created profiles still lack a password, ask for them in place.
   import Modal from '../../lib/components/Modal.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { toastError } from '../../lib/toastError';
@@ -18,8 +21,11 @@
   import { ListWindow } from '../../lib/listWindow.svelte';
   import { buildSectionIndex, orderedSections, sectionPath } from './connectionRows';
   import {
+    buildImportItem,
     buildSavedConnectionIndex,
     computeSelectionSummary,
+    folderSections,
+    stillNeedsPassword,
     defaultImportEnvironment,
     describeEndpointChange,
     formatEnvLabel,
@@ -30,10 +36,12 @@
     type ImportRowOutcome,
   } from './importHelpers';
   import ImportTargetPicker from './ImportTargetPicker.svelte';
-  import { importSources, importScan, importCreate } from '../../lib/api/client';
+  import ImportPasswordsStep from './ImportPasswordsStep.svelte';
+  import { api, importSources, importScan, importCreate } from '../../lib/api/client';
   import type {
     Connection,
     ConnectionKind,
+    ConnectionSection,
     Environment,
     ImportSource,
     ImportScanResult,
@@ -41,6 +49,8 @@
     ParsedConnection,
     ImportCreateItem,
   } from '../../lib/api/types';
+
+  const MAX_FILE_BYTES = 8 * 1024 * 1024;
 
   interface Props {
     /** Workspace the import endpoints are scoped to (same one the page uses). */
@@ -61,7 +71,7 @@
     custom: 'terminal',
   };
 
-  type Step = 'pick' | 'preview';
+  type Step = 'pick' | 'preview' | 'passwords';
   let step = $state<Step>('pick');
 
   // Step 1 — tool list.
@@ -70,9 +80,18 @@
   let sourcesError = $state('');
   const scanCache = new Map<ImportSource, ImportScanResult>();
 
-  // Step 2 — scan of one tool.
+  // Step 2 — scan of one tool or a picked file.
   let activeSource = $state<ImportSource | null>(null);
   let activeSourceStatus = $state<SourceStatus | null>(null);
+  let fileName = $state<string | null>(null);
+  let fileInput = $state<HTMLInputElement | null>(null);
+  let retryLoad: (() => Promise<ImportScanResult>) | null = null;
+  /** Save the passwords a file carries (Navicat, Otto, RedisInsight) in the Keychain. */
+  let savePasswords = $state(true);
+  /** Recreate the source's folders as sections under the target section. */
+  let keepFolders = $state(true);
+  /** Sections this dialog created, so a retry reuses them before the list refreshes. */
+  const createdSections: ConnectionSection[] = [];
   let scanning = $state(false);
   let scanError = $state('');
   let scanSeq = 0;
@@ -93,6 +112,9 @@
 
   // Step 3 — create in flight.
   let creating = $state(false);
+
+  // Step 4 — created profiles that still need a password.
+  let pwRows = $state<Connection[]>([]);
 
   const sectionIdx = $derived(buildSectionIndex(connectionList.sections));
   const orderedSectionList = $derived(orderedSections(connectionList.sections));
@@ -129,8 +151,10 @@
   });
 
   const activeLabel = $derived(
-    sources.find((s) => s.source === activeSource)?.label ?? activeSource ?? '',
+    fileName ?? sources.find((s) => s.source === activeSource)?.label ?? activeSource ?? '',
   );
+  const savedPasswordCount = $derived(rows.filter((r, i) => r.supported && keep[i] && r.saved_password).length);
+  const hasFolders = $derived(rows.some((r) => r.supported && r.folder));
   const actionableCount = $derived(
     rows.filter((r, i) => r.supported && keep[i] && (actions[i] ?? 'create') !== 'skip').length,
   );
@@ -163,9 +187,40 @@
 
   async function pick(s: SourceStatus, forceRescan = false): Promise<void> {
     if (!s.present || scanning) return;
-    const seq = ++scanSeq;
-    activeSource = s.source;
+    const cached = !forceRescan ? scanCache.get(s.source) : undefined;
     activeSourceStatus = s;
+    fileName = null;
+    retryLoad = () => importScan(wsId, s.source);
+    await runScan(s.source, s.path ?? null, async () => {
+      const res = cached ?? (await importScan(wsId, s.source));
+      scanCache.set(s.source, res);
+      return res;
+    });
+  }
+
+  async function pickFile(e: Event): Promise<void> {
+    const input = e.currentTarget as HTMLInputElement;
+    const f = input.files?.[0];
+    input.value = '';
+    if (!f || scanning) return;
+    if (f.size > MAX_FILE_BYTES) {
+      toasts.error('File too large', `${f.name} is larger than 8 MiB.`);
+      return;
+    }
+    const content = await f.text();
+    activeSourceStatus = null;
+    fileName = f.name;
+    retryLoad = () => importScan(wsId, { content });
+    await runScan(null, null, retryLoad);
+  }
+
+  async function runScan(
+    source: ImportSource | null,
+    path: string | null,
+    load: () => Promise<ImportScanResult>,
+  ): Promise<void> {
+    const seq = ++scanSeq;
+    activeSource = source;
     step = 'preview';
     scanning = true;
     scanError = '';
@@ -175,22 +230,21 @@
     rowOutcomes = {};
     importBanner = '';
     pickerRowIndex = null;
-    scanPath = s.path ?? null;
+    scanPath = path;
     try {
-      const cached = !forceRescan ? scanCache.get(s.source) : undefined;
       const [res, saved] = await Promise.all([
-        cached ? Promise.resolve(cached) : importScan(wsId, s.source),
+        load(),
         connectionList.refresh().then(() => connectionList.rows),
       ]);
       if (seq !== scanSeq) return;
-      scanCache.set(s.source, res);
+      activeSource = res.source;
       existing = saved;
       const idx = buildSavedConnectionIndex(saved);
       targets = res.connections.map((c) => matchUniqueTarget(idx, c));
       actions = res.connections.map((c, i) => (targets[i] || !c.supported ? 'skip' : 'create'));
       envs = res.connections.map(defaultImportEnvironment);
       rows = res.connections;
-      scanPath = res.path ?? s.path ?? null;
+      scanPath = res.path ?? path;
       warnings = res.warnings;
       keep = res.connections.map((c) => c.supported);
     } catch (e) {
@@ -209,6 +263,7 @@
     step = 'pick';
     activeSource = null;
     activeSourceStatus = null;
+    fileName = null;
     rows = [];
     keep = [];
     warnings = [];
@@ -253,22 +308,34 @@
       if (act === 'skip') continue;
       if (act === 'update' && !targets[i]) continue;
       submittedIndices.push(i);
-      picked.push({
-        name: c.name,
-        kind: c.kind,
-        params: c.params,
-        action: act,
-        ...(act === 'update' ? { target_id: targets[i] } : { environment: envs[i] ?? 'dev' }),
-      });
     }
-    if (picked.length === 0) {
+    if (submittedIndices.length === 0) {
       toasts.info('Nothing selected', 'Pick at least one connection to import.');
       return;
     }
     creating = true;
     try {
+      const folders = await folderSections(
+        keepFolders ? submittedIndices.map((i) => rows[i].folder ?? '') : [],
+        [...connectionList.sections, ...createdSections],
+        targetSectionId || null,
+        async (name, parent_id) => {
+          const sec = await api.post<ConnectionSection>(`/workspaces/${wsId}/connection-sections`, { name, parent_id });
+          createdSections.push(sec);
+          return sec;
+        },
+      );
+      for (const i of submittedIndices) {
+        const c = rows[i] as ParsedConnection & { kind: ConnectionKind };
+        picked.push(buildImportItem(c, actions[i] === 'update' ? 'update' : 'create', {
+          target: connIndex.byId.get(targets[i]),
+          environment: envs[i] ?? 'dev',
+          savePassword: savePasswords,
+          sectionId: c.folder ? folders.get(c.folder) : undefined,
+        }));
+      }
       const res = await importCreate(wsId, { connections: picked, section_id: targetSectionId || null });
-      const batchOutcomes = reconcileImportResults(rows, submittedIndices, actions, res);
+      const batchOutcomes = reconcileImportResults(rows, submittedIndices, actions, res, targets);
       const nextOutcomes: Record<number, ImportRowOutcome> = { ...rowOutcomes };
       const nextKeep = [...keep];
       for (const [idx, outcome] of batchOutcomes.entries()) {
@@ -302,6 +369,14 @@
       } else {
         toasts.info('Nothing imported');
       }
+      const needPw = [...batchOutcomes.entries()]
+        .filter(([i, o]) => o.status === 'created' && o.conn && stillNeedsPassword(rows[i], savePasswords))
+        .map(([, o]) => o.conn as Connection);
+      if (needPw.length > 0) {
+        pwRows = needPw;
+        step = 'passwords';
+        return;
+      }
       onclose();
     } catch (e) {
       toastError('Couldn’t import the connections', e);
@@ -325,9 +400,9 @@
   {#if step === 'pick'}
     <div class="imp">
       <p class="imp-hint">
-        Otto reads each tool’s config from its standard location on this machine — no
-        file to pick. Choose a tool to scan its saved connections. Passwords are never
-        imported; you set those after.
+        Otto reads each tool’s config from its standard location on this machine, or a
+        file you choose. For Navicat, use File → Export Connections and tick Export
+        Password to bring the passwords across.
       </p>
 
       {#if loadingSources}
@@ -366,14 +441,19 @@
             </button>
           {/each}
         </div>
-        {#if sources.every((s) => !s.present)}
-          <p class="imp-empty">
-            None of the supported tools were found on this machine. Install one (and add a
-            connection in it) to import from here.
-          </p>
-        {/if}
       {/if}
+      <button class="tool present file-tool" onclick={() => fileInput?.click()}>
+        <span class="tool-icon"><Icon name="file" size={16} /></span>
+        <span class="tool-body">
+          <span class="tool-name">From a file…</span>
+          <span class="tool-sub found">Navicat .ncx, Otto export, RedisInsight, or a tool’s config file</span>
+        </span>
+        <span class="tool-caret"><Icon name="chevronRight" size={13} /></span>
+      </button>
+      <input bind:this={fileInput} type="file" accept=".ncx,.json,.csv,.xml" hidden onchange={(e) => void pickFile(e)} />
     </div>
+  {:else if step === 'passwords'}
+    <ImportPasswordsStep rows={pwRows} />
   {:else}
     <div class="imp">
       <div class="prev-head">
@@ -397,7 +477,7 @@
           what={`connections from ${activeLabel}`}
           error={scanError}
           empty
-          onretry={() => activeSourceStatus && void pick(activeSourceStatus, true)}
+          onretry={() => retryLoad && void runScan(activeSourceStatus?.source ?? null, activeSourceStatus?.path ?? null, retryLoad)}
         />
       {:else}
         {#if importBanner}
@@ -439,6 +519,17 @@
               </label>
             {/if}
           </div>
+
+          {#if savedPasswordCount > 0 || hasFolders}
+            <div class="prev-options">
+              {#if savedPasswordCount > 0}
+                <label><input type="checkbox" bind:checked={savePasswords} disabled={creating} /> Save {plural(savedPasswordCount, 'password')} from this file in the Keychain</label>
+              {/if}
+              {#if hasFolders}
+                <label><input type="checkbox" bind:checked={keepFolders} disabled={creating} /> Recreate the tool’s folders as sections</label>
+              {/if}
+            </div>
+          {/if}
 
           <div class="prev-toolbar">
             <span class="prev-count">
@@ -499,8 +590,8 @@
                   </span>
                   <span class="row-main">
                     <span class="row-name ellipsis">{c.name}</span>
-                    {#if summarizeParsedConnection(c)}
-                      <span class="row-desc mono ellipsis">{summarizeParsedConnection(c)}</span>
+                    {#if summarizeParsedConnection(c) || (keepFolders && c.folder)}
+                      <span class="row-desc mono ellipsis">{keepFolders && c.folder ? `${c.folder} · ` : ''}{summarizeParsedConnection(c)}</span>
                     {/if}
                   </span>
                   <span class="grow"></span>
@@ -532,8 +623,10 @@
                       </button>
                     {/if}
                     {#if c.kind}<Badge variant="outline" label={c.kind} />{/if}
-                    {#if c.needs_password}
-                      <Badge tone="warn" label="Needs password" title="No password was imported — set it before connecting" />
+                    {#if c.saved_password && savePasswords}
+                      <Badge tone="ok" label="Password → Keychain" title="The password from this file is saved in the Keychain, never in Otto’s database" />
+                    {:else if stillNeedsPassword(c, savePasswords)}
+                      <Badge tone="warn" label="Needs password" title="No password is imported — set it before connecting" />
                     {/if}
                     {#if outcome?.status === 'created'}
                       <Badge tone="ok" label="Created" />
@@ -544,6 +637,9 @@
                     <Badge label={c.note ?? 'Not supported'} title={c.note ?? 'Not supported'} />
                   {/if}
                 </div>
+                {#if c.supported && c.note}
+                  <div class="row-sub row-note"><Icon name="warning" size={12} /> {c.note}</div>
+                {/if}
                 {#if diff}
                   <div class="row-sub mono ellipsis">
                     Updating <strong>{diff.targetName}</strong> ({diff.envLabel} · {diff.currentSection}):
@@ -564,8 +660,12 @@
           </div>
 
           <p class="imp-note">
-            <Icon name="key" size={12} /> Passwords are never imported — set them on each
-            connection before connecting.
+            <Icon name="key" size={12} />
+            {#if savedPasswordCount > 0 && savePasswords}
+              Passwords from this file go to the Keychain. Anyone with the file can read them, so delete it after importing.
+            {:else}
+              Rows marked Needs password arrive without one; Otto asks for them after the import.
+            {/if}
           </p>
         {/if}
       {/if}
@@ -575,6 +675,8 @@
   {#snippet footer()}
     {#if step === 'pick'}
       <button class="btn" onclick={close}>Cancel</button>
+    {:else if step === 'passwords'}
+      <button class="btn primary" onclick={onclose}>Done</button>
     {:else}
       <button class="btn" onclick={close} disabled={creating}>Close</button>
       <button
@@ -673,7 +775,16 @@
   .row-err { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); padding-inline-start: 52px; font-size: var(--fs-xs); color: var(--danger); }
   .row-err-msg { min-width: 0; flex: 1; }
   .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .file-tool { width: 100%; }
+  .prev-options { display: flex; flex-direction: column; gap: var(--sp-1); font-size: var(--fs-s); }
+  .prev-options label { display: inline-flex; align-items: center; gap: var(--sp-2); }
+  .row-note { display: flex; align-items: center; gap: var(--sp-1); color: var(--warning); }
   .imp-note { margin: 0; display: flex; align-items: center; gap: 6px; font-size: var(--fs-xs); color: var(--text-dim); }
   .grow { flex: 1; }
-  @media (max-width: 640px) { .tool-grid { grid-template-columns: 1fr; } }
+  @media (max-width: 640px) {
+    .tool-grid { grid-template-columns: 1fr; }
+    .row-top { flex-wrap: wrap; }
+    .row-main { flex: 1 1 calc(100% - 60px); }
+    .row-sub, .row-err { padding-inline-start: 0; }
+  }
 </style>
