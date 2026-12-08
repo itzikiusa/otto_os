@@ -616,7 +616,7 @@ impl Stage<'_> {
                     "no confirmed blocker or major findings"
                 };
             }
-            match Box::pin(self.leftovers(round)).await? {
+            match Box::pin(self.leftovers(round, unverified)).await? {
                 None => return Ok(None),
                 Some(true) => more = true,
                 Some(false) => {
@@ -641,14 +641,7 @@ impl Stage<'_> {
     async fn serious(&self, round: u32, unverified: bool) -> Result<bool> {
         let known = self.known_issues().await?;
         let snap = self.service.store.snapshot(&self.run.id).await?;
-        Ok(snap.findings.iter().any(|f| {
-            f.round <= round
-                && f.duplicate_of.is_none()
-                && !known.contains(&f.id)
-                && matches!(f.severity, Severity::Blocker | Severity::Major)
-                && (f.status == FindingStatus::Verified
-                    || (unverified && f.status == FindingStatus::Unverified))
-        }))
+        Ok((snap.findings.iter()).any(|f| f.round <= round && standing(f, unverified, &known)))
     }
 
     /// One fix round on the round's verified findings, then (`serious`) the
@@ -733,7 +726,7 @@ impl Stage<'_> {
     /// Ask the person about each blocker or major finding still standing
     /// after the fix rounds: one blocking question per finding. `Some(true)`
     /// = fix more, `Some(false)` = nothing left to fix, `None` = stopped.
-    async fn leftovers(&self, round: u32) -> Result<Option<bool>> {
+    async fn leftovers(&self, round: u32, unverified: bool) -> Result<Option<bool>> {
         let key = format!("leftovers-{round}");
         let asked: Vec<(Id, Id)> = match self.prior(&key).await? {
             Some(value) => serde_json::from_value(value)?,
@@ -749,12 +742,7 @@ impl Stage<'_> {
                         let standing: Vec<_> = snap
                             .findings
                             .iter()
-                            .filter(|f| {
-                                f.status == FindingStatus::Verified
-                                    && f.duplicate_of.is_none()
-                                    && matches!(f.severity, Severity::Blocker | Severity::Major)
-                                    && !known.contains(&f.id)
-                            })
+                            .filter(|f| standing(f, unverified, &known))
                             .cloned()
                             .collect();
                         let mut asked = Vec::new();
@@ -1112,6 +1100,16 @@ const BENIGN_GATE_ENV_KEYS: &[&str] = &[
 fn is_benign_gate_env(kv: &str) -> bool {
     kv.split_once('=')
         .is_some_and(|(k, _)| BENIGN_GATE_ENV_KEYS.contains(&k))
+}
+
+/// A blocker or major finding still open: verified by the skeptic, or
+/// reported when there is no skeptic step, and not accepted as known.
+fn standing(f: &ThreadFlowFinding, unverified: bool, known: &[Id]) -> bool {
+    f.duplicate_of.is_none()
+        && !known.contains(&f.id)
+        && matches!(f.severity, Severity::Blocker | Severity::Major)
+        && (f.status == FindingStatus::Verified
+            || (unverified && f.status == FindingStatus::Unverified))
 }
 
 #[cfg(test)]

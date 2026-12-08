@@ -8523,6 +8523,31 @@ async fn confirmed_minor_findings_get_one_fix_pass_and_no_second_lens_round() {
 }
 
 #[tokio::test]
+async fn an_unverified_blocker_left_open_is_asked_about() {
+    // No skeptic step and no fix rounds: the blocker stands as reported.
+    let executor = review_executor(one_finding("blocker"), None);
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let mut verify = step("verify", StepKind::VerifyFindings);
+    verify.enabled = false;
+    let steps = vec![
+        verify,
+        step("fix", StepKind::FixLoop),
+        step("summary", StepKind::FinalSummary),
+    ];
+    let config = json!({"review_fix_iterations":0,"review_lenses":["correctness"]});
+    let run = svc
+        .start("w".into(), "u".into(), request(fs.path(), steps, config))
+        .await
+        .unwrap();
+    let asked = until(&svc, &run.run.id, RunStatus::WaitingInput).await;
+    assert!(
+        asked.questions.iter().any(|q| q.question.contains("Wrong total")),
+        "{:?}",
+        asked.questions
+    );
+}
+
+#[tokio::test]
 async fn a_restart_at_the_major_fix_still_runs_the_delta_round() {
     // Lens, lens, skeptic, then the fixer never returns before the restart.
     let before = review_executor(one_finding("major"), Some(4));
