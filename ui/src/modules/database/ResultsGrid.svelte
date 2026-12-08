@@ -45,7 +45,7 @@
   import { ws } from '../../lib/stores/workspace.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { obviousWriteVerb, splitModeFor } from '../../lib/database/sql-dialect';
-  import { isSingleRead } from '../../lib/database/sql-util';
+  import { isSingleRead, statementLine } from '../../lib/database/sql-util';
   import { confirmer } from '../../lib/confirm.svelte';
   import { buildFilteredQuery, type FilterMode } from './query-filter';
   import { chipsMatch, compileChip, type CompiledChip } from '../../lib/database/filter-chips';
@@ -175,9 +175,12 @@
      * rather than a button that would stop some OTHER query in the explorer.
      */
     oncancel?: () => void;
+    /** Messages: a statement's line clicked → show it in the editor. */
+    onrevealline?: (line: number) => void;
   }
   let {
     result: resultProp,
+    onrevealline,
     error = null,
     mini = false,
     statement,
@@ -1573,7 +1576,7 @@
 {#if showMessages && resultSets.length > 1}
   <ol class="rg-msgs" aria-label="Messages">
     {#each resultSets as rs, i (i)}
-      <li><button class="rg-msg" class:err={rs.errored} onclick={() => { resultIdx = i; showMessages = false; }}>
+      <li><button class="rg-msg" class:err={rs.errored} onclick={() => { resultIdx = i; showMessages = false; const l = statementLine(database.tab?.statement ?? '', statement ?? '', i, splitModeFor(engine)); if (l) onrevealline?.(l); }}>
         <strong>{resultSetLabel(rs.statement, i)}</strong>
         <span class="mono rg-msg-stmt">{rs.statement}</span>
         <span class="rg-seg-meta">{rs.errored ? 'failed' : rs.columns.length > 0 ? plural(rs.stats.row_count, 'row') : rs.rows_affected != null ? `${rs.rows_affected.toLocaleString()} affected` : 'ok'} · {rs.stats.duration_ms.toLocaleString()} ms</span>

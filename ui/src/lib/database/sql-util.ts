@@ -255,6 +255,16 @@ export function isSingleRead(sql: string, mode: SplitMode = 'sql'): boolean {
   return countStatements(sql, mode) === 1 && !obviousWriteVerb(sql);
 }
 
+/** The 1-based line where statement `i` of the batch `ran` starts in the
+ *  editor `buffer`, or null once the buffer no longer holds it (Messages). */
+export function statementLine(buffer: string, ran: string, i: number, mode: SplitMode = 'sql'): number | null {
+  const parts = codeStatements(ran, mode);
+  if (!parts[i]) return null;
+  let at = -1;
+  for (const s of parts.slice(0, i + 1)) if ((at = buffer.indexOf(s.text.slice(s.code.search(/\S/)).trim(), at + 1)) < 0) return null;
+  return buffer.slice(0, at).split('\n').length;
+}
+
 /** Each statement that holds code, as written (`text`) and with its strings,
  *  quoted names and comments blanked to spaces (`code`, same offsets) — what
  *  a keyword classifier reads, so `'… where …'` or `-- DROP …` never count.

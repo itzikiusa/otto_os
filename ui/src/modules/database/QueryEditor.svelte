@@ -1490,7 +1490,7 @@
         {viewMode}
         {viewReason}
         tabPick={tab.viewMode ?? null}
-        onviewmode={(m) => database.setViewMode(m)}
+        onviewmode={(m) => database.setViewMode(m)} onrevealline={(l) => codeEditor?.goToLine(l)}
       />
     {/if}
   </div>
