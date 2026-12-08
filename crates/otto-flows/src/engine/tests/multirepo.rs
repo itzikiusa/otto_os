@@ -228,6 +228,147 @@ async fn tasks_in_two_repositories_integrate_apart_and_checks_see_both() {
     assert_eq!(repos, ["svc-b", "svc-a"]);
 }
 
+/// A review problem that spans both repositories comes back as one finding
+/// per repository; each gets its own fix task in that repository, told the
+/// other part is its sibling's, and each finding is fixed by its own task.
+#[tokio::test]
+async fn a_finding_across_repositories_is_fixed_by_one_task_per_repository() {
+    let executor = Arc::new(MockFlowExecutor {
+        calls: Mutex::new(Vec::new()),
+        hold_call: None,
+        auto_verify: false,
+        script: Box::new(|turn, _| {
+            if turn.prompt.contains("VERIFY THESE CHECKS") {
+                let checks: Vec<_> = verifier_ids(&turn.prompt)
+                    .into_iter()
+                    .map(|id| json!({"id": id, "passed": true, "command": "check", "evidence": "ok"}))
+                    .collect();
+                return json!({"summary": "verified", "checks": checks});
+            }
+            let service = |text: &str| {
+                if text.contains("svc-a") {
+                    "svc-a"
+                } else {
+                    "svc-b"
+                }
+            };
+            match turn.role {
+                AgentRole::Planner => {
+                    json!({"checklist":[{"title":"Services agree","kind":"command","command":"check"}],"tasks":[
+                        {"title":"A","description":"update svc-a","owned_files":["svc-a/a.txt"],"checks":[0]},
+                        {"title":"B","description":"update svc-b","owned_files":["svc-b/b.txt"],"checks":[0]}
+                    ]})
+                }
+                AgentRole::Implementer => {
+                    let service = service(&turn.prompt);
+                    let file = if service == "svc-a" { "a.txt" } else { "b.txt" };
+                    std::fs::write(turn.cwd.join(service).join(file), "worker change\n").unwrap();
+                    json!({"summary":"built"})
+                }
+                AgentRole::LensReviewer if turn.label.contains("lens-1-") => json!({"findings":[
+                    {"lens":"correctness","severity":"minor","title":"Amounts disagree","file_path":"svc-a/a.txt","line_start":1,
+                     "claim":"svc-a sends cents; svc-b's part is its own finding","evidence":"line 1"},
+                    {"lens":"correctness","severity":"minor","title":"Amounts disagree","file_path":"svc-b/b.txt","line_start":1,
+                     "claim":"svc-b reads units; svc-a's part is its own finding","evidence":"line 1"}
+                ],"score":8,"score_note":"one cross-service mismatch"}),
+                AgentRole::LensReviewer => json!({"findings":[]}),
+                AgentRole::Skeptic => {
+                    let verifications: Vec<_> = extract_skeptic_findings(&turn.prompt)
+                        .iter()
+                        .map(|f| json!({"id": f["id"], "status": if f["status"] == "fixed" { "reverified" } else { "verified" }, "note": "checked a.txt"}))
+                        .collect();
+                    json!({"verifications": verifications})
+                }
+                AgentRole::Fixer => {
+                    let owns = turn
+                        .prompt
+                        .split("This task owns ")
+                        .nth(1)
+                        .unwrap_or_default();
+                    let service = service(owns.split(' ').next().unwrap_or_default());
+                    let file = if service == "svc-a" { "a.txt" } else { "b.txt" };
+                    std::fs::write(turn.cwd.join(service).join(file), "fixed\n").unwrap();
+                    json!({"summary":"fixed"})
+                }
+                _ => json!({"summary":"done"}),
+            }
+        }),
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let folder = two_services(fs.path()).await;
+    let req = request(
+        &folder,
+        vec![
+            step("list", StepKind::TaskList),
+            step("implement", StepKind::Implement),
+            step("verify", StepKind::VerifyGate),
+            step("fix", StepKind::FixLoop),
+            step("summary", StepKind::FinalSummary),
+        ],
+        json!({"review_lenses":["correctness"],"max_worktrees":2,"max_parallel_agents":2}),
+    );
+    let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
+    let end = until(&svc, &id, RunStatus::Completed).await;
+
+    let calls = executor.calls.lock().unwrap().clone();
+    let lens = calls
+        .iter()
+        .find(|t| t.role == AgentRole::LensReviewer)
+        .unwrap();
+    assert!(
+        lens.prompt.contains("one finding per repository"),
+        "{}",
+        lens.prompt
+    );
+    let fixes: Vec<_> = (end.tasks.iter())
+        .filter(|t| t.title.starts_with("Fix review findings"))
+        .collect();
+    let owned: Vec<_> = fixes
+        .iter()
+        .map(|t| (t.group.as_str(), t.owned_files.clone()))
+        .collect();
+    assert_eq!(
+        owned,
+        [
+            ("svc-a", vec!["svc-a".to_string()]),
+            ("svc-b", vec!["svc-b".to_string()])
+        ]
+    );
+    for task in &fixes {
+        assert!(
+            task.description
+                .contains(&format!("This task owns {} only.", task.group)),
+            "{}",
+            task.description
+        );
+        assert_eq!(task.status, TaskStatus::Done);
+    }
+    let findings: Vec<_> = (end.findings.iter())
+        .map(|f| (f.file_path.as_str(), f.status, f.assigned_task_id.clone()))
+        .collect();
+    assert_eq!(
+        findings,
+        [
+            (
+                "svc-a/a.txt",
+                FindingStatus::Fixed,
+                Some(fixes[0].id.clone())
+            ),
+            (
+                "svc-b/b.txt",
+                FindingStatus::Fixed,
+                Some(fixes[1].id.clone())
+            ),
+        ]
+    );
+    for (service, file) in [("svc-a", "a.txt"), ("svc-b", "b.txt")] {
+        assert_eq!(
+            std::fs::read_to_string(folder.join(service).join(file)).unwrap(),
+            "fixed\n"
+        );
+    }
+}
+
 #[test]
 fn a_task_works_in_one_repository() {
     let repos = ["svc-a".to_string(), "svc-b".to_string()];
