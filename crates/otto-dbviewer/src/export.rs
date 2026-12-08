@@ -762,17 +762,19 @@ pub async fn finalize_staged_export_with_overwrite(
                 Ok(()) => Ok(counts),
                 Err(e) => {
                     let _ = tokio::fs::remove_file(stage).await;
-                    Err(if e.kind() == std::io::ErrorKind::AlreadyExists && !overwrite {
-                        otto_core::Error::Conflict(format!(
-                            "file_exists: '{}' already exists",
-                            dest.display()
-                        ))
-                    } else {
-                        otto_core::Error::Internal(format!(
-                            "finalize export '{}': {e}",
-                            dest.display()
-                        ))
-                    })
+                    Err(
+                        if e.kind() == std::io::ErrorKind::AlreadyExists && !overwrite {
+                            otto_core::Error::Conflict(format!(
+                                "file_exists: '{}' already exists",
+                                dest.display()
+                            ))
+                        } else {
+                            otto_core::Error::Internal(format!(
+                                "finalize export '{}': {e}",
+                                dest.display()
+                            ))
+                        },
+                    )
                 }
             }
         }
@@ -1172,7 +1174,13 @@ mod tests {
         assert_eq!(mode, 0o600);
         // A stage that cannot be flushed leaves the destination untouched.
         let missing = dir.join(".gone.tmp");
-        let err = finalize_staged_export_with_overwrite(Ok(ExportCounts::default()), &missing, &dest, true).await;
+        let err = finalize_staged_export_with_overwrite(
+            Ok(ExportCounts::default()),
+            &missing,
+            &dest,
+            true,
+        )
+        .await;
         assert!(err.is_err());
         assert_eq!(std::fs::read(&dest).unwrap(), b"new");
         let _ = std::fs::remove_dir_all(&dir);
