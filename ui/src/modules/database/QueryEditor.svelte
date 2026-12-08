@@ -9,6 +9,7 @@
   import type { CompletionContext, CompletionResult } from '@codemirror/autocomplete';
   import { syntaxTree } from '@codemirror/language';
   import { isInertAt, snippetCompletions, toCompletions } from './completion-gate';
+  import { STAR_RE, expandStarAt, tableHover } from './sqlColumns';
   import type { EditorState } from '@codemirror/state';
   import CodeEditor from '../../lib/components/CodeEditor.svelte';
   import { loadCmLang } from '../../lib/components/cm-langs';
@@ -833,6 +834,13 @@
   }
   /** The Query group of the workbench header's ⋯ (workbenchBar.svelte.ts):
    *  everything the old editor toolbar held besides Run. */
+  /** Replace the statement's SELECT * with its columns (C-135). */
+  async function expandStarNow(): Promise<void> {
+    const before = tab.statement;
+    const r = await expandStarAt(before, editorSel.cursor, splitMode);
+    if (!r) toasts.info('Nothing to expand', 'The columns of these tables aren’t known — check the FROM list.');
+    else if (tab.statement === before) codeEditor?.replaceBufferContent(before.slice(0, r.from) + r.text + before.slice(r.to));
+  }
   function queryMenu(trigger: HTMLElement | null): MenuItem[] {
     const runOnTitle = !canQuery ? noQueryReason : !hasStatement ? 'Write a query first' : undefined;
     const items: MenuItem[] = [
@@ -865,6 +873,7 @@
     if (stmtCount > 1 && !isMongoshScript) lead.push({ label: `Run all ${stmtCount} statements`, icon: 'play', hint: '⇧⌘↵', disabled: !canQuery || tab.running, action: runAll });
     const edit: MenuItem[] = [];
     if (database.queryLanguage !== 'redis') edit.push({ label: 'Format', icon: 'format', hint: '⇧⌘F', disabled: !hasStatement || tab.running || isMongoshScript, action: formatNow });
+    if (database.capabilities?.sql) edit.push({ label: 'Expand * into columns', icon: 'columns', disabled: !STAR_RE.test(currentStatement()) || tab.running, action: () => void expandStarNow() });
     if (canEdit) edit.push(...(savedLinked ? [
       { label: 'Save query', icon: 'file', hint: '⌘S', disabled: !hasStatement || savePending, action: () => void saveInPlace() },
       { label: 'Save as new…', icon: 'file', hint: '⇧⌘S', disabled: !hasStatement, action: () => void openSave() },
@@ -1404,7 +1413,7 @@
       bind:this={codeEditor}
       {sqlDialect}
       placeholder={(lang === 'redis' ? 'Write a command' : 'Write a query') + (isTouchFirst() ? '' : ' — ⌘↵ to run')}
-      completionSource={database.selectedConnId ? completionSource : null}
+      completionSource={database.selectedConnId ? completionSource : null} hover={tableHover}
       autoTriggerGate={(s, pos) => !inInertNode(s, pos)}
       onchange={(v) => database.setStatement(v)}
       onsubmit={run}
