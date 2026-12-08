@@ -6,23 +6,26 @@
 //
 // Cost stays O(rows on screen): nothing runs until a row renders, every
 // result is cached on the (immutable) line / hunk object, and the guards skip
-// what isn't worth it — lines over WORD_MAX_LINE chars, token tables over
-// WORD_MAX_CELLS, and pairs too dissimilar for word marks to help (those keep
+// what isn't worth it — lines over WORD_MAX_LINE chars, token tables (after
+// trimming the shared start and end) over WORD_MAX_CELLS, and pairs too dissimilar for word marks to help (those keep
 // the whole-line colour, as before).
 import type { DiffLine, FileDiff, Hunk } from '../api/types';
 
 /** [start, end) in UTF-16 code units of the line's text. */
 export type WordRange = [number, number];
 
-export const WORD_MAX_LINE = 500;
+/** Hard ceiling on tokenising; the real bound is WORD_MAX_CELLS on what
+ *  differs, so a one-word edit in a long paragraph still gets its mark. */
+export const WORD_MAX_LINE = 20_000;
 /** Tokens(a) × tokens(b) above this: no word diff (the LCS table's size). */
 export const WORD_MAX_CELLS = 40_000;
 /** Below this share of unchanged characters the lines are a rewrite, not an
  *  edit — marking nearly every word says nothing. */
 export const WORD_MIN_SAME = 0.35;
 
-// Words (any script's letters/digits/_), whitespace runs, or one other char.
-const TOKEN_RE = /[\p{L}\p{N}_]+|\s+|[^\p{L}\p{N}_\s]/gu;
+// Words (any script's letters with their combining marks, digits, _),
+// whitespace runs, one emoji with its ZWJ / modifier sequence, or one other char.
+const TOKEN_RE = /[\p{L}\p{M}\p{N}_]+|\s+|\p{Extended_Pictographic}[\u{FE0F}\u{1F3FB}-\u{1F3FF}]?(?:\u200D\p{Extended_Pictographic}[\u{FE0F}\u{1F3FB}-\u{1F3FF}]?)*|[^\p{L}\p{M}\p{N}_\s]/gu;
 
 interface Tok {
   s: string;
