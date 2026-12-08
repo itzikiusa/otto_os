@@ -5,17 +5,19 @@
   // stuck check, Passed on a human one); the rest in its ⋯ menu. A row opens
   // to its detail, evidence per round, triage and linked tasks.
   import type { FlowCheckKind, FlowCheckPriority, FlowRunSnapshot, ThreadFlowCheck, UpdateFlowCheckReq } from '../../../lib/api/types';
-  import { authedBlobUrl } from '../../../lib/api/client';
+  import { authedBlobUrl, authedText } from '../../../lib/api/client';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import Lightbox from '../../../lib/components/Lightbox.svelte';
   import Modal from '../../../lib/components/Modal.svelte';
+  import Skeleton from '../../../lib/components/Skeleton.svelte';
+  import HtmlFrame from '../../../lib/components/preview/HtmlFrame.svelte';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { plural } from '../../../lib/plural';
   import { toastError } from '../../../lib/toastError';
   import FlowBadge from './FlowBadge.svelte';
   import FlowThreadLink from './FlowThreadLink.svelte';
-  import { checkCounts, checkGroups, checkMeta, evidencePath, needsYou, priorityMeta } from './flowModel';
+  import { checkCounts, checkGroups, checkMeta, evidencePath, evidenceView, needsYou, priorityMeta } from './flowModel';
   import { threadFlows } from './threadFlowsStore.svelte';
 
   let { snap }: { snap: FlowRunSnapshot } = $props();
@@ -38,6 +40,8 @@
   /** The human check whose "Fails" note is being written, and the note. */
   let noting = $state<{ id: string; text: string } | null>(null);
   let lightbox = $state<{ src: string; alt: string } | null>(null);
+  /** An HTML evidence snapshot opened large. */
+  let page = $state<{ path: string; name: string; text: string } | null>(null);
 
   function toggle(id: string): void {
     const next = new Set(expanded);
@@ -91,7 +95,6 @@
     return checkMeta(c.status).label;
   }
 
-  const isImage = (name: string): boolean => /\.(png|jpe?g|gif|webp)$/i.test(name);
   /** An evidence image's `src`, fetched with the session's auth; revoked when the thumbnail goes. */
   function blobSrc(img: HTMLImageElement, path: string): { destroy(): void } {
     let url: string | null = null;
@@ -256,10 +259,22 @@
                   <div class="fcl-files">
                     {#each ev.files as f (f)}
                       {@const path = evidencePath(c, ev.round, f)}
-                      {#if isImage(f)}
+                      {@const view = evidenceView(f)}
+                      {#if view === 'image'}
                         <button type="button" class="fcl-thumb" title="Open {f}" onclick={(e) => { const img = e.currentTarget.querySelector('img'); if (img?.src) lightbox = { src: img.src, alt: f }; }}>
                           <img alt={f} use:blobSrc={path} />
                         </button>
+                      {:else if view === 'html'}
+                        {#await authedText(path)}
+                          <div class="fcl-page"><Skeleton rows={1} height={240} label={f} /></div>
+                        {:then text}
+                          <div class="fcl-page" data-testid="flow-evidence-html">
+                            <div class="fcl-page-frame"><HtmlFrame {path} content={text} name={f} controls={false} /></div>
+                            <button type="button" class="btn small ghost" onclick={() => (page = { path, name: f, text })}><Icon name="maximize" size={12} />Open large</button>
+                          </div>
+                        {:catch}
+                          <p class="fcl-dim">Couldn’t load {f}.</p>
+                        {/await}
                       {:else}
                         <button type="button" class="btn small ghost" onclick={() => void openFile(path)}><Icon name="file" size={12} />{f}</button>
                       {/if}
@@ -276,6 +291,11 @@
 {/snippet}
 
 {#if lightbox}<Lightbox src={lightbox.src} alt={lightbox.alt} onclose={() => (lightbox = null)} />{/if}
+{#if page}
+  <Modal title={page.name} width={1100} onclose={() => (page = null)}>
+    <div class="fcl-page-large"><HtmlFrame path={page.path} content={page.text} name={page.name} controls={false} /></div>
+  </Modal>
+{/if}
 
 {#if form}
   {@const f = form}
@@ -550,6 +570,23 @@
     block-size: 80px;
     object-fit: cover;
     border-radius: var(--radius-s);
+  }
+  .fcl-page {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    inline-size: min(100%, 480px);
+  }
+  .fcl-page-frame {
+    inline-size: 100%;
+    block-size: 240px;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+  }
+  .fcl-page-large {
+    block-size: min(70vh, 800px);
   }
   .fcl-form {
     display: flex;

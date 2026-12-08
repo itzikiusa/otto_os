@@ -110,8 +110,9 @@ The next verification round picks up your changes.
 
 Open a row to see its evidence, newest round first: the command, its exit
 code and the end of its output; the measured value against the baseline and
-target; screenshots as thumbnails that open large; and a link to the
-verifier's thread. The last three rounds are kept on the check. Files are kept
+target; screenshots as thumbnails that open large; HTML snapshots of the page being
+judged, shown in a sandboxed frame with scripts off, that also open large;
+and a link to the verifier's thread. The last three rounds are kept on the check. Files are kept
 with the run and removed when the run is deleted.
 
 ### When a check keeps failing

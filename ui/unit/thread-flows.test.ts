@@ -554,6 +554,16 @@ test('evidencePath encodes every part', () => {
   assert.equal(model.evidencePath({ run_id: 'r 1', id: 'c/1' }, 2, 'shot a.png'), '/thread-flows/r%201/checks/c%2F1/evidence/2/shot%20a.png');
 });
 
+test('evidenceView: images are thumbnails, HTML pages render sandboxed, the rest open as files', () => {
+  assert.equal(model.evidenceView('shot.PNG'), 'image');
+  assert.equal(model.evidenceView('a.jpeg'), 'image');
+  assert.equal(model.evidenceView('page.html'), 'html');
+  assert.equal(model.evidenceView('page.HTM'), 'html');
+  assert.equal(model.evidenceView('page.html.txt'), 'file');
+  assert.equal(model.evidenceView('body.json'), 'file');
+  assert.equal(model.evidenceView('html'), 'file');
+});
+
 test('comparisonTrend: improved / unchanged / regressed', () => {
   const t = (c: Record<string, unknown>) => model.comparisonTrend({ metric: 'm', baseline: 10, after: 8, delta: '-20%', improved: true, ...c });
   assert.equal(t({}), 'improved');

@@ -571,6 +571,9 @@ async fn update_check(
     ))
 }
 
+/// The policy every evidence file is served with.
+const EVIDENCE_CSP: &str = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:";
+
 async fn evidence_file(
     State(ctx): State<Arc<dyn FlowsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
@@ -596,6 +599,9 @@ async fn evidence_file(
             (axum::http::header::CONTENT_TYPE, kind),
             (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (axum::http::header::CACHE_CONTROL, "private, max-age=3600"),
+            // A file opened directly (an agent's HTML snapshot) never runs
+            // script or reaches the daemon's origin.
+            (axum::http::header::CONTENT_SECURITY_POLICY, EVIDENCE_CSP),
         ],
         bytes,
     )

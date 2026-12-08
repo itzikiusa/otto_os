@@ -21,6 +21,7 @@ use crate::types::*;
 /// Where a verifier writes evidence files, inside its folder.
 pub(crate) const EVIDENCE_DIR: &str = ".otto-flow-evidence";
 const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_HTML_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_FILES: usize = 10;
 const BATCH: usize = 12;
 const IMAGES: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
@@ -381,7 +382,7 @@ impl Stage<'_> {
 
     /// Copy the named evidence files of one check into the evidence store:
     /// regular files directly in the check's evidence folder, written in this
-    /// round, of an accepted type, at most 5 MB each and ten per round.
+    /// round, of an accepted type, at most 5 MB each (HTML 2 MB) and ten per round.
     async fn copy_evidence(
         &self,
         folder: &Path,
@@ -420,7 +421,12 @@ impl Stage<'_> {
             let fresh = meta
                 .modified()
                 .is_ok_and(|at| DateTime::<Utc>::from(at) >= since);
-            if !meta.is_file() || meta.len() > MAX_FILE_BYTES || !fresh {
+            let max = if is_html(name) {
+                MAX_HTML_BYTES
+            } else {
+                MAX_FILE_BYTES
+            };
+            if !meta.is_file() || meta.len() > max || !fresh {
                 continue;
             }
             if tokio::fs::create_dir_all(&target).await.is_ok()
@@ -737,7 +743,7 @@ fn verifier_prompt(batch: &[ThreadFlowCheck]) -> String {
          - command: run its command exactly as given; the exit code is the verdict.\n\
          - api: run its command exactly as given; its exit code asserts the stated fields.\n\
          - metric: run its measuring command; it must print a final line `OTTO_METRIC <name>=<number>`. The measured value is read from the output, never from your reply.\n\
-         - ui: capture what `how` describes with what the repository can run, save the images under `{EVIDENCE_DIR}/<check id>/` in your working directory, and list their file names in files.\n\
+         - ui: capture what `how` describes with the repository's own tooling when it has any, and save the images under `{EVIDENCE_DIR}/<check id>/` in your working directory. Whenever the thing judged is a web page, also save there a self-contained HTML snapshot of the page in the state being judged (inline CSS, images as data URIs, no external requests, no script needed to render; at most 2 MB). List every file name in files.\n\
          - inspect: read the code and confirm or refute the statement; cite path:line in evidence.\n\
          Return checks: [{{id, passed, command, evidence, files}}] with exactly one entry per check id; command is the command you ran for it.\n\
          Checks: {}",
@@ -747,7 +753,7 @@ fn verifier_prompt(batch: &[ThreadFlowCheck]) -> String {
 
 /// The pass rules per kind. Commands pass only on a command the daemon saw
 /// this thread run (its exit code is the verdict); a metric reads its value
-/// from that command's output; a ui check needs a copied image; an inspect
+/// from that command's output; a ui check needs a copied image or HTML file; an inspect
 /// check a file:line citation from a thread that did not build the change.
 fn judge(
     check: &ThreadFlowCheck,
@@ -851,11 +857,12 @@ fn judge(
         }
         CheckKind::Ui => {
             let images = files.iter().filter(|f| is_image(f)).count();
-            let passed = reply.passed && images > 0;
-            let summary = if images == 0 {
-                "No captured image was accepted as evidence.".into()
+            let pages = files.iter().filter(|f| is_html(f)).count();
+            let passed = reply.passed && images + pages > 0;
+            let summary = if images + pages == 0 {
+                "No captured image or HTML snapshot was accepted as evidence.".into()
             } else if passed {
-                format!("{images} image(s) captured. {note}")
+                format!("{images} image(s) and {pages} HTML snapshot(s) captured. {note}")
             } else {
                 format!("The verifier found it not shown. {note}")
             };
@@ -913,6 +920,10 @@ fn is_image(name: &str) -> bool {
     IMAGES.contains(&extension(name).as_str())
 }
 
+fn is_html(name: &str) -> bool {
+    matches!(extension(name).as_str(), "html" | "htm")
+}
+
 /// The content type an evidence file is stored and served with.
 pub(crate) fn evidence_type(name: &str) -> Option<&'static str> {
     Some(match extension(name).as_str() {
@@ -920,6 +931,7 @@ pub(crate) fn evidence_type(name: &str) -> Option<&'static str> {
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
+        "html" | "htm" => "text/html; charset=utf-8",
         "json" => "application/json",
         ext if TEXTS.contains(&ext) => "text/plain; charset=utf-8",
         _ => return None,

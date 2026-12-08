@@ -5994,6 +5994,88 @@ async fn a_ui_check_passes_only_on_a_copied_image() {
     ));
 }
 
+/// An HTML snapshot alone passes a ui check, within 2 MB and only from the
+/// check's own folder, and is served with a sandbox policy.
+#[tokio::test]
+async fn a_ui_check_passes_on_an_html_snapshot_alone() {
+    use axum::body::{Body, to_bytes};
+    use tower::ServiceExt;
+    let checklist = json!([
+        {"title":"Settings shows the toggle","kind":"ui"},
+        {"title":"Banner shows the warning","kind":"ui"},
+        {"title":"Footer shows the link","kind":"ui"},
+    ]);
+    let executor = checklist_executor(
+        plan(checklist, true, json!({})),
+        Arc::new(|turn, n, ids, _| {
+            let dir = |id: &str| {
+                let dir = turn.cwd.join(".otto-flow-evidence").join(id);
+                std::fs::create_dir_all(&dir).unwrap();
+                dir
+            };
+            std::fs::write(dir(&ids[0]).join("page.html"), "<p>toggle</p>").unwrap();
+            std::fs::write(
+                dir(&ids[1]).join("big.html"),
+                vec![b'a'; 2 * 1024 * 1024 + 1],
+            )
+            .unwrap();
+            dir(&ids[2]);
+            std::fs::write(turn.cwd.join("outside.html"), "<p>x</p>").unwrap();
+            let rows = vec![
+                json!({"id":ids[0],"passed":true,"files":["page.html"]}),
+                json!({"id":ids[1],"passed":true,"files":["big.html"]}),
+                json!({"id":ids[2],"passed":true,"files":["../../outside.html"]}),
+            ];
+            verifier_output(turn, n, rows, Vec::new())
+        }),
+    );
+    let (svc, id, _fs) = start_checklist_run(executor, json!({"verify_fix_rounds":1})).await;
+    let waiting = until(&svc, &id, RunStatus::WaitingInput).await;
+    let [good, big, outside] = [0, 1, 2].map(|i| waiting.checks[i].clone());
+    assert_eq!(good.status, CheckStatus::Passed);
+    assert_eq!(good.evidence[0].files, ["page.html"]);
+    for refused in [&big, &outside] {
+        assert_eq!(refused.status, CheckStatus::NeedsDecision);
+        assert!(refused.evidence[0].files.is_empty());
+    }
+    let ctx = Arc::new(PrCtx(
+        svc,
+        Arc::new(AnyRole),
+        Mutex::default(),
+        std::sync::atomic::AtomicBool::new(false),
+    ));
+    let user = otto_core::domain::User {
+        id: "u".into(),
+        username: "u".into(),
+        display_name: "U".into(),
+        is_root: false,
+        disabled: false,
+        created_at: Utc::now(),
+    };
+    let res = crate::api_router(ctx)
+        .layer(axum::Extension(otto_core::auth::AuthUser(user)))
+        .oneshot(
+            axum::http::Request::get(format!(
+                "/thread-flows/{id}/checks/{}/evidence/1/page.html",
+                good.id
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), axum::http::StatusCode::OK);
+    let header = |name| res.headers()[name].to_str().unwrap().to_string();
+    assert_eq!(header("content-type"), "text/html; charset=utf-8");
+    assert_eq!(
+        header("content-security-policy"),
+        "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:"
+    );
+    assert_eq!(header("x-content-type-options"), "nosniff");
+    let body = to_bytes(res.into_body(), 1024).await.unwrap();
+    assert_eq!(&body[..], b"<p>toggle</p>");
+}
+
 /// A check the regression pass reopens gets fresh fix rounds: it failed
 /// only after its own rounds were spent, and is fixed instead of stuck.
 #[tokio::test]

@@ -550,6 +550,12 @@ export function evidencePath(c: Pick<ThreadFlowCheck, 'run_id' | 'id'>, round: n
   return `/thread-flows/${e(c.run_id)}/checks/${e(c.id)}/evidence/${round}/${e(name)}`;
 }
 
+/** How the checklist shows an evidence file: a thumbnail, a sandboxed page, or a file to open. */
+export function evidenceView(name: string): 'image' | 'html' | 'file' {
+  if (/\.(png|jpe?g|gif|webp)$/i.test(name)) return 'image';
+  return /\.html?$/i.test(name) ? 'html' : 'file';
+}
+
 /** The stages a run shows: the ones it runs, and the ones its plan dropped
  *  (skipped, the reason in `output_summary`) for an "N not needed" disclosure. */
 export function stagesShown(steps: readonly ThreadFlowStep[]): { shown: ThreadFlowStep[]; dropped: ThreadFlowStep[] } {
