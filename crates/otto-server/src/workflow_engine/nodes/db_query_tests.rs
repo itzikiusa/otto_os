@@ -1,0 +1,344 @@
+//! The DB steps against a wiremock ClickHouse (HTTP transport): read-only
+//! on every connection, masking, binds, timeout and database, cancellation,
+//! Write SQL guards and the db_query migration (decision 1).
+use super::super::script::tests::NodeFixture;
+use super::*;
+use otto_core::domain::{ConnectionKind, Environment};
+use otto_core::workflows::{RunScope, RunStatus};
+use wiremock::matchers::{body_string_contains, method, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const ROW: &str = r#"{"meta":[{"name":"email","type":"String"}],"data":[["a.b@example.com"]]}"#;
+
+/// A ClickHouse mock that answers the settings probe; tests mount the rest.
+async fn clickhouse() -> MockServer {
+    let ch = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("system.settings"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("0\n"))
+        .mount(&ch)
+        .await;
+    ch
+}
+
+async fn connection(f: &NodeFixture, ch: &MockServer, env: Environment, read_only: bool) -> Id {
+    otto_state::ConnectionsRepo::new(f.ctx.pool.clone())
+        .create(otto_state::NewConnection {
+            workspace_id: Some(f.ws.id.clone()),
+            name: "CH".into(),
+            kind: ConnectionKind::Clickhouse,
+            params: json!({"host":"127.0.0.1","port":ch.address().port(),"user":"default","database":"default","protocol":"http"}),
+            secret_ref: None,
+            first_command: None,
+            section_id: None,
+            environment: env,
+            read_only,
+            created_by: f.user.id.clone(),
+        })
+        .await
+        .unwrap()
+        .id
+}
+
+fn step(kind: &str, params: Value) -> Value {
+    json!({"id": "db", "kind": kind, "name": "DB", "params": params})
+}
+
+#[test]
+fn request_defaults_read_only_masked_and_bounded() {
+    let q = request(
+        Engine::Clickhouse,
+        "db_query",
+        &json!({"statement": "SELECT 1"}),
+        &json!({}),
+    )
+    .unwrap();
+    assert!(
+        q.read_only,
+        "db_query is read-only on every connection (C-505)"
+    );
+    assert_eq!(q.mask, Some(true), "rows are masked by default (C-504)");
+    assert_eq!(
+        q.timeout_ms,
+        Some(60_000),
+        "a statement deadline by default (C-507)"
+    );
+    assert_eq!(q.node, None);
+    assert!(!q.confirm_write);
+    let q = request(
+        Engine::Clickhouse,
+        "db_execute",
+        &json!({"statement": "SELECT 1", "database": "shop", "timeout_ms": 9_999_999, "mask": false}),
+        &json!({}),
+    )
+    .unwrap();
+    assert!(!q.read_only);
+    assert_eq!(q.mask, Some(false));
+    assert_eq!(q.node.as_deref(), Some("shop"));
+    assert_eq!(q.timeout_ms, Some(MAX_TIMEOUT_MS));
+}
+
+/// C-506: a value with quotes and a backslash arrives as one escaped literal
+/// on every engine, never as SQL text.
+#[test]
+fn binds_render_a_quoted_value_per_engine() {
+    let root = json!({"input": {"who": "O'Brien \"x\" \\"}});
+    let binds = json!({"who": {"expr": "input.who"}, "id": 7});
+    for (engine, stmt, want) in [
+        (
+            Engine::Mysql,
+            "SELECT * FROM t WHERE n = :who AND id = :id",
+            r#"SELECT * FROM t WHERE n = 'O''Brien "x" \\' AND id = 7"#,
+        ),
+        (
+            Engine::Clickhouse,
+            "SELECT * FROM t WHERE n = {who} AND id = :id",
+            r#"SELECT * FROM t WHERE n = 'O''Brien "x" \\' AND id = 7"#,
+        ),
+        (
+            Engine::Postgres,
+            "SELECT * FROM t WHERE n = :who AND id = :id",
+            r#"SELECT * FROM t WHERE n = 'O''Brien "x" \' AND id = 7"#,
+        ),
+        (
+            Engine::Mongodb,
+            "db.t.find({n: :who, id: :id})",
+            r#"db.t.find({n: "O'Brien \"x\" \\", id: 7})"#,
+        ),
+        (
+            Engine::Redis,
+            "HGET :who :id",
+            r#"HGET "O'Brien \"x\" \\" 7"#,
+        ),
+    ] {
+        assert_eq!(
+            bind(engine, stmt, Some(&binds), &root).unwrap(),
+            want,
+            "{engine:?}"
+        );
+    }
+    assert_eq!(
+        bind(Engine::Postgres, "SELECT ':who', x::int", None, &root).unwrap(),
+        "SELECT ':who', x::int",
+        "no binds: the statement is sent as written"
+    );
+    let err = bind(Engine::Mysql, "SELECT :missing", Some(&binds), &root).unwrap_err();
+    assert!(err.to_string().contains("no value for :missing"), "{err}");
+    let err = bind(
+        Engine::Mysql,
+        "SELECT :id",
+        Some(&json!({"id": [1]})),
+        &root,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("cannot be bound"), "{err}");
+}
+
+/// C-505: an UPDATE on a dev, non-read-only connection is refused before the
+/// driver runs, and the error names the Write SQL step.
+#[tokio::test]
+async fn db_query_refuses_a_write_on_a_dev_connection() {
+    let f = NodeFixture::new().await;
+    let ch = clickhouse().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("UPDATE"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&ch)
+        .await;
+    let conn = connection(&f, &ch, Environment::Dev, false).await;
+    let err = f
+        .run(
+            step(
+                "db_query",
+                json!({"connection_id": conn, "statement": "ALTER TABLE t UPDATE a = 1 WHERE 1"}),
+            ),
+            json!({}),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Write SQL"), "{err}");
+}
+
+/// C-504 + C-506 + C-507 end to end: the bound statement reaches the server in
+/// read-only mode with its deadline, and the rows handed on are masked.
+#[tokio::test]
+async fn db_query_sends_binds_read_only_and_masks_rows() {
+    let f = NodeFixture::new().await;
+    let ch = clickhouse().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("WHERE n = 'O''Brien'"))
+        .and(query_param("readonly", "2"))
+        .and(query_param("max_execution_time", "60"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(ROW))
+        .expect(2)
+        .mount(&ch)
+        .await;
+    let conn = connection(&f, &ch, Environment::Dev, false).await;
+    let mut params = json!({"connection_id": conn, "statement": "SELECT email FROM t WHERE n = :n", "binds": {"n": {"expr": "input.name"}}});
+    let input = json!({"name": "O'Brien"});
+    let (masked, _) = f
+        .run(step("db_query", params.clone()), input.clone())
+        .await
+        .unwrap();
+    assert!(
+        !masked.to_string().contains("a.b@example.com"),
+        "masked by default: {masked}"
+    );
+    assert_eq!(masked["rows_returned"], 1);
+    params["mask"] = json!(false);
+    let (raw, _) = f.run(step("db_query", params), input).await.unwrap();
+    assert_eq!(
+        raw["rows"],
+        json!([["a.b@example.com"]]),
+        "mask: false keeps raw values"
+    );
+}
+
+/// C-507: a run that stops mid-statement (cancel, deadline) kills the query
+/// on the server instead of leaving it running.
+#[tokio::test]
+async fn a_dropped_step_kills_its_statement() {
+    let f = NodeFixture::new().await;
+    let ch = clickhouse().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("SELECT sleep"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(20))
+                .set_body_string(ROW),
+        )
+        .mount(&ch)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("KILL QUERY"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&ch)
+        .await;
+    let conn = connection(&f, &ch, Environment::Dev, false).await;
+    let seen = |what: &'static str| {
+        let ch = &ch;
+        async move {
+            for _ in 0..100 {
+                let got = ch.received_requests().await.unwrap_or_default();
+                if got
+                    .iter()
+                    .any(|r| String::from_utf8_lossy(&r.body).contains(what))
+                {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            false
+        }
+    };
+    let run = f.run(
+        step(
+            "db_query",
+            json!({"connection_id": conn, "statement": "SELECT sleep(3)"}),
+        ),
+        json!({}),
+    );
+    tokio::select! {
+        _ = run => panic!("the statement returned before the run stopped"),
+        started = seen("SELECT sleep") => assert!(started, "the statement never reached the server"),
+    }
+    assert!(seen("KILL QUERY").await, "no KILL QUERY reached the server");
+}
+
+/// C-509 at run: read-only and production connections refuse a Write SQL step.
+#[tokio::test]
+async fn write_sql_is_refused_on_read_only_and_production_connections() {
+    let f = NodeFixture::new().await;
+    let ch = clickhouse().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("INSERT"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&ch)
+        .await;
+    let write = |conn: &Id| {
+        step(
+            "db_execute",
+            json!({"connection_id": conn, "statement": "INSERT INTO t VALUES (1)", "allow_write": {"by": "root", "at": "2026-12-08"}}),
+        )
+    };
+    let ro = connection(&f, &ch, Environment::Dev, true).await;
+    let err = f.run(write(&ro), json!({})).await.unwrap_err();
+    assert!(err.to_string().contains("read-only connection"), "{err}");
+    let prod = connection(&f, &ch, Environment::Prod, false).await;
+    let err = f.run(write(&prod), json!({})).await.unwrap_err();
+    assert!(err.to_string().contains("Production"), "{err}");
+}
+
+/// Decision 1: a workflow stored before the change, whose db_query writes,
+/// loads as an allowed Write SQL step and still runs its write; a read stays
+/// a read. A step saved after the change gets no allow_write.
+#[tokio::test]
+async fn a_stored_db_query_write_migrates_and_still_runs() {
+    let f = NodeFixture::new().await;
+    let ch = clickhouse().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("INSERT INTO t VALUES (1)"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&ch)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("SELECT 42"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(ROW))
+        .expect(1)
+        .mount(&ch)
+        .await;
+    let conn = connection(&f, &ch, Environment::Dev, false).await;
+    let edge = |id: &str, from: &str, to: &str| json!({"id": id, "source": from, "target": to});
+    let stored: WorkflowGraph = serde_json::from_value(json!({"nodes": [
+        {"id": "start", "kind": "manual_trigger", "name": "Start"},
+        {"id": "write", "kind": "db_query", "name": "Write", "params": {"connection_id": conn, "statement": "INSERT INTO t VALUES (1)"}},
+        {"id": "read", "kind": "db_query", "name": "Read", "params": {"connection_id": conn, "statement": "SELECT 42"}}
+    ], "edges": [edge("e1", "start", "write"), edge("e2", "write", "read")]}))
+    .unwrap();
+    let repo = WorkflowsRepo::new(f.ctx.pool.clone());
+    let wf = repo
+        .create(&f.ws.id, "Legacy", "", "", &stored, &f.user.id)
+        .await
+        .unwrap();
+
+    let mut loaded = repo.get(&wf.id).await.unwrap().graph;
+    legacy_writes(&f.ctx, &mut loaded, Some("2026-12-01")).await;
+    assert_eq!(loaded.nodes[1].kind, "db_execute");
+    assert_eq!(
+        loaded.nodes[1].params["allow_write"],
+        json!({"by": MIGRATED, "at": "2026-12-01"})
+    );
+    assert_eq!(loaded.nodes[2].kind, "db_query", "a read stays a read");
+    otto_workflows::validation::ensure_valid(&loaded).expect("the migrated graph runs");
+
+    let mut saved = stored.clone();
+    legacy_writes(&f.ctx, &mut saved, None).await;
+    assert_eq!(saved.nodes[1].kind, "db_execute");
+    assert!(saved.nodes[1].params.get("allow_write").is_none());
+    assert!(
+        otto_workflows::validation::ensure_valid(&saved).is_err(),
+        "a new write needs approval or allow_write"
+    );
+
+    let run = repo
+        .create_run(&wf.id, &f.ws.id, &json!({}), Some(&f.user.id))
+        .await
+        .unwrap();
+    let wf = repo.get(&wf.id).await.unwrap();
+    run_workflow(
+        f.ctx.clone(),
+        f.ws.clone(),
+        wf,
+        run.id.clone(),
+        json!({}),
+        RunScope::default(),
+        None,
+    )
+    .await;
+    let run = repo.get_run(&run.id).await.unwrap();
+    assert_eq!(run.status, RunStatus::Success, "{:?}", run.error);
+}

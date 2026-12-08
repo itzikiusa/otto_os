@@ -39,6 +39,8 @@ pub(crate) const RESTART: &[(&str, Restart)] = &[
     ("game_engine", Restart::Resume),
     ("verifier", Restart::Resume),
     ("db_query", Restart::Resume),
+    // A write may have landed before the restart.
+    ("db_execute", Restart::FailOutcomeUnknown),
     ("broker_peek", Restart::Resume),
     ("channel_notify", Restart::FailOutcomeUnknown),
     ("budget_gate", Restart::Resume),

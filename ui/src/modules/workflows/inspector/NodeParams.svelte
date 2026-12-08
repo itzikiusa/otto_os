@@ -64,7 +64,7 @@
     <HttpRequest {node} {set} {onzoom} />
   {:else if UTILITY_KINDS.includes(node.kind)}
     <Utility {node} {set} {onzoom} />
-  {:else if node.kind === 'db_query'}
+  {:else if node.kind === 'db_query' || node.kind === 'db_execute'}
     <DbQuery {node} {set} {wsId} {pickers} />
   {:else if node.kind === 'broker_peek'}
     <BrokerPeek {node} {set} {wsId} {pickers} />

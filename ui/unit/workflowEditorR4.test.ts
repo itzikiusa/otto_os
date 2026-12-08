@@ -67,6 +67,8 @@ test('version compare shows a restart-policy change', () => {
 
 test('channel_notify without a channel says it posts to every enabled channel', () => {
   assert.match(nodeSideEffect(node('n', 'channel_notify', { message: 'hi' }))!.summary, /every enabled channel/);
+  const write = nodeSideEffect(node('w', 'db_execute', { connection_id: 'c' }), [{ id: 'c', name: 'Shop', environment: 'dev' } as never])!;
+  assert.deepEqual([write.badge, write.danger, write.summary], ['Writes DB', true, 'Writes to database “Shop”'], 'a Write SQL step is always an outward write');
 });
 
 test('the Workflows list keeps the Last run order inside each fold', () => {

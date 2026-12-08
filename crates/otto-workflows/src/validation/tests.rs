@@ -356,3 +356,63 @@ fn engine_settings_out_of_range_are_refused() {
         assert!(engine_setting(k, &v).is_err(), "{k}={v}");
     }
 }
+
+/// C-509 / C-506: a Write SQL step needs a Human Approval on every path or
+/// allow_write; statement text is never templated; binds are checked.
+#[test]
+fn write_sql_needs_approval_on_every_path_or_allow_write() {
+    let db = |kind: &str, extra: Value| {
+        let mut p = json!({"connection_id": "c", "statement": "DELETE FROM t"});
+        p.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        json!({"id": "w", "kind": kind, "name": "W", "params": p})
+    };
+    let start = json!({"id": "s", "kind": "manual_trigger"});
+    let ok = json!({"id": "a", "kind": "human_approval"});
+    let run_issue =
+        |g: &WorkflowGraph| classes(g).contains(&("allow_write".to_string(), IssueClass::Run));
+    let bare = graph(
+        json!({"nodes": [start, db("db_execute", json!({}))], "edges": [edge("e", "s", "w")]}),
+    );
+    assert!(run_issue(&bare), "no approval, no allow_write");
+    let gated = graph(
+        json!({"nodes": [start, ok, db("db_execute", json!({}))], "edges": [edge("e1", "s", "a"), edge("e2", "a", "w")]}),
+    );
+    assert!(validate(&gated).is_empty(), "{:?}", validate(&gated));
+    let side = graph(
+        json!({"nodes": [start, ok, db("db_execute", json!({}))], "edges": [edge("e1", "s", "a"), edge("e2", "a", "w"), edge("e3", "s", "w")]}),
+    );
+    assert!(run_issue(&side), "one path skips the approval");
+    let allowed = graph(
+        json!({"nodes": [db("db_execute", json!({"allow_write": {"by": "root", "at": "2026-12-08"}}))], "edges": []}),
+    );
+    assert!(validate(&allowed).is_empty());
+    let in_loop = graph(
+        json!({"nodes": [start, {"id": "l", "kind": "loop", "params": {"steps": [{"kind": "db_execute", "params": {"connection_id": "c", "statement": "DELETE FROM t"}}]}}], "edges": [edge("e", "s", "l")]}),
+    );
+    assert!(run_issue(&in_loop), "a loop's inner write counts");
+    let bad =
+        graph(json!({"nodes": [db("db_execute", json!({"allow_write": true}))], "edges": []}));
+    assert!(classes(&bad).contains(&("allow_write".to_string(), IssueClass::Save)));
+    let templated = graph(
+        json!({"nodes": [db("db_query", json!({"statement": "SELECT {{input.id}}"}))], "edges": []}),
+    );
+    assert!(classes(&templated).contains(&("statement".to_string(), IssueClass::Run)));
+    for binds in [
+        json!([1]),
+        json!({"id": [1]}),
+        json!({"id": {"expr": "input.x =="}}),
+        json!({"id": {"x": 1}}),
+    ] {
+        let g = graph(json!({"nodes": [db("db_query", json!({"binds": binds}))], "edges": []}));
+        assert!(
+            classes(&g).contains(&("binds".to_string(), IssueClass::Save)),
+            "{binds}"
+        );
+    }
+    let fine = graph(
+        json!({"nodes": [db("db_query", json!({"binds": {"id": 5, "n": {"expr": "input.name"}}}))], "edges": []}),
+    );
+    assert!(validate(&fine).is_empty(), "{:?}", validate(&fine));
+}

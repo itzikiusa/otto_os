@@ -1617,6 +1617,9 @@ async fn run_workflow_with_budget(
     prior_nodes: Option<Vec<NodeRunState>>,
     active_budget: Duration,
 ) {
+    let mut workflow = workflow;
+    let at = workflow.updated_at.to_rfc3339();
+    migrate_db_writes(&ctx, &mut workflow.graph, Some(&at)).await;
     let repo = WorkflowsRepo::new(ctx.pool.clone());
     let Some(run::admission::Admitted {
         order,
@@ -2958,6 +2961,7 @@ mod budget;
 mod api_request;
 
 mod nodes;
+pub(crate) use nodes::db_query::legacy_writes as migrate_db_writes;
 
 mod run;
 mod step_pty;

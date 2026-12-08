@@ -27,6 +27,7 @@ const ICONS: Record<string, IconName> = {
   http_request: 'globe',
   api_run: 'globe',
   db_query: 'db',
+  db_execute: 'db',
   broker_peek: 'server',
   channel_notify: 'bell',
   log: 'file',
@@ -138,6 +139,11 @@ export function nodeSummary(node: WorkflowNode, ctx: SummaryContext = {}): strin
     }
     case 'db_query':
       return str(p.statement) ? cut(str(p.statement).replace(/\s+/g, ' '), 40) : 'No query yet';
+    case 'db_execute': {
+      const by = str((p.allow_write as Params | undefined)?.by);
+      const mark = by === 'migrated from db_query' ? ' · migrated from DB Query' : by ? ' · writes allowed' : '';
+      return (str(p.statement) ? cut(str(p.statement).replace(/\s+/g, ' '), 40) : 'No statement yet') + mark;
+    }
     case 'broker_peek':
       return str(p.topic) || 'No topic yet';
     case 'channel_notify': {

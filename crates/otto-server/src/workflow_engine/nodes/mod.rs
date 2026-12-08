@@ -112,14 +112,10 @@ pub(in crate::workflow_engine) async fn dispatch(
 
         "check" => otto_core::heap(move || check::execute(call)).await,
 
-        // --- DB Query -------------------------------------------------------
-        // Runs a read-only SQL/NoSQL statement against a saved DB-Explorer
-        // connection. `params.connection_id` is the otto-dbviewer Connection id;
-        // `params.statement` is the query text; `params.max_rows` (optional,
-        // default 100) caps the result set.  Mutating statements (INSERT/UPDATE/
-        // DELETE/DROP/…) are blocked by the engine's existing write-gate unless
-        // `params.confirm_write = true` is explicitly set (not the default).
-        "db_query" => otto_core::heap(move || db_query::execute(call)).await,
+        // --- DB Query / Write SQL -------------------------------------------
+        // A statement against a saved DB-Explorer connection: `db_query` runs
+        // read-only on every connection, `db_execute` writes (see db_query.rs).
+        "db_query" | "db_execute" => otto_core::heap(move || db_query::execute(call)).await,
 
         // --- Broker Peek ----------------------------------------------------
         // Consumes up to `params.limit` recent messages from a Kafka topic on
