@@ -428,11 +428,44 @@ fn expr_to_json(expr: &Expr) -> Result<J> {
             }
             _ => Err(types::invalid("unary minus on non-number")),
         },
-        Expr::Identifier(id) => Ok(J::String(id.value.clone())),
+        // `"active"` parses as a quoted identifier in the generic dialect: a string.
+        Expr::Identifier(id) if id.quote_style.is_some() => Ok(J::String(id.value.clone())),
+        Expr::Identifier(id) => Err(types::invalid(format!(
+            "`{}` is a field: comparing two fields is not supported in SQL mode — use an aggregate with $expr",
+            id.value
+        ))),
+        Expr::Function(f) => typed_literal(f),
         _ => Err(types::invalid(format!(
             "unsupported value expression: {expr:?}"
         ))),
     }
+}
+
+/// `ObjectId('…')`, `ISODate('…')`, `UUID('…')`, `NumberLong(…)` or
+/// `NumberDecimal(…)` in value position: the shell parser's own constructor
+/// builds the Extended JSON sentinel the runner decodes.
+fn typed_literal(f: &sqlparser::ast::Function) -> Result<J> {
+    let name = f.name.to_string();
+    let arg = match &f.args {
+        FunctionArguments::List(list)
+            if list.args.len() == 1
+                && matches!(
+                    name.as_str(),
+                    "ObjectId" | "ISODate" | "UUID" | "NumberLong" | "NumberDecimal"
+                ) =>
+        {
+            match &list.args[0] {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => expr_to_json(e)?,
+                _ => return Err(types::invalid(format!("{name}() expects one value"))),
+            }
+        }
+        _ => {
+            return Err(types::invalid(format!(
+                "unsupported value expression: {name}(…)"
+            )))
+        }
+    };
+    super::mongo_parse::parse_value(&format!("{name}({arg})"))
 }
 
 fn value_to_json(v: &SqlValue) -> Result<J> {
@@ -754,6 +787,31 @@ mod tests {
             t("SELECT * FROM players WHERE country IN ('US','CA') AND name LIKE 'jo%'"),
             r#"db.players.find({"country":{"$in":["US","CA"]},"name":{"$regex":"^jo.*$","$options":"i"}})"#
         );
+    }
+
+    #[test]
+    fn a_bare_identifier_value_is_a_field_not_a_string() {
+        assert_eq!(
+            t(r#"SELECT * FROM c WHERE a = "x""#),
+            r#"db.c.find({"a":"x"})"#
+        );
+        let e = translate("SELECT * FROM c WHERE price > cost")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("$expr"), "{e}");
+    }
+
+    #[test]
+    fn typed_values_compare_as_objectid_and_date() {
+        assert_eq!(
+            t("SELECT * FROM c WHERE _id = ObjectId('507f1f77bcf86cd799439011')"),
+            r#"db.c.find({"_id":{"$oid":"507f1f77bcf86cd799439011"}})"#
+        );
+        assert_eq!(
+            t("SELECT * FROM c WHERE created_at > ISODate('2024-01-01 10:00:00')"),
+            r#"db.c.find({"created_at":{"$gt":{"$date":"2024-01-01T10:00:00Z"}}})"#
+        );
+        assert!(translate("SELECT * FROM c WHERE a = LOWER('x')").is_err());
     }
 
     #[test]
