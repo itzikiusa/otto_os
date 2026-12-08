@@ -4,6 +4,7 @@ import {
   analyzeStatement,
   countStatements,
   extractVars,
+  isSingleRead,
   looksLikeMongoshScript,
   stmtPreview,
   statementAtCursor, runMarkRange,
@@ -182,4 +183,13 @@ test('Mongo shell marker text in native literals and trailing comments stays nat
     "db.c.find({note:'db.getSiblingDB('})",
     "db.c.find({}) // process.env db.getSiblingDB(",
   ]) assert.equal(looksLikeMongoshScript(query), false, query);
+});
+
+// C-082: the released-result Re-run must never repeat a batch or a write.
+test('isSingleRead: one read statement only', () => {
+  assert.equal(isSingleRead('SELECT * FROM t'), true);
+  assert.equal(isSingleRead('-- note\nSELECT 1;'), true);
+  assert.equal(isSingleRead("INSERT INTO t VALUES (1); SELECT * FROM t"), false);
+  assert.equal(isSingleRead('SELECT 1; SELECT 2'), false);
+  assert.equal(isSingleRead('UPDATE t SET a = 1'), false);
 });

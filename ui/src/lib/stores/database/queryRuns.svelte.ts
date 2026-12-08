@@ -31,7 +31,7 @@ import type {
   RunOutcome,
 } from './model';
 import { parseExplicitLimit } from './statement';
-import { countStatements, isDdl } from '../../database/sql-util';
+import { countStatements, isDdl, isSingleRead } from '../../database/sql-util';
 import { splitModeFor } from '../../database/sql-dialect';
 import type { DatabaseStore } from '../database.svelte';
 
@@ -129,6 +129,8 @@ export class DbQueryRunsStore {
   rerunReleased(): Promise<QueryResult | null> {
     const t = this.db.tab;
     if (!t?.result || !isReleased(t.result) || !t.ran_statement) return Promise.resolve(null);
+    // A batch or a write repeats its writes without a question: run it again from the editor (C-082).
+    if (!isSingleRead(t.ran_statement, splitModeFor(this.db.selectedConn?.kind))) return Promise.resolve(null);
     return this.runQuery(t.ran_statement, t.ran_node, {
       keepOffset: true,
       transient: true,

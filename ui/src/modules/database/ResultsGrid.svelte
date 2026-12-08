@@ -44,7 +44,8 @@
   import { auth } from '../../lib/stores/auth.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
-  import { obviousWriteVerb } from '../../lib/database/sql-dialect';
+  import { obviousWriteVerb, splitModeFor } from '../../lib/database/sql-dialect';
+  import { isSingleRead } from '../../lib/database/sql-util';
   import { buildFilteredQuery, type FilterMode } from './query-filter';
   import { chipsMatch, compileChip, type CompiledChip } from '../../lib/database/filter-chips';
   import { databaseAccessChild } from '../../lib/access-options';
@@ -400,6 +401,7 @@
 
   // Engine behind this result (drives dialect for inline edits).
   const engine = $derived(hosted ? (database.capabilities?.engine ?? null) : null);
+  const rerunSafe = $derived(!!statement && isSingleRead(statement, splitModeFor(engine))); // C-082
   // A plain table view keeps its column layout per table (grid-layout.ts);
   // anything else per tab. `hiddenNow` names only columns this result has.
   const layoutKey = $derived(hosted ? tableLayoutKey(connectionId, statement, engine, ranNode) : null);
@@ -1601,8 +1603,8 @@
       <EmptyState
         icon="refresh"
         title="Result released to save memory"
-        body={`${releasedRows(resultProp).toLocaleString()} rows were dropped while this tab was in the background. Re-run the query to bring them back.`}
-        actionLabel={hosted && statement ? 'Re-run' : undefined}
+        body={`${releasedRows(resultProp).toLocaleString()} rows were dropped while this tab was in the background. ${rerunSafe ? 'Re-run the query to bring them back.' : 'It ran a batch or a write: run it again from the editor.'}`}
+        actionLabel={hosted && rerunSafe ? 'Re-run' : undefined}
         actionIcon="play"
         onaction={() => void database.rerunReleased()}
       />
