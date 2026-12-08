@@ -2,6 +2,40 @@
 // un-applied result-grid edits and unsaved edits to linked saved queries.
 import { plural } from '../../lib/plural.ts';
 import { runningNote } from './conn-close-prompt.ts';
+import type { QueryTab } from '../../lib/stores/database/model.ts';
+
+/** A closed query tab, enough to reopen it (⇧⌥⌘W). */
+export interface ClosedTabPayload {
+  name: string;
+  statement: string;
+  vars: QueryTab['vars'];
+  timeout_ms: number | null;
+  mask: boolean;
+  savedQueryId?: string;
+  viewMode: QueryTab['viewMode'];
+  agent: QueryTab['agent'];
+  uid: string;
+}
+
+/** Reopen stacks by connection id. Module scope on purpose: the query editor
+ *  is unmounted by the Structure / Builder / Diagram views, and one editor
+ *  serves every connection — a tab closed on dev must never reopen on prod. */
+const closedTabStacks = new Map<string, ClosedTabPayload[]>();
+const MAX_CLOSED = 10;
+
+/** Push closed tabs onto `connId`'s reopen stack (the oldest fall out past 10). */
+export function pushClosedTabs(connId: string, tabs: readonly ClosedTabPayload[]): void {
+  if (tabs.length) closedTabStacks.set(connId, [...(closedTabStacks.get(connId) ?? []), ...tabs].slice(-MAX_CLOSED));
+}
+
+/** Take the most recently closed tab of `connId`, or null. */
+export function popClosedTab(connId: string): ClosedTabPayload | null {
+  const stack = closedTabStacks.get(connId) ?? [];
+  closedTabStacks.set(connId, stack.slice(0, -1));
+  return stack[stack.length - 1] ?? null;
+}
+
+export const closedTabCount = (connId: string): number => closedTabStacks.get(connId)?.length ?? 0;
 
 export interface DiscardPrompt {
   title: string;

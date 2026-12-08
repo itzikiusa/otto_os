@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { buildAllHistoryPath } from '../src/modules/database/history-all.ts';
 import { buildCloseConnPrompt } from '../src/modules/database/conn-close-prompt.ts';
-import { discardConfirmPrompt } from '../src/modules/database/queryTabClose.ts';
+import { closedTabCount, discardConfirmPrompt, popClosedTab, pushClosedTabs } from '../src/modules/database/queryTabClose.ts';
 import { reconcileReviewDrafts } from '../src/modules/database/review-reconcile.ts';
 import { partitionSelectedForDelete } from '../src/modules/database/delete-guard-pure.ts';
 import {
@@ -178,4 +178,16 @@ test('diagram SVG export uses >= 11px text and widens cards for long columns', (
   });
   assert.ok(!svg.includes('font-size="10"'));
   assert.ok(svg.includes(`rect width="${w}"`));
+});
+
+test('the reopen-closed-tab stack is per connection and capped at ten (C-127)', () => {
+  const tab = (name: string) => ({ name, statement: `SELECT '${name}'`, vars: {}, timeout_ms: null, mask: false, viewMode: null, agent: null, uid: name });
+  pushClosedTabs('dev-c127', [tab('cleanup')]);
+  assert.equal(closedTabCount('prod-c127'), 0);
+  assert.equal(popClosedTab('prod-c127'), null, 'a tab closed on dev never reopens on prod');
+  assert.equal(popClosedTab('dev-c127')?.name, 'cleanup');
+  assert.equal(popClosedTab('dev-c127'), null);
+  pushClosedTabs('dev-c127', Array.from({ length: 12 }, (_, i) => tab(`t${i}`)));
+  assert.equal(closedTabCount('dev-c127'), 10);
+  assert.equal(popClosedTab('dev-c127')?.name, 't11', 'most recent first');
 });

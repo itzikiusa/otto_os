@@ -35,7 +35,7 @@
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { editorBar, type EditorBar } from './workbenchBar.svelte';
   import { confirmRun, settingsMenuItems, settingsSummary as querySettingsSummary, setMask } from './query-settings';
-  import { discardConfirmPrompt } from './queryTabClose';
+  import { closedTabCount, discardConfirmPrompt, popClosedTab, pushClosedTabs } from './queryTabClose';
   import { clipHistory } from '../../lib/stores/clipHistory.svelte';
   import { parkedEditCount } from '../../lib/database/grid-tab-state';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -269,21 +269,8 @@
   }
 
   // ── Reopen closed tab (⇧⌥⌘W) ─────────────────────────────────────────────
-  // ⌥⌘W / ✕ discard an unsaved buffer instantly; keep the last few closed tab
-  // payloads in memory so a mis-close is recoverable for the session.
-  interface ClosedTabPayload {
-    name: string;
-    statement: string;
-    vars: QueryTab['vars'];
-    timeout_ms: number | null;
-    mask: boolean;
-    savedQueryId?: string;
-    viewMode: QueryTab['viewMode'];
-    agent: QueryTab['agent'];
-    uid: string;
-  }
-  const MAX_CLOSED = 10;
-  let closedTabs = $state<ClosedTabPayload[]>([]);
+  // ⌥⌘W / ✕ discard an unsaved buffer instantly; the last few closed tabs of
+  // each connection stay reopenable for the session (closedTabStacks).
   /** Push the non-empty buffers among `tabs` onto the reopen stack (oldest out). */
   function rememberClosed(tabs: QueryTab[]): void {
     const worth = tabs
@@ -299,7 +286,7 @@
         agent: t.agent ? { ...t.agent } : null,
         uid: t.uid,
       }));
-    if (worth.length) closedTabs = [...closedTabs, ...worth].slice(-MAX_CLOSED);
+    pushClosedTabs(database.selectedConnId ?? '', worth);
   }
   const savedStatementById = $derived(new Map(database.savedQueries.map((q) => [q.id, q.statement])));
   const isSavedDirty = (t: QueryTab): boolean => isSavedQueryDirty(t, savedStatementById);
@@ -350,9 +337,8 @@
     database.closeAllTabs();
   }
   function reopenClosedTab(): void {
-    const payload = closedTabs[closedTabs.length - 1];
+    const payload = popClosedTab(database.selectedConnId ?? '');
     if (!payload) return;
-    closedTabs = closedTabs.slice(0, -1);
     database.newTab(payload.statement);
     const nt = database.tab;
     nt.name = payload.name;
@@ -381,6 +367,7 @@
       { label: `Close others${keeps}`, disabled: others === 0, action: () => void closeOthersAt(i) },
       { label: `Close to the right${keeps}`, disabled: toRight === 0, action: () => void closeRightAt(i) },
       { label: `Close all${keeps}`, icon: 'x', action: () => void closeAll() },
+      { label: 'Reopen closed tab', hint: '⇧⌥⌘W', disabled: closedTabCount(database.selectedConnId ?? '') === 0, action: reopenClosedTab },
     ]);
   }
 
