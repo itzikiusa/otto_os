@@ -875,8 +875,20 @@ impl Driver for PostgresDriver {
                 ri.limited.then_some(max_rows as u64),
             )
         } else {
+            // C-091: a DML write honours the tab timeout (the server rolls it
+            // back); a schema change is never cut by a statement timer.
+            let write_timeout = timeout_ms
+                .filter(|_| !crate::sql_class::changes_schema(types::Engine::Postgres, statement));
             (
-                run_write(&pool, statement, max_rows, active_schema, token).await,
+                run_write(
+                    &pool,
+                    statement,
+                    max_rows,
+                    active_schema,
+                    write_timeout,
+                    token,
+                )
+                .await,
                 None,
             )
         };
@@ -1927,21 +1939,26 @@ async fn run_write(
     statement: &str,
     max_rows: usize,
     active_schema: Option<&str>,
+    timeout_ms: Option<u64>,
     token: &CancelToken,
 ) -> Result<QueryResult> {
-    let mut conn = acquire_session(pool, active_schema, None, token).await?;
+    let mut conn = acquire_session(pool, active_schema, timeout_ms, token).await?;
     // A `SET`/`BEGIN`/`SET ROLE`/… would outlive this request on a pooled
     // session: close it afterwards instead of returning it to the pool.
     if types::sql_leaves_session_state(statement) {
         conn.close_on_drop();
     }
-    exec_write_conn(
+    let out = exec_write_conn(
         &mut conn,
         statement,
         max_rows,
         &mut types::ByteBudget::default(),
     )
-    .await
+    .await;
+    if timeout_ms.is_some() {
+        reset_timeout_in_background(conn);
+    }
+    out
 }
 
 /// Execute a true multi-statement batch (>1 statement) on ONE shared session, in

@@ -824,6 +824,40 @@ async fn postgres_failed_timed_run_clears_its_timeout() {
     .expect("the export runs without the earlier tab timeout");
 }
 
+/// A lone write honours the tab timeout; a schema change is never cut by it
+/// (C-091).
+#[tokio::test]
+#[ignore]
+async fn postgres_tab_timeout_bounds_writes_not_schema_changes() {
+    if gated() {
+        return;
+    }
+    let d = PostgresDriver::default();
+    let timed = |s: &str| QueryRequest {
+        timeout_ms: Some(300),
+        ..query(s)
+    };
+    let started = std::time::Instant::now();
+    let err = d
+        .run(&cfg(), &timed("DO $$ BEGIN PERFORM pg_sleep(5); END $$"))
+        .await
+        .expect_err("the write is cut at the tab timeout");
+    assert!(started.elapsed() < Duration::from_secs(2), "{err}");
+    assert!(err.to_string().contains("statement timeout"), "{err}");
+    d.run(&cfg(), &query("DROP TABLE IF EXISTS c091_slow_ddl"))
+        .await
+        .unwrap();
+    d.run(
+        &cfg(),
+        &timed("CREATE TABLE c091_slow_ddl AS SELECT pg_sleep(1) AS s"),
+    )
+    .await
+    .expect("a schema change runs past the tab timeout");
+    d.run(&cfg(), &query("DROP TABLE c091_slow_ddl"))
+        .await
+        .unwrap();
+}
+
 /// A qualified search (`schema.name`) filters by both parts and searches
 /// past a schema scope that names another schema (C-315).
 #[tokio::test]
