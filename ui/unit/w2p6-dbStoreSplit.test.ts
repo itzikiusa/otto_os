@@ -167,3 +167,12 @@ test('tree Rename / Duplicate / database DDL per engine, prepared but never run 
   assert.equal(h.warned.at(-1), 'Review before running');
   assert.equal(h.posts.length + h.gets.length, 0, 'nothing reached the server');
 });
+
+// C-192: the tree's table browse is ordered by the key where the engine pages by offset over it.
+test('browseSql orders by the primary key on MySQL and PostgreSQL only', () => {
+  const { browseSql } = setup().objectOps;
+  assert.equal(browseSql('mysql', '`shop`.`o`', ['id', 'line']), 'SELECT * FROM `shop`.`o` ORDER BY `id`, `line`');
+  assert.equal(browseSql('postgres', '"public"."o"', ['Id']), 'SELECT * FROM "public"."o" ORDER BY "Id"');
+  assert.equal(browseSql('clickhouse', '`o`', ['id']), 'SELECT * FROM `o`');
+  assert.equal(browseSql('mysql', '`o`', []), 'SELECT * FROM `o`');
+});
