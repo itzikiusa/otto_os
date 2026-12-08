@@ -75,6 +75,7 @@
         { separator: true },
       );
     }
+    if (database.capabilities?.sql === true) items.push({ label: database.selectedConn?.kind === 'postgres' ? 'New schema…' : 'New database…', action: () => void database.objects.databaseDdl(null) }, { separator: true });
     items.push({
       label: 'Show row counts',
       checked: database.showCounts,
@@ -491,7 +492,9 @@
 
     // SQL database / schema / Tables folder: start a new table in it.
     const newIn = database.capabilities?.sql === true && (node.kind === 'database' || node.kind === 'schema' || node.id.endsWith('/folder:tables')) ? schemaOf(node) : null;
-    if (newIn) items.push({ label: 'New table…', icon: 'plus', action: () => (newTableIn = newIn) }, { separator: true });
+    if (newIn) items.push({ label: 'New table…', icon: 'plus', action: () => (newTableIn = newIn) });
+    if (newIn && node.kind !== 'folder') items.push({ label: `Drop ${node.kind}…`, icon: 'trash', danger: true, action: () => void database.objects.databaseDdl(newIn) });
+    if (newIn) items.push({ separator: true });
 
     // Redis keyspace (db0/db1/…): the active DB commands run against.
     if (node.kind === 'keyspace' && database.activeDb !== node.id) {
@@ -557,7 +560,9 @@
         items.push({ label: 'Import into…', icon: 'arrowDown', action: () => database.openImportDialog(node) });
         // Opens the table and its "Add row" form (fields from the schema).
         items.push({ label: 'Insert row…', icon: 'plus', action: () => void database.objects.insertRowInto(node) });
+        items.push({ label: 'Duplicate…', icon: 'copy', action: () => void database.objects.duplicateTable(node) });
       }
+      items.push({ label: 'Rename…', icon: 'edit', action: () => void database.objects.renameObject(node) });
       items.push({ separator: true });
     }
 
