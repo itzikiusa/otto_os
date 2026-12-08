@@ -9,6 +9,10 @@
 mod builder_golden_oracle;
 #[path = "clickhouse_e2e.rs"]
 mod clickhouse_e2e;
+#[path = "conformance_e2e.rs"]
+mod conformance_e2e;
+#[path = "hard_schema_e2e.rs"]
+mod hard_schema_e2e;
 #[path = "mcp_query.rs"]
 mod mcp_query;
 #[path = "mongodb_e2e.rs"]
@@ -23,6 +27,8 @@ mod postgres_e2e;
 mod redis_e2e;
 #[path = "resource_access.rs"]
 mod resource_access;
+#[path = "tls_e2e.rs"]
+mod tls_e2e;
 
 /// Guard: every `tests/*.rs` file is linked above so no suite silently stops running.
 #[test]

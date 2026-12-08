@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import {
+  DB_PR_SPECS,
   DESKTOP_GATE_PROJECT,
   DESKTOP_GATE_SPECS,
   GATE_MIN_EXPECTED,
@@ -15,7 +16,7 @@ import { ratchet, summaryMarkdown, tally, verdict } from '../scripts/e2e-flaky-c
 const e2e = new URL('../e2e/', import.meta.url);
 
 test('every blocking e2e gate spec exists (a rename must not empty the gate)', () => {
-  for (const f of [...DESKTOP_GATE_SPECS, ...MOBILE_GATE_SPECS]) {
+  for (const f of [...DESKTOP_GATE_SPECS, ...MOBILE_GATE_SPECS, ...DB_PR_SPECS]) {
     assert.ok(existsSync(new URL(f, e2e)), `e2e/${f} is listed in gate-specs.ts but missing`);
   }
 });
@@ -26,6 +27,16 @@ test('gate lists respect the project split: desktop-* only at desktop width, non
   // Perf specs belong to perf-gates (scaled budgets), never to the smoke gate.
   for (const f of DESKTOP_GATE_SPECS) assert.doesNotMatch(f, /perf/);
   assert.equal(new Set(DESKTOP_GATE_SPECS).size, DESKTOP_GATE_SPECS.length);
+});
+
+// C-727: a PR that touches the DB UI must run DB specs that can block it.
+test('the gate adds the DB specs on a db_ui pull request', () => {
+  for (const f of DB_PR_SPECS) assert.match(f, /^desktop-db-.*\.spec\.ts$/);
+  assert.ok(DB_PR_SPECS.length > 0);
+  const ci = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  assert.match(ci, /db_ui: \$\{\{ steps\.route\.outputs\.db_ui \}\}/);
+  assert.match(ci, /DB_UI: \$\{\{ needs\.changes\.outputs\.db_ui \}\}/);
+  assert.match(ci, /\[ "\$DB_UI" = "true" \] && specs="\$specs \$\(node scripts\/e2e-shard\.mjs --db\)"/);
 });
 
 test('gateMatcher matches listed files exactly, not by prefix', () => {
@@ -54,6 +65,7 @@ test('no gate spec self-skips on its gate project (project.name guards)', () => 
   const lists: [readonly string[], string][] = [
     [DESKTOP_GATE_SPECS, DESKTOP_GATE_PROJECT],
     [MOBILE_GATE_SPECS, MOBILE_GATE_PROJECT],
+    [DB_PR_SPECS, DESKTOP_GATE_PROJECT],
   ];
   for (const [files, project] of lists) {
     for (const f of files) {
@@ -75,7 +87,7 @@ test('the guard parser catches a foreign project literal and an excluding includ
 test('the gate runs on the real projects (playwright.config has no separate gate project)', () => {
   const cfg = readFileSync(new URL('../playwright.config.ts', import.meta.url), 'utf8');
   assert.doesNotMatch(cfg, /name:\s*'(desktop|iphone)-gate'/);
-  assert.match(cfg, /GATE \? gateMatcher\(DESKTOP_GATE_SPECS\)/);
+  assert.match(cfg, /GATE \? gateMatcher\(\[\.\.\.DESKTOP_GATE_SPECS, \.\.\.DB_PR_SPECS\]\)/);
   assert.match(cfg, /GATE \? gateMatcher\(MOBILE_GATE_SPECS\)/);
   assert.ok(GATE_MIN_EXPECTED > 0);
 });

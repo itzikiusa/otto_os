@@ -1,11 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { DESKTOP_GATE_SPECS } from '../e2e/gate-specs.ts';
+import { DB_PR_SPECS, DESKTOP_GATE_SPECS } from '../e2e/gate-specs.ts';
 // @ts-expect-error — plain .mjs CI script, no declaration file
 import { partitionSpecs, readDesktopGateSpecs } from '../scripts/e2e-shard.mjs';
 
 test('e2e-shard.mjs parses every entry of DESKTOP_GATE_SPECS without drift', () => {
   assert.deepEqual(readDesktopGateSpecs(), [...DESKTOP_GATE_SPECS]);
+  assert.deepEqual(readDesktopGateSpecs(undefined, 'DB_PR_SPECS'), [...DB_PR_SPECS]);
 });
 
 test('e2e-shard.mjs partitions DESKTOP_GATE_SPECS into 2 disjoint non-empty shards covering 100% of specs', () => {

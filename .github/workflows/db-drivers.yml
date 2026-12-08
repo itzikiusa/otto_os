@@ -16,7 +16,18 @@ on:
     paths:
       - 'crates/otto-dbviewer/**'
       - 'crates/otto-brokers/**'
+      # otto-dbviewer's local dependency closure (scripts/test_db_drivers_paths.py)
+      - 'crates/otto-core/**'
+      - 'crates/otto-rbac/**'
+      - 'crates/otto-ssh/**'
+      - 'crates/otto-state/**'
+      - 'crates/otto-telemetry/**'
       - 'vendor/klickhouse/**'
+      - 'vendor/mongodb/**'
+      - 'vendor/sqlx-mysql/**'
+      - 'vendor/sqlx-sqlite/**'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
       - 'dev/dbviewer/**'
       - 'dev/brokers/**'
       - '.github/workflows/db-drivers.yml'
@@ -25,7 +36,18 @@ on:
     paths:
       - 'crates/otto-dbviewer/**'
       - 'crates/otto-brokers/**'
+      # otto-dbviewer's local dependency closure (scripts/test_db_drivers_paths.py)
+      - 'crates/otto-core/**'
+      - 'crates/otto-rbac/**'
+      - 'crates/otto-ssh/**'
+      - 'crates/otto-state/**'
+      - 'crates/otto-telemetry/**'
       - 'vendor/klickhouse/**'
+      - 'vendor/mongodb/**'
+      - 'vendor/sqlx-mysql/**'
+      - 'vendor/sqlx-sqlite/**'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
       - 'dev/dbviewer/**'
       - 'dev/brokers/**'
       - '.github/workflows/db-drivers.yml'
@@ -119,7 +141,7 @@ jobs:
         uses: actions/cache/restore@v6.1.0
         with:
           path: target/ci-nextest-dbviewer.tar.zst
-          key: nextest-e2e-${{ runner.os }}-${{ runner.arch }}-dbviewer-pr-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/otto-dbviewer/**', 'crates/otto-core/**', 'crates/otto-state/**', 'crates/otto-ssh/**', 'crates/otto-netguard/**', 'vendor/klickhouse/**', 'vendor/sqlx-mysql/**', 'vendor/mongodb/**') }}
+          key: nextest-e2e-${{ runner.os }}-${{ runner.arch }}-dbviewer-pr-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/otto-dbviewer/**', 'crates/otto-core/**', 'crates/otto-state/**', 'crates/otto-ssh/**', 'crates/otto-netguard/**', 'crates/otto-rbac/**', 'crates/otto-telemetry/**', 'vendor/klickhouse/**', 'vendor/sqlx-mysql/**', 'vendor/mongodb/**', 'vendor/sqlx-sqlite/**') }}
 
       - name: Install stable toolchain
         if: steps.nx-cache.outputs.cache-hit != 'true'
@@ -209,7 +231,7 @@ jobs:
         uses: actions/cache/save@v6.1.0
         with:
           path: target/ci-nextest-dbviewer.tar.zst
-          key: nextest-e2e-${{ runner.os }}-${{ runner.arch }}-dbviewer-pr-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/otto-dbviewer/**', 'crates/otto-core/**', 'crates/otto-state/**', 'crates/otto-ssh/**', 'crates/otto-netguard/**', 'vendor/klickhouse/**', 'vendor/sqlx-mysql/**', 'vendor/mongodb/**') }}
+          key: nextest-e2e-${{ runner.os }}-${{ runner.arch }}-dbviewer-pr-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/otto-dbviewer/**', 'crates/otto-core/**', 'crates/otto-state/**', 'crates/otto-ssh/**', 'crates/otto-netguard/**', 'crates/otto-rbac/**', 'crates/otto-telemetry/**', 'vendor/klickhouse/**', 'vendor/sqlx-mysql/**', 'vendor/mongodb/**', 'vendor/sqlx-sqlite/**') }}
 
       - name: Prune superseded dbviewer archives
         if: steps.nx-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
