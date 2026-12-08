@@ -16,17 +16,20 @@
   import { threadsChrome } from './threadsChrome.svelte';
   import { threads } from './threadsStore.svelte';
 
-  // The Agents inbox passes its focused session's provider and opens the Usage page.
+  // The Agents inbox passes its focused session (provider + `meta.account_id`) and opens the Usage page.
   // `quiet`: no numbers → nothing (the Threads list's footer then hides; Usage is in its ⋯).
-  let { provider: forProvider, onopen, quiet = false }: { provider?: string | null; onopen?: () => void; quiet?: boolean } = $props();
+  type Focus = { provider: string; meta?: Record<string, unknown> | null };
+  let { session: forSession, onopen, quiet = false }: { session?: Focus | null; onopen?: () => void; quiet?: boolean } = $props();
   $effect(() => limits.mount());
-  const provider = $derived.by(() => {
-    if (forProvider !== undefined) return forProvider;
+  const focus = $derived.by((): Focus | null => {
+    if (forSession !== undefined) return forSession;
     const id = threads.focusedSessionId;
     if (!id || threads.newDraftMode) return null;
-    return runtimeThreads.get(id)?.provider ?? ws.getSession(id)?.provider ?? null;
+    return runtimeThreads.get(id) ?? ws.getSession(id) ?? null;
   });
-  const meter = $derived(provider && limits.data ? providerMeter(limits.data.accounts, provider, limits.data.stale_after_secs, limits.now) : null);
+  // The login the session runs on: its named account, else the CLI's default.
+  const accountId = $derived(typeof focus?.meta?.account_id === 'string' ? focus.meta.account_id : null);
+  const meter = $derived(focus && limits.data ? providerMeter(limits.data.accounts, focus.provider, limits.data.stale_after_secs, limits.now, accountId) : null);
   const breakdown = $derived(limits.data ? limitsBreakdown(limits.data.accounts, limits.data.stale_after_secs, limits.now) : null);
   function openUsage(): void {
     if (onopen) onopen();

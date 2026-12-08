@@ -577,7 +577,7 @@
   {/snippet}
   {#snippet footer()}
     {#if meterReady}
-      <LazyMount lazy={UsageMeter} what="usage" variant="compact" quiet props={{ provider: ws.getSession(ws.activeSessionId)?.provider ?? null, onopen: () => router.go('usage'), quiet: true }} />
+      <LazyMount lazy={UsageMeter} what="usage" variant="compact" quiet props={{ session: ws.getSession(ws.activeSessionId) ?? null, onopen: () => router.go('usage'), quiet: true }} />
     {/if}
   {/snippet}
 
