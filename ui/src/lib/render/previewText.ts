@@ -135,8 +135,11 @@ export function parseDelimitedTable(raw: string, delimiter = ',', maxRows = 120)
 }
 
 /** No network beyond inline/data images, https styles and fonts. With scripts
- *  on, only the page's own inline scripts run (no `src=` fetches, no XHR). */
-function previewCsp(scripts: boolean): string {
+ *  on, only the page's own inline scripts run (no `src=` fetches, no XHR).
+ *  `offline` (an agent's evidence snapshot): no network at all, the daemon's
+ *  own evidence policy, so opening it tells no remote host anything. */
+function previewCsp(scripts: boolean, offline: boolean): string {
+  if (offline) return `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">`;
   const script = scripts ? "; script-src 'unsafe-inline'" : '';
   return `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: blob: https:; style-src 'unsafe-inline' https:; font-src data: https:${script}">`;
 }
@@ -144,8 +147,8 @@ function previewCsp(scripts: boolean): string {
 /** The `srcdoc` of a sandboxed HTML/SVG preview frame: a strict CSP meta first
  *  (a second fence behind the iframe `sandbox`), then the page as written —
  *  or, for `svg`, the markup in a minimal centred page. */
-export function buildHtmlPreviewDoc(content: string, opts: { svg?: boolean; scripts?: boolean } = {}): string {
-  const csp = previewCsp(Boolean(opts.scripts));
+export function buildHtmlPreviewDoc(content: string, opts: { svg?: boolean; scripts?: boolean; offline?: boolean } = {}): string {
+  const csp = previewCsp(Boolean(opts.scripts), Boolean(opts.offline));
   return opts.svg
     ? `<!doctype html><html><head>${csp}<meta name="color-scheme" content="light"><style>html,body{margin:0;height:100%;background:Canvas}body{display:flex;align-items:center;justify-content:center}svg{max-width:100%;max-height:100%}</style></head><body>${content}</body></html>`
     : `${csp}${content}`;

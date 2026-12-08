@@ -28,7 +28,7 @@
   let { path, content, name, controls = true }: Props = $props();
 
   const scripts = $derived(controls && scriptsOn.has(path));
-  const doc = $derived(buildHtmlPreviewDoc(content, { scripts }));
+  const doc = $derived(buildHtmlPreviewDoc(content, { scripts, offline: !controls }));
 
   function toggleScripts(): void {
     if (scriptsOn.has(path)) scriptsOn.delete(path);
