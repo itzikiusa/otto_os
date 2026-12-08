@@ -35,14 +35,14 @@
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { editorBar, type EditorBar } from './workbenchBar.svelte';
   import { confirmRun, settingsMenuItems, settingsSummary as querySettingsSummary, setMask } from './query-settings';
-  import { discardConfirmPrompt } from './queryTabClose';
+  import { closedTabCount, discardConfirmPrompt, popClosedTab, pushClosedTabs } from './queryTabClose';
   import { clipHistory } from '../../lib/stores/clipHistory.svelte';
   import { parkedEditCount } from '../../lib/database/grid-tab-state';
   import { confirmer } from '../../lib/confirm.svelte';
   import type { DbCompletionKind, MongoshInfo } from '../../lib/api/types';
   import TxSessionNotice from './TxSessionNotice.svelte';
   import {
-    statementAtCursor,
+    statementAtCursor, runMarkRange,
     analyzeStatement,
     extractVars,
     substituteVars,
@@ -149,7 +149,7 @@
   // only run() reads it, and `text` is a lazy getter — nothing re-renders or
   // copies the selection per cursor move. CodeEditor re-announces it whenever
   // it switches documents (tab switch), so it never describes another tab.
-  let editorSel: { readonly text: string; cursor: number } = { text: '', cursor: 0 };
+  let editorSel = $state.raw<{ readonly text: string; cursor: number }>({ text: '', cursor: 0 });
   let hasSelection = $state(false);
 
   // ── Buffer analysis (statement count, variables, mongosh-script) ─────────
@@ -191,6 +191,8 @@
     const h = setTimeout(apply, ANALYZE_IDLE_MS);
     return () => clearTimeout(h);
   });
+  // Mark the statement ⌘↵ will run when there is a choice (a scan per caret move, so not in huge buffers).
+  const runMark = $derived(analysis.count > 1 && !analysis.script && !hasSelection && tab.statement.length <= 65_536 ? runMarkRange(tab.statement, editorSel.cursor, splitMode) : null);
   function sameList(a: string[], b: string[]): boolean {
     return a.length === b.length && a.every((v, i) => v === b[i]);
   }
@@ -267,21 +269,8 @@
   }
 
   // ── Reopen closed tab (⇧⌥⌘W) ─────────────────────────────────────────────
-  // ⌥⌘W / ✕ discard an unsaved buffer instantly; keep the last few closed tab
-  // payloads in memory so a mis-close is recoverable for the session.
-  interface ClosedTabPayload {
-    name: string;
-    statement: string;
-    vars: QueryTab['vars'];
-    timeout_ms: number | null;
-    mask: boolean;
-    savedQueryId?: string;
-    viewMode: QueryTab['viewMode'];
-    agent: QueryTab['agent'];
-    uid: string;
-  }
-  const MAX_CLOSED = 10;
-  let closedTabs = $state<ClosedTabPayload[]>([]);
+  // ⌥⌘W / ✕ discard an unsaved buffer instantly; the last few closed tabs of
+  // each connection stay reopenable for the session (closedTabStacks).
   /** Push the non-empty buffers among `tabs` onto the reopen stack (oldest out). */
   function rememberClosed(tabs: QueryTab[]): void {
     const worth = tabs
@@ -297,7 +286,7 @@
         agent: t.agent ? { ...t.agent } : null,
         uid: t.uid,
       }));
-    if (worth.length) closedTabs = [...closedTabs, ...worth].slice(-MAX_CLOSED);
+    pushClosedTabs(database.selectedConnId ?? '', worth);
   }
   const savedStatementById = $derived(new Map(database.savedQueries.map((q) => [q.id, q.statement])));
   const isSavedDirty = (t: QueryTab): boolean => isSavedQueryDirty(t, savedStatementById);
@@ -311,8 +300,8 @@
   }
   /** Ask before a close throws away un-applied cell edits or unsaved saved-query changes. */
   async function okToDiscard(closing: QueryTab[]): Promise<boolean> {
-    const prompt = discardConfirmPrompt(unappliedEdits(closing), closing.filter(isSavedDirty).map((t) => t.name));
-    return prompt ? confirmer.ask(prompt.body, { title: prompt.title, confirmLabel: 'Discard', danger: true }) : true;
+    const prompt = discardConfirmPrompt(unappliedEdits(closing), closing.filter(isSavedDirty).map((t) => t.name), closing.filter((t) => t.running).length);
+    return prompt ? confirmer.ask(prompt.body, { title: prompt.title, confirmLabel: prompt.confirmLabel ?? 'Discard', danger: true }) : true;
   }
   async function closeTabAt(i: number): Promise<void> {
     const t = database.tabs[i];
@@ -348,9 +337,8 @@
     database.closeAllTabs();
   }
   function reopenClosedTab(): void {
-    const payload = closedTabs[closedTabs.length - 1];
+    const payload = popClosedTab(database.selectedConnId ?? '');
     if (!payload) return;
-    closedTabs = closedTabs.slice(0, -1);
     database.newTab(payload.statement);
     const nt = database.tab;
     nt.name = payload.name;
@@ -379,6 +367,7 @@
       { label: `Close others${keeps}`, disabled: others === 0, action: () => void closeOthersAt(i) },
       { label: `Close to the right${keeps}`, disabled: toRight === 0, action: () => void closeRightAt(i) },
       { label: `Close all${keeps}`, icon: 'x', action: () => void closeAll() },
+      { label: 'Reopen closed tab', hint: '⇧⌥⌘W', disabled: closedTabCount(database.selectedConnId ?? '') === 0, action: reopenClosedTab },
     ]);
   }
 
@@ -568,7 +557,7 @@
     const rendered = Object.fromEntries(names.map((n) => [n, renderVar(tab.vars[n] ?? defaultVarSpec(), splitMode)]));
     const finalSql = names.length > 0 ? substituteVars(base, rendered, splitMode) : base;
     const target = { connId: database.selectedConnId, tabUid: tab.uid, activeDb: database.activeDb, conn: database.selectedConn ? { ...database.selectedConn } : null };
-    void confirmRun(finalSql, target.conn).then((ok) => {
+    void confirmRun(finalSql, target.conn, target.connId).then((ok) => {
       if (!ok) return;
       if (database.selectedConnId !== target.connId || tab.uid !== target.tabUid || database.activeDb !== target.activeDb) {
         toasts.info('Target changed while confirming', 'Run canceled so it doesn’t execute against a different tab or database.');
@@ -602,13 +591,11 @@
       execBase(tab.statement);
       return;
     }
-    // Run the selection if there is one, else the statement under the cursor.
-    execBase(
-      editorSel.text.trim()
-        ? editorSel.text
-        : statementAtCursor(tab.statement, editorSel.cursor, splitMode),
-    );
+    const stmt = currentStatement(); // never execBase(''): that runs the whole buffer
+    if (!stmt.trim()) return void toasts.info('No statement at the cursor', 'Put the cursor in a statement, or use Run all.');
+    execBase(stmt);
   }
+  const currentStatement = (): string => editorSel.text.trim() ? editorSel.text : statementAtCursor(tab.statement, editorSel.cursor, splitMode);
 
   // Run the WHOLE buffer as one multi-statement batch (the backend splits it and
   // returns one result set per statement — the grid shows a result switcher).
@@ -892,7 +879,7 @@
         hint: '⌥⌘E',
         disabled: !hasStatement || tab.running,
         title: 'Show the query plan (EXPLAIN) — a normalized tree with cost warnings (⌥⌘E)',
-        action: () => void database.explainPlan(),
+        action: () => void database.runs.explainPlan({ statement: currentStatement() }),
       });
     }
     items.push(
@@ -1052,7 +1039,7 @@
     // ⌥⌘E — show query plan (EXPLAIN).
     if (cmd && e.altKey && !e.shiftKey && e.code === 'KeyE') {
       e.preventDefault();
-      if (database.capabilities?.explain !== false && hasStatement && !tab.running) void database.explainPlan();
+      if (database.capabilities?.explain !== false && hasStatement && !tab.running) void database.runs.explainPlan({ statement: currentStatement() });
       return;
     }
     // ⇧⌘V — cycle the results view Grid → Vertical → JSON (stored as the tab's
@@ -1445,7 +1432,7 @@
       autoTriggerGate={(s, pos) => !inInertNode(s, pos)}
       onchange={(v) => database.setStatement(v)}
       onsubmit={run}
-      onselect={(s) => { editorSel = s; hasSelection = s.text.trim().length > 0; }}
+      onselect={(s) => { editorSel = s; hasSelection = s.text.trim().length > 0; }} {runMark}
     />
   </div>
 

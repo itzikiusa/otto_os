@@ -27,6 +27,7 @@ async function runCloseDbWithGuard(id: Id): Promise<void> {
     name: t.name,
     edits: isActive && t === database.tab ? database.livePendingEdits : parkedEditCount(t.uid),
     dirtySaved: isActive && isSavedQueryDirty(t, savedById),
+    running: t.running,
   }));
 
   const connName = database.connections.find((c) => c.id === id)?.name ?? 'this connection';
@@ -38,7 +39,7 @@ async function runCloseDbWithGuard(id: Id): Promise<void> {
 
   const ok = await confirmer.ask(prompt.body, {
     title: prompt.title,
-    confirmLabel: 'Close & discard',
+    confirmLabel: prompt.confirmLabel,
     cancelLabel: 'Keep editing',
     danger: true,
   });

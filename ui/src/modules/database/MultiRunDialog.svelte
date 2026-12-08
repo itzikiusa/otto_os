@@ -3,6 +3,7 @@
   import { scrollRegion } from './scroll-region';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import Badge from '../../lib/components/Badge.svelte';
+  import MultiRunGroups from './MultiRunGroups.svelte';
   // "Run on…" — the SAME script on several targets (connections × databases)
   // and/or once per parameter value. Four stages in one sheet:
   //   setup    → pick targets, give each placeholder its value list, options;
@@ -49,6 +50,7 @@
     buildTargets,
     clusterLine,
     confirmPhrase,
+    failedTargets,
     parseValues,
     phraseMatches,
     scopeOptions,
@@ -118,6 +120,13 @@
   function toggleScope(id: string, value: string, on: boolean): void {
     const cur = picks[id] ?? [];
     picks = { ...picks, [id]: on ? [...cur, value] : cur.filter((v) => v !== value) };
+    plan = null;
+  }
+
+  /** Replace the whole selection (a saved group, or a job's failed targets). */
+  function select(next: { order: string[]; picks: Record<string, string[]> }): void {
+    ({ order, picks } = next);
+    for (const id of order) if (!scopes[id]) void loadScopes(id);
     plan = null;
   }
 
@@ -220,6 +229,7 @@
   // `$state.raw`: the job (≤200 items + targets) is only ever REPLACED by a
   // poll answer — a deep proxy re-wrapped the whole tree every 800 ms tick.
   let job = $state.raw<DbMultiRunJob | null>(null);
+  let startedId = $state<string | null>(null); // a job this sheet's setup started (Re-run failed re-uses it)
   let starting = $state(false);
   let startError = $state<string | null>(null);
   let poller: Poller | null = null;
@@ -247,6 +257,7 @@
     };
     try {
       job = await api.post<DbMultiRunJob>('/db/multi-runs', body);
+      startedId = job.id;
       stage = 'results';
       watch(job.id);
     } catch (e) {
@@ -313,12 +324,12 @@
     openItem = index;
     detail = null;
     detailError = null;
+    // A slower answer for a row opened earlier must not land under this one.
     try {
-      detail = await api.get<DbMultiRunItemDetail>(
-        `/db/multi-runs/${encodeURIComponent(job.id)}/items/${index}`,
-      );
+      const d = await api.get<DbMultiRunItemDetail>(`/db/multi-runs/${encodeURIComponent(job.id)}/items/${index}`);
+      if (openItem === index) detail = d;
     } catch (e) {
-      detailError = loadErrorText(e);
+      if (openItem === index) detailError = loadErrorText(e);
     }
   }
 
@@ -422,16 +433,7 @@
       {#if recent.length > 0 || recentError}
         <section class="mr-sec" aria-label="Recent multi-runs">
           <h3 class="mr-h">Recent</h3>
-          {#if recentError}
-            <LoadState
-              variant="compact"
-              what="recent multi-runs"
-              error={recentError}
-              loading={recentLoading}
-              empty={recent.length === 0}
-              onretry={() => void loadRecent()}
-            />
-          {/if}
+          {#if recentError}<LoadState variant="compact" what="recent multi-runs" error={recentError} loading={recentLoading} empty={recent.length === 0} onretry={() => void loadRecent()} />{/if}
           {#if recent.length > 0}
             <ul class="mr-recent">
               {#each recent.slice(0, 4) as r (r.id)}
@@ -454,7 +456,8 @@
       </section>
 
       <section class="mr-sec" aria-label="Targets">
-        <h3 class="mr-h">Targets <span class="mr-dim">· {targets.length} selected</span></h3>
+        <h3 class="mr-h">Targets <span class="mr-dim">· {targets.length} selected</span>
+          <MultiRunGroups selection={{ order, picks }} live={candidates.map((c) => c.id)} onapply={select} /></h3>
         {#if candidates.length === 0}
           <p class="mr-dim">No {kind ?? ''} connections to choose from.</p>
         {:else}
@@ -531,9 +534,7 @@
                 oninput={() => (plan = null)}
               ></textarea>
               <select class="input mr-ptype" bind:value={drafts[n].type} aria-label="Type for {n}" title="string = quoted literal · number = validated number · raw = verbatim">
-                <option value="string">string</option>
-                <option value="number">number</option>
-                <option value="raw">raw</option>
+                {#each ['string', 'number', 'raw'] as t (t)}<option value={t}>{t}</option>{/each}
               </select>
               {#if drafts[n].type === 'string'}
                 <label class="mr-esc" title="Escape quotes inside the value">
@@ -551,10 +552,7 @@
         <label class="mr-inline">
           <span>Run</span>
           <select class="input" bind:value={concurrency} aria-label="Concurrency">
-            <option value={1}>one at a time</option>
-            <option value={2}>2 in parallel</option>
-            <option value={4}>4 in parallel</option>
-            <option value={8}>8 in parallel</option>
+            {#each [1, 2, 4, 8] as n (n)}<option value={n}>{n === 1 ? 'one at a time' : `${n} in parallel`}</option>{/each}
           </select>
         </label>
         <label class="mr-inline">
@@ -564,10 +562,7 @@
         <label class="mr-inline">
           <span>Rows kept per run</span>
           <select class="input" bind:value={maxRows} aria-label="Rows kept per run">
-            <option value={100}>100</option>
-            <option value={500}>500</option>
-            <option value={1000}>1,000</option>
-            <option value={5000}>5,000</option>
+            {#each [100, 500, 1000, 5000] as n (n)}<option value={n}>{n.toLocaleString('en-US')}</option>{/each}
           </select>
         </label>
       </section>
@@ -831,6 +826,9 @@
           <Icon name="stop" size={12} /> Stop
         </button>
       {:else}
+        {#if job.id === startedId && job.summary.failed > 0}
+          <button class="btn" onclick={() => { select(failedTargets(job!)); job = null; openItem = null; stage = 'setup'; void preview(); }} title="Plan the same script again on only the targets that failed">Re-run failed ({job.summary.failed})</button>
+        {/if}
         <button class="btn" onclick={() => { job = null; openItem = null; stage = 'setup'; }}>New run</button>
       {/if}
       <button class="btn primary" onclick={close}>Close</button>

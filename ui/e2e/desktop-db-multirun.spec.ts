@@ -67,6 +67,8 @@ function plan() {
 
 async function fixture(page: Page) {
   const starts: { confirm: boolean; hash: string | null }[] = [];
+  const plans: { targets: { connection_id: string; node: string | null }[] }[] = [];
+  const holds = new Map<number, Promise<void>>();
   for (const id of [stgId, prodId]) await mockDbRoutes(page, id);
   const p = plan();
   let polls = 0;
@@ -98,7 +100,10 @@ async function fixture(page: Page) {
       has_result: i !== 3,
     })),
   });
-  await page.route('**/api/v1/db/multi-run/plan', (route: Route) => route.fulfill({ json: p }));
+  await page.route('**/api/v1/db/multi-run/plan', (route: Route) => {
+    plans.push(route.request().postDataJSON());
+    return route.fulfill({ json: p });
+  });
   await page.route('**/api/v1/db/multi-runs', (route: Route) => {
     if (route.request().method() === 'GET') return route.fulfill({ json: [] });
     const body = route.request().postDataJSON();
@@ -110,8 +115,9 @@ async function fixture(page: Page) {
     polls++;
     return route.fulfill({ json: job(polls > 1 ? 'done' : 'running') });
   });
-  await page.route('**/api/v1/db/multi-runs/job1/items/*', (route: Route) => {
+  await page.route('**/api/v1/db/multi-runs/job1/items/*', async (route: Route) => {
     const index = Number(route.request().url().split('/').pop());
+    await holds.get(index);
     return route.fulfill({
       json: {
         item: job('done').items[index],
@@ -122,7 +128,7 @@ async function fixture(page: Page) {
       },
     });
   });
-  return { starts };
+  return { starts, plans, holds };
 }
 
 async function openStg(page: Page): Promise<void> {
@@ -183,3 +189,38 @@ for (const scheme of ['light', 'dark'] as const) {
     expect(starts).toEqual([{ confirm: true, hash: 'h1' }]);
   });
 }
+
+test('results: a slow row never lands under another, and Re-run failed plans only the failed target (C-083, C-089)', async ({ page }) => {
+  const { plans, holds } = await fixture(page);
+  await openStg(page);
+  await pickMenuItem(page, () => page.getByTestId('page-header').getByRole('button', { name: 'More actions' }).click(), 'Run on…');
+  const sheet = page.getByTestId('multi-run');
+  await sheet.locator('.mr-conn', { hasText: PROD }).locator('input[type=checkbox]').first().check();
+  for (const name of [STG, PROD]) {
+    await sheet.locator('.mr-conn', { hasText: name }).locator('.mr-scope', { hasText: 'shop' }).locator('input').check();
+  }
+  await sheet.getByLabel('Values for region').fill('eu');
+  await sheet.getByLabel('Values for brand').fill('1, 2');
+  await page.getByRole('button', { name: 'Preview 4 runs' }).click();
+  await page.getByRole('button', { name: /Review 2 guarded writes/ }).click();
+  await sheet.getByLabel(`Type ${PROD} to confirm`).fill(PROD);
+  await page.getByRole('button', { name: 'Run 4' }).click();
+  await expect(sheet.locator('.mr-status')).toContainText('3 ok · 1 failed', { timeout: 10_000 });
+
+  // Row 1's answer is held; row 2 opens and answers first; then row 1's lands.
+  let release!: () => void;
+  holds.set(0, new Promise<void>((r) => (release = r)));
+  const rows = sheet.locator('.mr-res-row');
+  await rows.nth(0).click();
+  await rows.nth(1).click();
+  await expect(sheet.locator('.mr-detail .mr-code')).toHaveText("UPDATE orders SET region = 'eu' WHERE brand_id = 2");
+  const late = page.waitForResponse((r) => r.url().endsWith('/job1/items/0'));
+  release();
+  await late;
+  await expect(sheet.locator('.mr-detail .mr-code')).toHaveText("UPDATE orders SET region = 'eu' WHERE brand_id = 2");
+
+  // Only run #4 (prod · shop) failed: Re-run failed plans exactly that target.
+  await page.getByRole('button', { name: 'Re-run failed (1)' }).click();
+  await expect.poll(() => plans.length).toBe(2);
+  expect(plans[1].targets.map((t) => [t.connection_id, t.node])).toEqual([[prodId, 'shop']]);
+});

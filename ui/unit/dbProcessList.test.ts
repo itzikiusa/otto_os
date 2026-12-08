@@ -12,6 +12,8 @@ import {
   processNotices,
   queryPreview,
   runningCount,
+  isRunning,
+  byRunningTime,
 } from '../src/modules/database/process-list.ts';
 
 // Processes panel: a read-only listing per engine, and a Kill statement that
@@ -142,14 +144,12 @@ test('PostgreSQL offers Cancel (default) then Terminate; the pid must be a posit
 
 test('MongoDB kill is a typed killOp; other engines have no Terminate', () => {
   assert.deepEqual(killChoices('mongodb').map((c) => c.action), ['query']);
-  assert.deepEqual(killChoices('mysql').map((c) => c.action), ['query']);
   assert.equal(killSql('mongodb', { id: '4242' }), '{"killOp":1,"op":4242}');
   assert.equal(killSql('mongodb', { id: 'shard-01:77' }), '{"killOp":1,"op":"shard-01:77"}');
   for (const id of ['', '-1', '1.5', '9007199254740993', 'a"b:1', 'shard:1; x']) {
     assert.equal(killSql('mongodb', { id }), null, id);
   }
   assert.equal(killSql('mongodb', { id: '1' }, 'connection'), null);
-  assert.equal(killSql('mysql', { id: '1' }, 'connection'), null);
 });
 
 test('a PostgreSQL signal that found no process is reported, not called a success', () => {
@@ -170,5 +170,26 @@ test('ClickHouse drops the listing’s own row; running counts only busy session
   const pg = (state: string) => ({ id: '1', user: '', seconds: 0, state, query: '' });
   assert.equal(runningCount('postgres', [pg('active'), pg('idle'), pg('idle in transaction'), pg('active · waiting on Lock: relation')]), 2);
   const my = (state: string) => ({ id: '1', user: '', seconds: 0, state, query: '' });
-  assert.equal(runningCount('mysql', [my('Sleep'), my('Query · Sending data'), my('Daemon · Waiting on empty queue')]), 2);
+  assert.equal(runningCount('mysql', [my('Sleep'), my('Query · Sending data'), my('Daemon · Waiting on empty queue')]), 1);
+});
+
+test('an idle PostgreSQL session waiting on its client is not running; running rows sort first, longest first (C-093)', () => {
+  const row = (id: string, state: string, seconds: number) => ({ id, user: '', seconds, state, query: '' });
+  assert.equal(isRunning('postgres', row('1', 'idle · waiting on Client: ClientRead', 900)), false);
+  assert.equal(isRunning('postgres', row('1', 'idle in transaction · waiting on Client: ClientRead', 9)), false);
+  assert.equal(isRunning('postgres', row('1', 'active · waiting on Lock: relation', 9)), true);
+  assert.equal(isRunning('mysql', row('1', 'Daemon · Waiting on empty queue', 9)), false);
+  const sorted = byRunningTime('postgres', [
+    row('idle', 'idle · waiting on Client: ClientRead', 9000),
+    row('short', 'active', 2),
+    row('long', 'active', 600),
+  ]);
+  assert.deepEqual(sorted.map((r) => r.id), ['long', 'short', 'idle']);
+});
+
+test('MySQL offers Kill (the statement) then Kill connection; both need a numeric id (C-094)', () => {
+  assert.deepEqual(killChoices('mysql').map((c) => [c.action, c.label]), [['query', 'Kill'], ['connection', 'Kill connection']]);
+  assert.equal(killSql('mysql', { id: '12' }, 'connection'), 'KILL CONNECTION 12');
+  assert.equal(killSql('mysql', { id: '12; DROP TABLE t' }, 'connection'), null);
+  assert.equal(killSql('mysql', { id: 'abc' }, 'connection'), null);
 });

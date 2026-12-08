@@ -16,9 +16,7 @@
     coreThemeMod = themeMod;
     if (histMod) coreHistMod = histMod;
     if (smartMod) coreSmartMod = smartMod;
-    for (const fn of [...coreReadyListeners]) {
-      try { fn(); } catch { /* ignore */ }
-    }
+    for (const fn of [...coreReadyListeners]) try { fn(); } catch { /* ignore */ }
   }
 </script>
 
@@ -48,7 +46,7 @@
     foldMarkerGutter, hasLongLine, langExtOf, langGutters,
     lightEditorTheme, parkEditorHistory, placeholderEditorTheme,
     replaceBufferContentSync, restoreOrCreateEditorState, revealEditorLine,
-    securityFindingsKey, splitSelectionIntoLinesSync, type CursorChangeInfo, outsideText,
+    securityFindingsKey, splitSelectionIntoLinesSync, type CursorChangeInfo, outsideText, runMarkField, setRunMark,
   } from './cm-editor-helpers';
   import { isIdeManifestPath } from './cm-ide-manifest';
   import { ui } from '../stores/ui.svelte';
@@ -87,7 +85,7 @@
     onGoToLine?: (() => void) | null; onPasteFromHistory?: (() => void) | null;
     onOpenLocalHistory?: (() => void) | null; onOpenDepAnalyzer?: (() => void) | null;
     onOpenManifestIntention?: ((line: number, dep: CmIdeDepsMod.IdeDepItem | null) => void) | null;
-    onManifestDepsUpdated?: ((items: CmIdeDepsMod.IdeDepItem[]) => void) | null;
+    onManifestDepsUpdated?: ((items: CmIdeDepsMod.IdeDepItem[]) => void) | null; runMark?: { from: number; to: number } | null;
   }
 
   let {
@@ -102,7 +100,7 @@
     onFindUsages = null, onFileStructure = null, onJumpSymbol = null, onNavigateBack = null, onNavigateForward = null,
     onQuickFix = null, onRenameSymbol = null, onFormat = null, onToggleBlame = null,
     securityFindings = [], coverage = null, onDiagnostics = null, onAgentAction = null, onGoToLine = null, onPasteFromHistory = null,
-    onOpenLocalHistory = null, onOpenDepAnalyzer = null, onOpenManifestIntention = null, onManifestDepsUpdated = null, onSave = null, onConsoleAction = null,
+    onOpenLocalHistory = null, onOpenDepAnalyzer = null, onOpenManifestIntention = null, onManifestDepsUpdated = null, onSave = null, onConsoleAction = null, runMark = null,
   }: Props = $props();
 
   let idePrefs = $state<CmIdeThemeType.IdeEditorPreferences | null>(coreThemeMod ? coreThemeMod.readIdeEditorPreferences() : null);
@@ -504,7 +502,7 @@
       wrapCompartment.of(wrapExt((appliedWrap = wrap || Boolean(ideMode && idePrefs?.wordWrap)))),
       placeholderEditorTheme, search({ top: false }),
       themeCompartment.of(themeExt(ui.resolvedScheme, appliedPlain)),
-      lspCompartment.of([]), selectionListener, changeListener,
+      lspCompartment.of([]), selectionListener, changeListener, runMarkField,
       ...(limit > 0 ? [plainWatcher.extension] : []),
       changeFlushHandlers, submitKeymap,
       ...(findOwner
@@ -793,6 +791,7 @@
   $effect(() => { const v = blameByLine; syncIdeEffect('blame', v != null, (m) => m.setBlameLinesEffect.of(v)); });
   $effect(() => { const b = breakpoints, mu = breakpointsMuted; syncIdeEffect('bp', b.length > 0 || !!onToggleBreakpoint, (m) => m.setBreakpointsEffect.of({ breakpoints: b, muted: mu })); });
   $effect(() => { const items = securityFindings; untrack(() => { const key = securityFindingsKey(items); if (view && key !== appliedSecurityKey) { appliedSecurityKey = key; refreshSecurityGutter(view, securityCompartment, items); } }); });
+  $effect(() => { const m = runMark; untrack(() => view?.dispatch({ effects: setRunMark.of(m) })); });
   $effect(() => { const lines = coverage; untrack(() => { if (view && lines !== appliedCoverage) { appliedCoverage = lines; refreshCoverageGutter(view, coverageCompartment, lines); } }); });
   $effect(() => { const v = gutterItems; syncIdeEffect('gutter', v.length > 0, (m) => m.setGutterItemsEffect.of(v)); });
   $effect(() => {

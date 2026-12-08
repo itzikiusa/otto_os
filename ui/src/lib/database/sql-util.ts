@@ -414,30 +414,71 @@ export function analyzeStatement(
 }
 
 /**
- * The statement containing `cursor` (trimmed, no trailing `;`). With a single
- * statement, returns the whole thing. When the cursor sits in trailing
- * whitespace after the last delimiter, returns the nearest preceding statement.
- * A caret at the end of a line, right after its `;`, picks the statement that `;` ends.
+ * Where the statement containing `cursor` sits: `from`/`to` offsets in `sql`
+ * and its `text` (trimmed, no trailing `;`). With a single statement, that
+ * one. A statement owns the rest of the line its `;` ends on, a trailing
+ * comment included, so a caret there picks it. A segment holding only comments
+ * is never a statement. In trailing whitespace after the last statement it is
+ * the nearest preceding one; on a blank line between two statements there is
+ * none (null) — Run must not guess.
  */
-export function statementAtCursor(sql: string, cursor: number, mode: SplitMode = 'sql'): string {
-  if (hasMysqlDelimiter(sql, mode)) return sql.trim();
-  const segs = segments(sql, mode).map((s) => ({
-    ...s,
-    text: stripTrailingSemi(sql.slice(s.from, s.to)),
-  }));
-  const nonEmpty = segs.filter((s) => s.text);
-  if (nonEmpty.length <= 1) return sql.trim().length ? nonEmpty[0]?.text ?? sql.trim() : '';
-  const c = Math.max(0, Math.min(cursor, sql.length));
-  let hit = segs.find((s) => c >= s.from && c < s.to) ?? segs[segs.length - 1];
-  // A caret at the end of a line, just past its `;`, means that line's statement.
-  const prev = segs[segs.indexOf(hit) - 1];
-  const atLineEnd = /^[ \t]*$/.test(sql.slice(hit.from, c)) && /^[ \t]*(\r|\n|$)/.test(sql.slice(c));
-  if (mode !== 'line' && prev?.text && atLineEnd) hit = prev;
-  if (!hit.text) {
-    const before = nonEmpty.filter((s) => s.from <= c);
-    hit = before.length ? before[before.length - 1] : nonEmpty[0];
+export function statementRangeAtCursor(
+  sql: string,
+  cursor: number,
+  mode: SplitMode = 'sql',
+): { from: number; to: number; text: string } | null {
+  const mask = mode === 'line' ? null : codeMask(sql, mode);
+  /** No code in [a, b): only whitespace, comments and `;`. */
+  const blank = (a: number, b: number): boolean => {
+    for (let i = a; i < b; i++) if ((!mask || mask[i]) && !isWs(sql.charCodeAt(i)) && sql[i] !== ';') return false;
+    return true;
+  };
+  const span = (a: number, b: number) => {
+    // The rest of the line a `;` ends belongs to that statement, not this one.
+    const nl = sql.indexOf('\n', a);
+    if (mask && sql[a - 1] === ';' && nl >= 0 && nl < b && mask[nl] && blank(a, nl)) a = nl + 1;
+    while (a < b && isWs(sql.charCodeAt(a))) a++;
+    while (b > a && (isWs(sql.charCodeAt(b - 1)) || (sql[b - 1] === ';' && mask?.[b - 1] !== 0))) b--;
+    return { from: a, to: b, text: sql.slice(a, b) };
+  };
+  if (hasMysqlDelimiter(sql, mode)) {
+    const from = sql.search(/\S/);
+    return { from, to: sql.trimEnd().length, text: sql.trim() };
   }
-  return hit.text;
+  const all = segments(sql, mode);
+  const stmts = all.filter((s) => !blank(s.from, s.to));
+  if (stmts.length <= 1) return stmts[0] ? span(stmts[0].from, stmts[0].to) : null;
+  const c = Math.max(0, Math.min(cursor, sql.length));
+  const hit = all.find((s) => c >= s.from && c < s.to) ?? all[all.length - 1];
+  const prev = stmts.filter((s) => s.to <= hit.from).pop();
+  const lineStart = sql.lastIndexOf('\n', c - 1) + 1;
+  const lineEnd = sql.indexOf('\n', c) < 0 ? sql.length : sql.indexOf('\n', c);
+  if (mask && prev) {
+    const gap = sql.slice(hit.from, c);
+    const sameLine = !/\n/.test(gap.replace(/./gs, (ch, i: number) => (mask[hit.from + i] ? ch : ' ')));
+    if (sameLine && blank(hit.from, c) && blank(c, lineEnd)) return span(prev.from, prev.to);
+    if (!blank(hit.from, hit.to) && blank(hit.from, c) && !/\S/.test(sql.slice(lineStart, lineEnd))) return null;
+  }
+  if (blank(hit.from, hit.to)) {
+    const before = stmts.filter((s) => s.from <= c).pop() ?? stmts[0];
+    return span(before.from, before.to);
+  }
+  return span(hit.from, hit.to);
+}
+
+/** Offsets of the statement ⌘↵ would run, for the editor's quiet mark; null
+ *  when there is none or it spans more than 500 lines (marking costs per line). */
+export function runMarkRange(sql: string, cursor: number, mode: SplitMode = 'sql'): { from: number; to: number } | null {
+  const r = mode === 'line' ? null : statementRangeAtCursor(sql, cursor, mode);
+  if (!r) return null;
+  let lines = 0;
+  for (let i = sql.indexOf('\n', r.from); i >= 0 && i < r.to && lines <= 500; i = sql.indexOf('\n', i + 1)) lines++;
+  return lines > 500 ? null : { from: r.from, to: r.to };
+}
+
+/** The text of {@link statementRangeAtCursor} — `''` when there is none. */
+export function statementAtCursor(sql: string, cursor: number, mode: SplitMode = 'sql'): string {
+  return statementRangeAtCursor(sql, cursor, mode)?.text ?? '';
 }
 
 // `:name`, `{name}` and `{{name}}` at code positions. `:name` skips `::` casts

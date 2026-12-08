@@ -4,11 +4,21 @@ export interface CloseGuardTabInfo {
   name: string;
   edits: number;
   dirtySaved: boolean;
+  /** A query of this tab is still running (closing stops it). */
+  running?: boolean;
 }
 
 export interface CloseGuardPrompt {
   title: string;
   body: string;
+  confirmLabel: string;
+}
+
+/** "2 queries are still running — closing stops them." */
+export function runningNote(running: number): string {
+  return running === 1
+    ? 'A query is still running — closing stops it.'
+    : `${plural(running, 'query', 'queries')} are still running — closing stops them.`;
 }
 
 export function buildCloseConnPrompt(
@@ -27,7 +37,10 @@ export function buildCloseConnPrompt(
       dirtySaved.push(t.name || 'Saved query');
     }
   }
-  if (totalEdits === 0 && dirtySaved.length === 0) return null;
+  const running = tabs.filter((t) => t.running).length;
+  if (totalEdits === 0 && dirtySaved.length === 0) {
+    return running ? { title: `Close “${connName}” while a query runs?`, body: runningNote(running), confirmLabel: 'Close & stop' } : null;
+  }
 
   const parts: string[] = [];
   if (totalEdits > 0) {
@@ -42,6 +55,7 @@ export function buildCloseConnPrompt(
   }
   return {
     title: `Close “${connName}” with unsaved changes?`,
-    body: `You have ${parts.join(' and ')} that aren’t saved to the database yet. Closing discards them.`,
+    body: `You have ${parts.join(' and ')} that aren’t saved to the database yet. Closing discards them.${running ? ` ${runningNote(running)}` : ''}`,
+    confirmLabel: 'Close & discard',
   };
 }

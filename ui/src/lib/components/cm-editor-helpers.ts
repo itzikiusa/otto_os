@@ -15,13 +15,14 @@ import {
   EditorSelection,
   EditorState,
   Prec,
+  StateEffect,
+  StateField,
   type ChangeSpec,
   type Extension,
   type SelectionRange,
-  type StateEffect,
   type Text,
 } from '@codemirror/state';
-import { crosshairCursor, EditorView, gutter, keymap, rectangularSelection } from '@codemirror/view';
+import { crosshairCursor, Decoration, EditorView, gutter, keymap, rectangularSelection, type DecorationSet } from '@codemirror/view';
 import {
   forgetEditorState,
   loadEditorState,
@@ -755,3 +756,25 @@ export function createEditorStateCache() {
 
 // Re-exported so the shared editor needs no extra import line (see cm-outside-text.ts).
 export { outsideText } from './cm-outside-text.ts';
+
+/** Marks the lines of a range (`setRunMark.of({ from, to })`, null clears):
+ *  the query editor's statement that ⌘↵ will run. Mapped through edits until
+ *  the next mark arrives. */
+export const setRunMark = StateEffect.define<{ from: number; to: number } | null>();
+const runMarkLine = Decoration.line({ class: 'cm-run-stmt' });
+export const runMarkField = [
+  StateField.define<DecorationSet>({
+    create: () => Decoration.none,
+    update(deco, tr) {
+      const e = tr.effects.findLast((x) => x.is(setRunMark));
+      if (!e) return deco.map(tr.changes);
+      const doc = tr.state.doc, m = e.value as { from: number; to: number } | null;
+      if (!m || m.to > doc.length) return Decoration.none;
+      const marks = [];
+      for (let n = doc.lineAt(m.from).number, last = doc.lineAt(m.to).number; n <= last; n++) marks.push(runMarkLine.range(doc.line(n).from));
+      return Decoration.set(marks);
+    },
+    provide: (f) => EditorView.decorations.from(f),
+  }),
+  EditorView.baseTheme({ '.cm-run-stmt': { boxShadow: 'inset 2px 0 0 var(--border-strong)' } }),
+];

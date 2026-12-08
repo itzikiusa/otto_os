@@ -123,15 +123,25 @@ export function parseProcesses(
   }));
 }
 
-/** How many rows are running a statement: an idle PostgreSQL session
- *  (`idle`, `idle in transaction`…) and a MySQL `Sleep` connection aren't. */
-export function runningCount(engine: ProcessEngine, rows: readonly ProcessRow[]): number {
-  if (engine === 'postgres') return rows.filter((r) => r.state.split(' · ')[0] === 'active').length;
-  if (engine === 'mysql') return rows.filter((r) => !r.state.startsWith('Sleep')).length;
-  return rows.length;
+/** Whether a row is running a statement: an idle PostgreSQL session (`idle`,
+ *  `idle in transaction`…, whatever it waits on), a MySQL `Sleep` connection
+ *  or `Daemon` thread aren't. */
+export function isRunning(engine: ProcessEngine, r: Pick<ProcessRow, 'state'>): boolean {
+  if (engine === 'postgres') return r.state.split(' · ')[0] === 'active';
+  if (engine === 'mysql') return !/^(Sleep|Daemon)\b/.test(r.state);
+  return true;
 }
 
-/** `query` stops the statement; `connection` (PostgreSQL only) closes the session. */
+export function runningCount(engine: ProcessEngine, rows: readonly ProcessRow[]): number {
+  return rows.filter((r) => isRunning(engine, r)).length;
+}
+
+/** Running rows first, the longest-running first — where a stuck statement is. */
+export function byRunningTime(engine: ProcessEngine, rows: readonly ProcessRow[]): ProcessRow[] {
+  return [...rows].sort((a, b) => Number(isRunning(engine, b)) - Number(isRunning(engine, a)) || (b.seconds ?? 0) - (a.seconds ?? 0));
+}
+
+/** `query` stops the statement; `connection` (PostgreSQL, MySQL) closes the session. */
 export type KillAction = 'query' | 'connection';
 
 export interface KillChoice {
@@ -155,14 +165,18 @@ export function killChoices(engine: ProcessEngine): KillChoice[] {
   if (engine === 'mongodb') {
     return [{ action: 'query', label: 'Kill', title: 'Kill operation', effect: 'Stop this operation (killOp).' }];
   }
-  return [{ action: 'query', label: 'Kill', title: 'Kill query', effect: 'Stop this statement. The connection stays open.' }];
+  const query: KillChoice = { action: 'query', label: 'Kill', title: 'Kill query', effect: 'Stop this statement. The connection stays open.' };
+  if (engine !== 'mysql') return [query];
+  // A Sleep connection inside an open transaction holds its locks and runs no
+  // statement: only closing it (KILL CONNECTION) releases them.
+  return [query, { action: 'connection', label: 'Kill connection', title: 'Kill connection', effect: 'Close this connection (KILL CONNECTION). Its open transaction is rolled back and the client is disconnected.' }];
 }
 
 const PG_MAX_PID = 2_147_483_647;
 
 /** The statement that stops `p`, or null when its id is not a valid one. */
 export function killSql(engine: ProcessEngine, p: Pick<ProcessRow, 'id'>, action: KillAction = 'query'): string | null {
-  if (engine === 'mysql') return action === 'query' && /^\d+$/.test(p.id) ? `KILL QUERY ${p.id}` : null;
+  if (engine === 'mysql') return /^\d+$/.test(p.id) ? `KILL ${action === 'connection' ? 'CONNECTION' : 'QUERY'} ${p.id}` : null;
   if (engine === 'postgres') {
     // A pid is a positive int4: only digits ever reach the statement.
     if (!/^\d{1,10}$/.test(p.id) || Number(p.id) < 1 || Number(p.id) > PG_MAX_PID) return null;

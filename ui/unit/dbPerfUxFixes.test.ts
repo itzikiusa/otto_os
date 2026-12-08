@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { buildAllHistoryPath } from '../src/modules/database/history-all.ts';
 import { buildCloseConnPrompt } from '../src/modules/database/conn-close-prompt.ts';
+import { closedTabCount, discardConfirmPrompt, popClosedTab, pushClosedTabs } from '../src/modules/database/queryTabClose.ts';
 import { reconcileReviewDrafts } from '../src/modules/database/review-reconcile.ts';
 import { partitionSelectedForDelete } from '../src/modules/database/delete-guard-pure.ts';
 import {
@@ -43,6 +44,21 @@ test('buildCloseConnPrompt returns null for clean tabs and lists dirty parked/li
   assert.match(prompt.title, /prod-db/);
   assert.match(prompt.body, /Users \(2 edits\)/);
   assert.match(prompt.body, /Orders/);
+});
+
+test('closing a connection or tab with a query still running asks first (C-088)', () => {
+  const p = buildCloseConnPrompt('prod-db', [{ name: 'Q1', edits: 0, dirtySaved: false, running: true }]);
+  assert.ok(p, 'a running query alone is reason to ask');
+  assert.match(p.body, /still running — closing stops it/);
+  assert.equal(p.confirmLabel, 'Close & stop');
+  const both = buildCloseConnPrompt('prod-db', [
+    { name: 'Users', edits: 1, dirtySaved: false, running: true },
+    { name: 'Q2', edits: 0, dirtySaved: false, running: true },
+  ]);
+  assert.match(both!.body, /Users \(1 edit\).*2 queries are still running/);
+  assert.equal(discardConfirmPrompt(0, [], 0), null);
+  assert.match(discardConfirmPrompt(0, [], 1)!.title, /Stop the running query/);
+  assert.match(discardConfirmPrompt(2, [], 1)!.body, /will be lost\. A query is still running/);
 });
 
 test('reconcileReviewDrafts keeps drafts whose generated statements were modified or removed', () => {
@@ -162,4 +178,16 @@ test('diagram SVG export uses >= 11px text and widens cards for long columns', (
   });
   assert.ok(!svg.includes('font-size="10"'));
   assert.ok(svg.includes(`rect width="${w}"`));
+});
+
+test('the reopen-closed-tab stack is per connection and capped at ten (C-127)', () => {
+  const tab = (name: string) => ({ name, statement: `SELECT '${name}'`, vars: {}, timeout_ms: null, mask: false, viewMode: null, agent: null, uid: name });
+  pushClosedTabs('dev-c127', [tab('cleanup')]);
+  assert.equal(closedTabCount('prod-c127'), 0);
+  assert.equal(popClosedTab('prod-c127'), null, 'a tab closed on dev never reopens on prod');
+  assert.equal(popClosedTab('dev-c127')?.name, 'cleanup');
+  assert.equal(popClosedTab('dev-c127'), null);
+  pushClosedTabs('dev-c127', Array.from({ length: 12 }, (_, i) => tab(`t${i}`)));
+  assert.equal(closedTabCount('dev-c127'), 10);
+  assert.equal(popClosedTab('dev-c127')?.name, 't11', 'most recent first');
 });

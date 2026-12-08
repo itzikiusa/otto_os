@@ -21,7 +21,7 @@
   import { loadErrorText } from '../../lib/loadError';
   import { database } from '../../lib/stores/database.svelte';
   import { isWriteBlocked } from '../../lib/stores/database/model';
-  import { PROCESS_SQL, killChoices, killNotDone, killSql, parseProcesses, processEngine, processNotices, queryPreview, runningCount, type KillChoice, type ProcessRow } from './process-list';
+  import { PROCESS_SQL, killChoices, killNotDone, killSql, parseProcesses, processEngine, processNotices, queryPreview, runningCount, byRunningTime, isRunning, type KillChoice, type ProcessRow } from './process-list';
 
   let { conn, onclose }: { conn: Connection; onclose: () => void } = $props();
 
@@ -38,18 +38,15 @@
   let autoRefresh = $state(false);
   const expandedIds = new SvelteSet<string>();
 
-  function isActiveRow(p: ProcessRow): boolean {
-    const st = (p.state ?? '').trim().toLowerCase();
-    return st !== 'sleep' && st !== 'idle' && st !== 'daemon';
-  }
   function toggleExpand(id: string): void {
     if (expandedIds.has(id)) expandedIds.delete(id);
     else expandedIds.add(id);
   }
   const filteredRows = $derived.by(() => {
     const q = search.trim().toLowerCase();
-    return rows.filter((p) => {
-      if (activeOnly && !isActiveRow(p)) return false;
+    if (!engine) return rows;
+    return byRunningTime(engine, rows).filter((p) => {
+      if (activeOnly && !isRunning(engine, p)) return false;
       if (!q) return true;
       return (
         p.id.toLowerCase().includes(q) ||
