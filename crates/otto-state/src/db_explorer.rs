@@ -49,6 +49,30 @@ pub struct HistoryEntry {
 /// change); only the list payload is a preview.
 pub const HISTORY_PREVIEW_CHARS: i64 = 16 * 1024;
 
+/// Credential literals that must not reach history: MySQL `IDENTIFIED [WITH
+/// plugin] BY '…'` and `SET PASSWORD [FOR u] = '…'`, Postgres `PASSWORD '…'`,
+/// Redis `AUTH …` and `CONFIG SET requirepass|masterauth …`. A plain
+/// `password` column or `WHERE password = '…'` is left alone.
+fn redact_credentials(statement: &str) -> std::borrow::Cow<'_, str> {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static SQL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?i)(\bIDENTIFIED\s+(?:WITH\s+\S+\s+)?BY\s*|\bSET\s+PASSWORD(?:\s+FOR\s+\S+)?\s*=\s*|\bPASSWORD\s+)(?:'(?:[^'\\]|\\.|'')*'|"(?:[^"\\]|\\.)*")"#,
+        )
+        .expect("valid regex")
+    });
+    static REDIS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?im)^([ \t]*(?:AUTH|CONFIG[ \t]+SET[ \t]+(?:requirepass|masterauth))[ \t]+)\S.*$")
+            .expect("valid regex")
+    });
+    let sql = SQL.replace_all(statement, "${1}'***'");
+    if !REDIS.is_match(&sql) {
+        return sql;
+    }
+    std::borrow::Cow::Owned(REDIS.replace_all(&sql, "${1}***").into_owned())
+}
+
 /// Column list for history LIST queries: the statement is clipped in SQL so the
 /// full text never leaves SQLite.
 const HISTORY_LIST_COLS: &str = "id, connection_id, ok, duration_ms, row_count, error, user_id, \
@@ -271,7 +295,7 @@ impl DbExplorerRepo {
         .bind(&id)
         .bind(connection_id)
         .bind(user_id)
-        .bind(statement)
+        .bind(redact_credentials(statement).as_ref())
         .bind(i64::from(ok))
         .bind(duration_ms)
         .bind(row_count)
@@ -838,6 +862,23 @@ mod tests {
         assert_eq!(all.len(), 2, "unfiltered view must return both entries");
     }
 
+    #[test]
+    fn credentials_are_redacted_before_history() {
+        for (input, want) in [
+            ("CREATE USER 'bob'@'%' IDENTIFIED BY 's3cr''et'", "CREATE USER 'bob'@'%' IDENTIFIED BY '***'"),
+            ("ALTER USER bob IDENTIFIED WITH caching_sha2_password BY \"pw\"", "ALTER USER bob IDENTIFIED WITH caching_sha2_password BY '***'"),
+            ("SET PASSWORD FOR 'bob'@'%' = 'pw'", "SET PASSWORD FOR 'bob'@'%' = '***'"),
+            ("ALTER ROLE bob WITH ENCRYPTED PASSWORD 'pw' VALID UNTIL 'infinity'", "ALTER ROLE bob WITH ENCRYPTED PASSWORD '***' VALID UNTIL 'infinity'"),
+            ("AUTH default hunter2", "AUTH ***"),
+            ("GET k\nauth hunter2\nGET j", "GET k\nauth ***\nGET j"),
+            ("CONFIG SET requirepass hunter2", "CONFIG SET requirepass ***"),
+            ("SELECT password FROM users WHERE password = 'x'", "SELECT password FROM users WHERE password = 'x'"),
+            ("CONFIG SET maxmemory 1gb", "CONFIG SET maxmemory 1gb"),
+        ] {
+            assert_eq!(redact_credentials(input), want, "{input}");
+        }
+    }
+
     /// `user_id` is stored in the row and visible via `list_history`.
     #[tokio::test]
     async fn history_user_id_is_recorded() {
@@ -851,8 +892,16 @@ mod tests {
         repo.add_history(&conn_id, &user_a, "SELECT 42", true, 7, 1, None)
             .await
             .unwrap();
+        repo.add_history(&conn_id, &user_a, "AUTH hunter2", true, 1, 0, None)
+            .await
+            .unwrap();
 
-        let all = repo.list_history(&conn_id, 100).await.unwrap();
+        let mut all = repo.list_history(&conn_id, 100).await.unwrap();
+        assert!(
+            all.iter().any(|e| e.statement == "AUTH ***"),
+            "a credential never reaches the history row"
+        );
+        all.retain(|e| e.statement == "SELECT 42");
         assert_eq!(all.len(), 1);
         assert_eq!(
             all[0].user_id.as_deref(),
