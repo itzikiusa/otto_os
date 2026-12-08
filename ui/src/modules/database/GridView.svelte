@@ -800,6 +800,7 @@
     if (mini || !result || flow.editing || flow.reviewSql || flow.viewer || flow.docEditor) return;
     // Typing in the filter row must not move the cell cursor.
     if ((e.target as HTMLElement | null)?.closest('.filter-row')) return;
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && e.code === 'KeyS' && flow.pendingCells > 0) return void (e.preventDefault(), flow.reviewPending()); // C-291
     const nRows = viewRows.length;
     const nCols = cols.length; // display positions (hidden columns are not in `cols`)
     if (nRows === 0 || nCols === 0) return;

@@ -1020,7 +1020,7 @@
       return;
     }
     // ⌘S saves linked saved query in place; unlinked ⌘S or ⇧⌘S opens the Save bar.
-    if (cmd && !e.altKey && e.code === 'KeyS') {
+    if (cmd && !e.altKey && e.code === 'KeyS' && !(database.livePendingEdits > 0 && document.activeElement?.closest('[data-grid-frame]'))) { // in the grid with edits, GridView reviews them (C-291)
       e.preventDefault();
       if (!canEdit || !hasStatement) return;
       if (!e.shiftKey && savedLinked) void saveInPlace(); else void openSave();
