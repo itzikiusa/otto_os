@@ -6,10 +6,13 @@ import {
   autocompletion,
   closeBrackets,
   closeBracketsKeymap,
+  closeCompletion,
+  completionStatus,
+  selectedCompletion,
   startCompletion,
   type CompletionSource,
 } from '@codemirror/autocomplete';
-import { history, historyField, historyKeymap } from '@codemirror/commands';
+import { history, historyField, historyKeymap, insertNewlineAndIndent } from '@codemirror/commands';
 import { foldedRanges, foldGutter, unfoldEffect } from '@codemirror/language';
 import {
   EditorSelection,
@@ -305,7 +308,16 @@ export function createCompletionExtension(
       queueMicrotask(() => startCompletion(v));
     }
   });
-  return [autocompletion({ override: [completionSource], activateOnTyping: true, maxRenderedOptions: 40 }), autoTrigger];
+  // Enter on a suggestion equal to the word just typed (`FROM users⏎`) is a newline, not a no-op accept.
+  const enterOnTypedWord = Prec.highest(keymap.of([{ key: 'Enter', run: (v) => {
+    const c = completionStatus(v.state) === 'active' ? selectedCompletion(v.state) : null;
+    const text = c && (typeof c.apply === 'string' ? c.apply : c.apply ? null : c.label);
+    const at = v.state.selection.main.head - (text?.length ?? 0);
+    if (!text || at < 0 || v.state.sliceDoc(at, at + text.length) !== text || /[\w$]/.test(v.state.sliceDoc(Math.max(0, at - 1), at))) return false;
+    closeCompletion(v);
+    return insertNewlineAndIndent(v);
+  } }]));
+  return [autocompletion({ override: [completionSource], activateOnTyping: true, maxRenderedOptions: 40 }), autoTrigger, enterOnTypedWord];
 }
 
 export function splitSelectionIntoLinesSync(view: EditorView): boolean {
