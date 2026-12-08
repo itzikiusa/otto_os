@@ -4,6 +4,7 @@
 //! normal guarded `run` path, so the write guard / history / masking all apply
 //! with no new safety code. v1 targets SQL engines.
 
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 
@@ -73,6 +74,9 @@ pub struct ParsedTable {
 ///   first-seen order; missing keys become `null`.
 /// - JSON: a single array of objects; same key-union rule.
 pub fn parse_rows(format: ImportFormat, bytes: &[u8]) -> Result<ParsedTable> {
+    // Excel's "CSV UTF-8" (and some JSON writers) start with a UTF-8 BOM;
+    // left in place it becomes part of the first column's name.
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
         return Err(Error::Invalid("import file is empty".into()));
     }
@@ -92,26 +96,79 @@ pub fn parse_rows(format: ImportFormat, bytes: &[u8]) -> Result<ParsedTable> {
                         "import exceeds {MAX_IMPORT_ROWS} rows; split the file into smaller batches"
                     )));
                 }
-                let val: Value = serde_json::from_str(line)
+                let raw: Box<RawValue> = serde_json::from_str(line)
                     .map_err(|e| Error::Invalid(format!("invalid NDJSON: {e}")))?;
-                objects.push(val);
+                objects.push(exact_value(&raw)?);
             }
             parse_objects(objects)
         }
         ImportFormat::Json => {
-            let v: Value = serde_json::from_slice(bytes)
+            let raw: Box<RawValue> = serde_json::from_slice(bytes)
                 .map_err(|e| Error::Invalid(format!("invalid JSON: {e}")))?;
-            let Value::Array(arr) = v else {
+            let Ok(arr) = serde_json::from_str::<Vec<Box<RawValue>>>(raw.get()) else {
                 return Err(Error::Invalid(
                     "JSON import must be an array of objects".into(),
                 ));
             };
-            parse_objects(arr)
+            parse_objects(arr.iter().map(|r| exact_value(r)).collect::<Result<_>>()?)
         }
         ImportFormat::Parquet | ImportFormat::Arrow | ImportFormat::Orc => Err(Error::Invalid(
             "Parquet, Arrow and ORC imports are supported for ClickHouse only".into(),
         )),
     }
+}
+
+/// Parse one JSON record keeping its top-level numbers exact: serde_json
+/// (without `arbitrary_precision`) reads a number past i64/u64, or with more
+/// than 15 significant digits, through f64 and rounds it. Such a number is kept
+/// as its source digits in a string, which the SQL engines convert to the
+/// column's numeric type exactly. Anything that is not an object is returned
+/// as parsed, for `parse_objects` to reject.
+fn exact_value(raw: &RawValue) -> Result<Value> {
+    match serde_json::from_str::<ExactRecord>(raw.get()) {
+        Ok(record) => Ok(Value::Object(record.0)),
+        Err(_) => serde_json::from_str(raw.get())
+            .map_err(|e| Error::Invalid(format!("invalid JSON: {e}"))),
+    }
+}
+
+/// A JSON object whose number fields keep their source digits (see
+/// [`exact_value`]).
+struct ExactRecord(Map<String, Value>);
+
+impl<'de> serde::Deserialize<'de> for ExactRecord {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ExactRecord;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<ExactRecord, A::Error> {
+                let mut out = Map::new();
+                while let Some((k, raw)) = map.next_entry::<String, Box<RawValue>>()? {
+                    let text = raw.get();
+                    let v: Value = serde_json::from_str(text).map_err(serde::de::Error::custom)?;
+                    let rounded = matches!(&v, Value::Number(n) if n.is_f64())
+                        && significant_digits(text) > 15;
+                    out.insert(k, if rounded { Value::String(text.to_string()) } else { v });
+                }
+                Ok(ExactRecord(out))
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+/// Significant digits of a JSON number's mantissa (leading zeros and the
+/// exponent excluded). A number with 15 or fewer round-trips through f64.
+fn significant_digits(number: &str) -> usize {
+    let mantissa = number.split(['e', 'E']).next().unwrap_or("");
+    let digits = mantissa.bytes().filter(u8::is_ascii_digit);
+    digits.skip_while(|&b| b == b'0').count()
 }
 
 /// Build a `ParsedTable` from a list of JSON objects, unioning keys in first-seen
@@ -168,21 +225,41 @@ fn parse_objects(objects: Vec<Value>) -> Result<ParsedTable> {
 /// delimiters, quotes, and newlines). First record = header. Streams rows
 /// directly into `Vec<Vec<Value>>` with explicit column, row, cell, and field
 /// bounds so bounded uploads never build two full matrices in memory.
+///
+/// An unquoted empty field is SQL NULL (what an Otto CSV export writes for
+/// NULL); a quoted empty field (`""`) is the empty string. A quote opens a
+/// quoted run only at the start of a field, so `12" monitor` is literal text.
+/// TSV reads the TabSeparated escapes `\t`, `\n`, `\r` and `\\` that the
+/// export writes; any other backslash is kept as is.
 fn parse_delimited(bytes: &[u8], delim: char) -> Result<ParsedTable> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| Error::Invalid("import file is not valid UTF-8".into()))?;
+    let tsv = delim == '\t';
     let mut field = String::new();
-    let mut record: Vec<String> = Vec::new();
+    let mut quoted = false;
+    let mut record: Vec<Value> = Vec::new();
     let mut columns: Option<Vec<String>> = None;
     let mut rows: Vec<Vec<Value>> = Vec::new();
     let mut in_quotes = false;
     let mut chars = text.chars().peekable();
 
-    let flush_record = |record: &mut Vec<String>,
+    let take_field = |field: &mut String, quoted: &mut bool| -> Value {
+        if field.is_empty() && !std::mem::take(quoted) {
+            Value::Null
+        } else {
+            *quoted = false;
+            Value::String(std::mem::take(field))
+        }
+    };
+
+    let flush_record = |record: &mut Vec<Value>,
                         columns: &mut Option<Vec<String>>,
                         rows: &mut Vec<Vec<Value>>|
      -> Result<()> {
-        if record.is_empty() || (record.len() == 1 && record[0].is_empty()) {
+        // A blank line is skipped, except in a one-column file where it is a
+        // NULL value of that column.
+        let blank = record.is_empty() || (record.len() == 1 && record[0].is_null());
+        if blank && columns.as_ref().is_none_or(|c| c.len() != 1) {
             record.clear();
             return Ok(());
         }
@@ -193,7 +270,15 @@ fn parse_delimited(bytes: &[u8], delim: char) -> Result<ParsedTable> {
                         "import exceeds {MAX_IMPORT_COLUMNS} columns; split the file or project fewer fields"
                     )));
                 }
-                *columns = Some(std::mem::take(record));
+                *columns = Some(
+                    record
+                        .drain(..)
+                        .map(|v| match v {
+                            Value::String(s) => s,
+                            _ => String::new(),
+                        })
+                        .collect(),
+                );
             }
             Some(cols) => {
                 if record.len() != cols.len() {
@@ -214,7 +299,7 @@ fn parse_delimited(bytes: &[u8], delim: char) -> Result<ParsedTable> {
                         "import exceeds {MAX_EXPANDED_CELLS} cells (rows × columns); split the file into smaller batches"
                     )));
                 }
-                rows.push(record.drain(..).map(Value::String).collect());
+                rows.push(std::mem::take(record));
             }
         }
         Ok(())
@@ -240,25 +325,41 @@ fn parse_delimited(bytes: &[u8], delim: char) -> Result<ParsedTable> {
                     in_quotes = false;
                 }
             }
-            '"' => in_quotes = true,
+            '"' if field.is_empty() && !quoted => {
+                in_quotes = true;
+                quoted = true;
+            }
+            '\\' if tsv && !in_quotes => {
+                let unescaped = match chars.peek() {
+                    Some('t') => Some('\t'),
+                    Some('n') => Some('\n'),
+                    Some('r') => Some('\r'),
+                    Some('\\') => Some('\\'),
+                    _ => None,
+                };
+                if unescaped.is_some() {
+                    chars.next();
+                }
+                push_char(&mut field, unescaped.unwrap_or('\\'))?;
+            }
             _ if c == delim && !in_quotes => {
                 if columns.is_none() && record.len() >= MAX_IMPORT_COLUMNS {
                     return Err(Error::Invalid(format!(
                         "import exceeds {MAX_IMPORT_COLUMNS} columns; split the file or project fewer fields"
                     )));
                 }
-                record.push(std::mem::take(&mut field));
+                record.push(take_field(&mut field, &mut quoted));
             }
             '\n' if !in_quotes => {
-                record.push(std::mem::take(&mut field));
+                record.push(take_field(&mut field, &mut quoted));
                 flush_record(&mut record, &mut columns, &mut rows)?;
             }
             '\r' if !in_quotes => {} // swallow CR (CRLF)
             _ => push_char(&mut field, c)?,
         }
     }
-    if !field.is_empty() || !record.is_empty() {
-        record.push(field);
+    if !field.is_empty() || quoted || !record.is_empty() {
+        record.push(take_field(&mut field, &mut quoted));
         flush_record(&mut record, &mut columns, &mut rows)?;
     }
     let columns =
@@ -269,30 +370,9 @@ fn parse_delimited(bytes: &[u8], delim: char) -> Result<ParsedTable> {
 /// Coerce parsed delimited string cells to inferred JSON scalars in place so
 /// MongoDB imports do not allocate a second full table copy.
 pub fn coerce_rows_in_place(rows: &mut [Vec<Value>]) {
-    for row in rows {
-        for cell in row.iter_mut() {
-            let next = match cell {
-                Value::String(s) => {
-                    let trimmed = s.trim();
-                    if trimmed.is_empty() {
-                        Some(Value::Null)
-                    } else if trimmed.eq_ignore_ascii_case("true") {
-                        Some(Value::Bool(true))
-                    } else if trimmed.eq_ignore_ascii_case("false") {
-                        Some(Value::Bool(false))
-                    } else if let Ok(n) = trimmed.parse::<i64>() {
-                        Some(Value::from(n))
-                    } else if let Ok(f) = trimmed.parse::<f64>() {
-                        f.is_finite()
-                            .then(|| serde_json::Number::from_f64(f).map(Value::Number))
-                            .flatten()
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-            if let Some(v) = next {
+    for cell in rows.iter_mut().flatten() {
+        if let Value::String(s) = cell {
+            if let Some(v) = infer_scalar(s) {
                 *cell = v;
             }
         }
@@ -362,32 +442,40 @@ pub fn sql_string_literal(v: &Value, flavor: SqlFlavor) -> String {
 /// infer types here or every field lands as a string — this is that inference,
 /// applied by the Mongo import path for delimited formats only.
 pub fn coerce_scalar(v: &Value) -> Value {
-    let Value::String(s) = v else {
-        return v.clone();
-    };
+    match v {
+        Value::String(s) => infer_scalar(s).unwrap_or_else(|| v.clone()),
+        _ => v.clone(),
+    }
+}
+
+/// The inference behind [`coerce_scalar`]; `None` keeps the text. Digit
+/// strings a number would change stay text: a leading zero (`007`, zip codes),
+/// a leading `+` (phone numbers) and an integer too long for i64 (ids).
+fn infer_scalar(s: &str) -> Option<Value> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
-        return Value::Null;
+        return Some(Value::Null);
     }
     if trimmed.eq_ignore_ascii_case("true") {
-        return Value::Bool(true);
+        return Some(Value::Bool(true));
     }
     if trimmed.eq_ignore_ascii_case("false") {
-        return Value::Bool(false);
+        return Some(Value::Bool(false));
+    }
+    let unsigned = trimmed.strip_prefix('-').unwrap_or(trimmed);
+    let b = unsigned.as_bytes();
+    if trimmed.starts_with('+') || (b.len() > 1 && b[0] == b'0' && b[1].is_ascii_digit()) {
+        return None;
     }
     if let Ok(i) = trimmed.parse::<i64>() {
-        return Value::from(i);
+        return Some(Value::from(i));
     }
-    // Only accept a float that round-trips to a finite JSON number (rejects
-    // "NaN"/"inf" and preserves things like leading-zero strings as text).
-    if let Ok(f) = trimmed.parse::<f64>() {
-        if f.is_finite() {
-            if let Some(n) = serde_json::Number::from_f64(f) {
-                return Value::Number(n);
-            }
-        }
+    if b.iter().all(u8::is_ascii_digit) {
+        return None;
     }
-    Value::String(s.clone())
+    // Only a float that is a finite JSON number (rejects "NaN"/"inf").
+    let f = trimmed.parse::<f64>().ok().filter(|f| f.is_finite())?;
+    serde_json::Number::from_f64(f).map(Value::Number)
 }
 
 /// The SQL flavor an `INSERT` is rendered for — decides identifier quoting AND
@@ -676,11 +764,80 @@ mod tests {
         assert_eq!(coerce_scalar(&json!("   ")), json!(null));
         // Non-numeric / non-bool text stays a string.
         assert_eq!(coerce_scalar(&json!("Ada")), json!("Ada"));
-        // A phone-like string with a leading zero is NOT a valid i64 with the
-        // zero preserved — parse::<i64> drops it, so keep it as text.
-        assert_eq!(coerce_scalar(&json!("007")), json!(7)); // documents the behavior
-                                                            // NaN/inf are not coerced.
+        // Digit strings a number would change stay text (C-399).
+        assert_eq!(coerce_scalar(&json!("007")), json!("007"));
+        assert_eq!(coerce_scalar(&json!("-007")), json!("-007"));
+        assert_eq!(coerce_scalar(&json!("+972501234567")), json!("+972501234567"));
+        assert_eq!(
+            coerce_scalar(&json!("12345678901234567890")),
+            json!("12345678901234567890")
+        );
+        assert_eq!(coerce_scalar(&json!("0")), json!(0));
+        assert_eq!(coerce_scalar(&json!("0.5")), json!(0.5));
+        // NaN/inf are not coerced.
         assert_eq!(coerce_scalar(&json!("NaN")), json!("NaN"));
+        // The in-place pass applies the same rules.
+        let mut rows = vec![vec![json!("007"), json!("42"), json!("")]];
+        coerce_rows_in_place(&mut rows);
+        assert_eq!(rows[0], vec![json!("007"), json!(42), json!(null)]);
+    }
+
+    #[test]
+    fn csv_unquoted_empty_is_null_and_quoted_empty_is_text() {
+        let p = parse_rows(ImportFormat::Csv, b"a,b\n1,\n2,\"\"\n").unwrap();
+        assert_eq!(p.rows, vec![vec![json!("1"), json!(null)], vec![json!("2"), json!("")]]);
+        let p = parse_rows(ImportFormat::Csv, b"a,b\n,x").unwrap();
+        assert_eq!(p.rows, vec![vec![json!(null), json!("x")]]);
+    }
+
+    #[test]
+    fn one_column_file_keeps_blank_values_as_null() {
+        let p = parse_rows(ImportFormat::Csv, b"v\n1\n\n3").unwrap();
+        assert_eq!(p.rows, vec![vec![json!("1")], vec![json!(null)], vec![json!("3")]]);
+        // A wider file still skips a blank line, and "" is a value.
+        let p = parse_rows(ImportFormat::Csv, b"a,b\n1,2\n\n3,4\n").unwrap();
+        assert_eq!(p.rows.len(), 2);
+        let p = parse_rows(ImportFormat::Csv, b"v\n\"\"\n").unwrap();
+        assert_eq!(p.rows, vec![vec![json!("")]]);
+    }
+
+    #[test]
+    fn quote_inside_an_unquoted_field_is_literal() {
+        let p = parse_rows(ImportFormat::Csv, b"id,name\n1,12\" monitor\n2,ok").unwrap();
+        assert_eq!(
+            p.rows,
+            vec![vec![json!("1"), json!("12\" monitor")], vec![json!("2"), json!("ok")]]
+        );
+    }
+
+    #[test]
+    fn utf8_bom_is_not_part_of_the_first_column() {
+        let p = parse_rows(ImportFormat::Csv, "\u{feff}id,name\n1,a".as_bytes()).unwrap();
+        assert_eq!(p.columns, vec!["id", "name"]);
+        let p = parse_rows(ImportFormat::Ndjson, "\u{feff}{\"id\":1}".as_bytes()).unwrap();
+        assert_eq!(p.columns, vec!["id"]);
+    }
+
+    #[test]
+    fn tsv_reads_tab_separated_escapes() {
+        let p = parse_rows(ImportFormat::Tsv, b"a\tb\na\\tb\\nc\tC:\\\\x\\q\n").unwrap();
+        assert_eq!(p.rows, vec![vec![json!("a\tb\nc"), json!("C:\\x\\q")]]);
+    }
+
+    #[test]
+    fn json_numbers_keep_their_digits() {
+        let body = br#"[{"n":123456789012345678901234567890.123456789,"i":12345678901234567890123,"f":2.5,"k":7}]"#;
+        let p = parse_rows(ImportFormat::Json, body).unwrap();
+        let stmt = build_insert_batch("t", &p.columns, &p.rows, SqlFlavor::Postgres);
+        assert!(stmt.contains("123456789012345678901234567890.123456789"), "{stmt}");
+        assert!(stmt.contains("12345678901234567890123"), "{stmt}");
+        assert_eq!(p.rows[0][2], json!(2.5));
+        assert_eq!(p.rows[0][3], json!(7));
+        let p = parse_rows(ImportFormat::Ndjson, b"{\"n\":0.12345678901234567890}\n").unwrap();
+        assert_eq!(p.rows[0][0], json!("0.12345678901234567890"));
+        // Not objects: still refused with the same message.
+        assert!(parse_rows(ImportFormat::Json, b"[1]").unwrap_err().to_string().contains("JSON object"));
+        assert!(parse_rows(ImportFormat::Json, b"{}").unwrap_err().to_string().contains("array of objects"));
     }
 
     #[test]
