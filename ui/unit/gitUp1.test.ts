@@ -35,3 +35,63 @@ test('G-008: a passed safety check acks the push, then opens the PR', async () =
   await state.create();
   assert.deepEqual(calls, ['preflight feat', 'push {"branch":"feat","preflight_ack":true}', 'open pr']);
 });
+
+const mergeModal = new URL('../src/modules/git/PrMergeModal.svelte', import.meta.url);
+
+function probeState(heads: string[], state = 'open') {
+  const reads: string[] = [];
+  const st = componentFunctions(mergeModal, ['probe'], {
+    probeTick: 0, headMoves: 0, liveHead: null, liveState: null, checks: null, readiness: null,
+    headLoading: true, checksLoading: true, readinessLoading: true, checksError: false, readinessError: false,
+    api: { get: async (p: string) => {
+      reads.push(p.replace('/repos/r/prs/7', '') || 'pr');
+      if (p.endsWith('/checks')) return { ci: { state: 'success' }, checks: [] };
+      if (p.endsWith('/readiness')) return { unpushed: 0 };
+      return { head_sha: heads.shift(), state };
+    } },
+  });
+  return { st, reads };
+}
+
+test('G-342: the head is read before and after the probes; a move re-runs them instead of pinning', async () => {
+  const { st, reads } = probeState(['aaa', 'bbb']);
+  await st.probe('r', 7, () => true);
+  assert.deepEqual(reads, ['pr', '/checks', '/readiness', 'pr']);
+  assert.equal(st.probeTick, 1);
+  assert.equal(st.liveHead, null);
+  assert.equal(st.headLoading, true);
+});
+
+test('G-342: a head that stayed put is the pin; one that keeps moving leaves CI unverified', async () => {
+  const still = probeState(['aaa', 'aaa']);
+  await still.st.probe('r', 7, () => true);
+  assert.equal(still.st.liveHead, 'aaa');
+  assert.equal(still.st.headLoading, false);
+  assert.equal(still.st.checksError, false);
+  const moving = probeState(['aaa', 'bbb']);
+  moving.st.headMoves = 2;
+  await moving.st.probe('r', 7, () => true);
+  assert.equal(moving.st.probeTick, 0);
+  assert.equal(moving.st.checks, null);
+  assert.equal(moving.st.checksError, true);
+});
+
+test('G-357: the fresh read keeps the state, so a PR merged meanwhile is not offered', async () => {
+  const { st } = probeState(['aaa', 'aaa'], 'merged');
+  await st.probe('r', 7, () => true);
+  assert.equal(st.liveState, 'merged');
+  const text = (await import('node:fs')).readFileSync(mergeModal, 'utf8');
+  assert.match(text, /\{#if gone\}\s*<button class="btn primary" onclick=\{\(\) => \{ onstale\?\.\(\); onclose\(\); \}\}>Close<\/button>/);
+});
+
+test('G-354 / G-356: running checks and unpushed local commits are reasons that need "Merge anyway"', () => {
+  const st = componentFunctions(mergeModal, ['mergeReasons'], {
+    checks: { ci: { state: 'pending' }, checks: [{ state: 'pending' }, { state: 'success' }, { state: 'pending' }] },
+    readiness: { unpushed: 2 }, mergeable: true, blockers: 0, checksError: false, readinessError: false, pr: {},
+    plural: (n: number, w: string) => `${n} ${n === 1 ? w : w + 's'}`, mergeCheckReasons: () => [],
+  });
+  assert.deepEqual([...st.mergeReasons()], ['2 checks still running', '2 unpushed local commits']);
+  st.checks = { ci: { state: 'success' }, checks: [{ state: 'success' }] };
+  st.readiness = { unpushed: 0 };
+  assert.deepEqual([...st.mergeReasons()], []);
+});
