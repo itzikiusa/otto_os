@@ -3042,6 +3042,35 @@ async fn spawn_timeout_escalates_to_sigkill() {
     wait_dead(&pids, std::time::Duration::from_secs(5)).await;
 }
 
+/// G-026: a write whose request was dropped still holds the work tree: the
+/// next write waits for it instead of dying on `index.lock`.
+#[tokio::test]
+async fn next_write_waits_for_a_dropped_requests_git() {
+    let (_tmp, dir) = fixture_n_commits(1);
+    let hook = dir.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nsleep 2\nexit 0\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write(&dir, "late.txt", "committed under a dropped request\n");
+    sh_git(&dir, &["add", "late.txt"]);
+    write(&dir, "next.txt", "staged by the next click\n");
+    let git = LocalGit::new(&dir).person_initiated();
+    let dropped = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        git.commit("feat: slow hook", false),
+    );
+    assert!(dropped.await.is_err(), "the request is dropped mid-hook");
+    git.stage(&["next.txt".to_string()]).await.unwrap();
+    // Read with plain git (no Otto lock): the stage ran only after the commit.
+    let log = std::process::Command::new("git")
+        .current_dir(&dir)
+        .args(["log", "-1", "--format=%s"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "feat: slow hook");
+}
+
 /// G-027: a detached write whose caller is gone still has a deadline — the
 /// budget and the group kill belong to the task, not to the dropped waiter.
 #[tokio::test]

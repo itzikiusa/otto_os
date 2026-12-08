@@ -136,6 +136,13 @@ pub(crate) enum SpawnClass {
     Remote,
 }
 
+/// One index-writing git per work tree at a time, held by the (detached)
+/// spawn itself: a dropped request used to release the route's repo lock
+/// while its git was still writing, and the next click died on
+/// `index.lock` (G-026).
+static WRITE_LOCKS: otto_core::keyed_lock::KeyedLocks<PathBuf> =
+    otto_core::keyed_lock::KeyedLocks::new();
+
 /// Bumped when a write/remote git exits: a status read keyed on it never
 /// joins a walk that started before the write (G-060).
 pub(crate) static WRITE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1419,7 +1426,12 @@ impl LocalGit {
         // The spawned git's pid, for the timeout's group kill (0 = not yet).
         let pid_cell = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
         let pid_seen = pid_cell.clone();
+        let serialize = class == SpawnClass::LocalWrite || verb == "pull";
         let collect = async move {
+            let _write = match serialize {
+                true => Some(WRITE_LOCKS.lock(&repo).await),
+                false => None,
+            };
             let in_worktree = match probe {
                 Some(p) => p.await,
                 None => false,
