@@ -169,8 +169,17 @@ export async function gitOpenBranchesMenu(absPath: string, anchor: IdeMenuAnchor
         hint: br.sha?.slice(0, 7),
         action: () => {
           const localName = br.name.replace(/^[^/]+\//, '');
-          void gitApi
-            .checkout(repo.id, { branch: localName, create: !local.some((l) => l.name === localName) })
+          const create = !local.some((l) => l.name === localName);
+          // The checkout route's create bases on origin/<name> only: any other
+          // remote creates the branch AT its own ref (else it forks from HEAD).
+          const switched = create && !br.name.startsWith('origin/')
+            ? api.post<RepoStatusResp>(`/repos/${encodeURIComponent(repo.id)}/branch`, {
+              name: localName,
+              start_point: br.name,
+              checkout: true,
+            })
+            : gitApi.checkout(repo.id, { branch: localName, create });
+          void switched
             .then(async (st) => {
               ideGit.applyStatus(repo.id, st);
               git.bumpRefs(repo.id);

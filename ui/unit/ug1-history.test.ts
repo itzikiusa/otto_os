@@ -41,3 +41,34 @@ test('G-068: back-to-back refs bumps read /refs at most twice and keep the newes
   assert.equal(reads.length, 2);
   assert.deepEqual(applied.at(-1), refsOf('new'));
 });
+
+test('G-198: the IDE branches menu creates a non-origin remote branch AT that remote ref', async () => {
+  const posts: [string, unknown][] = [];
+  const checkouts: unknown[] = [];
+  let items: { label?: string; action?: () => void }[] = [];
+  const st = { changes: [] };
+  const mod = loadSource(new URL('../src/modules/ide/git/ideGitQuickMenu.ts', import.meta.url), {
+    '../../../lib/api/client': { api: { post: async (url: string, body: unknown) => { posts.push([url, body]); return st; } } },
+    '../../../lib/api/git': {
+      pullReport: () => '',
+      gitApi: {
+        readRefs: async () => ({ refs: { local: [{ name: 'main', is_current: true }], remote: [{ name: 'upstream/x' }, { name: 'origin/y' }], tags: [] } }),
+        checkout: async (_id: string, body: unknown) => { checkouts.push(body); return st; },
+      },
+    },
+    '../../../lib/confirm.svelte': { confirmer: {} },
+    '../../../lib/contextmenu.svelte': { ctxMenu: { showAt: (_a: unknown, i: typeof items) => { items = i; } } },
+    '../../../lib/stores/git.svelte': { git: { bumpRefs() {} } },
+    '../../../lib/toast.svelte': { toasts: { success() {}, info() {} } },
+    '../../../lib/toastError': { toastError: (_t: string, e: unknown) => { throw e; } },
+    '../ideStore.svelte': { ide: { loadTree: async () => {} }, ideBasename: (p: string) => p },
+    './ideGitController.svelte': { ideGit: { resolveRepoForPath: async () => ({ id: 'r1', name: 'r', path: '/r' }), applyStatus() {}, reloadCleanOpenTabsForRepo: async () => {} } },
+  });
+  await mod.gitOpenBranchesMenu('/r/a.ts', null);
+  items.find((i) => i.label === 'upstream/x')!.action!();
+  items.find((i) => i.label === 'origin/y')!.action!();
+  for (let i = 0; i < 6; i++) await new Promise<void>((r) => queueMicrotask(r));
+  // (objects built inside the module's realm: compare as JSON)
+  assert.equal(JSON.stringify(posts), JSON.stringify([['/repos/r1/branch', { name: 'x', start_point: 'upstream/x', checkout: true }]]));
+  assert.equal(JSON.stringify(checkouts), JSON.stringify([{ branch: 'y', create: true }]));
+});
