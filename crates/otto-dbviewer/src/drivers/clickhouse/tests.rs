@@ -1103,3 +1103,29 @@ async fn refused_request_settings_are_dropped_and_remembered() {
         );
     }
 }
+
+/// C-084: Stop on a read-only HTTP connection sends its KILL without
+/// `readonly=2` (ClickHouse refuses KILL in readonly mode).
+#[tokio::test]
+async fn http_stop_kill_never_carries_readonly() {
+    let (addr, seen) = fake_ch(|_, _, sock| async move { reply(sock, "200 OK", "").await }).await;
+    let mut cfg = base_cfg(addr.port());
+    cfg.host = addr.ip().to_string();
+    cfg.params = json!({"transport": "http", "__read_only_execution": true});
+    let driver = ClickhouseDriver::default();
+    driver.client(&cfg).await.unwrap();
+    driver
+        .cancel(&cfg, &QueryHandle::ClickhouseQueryId("q-7".into()))
+        .await
+        .unwrap();
+    let seen = seen.lock().unwrap();
+    let (target, body) = seen
+        .iter()
+        .find(|(_, b)| b.starts_with("KILL QUERY"))
+        .expect("KILL sent");
+    assert_eq!(body, "KILL QUERY WHERE query_id = 'q-7'");
+    assert!(
+        !target.split(['?', '&']).any(|p| p.starts_with("readonly=")),
+        "{target}"
+    );
+}

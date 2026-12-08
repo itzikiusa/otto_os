@@ -3207,9 +3207,17 @@ impl Driver for ClickhouseDriver {
         let sql = format!("KILL QUERY WHERE query_id = '{}'", esc(qid));
         // Best-effort: a no-match KILL is a successful no-op; don't surface a
         // transient error as a cancel failure.
+        // ClickHouse refuses KILL under `readonly=2`: like `native_kill`, the
+        // control request never carries the run's read-only flag (C-084).
         if let Some(client) = self.clients.get_ready(&cfg.cache_key()) {
-            let conn = Self::connection_from_client(cfg, None, None, None, client)?;
-            let _ = conn.query_raw(&sql).await;
+            let mut control = cfg.clone();
+            if let Some(params) = control.params.as_object_mut() {
+                params.remove("__read_only_execution");
+            }
+            let conn = Self::connection_from_client(&control, None, None, None, client)?;
+            if let Err(e) = conn.query_raw(&sql).await {
+                tracing::debug!("clickhouse: KILL QUERY failed: {e}");
+            }
         }
         Ok(())
     }
