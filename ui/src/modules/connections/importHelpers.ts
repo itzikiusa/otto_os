@@ -6,6 +6,7 @@ import type {
   Connection,
   ConnectionKind,
   ConnectionSection,
+  Environment,
   ImportCreateResult,
   ParsedConnection,
 } from '../../lib/api/types';
@@ -69,6 +70,15 @@ export function summarizeParams(kind: ConnectionKind | null, raw: Record<string,
   const user = p.user !== undefined && p.user !== '' ? `${p.user}@` : '';
   const base = host ? `${user}${host}${port}${db}` : '';
   return via && base ? `${via} → ${base}` : base || via;
+}
+
+/** A name, host or URI that reads as production (the connection form uses it too). */
+export const PROD_NAME_RE = /(?:^|[\s._/-])(prod|production|prd|live)(?:$|[\s._/-])/i;
+
+/** The environment an imported row starts with: Production when its name or endpoint reads as prod, else Dev. */
+export function defaultImportEnvironment(c: ParsedConnection): Environment {
+  const p = (c.params ?? {}) as Record<string, unknown>;
+  return PROD_NAME_RE.test(`${c.name} ${String(p.host ?? '')} ${String(p.conn_string ?? '')}`) ? 'prod' : 'dev';
 }
 
 export function formatEnvLabel(env: Connection['environment']): string {

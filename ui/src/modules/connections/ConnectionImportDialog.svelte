@@ -20,6 +20,7 @@
   import {
     buildSavedConnectionIndex,
     computeSelectionSummary,
+    defaultImportEnvironment,
     describeEndpointChange,
     formatEnvLabel,
     matchUniqueTarget,
@@ -33,6 +34,7 @@
   import type {
     Connection,
     ConnectionKind,
+    Environment,
     ImportSource,
     ImportScanResult,
     SourceStatus,
@@ -81,6 +83,8 @@
   let existing = $state<Connection[]>([]);
   let actions = $state<ImportRowAction[]>([]);
   let targets = $state<string[]>([]);
+  /** A created row's environment: Production when its name or host reads as prod, so prod arrives guarded. */
+  let envs = $state<Environment[]>([]);
   let rowOutcomes = $state<Record<number, ImportRowOutcome>>({});
   let importBanner = $state('');
   let filterQuery = $state('');
@@ -184,6 +188,7 @@
       const idx = buildSavedConnectionIndex(saved);
       targets = res.connections.map((c) => matchUniqueTarget(idx, c));
       actions = res.connections.map((c, i) => (targets[i] || !c.supported ? 'skip' : 'create'));
+      envs = res.connections.map(defaultImportEnvironment);
       rows = res.connections;
       scanPath = res.path ?? s.path ?? null;
       warnings = res.warnings;
@@ -253,7 +258,7 @@
         kind: c.kind,
         params: c.params,
         action: act,
-        ...(act === 'update' ? { target_id: targets[i] } : {}),
+        ...(act === 'update' ? { target_id: targets[i] } : { environment: envs[i] ?? 'dev' }),
       });
     }
     if (picked.length === 0) {
@@ -505,6 +510,11 @@
                       <option value="skip">Skip</option>
                       <option value="update" disabled={!hasUpdateTargets}>Update existing</option>
                     </select>
+                    {#if actions[i] === 'create'}
+                      <select class="env-select" class:prod={envs[i] === 'prod'} aria-label={`Environment for ${c.name}`} bind:value={envs[i]} disabled={!keep[i] || creating}>
+                        {#each ['dev', 'staging', 'prod'] as const as env (env)}<option value={env}>{formatEnvLabel(env)}</option>{/each}
+                      </select>
+                    {/if}
                     {#if actions[i] === 'update'}
                       <button
                         type="button"
@@ -656,6 +666,7 @@
   .row-desc { font-size: var(--fs-xs); color: var(--text-dim); }
   .target-btn { max-width: 190px; min-width: 0; display: inline-flex; align-items: center; gap: 4px; }
   .env-tag { flex-shrink: 0; padding: 0 var(--sp-1); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text-dim); font-size: var(--fs-xs); font-weight: 600; }
+  .env-select.prod { color: var(--danger); }
   .env-tag.prod { background: var(--danger-soft); color: var(--danger); }
   .env-tag.staging { background: var(--warning-soft); color: var(--warning); }
   .row-sub { padding-inline-start: 52px; font-size: var(--fs-xs); color: var(--text-dim); }

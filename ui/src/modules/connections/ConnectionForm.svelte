@@ -8,6 +8,7 @@
   import PemField from './PemField.svelte';
   import TunnelFields from './TunnelFields.svelte';
   import { argvWarningFor } from './connection-warnings';
+  import { PROD_NAME_RE } from './importHelpers';
   import { parseConnectionUri } from './connectionUri';
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';
@@ -337,7 +338,6 @@
     ].filter(Boolean).join(' · '),
   );
   // Prod-name heuristic: suggest marking as Production if name/host looks like prod.
-  const PROD_NAME_RE = /(?:^|[\s._/-])(prod|production|prd|live)(?:$|[\s._/-])/i;
   let dismissedProdSuggest = $state(false);
   const suggestProd = $derived(
     auth.isRoot &&
