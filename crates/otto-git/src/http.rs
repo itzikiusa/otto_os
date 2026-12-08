@@ -211,6 +211,7 @@ pub fn router(ctx: Arc<dyn GitCtx>) -> Router {
         .route("/repos/{id}/stage", post(repo_stage))
         .route("/repos/{id}/unstage", post(repo_unstage))
         .route("/repos/{id}/discard", post(repo_discard))
+        .route("/repos/{id}/restore-file", post(repo_restore_file))
         .route("/repos/{id}/commit", post(repo_commit))
         .route("/repos/{id}/push", post(repo_push))
         .route("/repos/{id}/push/preflight", post(repo_push_preflight))
@@ -2558,6 +2559,32 @@ async fn repo_discard(
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     let backup = git.discard_backup(&req.paths).await?;
     git.discard_with(&req.paths, req.keep_staged).await?;
+    let mut st = status_after_release(&git, _g).await?;
+    st.0.backup_stash = backup;
+    Ok(st)
+}
+
+#[derive(Deserialize)]
+struct RestoreFileReq {
+    path: String,
+    /// Revision to take the file from; absent = the index.
+    #[serde(default)]
+    rev: Option<String>,
+}
+
+/// `POST /repos/{id}/restore-file` — one file's working copy from `rev`,
+/// after a backup stash of its current state (`backup_stash`, for Undo).
+async fn repo_restore_file(
+    State(s): State<Arc<dyn GitCtx>>,
+    Extension(user): Extension<AuthUser>,
+    Path(id): Path<Id>,
+    Json(req): Json<RestoreFileReq>,
+) -> ApiResult<Json<RepoStatusResp>> {
+    let lock = repo_lock(&id);
+    let _g = lock.lock().await;
+    let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
+    let backup = git.discard_backup(std::slice::from_ref(&req.path)).await?;
+    git.restore_file(&req.path, req.rev.as_deref()).await?;
     let mut st = status_after_release(&git, _g).await?;
     st.0.backup_stash = backup;
     Ok(st)

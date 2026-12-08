@@ -1501,6 +1501,74 @@ async fn diff_route_summary_per_file_and_memo() {
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
 
+/// G-177: restore one file from an older commit; restoring from the
+/// returned backup stash (the toast's Undo) brings the edit back.
+#[tokio::test]
+async fn restore_file_from_a_commit_and_undo() {
+    let (_pool, ctx, user, ws) = fixture().await;
+    let dir = init_git_repo().await;
+    let sh = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("spawn git");
+        assert!(out.status.success(), "git {args:?} failed");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    for (k, v) in [
+        ("user.email", "otto@test.local"),
+        ("user.name", "Otto Test"),
+        ("commit.gpgsign", "false"),
+    ] {
+        sh(&["config", k, v]);
+    }
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "one\n").unwrap();
+    sh(&["add", "-A"]);
+    sh(&["commit", "-q", "-m", "one"]);
+    let first = sh(&["rev-parse", "HEAD"]);
+    std::fs::write(&file, "two\n").unwrap();
+    sh(&["commit", "-q", "-am", "two"]);
+    std::fs::write(&file, "my edit\n").unwrap();
+    let repo = ctx
+        .store
+        .create_repo(NewRepo {
+            workspace_id: ws.clone(),
+            name: "restore".into(),
+            path: dir.to_string_lossy().into_owned(),
+            remote_url: None,
+            provider: None,
+            git_account_id: None,
+        })
+        .await
+        .unwrap();
+    let restore = |rev: Option<String>| {
+        let (ctx, user, id) = (ctx.clone(), user.clone(), repo.id.clone());
+        async move {
+            let req = RestoreFileReq {
+                path: "a.txt".into(),
+                rev,
+            };
+            repo_restore_file(
+                State(dyn_ctx(&ctx)),
+                Extension(auth(&user, false)),
+                Path(id),
+                Json(req),
+            )
+            .await
+            .unwrap()
+            .0
+        }
+    };
+    let st = restore(Some(first)).await;
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
+    let backup = st.backup_stash.expect("the edit is backed up");
+    restore(Some(backup)).await;
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "my edit\n");
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
 /// The route that pulled during a switch is GONE, not merely unused by the
 /// UI: asserted against the real router so a stray client gets a 404 rather
 /// than an unadvertised merge.

@@ -10,6 +10,8 @@
   import DiffViewer from '../../lib/diff/DiffViewer.svelte';
   import { repoDiffFileLoader } from '../../lib/diff/diff-load';
   import { listNav } from '../../lib/components/side/listNav';
+  import { toasts } from '../../lib/toast.svelte';
+  import { toastError } from '../../lib/toastError';
   import { fileLogUrl } from '../../lib/api/git';
   import { copyWithToast } from '../../lib/clipboard';
   import { rel } from '../../lib/stores/now.svelte';
@@ -116,6 +118,19 @@
     }
   }
 
+  /** "Restore this version": the working copy takes this commit's content;
+   *  Undo restores it from the backup the daemon made first. */
+  async function restore(c: CommitInfo): Promise<void> {
+    const id = repoId, p = path;
+    const post = (rev?: string) => api.post<{ backup_stash?: string | null }>(`/repos/${id}/restore-file`, { path: p, rev });
+    try {
+      const r = await post(c.sha);
+      toasts.push('success', `Restored ${p.split('/').pop()} from ${c.short_sha}`, 'Not staged or committed yet.', 10_000, { action: { label: 'Undo', run: async () => void (await post(r.backup_stash ?? undefined)) } });
+    } catch (e) {
+      toastError('Couldn’t restore the file', e);
+    }
+  }
+
   function when(date: string): string {
     const d = new Date(date);
     return Number.isNaN(d.getTime()) ? '' : d.toLocaleString();
@@ -186,6 +201,9 @@
                 aria-label="Copy commit SHA {c.short_sha}"
               >
                 <Icon name="copy" size={12} />
+              </button>
+              <button type="button" class="icon-btn fh-copy" onclick={() => void restore(c)} title="Restore this version to the working copy (Undo in the toast)" aria-label="Restore this version from {c.short_sha}">
+                <Icon name="undo" size={12} />
               </button>
             </li>
           {/each}
