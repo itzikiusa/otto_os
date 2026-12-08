@@ -231,9 +231,8 @@ impl Stage<'_> {
                 .join(&self.run.id)
                 .join(format!("verify-{}-{tag}", self.step.step_order));
             // Kept across a restart: a saved receipt's evidence files live here.
-            if !path.is_dir() {
-                self.workspace(&path, stamp).await?;
-            }
+            self.ready_checkout(&path, self.workspace(&path, stamp))
+                .await?;
             Some(path)
         } else {
             None
