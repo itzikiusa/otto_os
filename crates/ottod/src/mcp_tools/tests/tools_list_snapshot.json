@@ -217,6 +217,7 @@
     "otto_transition_issue",
     "otto_ui_request_control",
     "otto_update_confluence_page",
+    "otto_update_flow_check",
     "otto_update_flow_task",
     "otto_update_issue",
     "otto_update_personal_agent",
@@ -351,6 +352,7 @@
     "otto_transition_issue",
     "otto_ui_request_control",
     "otto_update_confluence_page",
+    "otto_update_flow_check",
     "otto_update_flow_task",
     "otto_update_issue",
     "otto_update_pr",
@@ -588,6 +590,7 @@
     "otto_transition_issue",
     "otto_ui_request_control",
     "otto_update_confluence_page",
+    "otto_update_flow_check",
     "otto_update_flow_task",
     "otto_update_issue",
     "otto_update_personal_agent",
@@ -735,6 +738,7 @@
     "otto_transition_issue",
     "otto_ui_request_control",
     "otto_update_confluence_page",
+    "otto_update_flow_check",
     "otto_update_flow_task",
     "otto_update_issue",
     "otto_update_personal_agent",
@@ -860,6 +864,7 @@
     "otto_transition_issue",
     "otto_ui_request_control",
     "otto_update_confluence_page",
+    "otto_update_flow_check",
     "otto_update_flow_task",
     "otto_update_issue",
     "otto_update_pr",
@@ -5376,6 +5381,93 @@
               }
             }
           }
+        }
+      }
+    },
+    "otto_update_flow_check": {
+      "type": "object",
+      "required": [
+        "run_id"
+      ],
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string",
+          "description": "Workspace constraint. Required for workspace-pinned MCP tokens."
+        },
+        "check_id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "command",
+            "api",
+            "ui",
+            "metric",
+            "inspect",
+            "human"
+          ]
+        },
+        "priority": {
+          "type": "string",
+          "enum": [
+            "high",
+            "medium",
+            "low"
+          ]
+        },
+        "command": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "how": {
+          "type": "string"
+        },
+        "expect": {
+          "type": "string"
+        },
+        "metric": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "task_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "not_relevant",
+            "pending"
+          ]
+        },
+        "decision": {
+          "type": "string",
+          "enum": [
+            "fix",
+            "skip",
+            "not_relevant",
+            "passed",
+            "fails"
+          ]
+        },
+        "note": {
+          "type": "string"
         }
       }
     },

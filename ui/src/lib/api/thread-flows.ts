@@ -3,6 +3,7 @@
 // threadFlowsStore.svelte.ts); these calls are the reads and the actions.
 import { api } from './client';
 import type {
+  AddFlowCheckReq,
   AnswerFlowQuestionReq,
   CreateFlowPresetReq,
   DeleteFlowPresetResp,
@@ -12,10 +13,12 @@ import type {
   HeavyLockStatus,
   ReportFlowFindingReq,
   StartThreadFlowReq,
+  ThreadFlowCheck,
   ThreadFlowFinding,
   ThreadFlowQuestion,
   ThreadFlowRun,
   ThreadFlowTask,
+  UpdateFlowCheckReq,
   UpdateFlowFindingReq,
   UpdateFlowPresetReq,
   UpdateFlowTaskReq,
@@ -62,6 +65,12 @@ export function answerFlowQuestion(id: string, qid: string, req: AnswerFlowQuest
 }
 export function updateFlowTask(id: string, tid: string, req: UpdateFlowTaskReq): Promise<ThreadFlowTask> {
   return api.patch(`${run(id)}/tasks/${enc(tid)}`, req);
+}
+export function addFlowCheck(id: string, req: AddFlowCheckReq): Promise<ThreadFlowCheck> {
+  return api.post(`${run(id)}/checks`, req);
+}
+export function updateFlowCheck(id: string, cid: string, req: UpdateFlowCheckReq): Promise<ThreadFlowCheck> {
+  return api.patch(`${run(id)}/checks/${enc(cid)}`, req);
 }
 export function reportFlowFinding(id: string, req: ReportFlowFindingReq): Promise<ThreadFlowFinding> {
   return api.post(`${run(id)}/findings`, req);

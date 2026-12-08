@@ -165,6 +165,43 @@ words!(AgentStatus {
     Failed,
     Cancelled
 });
+words!(CheckKind {
+    Command,
+    Api,
+    Ui,
+    Metric,
+    Inspect,
+    Human
+});
+words!(CheckPriority { High, Medium, Low });
+words!(CheckStatus {
+    Pending,
+    Passed,
+    Failed,
+    NeedsDecision,
+    Skipped,
+    NotRelevant
+});
+words!(MetricDirection { Lower, Higher });
+words!(EvidenceKind {
+    Command,
+    Http,
+    Image,
+    Metric,
+    Note
+});
+words!(CheckEffort {
+    Small,
+    Medium,
+    Large
+});
+words!(CheckDecisionKind {
+    Fix,
+    Skip,
+    NotRelevant,
+    Passed,
+    Fails
+});
 words!(ControlAction {
     Pause,
     Resume,
@@ -196,6 +233,8 @@ pub struct FlowRoles {
     pub skeptic: FlowRoleAssignment,
     pub fixer: FlowRoleAssignment,
     pub summarizer: FlowRoleAssignment,
+    /// Runs as `AgentRole::Skeptic`; empty falls back to `skeptic`.
+    pub verifier: FlowRoleAssignment,
 }
 
 impl FlowRoles {
@@ -251,6 +290,12 @@ pub struct FlowPresetConfig {
     pub capture_before_after: bool,
     pub skills: Vec<String>,
     pub instructions: String,
+    pub verify_fix_rounds: u32,
+    pub pause_after_planning: bool,
+    pub explore_on_miss: bool,
+    pub keep_only_measured_wins: bool,
+    pub min_gain_pct: f64,
+    pub explore_rounds: u32,
 }
 
 impl Default for FlowPresetConfig {
@@ -288,6 +333,12 @@ impl Default for FlowPresetConfig {
             capture_before_after: false,
             skills: Vec::new(),
             instructions: String::new(),
+            verify_fix_rounds: 3,
+            pause_after_planning: false,
+            explore_on_miss: false,
+            keep_only_measured_wins: false,
+            min_gain_pct: 5.0,
+            explore_rounds: 4,
         }
     }
 }
@@ -437,6 +488,19 @@ pub struct ThreadFlowRun {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
+    pub goal: Option<String>,
+    #[serde(default, deserialize_with = "null_or_default")]
+    pub pull_requests: Vec<FlowPullRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowPullRequest {
+    pub repo_id: Id,
+    pub number: u64,
+    pub url: String,
+    pub branch: String,
+    pub title: String,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -475,6 +539,100 @@ pub struct ThreadFlowTask {
     pub review_notes: Option<String>,
     pub fix_attempts: u32,
     pub tokens_used: u64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default, deserialize_with = "null_or_default")]
+    pub context: String,
+    #[serde(default, deserialize_with = "null_or_default")]
+    pub check_ids: Vec<Id>,
+    pub bet: Option<TaskBet>,
+}
+
+/// A Moonshot bet: a task with a hypothesis and its measured outcome.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskBet {
+    pub hypothesis: String,
+    pub expected: String,
+    pub cost: String,
+    pub kill_if: String,
+    pub measured: Option<f64>,
+    pub kept: Option<bool>,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckMetric {
+    pub name: String,
+    #[serde(default)]
+    pub baseline: Option<f64>,
+    pub target: f64,
+    #[serde(default)]
+    pub unit: String,
+    pub direction: MetricDirection,
+    #[serde(default)]
+    pub best: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckEvidence {
+    pub round: u32,
+    pub kind: EvidenceKind,
+    pub passed: bool,
+    pub summary: String,
+    pub command: Option<String>,
+    pub exit_code: Option<i32>,
+    pub output_tail: String,
+    pub value: Option<f64>,
+    pub files: Vec<String>,
+    pub session_id: Option<Id>,
+    pub at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckTriage {
+    pub why: String,
+    pub to_fix: String,
+    pub effort: CheckEffort,
+    pub risk: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckDecision {
+    pub decision: CheckDecisionKind,
+    pub note: String,
+    pub by: Id,
+    pub at: DateTime<Utc>,
+}
+
+/// One falsifiable statement about the result, verified with evidence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadFlowCheck {
+    pub id: Id,
+    pub run_id: Id,
+    pub seq: usize,
+    pub title: String,
+    pub detail: String,
+    pub kind: CheckKind,
+    pub priority: CheckPriority,
+    pub command: Option<String>,
+    pub how: String,
+    pub expect: String,
+    pub metric: Option<CheckMetric>,
+    /// `plan`, `skill:<name>`, `review` or `user`.
+    pub source: String,
+    pub task_ids: Vec<Id>,
+    pub status: CheckStatus,
+    /// Verification rounds run on this check.
+    pub attempts: u32,
+    /// Starts at `verify_fix_rounds`; each "Fix it" adds the same again.
+    pub rounds_allowed: u32,
+    /// Failed on the untouched baseline.
+    pub preexisting: bool,
+    /// The last three rounds.
+    pub evidence: Vec<CheckEvidence>,
+    pub triage: Option<CheckTriage>,
+    pub decision: Option<CheckDecision>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -553,6 +711,8 @@ pub struct FlowRunSnapshot {
     pub questions: Vec<ThreadFlowQuestion>,
     pub findings: Vec<ThreadFlowFinding>,
     pub agents: Vec<ThreadFlowAgent>,
+    #[serde(default)]
+    pub checks: Vec<ThreadFlowCheck>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -636,6 +796,42 @@ pub struct UpdateFlowTaskReq {
     #[serde(default, deserialize_with = "nullable")]
     pub review_notes: Option<Option<String>>,
     pub skill_checks: Option<Vec<SkillCheckResult>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddFlowCheckReq {
+    pub title: String,
+    #[serde(default)]
+    pub detail: String,
+    pub kind: CheckKind,
+    pub priority: CheckPriority,
+    pub command: Option<String>,
+    #[serde(default)]
+    pub how: String,
+    #[serde(default)]
+    pub expect: String,
+    pub metric: Option<CheckMetric>,
+    #[serde(default)]
+    pub task_ids: Vec<Id>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateFlowCheckReq {
+    pub title: Option<String>,
+    pub detail: Option<String>,
+    pub kind: Option<CheckKind>,
+    pub priority: Option<CheckPriority>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub command: Option<Option<String>>,
+    pub how: Option<String>,
+    pub expect: Option<String>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub metric: Option<Option<CheckMetric>>,
+    pub task_ids: Option<Vec<Id>>,
+    /// Only `not_relevant`, or `pending` to reopen.
+    pub status: Option<CheckStatus>,
+    pub decision: Option<CheckDecisionKind>,
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

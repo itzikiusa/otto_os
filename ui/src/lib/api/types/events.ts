@@ -647,7 +647,7 @@ export type OttoEvent =
     }
   | {
       /** A Thread Flow run changed (run, step, task, question, finding, agent,
-       *  metrics or summary) — workspace-scoped; `payload` is that entity's
+       *  check, metrics or summary) — workspace-scoped; `payload` is that entity's
        *  new row (`run`: a lean header — status, timestamps, error, current
        *  step — merged over the held run; `metrics`: FlowRunMetrics;
        *  `summary`: summary_markdown + comparison). `_clipped: true` marks a
@@ -657,7 +657,7 @@ export type OttoEvent =
       workspace_id: Id;
       run_id: Id;
       root_session_id?: Id | null;
-      kind: 'run' | 'step' | 'task' | 'question' | 'finding' | 'agent' | 'metrics' | 'summary';
+      kind: 'run' | 'step' | 'task' | 'question' | 'finding' | 'agent' | 'check' | 'metrics' | 'summary';
       payload: Record<string, unknown>;
     }
   | {

@@ -7708,6 +7708,8 @@ gives every user implicit membership.
 | POST | `/thread-flows/{run_id}/control` | `{action, step_key?, reason?, adopt_reply?}`. Returns `FlowRunSnapshot`. |
 | POST | `/thread-flows/{run_id}/questions/{qid}/answer` | `{answer?: string, dismiss?: boolean}`. `answer` is required unless `dismiss: true`. Returns the question. |
 | PATCH | `/thread-flows/{run_id}/tasks/{tid}` | `{status?, review_notes?, skill_checks?}`. Returns the task. |
+| POST | `/thread-flows/{run_id}/checks` | `AddFlowCheckReq`. Returns `201` and the check (source `user`). |
+| PATCH | `/thread-flows/{run_id}/checks/{cid}` | `UpdateFlowCheckReq`. Returns the check. |
 | POST | `/thread-flows/{run_id}/findings` | `ReportFlowFindingReq`. Returns the finding with fingerprint and dedup disposition. |
 | PATCH | `/thread-flows/{run_id}/findings/{fid}` | `{status, verifier_note?, assigned_task_id?, duplicate_of?}`. Returns the finding. |
 | POST | `/thread-flows/heavy-lock/acquire` | `{run_id, agent_id, command_label, timeout_secs?}`. Returns `{lease_id, wait_secs}`. |
@@ -7754,10 +7756,15 @@ the preceding Git source checkpoint.
 `require_build_gate_before_review`, `delta_only_rereviews`,
 `shared_context_digest`, `enforce_skill_evals`, `use_heavy_lock`,
 `default_step_budget_secs`, `max_total_tokens`, `min_free_disk_gb`,
-`max_ram_percent`, `read_only`, `capture_before_after`, `skills` and
-`instructions`. Each role is `{provider, model, effort}`, with nullable picks.
+`max_ram_percent`, `read_only`, `capture_before_after`, `skills`,
+`instructions`, `verify_fix_rounds` (0..=20, default 3),
+`pause_after_planning` (default false), `explore_on_miss` and
+`keep_only_measured_wins` (default false), `min_gain_pct` (0..=1000, default
+5) and `explore_rounds` (0..=20, default 4). Stored presets and runs without
+the newer fields read the defaults. Each role is `{provider, model, effort}`, with nullable picks.
 The role keys are `planner`, `plan_reviewer`, `implementer`, `task_reviewer`,
-`lens_reviewer`, `skeptic`, `fixer`, and `summarizer`. Session mode is `new`
+`lens_reviewer`, `skeptic`, `fixer`, `summarizer` and `verifier` (runs as a
+skeptic agent; an empty pick falls back to `skeptic`). Session mode is `new`
 (default) or `reuse`. Steps carry `key`, `title`, `kind`, `enabled`,
 `skippable`, `delegate_to_ai`, `multi_model`, `budget_secs`, and
 `description`. Kinds are `plan`, `plan_review`, `scan`, `task_list`,
@@ -7769,8 +7776,13 @@ unlimited. Built-in presets still at the old factory 600 s budgets are lifted to
 0 on startup and after a state restore; any other value is kept. Resuming a run
 started under the 600 s default lifts its unfinished 600 s steps the same way.
 
-`FlowRunSnapshot` has `{run, steps, tasks, questions, findings, agents}`. Fields
-for persisted JSON travel without their database `_json` suffix. Run metrics
+`FlowRunSnapshot` has `{run, steps, tasks, questions, findings, agents, checks}`. Fields
+for persisted JSON travel without their database `_json` suffix. A run also
+carries `goal` (string or null) and `pull_requests`
+(`[{repo_id, number, url, branch, title, created_at}]`). A task also carries
+`context` (string), `check_ids` and `bet` (null, or `{hypothesis, expected,
+cost, kill_if, measured, kept, note}` on Moonshot bets). Older rows read
+`null`, `[]` and `""`. Run metrics
 include `tokens_in`, `tokens_out`, `tokens_cached`, `tokens_saved_estimate`,
 `budget_utilization_pct`, `active_secs`, `lock_wait_secs`, `heavy_lock_holder`,
 `heavy_lock_queue_depth`, and `resources`. Resource samples contain
@@ -7796,7 +7808,7 @@ restart checkpoints. An oversized payload is clipped rather than rejected
 (stored checkpoints at 128 KiB; checkpoints are internal and never published).
 A live event payload over 64 KiB is clipped and carries `"_clipped": true`;
 clients refetch the snapshot. Only a start request over 40 KiB returns 413.
-Snapshots allow up to 400 tasks, 200 questions, 800 open findings (refuted and
+Snapshots allow up to 400 tasks, 200 questions, 200 checks, 800 open findings (refuted and
 deduped ones do not count), 1,200 unfinished agents and 10,000 agents in total.
 
 | Entity | Status values |
@@ -7807,6 +7819,7 @@ deduped ones do not count), 1,200 unfinished agents and 10,000 agents in total.
 | Question | `open`, `answered_user`, `answered_ai`, `dismissed` |
 | Finding | `unverified`, `verified`, `refuted`, `deduped`, `assigned`, `fixed`, `reverified` |
 | Agent | `queued`, `running`, `waiting_lock`, `waiting_input`, `stalled`, `done`, `failed`, `cancelled` |
+| Check | `pending`, `passed`, `failed`, `needs_decision`, `skipped`, `not_relevant` |
 
 Control actions are `pause`, `resume`, `cancel`, and `skip_step`. With no
 `step_key`, `skip_step` uses the current (or failed) step. A paused or failed
@@ -7831,6 +7844,39 @@ symbol?, claim, evidence?, reviewer_session_id?}`. Severity is `blocker`,
 `assigned_task_id` from the same run. A `deduped` finding links to a primary
 finding in the run through `duplicate_of`. A previously refuted report can be
 reopened as a new finding in a later round when the claim or evidence changes.
+A check (`ThreadFlowCheck`) is one falsifiable statement about the result:
+`{id, run_id, seq, title, detail, kind, priority, command, how, expect, metric,
+source, task_ids, status, attempts, rounds_allowed, preexisting, evidence,
+triage, decision, created_at, updated_at}`. `kind` is `command`, `api`, `ui`,
+`metric`, `inspect` or `human`; `priority` is `high`, `medium` or `low` and
+never makes the engine skip a check. `metric` is null or `{name, baseline,
+target, unit, direction: "lower" | "higher", best}`. `source` is `plan`,
+`skill:<name>`, `review` or `user`. `attempts` counts verification rounds;
+`rounds_allowed` starts at `verify_fix_rounds`. `preexisting` marks a check
+that failed on the untouched baseline. `evidence` keeps the last three rounds
+of `{round, kind, passed, summary, command, exit_code, output_tail, value,
+files, session_id, at}` (kind `command`, `http`, `image`, `metric` or
+`note`). `triage` is null or `{why, to_fix, effort: "small" | "medium" |
+"large", risk}`; `decision` is null or `{decision, note, by, at}`.
+
+Adding a check takes `{title, detail?, kind, priority, command?, how?, expect?,
+metric?, task_ids?}`; a `metric` check needs `metric`, and `task_ids` must
+be tasks of the run. The update takes any of those fields plus `status?`,
+`decision?` and `note?`. Changing `title`, `detail`, `kind`, `command`,
+`how`, `expect` or `metric` resets the check to `pending` and clears its
+triage and decision; `priority` and `task_ids` do not. `status` accepts only
+`not_relevant`, or `pending` to reopen (400 otherwise). `decision` is
+accepted on a `needs_decision` check or on a `human` check that is
+`pending`, `failed` or `needs_decision` (409 otherwise): `fix` makes it
+`failed` and adds `verify_fix_rounds` to `rounds_allowed`; `skip` and
+`not_relevant` set those statuses; `passed` and `fails` are for `human`
+checks only (400 otherwise) and record the note as evidence, and `fails`
+needs a note. The decision records the caller and time. When a decision leaves
+no check in `needs_decision` and no blocking question open, a waiting run
+resumes, as after the last answer. A run waiting for input stays waiting while
+a check needs a decision. Both routes return 409 on a finished run and 404 for
+a missing check.
+
 A heavy-lock holder identifies the `lease_id`,
 `run_id`, `agent_id`, `command_label`, and `acquired_at`. A waiter identifies
 the run and agent, command label, and `enqueued_at`. Lock time counts toward
@@ -7841,8 +7887,10 @@ the caller.
 The outward MCP read tools are `otto.list_thread_flow_presets`,
 `otto.list_thread_flows`, and `otto.get_thread_flow`. Governed mutations are
 `otto.start_thread_flow`, `otto.control_thread_flow`,
-`otto.answer_flow_question`, `otto.update_flow_task`, and
-`otto.report_flow_finding`. The last tool uses the finding status route when
+`otto.answer_flow_question`, `otto.update_flow_task`,
+`otto.update_flow_check`, and `otto.report_flow_finding`.
+`otto.update_flow_check` adds a check without `check_id` and updates one with
+it. `otto.report_flow_finding` uses the finding status route when
 `finding_id` is supplied. Run-ID tools accept `workspace_id` as a constraint.
 Workspace-pinned tokens supply it, and the REST handler compares it with the
 stored run's workspace. See [live Thread Flow events](./ws.md#thread-flow-updates).

@@ -56,6 +56,7 @@ function snapshot(runId = 'run1', sid: string | null = 'sess1') {
     questions: [],
     findings: [],
     agents: [],
+    checks: [],
   };
 }
 
@@ -119,6 +120,25 @@ test('applyFlowEvent upserts entities into a NEW snapshot, ordered, without touc
   assert.equal(q.questions.length, 1);
   const f = model.applyFlowEvent(s, { run_id: 'run1', kind: 'finding', payload: { id: 'f1', title: 'Leak', severity: 'major', status: 'verified' } });
   assert.equal(f.findings[0].status, 'verified');
+});
+
+test('applyFlowEvent inserts and replaces checks in seq order', () => {
+  const s = snapshot();
+  const row = (id: string, seq: number, extra: Record<string, unknown> = {}) => ({
+    id, run_id: 'run1', seq, title: `Check ${seq}`, detail: '', kind: 'command', priority: 'high', command: 'cargo test', how: '', expect: '',
+    metric: null, source: 'plan', task_ids: [], status: 'pending', attempts: 0, rounds_allowed: 3, preexisting: false, evidence: [],
+    triage: null, decision: null, created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z', ...extra,
+  });
+  const one = model.applyFlowEvent(s, { run_id: 'run1', kind: 'check', payload: row('c2', 2) })!;
+  const two = model.applyFlowEvent(one, { run_id: 'run1', kind: 'check', payload: row('c1', 1) })!;
+  assert.deepEqual(plainOf(two.checks.map((c: { id: string }) => c.id)), ['c1', 'c2'], 'checks sort by seq');
+  assert.equal(s.checks.length, 0, 'the previous snapshot is unchanged');
+  const failed = model.applyFlowEvent(two, { run_id: 'run1', kind: 'check', payload: row('c2', 2, { status: 'failed', attempts: 1, updated_at: '2026-12-01T00:00:05Z' }) })!;
+  assert.equal(failed.checks.length, 2, 'a known row is replaced, not appended');
+  assert.equal(failed.checks[1].status, 'failed');
+  assert.equal(failed.checks[1].attempts, 1);
+  assert.equal(model.applyFlowEvent(failed, { run_id: 'run1', kind: 'check', payload: row('c2', 2) }), failed, 'an older row is ignored');
+  assert.equal(model.applyFlowEvent(s, { run_id: 'run1', kind: 'check', payload: { id: 'c9', seq: 9, title: 'X', status: 'pending' } }), null, 'a partial new check refetches');
 });
 
 test('applyFlowEvent: a NEW row missing what the views read unguarded asks for a refetch (null)', () => {

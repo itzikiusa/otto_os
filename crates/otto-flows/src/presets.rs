@@ -358,6 +358,9 @@ pub(crate) fn validate(config: &FlowPresetConfig) -> Result<()> {
     if !(1..=32).contains(&config.max_parallel_agents)
         || !(1..=32).contains(&config.max_worktrees)
         || config.review_fix_iterations > 20
+        || config.verify_fix_rounds > 20
+        || config.explore_rounds > 20
+        || !(0.0..=1000.0).contains(&config.min_gain_pct)
         || config.extra_planners.len() > 16
         || config.review_lenses.len() > 32
         || config.default_step_budget_secs > 86_400 * 7

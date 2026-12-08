@@ -334,6 +334,8 @@ impl FlowsService {
             created_at: now,
             updated_at: now,
             finished_at: None,
+            goal: None,
+            pull_requests: Vec::new(),
         };
         // Once session creation begins, the run and its thread must settle
         // together even if the HTTP caller disconnects.
@@ -384,6 +386,7 @@ impl FlowsService {
             findings: Vec::new(),
             questions: Vec::new(),
             agents: Vec::new(),
+            checks: Vec::new(),
         };
         if let Err(error) = self.store.insert(&snap).await {
             if created_root && let Some(id) = &snap.run.root_session_id {
@@ -983,19 +986,7 @@ impl FlowsService {
                 )?;
                 let result = q.clone();
                 restore_answered_tasks(snap);
-                let resume =
-                    snap.run.status == RunStatus::WaitingInput && !blocking_questions(snap);
-                if resume {
-                    snap.run.status = RunStatus::Running;
-                    if let Some(step) = snap
-                        .steps
-                        .iter_mut()
-                        .find(|step| Some(&step.id) == snap.run.current_step_id.as_ref())
-                    {
-                        step.status = StepStatus::Running;
-                    }
-                }
-                Ok((result, resume))
+                Ok((result, resume_waiting(snap)))
             })
             .await?;
         if resume {
@@ -1052,6 +1043,179 @@ impl FlowsService {
                 Ok(task.clone())
             })
             .await
+    }
+
+    pub async fn add_check(&self, id: &str, req: AddFlowCheckReq) -> Result<ThreadFlowCheck> {
+        self.store
+            .change(id, |snap, _| {
+                ensure_open(snap)?;
+                let now = Utc::now();
+                let check = ThreadFlowCheck {
+                    id: new_id(),
+                    run_id: snap.run.id.clone(),
+                    seq: snap.checks.iter().map(|c| c.seq).max().unwrap_or(0) + 1,
+                    title: req.title,
+                    detail: req.detail,
+                    kind: req.kind,
+                    priority: req.priority,
+                    command: req.command,
+                    how: req.how,
+                    expect: req.expect,
+                    metric: req.metric,
+                    source: "user".into(),
+                    task_ids: req.task_ids,
+                    status: CheckStatus::Pending,
+                    attempts: 0,
+                    rounds_allowed: snap.run.config.verify_fix_rounds,
+                    preexisting: false,
+                    evidence: Vec::new(),
+                    triage: None,
+                    decision: None,
+                    created_at: now,
+                    updated_at: now,
+                };
+                validate_check(snap, &check)?;
+                snap.checks.push(check.clone());
+                Ok(check)
+            })
+            .await
+    }
+
+    pub async fn update_check(
+        self: &Arc<Self>,
+        id: &str,
+        cid: &str,
+        actor: &str,
+        req: UpdateFlowCheckReq,
+    ) -> Result<ThreadFlowCheck> {
+        // Like an answer: a decision that resumes the run must relaunch it
+        // even if the HTTP caller disconnects after the commit.
+        let service = self.clone();
+        let (id, cid, actor) = (id.to_string(), cid.to_string(), actor.to_string());
+        tokio::spawn(async move { service.apply_check_update(&id, &cid, &actor, req).await })
+            .await
+            .map_err(|error| Error::Internal(format!("updating Thread Flow check: {error}")))?
+    }
+
+    async fn apply_check_update(
+        self: &Arc<Self>,
+        id: &str,
+        cid: &str,
+        actor: &str,
+        req: UpdateFlowCheckReq,
+    ) -> Result<ThreadFlowCheck> {
+        let (check, resume) = self
+            .store
+            .change(id, |snap, _| {
+                ensure_open(snap)?;
+                let rounds = snap.run.config.verify_fix_rounds;
+                let check = snap
+                    .checks
+                    .iter_mut()
+                    .find(|c| c.id == cid)
+                    .ok_or_else(|| Error::NotFound("flow check".into()))?;
+                let now = Utc::now();
+                let reset = |check: &mut ThreadFlowCheck| {
+                    check.status = CheckStatus::Pending;
+                    check.triage = None;
+                    check.decision = None;
+                };
+                let edited = req.title.is_some()
+                    || req.detail.is_some()
+                    || req.kind.is_some()
+                    || req.command.is_some()
+                    || req.how.is_some()
+                    || req.expect.is_some()
+                    || req.metric.is_some();
+                macro_rules! set {
+                    ($($field:ident),+) => { $(if let Some(v) = req.$field { check.$field = v; })+ };
+                }
+                set!(title, detail, kind, priority, command, how, expect, metric, task_ids);
+                if edited {
+                    reset(check);
+                }
+                match req.status {
+                    None => {}
+                    Some(CheckStatus::NotRelevant) => check.status = CheckStatus::NotRelevant,
+                    Some(CheckStatus::Pending) => reset(check),
+                    Some(_) => {
+                        return Err(Error::Invalid(
+                            "a check's status can only be set to not_relevant, or pending to reopen"
+                                .into(),
+                        ));
+                    }
+                }
+                let decided = req.decision.is_some();
+                if let Some(decision) = req.decision {
+                    let human = check.kind == CheckKind::Human;
+                    let open = matches!(
+                        check.status,
+                        CheckStatus::Pending | CheckStatus::Failed | CheckStatus::NeedsDecision
+                    );
+                    if !(check.status == CheckStatus::NeedsDecision || human && open) {
+                        return Err(Error::Conflict(
+                            "only a check that needs a decision, or an open human check, takes one"
+                                .into(),
+                        ));
+                    }
+                    let note = req.note.unwrap_or_default();
+                    let round = check.attempts;
+                    let verdict = |passed: bool, summary: &str| CheckEvidence {
+                        round,
+                        kind: EvidenceKind::Note,
+                        passed,
+                        summary: summary.into(),
+                        command: None,
+                        exit_code: None,
+                        output_tail: String::new(),
+                        value: None,
+                        files: Vec::new(),
+                        session_id: None,
+                        at: now,
+                    };
+                    match decision {
+                        CheckDecisionKind::Passed | CheckDecisionKind::Fails if !human => {
+                            return Err(Error::Invalid(
+                                "only a person's own (human) check is passed or failed by decision"
+                                    .into(),
+                            ));
+                        }
+                        CheckDecisionKind::Fails if note.trim().is_empty() => {
+                            return Err(Error::Invalid("say what fails in the note".into()));
+                        }
+                        CheckDecisionKind::Fix => {
+                            check.status = CheckStatus::Failed;
+                            check.rounds_allowed += rounds;
+                        }
+                        CheckDecisionKind::Skip => check.status = CheckStatus::Skipped,
+                        CheckDecisionKind::NotRelevant => check.status = CheckStatus::NotRelevant,
+                        CheckDecisionKind::Passed => {
+                            check.status = CheckStatus::Passed;
+                            let summary = if note.trim().is_empty() { "Passed by a person" } else { &note };
+                            record_evidence(check, verdict(true, summary));
+                        }
+                        CheckDecisionKind::Fails => {
+                            check.status = CheckStatus::Failed;
+                            record_evidence(check, verdict(false, &note));
+                        }
+                    }
+                    check.decision = Some(CheckDecision {
+                        decision,
+                        note,
+                        by: actor.into(),
+                        at: now,
+                    });
+                }
+                check.updated_at = now;
+                let check = check.clone();
+                validate_check(snap, &check)?;
+                Ok((check, decided && resume_waiting(snap)))
+            })
+            .await?;
+        if resume {
+            self.launch(id).await;
+        }
+        Ok(check)
     }
 
     pub async fn report_finding(
@@ -1404,6 +1568,52 @@ pub(crate) fn blocking_questions(snap: &FlowRunSnapshot) -> bool {
     snap.questions
         .iter()
         .any(|q| q.blocking && q.status == QuestionStatus::Open)
+}
+
+/// Move a waiting run back to running once nothing needs the person: no
+/// blocking question open and no check waiting for a decision.
+fn resume_waiting(snap: &mut FlowRunSnapshot) -> bool {
+    let resume = snap.run.status == RunStatus::WaitingInput
+        && !blocking_questions(snap)
+        && !snap
+            .checks
+            .iter()
+            .any(|c| c.status == CheckStatus::NeedsDecision);
+    if resume {
+        snap.run.status = RunStatus::Running;
+        if let Some(step) = snap
+            .steps
+            .iter_mut()
+            .find(|step| Some(&step.id) == snap.run.current_step_id.as_ref())
+        {
+            step.status = StepStatus::Running;
+        }
+    }
+    resume
+}
+
+fn validate_check(snap: &FlowRunSnapshot, check: &ThreadFlowCheck) -> Result<()> {
+    if check.title.trim().is_empty() {
+        return Err(Error::Invalid("a check needs a title".into()));
+    }
+    if check.kind == CheckKind::Metric && check.metric.is_none() {
+        return Err(Error::Invalid("a metric check needs its metric".into()));
+    }
+    if check
+        .task_ids
+        .iter()
+        .any(|id| !snap.tasks.iter().any(|task| &task.id == id))
+    {
+        return Err(Error::Invalid("a linked task is outside this flow".into()));
+    }
+    Ok(())
+}
+
+/// Append an evidence entry, keeping only the last three rounds.
+pub(crate) fn record_evidence(check: &mut ThreadFlowCheck, entry: CheckEvidence) {
+    check.evidence.push(entry);
+    let newest = check.evidence.iter().map(|e| e.round).max().unwrap_or(0);
+    check.evidence.retain(|e| e.round + 3 > newest);
 }
 
 fn restore_answered_tasks(snap: &mut FlowRunSnapshot) {

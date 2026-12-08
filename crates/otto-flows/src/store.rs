@@ -85,7 +85,7 @@ row!(ThreadFlowRun, "thread_flow_runs", "created_at DESC, id DESC";
     external_links_json: Json => external_links, skills_json: Json => skills, instructions,
     context_digest_json: Json => context_digest, metrics_json: Json => metrics,
     summary_markdown, comparison_json: Json => comparison, error_message, created_by,
-    created_at, updated_at, finished_at,
+    created_at, updated_at, finished_at, goal, pull_requests_json: Json => pull_requests,
 );
 
 row!(ThreadFlowStep, "thread_flow_steps", "step_order, id";
@@ -97,7 +97,15 @@ row!(ThreadFlowTask, "thread_flow_tasks", "seq, id";
     id, run_id, seq, title, description, owned_files_json: Json => owned_files, status,
     assigned_provider, assigned_model, assigned_session_id, worktree_path,
     required_skills_json: Json => required_skills, skill_checks_json: Json => skill_checks,
-    review_notes, fix_attempts, tokens_used, created_at, updated_at,
+    review_notes, fix_attempts, tokens_used, created_at, updated_at, context,
+    check_ids_json: Json => check_ids, bet_json: Json => bet,
+);
+
+row!(ThreadFlowCheck, "thread_flow_checks", "seq, id";
+    id, run_id, seq, title, detail, kind, priority, command, how, expect,
+    metric_json: Json => metric, source, task_ids_json: Json => task_ids, status, attempts,
+    rounds_allowed, preexisting: Bool, evidence_json: Json => evidence,
+    triage_json: Json => triage, decision_json: Json => decision, created_at, updated_at,
 );
 
 row!(ThreadFlowQuestion, "thread_flow_questions", "created_at, id";
@@ -208,6 +216,7 @@ async fn snapshot(conn: &mut SqliteConnection, id: &str) -> Result<FlowRunSnapsh
         questions: children(conn, id).await?,
         findings: children(conn, id).await?,
         agents: children(conn, id).await?,
+        checks: children(conn, id).await?,
     })
 }
 
@@ -408,6 +417,7 @@ impl Store {
             || after.agents.len() > 10_000
             || after.tasks.len() > 400
             || after.questions.len() > 200
+            || after.checks.len() > 200
             || in_play.count() > 800
         {
             return Err(Error::Conflict(
@@ -456,6 +466,7 @@ impl Store {
             save!(questions, "question");
             save!(findings, "finding");
             save!(agents, "agent");
+            save!(checks, "check");
         }
         record(&mut tx, id, &mut payloads).await?;
         tx.commit().await.map_err(db)?;

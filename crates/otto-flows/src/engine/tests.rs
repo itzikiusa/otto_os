@@ -96,6 +96,23 @@ impl FlowAgentExecutor for MockFlowExecutor {
     }
 }
 
+/// An in-memory database with the Thread Flow migrations.
+async fn flow_pool() -> sqlx::SqlitePool {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    for ddl in [
+        include_str!("../../../otto-state/migrations/0257_thread_flows.sql"),
+        include_str!("../../../otto-state/migrations/0258_thread_flow_event_indexes.sql"),
+        include_str!("../../../otto-state/migrations/0260_thread_flow_checks.sql"),
+    ] {
+        sqlx::raw_sql(ddl).execute(&pool).await.unwrap();
+    }
+    pool
+}
+
 async fn setup(
     executor: Arc<dyn FlowAgentExecutor>,
 ) -> (
@@ -105,23 +122,7 @@ async fn setup(
 ) {
     let fs = tempfile::tempdir().unwrap();
     // Keep the SQLite files and scratch worktrees outside the source repo.
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!(
-        "../../../otto-state/migrations/0257_thread_flows.sql"
-    ))
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::raw_sql(include_str!(
-        "../../../otto-state/migrations/0258_thread_flow_event_indexes.sql"
-    ))
-    .execute(&pool)
-    .await
-    .unwrap();
+    let pool = flow_pool().await;
     let (events, rx) = broadcast::channel(512);
     let service =
         FlowsService::with_executor(pool.into(), events, executor, fs.path().join("worktrees"));
@@ -879,13 +880,20 @@ async fn rest_contract_exercises_preset_crud_and_workspace_roles() {
         }
     }
 
-    let (svc, _, fs) = setup(MockFlowExecutor::new(|_, _| json!({}))).await;
+    // The held first turn keeps the run open for the check routes.
+    let (svc, _, fs) = setup(MockFlowExecutor::with_held_first_turn()).await;
     let run = svc
         .start(
             "visible".into(),
             "editor".into(),
             request(fs.path(), vec![step("plan", StepKind::Plan)], json!({})),
         )
+        .await
+        .unwrap();
+    let mut elsewhere = request(fs.path(), vec![step("plan", StepKind::Plan)], json!({}));
+    elsewhere.root_session_id = Some("hidden-root".into());
+    let hidden = svc
+        .start("hidden".into(), "editor".into(), elsewhere)
         .await
         .unwrap();
     let run_path = format!("/thread-flows/{}", run.run.id);
@@ -925,6 +933,31 @@ async fn rest_contract_exercises_preset_crud_and_workspace_roles() {
     .await
     .unwrap();
     assert_eq!(matching_scope.status(), StatusCode::OK);
+    let check =
+        json!({"title":"Builds","kind":"command","priority":"high","command":"cargo build"});
+    let added = request("POST", &format!("{run_path}/checks"), check.clone())
+        .await
+        .unwrap();
+    assert_eq!(added.status(), StatusCode::CREATED);
+    let added: ThreadFlowCheck =
+        serde_json::from_slice(&to_bytes(added.into_body(), 262144).await.unwrap()).unwrap();
+    let check_path = format!("{run_path}/checks/{}", added.id);
+    let patched = request("PATCH", &check_path, json!({"status":"not_relevant"}))
+        .await
+        .unwrap();
+    assert_eq!(patched.status(), StatusCode::OK);
+    for (method, path) in [
+        ("POST", format!("{run_path}/checks?workspace_id=foreign")),
+        ("PATCH", format!("{check_path}?workspace_id=foreign")),
+        ("POST", format!("/thread-flows/{}/checks", hidden.run.id)),
+    ] {
+        let denied = request(method, &path, check.clone()).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{method} {path}");
+    }
+    let invalid = request("PATCH", &check_path, json!({"status":"passed"}))
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
     let forbidden = request(
         "GET",
         "/thread-flows/presets?workspace_id=foreign",
@@ -2031,23 +2064,7 @@ async fn resume_from_failed_adopts_manual_reply_questions_and_non_security_scan_
         worker_reply: Mutex::new(None),
     });
     let fs = tempfile::tempdir().unwrap();
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!(
-        "../../../otto-state/migrations/0257_thread_flows.sql"
-    ))
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::raw_sql(include_str!(
-        "../../../otto-state/migrations/0258_thread_flow_event_indexes.sql"
-    ))
-    .execute(&pool)
-    .await
-    .unwrap();
+    let pool = flow_pool().await;
     let (events, _) = broadcast::channel(64);
     let svc = FlowsService::with_executor(pool.into(), events, exec.clone(), fs.path().join("wt"));
     let run = svc
@@ -2135,23 +2152,7 @@ async fn resume_from_failed_guardrails_blank_questions_security_findings_and_ski
         worker_reply: Mutex::new(None),
     });
     let fs = tempfile::tempdir().unwrap();
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!(
-        "../../../otto-state/migrations/0257_thread_flows.sql"
-    ))
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::raw_sql(include_str!(
-        "../../../otto-state/migrations/0258_thread_flow_event_indexes.sql"
-    ))
-    .execute(&pool)
-    .await
-    .unwrap();
+    let pool = flow_pool().await;
     let (events, _) = broadcast::channel(64);
     let svc = FlowsService::with_executor(pool.into(), events, exec.clone(), fs.path().join("wt"));
     let run = svc
@@ -2216,23 +2217,7 @@ async fn resume_from_failed_guardrails_blank_questions_security_findings_and_ski
         manual_reply: Mutex::new(None),
         worker_reply: Mutex::new(None),
     });
-    let pool2 = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!(
-        "../../../otto-state/migrations/0257_thread_flows.sql"
-    ))
-    .execute(&pool2)
-    .await
-    .unwrap();
-    sqlx::raw_sql(include_str!(
-        "../../../otto-state/migrations/0258_thread_flow_event_indexes.sql"
-    ))
-    .execute(&pool2)
-    .await
-    .unwrap();
+    let pool2 = flow_pool().await;
     let (events2, _) = broadcast::channel(64);
     let svc2 =
         FlowsService::with_executor(pool2.into(), events2, exec2.clone(), fs.path().join("wt2"));
@@ -2277,23 +2262,7 @@ async fn resume_from_failed_guardrails_blank_questions_security_findings_and_ski
         manual_reply: Mutex::new(None),
         worker_reply: Mutex::new(None),
     });
-    let pool3 = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!(
-        "../../../otto-state/migrations/0257_thread_flows.sql"
-    ))
-    .execute(&pool3)
-    .await
-    .unwrap();
-    sqlx::raw_sql(include_str!(
-        "../../../otto-state/migrations/0258_thread_flow_event_indexes.sql"
-    ))
-    .execute(&pool3)
-    .await
-    .unwrap();
+    let pool3 = flow_pool().await;
     let (events3, _) = broadcast::channel(64);
     let wt_root = fs.path().join("wt3");
     let repo3 = fs.path().join("repo3");
@@ -2767,23 +2736,7 @@ async fn performance_optimization_multi_repo_external_paths_and_wrapped_gate_com
     let fs = tempfile::tempdir().unwrap();
     let repo = fs.path().join("repo");
     fixture_repo(&repo).await;
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!(
-        "../../../otto-state/migrations/0257_thread_flows.sql"
-    ))
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::raw_sql(include_str!(
-        "../../../otto-state/migrations/0258_thread_flow_event_indexes.sql"
-    ))
-    .execute(&pool)
-    .await
-    .unwrap();
+    let pool = flow_pool().await;
     let (events, _) = broadcast::channel(512);
     let exec = Arc::new(CustomCmdExecutor {
         calls: Mutex::new(Vec::new()),
@@ -3056,23 +3009,7 @@ async fn self_healing_repairs_prose_overlaps_missing_approved_and_skeptic_omissi
     let fs = tempfile::tempdir().unwrap();
     let repo = fs.path().join("repo");
     fixture_repo(&repo).await;
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!(
-        "../../../otto-state/migrations/0257_thread_flows.sql"
-    ))
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::raw_sql(include_str!(
-        "../../../otto-state/migrations/0258_thread_flow_event_indexes.sql"
-    ))
-    .execute(&pool)
-    .await
-    .unwrap();
+    let pool = flow_pool().await;
     let (events, _) = broadcast::channel(512);
     let exec = Arc::new(RepairExecutor {
         calls: Mutex::new(Vec::new()),
@@ -4539,4 +4476,501 @@ async fn baseline_gate_failures_are_excused_later_but_new_failures_still_fail() 
             .unwrap();
         assert_eq!(known["commands"], json!(["check"]));
     }
+}
+
+fn check_row(run_id: &str, seq: usize, kind: CheckKind) -> ThreadFlowCheck {
+    let now = Utc::now();
+    ThreadFlowCheck {
+        id: format!("check-{seq}"),
+        run_id: run_id.into(),
+        seq,
+        title: format!("Check {seq}"),
+        detail: "How to judge it".into(),
+        kind,
+        priority: CheckPriority::Medium,
+        command: Some("cargo test".into()),
+        how: "run it".into(),
+        expect: "exit 0".into(),
+        metric: None,
+        source: "plan".into(),
+        task_ids: Vec::new(),
+        status: CheckStatus::Pending,
+        attempts: 0,
+        rounds_allowed: 3,
+        preexisting: false,
+        evidence: Vec::new(),
+        triage: None,
+        decision: None,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+fn add_req(title: &str, kind: CheckKind) -> AddFlowCheckReq {
+    AddFlowCheckReq {
+        title: title.into(),
+        detail: String::new(),
+        kind,
+        priority: CheckPriority::Low,
+        command: None,
+        how: String::new(),
+        expect: String::new(),
+        metric: None,
+        task_ids: Vec::new(),
+    }
+}
+
+/// A running flow whose first agent turn never returns.
+async fn held_run() -> (Arc<FlowsService>, Id, tempfile::TempDir) {
+    let (svc, _, fs) = setup(MockFlowExecutor::with_held_first_turn()).await;
+    let run = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            request(fs.path(), vec![step("plan", StepKind::Plan)], json!({})),
+        )
+        .await
+        .unwrap();
+    (svc, run.run.id, fs)
+}
+
+#[tokio::test]
+async fn checks_and_new_run_and_task_fields_round_trip_through_the_store() {
+    let (svc, id, _fs) = held_run().await;
+    let now = Utc::now();
+    let mut check = check_row(&id, 1, CheckKind::Metric);
+    check.metric = Some(CheckMetric {
+        name: "p95_ms".into(),
+        baseline: Some(61.0),
+        target: 40.0,
+        unit: "ms".into(),
+        direction: MetricDirection::Lower,
+        best: Some(52.5),
+    });
+    check.task_ids = vec!["task-1".into()];
+    check.status = CheckStatus::NeedsDecision;
+    check.attempts = 3;
+    check.preexisting = true;
+    check.evidence = vec![CheckEvidence {
+        round: 3,
+        kind: EvidenceKind::Metric,
+        passed: false,
+        summary: "52.5 ms".into(),
+        command: Some("bench".into()),
+        exit_code: Some(0),
+        output_tail: "OTTO_METRIC p95_ms=52.5".into(),
+        value: Some(52.5),
+        files: vec!["chart.png".into()],
+        session_id: Some("verifier-1".into()),
+        at: now,
+    }];
+    check.triage = Some(CheckTriage {
+        why: "a synchronous read".into(),
+        to_fix: "cache it".into(),
+        effort: CheckEffort::Large,
+        risk: "medium".into(),
+    });
+    check.decision = Some(CheckDecision {
+        decision: CheckDecisionKind::Fix,
+        note: "try once more".into(),
+        by: "u".into(),
+        at: now,
+    });
+    let expected = check.clone();
+    let task_id = svc
+        .store
+        .change(&id, move |snap, _| {
+            snap.run.goal = Some("p95 under 40 ms".into());
+            snap.run.pull_requests = vec![FlowPullRequest {
+                repo_id: "repo".into(),
+                number: 7,
+                url: "https://example.test/pr/7".into(),
+                branch: "flow/p95".into(),
+                title: "Cache the ledger read".into(),
+                created_at: now,
+            }];
+            let task = ThreadFlowTask {
+                id: "task-1".into(),
+                run_id: snap.run.id.clone(),
+                seq: 1,
+                title: "Bet".into(),
+                description: String::new(),
+                owned_files: Vec::new(),
+                status: TaskStatus::Pending,
+                assigned_provider: None,
+                assigned_model: None,
+                assigned_session_id: None,
+                worktree_path: None,
+                required_skills: Vec::new(),
+                skill_checks: Vec::new(),
+                review_notes: None,
+                fix_attempts: 0,
+                tokens_used: 0,
+                created_at: now,
+                updated_at: now,
+                context: "read src/ledger.rs first".into(),
+                check_ids: vec!["check-1".into()],
+                bet: Some(TaskBet {
+                    hypothesis: "the read dominates".into(),
+                    expected: "2x".into(),
+                    cost: "small".into(),
+                    kill_if: "under 5%".into(),
+                    measured: Some(1.4),
+                    kept: Some(false),
+                    note: "discarded".into(),
+                }),
+            };
+            snap.tasks = vec![task.clone()];
+            snap.checks.push(check);
+            Ok(task.id)
+        })
+        .await
+        .unwrap();
+    let snap = svc.snapshot(&id).await.unwrap();
+    assert_eq!(snap.checks, vec![expected]);
+    assert_eq!(snap.run.goal.as_deref(), Some("p95 under 40 ms"));
+    assert_eq!(snap.run.pull_requests[0].number, 7);
+    let task = snap.tasks.iter().find(|t| t.id == task_id).unwrap();
+    assert_eq!(task.context, "read src/ledger.rs first");
+    assert_eq!(task.check_ids, vec!["check-1".to_string()]);
+    assert_eq!(task.bet.as_ref().unwrap().measured, Some(1.4));
+}
+
+#[tokio::test]
+async fn a_run_holds_at_most_200_checks() {
+    let (svc, id, _fs) = held_run().await;
+    for n in 0..200 {
+        let check = svc
+            .add_check(&id, add_req(&format!("c{n}"), CheckKind::Inspect))
+            .await
+            .unwrap();
+        assert_eq!(
+            (check.seq, check.source.as_str(), check.rounds_allowed),
+            (n + 1, "user", 3)
+        );
+    }
+    let refused = svc
+        .add_check(&id, add_req("one more", CheckKind::Inspect))
+        .await;
+    assert!(matches!(refused, Err(Error::Conflict(_))), "{refused:?}");
+    assert_eq!(svc.snapshot(&id).await.unwrap().checks.len(), 200);
+}
+
+#[tokio::test]
+async fn check_edits_and_status_follow_the_rules() {
+    let (svc, id, _fs) = held_run().await;
+    let check = svc
+        .add_check(&id, add_req("Builds", CheckKind::Command))
+        .await
+        .unwrap();
+    let mut bad = add_req("Fast", CheckKind::Metric);
+    assert!(matches!(
+        svc.add_check(&id, bad).await,
+        Err(Error::Invalid(_))
+    ));
+    bad = add_req("Linked", CheckKind::Command);
+    bad.task_ids = vec!["no-such-task".into()];
+    assert!(matches!(
+        svc.add_check(&id, bad).await,
+        Err(Error::Invalid(_))
+    ));
+    // A stuck check with triage and a decision.
+    svc.store
+        .change(&id, |snap, _| {
+            let c = &mut snap.checks[0];
+            c.status = CheckStatus::Failed;
+            c.triage = Some(CheckTriage {
+                why: "x".into(),
+                to_fix: "y".into(),
+                effort: CheckEffort::Small,
+                risk: "low".into(),
+            });
+            c.decision = Some(CheckDecision {
+                decision: CheckDecisionKind::Fix,
+                note: String::new(),
+                by: "u".into(),
+                at: Utc::now(),
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+    // Priority alone does not change what is verified: nothing resets.
+    let reprioritized = svc
+        .update_check(
+            &id,
+            &check.id,
+            "u",
+            UpdateFlowCheckReq {
+                priority: Some(CheckPriority::High),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(reprioritized.status, CheckStatus::Failed);
+    assert!(reprioritized.triage.is_some());
+    // Editing what it verifies resets it to pending and clears triage and decision.
+    let edited = svc
+        .update_check(
+            &id,
+            &check.id,
+            "u",
+            UpdateFlowCheckReq {
+                command: Some(Some("cargo build".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(edited.status, CheckStatus::Pending);
+    assert_eq!(edited.command.as_deref(), Some("cargo build"));
+    assert!(edited.triage.is_none() && edited.decision.is_none());
+    let status = |status| UpdateFlowCheckReq {
+        status: Some(status),
+        ..Default::default()
+    };
+    let dropped = svc
+        .update_check(&id, &check.id, "u", status(CheckStatus::NotRelevant))
+        .await;
+    assert_eq!(dropped.unwrap().status, CheckStatus::NotRelevant);
+    let reopened = svc
+        .update_check(&id, &check.id, "u", status(CheckStatus::Pending))
+        .await;
+    assert_eq!(reopened.unwrap().status, CheckStatus::Pending);
+    let forged = svc
+        .update_check(&id, &check.id, "u", status(CheckStatus::Passed))
+        .await;
+    assert!(matches!(forged, Err(Error::Invalid(_))), "{forged:?}");
+    let missing = svc
+        .update_check(&id, "nope", "u", status(CheckStatus::Pending))
+        .await;
+    assert!(matches!(missing, Err(Error::NotFound(_))));
+    // A finished run refuses both.
+    svc.control(
+        &id,
+        ControlFlowReq {
+            action: ControlAction::Cancel,
+            step_key: None,
+            reason: None,
+            adopt_reply: false,
+        },
+    )
+    .await
+    .unwrap();
+    let late = svc
+        .update_check(&id, &check.id, "u", status(CheckStatus::NotRelevant))
+        .await;
+    assert!(matches!(late, Err(Error::Conflict(_))), "{late:?}");
+    let late = svc
+        .add_check(&id, add_req("Late", CheckKind::Command))
+        .await;
+    assert!(matches!(late, Err(Error::Conflict(_))), "{late:?}");
+}
+
+#[tokio::test]
+async fn check_decisions_apply_only_where_allowed() {
+    let (svc, id, _fs) = held_run().await;
+    let decide = |decision, note: &str| UpdateFlowCheckReq {
+        decision: Some(decision),
+        note: Some(note.into()),
+        ..Default::default()
+    };
+    let command = svc
+        .add_check(&id, add_req("Builds", CheckKind::Command))
+        .await
+        .unwrap();
+    let human = svc
+        .add_check(&id, add_req("Looks right", CheckKind::Human))
+        .await
+        .unwrap();
+    // A pending agent check takes no decision.
+    let early = svc
+        .update_check(&id, &command.id, "u", decide(CheckDecisionKind::Skip, ""))
+        .await;
+    assert!(matches!(early, Err(Error::Conflict(_))), "{early:?}");
+    let stuck = |svc: Arc<FlowsService>, id: Id, cid: Id| async move {
+        svc.store
+            .change(&id, move |snap, _| {
+                let c = snap.checks.iter_mut().find(|c| c.id == cid).unwrap();
+                c.status = CheckStatus::NeedsDecision;
+                c.attempts = 3;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    };
+    stuck(svc.clone(), id.clone(), command.id.clone()).await;
+    let passed = svc
+        .update_check(&id, &command.id, "u", decide(CheckDecisionKind::Passed, ""))
+        .await;
+    assert!(
+        matches!(passed, Err(Error::Invalid(_))),
+        "an agent check is never passed by decision"
+    );
+    let fixed = svc
+        .update_check(
+            &id,
+            &command.id,
+            "u",
+            decide(CheckDecisionKind::Fix, "worth it"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (fixed.status, fixed.rounds_allowed),
+        (CheckStatus::Failed, 6)
+    );
+    let decision = fixed.decision.unwrap();
+    assert_eq!(
+        (
+            decision.decision,
+            decision.by.as_str(),
+            decision.note.as_str()
+        ),
+        (CheckDecisionKind::Fix, "u", "worth it")
+    );
+    for (kind, status) in [
+        (CheckDecisionKind::Skip, CheckStatus::Skipped),
+        (CheckDecisionKind::NotRelevant, CheckStatus::NotRelevant),
+    ] {
+        stuck(svc.clone(), id.clone(), command.id.clone()).await;
+        let decided = svc
+            .update_check(&id, &command.id, "u", decide(kind, ""))
+            .await
+            .unwrap();
+        assert_eq!(decided.status, status);
+    }
+    // A human check is answered in any open state.
+    let blank = svc
+        .update_check(&id, &human.id, "u", decide(CheckDecisionKind::Fails, " "))
+        .await;
+    assert!(
+        matches!(blank, Err(Error::Invalid(_))),
+        "a failing human check needs a note"
+    );
+    let fails = svc
+        .update_check(
+            &id,
+            &human.id,
+            "u",
+            decide(CheckDecisionKind::Fails, "the toggle is missing"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fails.status, CheckStatus::Failed);
+    assert_eq!(fails.evidence.len(), 1);
+    assert!(!fails.evidence[0].passed);
+    assert_eq!(fails.evidence[0].summary, "the toggle is missing");
+    let ok = svc
+        .update_check(&id, &human.id, "u", decide(CheckDecisionKind::Passed, ""))
+        .await
+        .unwrap();
+    assert_eq!(ok.status, CheckStatus::Passed);
+    assert!(ok.evidence.last().unwrap().passed);
+    assert_eq!(ok.evidence[1].kind, EvidenceKind::Note);
+    let again = svc
+        .update_check(&id, &human.id, "u", decide(CheckDecisionKind::Skip, ""))
+        .await;
+    assert!(
+        matches!(again, Err(Error::Conflict(_))),
+        "a passed human check is settled"
+    );
+}
+
+#[tokio::test]
+async fn the_last_check_decision_resumes_a_waiting_run() {
+    let executor = MockFlowExecutor::new(|_, n| {
+        if n == 1 {
+            json!({"questions":[{"question":"Which branch?"}]})
+        } else {
+            json!({"summary":"answered"})
+        }
+    });
+    let (svc, _, fs) = setup(executor).await;
+    let started = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            request(fs.path(), vec![step("plan", StepKind::Plan)], json!({})),
+        )
+        .await
+        .unwrap();
+    let id = &started.run.id;
+    let waiting = until(&svc, id, RunStatus::WaitingInput).await;
+    let mut stuck = check_row(id, 1, CheckKind::Command);
+    stuck.status = CheckStatus::NeedsDecision;
+    let cid = stuck.id.clone();
+    svc.store
+        .change(id, move |snap, _| {
+            snap.checks.push(stuck);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    svc.answer(
+        id,
+        &waiting.questions[0].id,
+        "u",
+        AnswerFlowQuestionReq {
+            answer: "main".into(),
+            dismiss: false,
+        },
+    )
+    .await
+    .unwrap();
+    let held = svc.snapshot(id).await.unwrap();
+    assert_eq!(
+        held.run.status,
+        RunStatus::WaitingInput,
+        "a check still needs the person"
+    );
+    svc.update_check(
+        id,
+        &cid,
+        "u",
+        UpdateFlowCheckReq {
+            decision: Some(CheckDecisionKind::Skip),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let done = until(&svc, id, RunStatus::Completed).await;
+    assert_eq!(done.checks[0].status, CheckStatus::Skipped);
+}
+
+#[tokio::test]
+async fn rows_written_before_the_checklist_load_with_defaults() {
+    let (svc, _, _fs) = setup(MockFlowExecutor::new(|_, _| json!({}))).await;
+    let config = json!({"steps":[step("plan", StepKind::Plan)], "review_fix_iterations": 1});
+    // Exactly the columns the 0.7.11 daemon writes.
+    sqlx::query(
+        "INSERT INTO thread_flow_runs (id, workspace_id, preset_id, preset_name, title, prompt, cwd,
+             status, config_json, created_by, created_at, updated_at)
+         VALUES ('old', 'w', '/feat', 'Feature', 'Old', 'Old', '/tmp', 'completed', ?,
+             'u', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+    )
+    .bind(config.to_string())
+    .execute(&svc.store.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO thread_flow_tasks (id, run_id, seq, title, status, created_at, updated_at)
+         VALUES ('t', 'old', 1, 'Task', 'done', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+    )
+    .execute(&svc.store.pool)
+    .await
+    .unwrap();
+    let snap = svc.snapshot("old").await.unwrap();
+    assert_eq!(snap.run.goal, None);
+    assert!(snap.run.pull_requests.is_empty() && snap.checks.is_empty());
+    assert_eq!(snap.run.config.verify_fix_rounds, 3);
+    assert_eq!(snap.run.config.min_gain_pct, 5.0);
+    assert_eq!(
+        snap.run.config.roles.verifier,
+        FlowRoleAssignment::default()
+    );
+    let task = &snap.tasks[0];
+    assert!(task.context.is_empty() && task.check_ids.is_empty() && task.bet.is_none());
 }

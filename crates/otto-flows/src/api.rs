@@ -48,6 +48,8 @@ pub fn api_router(ctx: Arc<dyn FlowsCtx>) -> Router {
             post(answer),
         )
         .route("/thread-flows/{run_id}/tasks/{tid}", patch(update_task))
+        .route("/thread-flows/{run_id}/checks", post(add_check))
+        .route("/thread-flows/{run_id}/checks/{cid}", patch(update_check))
         .route("/thread-flows/{run_id}/findings", post(report_finding))
         .route(
             "/thread-flows/{run_id}/findings/{fid}",
@@ -449,6 +451,53 @@ async fn update_task(
     )
     .await?;
     Ok(Json(ctx.flows().update_task(&run, &task, req).await?))
+}
+
+async fn add_check(
+    State(ctx): State<Arc<dyn FlowsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Path(run): Path<Id>,
+    Query(scope): Query<WorkspaceQuery>,
+    Json(req): Json<AddFlowCheckReq>,
+) -> ApiResult<(StatusCode, Json<ThreadFlowCheck>)> {
+    scoped_run_access(
+        &*ctx,
+        &user,
+        auth.as_deref(),
+        &run,
+        WorkspaceRole::Editor,
+        scope.workspace_id.as_ref(),
+    )
+    .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(ctx.flows().add_check(&run, req).await?),
+    ))
+}
+
+async fn update_check(
+    State(ctx): State<Arc<dyn FlowsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Path((run, check)): Path<(Id, Id)>,
+    Query(scope): Query<WorkspaceQuery>,
+    Json(req): Json<UpdateFlowCheckReq>,
+) -> ApiResult<Json<ThreadFlowCheck>> {
+    scoped_run_access(
+        &*ctx,
+        &user,
+        auth.as_deref(),
+        &run,
+        WorkspaceRole::Editor,
+        scope.workspace_id.as_ref(),
+    )
+    .await?;
+    Ok(Json(
+        ctx.flows()
+            .update_check(&run, &check, &user.id, req)
+            .await?,
+    ))
 }
 
 async fn report_finding(

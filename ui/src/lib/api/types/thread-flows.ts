@@ -7,7 +7,8 @@ export type FlowCategory = 'feature' | 'performance' | 'review' | 'testing' | 'd
 export type FlowStepKind =
   | 'plan' | 'plan_review' | 'scan' | 'task_list' | 'implement' | 'task_review' | 'summary'
   | 'full_review' | 'verify_findings' | 'fix_loop' | 'final_summary' | 'verify_gate';
-export type FlowRole = 'planner' | 'plan_reviewer' | 'implementer' | 'task_reviewer' | 'lens_reviewer' | 'skeptic' | 'fixer' | 'summarizer';
+/** `verifier` runs as a skeptic agent; an empty pick falls back to `skeptic`. */
+export type FlowRole = 'planner' | 'plan_reviewer' | 'implementer' | 'task_reviewer' | 'lens_reviewer' | 'skeptic' | 'fixer' | 'summarizer' | 'verifier';
 export type FlowAgentRole = 'conductor' | 'planner' | 'plan_reviewer' | 'scanner' | 'implementer' | 'task_reviewer' | 'lens_reviewer' | 'skeptic' | 'fixer' | 'summarizer';
 export type FlowSessionMode = 'new' | 'reuse';
 
@@ -18,6 +19,12 @@ export type FlowQuestionStatus = 'open' | 'answered_user' | 'answered_ai' | 'dis
 export type FlowFindingSeverity = 'blocker' | 'major' | 'minor' | 'note';
 export type FlowFindingStatus = 'unverified' | 'verified' | 'refuted' | 'deduped' | 'assigned' | 'fixed' | 'reverified';
 export type FlowAgentStatus = 'queued' | 'running' | 'waiting_lock' | 'waiting_input' | 'stalled' | 'done' | 'failed' | 'cancelled';
+export type FlowCheckKind = 'command' | 'api' | 'ui' | 'metric' | 'inspect' | 'human';
+export type FlowCheckPriority = 'high' | 'medium' | 'low';
+export type FlowCheckStatus = 'pending' | 'passed' | 'failed' | 'needs_decision' | 'skipped' | 'not_relevant';
+export type FlowEvidenceKind = 'command' | 'http' | 'image' | 'metric' | 'note';
+export type FlowCheckEffort = 'small' | 'medium' | 'large';
+export type FlowCheckDecisionKind = 'fix' | 'skip' | 'not_relevant' | 'passed' | 'fails';
 
 /** Null provider/model: Otto resolves the person's flagship default — never a cheaper model. */
 export interface FlowRoleAssignment {
@@ -61,6 +68,16 @@ export interface FlowPresetConfig {
   capture_before_after: boolean;
   skills: string[];
   instructions: string;
+  /** Verify fix rounds per stage entry before a check needs a decision (default 3). */
+  verify_fix_rounds: number;
+  /** Wait after the blueprint so the checklist can be reviewed (default false). */
+  pause_after_planning: boolean;
+  /** Moonshot: a missed target goes back to the planner (default false). */
+  explore_on_miss: boolean;
+  /** Moonshot: integrate only bets whose measured gain clears `min_gain_pct`. */
+  keep_only_measured_wins: boolean;
+  min_gain_pct: number;
+  explore_rounds: number;
 }
 
 export interface FlowPreset {
@@ -134,6 +151,18 @@ export interface ThreadFlowRun {
   created_at: string;
   updated_at: string;
   finished_at: string | null;
+  /** The blueprint's goal; null until planned (and on older runs). */
+  goal: string | null;
+  pull_requests: FlowPullRequest[];
+}
+
+export interface FlowPullRequest {
+  repo_id: Id;
+  number: number;
+  url: string;
+  branch: string;
+  title: string;
+  created_at: string;
 }
 
 export interface ThreadFlowStep {
@@ -178,6 +207,88 @@ export interface ThreadFlowTask {
   review_notes: string | null;
   fix_attempts: number;
   tokens_used: number;
+  created_at: string;
+  updated_at: string;
+  /** Blueprint notes and read-first files for this task. */
+  context: string;
+  check_ids: Id[];
+  /** Moonshot bets only. */
+  bet: FlowTaskBet | null;
+}
+
+export interface FlowTaskBet {
+  hypothesis: string;
+  expected: string;
+  cost: string;
+  kill_if: string;
+  measured: number | null;
+  kept: boolean | null;
+  note: string;
+}
+
+export interface FlowCheckMetric {
+  name: string;
+  baseline: number | null;
+  target: number;
+  unit: string;
+  direction: 'lower' | 'higher';
+  best: number | null;
+}
+
+export interface FlowCheckEvidence {
+  round: number;
+  kind: FlowEvidenceKind;
+  passed: boolean;
+  summary: string;
+  command: string | null;
+  exit_code: number | null;
+  /** At most 2 KiB. */
+  output_tail: string;
+  value: number | null;
+  files: string[];
+  session_id: Id | null;
+  at: string;
+}
+
+export interface FlowCheckTriage {
+  why: string;
+  to_fix: string;
+  effort: FlowCheckEffort;
+  risk: string;
+}
+
+export interface FlowCheckDecision {
+  decision: FlowCheckDecisionKind;
+  note: string;
+  by: Id;
+  at: string;
+}
+
+/** One falsifiable statement about the result, verified with evidence. */
+export interface ThreadFlowCheck {
+  id: Id;
+  run_id: Id;
+  seq: number;
+  title: string;
+  detail: string;
+  kind: FlowCheckKind;
+  priority: FlowCheckPriority;
+  command: string | null;
+  how: string;
+  expect: string;
+  metric: FlowCheckMetric | null;
+  /** `plan`, `skill:<name>`, `review` or `user`. */
+  source: string;
+  task_ids: Id[];
+  status: FlowCheckStatus;
+  attempts: number;
+  rounds_allowed: number;
+  /** Failed on the untouched baseline. */
+  preexisting: boolean;
+  /** The last three rounds. */
+  evidence: FlowCheckEvidence[];
+  triage: FlowCheckTriage | null;
+  decision: FlowCheckDecision | null;
   created_at: string;
   updated_at: string;
 }
@@ -253,6 +364,7 @@ export interface FlowRunSnapshot {
   questions: ThreadFlowQuestion[];
   findings: ThreadFlowFinding[];
   agents: ThreadFlowAgent[];
+  checks: ThreadFlowCheck[];
 }
 
 export interface CreateFlowPresetReq {
@@ -302,6 +414,27 @@ export interface UpdateFlowTaskReq {
   skill_checks?: SkillCheckResult[];
 }
 
+export interface AddFlowCheckReq {
+  title: string;
+  detail?: string;
+  kind: FlowCheckKind;
+  priority: FlowCheckPriority;
+  command?: string | null;
+  how?: string;
+  expect?: string;
+  metric?: FlowCheckMetric | null;
+  task_ids?: Id[];
+}
+
+/** Editing title, detail, kind, command, how, expect or metric resets the check to pending. */
+export interface UpdateFlowCheckReq extends Partial<AddFlowCheckReq> {
+  /** Only `not_relevant`, or `pending` to reopen. */
+  status?: 'not_relevant' | 'pending';
+  /** On a check that needs a decision, or an open `human` check (`passed` / `fails` are human only; `fails` needs a note). */
+  decision?: FlowCheckDecisionKind;
+  note?: string;
+}
+
 export interface ReportFlowFindingReq {
   /** Re-report (update) an existing finding. */
   id?: string;
@@ -343,4 +476,4 @@ export interface HeavyLockStatus {
   waiting: HeavyLockWaiter[];
 }
 
-export type ThreadFlowEventKind = 'run' | 'step' | 'task' | 'question' | 'finding' | 'agent' | 'metrics' | 'summary';
+export type ThreadFlowEventKind = 'run' | 'step' | 'task' | 'question' | 'finding' | 'agent' | 'check' | 'metrics' | 'summary';

@@ -3311,6 +3311,11 @@ fn thread_flow_tools_have_governed_routes_and_encoded_ids() {
             "/api/v1/thread-flows/r%2Fx/tasks/t?workspace_id=w%20s",
         ),
         (
+            "update_flow_check",
+            Method::Patch,
+            "/api/v1/thread-flows/r%2Fx/checks/c?workspace_id=w%20s",
+        ),
+        (
             "report_flow_finding",
             Method::Patch,
             "/api/v1/thread-flows/r%2Fx/findings/f?workspace_id=w%20s",
@@ -3318,7 +3323,7 @@ fn thread_flow_tools_have_governed_routes_and_encoded_ids() {
     ];
     for (tool, method, path) in cases {
         let call = route_for(tool, &json!({
-            "workspace_id":"w s", "run_id":"r/x", "question_id":"q", "task_id":"t", "finding_id":"f",
+            "workspace_id":"w s", "run_id":"r/x", "question_id":"q", "task_id":"t", "finding_id":"f", "check_id":"c",
             "limit":2, "action":"pause", "status": if tool == "list_thread_flows" {"running"} else {"verified"},
         })).unwrap();
         assert_eq!(call.method, method, "{tool}");
@@ -3338,6 +3343,14 @@ fn thread_flow_tools_have_governed_routes_and_encoded_ids() {
     .unwrap();
     assert_eq!(new.method, Method::Post);
     assert_eq!(new.path, "/api/v1/thread-flows/r/findings");
+    let add = route_for(
+        "update_flow_check",
+        &json!({"run_id":"r", "title":"Builds", "kind":"command", "priority":"high"}),
+    )
+    .unwrap();
+    assert_eq!(add.method, Method::Post);
+    assert_eq!(add.path, "/api/v1/thread-flows/r/checks");
+    assert_eq!(add.body.unwrap()["title"], "Builds");
     assert!(route_for(
         "report_flow_finding",
         &json!({"run_id":"r","status":"verified"})

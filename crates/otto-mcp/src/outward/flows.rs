@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use super::exec::{arg_str, opt_query, seg, SelfCall};
 
-pub fn specs() -> [Value; 8] {
+pub fn specs() -> [Value; 9] {
     [
         json!({"name":"otto.list_thread_flow_presets","mutating":false,"category":"Agents",
             "description":"List the built-in Thread Flow presets and any visible custom presets and overrides.",
@@ -39,6 +39,13 @@ pub fn specs() -> [Value; 8] {
                 "status":{"type":"string","enum":["pending","needs_fixes","skipped"]},
                 "review_notes":{"type":["string","null"]},"skill_checks":{"type":"array","items":{"type":"object","required":["skill","passed"],"properties":{
                     "skill":{"type":"string"},"kind":{"type":["string","null"]},"passed":{"type":["boolean","null"]},"detail":{"type":["string","null"]}}}}}}}),
+        json!({"name":"otto.update_flow_check","mutating":true,"category":"Agents",
+            "description":"Add a Thread Flow check (no check_id), or edit one, mark it not relevant, reopen it, or record a decision.",
+            "inputSchema":{"type":"object","required":["run_id"],"properties":{"run_id":{"type":"string"},"workspace_id":{"type":"string","description":"Workspace constraint. Required for workspace-pinned MCP tokens."},"check_id":{"type":"string"},
+                "title":{"type":"string"},"detail":{"type":"string"},"kind":{"type":"string","enum":["command","api","ui","metric","inspect","human"]},
+                "priority":{"type":"string","enum":["high","medium","low"]},"command":{"type":["string","null"]},"how":{"type":"string"},"expect":{"type":"string"},
+                "metric":{"type":["object","null"]},"task_ids":{"type":"array","items":{"type":"string"}},"status":{"type":"string","enum":["not_relevant","pending"]},
+                "decision":{"type":"string","enum":["fix","skip","not_relevant","passed","fails"]},"note":{"type":"string"}}}}),
         json!({"name":"otto.report_flow_finding","mutating":true,"category":"Agents",
             "description":"Report a review finding for fingerprint deduplication, or transition an existing finding and attach verifier evidence.",
             "inputSchema":{"type":"object","required":["run_id"],"oneOf":[{"required":["lens","severity","title","claim"],"not":{"anyOf":[{"required":["finding_id"]},{"required":["status"]}]}},{"required":["finding_id","status"]}],
@@ -60,6 +67,7 @@ pub(super) fn route_for(tool: &str, args: &Value) -> Option<Result<SelfCall, Err
         "control_thread_flow",
         "answer_flow_question",
         "update_flow_task",
+        "update_flow_check",
         "report_flow_finding",
     ];
     TOOLS.contains(&tool).then(|| build_route(tool, args))
@@ -135,6 +143,20 @@ fn build_route(tool: &str, args: &Value) -> Result<SelfCall, Error> {
             )),
             body(&["status", "review_notes", "skill_checks"]),
         ),
+        "update_flow_check" => {
+            let fields = body(&[
+                "title", "detail", "kind", "priority", "command", "how", "expect", "metric",
+                "task_ids", "status", "decision", "note",
+            ]);
+            let checks = format!("{ROOT}/{}/checks", field("run_id")?);
+            match args.get("check_id") {
+                Some(_) => SelfCall::patch(
+                    in_workspace(format!("{checks}/{}", field("check_id")?)),
+                    fields,
+                ),
+                None => SelfCall::post(in_workspace(checks), fields),
+            }
+        }
         "report_flow_finding" if args.get("finding_id").is_some() => {
             arg_str(args, "status")?;
             SelfCall::patch(
@@ -198,6 +220,18 @@ pub(super) fn dangerous_detail(tool: &str, args: &Value) -> Option<String> {
             text("task_id"),
             text("run_id")
         ),
+        "update_flow_check" => match args.get("check_id") {
+            Some(_) => format!(
+                "Update check '{}' in Thread Flow '{}'",
+                text("check_id"),
+                text("run_id")
+            ),
+            None => format!(
+                "Add check '{}' to Thread Flow '{}'",
+                text("title"),
+                text("run_id")
+            ),
+        },
         "report_flow_finding" => format!(
             "Record review evidence for Thread Flow '{}'",
             text("run_id")

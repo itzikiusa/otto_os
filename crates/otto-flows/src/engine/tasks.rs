@@ -149,6 +149,9 @@ impl Stage<'_> {
             tokens_used: 0,
             created_at: now,
             updated_at: now,
+            context: String::new(),
+            check_ids: Vec::new(),
+            bet: None,
         }
     }
 

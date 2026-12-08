@@ -254,13 +254,14 @@ export interface FlowEvent {
 }
 
 type Entity = { id: string };
-type ListKey = 'steps' | 'tasks' | 'questions' | 'findings' | 'agents';
+type ListKey = 'steps' | 'tasks' | 'questions' | 'findings' | 'agents' | 'checks';
 const LIST: Record<string, ListKey> = {
-  step: 'steps', task: 'tasks', question: 'questions', finding: 'findings', agent: 'agents',
+  step: 'steps', task: 'tasks', question: 'questions', finding: 'findings', agent: 'agents', check: 'checks',
 };
 const ORDER: Record<string, (a: Record<string, unknown>, b: Record<string, unknown>) => number> = {
   steps: (a, b) => Number(a.step_order ?? 0) - Number(b.step_order ?? 0),
   tasks: (a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0),
+  checks: (a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0),
 };
 /** What a NEW row must carry to render (the views read these unguarded:
  *  `owned_files.length`, `options.length`, `agentMeta(status)`…). A partial
@@ -271,8 +272,9 @@ const REQUIRED: Record<ListKey, readonly string[]> = {
   questions: ['status', 'question', 'options'],
   findings: ['status', 'severity', 'title'],
   agents: ['status', 'role', 'label'],
+  checks: ['status', 'title', 'kind', 'priority', 'task_ids', 'evidence'],
 };
-const ARRAYS = new Set(['owned_files', 'required_skills', 'skill_checks', 'options']);
+const ARRAYS = new Set(['owned_files', 'required_skills', 'skill_checks', 'options', 'task_ids', 'evidence']);
 const insertable = (key: ListKey, row: Record<string, unknown>): boolean =>
   REQUIRED[key].every((f) => (ARRAYS.has(f) ? Array.isArray(row[f]) : row[f] != null));
 

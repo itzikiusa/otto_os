@@ -2120,7 +2120,8 @@ workspace with the Agents View grant. A client can subscribe to that topic and m
 ```
 
 `root_session_id` is omitted when the run has no linked thread. The payload is
-the full changed row for `step`, `task`, `question`, `finding` and `agent`.
+the full changed row for `step`, `task`, `question`, `finding`, `agent` and
+`check` (a `ThreadFlowCheck`).
 The example abbreviates the task row. The `run` payload is a lean header: the
 `ThreadFlowRun` without `prompt`, `config`, `context_digest`,
 `summary_markdown`, `comparison` and `metrics` (status, current step, error and
