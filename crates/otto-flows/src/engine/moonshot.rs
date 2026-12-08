@@ -311,7 +311,7 @@ impl Stage<'_> {
                 }
                 // A bet that cannot land (say it wrote outside its files) is discarded.
                 match apply_slice(root, &worker, &base, &paths).await {
-                    Ok(_) => self.mark(&format!("{key}-integrated"), json!(true)).await?,
+                    Ok(integrated) => self.integrated(&key, integrated).await?,
                     Err(err) => {
                         keep = false;
                         refused = Some(err.public_message());

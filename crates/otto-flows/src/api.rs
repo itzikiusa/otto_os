@@ -34,13 +34,15 @@ pub trait FlowsCtx: Send + Sync + 'static {
         Ok(None)
     }
     /// Push `req.source_branch` from `checkout` and open the pull request:
-    /// its number and URL.
+    /// its number and URL. `replace`: an earlier attempt pushed this
+    /// flow-owned branch, so push it with a lease.
     async fn open_flow_pr(
         &self,
         _user: &User,
         _repo_id: &Id,
         _checkout: &std::path::Path,
         _req: &otto_core::api::CreatePrReq,
+        _replace: bool,
     ) -> Result<(u64, String)> {
         Err(Error::Conflict(
             "pull requests are not available here".into(),

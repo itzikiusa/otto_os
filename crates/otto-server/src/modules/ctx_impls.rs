@@ -364,18 +364,13 @@ impl otto_flows::FlowsCtx for ServerCtx {
         repo_id: &Id,
         checkout: &std::path::Path,
         req: &otto_core::api::CreatePrReq,
+        replace: bool,
     ) -> Result<(u64, String)> {
+        // flow_repo checked the Editor role in this request.
         let repo = self.git_store.get_repo(repo_id).await?;
-        self.roles
-            .check(
-                user,
-                &repo.workspace_id,
-                otto_core::domain::WorkspaceRole::Editor,
-            )
-            .await?;
         let token = crate::modules::review::service::repo_transport_credential(self, &repo).await;
         otto_git::LocalGit::new(checkout)
-            .push_branch(token, Some(&req.source_branch))
+            .push_with(token, Some(&req.source_branch), replace)
             .await?;
         let auth = otto_core::auth::AuthUser(user.clone());
         let pr = otto_git::http::create_pr_for_repo(self, &auth, &repo, req).await?;

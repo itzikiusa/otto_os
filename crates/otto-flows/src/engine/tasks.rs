@@ -756,8 +756,7 @@ impl Stage<'_> {
                         return Err(err);
                     }
                 };
-                self.mark(&format!("{key}-integrated"), json!(integrated))
-                    .await?;
+                self.integrated(&key, integrated).await?;
             }
         }
         self.edit_task(id, |row| {

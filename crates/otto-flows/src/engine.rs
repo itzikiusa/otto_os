@@ -859,6 +859,33 @@ impl Stage<'_> {
             .await
     }
 
+    /// Mark task `key` integrated, adding the paths it wrote into the
+    /// checkout to the run's record, which its pull request carries.
+    async fn integrated(&self, key: &str, (end, paths): (String, Vec<String>)) -> Result<()> {
+        let mut written: Vec<String> = self
+            .service
+            .store
+            .checkpoint(&self.run.id, WRITTEN_PATHS)
+            .await?
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default();
+        written.extend(paths);
+        written.sort();
+        written.dedup();
+        let key = self.key(&format!("{key}-integrated"));
+        self.service
+            .store
+            .change(&self.run.id, |snap, out| {
+                if self.live(snap) {
+                    checkpoint(out, &key, &end);
+                    checkpoint(out, WRITTEN_PATHS, &written);
+                }
+                Ok(())
+            })
+            .await
+    }
+
     async fn prior(&self, job: &str) -> Result<Option<Value>> {
         self.service
             .store
@@ -887,6 +914,8 @@ impl Stage<'_> {
 
 /// The checkpoint of the tree a run ended on, which its pull request carries.
 pub(crate) const FINAL_TREE: &str = "final-tree";
+/// The checkpoint of the repository paths the run's integrations wrote.
+pub(crate) const WRITTEN_PATHS: &str = "written-paths";
 
 /// Before and after of every metric check that measured a value.
 fn measured(checks: &[ThreadFlowCheck]) -> Vec<ComparisonMetric> {

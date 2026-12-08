@@ -6535,7 +6535,11 @@ async fn finished_run_with_remote(
 ) -> (Arc<FlowsService>, Id, tempfile::TempDir, PathBuf) {
     let tasks: Vec<_> = files
         .iter()
-        .map(|f| json!({"title":format!("Update {f}"),"description":format!("update {f}"),"owned_files":[f]}))
+        // A nested file's task owns its folder.
+        .map(|f| {
+            json!({"title":format!("Update {f}"),"description":format!("update {f}"),
+            "owned_files":[f.split('/').next().unwrap()]})
+        })
         .collect();
     let blueprint = json!({"summary":"blueprint","goal":"The files say done",
         "checklist":[{"title":"Reads well","kind":"inspect"}],"tasks":tasks});
@@ -6543,9 +6547,11 @@ async fn finished_run_with_remote(
         if turn.role == AgentRole::Planner {
             return blueprint.clone();
         }
-        for f in ["a.txt", "user.txt"] {
+        for f in ["a.txt", "user.txt", "docs/a.md"] {
             if turn.role == AgentRole::Implementer && turn.prompt.contains(&format!("update {f}")) {
-                std::fs::write(turn.cwd.join(f), "done by the flow\n").unwrap();
+                let path = turn.cwd.join(f);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, "done by the flow\n").unwrap();
             }
         }
         json!({"summary":"## Goal\nThe files say done."})
@@ -6598,11 +6604,13 @@ async fn finished_run_with_remote(
     (svc, id, fs, repo)
 }
 
-/// Thread Flows routes whose forge pushes to the fixture's remote.
+/// Thread Flows routes whose forge pushes to the fixture's remote; while
+/// the flag is set, opening the pull request fails after the push.
 struct PrCtx(
     Arc<FlowsService>,
     Arc<dyn otto_core::auth::RoleChecker>,
     Mutex<Vec<otto_core::api::CreatePrReq>>,
+    std::sync::atomic::AtomicBool,
 );
 
 #[async_trait]
@@ -6630,8 +6638,17 @@ impl crate::FlowsCtx for PrCtx {
         _: &Id,
         checkout: &Path,
         req: &otto_core::api::CreatePrReq,
+        replace: bool,
     ) -> Result<(u64, String)> {
-        git_out(checkout, &["push", "-q", "origin", &req.source_branch]).await;
+        let lease = if replace { "--force-with-lease" } else { "-q" };
+        git_out(
+            checkout,
+            &["push", "-q", lease, "origin", &req.source_branch],
+        )
+        .await;
+        if self.3.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(Error::Internal("the forge is down".into()));
+        }
         self.2.lock().unwrap().push(req.clone());
         Ok((7, "https://forge.invalid/pr/7".into()))
     }
@@ -6678,7 +6695,12 @@ async fn post_pr(ctx: Arc<PrCtx>, id: &str, body: Value) -> (axum::http::StatusC
 #[tokio::test]
 async fn a_pull_request_carries_only_the_runs_changes_and_leaves_the_checkout_alone() {
     let (svc, id, _fs, repo) = finished_run_with_remote(&["a.txt"]).await;
-    let ctx = Arc::new(PrCtx(svc.clone(), Arc::new(AnyRole), Mutex::default()));
+    let ctx = Arc::new(PrCtx(
+        svc.clone(),
+        Arc::new(AnyRole),
+        Mutex::default(),
+        Default::default(),
+    ));
     let (head, branch, index) = (
         git_out(&repo, &["rev-parse", "HEAD"]).await,
         git_out(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]).await,
@@ -6759,7 +6781,12 @@ async fn a_pull_request_carries_only_the_runs_changes_and_leaves_the_checkout_al
 #[tokio::test]
 async fn a_file_dirty_before_the_run_blocks_its_pull_request() {
     let (svc, id, _fs, _repo) = finished_run_with_remote(&["a.txt", "user.txt"]).await;
-    let ctx = Arc::new(PrCtx(svc.clone(), Arc::new(AnyRole), Mutex::default()));
+    let ctx = Arc::new(PrCtx(
+        svc.clone(),
+        Arc::new(AnyRole),
+        Mutex::default(),
+        Default::default(),
+    ));
     let (_, preview) = post_pr(ctx.clone(), &id, json!({"dry_run":true})).await;
     assert_eq!(preview["files"], json!(["a.txt", "user.txt"]));
     assert_eq!(preview["blocked_files"], json!(["user.txt"]));
@@ -6777,6 +6804,66 @@ async fn a_file_dirty_before_the_run_blocks_its_pull_request() {
             .run
             .pull_requests
             .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_pull_request_holds_only_what_the_run_wrote_and_needs_its_end_tree() {
+    let (svc, id, _fs, repo) = finished_run_with_remote(&["docs/a.md"]).await;
+    let ctx = Arc::new(PrCtx(
+        svc.clone(),
+        Arc::new(AnyRole),
+        Mutex::default(),
+        Default::default(),
+    ));
+    // The person added a file in the task's folder before the end tree was taken.
+    std::fs::write(repo.join("docs/mine.md"), "mine\n").unwrap();
+    let end = crate::token_opt::tree(&repo).await.unwrap();
+    svc.store
+        .change(&id, |_, out| {
+            checkpoint(out, FINAL_TREE, &end);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (_, preview) = post_pr(ctx.clone(), &id, json!({"dry_run":true})).await;
+    assert_eq!(preview["files"], json!(["docs/a.md"]));
+    // A run with no recorded end tree never falls back to the live checkout.
+    sqlx::query("DELETE FROM thread_flow_events WHERE kind = 'checkpoint' AND json_extract(payload_json, '$.key') = ?")
+        .bind(FINAL_TREE)
+        .execute(svc.store.pool.writer())
+        .await
+        .unwrap();
+    let (status, error) = post_pr(ctx, &id, json!({"dry_run":true})).await;
+    assert_eq!(status, axum::http::StatusCode::CONFLICT);
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("no recorded end tree"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_retry_after_a_failed_pull_request_replaces_the_pushed_branch() {
+    let (svc, id, _fs, repo) = finished_run_with_remote(&["a.txt"]).await;
+    let fails = std::sync::atomic::AtomicBool::new(true);
+    let ctx = Arc::new(PrCtx(
+        svc.clone(),
+        Arc::new(AnyRole),
+        Mutex::default(),
+        fails,
+    ));
+    let (status, _) = post_pr(ctx.clone(), &id, json!({})).await;
+    assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    let (status, pr) = post_pr(ctx.clone(), &id, json!({"title":"Second try"})).await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{pr}");
+    let remote = repo.parent().unwrap().join("remote.git");
+    let tip = format!("refs/heads/{}", pr["branch"].as_str().unwrap());
+    assert_eq!(
+        git_out(&remote, &["log", "-1", "--format=%s", &tip]).await,
+        "Second try"
     );
 }
 

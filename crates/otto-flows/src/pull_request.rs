@@ -8,8 +8,8 @@ use chrono::Utc;
 use otto_core::{Error, Result, api::CreatePrReq, domain::User};
 
 use crate::api::FlowsCtx;
-use crate::engine::{FINAL_TREE, RepoCheckpoint, repo_paths};
-use crate::token_opt::{apply_patch, clip, git, remove_worktree, tree};
+use crate::engine::{FINAL_TREE, RepoCheckpoint, WRITTEN_PATHS};
+use crate::token_opt::{apply_patch, clip, git, remove_worktree};
 use crate::types::*;
 
 struct Plan {
@@ -50,21 +50,19 @@ async fn plan(ctx: &dyn FlowsCtx, user: &User, id: &str, req: &FlowPullRequestRe
         ));
     };
     let root = PathBuf::from(root);
-    let end = match store.checkpoint(id, FINAL_TREE).await? {
-        Some(end) => serde_json::from_value(end)?,
-        None => tree(&root).await?,
+    // Never the live checkout: it holds whatever else changed since.
+    let Some(end) = store.checkpoint(id, FINAL_TREE).await? else {
+        return Err(Error::Conflict("this run has no recorded end tree".into()));
     };
-    let rel = Path::new(&snap.run.cwd)
-        .strip_prefix(&root)
-        .map(|rel| rel.to_string_lossy().into_owned())
+    let end: String = serde_json::from_value(end)?;
+    // Only what the run's integrations wrote, never other edits in the checkout.
+    let written: Vec<String> = store
+        .checkpoint(id, WRITTEN_PATHS)
+        .await?
+        .map(serde_json::from_value)
+        .transpose()?
         .unwrap_or_default();
-    let owned: Vec<String> = snap
-        .tasks
-        .iter()
-        .filter(|t| t.status == TaskStatus::Done)
-        .flat_map(|t| repo_paths(&rel, &t.owned_files))
-        .collect();
-    let files = changed(&root, &base, &end, &owned).await?;
+    let files = changed(&root, &base, &end, &written).await?;
     // A changed file whose start already differed from HEAD mixes the
     // person's uncommitted edits with the run's.
     let blocked = match &clean_head {
@@ -182,7 +180,12 @@ pub(crate) async fn create(
             draft: Some(p.draft),
             reviewers: None,
         };
-        ctx.open_flow_pr(user, &repo_id, &path, &pr).await
+        // A retry after the push landed but the pull request did not.
+        let pushed = format!("refs/remotes/origin/{}", p.branch);
+        let replace = git(&root, &["rev-parse", "--verify", "-q", &pushed])
+            .await
+            .is_ok();
+        ctx.open_flow_pr(user, &repo_id, &path, &pr, replace).await
     }
     .await;
     // The branch stays; only the temporary checkout goes.

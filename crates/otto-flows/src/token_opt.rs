@@ -653,7 +653,7 @@ pub(crate) async fn apply_slice(
     worker: &Path,
     base: &str,
     paths: &[String],
-) -> Result<String> {
+) -> Result<(String, Vec<String>)> {
     let end = tree(worker).await?;
     let changed = git(
         worker,
@@ -679,14 +679,15 @@ pub(crate) async fn apply_slice(
             )));
         }
     }
+    let written = paths_changed.iter().map(|p| p.to_string()).collect();
     if end == base {
-        return Ok(end);
+        return Ok((end, written));
     }
     // Ignore index-only changes, but preserve all caller edits made after checkout.
     // An already integrated slice can be replayed after a crash before checkpoint.
     let current = tree(cwd).await?;
     if matching_paths(cwd, &current, &end, &paths_changed).await? {
-        return Ok(end);
+        return Ok((end, written));
     }
     // The worker started from `base`, which already holds the caller's
     // uncommitted edits, so the patch keeps them. Refuse only when the caller
@@ -712,7 +713,7 @@ pub(crate) async fn apply_slice(
     )
     .await?;
     apply_patch(cwd, &[], patch).await?;
-    Ok(end)
+    Ok((end, written))
 }
 
 /// `git apply` `patch` in `cwd` (`args` such as `--index` added).
