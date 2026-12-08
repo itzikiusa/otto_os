@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { cellRange, navTarget, rangeTsv } from '../src/modules/database/grid-range.ts';
-import { parseTsv as pasteTsv, pasteNote, planPaste } from '../src/modules/database/grid-paste.ts';
+import { clipboardBlock, parseTsv as pasteTsv, pasteNote, planPaste, rememberCopy } from '../src/modules/database/grid-paste.ts';
 
 // C-193 / C-187: the grid's anchor + cursor rectangle and its ⌘C TSV.
 test('the range is the rectangle between anchor and cursor, in either direction', () => {
@@ -106,4 +106,18 @@ test('rangeStats: exact decimal sum, NULL and text skipped', async () => {
   assert.equal(rangeStats(['1.10', null, 'abc', -3, undefined]), '5 cells · sum -1.9 · avg -0.95 · min -3 · max 1.10');
   assert.equal(rangeStats(['9007199254740993', '1']), '2 cells · sum 9007199254740994 · avg 4,503,599,627,370,497 · min 1 · max 9007199254740993');
   assert.equal(rangeStats([null, 'x']), '2 cells');
+});
+
+// C-288: NULL survives copy → paste.
+test('NULL survives copy → paste: single cell, range, literal NULL text', () => {
+  rememberCopy('', null);
+  assert.deepEqual(clipboardBlock(''), [[null]], 'a copied NULL cell pastes NULL');
+  rememberCopy('', '');
+  assert.deepEqual(clipboardBlock(''), [['']], 'a copied empty string pastes the empty string');
+  rememberCopy('a\r\n', 'a');
+  assert.deepEqual(clipboardBlock('a\n'), [['a']], 'line endings normalised');
+  const tsv = rangeTsv({ r0: 0, r1: 0, c0: 0, c1: 2 }, () => [null, 'NULL', ''], [0, 1, 2], String);
+  assert.equal(tsv, '\t"NULL"\t""');
+  assert.deepEqual(clipboardBlock(tsv), [[null, 'NULL', '']], 'a range keeps NULL, the text NULL and the empty string apart');
+  assert.deepEqual(clipboardBlock('x\tNULL'), [['x', null]], 'a bare NULL from a spreadsheet is NULL');
 });

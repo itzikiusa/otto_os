@@ -51,13 +51,13 @@ export function fieldKind(dataType: string): FieldKind {
   return 'text';
 }
 
-function isGenerated(c: DbColumnDef): boolean {
+export function isGenerated(c: DbColumnDef): boolean {
   const extra = (c.extra ?? '').toUpperCase();
   if (/\b(VIRTUAL|STORED) GENERATED\b/.test(extra)) return true;
   return /^(MATERIALIZED|ALIAS)\b/i.test((c.default ?? '').trim());
 }
 
-function isAuto(c: DbColumnDef): boolean {
+export function isAuto(c: DbColumnDef): boolean {
   if (/auto_increment/i.test(c.extra ?? '')) return true;
   const d = (c.default ?? '').trim();
   return /^nextval\(/i.test(d) || /^(bigserial|serial|smallserial)$/i.test(c.data_type.trim());

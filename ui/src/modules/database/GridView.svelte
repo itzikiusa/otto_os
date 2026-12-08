@@ -19,13 +19,14 @@
   import Icon from '../../lib/components/Icon.svelte';
   import type { QueryResult } from '../../lib/api/types';
   import type { EditFlow } from './EditFlow.svelte';
-  import { CELL_MAX, cellDisplay, cellStr, clip, copyWithToast, isComplex, previewJson, SET_EMPTY } from './results-format';
+  import { CELL_MAX, cellDisplay, cellStr, clip, copyWithToast, isComplex, previewJson } from './results-format';
   import { registerFindProvider } from '../../lib/findProviders';
   import { autoWidthCh, columnKind, columnZone, edgeAt, MIN_CH, moveColumn, pinFirst, rowNumberWidthCh, visibleOrder, withHidden, type ColumnKind } from './grid-format';
   import { buildCell, editorCell, hpadCell, sameSig, widthStyle } from './grid-cells';
   import { cellRange, navTarget, nextCell, paintFocus, paintRange, rangeStats, rangeTsv, type GridPos } from './grid-range';
   import { layoutOf, layoutState, readLayout, writeLayout } from './grid-layout';
-  import { catchPaste, parseTsv, pasteNote, planPaste, type PastePlan } from './grid-paste';
+  import { catchPaste, clipboardBlock, pasteNote, planPaste, rememberCopy, type PastePlan } from './grid-paste';
+  import { registerSelectAll } from '../../lib/selectall';
   import { toasts } from '../../lib/toast.svelte';
   import { toastError } from '../../lib/toastError';
   import { plural } from '../../lib/plural';
@@ -42,6 +43,8 @@
     searchLc: string;
     sortCol: number | null;
     sortDir: 'asc' | 'desc' | null;
+    /** Secondary sort keys (Shift+click), shown as ▲2 / ▼3 on their headers. */
+    sortThen?: { col: number; dir: 'asc' | 'desc' }[];
     /** Column-name signature of the result — widths, order + scroll reset when it changes. */
     resetToken: string;
     /** Show the per-column filter row under the header. */
@@ -69,7 +72,7 @@
         hasCustomLayout: boolean;
       },
     ) => void;
-    oncyclesort: (ci: number) => void;
+    oncyclesort: (ci: number, add?: boolean) => void;
     hidden?: string[]; // column names hidden in this tab (header menu → Hide column; hidden-cols.svelte.ts)
     layoutKey?: string | null; // a table view's key: order / pins / widths persist per table (grid-layout.ts)
   }
@@ -84,6 +87,7 @@
     searchLc,
     sortCol,
     sortDir,
+    sortThen = [],
     resetToken,
     filterRow = false,
     colFilters = {},
@@ -219,10 +223,8 @@
     }
     return map;
   });
-  function togglePin(ci: number): void {
-    if (pinnedCols.includes(ci)) pinnedCols = pinnedCols.filter((x) => x !== ci);
-    else pinnedCols = [...pinnedCols, ci];
-  }
+  const thenMark = (ci: number) => { const i = sortThen.findIndex((k) => k.col === ci); return i < 0 ? '' : `${sortThen[i].dir === 'asc' ? '▲' : '▼'}${i + 2}`; };
+  function togglePin(ci: number): void { pinnedCols = pinnedCols.includes(ci) ? pinnedCols.filter((x) => x !== ci) : [...pinnedCols, ci]; }
   function resetColumnLayout(): void {
     colWidths = {};
     pinnedCols = [];
@@ -256,13 +258,9 @@
   function onHeadDrop(e: DragEvent, pos: number): void {
     e.preventDefault();
     if (dragFrom !== null) order = withHidden(moveColumn(cols, dragFrom, pos), order.length === result.columns.length ? order : result.columns.map((_c, i) => i));
-    dragFrom = null;
-    dropAt = null;
+    onHeadDragEnd();
   }
-  function onHeadDragEnd(): void {
-    dragFrom = null;
-    dropAt = null;
-  }
+  function onHeadDragEnd(): void { [dragFrom, dropAt] = [null, null]; }
 
   // Per-column layout kind (numbers right-aligned, JSON link-styled…); the zone a date-time column is shown in (temporal-zone.ts).
   const zoneOf = (c: { type_hint?: string | null }) => columnZone(flow.engine, c.type_hint, flow.sessionTz);
@@ -304,9 +302,7 @@
       if (hvirt) scrollLeft = scrollEl.scrollLeft;
     });
   }
-  onDestroy(() => {
-    if (scrollFrame !== undefined) cancelAnimationFrame(scrollFrame);
-  });
+  onDestroy(() => { if (scrollFrame !== undefined) cancelAnimationFrame(scrollFrame); });
 
   // Keep horizontal virtualization active even when columns are pinned (Codex #77):
   // pinned columns sit at display positions `0 .. pinCount - 1` and stay mounted,
@@ -603,11 +599,7 @@
   const HEAD_H = $derived(filterRow ? 70 : 40);
 
   // Roving keyboard focus is positional — a new result invalidates it.
-  $effect(() => {
-    void result;
-    focusCell = null;
-    anchor = null;
-  });
+  $effect(() => { void result; [focusCell, anchor] = [null, null]; });
   // Report the row and column under the cursor (drives row-detail & footer stats).
   $effect(() => {
     const r = focusCell?.r;
@@ -826,6 +818,7 @@
     const to = navTarget(e.key, e.metaKey || e.ctrlKey, cur, !focusCell, nRows, nCols, page);
     if (to) return setFocus(to.r, to.c);
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') return void (flow.undoRedo(e.shiftKey ? 1 : -1) && e.preventDefault()); // C-271: drafts
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'a') return void (selectAll() && e.preventDefault()); // C-216 (the macOS menu ⌘A arrives through registerSelectAll)
     if (!focusCell) return;
     const entry = viewRows[focusCell.r];
     if (!entry) return;
@@ -833,19 +826,19 @@
     const v = entry.row[ci];
     if (e.key === 'Enter' || e.key === 'F2') {
       e.preventDefault();
-      if (flow.isEditableCell(ci) && !isComplex(v)) flow.beginEdit(entry.idx, ci);
+      if (flow.isEditableCell(ci) && !isComplex(v)) flow.beginEdit(entry.idx, ci, undefined, range && selCells()); // over a range: a bulk edit (C-279)
       else flow.openCell(v, entry.idx, ci);
       return;
     }
     // Type-to-edit: a printable key opens the editor holding that key.
     if (e.key.length === 1 && !e.metaKey && !e.ctrlKey && !e.altKey && !e.isComposing && flow.isEditableCell(ci) && !isComplex(v)) {
       e.preventDefault();
-      anchor = null;
-      flow.beginEdit(entry.idx, ci, e.key);
+      flow.beginEdit(entry.idx, ci, e.key, range && selCells());
       caretAtEnd = true;
       return;
     }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'v' && flow.editable && scrollEl) return catchPaste(scrollEl, pasteText);
+    if ((e.key === 'Delete' || e.key === 'Backspace') && flow.editable) return void (e.preventDefault(), flow.selected.size ? flow.deleteSelected() : flow.parkCells(selCells().map((c) => ({ ...c, value: null })))); // C-280
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'c' && range) {
       e.preventDefault();
       const n = (range.r1 - range.r0 + 1) * (range.c1 - range.c0 + 1);
@@ -856,7 +849,9 @@
       // A real text selection keeps the native copy.
       if (window.getSelection()?.toString()) return;
       e.preventDefault();
-      void copyWithToast(v === null || v === undefined ? '' : cellStr(v), ['Copied', 'Cell value copied']);
+      const text = v === null || v === undefined ? '' : cellStr(v);
+      rememberCopy(text, v === null || v === undefined ? null : text); // NULL pastes back as NULL (C-288)
+      void copyWithToast(text, ['Copied', 'Cell value copied']);
       return;
     }
     if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
@@ -866,20 +861,22 @@
     }
     if (e.key === 'Escape') [anchor, focusCell] = anchor ? [null, focusCell] : [null, null];
   }
+  function selectAll(): boolean { if (mini || !viewRows.length || !cols.length) return false; [anchor, focusCell] = [{ r: 0, c: 0 }, { r: viewRows.length - 1, c: cols.length - 1 }]; return true; }
+  /** The range's cells, else the cursor's — or just `at` when it lies outside the range — as liveRows / result-column indexes in view order. */
+  export function selCells(at?: { rowIdx: number; colIdx: number }): { rowIdx: number; colIdx: number }[] {
+    const g = range, rows = g ? viewRows.slice(g.r0, g.r1 + 1) : [], cs = g ? cols.slice(g.c0, g.c1 + 1) : [];
+    if (!g || (at && !(cs.includes(at.colIdx) && rows.some((v) => v.idx === at.rowIdx)))) return at ? [at] : focusCell && viewRows[focusCell.r] ? [{ rowIdx: viewRows[focusCell.r].idx, colIdx: cols[focusCell.c] }] : [];
+    return rows.flatMap((v) => cs.map((colIdx) => ({ rowIdx: v.idx, colIdx })));
+  }
   /** C-270: park pasted TSV from the range's corner (or the cursor) as drafts, one undo step. */
   function pasteText(text: string): void {
     const at = range ? { r: range.r0, c: range.c0 } : focusCell;
     let plan: PastePlan;
     try {
-      plan = planPaste(parseTsv(text), at!, range, viewRows.length, cols.length, (p) => editableCols[cols[p.c]] && !isComplex(viewRows[p.r].row[cols[p.c]]));
+      plan = planPaste(clipboardBlock(text), at!, range, viewRows.length, cols.length, (p) => editableCols[cols[p.c]] && !isComplex(viewRows[p.r].row[cols[p.c]]));
     } catch (err) { return void toastError('Couldn’t paste', err); }
-    flow.batchEdits(() => {
-      for (const x of plan.cells) {
-        flow.editing = { rowIdx: viewRows[x.r].idx, colIdx: cols[x.c], value: x.value === null ? '' : x.value || SET_EMPTY };
-        flow.commitEdit();
-      }
-    });
-    toasts.info(`Pasted ${plural(plan.cells.length, 'cell')}`, pasteNote(plan) ?? 'Nothing is written until you review & apply.');
+    const bad = flow.parkCells(plan.cells.map((x) => ({ rowIdx: viewRows[x.r].idx, colIdx: cols[x.c], value: x.value }))); // checked per column (C-273)
+    toasts.info(`Pasted ${plural(plan.cells.length - bad, 'cell')}`, pasteNote(plan) ?? 'Nothing is written until you review & apply.');
   }
   function gridFrame(el: HTMLDivElement, p: { mini: boolean; active: string | undefined }) {
     const sync = (v: { mini: boolean; active: string | undefined }) => {
@@ -887,7 +884,8 @@
       if (v.active) el.setAttribute('aria-activedescendant', v.active); else el.removeAttribute('aria-activedescendant');
     };
     sync(p); el.addEventListener('keydown', onGridKeydown);
-    return { update: sync, destroy() { el.removeEventListener('keydown', onGridKeydown); } };
+    const offSelectAll = registerSelectAll(el, selectAll);
+    return { update: sync, destroy() { el.removeEventListener('keydown', onGridKeydown); offSelectAll(); } };
   }
   function gridBody(el: HTMLTableSectionElement) {
     const on: [string, (e: MouseEvent) => void][] = [['click', onBodyClick], ['dblclick', onBodyDblClick], ['contextmenu', onBodyContextMenu], ['mousedown', onBodyMouseDown], ['mouseover', onBodyMouseOver]];
@@ -1021,14 +1019,14 @@
     {#if mini}
       <span class="th-inner one-line"><span class="th-name">{c.name}</span>{#if c.type_hint}<span class="th-type">{c.type_hint}</span>{/if}</span>
     {:else}
-      <button class="th-sort" type="button" draggable="true" ondragstart={(e) => onHeadDragStart(e, pos)} ondragend={onHeadDragEnd} onclick={() => oncyclesort(ci)}>
+      <button class="th-sort" type="button" draggable="true" ondragstart={(e) => onHeadDragStart(e, pos)} ondragend={onHeadDragEnd} onclick={(e) => oncyclesort(ci, e.shiftKey)} title="Sort — Shift+click adds a secondary sort">
         <span class="th-inner">
           <span class="th-line">
             {#if pinCh !== null}<span class="th-pin" title="Pinned column"><Icon name="pin" size={12} /></span>{/if}
             <span class="th-name">{c.name}</span>
             {#if isPk}<span class="th-pk" title={flow.engine === 'mongodb' ? 'Document key: a change is reviewed as a copy under the new _id, then a delete of the old one' : flow.editByUniqueKey ? 'Unique key, identifies the row (read-only)' : 'Primary key (read-only)'}>{flow.editByUniqueKey ? 'KEY' : 'PK'}</span>{/if}
             {#if fkTargets && fkTargets.length > 0}<span class="th-fk" title="Foreign key → {fkTargets.join(', ')}">FK</span>{/if}
-            <span class="th-sort-ind" class:on={sortCol === ci} aria-hidden="true">{sortCol === ci ? (sortDir === 'asc' ? '▲' : '▼') : '↕'}</span>
+            <span class="th-sort-ind" class:on={sortCol === ci || !!thenMark(ci)} aria-hidden="true">{sortCol === ci ? (sortDir === 'asc' ? '▲' : '▼') : thenMark(ci) || '↕'}</span>
           </span>
           <span class="th-type">{c.type_hint ?? ' '}{#if zoneOf(c)}<span class="th-zone" data-testid="db-col-zone"> · {zoneOf(c)?.label}</span>{/if}</span>
         </span>

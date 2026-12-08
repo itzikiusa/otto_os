@@ -12,6 +12,8 @@
   import type { QueryResult } from '../../lib/api/types';
   import { cellStr, copyWithToast, isComplex, prettyJson } from './results-format';
   import { columnKind } from './grid-format';
+  import { loadErrorText } from '../../lib/loadError';
+  import LoadState from '../../lib/components/LoadState.svelte';
 
   interface Props {
     result: QueryResult;
@@ -33,8 +35,25 @@
     onclose: () => void;
     /** ⌥⌘B: open / close. */
     ontoggle: () => void;
+    /** C-213: the row a foreign-key field references (null = not navigable), peeked inline. */
+    onpeek?: (ci: number) => Promise<QueryResult> | null;
+    /** Columns that are a foreign key of the shown table. */
+    fkCols?: ReadonlySet<string>;
   }
-  let { result, row, rowIdx, position, total, onstep, onopen, onfilter, onraw, rawLabel = 'View raw JSON', open, onclose, ontoggle }: Props = $props();
+  let { result, row, rowIdx, position, total, onstep, onopen, onfilter, onraw, rawLabel = 'View raw JSON', open, onclose, ontoggle, onpeek, fkCols }: Props = $props();
+
+  let peek = $state<{ ci: number; res?: QueryResult; err?: string } | null>(null);
+  $effect(() => { void rowIdx; peek = null; }); // a peek belongs to its row
+  async function togglePeek(ci: number, again = false): Promise<void> {
+    const p = peek?.ci === ci && !again ? null : onpeek?.(ci);
+    peek = p ? { ci } : null;
+    try {
+      const res = p && (await p);
+      if (res && peek?.ci === ci) peek = { ci, res };
+    } catch (e) {
+      if (peek?.ci === ci) peek = { ci, err: loadErrorText(e) };
+    }
+  }
 
   let fieldFilter = $state('');
   let hideNulls = $state(false);
@@ -160,6 +179,11 @@
                 aria-label="Copy {c.name}"
                 title="Copy value"
               ><Icon name="copy" size={12} /></button>
+              {#if onpeek && fkCols?.has(c.name) && v !== null && v !== undefined}
+                <button type="button" class="icon-btn rd-act" class:active={peek?.ci === ci} aria-expanded={peek?.ci === ci} onclick={() => void togglePeek(ci)} aria-label="Show the row {c.name} references" title="Show the referenced row here">
+                  <Icon name="link" size={12} />
+                </button>
+              {/if}
               <button class="icon-btn rd-act" onclick={() => onopen(ci)} aria-label="Open {c.name} in the viewer" title="Open in the viewer">
                 <Icon name="maximize" size={12} />
               </button>
@@ -173,6 +197,19 @@
                 {formatted}
               {/if}
             </dd>
+            {#if peek?.ci === ci}
+              <div class="rd-peek" role="region" aria-label="Row referenced by {c.name}">
+                <LoadState what="the referenced row" loading={!peek.res && !peek.err} error={peek.err ?? null} empty={!peek.res?.rows[0]} onretry={() => void togglePeek(ci, true)} variant="compact">
+                  {#snippet emptyView()}<p class="rd-peek-msg">No row matches — it may have been deleted.</p>{/snippet}
+                  {@const ref = peek.res?.rows[0] ?? []}
+                  <dl>
+                    {#each peek.res?.columns ?? [] as pc, i (i)}
+                      <div class="rd-peek-f"><dt class="mono">{pc.name}</dt><dd class="mono" class:rd-null={ref[i] === null || ref[i] === undefined}>{ref[i] === null || ref[i] === undefined ? 'NULL' : formatVal(ref[i])}</dd></div>
+                    {/each}
+                  </dl>
+                </LoadState>
+              </div>
+            {/if}
           </div>
         {/each}
         {#if fields.length === 0}
@@ -209,6 +246,37 @@
   }
   .rd-null-toggle {
     flex-shrink: 0;
+  }
+  .rd-peek {
+    margin-block: var(--sp-1) var(--sp-2);
+    padding: var(--sp-1) var(--sp-2);
+    border-inline-start: 2px solid var(--accent-line);
+    background: var(--accent-soft);
+    font-size: var(--fs-xs);
+  }
+  .rd-peek dl {
+    margin: 0;
+  }
+  .rd-peek-f {
+    display: flex;
+    gap: var(--sp-2);
+    min-width: 0;
+  }
+  .rd-peek-f dt {
+    flex: 0 0 auto;
+    max-inline-size: 40%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--text-dim);
+  }
+  .rd-peek-f dd {
+    margin: 0;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .rd-peek-msg {
+    margin: 0;
+    color: var(--text-dim);
   }
   .rd-null-toggle.active {
     background: var(--accent-soft);
@@ -248,6 +316,10 @@
     width: 20px;
     height: 20px;
     opacity: 0;
+  }
+  .rd-act.active {
+    opacity: 1;
+    color: var(--accent-text);
   }
   .rd-field:hover .rd-act,
   .rd-field:focus-within .rd-act,

@@ -14,23 +14,26 @@ const AFTER_ORDER = new Set(['limit', 'settings', 'format']);
 /** Clauses the rewrite does not attempt. */
 const REFUSE = new Set(['union', 'union all', 'into', 'prewhere']);
 
-/** `sql` with its top-level ORDER BY replaced by `ORDER BY <column> <dir>`, or
- *  null when the statement isn't a single plain SELECT this can rewrite safely. */
+/** `sql` with its top-level ORDER BY replaced by `ORDER BY <column> <dir>`
+ *  (then each of `more`, C-218), or null when the statement isn't a single
+ *  plain SELECT this can rewrite safely. */
 export function withServerOrder(
   sql: string,
   column: string,
   dir: 'asc' | 'desc',
   engine: EngineLike,
+  more: readonly { name: string; dir: 'asc' | 'desc' }[] = [],
 ): string | null {
   if (engine !== 'mysql' && engine !== 'postgres' && engine !== 'clickhouse') return null;
+  const keys = [{ name: column, dir }, ...more];
   // A result column ORDER BY can name: a plain identifier (no expression text).
-  if (!/^[A-Za-z_][A-Za-z0-9_$]*$/.test(column)) return null;
+  if (!keys.every((k) => /^[A-Za-z_][A-Za-z0-9_$]*$/.test(k.name))) return null;
   const core = sql.trim().replace(/;\s*$/, '');
   if (!/^select\b/i.test(stripSqlComments(core).trim())) return null;
   if (!splitStatement(core)) return null;
   const hits = scanTopLevel(core);
   if (hits.some((h) => REFUSE.has(h.kw))) return null;
-  const order = `ORDER BY ${quoteIdent(engine, column)} ${dir.toUpperCase()}`;
+  const order = `ORDER BY ${keys.map((k) => `${quoteIdent(engine, k.name)} ${k.dir.toUpperCase()}`).join(', ')}`;
   const ob = hits.find((h) => h.kw === 'order by');
   // The scanner matches `order by` with one space only: any other spelling of
   // an existing ORDER BY would be left in place and doubled — refuse instead.
@@ -56,8 +59,8 @@ export function bufferIsRan(buffer: string | null | undefined, ran: string | nul
 }
 
 /** The rewrite for "Sort on server", only when the editor still holds exactly
- *  the statement on screen (so nothing else in the buffer is replaced) and the
- *  column name is unique in the result. */
+ *  the statement on screen (so nothing else in the buffer is replaced) and
+ *  every sort column's name is unique in the result. */
 export function serverSortSql(
   buffer: string | null | undefined,
   ran: string | null | undefined,
@@ -65,9 +68,10 @@ export function serverSortSql(
   col: number,
   dir: 'asc' | 'desc',
   engine: EngineLike,
+  then: readonly { col: number; dir: 'asc' | 'desc' }[] = [],
 ): string | null {
   if (!ran || !bufferIsRan(buffer, ran)) return null;
-  const name = columns[col]?.name;
-  if (!name || columns.filter((c) => c.name === name).length !== 1) return null;
-  return withServerOrder(ran, name, dir, engine);
+  const names = [col, ...then.map((k) => k.col)].map((c) => columns[c]?.name);
+  if (names.some((n) => !n || columns.filter((c) => c.name === n).length !== 1)) return null;
+  return withServerOrder(ran, names[0]!, dir, engine, then.map((k, i) => ({ name: names[i + 1]!, dir: k.dir })));
 }

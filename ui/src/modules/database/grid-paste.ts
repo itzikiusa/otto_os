@@ -8,8 +8,8 @@ import type { GridPos, GridRange } from './grid-range';
 export const PASTE_MAX_ROWS = 100_000;
 export const PASTE_MAX_CELLS = 1_000_000;
 
-/** Spreadsheet TSV → rows of fields; an empty unquoted field is null (NULL,
- *  the way the grid copies it) and a quoted `""` is the empty string. A field
+/** Spreadsheet TSV → rows of fields; an empty or bare `NULL` unquoted field is
+ *  null (NULL, the way the grid copies it) and a quoted `""` is the empty string. A field
  *  is quoted only when `"` is its first character (`""` inside is a quote, and
  *  the closing quote counts only before a tab, a line break or the end); an
  *  unclosed quote re-parses the whole text unquoted, so one stray `"` cannot
@@ -23,7 +23,7 @@ export function parseTsv(text: string, quoting = true): (string | null)[][] {
   let quoted = false;
   let cells = 0;
   const endField = (): void => {
-    row.push(f === '' && !quoted ? null : f);
+    row.push((f === '' || f === 'NULL') && !quoted ? null : f);
     [f, start, quoted] = ['', true, false];
   };
   for (let i = 0; i < text.length; i++) {
@@ -56,6 +56,19 @@ export function parseTsv(text: string, quoting = true): (string | null)[][] {
     rows.push(row);
   }
   return rows;
+}
+
+/** The grid's last single-cell copy (C-288): its clipboard text can't tell
+ *  NULL from '' (both are empty), so the value is kept beside it. */
+let copied: { text: string; value: string | null } | null = null;
+export function rememberCopy(text: string, value: string | null): void {
+  copied = { text, value };
+}
+/** Clipboard text → the block to paste: the grid's own single-cell copy comes
+ *  back exactly (line-ending differences ignored), anything else is TSV. */
+export function clipboardBlock(text: string): (string | null)[][] {
+  const norm = (s: string) => s.replace(/\r\n?/g, '\n').replace(/\n$/, '');
+  return copied && norm(copied.text) === norm(text) ? [[copied.value]] : parseTsv(text);
 }
 
 export interface PastePlan {

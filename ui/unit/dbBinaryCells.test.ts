@@ -120,3 +120,27 @@ test('image signatures are recognised, other bytes are not', () => {
   assert.equal(imageMime(b(0x89, 0x50, 0x4e)), null, 'a truncated PNG header');
   assert.equal(imageMime(b(0, 1, 2, 255)), null);
 });
+
+// C-293: Duplicate row leaves the engine-filled columns out (schema known).
+test('Duplicate row omits AUTO_INCREMENT / generated columns and keeps a natural key', () => {
+  const { sqlAdapter, qid } = sqlModule();
+  const base = {
+    engine: 'mysql', target: { db: 'app', table: 't', pkCols: ['code'] },
+    columns: [{ name: 'id', type_hint: 'INT' }, { name: 'code', type_hint: 'VARCHAR' }, { name: 'total', type_hint: 'INT' }],
+    liveRows: [[7, 'A1', 9]], qid: (s: string) => qid('mysql', s),
+  };
+  assert.equal(sqlAdapter.buildDuplicate(0, { ...base, owned: new Set(['id', 'total']) }).sql, 'INSERT INTO `app`.`t` (`code`) VALUES (\'A1\');');
+  assert.equal(sqlAdapter.buildDuplicate(0, base).sql, 'INSERT INTO `app`.`t` (`id`, `total`) VALUES (7, 9);', 'no schema: the single key regenerates');
+});
+
+// C-286: the review offers the statement that puts the loaded values back.
+test('UPDATE undo restores both edited cells: NULL and an exact 64-bit integer', () => {
+  const { sqlAdapter, qid } = sqlModule();
+  const ctx = {
+    engine: 'mysql', target: { db: 'app', table: 't', pkCols: ['id'] },
+    columns: [{ name: 'id', type_hint: 'BIGINT' }, { name: 'n', type_hint: 'BIGINT' }, { name: 'note', type_hint: 'VARCHAR' }],
+    liveRows: [['9007199254740993', '9007199254740995', null]], qid: (s: string) => qid('mysql', s),
+  };
+  const built = sqlAdapter.buildUpdate([{ rowIdx: 0, patch: { cells: new Map([[1, '1'], [2, 'x']]) } }], ctx);
+  assert.equal(built.undoSql, 'UPDATE `app`.`t` SET `n` = 9007199254740995, `note` = NULL WHERE `id` = 9007199254740993;');
+});

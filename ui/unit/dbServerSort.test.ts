@@ -68,3 +68,15 @@ test('bufferIsRan: exact statement (trailing ; aside) only', () => {
   assert.equal(bufferIsRan('db.a.find({});\ndb.b.find({})', 'db.b.find({})'), false);
   assert.equal(bufferIsRan('x', null), false);
 });
+
+// C-218: several sort keys.
+test('ORDER BY with 2 and 3 keys; refused shapes stay refused', () => {
+  assert.equal(withServerOrder('SELECT * FROM t LIMIT 5', 'status', 'asc', 'mysql', [{ name: 'created_at', dir: 'desc' }]), 'SELECT * FROM t\nORDER BY `status` ASC, `created_at` DESC\nLIMIT 5');
+  assert.equal(withServerOrder('SELECT * FROM t ORDER BY id', 'a', 'desc', 'postgres', [{ name: 'b', dir: 'asc' }, { name: 'c', dir: 'desc' }]), 'SELECT * FROM t\nORDER BY "a" DESC, "b" ASC, "c" DESC');
+  assert.equal(withServerOrder('SELECT a FROM t UNION SELECT a FROM u', 'a', 'asc', 'mysql', [{ name: 'b', dir: 'asc' }]), null);
+  assert.equal(withServerOrder('WITH x AS (SELECT 1) SELECT * FROM x', 'a', 'asc', 'mysql', [{ name: 'b', dir: 'asc' }]), null);
+  assert.equal(withServerOrder('SELECT * FROM t', 'a', 'asc', 'mysql', [{ name: 'count(*)', dir: 'asc' }]), null, 'an expression secondary');
+  const cols = [{ name: 'id' }, { name: 'name' }, { name: 'name' }];
+  assert.equal(serverSortSql('SELECT * FROM t', 'SELECT * FROM t', cols, 0, 'asc', 'mysql', [{ col: 1, dir: 'desc' }]), null, 'a duplicate secondary name');
+  assert.equal(serverSortSql('SELECT * FROM t', 'SELECT * FROM t', [{ name: 'id' }, { name: 'n' }], 1, 'desc', 'mysql', [{ col: 0, dir: 'asc' }]), 'SELECT * FROM t\nORDER BY `n` DESC, `id` ASC');
+});

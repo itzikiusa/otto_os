@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { carryPending, parkOpenEditors, pkIndexes, restorePending, rowKey, type CarryFlow } from '../src/modules/database/pending-carry.ts';
+import { carryOrDrop, carryPending, parkOpenEditors, pkIndexes, restorePending, rowKey, type CarryFlow } from '../src/modules/database/pending-carry.ts';
 
 // Un-applied edits are keyed by liveRows INDEX. A new result for the same tab
 // (a re-run, a refresh after a partial apply) used to drop every one of them,
@@ -110,4 +110,16 @@ test('parking for a tab switch saves an open cell-viewer edit first', () => {
   const g = flow([[1, 'a']], { viewer: { edit: null }, viewerEditing: false });
   parkOpenEditors(g);
   assert.equal(g.saved, 0);
+});
+
+// C-292: drafts already written stay shown until the refresh, but never ride into it.
+test('applied drafts are neither carried nor counted as dropped', () => {
+  const rows = [[1, 'a'], [2, 'b']];
+  const done = patch([[1, 'A']]);
+  const open = patch([[1, 'B']]);
+  const f = flow(rows, { pending: new Map([[0, done], [1, open]]), applied: new Set([done]) });
+  const carried = carryPending(f, rows);
+  assert.equal(carried?.size, 1);
+  assert.equal(carried?.get(rowKey(rows[1], [0])), open);
+  assert.equal(carryOrDrop(f, rows, false).dropped, 1, 'only the un-applied draft is reported dropped');
 });

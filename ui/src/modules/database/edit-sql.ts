@@ -202,11 +202,15 @@ export const sqlAdapter: EditAdapter = {
   buildUpdate(rows, ctx) {
     if (ctx.engine === 'clickhouse') return null; // Sorting keys do not enforce row uniqueness.
     const stmts: string[] = [];
+    const undo: string[] = [];
     const stmtRows: number[] = [];
     const diff: DiffLine[] = [];
     for (const { rowIdx, patch } of rows) {
       const entries = [...patch.cells.entries()].sort((a, b) => a[0] - b[0]);
       if (entries.length === 0) continue;
+      // The inverse (C-286): the loaded values back, by the same key (key columns are never edited).
+      const back = entries.map(([ci]) => `${ctx.qid(ctx.columns[ci].name)} = ${valueLiteral(ctx.engine, ctx.liveRows[rowIdx][ci], ctx.columns[ci].type_hint)}`);
+      undo.push(`UPDATE ${tableRef(ctx)} SET ${back.join(', ')} WHERE ${whereByPk(ctx, rowIdx)};`);
       const sets = entries
         .map(([ci, value]) =>
           `${ctx.qid(ctx.columns[ci].name)} = ${sqlLiteral(ctx.engine, value, isNumericCell(ctx.liveRows[rowIdx][ci], ctx.columns[ci].type_hint))}`)
@@ -233,6 +237,7 @@ export const sqlAdapter: EditAdapter = {
       sql: stmts.join('\n'),
       diff,
       stmtRows,
+      undoSql: undo.join('\n'),
     };
   },
 
@@ -273,15 +278,16 @@ export const sqlAdapter: EditAdapter = {
       .join('\n');
   },
 
-  /** Build an INSERT cloning a row. With a single (likely auto-increment) PK we
-   * omit it so identity regenerates; with a composite key we include every
-   * column so the user can adjust the key in the review SQL. */
+  /** Build an INSERT cloning a row. The engine-filled columns (`ctx.owned`:
+   * auto-increment, generated) are left out so they regenerate; without the
+   * schema a single PK is assumed to be one. Everything else — a composite or
+   * natural key included — is copied for the user to adjust in the review SQL. */
   buildDuplicate(rowIdx, ctx) {
-    const omitPk = ctx.target.pkCols.length === 1;
+    const omit = ctx.owned ?? new Set(ctx.target.pkCols.length === 1 ? ctx.target.pkCols : []);
     const cols: string[] = [];
     const vals: string[] = [];
     ctx.columns.forEach((c, i) => {
-      if (omitPk && ctx.target.pkCols.includes(c.name)) return; // single PK → regenerate
+      if (omit.has(c.name)) return; // the engine fills it
       cols.push(ctx.qid(c.name));
       vals.push(valueLiteral(ctx.engine, ctx.liveRows[rowIdx][i], c.type_hint));
     });

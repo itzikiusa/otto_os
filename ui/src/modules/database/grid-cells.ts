@@ -161,6 +161,13 @@ export function editorCell(flow: EditFlow, ci: number, pos: number, style: strin
   const input = document.createElement('input');
   input.className = 'cell-input mono';
   input.value = flow.editing?.value ?? '';
+  const members = flow.enumOf(ci); // C-282: ENUM / SET members as suggestions (a value outside them is refused on commit)
+  if (members) {
+    const list = td.appendChild(document.createElement('datalist'));
+    list.id = `cell-enum-${ci}`;
+    list.append(...members.map((v) => new Option(v)));
+    input.setAttribute('list', list.id);
+  }
   input.addEventListener('input', () => {
     if (flow.editing) flow.editing.value = input.value;
   });
@@ -168,9 +175,9 @@ export function editorCell(flow: EditFlow, ci: number, pos: number, style: strin
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Tab' && mine) {
       e.preventDefault();
-      flow.commitEdit();
-      onTab(mine.rowIdx, e.shiftKey ? -1 : 1);
+      if (flow.commitEdit()) onTab(mine.rowIdx, e.shiftKey ? -1 : 1);
     } else flow.onEditKeydown(e);
+    input.toggleAttribute('aria-invalid', !!flow.editError && flow.editing === mine);
   });
   input.addEventListener('blur', () => { if (flow.editing?.rowIdx === mine?.rowIdx && flow.editing?.colIdx === ci) flow.commitEdit(); });
   td.append(input);
