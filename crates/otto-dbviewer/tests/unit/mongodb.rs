@@ -223,6 +223,18 @@ fn mongosh_error_text_scrubs_the_connection_uri() {
     assert_eq!(scrubbed.matches("<connection uri>").count(), 2);
 }
 
+/// A delimited export's header is the union of the sampled documents, `_id` first.
+#[test]
+fn export_header_is_the_union_of_sampled_documents() {
+    let docs = [
+        doc! {"a": 1},
+        doc! {"a": 2, "b": 3},
+        doc! {"_id": 1, "c": 4, "a": 5},
+    ];
+    assert_eq!(doc_columns(&docs), vec!["_id", "a", "b", "c"]);
+    assert!(doc_columns(&[]).is_empty());
+}
+
 /// An import cell with an invalid typed value fails naming its column instead of becoming null.
 #[test]
 fn import_row_with_an_invalid_typed_value_is_an_error() {

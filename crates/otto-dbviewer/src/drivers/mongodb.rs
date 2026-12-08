@@ -814,10 +814,11 @@ impl Driver for MongoDriver {
     /// `Vec`, so daemon memory stays bounded for an arbitrarily large result.
     ///
     /// Only the row-returning ops (`find` / `aggregate`) are exportable. For the
-    /// delimited formats (CSV/TSV) the column set is fixed from the FIRST document
-    /// (Mongo is schemaless and we can't pre-scan the whole result without
-    /// buffering it); later documents are projected onto those columns and any
-    /// extra fields are dropped. JSON / NDJSON carry each document's full shape.
+    /// delimited formats (CSV/TSV) the column set is the union of the first
+    /// [`EXPORT_HEADER_SAMPLE`] documents (Mongo is schemaless and we can't
+    /// pre-scan the whole result without buffering it); later documents are
+    /// projected onto those columns and a field first seen after the sample is
+    /// dropped. JSON / NDJSON carry each document's full shape.
     async fn export_to_writer(
         &self,
         cfg: &ResolvedConfig,
@@ -867,20 +868,43 @@ impl Driver for MongoDriver {
 
         let mut sink = ExportSink::for_writer(w, format);
 
+        let json = matches!(format, ExportFormat::Json | ExportFormat::Ndjson);
+        // Delimited exports fix one header: the union of the first documents'
+        // fields, so a field the first document lacks is not dropped.
+        let mut sample = Vec::new();
+        if !json {
+            while sample.len() < EXPORT_HEADER_SAMPLE && max_rows.is_none_or(|c| sample.len() < c) {
+                match cursor.next().await {
+                    Some(doc) => sample.push(doc.map_err(types::upstream)?),
+                    None => break,
+                }
+            }
+        }
+        let mut sample = sample.into_iter();
         let mut columns: Vec<String> = Vec::new();
         let mut header_written = false;
         let mut n: usize = 0;
-        while let Some(next) = cursor.next().await {
+        loop {
             if let Some(cap) = max_rows {
                 if n >= cap {
                     break;
                 }
             }
-            let doc = next.map_err(types::upstream)?;
-            if !header_written || matches!(format, ExportFormat::Json | ExportFormat::Ndjson) {
+            if !header_written && !json {
+                columns = doc_columns(sample.as_slice());
+            }
+            let doc = match sample.next() {
+                Some(doc) => doc,
+                None => match cursor.next().await {
+                    Some(next) => next.map_err(types::upstream)?,
+                    None => break,
+                },
+            };
+            if !header_written || json {
                 // JSON has no fixed header: preserve sparse fields per document.
-                // Delimited exports retain the first document's column order.
-                columns = first_doc_columns(&doc);
+                if json {
+                    columns = doc_columns(std::slice::from_ref(&doc));
+                }
                 let cols: Vec<Column> = columns.iter().cloned().map(Column::new).collect();
                 sink.write_header(&cols)
                     .map_err(|e| otto_core::Error::Internal(format!("write export header: {e}")))?;
@@ -920,15 +944,18 @@ impl Driver for MongoDriver {
     }
 }
 
-/// Column order for the streaming Mongo export, taken from the first document:
-/// `_id` first (when present), then the remaining keys in document order.
-fn first_doc_columns(doc: &Document) -> Vec<String> {
-    let mut cols: Vec<String> = Vec::with_capacity(doc.len());
-    if doc.contains_key("_id") {
+/// Documents a delimited Mongo export reads ahead to build its header.
+const EXPORT_HEADER_SAMPLE: usize = 200;
+
+/// Column order for the streaming Mongo export: the union of the documents'
+/// keys, `_id` first (when present), then each new key in first-seen order.
+fn doc_columns(docs: &[Document]) -> Vec<String> {
+    let mut cols: Vec<String> = Vec::new();
+    if docs.iter().any(|d| d.contains_key("_id")) {
         cols.push("_id".to_string());
     }
-    for key in doc.keys() {
-        if key != "_id" {
+    for key in docs.iter().flat_map(Document::keys) {
+        if !cols.contains(key) {
             cols.push(key.clone());
         }
     }
