@@ -759,6 +759,20 @@ pub(crate) async fn diff_stat(cwd: &Path, from: &str, to: &str) -> Result<String
     Ok(String::from_utf8_lossy(&stat).into_owned())
 }
 
+/// A [`diff_stat`] taken inside repository folder `rel`, with each file
+/// named from the flow folder.
+pub(crate) fn stat_in(rel: &str, stat: &str) -> String {
+    if rel.is_empty() {
+        return stat.to_string();
+    }
+    stat.lines()
+        .map(|line| match line.contains(" | ") {
+            true => format!(" {rel}/{}\n", line.trim_start()),
+            false => format!("{line}\n"),
+        })
+        .collect()
+}
+
 /// The blob of each of `paths` in `tree`; a path the tree lacks is absent.
 pub(crate) async fn blobs(
     root: &Path,

@@ -12,7 +12,7 @@ use super::{
 use crate::service::{checkpoint, skills_passed};
 use crate::token_opt::{
     apply_slice, clip, diff_stat, is_owned, normalize_owned_path, owned_path, prepare_worktree,
-    slice_brief, task_owned_path, tree,
+    slice_brief, stat_in, task_owned_path, tree,
 };
 use crate::types::*;
 
@@ -1127,7 +1127,8 @@ impl Stage<'_> {
                 self.prior(&format!("{attempt}-integrated")).await?,
             ) {
                 (Some(Value::String(base)), Some(Value::String(end))) => {
-                    diff_stat(&at(Path::new(&self.run.cwd), rel), &base, &end).await?
+                    let stat = diff_stat(&at(Path::new(&self.run.cwd), rel), &base, &end).await?;
+                    stat_in(rel, &stat)
                 }
                 _ => String::new(),
             };

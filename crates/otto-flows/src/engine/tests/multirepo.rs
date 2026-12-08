@@ -323,6 +323,46 @@ fn stamps_name_one_tree_per_repository() {
     );
 }
 
+/// The per-task review names the changed files from the flow folder, as the
+/// task's owned files do.
+#[tokio::test]
+async fn the_task_review_names_files_from_the_flow_folder() {
+    let executor = MockFlowExecutor::new(|turn, _| match turn.role {
+        AgentRole::Planner => json!({"checklist":[{"title":"A is right"}],
+            "stages":{"build":true,"task_review":{"run":true}},"tasks":[
+            {"title":"A","description":"update service a","owned_files":["svc-a/a.txt"]}
+        ]}),
+        AgentRole::Implementer => {
+            std::fs::write(turn.cwd.join("svc-a/a.txt"), "worker change\n").unwrap();
+            json!({"summary":"built"})
+        }
+        AgentRole::TaskReviewer => {
+            assert!(
+                turn.prompt.contains("(git diff --stat):\n svc-a/a.txt | 2"),
+                "{}",
+                turn.prompt
+            );
+            json!({"approved":true,"summary":"reviewed"})
+        }
+        _ => json!({"summary":"done"}),
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let folder = two_services(fs.path()).await;
+    let req = request(
+        &folder,
+        vec![
+            step("list", StepKind::TaskList),
+            step("implement", StepKind::Implement),
+        ],
+        json!({}),
+    );
+    let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
+    let end = until(&svc, &id, RunStatus::Completed).await;
+    assert_eq!(end.tasks[0].status, TaskStatus::Done);
+    let calls = executor.calls.lock().unwrap();
+    assert!(calls.iter().any(|t| t.role == AgentRole::TaskReviewer));
+}
+
 #[tokio::test]
 async fn nested_repositories_are_found_within_bounds() {
     let fs = tempfile::tempdir().unwrap();
