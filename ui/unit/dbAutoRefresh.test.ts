@@ -11,6 +11,7 @@ const { refreshStep } = loadSource(new URL('../src/modules/database/query-settin
   '../../lib/stores/database/runSafety.svelte': { runSafety: {} },
   '../../lib/toast.svelte': { toasts: {} },
   './destructive-gate': { confirmRun() {} },
+  '../../lib/poll': { pollWhileVisible() {} },
 });
 
 const tab = { refreshEvery: 5, running: false, error: null, ran_statement: 'SELECT 1' };

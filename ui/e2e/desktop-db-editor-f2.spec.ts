@@ -59,7 +59,7 @@ async function setEditor(page: Page, sql: string): Promise<void> {
   await page.keyboard.press('ControlOrMeta+A');
   await page.keyboard.insertText(sql);
   await page.keyboard.press('Escape');
-  await page.waitForTimeout(250);
+  if (sql) await expect(page.locator('.qe-edit .cm-content')).toHaveText(sql);
 }
 
 test('C-128: the workbench views are header tabs, gone from ⋯', async ({ page }) => {
@@ -107,13 +107,13 @@ test('C-142: Enter after a complete name is a newline; a prefix still completes'
   await setEditor(page, '');
   await page.keyboard.type('select * from orders', { delay: 20 });
   await expect(page.locator('.cm-tooltip-autocomplete')).toBeVisible({ timeout: 10_000 });
-  await page.waitForTimeout(200); // past CodeMirror's accept interactionDelay
+  await page.waitForTimeout(200); // ui-guards: allow — CodeMirror ignores Enter for 75 ms after the popup opens (interactionDelay)
   await page.keyboard.press('Enter');
   await expect(page.locator('.qe-edit .cm-line')).toHaveCount(2);
   await expect(page.locator('.cm-tooltip-autocomplete')).toBeHidden();
   await page.keyboard.type('select * from ord', { delay: 20 });
   await expect(page.locator('.cm-tooltip-autocomplete')).toBeVisible({ timeout: 10_000 });
-  await page.waitForTimeout(200);
+  await page.waitForTimeout(200); // ui-guards: allow — CodeMirror's accept interactionDelay, as above
   await page.keyboard.press('Enter');
   await expect(page.locator('.qe-edit .cm-line').nth(1)).toHaveText('select * from orders');
 });
@@ -153,7 +153,11 @@ test('C-146: a dragged query tab keeps its place after a reload', async ({ page 
   await expect(labels).toHaveText(['orders', 'customers', 'products']);
   await page.locator('.qe-tab').nth(2).dragTo(page.locator('.qe-tab').nth(0));
   await expect(labels).toHaveText(['products', 'orders', 'customers']);
-  await page.waitForTimeout(600);
+  // The new order is written to localStorage before the reload.
+  await expect.poll(() => page.evaluate(() => {
+    const v = Object.entries(localStorage).find(([k]) => k.startsWith('otto_db_tabs:'))?.[1] ?? '';
+    return v.includes('FROM products') && v.indexOf('FROM products') < v.indexOf('FROM orders');
+  })).toBe(true);
   await page.reload();
   await expect(labels).toHaveText(['products', 'orders', 'customers'], { timeout: 20_000 });
 });

@@ -10,6 +10,7 @@ import { database, DEFAULT_ROW_LIMIT, ROW_LIMIT_ALL, TAB_HISTORY_PREFIX } from '
 import { runSafety } from '../../lib/stores/database/runSafety.svelte';
 import type { QueryTab } from '../../lib/stores/database/model';
 import { toasts } from '../../lib/toast.svelte';
+import { pollWhileVisible, type Poller } from '../../lib/poll';
 
 // The editor's run path imports its pre-run confirms from here, next to the
 // setting that turns the destructive-statement one off.
@@ -107,7 +108,7 @@ export function settingsMenuItems(): MenuItem[] {
 // ── Auto-refresh (C-214): the result on screen re-runs every N s, read-only ──
 const REFRESH_OPTS = [[0, 'Off'], [5, '5 s'], [30, '30 s'], [60, '1 min']] as const;
 const lastRefresh = new WeakMap<object, number>();
-let refreshTimer: ReturnType<typeof setInterval> | null = null;
+let refreshPoll: Poller | null = null;
 
 /** One tick's decision. Waits while the page is hidden, the run is busy or the
  *  grid holds edits; an error (or no result to re-run) ends it. */
@@ -136,5 +137,5 @@ function refreshTick(): void {
 function setRefresh(sec: number): void {
   database.tab.refreshEvery = sec || null;
   lastRefresh.set(database.tab, Date.now());
-  if (sec && !refreshTimer) refreshTimer = setInterval(refreshTick, 1000);
+  if (sec && !refreshPoll) refreshPoll = pollWhileVisible(refreshTick, { ms: 1000, jitter: 0, immediate: false });
 }
