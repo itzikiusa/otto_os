@@ -11,7 +11,7 @@ use super::{
 };
 use crate::service::{checkpoint, record_finding};
 use crate::token_opt::{
-    clip, delta_review, diff_stat, is_owned, owned_path, prepare_worktree, tracked_changed, tree,
+    clip, delta_review, diff_stat, owned_path, prepare_worktree, tracked_changed, tree,
 };
 use crate::types::*;
 
@@ -806,22 +806,29 @@ impl Stage<'_> {
                 if !self.live(snap) {
                     return Ok(Vec::new());
                 }
-                let mut by_path: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+                // Findings are batched by folder; a path outside the flow is skipped.
+                let mut by_folder: BTreeMap<String, Vec<usize>> = BTreeMap::new();
                 for (index, f) in snap.findings.iter().enumerate() {
                     let fixable = f.status == FindingStatus::Verified
                         || (unverified
                             && f.status == FindingStatus::Unverified
                             && matches!(f.severity, Severity::Blocker | Severity::Major));
-                    if !fixable || f.round > round || known.contains(&f.id) {
+                    let path = f.file_path.trim();
+                    if !fixable
+                        || f.round > round
+                        || known.contains(&f.id)
+                        || !(path.is_empty() || owned_path(path))
+                    {
                         continue;
                     }
-                    if let Some(owner) = fix_owner(&f.file_path) {
-                        by_path.entry(owner).or_default().push(index);
-                    }
+                    let folder = Path::new(path).parent().and_then(Path::to_str);
+                    by_folder
+                        .entry(folder.unwrap_or_default().into())
+                        .or_default()
+                        .push(index);
                 }
-                let groups = merge_overlaps(by_path);
                 let mut tasks = Vec::new();
-                for (path, indexes) in groups {
+                for (folder, indexes) in by_folder {
                     let description = indexes
                         .iter()
                         .map(|&index| {
@@ -836,17 +843,12 @@ impl Stage<'_> {
                         })
                         .collect::<Vec<_>>()
                         .join("\n\n");
-                    let place = if path == "." {
-                        "the flow folder"
-                    } else {
-                        path.as_str()
-                    };
                     let task = self.task(
                         snap.tasks.len() + 1,
                         TaskDraft {
-                            title: format!("Fix review findings in {place}"),
+                            title: fix_title("Fix review findings", &folder),
                             description,
-                            owned_files: vec![path],
+                            owned_files: vec![".".into()],
                         },
                     );
                     for index in indexes {
@@ -864,28 +866,18 @@ impl Stage<'_> {
             .await
     }
 
-    /// Build fix tasks; `review_later` leaves each for a per-task review.
-    pub(super) async fn fix_batch(
-        &self,
-        tasks: Vec<ThreadFlowTask>,
-        review_later: bool,
-    ) -> Result<bool> {
-        let capacity = if self.repo.root.is_some() && self.run.config.max_worktrees > 1 {
-            self.run.config.max_worktrees.min(self.parallel_agents())
-        } else {
-            1
-        };
-        let results = stream::iter(tasks.into_iter().map(|task| async move {
-            Box::pin(self.run_task(&task.id, true, review_later)).await
-        }))
-        .buffer_unordered(capacity)
-        .collect::<Vec<_>>()
-        .await;
-        Ok(results
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .all(|done| done))
+    /// Build fix tasks one at a time, each from the tree the previous one
+    /// integrated (a fix owns the whole flow folder); `review` reviews each
+    /// before the next starts.
+    pub(super) async fn fix_batch(&self, tasks: Vec<ThreadFlowTask>, review: bool) -> Result<bool> {
+        for task in tasks {
+            if !Box::pin(self.run_task(&task.id, true, review)).await?
+                || (review && !Box::pin(self.review_task(&task.id)).await?)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     async fn record_fixed(&self, round: u32) -> Result<bool> {
@@ -914,45 +906,13 @@ impl Stage<'_> {
     }
 }
 
-/// What a fix task owns for a finding at `file_path`: the finding's folder,
-/// so the fix can reach its tests and siblings, or the whole flow folder
-/// (`.`) for a finding without a path. A path outside the flow is skipped.
-pub(super) fn fix_owner(file_path: &str) -> Option<String> {
-    if file_path.trim().is_empty() {
-        return Some(".".into());
+/// A fix task's title, naming the area its batch came from.
+pub(super) fn fix_title(what: &str, area: &str) -> String {
+    if area.is_empty() {
+        what.into()
+    } else {
+        clip(&format!("{what} in {area}"), 200).into()
     }
-    owned_path(file_path).then(|| {
-        Path::new(file_path)
-            .parent()
-            .and_then(Path::to_str)
-            .filter(|parent| !parent.is_empty())
-            .unwrap_or(file_path)
-            .to_string()
-    })
-}
-
-pub(super) fn merge_overlaps(
-    mut by_path: BTreeMap<String, Vec<usize>>,
-) -> BTreeMap<String, Vec<usize>> {
-    // A folder-wide owner absorbs every other group.
-    if let Some(mut all) = by_path.remove(".") {
-        for (_, mut indexes) in by_path {
-            all.append(&mut indexes);
-        }
-        return BTreeMap::from([(".".to_string(), all)]);
-    }
-    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (path, mut indexes) in by_path {
-        if let Some((_, owner)) = groups
-            .iter_mut()
-            .find(|(p, _)| is_owned(&path, std::slice::from_ref(*p)))
-        {
-            owner.append(&mut indexes);
-        } else {
-            groups.insert(path, indexes);
-        }
-    }
-    groups
 }
 
 fn validate_verifications(

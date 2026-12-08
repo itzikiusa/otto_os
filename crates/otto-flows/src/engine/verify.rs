@@ -2,7 +2,7 @@
 //! the daemon observed, send failures to fixers, triage the checks that stay
 //! stuck and wait for the person's decision.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -11,11 +11,11 @@ use serde_json::json;
 
 use super::agents::{Call, wait_for_human};
 use super::moonshot;
-use super::review::command_matches_any_evidence_in;
+use super::review::{command_matches_any_evidence_in, fix_title};
 use super::{GateCheck, Stage, TaskDraft};
 use crate::executor::ObservedCommand;
 use crate::service::{checkpoint, record_evidence};
-use crate::token_opt::{clip, is_owned, prepare_worktree, tree};
+use crate::token_opt::{clip, prepare_worktree, tree};
 use crate::types::*;
 
 /// Where a verifier writes evidence files, inside its folder.
@@ -508,9 +508,10 @@ impl Stage<'_> {
             .await
     }
 
-    /// Turn failed checks into fix tasks grouped by the files of their linked
-    /// tasks, build them, and send the checks back to verification. A fix
-    /// round that changed nothing sends its checks to triage instead.
+    /// Turn failed checks into fix tasks batched by the files of their linked
+    /// tasks, build them one at a time, and send the checks back to
+    /// verification. A fix round that changed nothing sends its checks to
+    /// triage instead.
     async fn fix_checks(
         &self,
         round: u32,
@@ -532,57 +533,33 @@ impl Stage<'_> {
                     if !self.live(snap) {
                         return Ok(Vec::new());
                     }
-                    let mut groups: Vec<(Vec<String>, Vec<Id>)> = Vec::new();
+                    // Checks are batched by the files of their build tasks.
+                    let mut groups: BTreeMap<Vec<String>, Vec<Id>> = BTreeMap::new();
                     for c in &fixable {
                         let mut files: Vec<String> = snap
                             .tasks
                             .iter()
                             .filter(|t| c.task_ids.contains(&t.id))
-                            .flat_map(|t| t.owned_files.iter().cloned())
+                            .flat_map(|t| t.owned_files.iter().filter(|f| *f != ".").cloned())
                             .collect();
-                        if files.is_empty() {
-                            files.push(".".into());
-                        }
-                        let mut ids = vec![c.id.clone()];
-                        // Absorb every group whose files overlap these.
-                        let (overlap, rest): (Vec<_>, Vec<_>) =
-                            groups.into_iter().partition(|(other, _)| {
-                                files.iter().any(|f| is_owned(f, other))
-                                    || other.iter().any(|f| is_owned(f, &files))
-                            });
-                        for (other, mut other_ids) in overlap {
-                            files.extend(other);
-                            ids.append(&mut other_ids);
-                        }
-                        groups = rest;
-                        groups.push((files, ids));
+                        files.sort();
+                        files.dedup();
+                        groups.entry(files).or_default().push(c.id.clone());
                     }
                     let mut tasks = Vec::new();
                     for (files, ids) in groups {
-                        let mut owned: Vec<String> = Vec::new();
-                        for f in files {
-                            if !is_owned(&f, &owned) {
-                                owned.retain(|o| !is_owned(o, std::slice::from_ref(&f)));
-                                owned.push(f);
-                            }
-                        }
                         let description = ids
                             .iter()
                             .filter_map(|id| snap.checks.iter().find(|c| &c.id == id))
                             .map(fix_brief)
                             .collect::<Vec<_>>()
                             .join("\n\n");
-                        let place = if owned == ["."] {
-                            "the flow folder".to_string()
-                        } else {
-                            owned.join(", ")
-                        };
                         let task = self.task(
                             snap.tasks.len() + 1,
                             TaskDraft {
-                                title: clip(&format!("Fix failing checks in {place}"), 200).into(),
+                                title: fix_title("Fix failing checks", &files.join(", ")),
                                 description,
-                                owned_files: owned,
+                                owned_files: vec![".".into()],
                             },
                         );
                         for c in snap.checks.iter_mut().filter(|c| ids.contains(&c.id)) {
@@ -609,9 +586,7 @@ impl Stage<'_> {
             .into_iter()
             .filter(|t| tasks.contains(&t.id))
             .collect();
-        if !Box::pin(self.fix_batch(rows.clone(), review)).await?
-            || (review && !Box::pin(self.task_batch(rows, true, false)).await?)
-        {
+        if !Box::pin(self.fix_batch(rows, review)).await? {
             return Ok(false);
         }
         let before = self.prior(&format!("{key}-tree")).await?;

@@ -289,20 +289,28 @@ pub(crate) fn slice_brief(
             json!(linked)
         )
     };
+    // A fix task owns the whole flow folder; a build task only its files.
+    let owned = if task.owned_files == ["."] {
+        "You may change any file in the flow folder the fix needs, including its tests; name every file you changed in your summary.".to_string()
+    } else {
+        format!(
+            "Owned files (only these may be changed): {}",
+            json!(task.owned_files)
+        )
+    };
     let context = if task.context.is_empty() {
         String::new()
     } else {
         format!("\n{}", task.context)
     };
     format!(
-        "Shared context: thread flow {}. Overall request: {}\nExternal evidence links: {}\nTask {}: {}\n{}{context}{linked}\nOwned files (only these may be changed): {}\n         Skills: {}. Enforce skill evaluations: {}. Report checks with skill, kind (skill or eval), passed (true, false, or null), and detail with concrete validation evidence.\n         User instructions: {}",
+        "Shared context: thread flow {}. Overall request: {}\nExternal evidence links: {}\nTask {}: {}\n{}{context}{linked}\n{owned}\n         Skills: {}. Enforce skill evaluations: {}. Report checks with skill, kind (skill or eval), passed (true, false, or null), and detail with concrete validation evidence.\n         User instructions: {}",
         run.id,
         clip(&run.prompt, 32_000),
         clip(&json!(run.external_links).to_string(), 2_000),
         task.seq,
         task.title,
         task.description,
-        json!(task.owned_files),
         json!(task.required_skills),
         run.config.enforce_skill_evals,
         run.instructions,

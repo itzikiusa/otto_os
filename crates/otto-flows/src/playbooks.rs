@@ -84,12 +84,13 @@ pub(crate) fn playbook(category: PresetCategory, kind: StepKind) -> &'static str
         }
         (VerifyGate, _) => {
             "Verify, do not trust: run each check yourself in this worktree, one command per check so its exit code is the verdict, and report the command verbatim with its output. \
-             A check passes only on evidence you produced in this turn. Not acceptable: passing a check because a report says so, or editing source to make a check pass."
+             A check passes only on evidence you produced in this turn. Not acceptable: passing a check because a report says so, or editing source to make a check pass. \
+             Fixers: fix the failing check at its cause in whatever files it needs, including tests, and name every file you changed."
         }
         (FullReview | VerifyFindings | FixLoop, _) => {
             "Reviewers: read the change and its callers from your lens and report each problem with file, line, the concrete failure and its severity. \
              Skeptics: confirm or refute every claim against the code; refute what the code does not support. \
-             Fixers: fix the verified claim at its cause and run the relevant tests. Not acceptable: findings without evidence, or fixes that only hide the symptom."
+             Fixers: fix the verified claim at its cause in whatever files it needs, add or update its regression test where the test runner finds it, run the relevant tests, and name every file you changed. Not acceptable: findings without evidence, or fixes that only hide the symptom."
         }
         (Summary | FinalSummary, _) => {
             "Report what was done and how it was verified: the goal, the changes, each check with its status and evidence, findings and their disposition, measured comparisons, and open risks. \

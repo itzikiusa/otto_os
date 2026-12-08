@@ -242,10 +242,12 @@ loop
   that fails on the untouched baseline is recorded as failing before the
   work, shown as such, and goes to the person as a decision rather than to a
   fixer, unless a task is linked to it.
-- **Fix tasks.** Failed checks are grouped into fix tasks by the owned files
-  of their linked tasks, falling back to the files the verifier names, in the
-  shape `split_fixes` already uses for findings. The fixer receives the
-  failing evidence. Fix tasks run through the existing `run_task` path.
+- **Fix tasks.** Failed checks are batched into fix tasks by the owned files
+  of their linked tasks, as `split_fixes` batches findings by folder. A fix
+  task owns the whole flow folder, so it can change a test with the code, and
+  fix tasks run one at a time through `run_task`, each from the tree the
+  previous one integrated. The fixer receives the failing evidence and names
+  the files it changed; the run records the paths it wrote.
 - **Rounds.** `verify_fix_rounds`, default 3, per stage entry.
 - **Triage.** One turn, only when checks are stuck: for each, why it still
   fails, what it would take, effort (`small`, `medium`, `large`) and risk.

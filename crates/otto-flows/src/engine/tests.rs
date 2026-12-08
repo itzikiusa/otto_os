@@ -3968,35 +3968,6 @@ async fn prior_phase_summaries_stay_in_order_with_the_first_pinned() {
     assert!(!prompt.contains("PLAN-END"));
 }
 
-#[test]
-fn fixes_own_the_finding_folder_and_a_pathless_finding_owns_everything() {
-    use super::review::{fix_owner, merge_overlaps};
-    use std::collections::BTreeMap;
-
-    assert_eq!(fix_owner("src/util/x.rs").as_deref(), Some("src/util"));
-    assert_eq!(fix_owner("a.txt").as_deref(), Some("a.txt"));
-    assert_eq!(fix_owner("  ").as_deref(), Some("."));
-    assert_eq!(fix_owner("../outside.rs"), None);
-    assert_eq!(fix_owner(".git/config"), None);
-    let groups = merge_overlaps(BTreeMap::from([
-        ("a.txt".to_string(), vec![2]),
-        ("src".to_string(), vec![0]),
-        ("src/util".to_string(), vec![1]),
-    ]));
-    assert_eq!(
-        groups,
-        BTreeMap::from([
-            ("a.txt".to_string(), vec![2]),
-            ("src".to_string(), vec![0, 1])
-        ])
-    );
-    let everything = merge_overlaps(BTreeMap::from([
-        (".".to_string(), vec![0]),
-        ("src".to_string(), vec![1]),
-    ]));
-    assert_eq!(everything, BTreeMap::from([(".".to_string(), vec![0, 1])]));
-}
-
 #[tokio::test]
 async fn a_second_live_flow_in_the_same_thread_is_refused() {
     let executor = MockFlowExecutor::with_held_first_turn();
@@ -5526,7 +5497,7 @@ async fn a_failing_check_passes_after_one_fix_round() {
         .iter()
         .find(|t| t.title.starts_with("Fix failing checks"))
         .unwrap();
-    assert_eq!(fix.owned_files, ["a.txt"]);
+    assert_eq!(fix.owned_files, ["."]);
     assert_eq!(fix.status, TaskStatus::Done);
     assert!(check.task_ids.contains(&fix.id));
     assert_eq!(
@@ -6498,6 +6469,134 @@ async fn a_blocker_left_after_the_rounds_asks_the_person_fix_more_or_accept() {
             .iter()
             .any(|f| f.status == FindingStatus::Verified)
     );
+}
+
+/// Review fixes own the flow folder and run one after the other: a fix in
+/// src/ writes its regression test in test/, the next fix starts from that
+/// tree, and the run records exactly the paths the fixers wrote.
+#[tokio::test]
+async fn review_fixes_run_one_at_a_time_and_may_write_their_tests() {
+    let findings = json!([
+        {"lens":"correctness","severity":"major","title":"Wrong total","file_path":"src/a.rs",
+         "line_start":1,"claim":"sums twice","evidence":"src/a.rs:1"},
+        {"lens":"correctness","severity":"major","title":"Weak test","file_path":"test/a_test.rs",
+         "line_start":1,"claim":"asserts nothing","evidence":"test/a_test.rs:1"},
+    ]);
+    let live: Arc<Mutex<Option<PathBuf>>> = Arc::default();
+    // What the second fixer found in test/a_test.rs.
+    let seen: Arc<Mutex<Option<String>>> = Arc::default();
+    let executor = OutputExecutor::new({
+        let (live, seen) = (live.clone(), seen.clone());
+        move |turn, n| {
+            let write = |file: &str, text: &str| {
+                let path = turn.cwd.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            };
+            let reply = match turn.role {
+                AgentRole::LensReviewer if turn.label.contains("lens-1-") => {
+                    json!({"findings":findings})
+                }
+                AgentRole::Skeptic if turn.prompt.contains("Independently validate") => {
+                    let rows: Vec<_> = extract_skeptic_findings(&turn.prompt)
+                        .iter()
+                        .map(|f| {
+                            let status = if f["status"] == "fixed" {
+                                "reverified"
+                            } else {
+                                "verified"
+                            };
+                            json!({"id":f["id"],"status":status,"note":"checked"})
+                        })
+                        .collect();
+                    json!({"verifications":rows})
+                }
+                AgentRole::Fixer if turn.prompt.contains("Wrong total") => {
+                    assert!(
+                        turn.prompt.contains("including its tests"),
+                        "{}",
+                        turn.prompt
+                    );
+                    write("src/a.rs", "fn total() {}\n");
+                    write("test/a_test.rs", "#[test] fn total() {}\n");
+                    // The person edits another file of the checkout meanwhile.
+                    let repo = live.lock().unwrap().clone().unwrap();
+                    std::fs::write(repo.join("b.txt"), "person edit\n").unwrap();
+                    json!({"summary":"Changed src/a.rs and test/a_test.rs."})
+                }
+                AgentRole::Fixer => {
+                    let before = std::fs::read_to_string(turn.cwd.join("test/a_test.rs")).ok();
+                    *seen.lock().unwrap() = before.clone();
+                    write(
+                        "test/a_test.rs",
+                        &format!("{}assert!(true);\n", before.unwrap_or_default()),
+                    );
+                    json!({"summary":"Changed test/a_test.rs."})
+                }
+                _ => json!({"summary":"report","findings":[]}),
+            };
+            turn_output(turn, n, reply.to_string())
+        }
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    *live.lock().unwrap() = Some(repo.clone());
+    let id = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            request(
+                &repo,
+                vec![
+                    step("review", StepKind::FullReview),
+                    step("fix", StepKind::FixLoop),
+                    step("summary", StepKind::FinalSummary),
+                ],
+                json!({"review_fix_iterations":1,"review_lenses":["correctness"],
+                    "max_worktrees":2,"max_parallel_agents":2}),
+            ),
+        )
+        .await
+        .unwrap()
+        .run
+        .id;
+    let done = until(&svc, &id, RunStatus::Completed).await;
+    let fixes: Vec<_> = done
+        .tasks
+        .iter()
+        .map(|t| (t.title.as_str(), t.owned_files.clone(), t.status))
+        .collect();
+    assert_eq!(
+        fixes,
+        [
+            (
+                "Fix review findings in src",
+                vec![".".to_string()],
+                TaskStatus::Done
+            ),
+            (
+                "Fix review findings in test",
+                vec![".".to_string()],
+                TaskStatus::Done
+            ),
+        ]
+    );
+    assert_eq!(
+        seen.lock().unwrap().as_deref(),
+        Some("#[test] fn total() {}\n"),
+        "the second fix starts from the first one's tree"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("test/a_test.rs")).unwrap(),
+        "#[test] fn total() {}\nassert!(true);\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("b.txt")).unwrap(),
+        "person edit\n"
+    );
+    let written = svc.store.checkpoint(&id, WRITTEN_PATHS).await.unwrap();
+    assert_eq!(written, Some(json!(["src/a.rs", "test/a_test.rs"])));
 }
 
 #[tokio::test]

@@ -820,7 +820,7 @@ impl Stage<'_> {
         Ok((Some(path), Some(cwd), Some(baseline)))
     }
 
-    async fn review_task(&self, id: &Id) -> Result<bool> {
+    pub(super) async fn review_task(&self, id: &Id) -> Result<bool> {
         // Resume grants a fresh allowance from the attempts made so far.
         let fix_base: u32 = self
             .service
