@@ -8186,6 +8186,39 @@ async fn a_pull_request_carries_only_the_runs_changes_and_leaves_the_checkout_al
     assert_eq!(status, axum::http::StatusCode::CONFLICT);
 }
 
+/// G-438: two presses at once open one pull request; the other is refused.
+#[tokio::test]
+async fn two_presses_at_once_open_one_pull_request() {
+    let (svc, id, _fs, _repo) = finished_run_with_remote(&["a.txt"]).await;
+    let ctx = Arc::new(PrCtx(
+        svc.clone(),
+        Arc::new(AnyRole),
+        Mutex::default(),
+        Default::default(),
+    ));
+    let (a, b) = tokio::join!(
+        post_pr(ctx.clone(), &id, json!({"title":"One"})),
+        post_pr(ctx.clone(), &id, json!({"title":"One"})),
+    );
+    let mut results = [a, b];
+    results.sort_by_key(|r| r.0);
+    assert_eq!(results[0].0, axum::http::StatusCode::CREATED, "{results:?}");
+    assert_eq!(
+        results[1].0,
+        axum::http::StatusCode::CONFLICT,
+        "{results:?}"
+    );
+    assert!(
+        results[1]
+            .1
+            .to_string()
+            .contains("already has a pull request"),
+        "{results:?}"
+    );
+    assert_eq!(ctx.2.lock().unwrap().len(), 1, "one forge request");
+    assert_eq!(svc.snapshot(&id).await.unwrap().run.pull_requests.len(), 1);
+}
+
 #[tokio::test]
 async fn a_file_dirty_before_the_run_blocks_its_pull_request() {
     let (svc, id, _fs, _repo) = finished_run_with_remote(&["a.txt", "user.txt"]).await;
