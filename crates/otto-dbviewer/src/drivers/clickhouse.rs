@@ -65,6 +65,10 @@ pub struct ClickhouseDriver {
     /// setting; the first refusal flips the flag so every later read-only
     /// request skips the param instead of paying a failed round trip first.
     readonly_refused: std::sync::Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Per-cache-key "this profile refuses Otto's request settings" memo
+    /// (C-030): a `readonly=1` profile rejects every changed setting, so after
+    /// the first refusal requests carry none.
+    settings_refused: std::sync::Mutex<HashMap<String, Arc<AtomicBool>>>,
     /// Per-`cache_key` server version captured by `schema_root` / `test`.
     server_versions: std::sync::Mutex<HashMap<String, String>>,
 }
@@ -223,6 +227,9 @@ struct Conn {
     /// Shared per-cache-key memo: the server refused `readonly=2` once, so
     /// skip the param (see [`ClickhouseDriver::readonly_refused`]).
     readonly_refused: Arc<AtomicBool>,
+    /// Shared per-cache-key memo: the profile refused a request setting, so
+    /// send none (see [`ClickhouseDriver::settings_refused`]).
+    settings_refused: Arc<AtomicBool>,
     /// Server-side row cap for the run path: sent as `max_result_rows` +
     /// `result_overflow_mode=break` so the server stops producing rows. Only
     /// set for single-SELECT statements the LIMIT injector couldn't rewrite.
@@ -290,11 +297,13 @@ impl<'de> Deserialize<'de> for LosslessJson {
             ) -> std::result::Result<Self::Value, E> {
                 Ok(LosslessJson(Value::Bool(v)))
             }
+            // A reply without 64-bit quoting (a profile that refused the
+            // setting, C-030) still reaches the browser exactly.
             fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
-                Ok(LosslessJson(Value::from(v)))
+                Ok(LosslessJson(types::i64_to_json(v)))
             }
             fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
-                Ok(LosslessJson(Value::from(v)))
+                Ok(LosslessJson(types::u64_to_json(v)))
             }
             fn visit_f64<E: serde::de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
                 Ok(LosslessJson(Value::from(v)))
@@ -535,8 +544,9 @@ impl ClickhouseDriver {
         let mut conn =
             Self::connection_from_client(cfg, active_db, query_id, timeout_secs, client)?;
         if conn.readonly {
-            conn.readonly_refused = self.readonly_memo(&cfg.cache_key());
+            conn.readonly_refused = memo(&self.readonly_refused, &cfg.cache_key());
         }
+        conn.settings_refused = memo(&self.settings_refused, &cfg.cache_key());
         if need_map_arrays {
             conn.map_arrays = self.map_arrays.get_or_try_init(cfg.cache_key(), cfg.lifecycle.as_ref(), |_| true, async {
                 // Negotiate before executing user SQL; never replay a user query
@@ -551,15 +561,6 @@ impl ClickhouseDriver {
             }).await?;
         }
         Ok(conn)
-    }
-
-    /// The shared "server refuses `readonly`" flag for one cache key.
-    fn readonly_memo(&self, cache_key: &str) -> Arc<AtomicBool> {
-        let mut map = self
-            .readonly_refused
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        Arc::clone(map.entry(cache_key.to_string()).or_default())
     }
 
     fn connection_from_client(
@@ -634,6 +635,7 @@ impl ClickhouseDriver {
                 .and_then(serde_json::Value::as_bool)
                 == Some(true),
             readonly_refused: Arc::new(AtomicBool::new(false)),
+            settings_refused: Arc::new(AtomicBool::new(false)),
             result_row_cap: None,
         })
     }
@@ -779,9 +781,10 @@ impl ClickhouseDriver {
     ) -> Result<RawRows> {
         let id = query_id.unwrap_or_else(new_query_id);
         let marked = format!("/* otto-query:{id} */\n{sql}");
-        let seconds = timeout_secs.unwrap_or(DEFAULT_MAX_EXECUTION_SECS);
+        // Writes get no default bound, as on HTTP (C-079).
+        let seconds = timeout_secs.or(returns_rows(sql).then_some(DEFAULT_MAX_EXECUTION_SECS));
         match tokio::time::timeout(
-            Duration::from_secs(seconds),
+            seconds.map_or(Duration::MAX, Duration::from_secs),
             self.native_query_scoped(cfg, &marked, row_cap, active_db),
         )
         .await
@@ -796,7 +799,8 @@ impl ClickhouseDriver {
             Err(_) => {
                 let _ = native_kill(cfg, &id).await;
                 Err(types::upstream(format!(
-                    "clickhouse: native query timed out after {seconds}s"
+                    "clickhouse: native query timed out after {}s",
+                    seconds.unwrap_or_default()
                 )))
             }
         }
@@ -1259,7 +1263,10 @@ impl Conn {
     /// (`getSetting('readonly') >= 1`) — probed with a fixed statement, never
     /// a user one. Any failure counts as "not read-only".
     async fn profile_is_read_only(&self) -> bool {
-        let Ok(resp) = self.send(READONLY_PROBE_SQL.to_string(), false).await else {
+        let Ok(resp) = self
+            .send_once(READONLY_PROBE_SQL.to_string(), false, true)
+            .await
+        else {
             return false;
         };
         let Ok(text) = self.read_capped(resp).await else {
@@ -1268,33 +1275,48 @@ impl Conn {
         text.trim().parse::<u8>().is_ok_and(|level| level >= 1)
     }
 
-    /// One POST with every request setting attached; returns the response
-    /// once its status is a success (an error status reads the small body
-    /// and maps it to the server's message).
+    /// One POST with every request setting attached. A profile that refuses
+    /// a setting gets the statement once more with none, and later requests
+    /// skip them (C-030); `database`, `query_id` and the session still ride.
     async fn send(&self, body: String, readonly: bool) -> Result<reqwest::Response> {
-        let mut req = compressed(self.client.post(&self.base).headers(self.headers.clone()));
-        if self.map_arrays {
-            req = req.query(&[
-                ("output_format_json_map_as_array_of_tuples", "1"),
-                ("output_format_json_named_tuples_as_objects", "0"),
-            ]);
+        if self.settings_refused.load(Ordering::Relaxed) {
+            return self.send_once(body, readonly, true).await;
         }
-        // Do not depend on server/profile defaults for browser-safe JSON numbers.
-        req = req.query(&[
-            ("output_format_json_quote_64bit_integers", "1"),
-            ("output_format_json_quote_decimals", "1"),
-            // NaN / ±inf as strings, not null (JSON has no literal for them).
-            ("output_format_json_quote_denormals", "1"),
-        ]);
+        match self.send_once(body.clone(), readonly, false).await {
+            Err(e) if is_request_setting_refused(&e.to_string()) => {
+                self.settings_refused.store(true, Ordering::Relaxed);
+                self.send_once(body, readonly, true).await
+            }
+            other => other,
+        }
+    }
+
+    /// One POST, with the request settings unless `bare`; returns the
+    /// response once its status is a success (an error status reads the small
+    /// body and maps it to the server's message).
+    async fn send_once(
+        &self,
+        body: String,
+        readonly: bool,
+        bare: bool,
+    ) -> Result<reqwest::Response> {
+        let mut req = compressed(self.client.post(&self.base).headers(self.headers.clone()));
+        // A read without a tab timeout gets the 55 s default; a write
+        // (`INSERT … SELECT`, `OPTIMIZE`, `ALTER`) only the tab's own: one
+        // killed part-way keeps the blocks already written, and the re-run
+        // duplicates them (C-079). Stop stays the way to end it.
+        let reads = returns_rows(&body);
+        let server_secs = self
+            .timeout_secs
+            .or(reads.then_some(DEFAULT_MAX_EXECUTION_SECS));
+        if !bare {
+            req = self.with_settings(req, reads, server_secs);
+        }
         if readonly {
             req = req.query(&[("readonly", "2")]);
         }
         if let Some(session) = &self.session_id {
             req = req.query(&[("session_id", session.as_str()), ("session_timeout", "60")]);
-        }
-        if let Some(tz) = &self.timezone {
-            // ClickHouse 23.4+ honours session_timezone as a request setting.
-            req = req.query(&[("session_timezone", tz.as_str())]);
         }
         if let Some(db) = &self.database {
             // The `database` request param sets the default DB for unqualified
@@ -1306,27 +1328,13 @@ impl Conn {
             // can target it from another connection.
             req = req.query(&[("query_id", qid.as_str())]);
         }
-        if let Some(cap) = self.result_row_cap {
-            // Server-side row cap: the server stops producing rows at (about —
-            // block granularity) `cap` instead of streaming the whole result.
-            req = req.query(&[
-                ("max_result_rows", cap.to_string().as_str()),
-                ("result_overflow_mode", "break"),
-            ]);
-        }
-        // `max_execution_time` is a ClickHouse per-query setting (seconds,
-        // integer; 0 = unlimited — the guard in `run_tracked` ensures only
-        // positive tab timeouts reach here). ALWAYS sent: without a tab
-        // timeout the client still gives up at its default wall clock, and a
-        // query with no server-side bound kept burning the cluster after the
-        // UI had already reported the timeout (retries piled up more).
-        let server_secs = self.timeout_secs.unwrap_or(DEFAULT_MAX_EXECUTION_SECS);
-        req = req.query(&[("max_execution_time", server_secs.to_string().as_str())]);
         // Per-request client-side wall clock (replaces the old blanket 60s client
         // timeout, §2.4): the server bound plus a few seconds of grace so
         // ClickHouse's own `max_execution_time` fires first (cleaner server
         // error).
-        req = req.timeout(Duration::from_secs(server_secs.saturating_add(5)));
+        if let Some(secs) = server_secs {
+            req = req.timeout(Duration::from_secs(secs.saturating_add(5)));
+        }
         let resp = match req.body(body).send().await {
             Ok(resp) => resp,
             Err(e) => {
@@ -3039,10 +3047,11 @@ impl Driver for ClickhouseDriver {
         self.native.remove(cache_key);
         self.drop_idle_native(cache_key);
         self.completions.invalidate(cache_key);
-        self.readonly_refused
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(cache_key);
+        for map in [&self.readonly_refused, &self.settings_refused] {
+            map.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(cache_key);
+        }
         self.server_versions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -3068,6 +3077,10 @@ impl Driver for ClickhouseDriver {
             .readonly_refused
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let mut settings_memo = self
+            .settings_refused
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut versions = self
             .server_versions
             .lock()
@@ -3075,6 +3088,7 @@ impl Driver for ClickhouseDriver {
         for (key, _) in &http {
             self.map_arrays.remove(key);
             memo.remove(key);
+            settings_memo.remove(key);
             versions.remove(key);
         }
         for (key, _) in &native {
@@ -3938,6 +3952,9 @@ const FUNCTIONS: &[(&str, &str)] = &[
 ];
 
 // --- Unit tests (no network) ------------------------------------------------
+
+mod settings;
+use settings::{is_request_setting_refused, memo};
 
 #[cfg(test)]
 mod tests;

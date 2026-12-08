@@ -567,6 +567,7 @@ fn test_conn(addr: std::net::SocketAddr) -> Conn {
         timeout_secs: None,
         readonly: false,
         readonly_refused: Arc::new(AtomicBool::new(false)),
+        settings_refused: Arc::new(AtomicBool::new(false)),
         result_row_cap: None,
     }
 }
@@ -860,10 +861,10 @@ async fn forged_readonly_refusal_never_disables_the_barrier() {
 #[test]
 fn readonly_memo_is_shared_per_cache_key() {
     let d = ClickhouseDriver::default();
-    let a = d.readonly_memo("k1");
+    let a = memo(&d.readonly_refused, "k1");
     a.store(true, Ordering::Relaxed);
-    assert!(d.readonly_memo("k1").load(Ordering::Relaxed));
-    assert!(!d.readonly_memo("k2").load(Ordering::Relaxed));
+    assert!(memo(&d.readonly_refused, "k1").load(Ordering::Relaxed));
+    assert!(!memo(&d.readonly_refused, "k2").load(Ordering::Relaxed));
 }
 
 #[tokio::test]
@@ -1038,4 +1039,67 @@ async fn metadata_queries_skip_map_arrays_probe_and_schema_root_captures_version
         1,
         "user run() must negotiate map_arrays once"
     );
+}
+
+/// C-079 + C-098: a write without a tab timeout carries no
+/// `max_execution_time` (a killed INSERT … SELECT keeps its written blocks);
+/// a read keeps the 55 s default and asks the server to cancel it when Otto
+/// hangs up; a tab timeout still bounds a write.
+#[tokio::test]
+async fn writes_get_no_default_server_timeout_and_reads_cancel_on_hang_up() {
+    let (addr, seen) = fake_ch(|_, _, sock| async move { reply(sock, "200 OK", "").await }).await;
+    let mut conn = test_conn(addr);
+    conn.post("INSERT INTO t SELECT * FROM s".into())
+        .await
+        .unwrap();
+    conn.post("SELECT 1".into()).await.unwrap();
+    conn.timeout_secs = Some(7);
+    conn.post("OPTIMIZE TABLE t FINAL".into()).await.unwrap();
+    let seen = seen.lock().unwrap();
+    let (write, read, bounded) = (&seen[0].0, &seen[1].0, &seen[2].0);
+    assert!(!write.contains("max_execution_time"), "{write}");
+    assert!(
+        !write.contains("cancel_http_readonly_queries_on_client_close"),
+        "{write}"
+    );
+    assert!(read.contains("max_execution_time=55"), "{read}");
+    assert!(
+        read.contains("cancel_http_readonly_queries_on_client_close=1"),
+        "{read}"
+    );
+    assert!(bounded.contains("max_execution_time=7"), "{bounded}");
+}
+
+/// C-030: a `readonly=1` profile refuses every changed setting; the
+/// statement is sent again with none (keeping `database` and `query_id`),
+/// and later requests skip the doomed first attempt.
+#[tokio::test]
+async fn refused_request_settings_are_dropped_and_remembered() {
+    let (addr, seen) = fake_ch(|target, _b, sock| async move {
+        if target.contains("output_format_json_quote_64bit_integers") {
+            reply(
+                sock,
+                "500 Internal Server Error",
+                "Code: 164. DB::Exception: Cannot modify 'output_format_json_quote_64bit_integers' setting in readonly mode. (READONLY)",
+            )
+            .await
+        } else {
+            reply(sock, "200 OK", "1\n").await
+        }
+    })
+    .await;
+    let mut conn = test_conn(addr);
+    conn.database = Some("shop".into());
+    assert_eq!(conn.post("SELECT 1".into()).await.unwrap(), "1\n");
+    assert!(conn.settings_refused.load(Ordering::Relaxed));
+    assert_eq!(conn.post("SELECT 2".into()).await.unwrap(), "1\n");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    for (target, _) in &seen[1..] {
+        assert!(!target.contains("max_execution_time"), "{target}");
+        assert!(
+            target.contains("database=shop") && target.contains("query_id=otto-q1"),
+            "{target}"
+        );
+    }
 }
