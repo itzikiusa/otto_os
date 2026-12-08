@@ -201,6 +201,13 @@ function cellCommands(
   if (!redisLineSafe(after)) {
     return { stmts: [note(rowIdx, 'the value contains a line break, which a one-line Redis command cannot carry')], diff: line('value') };
   }
+  // A rename writes the new name BEFORE removing the old one (a failure in
+  // between leaves a duplicate, never a lost entry), so it must not land on a
+  // name another loaded row holds — that write would replace its value.
+  // `step` 2 = the flat layout, where only even rows are names.
+  const renameOnto = (step: number): boolean =>
+    pending.some((r, i) => i !== rowIdx && i % step === 0 && text(r?.[0]) === after);
+  const taken = () => ({ stmts: [note(rowIdx, `"${after}" already exists; renaming onto it would overwrite it`)], diff: line(before, 'rename') });
   const add = (s: string): string => {
     verbs.add(s.split(' ')[0]);
     return s;
@@ -213,10 +220,11 @@ function cellCommands(
     case 'kv': {
       const field = text(pending[rowIdx]?.[0]);
       if (colIdx === 0) {
-        // Renaming a field: no HRENAME in Redis — drop the old, set the new.
+        // Renaming a field: no HRENAME in Redis — set the new, then drop the old.
+        if (renameOnto(1)) return taken();
         const value = text(pending[rowIdx]?.[1]);
         return {
-          stmts: [add(`HDEL ${key} ${redisQuote(before)}`), add(`HSET ${key} ${redisQuote(after)} ${redisString(value)}`)],
+          stmts: [add(`HSET ${key} ${redisQuote(after)} ${redisString(value)}`), add(`HDEL ${key} ${redisQuote(before)}`)],
           diff: line(before, 'rename'),
         };
       }
@@ -241,11 +249,12 @@ function cellCommands(
       if (pending[rowIdx + 1] === undefined) {
         return { stmts: [note(rowIdx, 'its value was not loaded (the result is capped)')], diff: line(before, 'rename') };
       }
+      if (renameOnto(2)) return taken();
       const value = text(pending[rowIdx + 1][0]);
       return {
         stmts: hash
-          ? [add(`HDEL ${key} ${redisQuote(before)}`), add(`HSET ${key} ${redisQuote(after)} ${redisString(value)}`)]
-          : [add(`ZREM ${key} ${redisQuote(before)}`), add(`ZADD ${key} ${value || 0} ${redisQuote(after)}`)],
+          ? [add(`HSET ${key} ${redisQuote(after)} ${redisString(value)}`), add(`HDEL ${key} ${redisQuote(before)}`)]
+          : [add(`ZADD ${key} ${value || 0} ${redisQuote(after)}`), add(`ZREM ${key} ${redisQuote(before)}`)],
         diff: line(before, 'rename'),
       };
     }

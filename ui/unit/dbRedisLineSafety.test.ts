@@ -136,8 +136,27 @@ test('rename plus value edit of one hash field writes the new value under the ne
     [edit(0, 0, 'new'), edit(1, 0, 'v2')],
     ctx('HGETALL h', [['old'], ['v1']]),
   );
-  assert.equal(pairs.sql, 'HDEL h old\nHSET h new "v2"\nHSET h new "v2"');
+  assert.equal(pairs.sql, 'HSET h new "v2"\nHDEL h old\nHSET h new "v2"');
   const kvPatch = { cells: new Map([[0, 'new'], [1, 'v2']]), set: new Map(), unset: new Set(), rename: new Map() };
   const kv = adapter.buildUpdate([{ rowIdx: 0, patch: kvPatch }], ctx('HGETALL h', [['old', 'v1']], ['key', 'value']));
-  assert.equal(kv.sql, 'HDEL h old\nHSET h new "v2"\nHSET h new "v2"');
+  assert.equal(kv.sql, 'HSET h new "v2"\nHDEL h old\nHSET h new "v2"');
+});
+
+// C-257 / C-264: the new name is written before the old one is removed, and a
+// rename onto a loaded name is refused instead of overwriting that entry.
+test('a rename writes the new name first and never lands on an existing one', () => {
+  const rename = (rowIdx: number, v: string) => ({
+    rowIdx,
+    patch: { cells: new Map([[0, v]]), set: new Map(), unset: new Set(), rename: new Map() },
+  });
+  assert.equal(adapter.buildUpdate([rename(0, 'c')], ctx('HGETALL h', [['a'], ['1'], ['b'], ['2']])).sql, 'HSET h c "1"\nHDEL h a');
+  assert.equal(adapter.buildUpdate([rename(0, 'c')], ctx('ZRANGE z 0 -1 WITHSCORES', [['a'], ['1']])).sql, 'ZADD z 1 c\nZREM z a');
+  const onto = adapter.buildUpdate([rename(0, 'b')], ctx('HGETALL h', [['a'], ['1'], ['b'], ['2']]));
+  assert.deepEqual(commands(onto.sql), []);
+  assert.match(onto.sql, /"b" already exists/);
+  assert.deepEqual(commands(adapter.buildUpdate([rename(0, 'b')], ctx('HGETALL h', [['a', '1'], ['b', '2']], ['key', 'value'])).sql), []);
+  // A value row ('2') is not a name: renaming onto that text is fine.
+  assert.deepEqual(commands(adapter.buildUpdate([rename(0, '2')], ctx('HGETALL h', [['a'], ['1'], ['b'], ['2']])).sql), ['HSET', 'HDEL']);
+  // Swapping two names in one batch: each target is free once the other moved.
+  assert.deepEqual(commands(adapter.buildUpdate([rename(0, 'b'), rename(2, 'c')], ctx('HGETALL h', [['a'], ['1'], ['b'], ['2']])).sql), ['HSET', 'HDEL', 'HSET', 'HDEL']);
 });
