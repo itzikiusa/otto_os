@@ -26,6 +26,21 @@ test('adds, replaces or places ORDER BY before LIMIT', () => {
   );
 });
 
+test('keeps OFFSET, FETCH FIRST and FOR UPDATE after the new ORDER BY (C-186)', () => {
+  assert.equal(
+    withServerOrder('SELECT * FROM t ORDER BY a OFFSET 40 ROWS FETCH FIRST 20 ROWS ONLY', 'b', 'asc', 'postgres'),
+    'SELECT * FROM t\nORDER BY "b" ASC\nOFFSET 40 ROWS FETCH FIRST 20 ROWS ONLY',
+  );
+  assert.equal(withServerOrder('SELECT * FROM t OFFSET 10', 'a', 'desc', 'postgres'), 'SELECT * FROM t\nORDER BY "a" DESC\nOFFSET 10');
+  assert.equal(withServerOrder('SELECT * FROM t FOR UPDATE', 'a', 'asc', 'mysql'), 'SELECT * FROM t\nORDER BY `a` ASC\nFOR UPDATE');
+  assert.equal(withServerOrder('SELECT * FROM t LIMIT 5 FOR UPDATE', 'a', 'asc', 'mysql'), 'SELECT * FROM t\nORDER BY `a` ASC\nLIMIT 5 FOR UPDATE');
+  // Inside strings or a subquery they are not the outer clause.
+  assert.equal(
+    withServerOrder("SELECT * FROM t WHERE n = ' for x' AND id IN (SELECT id FROM u OFFSET 1)", 'id', 'asc', 'mysql'),
+    "SELECT * FROM t WHERE n = ' for x' AND id IN (SELECT id FROM u OFFSET 1)\nORDER BY `id` ASC",
+  );
+});
+
 test('refuses what it cannot rewrite safely', () => {
   for (const sql of [
     'SELECT a FROM t UNION SELECT a FROM u',
