@@ -6875,6 +6875,49 @@ async fn a_skip_during_the_tasks_own_fix_turn_holds() {
 }
 
 #[tokio::test]
+async fn a_retry_after_an_unowned_write_verifies_the_new_attempt() {
+    let checklist = json!([{"title":"Tests pass","kind":"command","command":"cargo test"}]);
+    let inner = checklist_executor(plan(checklist, true, json!({})), failing_first(1));
+    let strayed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let script = inner.clone();
+    let executor = OutputExecutor::new(move |turn, n| {
+        // The first own-check fix also edits a file the task does not own.
+        if turn.prompt.contains(IS_OWN_FIX) && !strayed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            std::fs::write(turn.cwd.join("c.txt"), "stray\n").unwrap();
+        }
+        (script.script)(turn, n)
+    });
+    let (svc, id, _fs) = start_checklist_run(executor.clone(), json!({})).await;
+    let failed = until(&svc, &id, RunStatus::Failed).await;
+    assert!(failed.run.error_message.unwrap_or_default().contains("unowned path"));
+    let verifies = || {
+        let calls = executor.calls.lock().unwrap();
+        calls.iter().filter(|t| t.prompt.contains(IS_VERIFY)).count()
+    };
+    let before = verifies();
+    svc.control(
+        &id,
+        ControlFlowReq {
+            action: ControlAction::Resume,
+            step_key: None,
+            reason: None,
+            adopt_reply: false,
+        },
+    )
+    .await
+    .unwrap();
+    let done = until(&svc, &id, RunStatus::Completed).await;
+    assert_eq!(done.tasks[0].status, TaskStatus::Done);
+    // The new attempt was verified on its own copy (a third round-0 entry),
+    // not passed on the discarded attempt's records.
+    assert_eq!(
+        rounds(&done.checks[0]),
+        [(0, false), (0, true), (0, true), (1, true)]
+    );
+    assert!(verifies() > before);
+}
+
+#[tokio::test]
 async fn each_task_verification_keeps_its_own_evidence_files() {
     let checklist = json!([{"title":"Settings shows the toggle","kind":"ui"}]);
     // The same file name each time: failed, then passed on the task's copy,

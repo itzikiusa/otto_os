@@ -988,6 +988,11 @@ impl Stage<'_> {
                         // itself violated ownership; preserve finished work for user-side
                         // checkout conflicts so Continue can retry integration after cleanup.
                         if err.public_message().contains("unowned path") {
+                            // The next attempt's own checks run afresh.
+                            let generation = self.prior(&format!("{key}-generation")).await?;
+                            let generation = generation.and_then(|v| v.as_u64()).unwrap_or(0);
+                            self.mark(&format!("{key}-generation"), json!(generation + 1))
+                                .await?;
                             self.mark(&key, serde_json::Value::Null).await?;
                             self.mark(&format!("{key}-checkout-ready"), serde_json::Value::Null)
                                 .await?;

@@ -440,8 +440,15 @@ impl Stage<'_> {
             .map_or("", |(rel, _)| rel);
         let worker = checkout.map(|path| at(path, rel));
         let cwd = checkout.map(|path| self.task_cwd(path, rel));
+        // An attempt discarded for writing outside its files leaves its
+        // checks' records behind: a later attempt keeps its own.
+        let generation = self.prior(&format!("{key}-generation")).await?;
+        let stem = match generation.and_then(|v| v.as_u64()) {
+            Some(generation) => format!("{key}-{generation}"),
+            None => key.to_string(),
+        };
         for n in 0..=MAX_TASK_FIXES {
-            let tag = format!("{key}-checks-{n}");
+            let tag = format!("{stem}-checks-{n}");
             // The rows sent, kept so a restart sends the same ones.
             let sent: Vec<ThreadFlowCheck> = match self.prior(&format!("{tag}-sent")).await? {
                 Some(value) => serde_json::from_value(value)?,
