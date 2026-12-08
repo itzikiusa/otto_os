@@ -99,9 +99,9 @@ connection library unusable for every non-root account.)
 | 29 | POST /api/v1/connections/{id}/open | ws editor | `{"title"?, "workspace_id"?, "cwd"?}` optional — `workspace_id` is required for a global connection (400 otherwise); `cwd` (SSH only) is `cd`-ed into before the profile's first command | Session. An **agent session's credential** cannot open a terminal on a Read-only or `prod` database/custom connection (403 — the native client would skip the DB Explorer's guards); SSH connections are unaffected |
 | 30 | POST /api/v1/connections/{id}/test | ws editor | — | TestConnectionResp (`warn_key_perms?: string` — set when the connection's SSH private key file is group/other-readable; carries the `chmod 600 <path>` fix, independent of `ok`; `hint?: string` — on a recognised failure (auth rejected, host key changed, DNS, refused, timed out; for DB kinds also access denied, unknown database, TLS required / not supported / untrusted certificate) what to change; `detail?: string` — CLI-probe path only (SSH, Custom, DB kinds without the driver tester): the failed client's full stderr, last 8 KB, with PEM blocks, the profile's own secret and URI/`--password` credentials redacted — absent on success and on the driver path, whose `message` is already the driver's whole error. The UI calls this endpoint when an interactive SSH terminal exits non-zero to explain why. `warn_argv` is also true for MongoDB when the terminal's `conn_string` carries a password (mongosh takes it as a positional argument). `message` is the stderr line that explains the failure, not ssh's known_hosts / post-quantum notices. A profile without a host / conn string / template reports `ok:false` "nothing to test" instead of probing its local-shell fallback) |
 | 30d | POST /api/v1/connections/unsaved/test | ws editor (on `workspace_id`) + active root | TestUnsavedConnectionReq `{workspace_id, kind:"ssh", params}` | TestConnectionResp + `detail?` (as #30) — SSH test-before-save (form "Test"): `ssh -o BatchMode=yes … exit` against the form's values; nothing persisted, no Keychain read. Params are validated like a save (option-like host/user/jump → 400). Non-SSH kinds → 400 (DB kinds use `/connections/unsaved/db/test`) |
-| 30a | GET /api/v1/workspaces/{id}/connections/import/sources | ws editor | — | `SourceStatus[]` — detects MySQL Workbench / DBeaver / DataGrip / NoSQLBooster at their default macOS config paths (the daemon runs locally and reads the files itself; the user picks a tool, never a file) |
-| 30b | POST /api/v1/workspaces/{id}/connections/import/scan | ws editor | `{source: ImportSource}` | ImportScanResult — locates + reads + parses the chosen tool's default config into `ParsedConnection[]` (ready-to-create Otto params; unsupported engines listed with `supported:false`) |
-| 30c | POST /api/v1/workspaces/{id}/connections/import/create | ws editor | ImportCreateReq | ImportCreateResult `{created: Connection[], updated: Connection[], skipped: string[], failed: {name,error}[]}` — best-effort batch create through the normal create path with `secret:null` (tools keep passwords encrypted/in an OS keychain — unrecoverable; the user adds them later via edit) |
+| 30a | GET /api/v1/workspaces/{id}/connections/import/sources | ws editor | — | `SourceStatus[]` — detects MySQL Workbench / DBeaver / DataGrip / NoSQLBooster at their default macOS config paths (the daemon runs locally and reads the files itself) |
+| 30b | POST /api/v1/workspaces/{id}/connections/import/scan | ws editor | `{source?: ImportSource, content?: string}` | ImportScanResult — with `source`: locates + reads + parses that tool's default config; with `content` (a picked file, ≤ 8 MiB, format detected): parses it. Either way into `ParsedConnection[]` (ready-to-create Otto params; unsupported engines listed with `supported:false`) |
+| 30c | POST /api/v1/workspaces/{id}/connections/import/create | ws editor | ImportCreateReq | ImportCreateResult `{created: Connection[], updated: Connection[], skipped: string[], failed: {name,error}[]}` — best-effort batch create through the normal create path; a created row's secret comes only from its `saved_password` (otherwise `null`; the user adds it later via edit) |
 | 31 | GET /api/v1/git/accounts | member | — | `GitAccount[]` (own accounts only; token never present) |
 | 32 | POST /api/v1/git/accounts | member | CreateGitAccountReq | GitAccount — `api_base_url` (here, on PATCH when changed, and on `/git/accounts/test`) must be an `https` URL with no credentials, query or fragment, whose host is not loopback / link-local (cloud metadata) / unspecified, literally or by DNS — `400` otherwise. Private ranges are allowed (self-hosted forges); plain `http` only when the daemon runs with `OTTO_GIT_ALLOW_HTTP_API=1` |
 | 33 | DELETE /api/v1/git/accounts/{id} | member (owner) | — | 204 |
@@ -1257,21 +1257,34 @@ prompt respawns the CLI and resumes its own session id.
 ## Import connections from other DB tools (`/connections/import/*`)
 
 The daemon runs locally, so it reads each supported tool's config file from its
-default macOS location — the user picks a *tool*, never a file. Editor-gated
+default macOS location, or parses a file the user picked (scan `content`; the
+format is detected: Otto JSON/CSV export, Navicat `.ncx`, RedisInsight JSON, or a
+copied Workbench / DBeaver / DataGrip / NoSQLBooster config). Editor-gated
 (the path workspace authorizes; created connections are global, like the normal
-create path). Created connections always use `secret: null` because every tool
-keeps passwords encrypted or in an OS keychain — unrecoverable here. For
+create path). Most tools keep passwords encrypted or in an OS keychain, so their
+rows create with `secret: null`. Navicat (`Password` is AES-128-CBC with a
+fixed public key — anyone with the file can read it; Navicat 11's Blowfish is not
+read and the row is flagged instead), Otto and RedisInsight files carry
+recoverable passwords: the row's `saved_password` holds the password as
+Navicat-AES hex — never plaintext — and create decrypts it into the secret store
+(create only; an update keeps the stored secret). For
 MongoDB, when a username is known the generated `conn_string` carries Otto's
 `{secret}` placeholder so the password substitutes in once the user supplies it
 via the connection editor.
 
 Endpoints: see rows 30a–30c in the main table.
 
-- `ImportSource` (string enum): `"mysql_workbench" | "dbeaver" | "datagrip" | "nosqlbooster"`.
+- `ImportSource` (string enum): `"mysql_workbench" | "dbeaver" | "datagrip" | "nosqlbooster"`, plus the
+  file-only `"navicat" | "otto" | "redisinsight"` (a scan result's `source` names the detected format;
+  `sources` lists only the four tools).
 - `SourceStatus` = `{source: ImportSource, label, present: bool, path?: string, count?: number}` —
   `present`/`count` reflect a stat + cheap parse of the default config path.
 - `ParsedConnection` = `{source, name, kind?: ConnectionKind, params, supported: bool,
-  needs_password: bool, note?: string}`. For a supported engine, `params` is the ready-to-create
+  needs_password: bool, note?: string, saved_password?: string, folder?: string, environment?: Environment,
+  read_only?: bool}`. `folder` is the source's folder path (`"Prod/EU"`, DBeaver and DataGrip);
+  `environment`/`read_only` come from an Otto export. `note` also flags caveats on supported rows
+  (TLS on but certificate not verified, an SSH tunnel not imported or signing in with a password, a
+  saved password that could not be read). Redis `db` is a string. For a supported engine, `params` is the ready-to-create
   Otto shape (mysql/clickhouse `{host,port,user,db}`, redis `{host,port,db?}`, mongodb
   `{conn_string}`; plus nested `ssh{host,port,user,identity_file}` when the source had an SSH
   tunnel, and `tls{mode,verify,ca_cert?}` when SSL was enabled (`ca_cert` / `client_cert` /
@@ -1288,7 +1301,7 @@ Endpoints: see rows 30a–30c in the main table.
   supported by Otto") — still listed so the user sees why it wasn't importable.
 - `ImportScanResult` = `{source, path?: string, connections: ParsedConnection[], warnings: string[]}`.
 - `ImportCreateReq` = `{connections: ImportCreateItem[], section_id?: id}` where
-  `ImportCreateItem` = `{name, kind: ConnectionKind, params, environment?, read_only?, action?: "create"|"update"|"skip", target_id?: id}`. Action defaults to create; update requires an explicit same-kind target. Root and configure authority are checked. Updates preserve the existing secret, advanced parameters absent from import, command, folder and omitted environment/read-only fields. Skip has no side effect.
+  `ImportCreateItem` = `{name, kind: ConnectionKind, params, environment?, read_only?, action?: "create"|"update"|"skip", target_id?: id, saved_password?: string, section_id?: id}`. Action defaults to create; update requires an explicit same-kind target. Root and configure authority are checked. Updates preserve the existing name, secret, advanced parameters absent from import, command, folder (unless a section is given) and omitted environment/read-only fields. An item's `section_id` overrides the request's. A `saved_password` that does not decrypt fails that row. Skip has no side effect.
 - `ImportCreateResult` = `{created: Connection[], updated: Connection[], skipped: string[], failed: {name, error}[]}` — best-effort; one
   failure never aborts the batch.
 

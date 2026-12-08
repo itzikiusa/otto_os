@@ -166,7 +166,10 @@ pub fn api_router(ctx: Arc<dyn ConnectionsCtx>) -> Router {
         )
         .route(
             "/workspaces/{id}/connections/import/scan",
-            post(import_scan),
+            // A picked file travels in the body (JSON-escaped, so above the cap).
+            post(import_scan).layer(axum::extract::DefaultBodyLimit::max(
+                2 * conn_import::MAX_IMPORT_FILE_BYTES,
+            )),
         )
         .route(
             "/workspaces/{id}/connections/import/create",
@@ -311,15 +314,18 @@ async fn create_connection(
 // --- Import connections from other DB tools ---------------------------------
 //
 // The daemon runs locally, so it reads each tool's config from its default
-// macOS location — the user picks a *tool*, never a file. Editor-gated like the
+// macOS location, or parses a file the user picked. Editor-gated like the
 // create endpoint (the path workspace authorizes; created connections are
-// global). Imported connections always create with `secret: None` (every tool
-// keeps passwords encrypted / in an OS keychain — unrecoverable here).
+// global). A row's secret is only set from a recoverable `saved_password`.
 
-/// Body of `POST …/connections/import/scan`.
+/// Body of `POST …/connections/import/scan`: a tool to read from its default
+/// location, or the content of a picked file (format detected).
 #[derive(Debug, Deserialize)]
 struct ImportScanBody {
-    source: ImportSource,
+    #[serde(default)]
+    source: Option<ImportSource>,
+    #[serde(default)]
+    content: Option<String>,
 }
 
 /// GET /workspaces/{id}/connections/import/sources — editor.
@@ -365,16 +371,35 @@ async fn import_scan(
     ctx.roles()
         .check(&user, &ws_id, WorkspaceRole::Editor)
         .await?;
-    let source = body.source;
-    let result = tokio::task::spawn_blocking(move || conn_import::scan_source(source))
-        .await
-        .map_err(|e| ApiErr(Error::Internal(format!("import scan task failed: {e}"))))?;
+    if body
+        .content
+        .as_ref()
+        .is_some_and(|c| c.len() > conn_import::MAX_IMPORT_FILE_BYTES)
+    {
+        return Err(ApiErr(Error::Invalid(
+            "the file is larger than 8 MiB".into(),
+        )));
+    }
+    let result = match (body.content, body.source) {
+        (Some(content), _) => {
+            tokio::task::spawn_blocking(move || conn_import::parse_import_file(&content)).await
+        }
+        (None, Some(source)) => {
+            tokio::task::spawn_blocking(move || conn_import::scan_source(source)).await
+        }
+        (None, None) => {
+            return Err(ApiErr(Error::Invalid(
+                "send a source or a file's content".into(),
+            )))
+        }
+    }
+    .map_err(|e| ApiErr(Error::Internal(format!("import scan task failed: {e}"))))?;
     Ok(Json(result))
 }
 
 /// POST /workspaces/{id}/connections/import/create — editor.
-/// Best-effort batch create: each item goes through the normal create path with
-/// `secret: None`; one failure never aborts the batch.
+/// Best-effort batch create: each item goes through the normal create path (a
+/// recoverable saved password becomes its secret); one failure never aborts the batch.
 async fn import_create(
     State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
@@ -406,47 +431,33 @@ async fn import_create(
             });
             continue;
         }
-        let mut create_req = UpsertConnectionReq {
-            name: item.name,
-            kind: item.kind,
-            params: item.params,
-            // Tools keep passwords encrypted / in OS keychains — unrecoverable.
-            secret: None,
-            first_command: None,
-            section_id: req.section_id.clone(),
-            environment: item.environment,
-            read_only: item.read_only,
-        };
         // Connections are a global library — created workspace-independent
         // (mirrors `create_connection`; the path workspace only authorizes).
+        let is_update = item.action == "update";
         let result = async {
-            if item.action == "update" {
+            if is_update {
                 let id = item
                     .target_id
+                    .clone()
                     .ok_or_else(|| Error::Invalid("update requires target_id".into()))?;
                 let existing = ctx.connections().get(&id).await?;
                 ctx.connections()
                     .authorize(&id, &user.id, "configure")
                     .await?;
-                if existing.kind != create_req.kind {
-                    return Err(Error::Invalid("import target kind does not match".into()));
-                }
-                let mut params = existing.params.as_object().cloned().unwrap_or_default();
-                params.extend(create_req.params.as_object().cloned().unwrap_or_default());
-                create_req.params = serde_json::Value::Object(params);
-                create_req.first_command = existing.first_command;
-                create_req.section_id = req.section_id.clone().or(existing.section_id);
-                ctx.connections().update(&id, &user.id, create_req).await
+                let upsert =
+                    conn_import::import_upsert(item, req.section_id.clone(), Some(&existing))?;
+                ctx.connections().update(&id, &user.id, upsert).await
             } else {
                 if item.target_id.is_some() {
                     return Err(Error::Invalid("create must not include target_id".into()));
                 }
-                ctx.connections().create(None, &user.id, create_req).await
+                let upsert = conn_import::import_upsert(item, req.section_id.clone(), None)?;
+                ctx.connections().create(None, &user.id, upsert).await
             }
         }
         .await;
         match result {
-            Ok(conn) if item.action == "update" => updated.push(conn),
+            Ok(conn) if is_update => updated.push(conn),
             Ok(conn) => created.push(conn),
             Err(e) => failed.push(ImportFailure {
                 name,

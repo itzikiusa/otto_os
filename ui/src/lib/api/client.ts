@@ -923,8 +923,8 @@ export const dbCloseConnection = (connId: string): Promise<DbCloseResp> =>
 
 export const importSources = (wsId: string): Promise<SourceStatus[]> =>
   api.get<SourceStatus[]>(`/workspaces/${wsId}/connections/import/sources`);
-export const importScan = (wsId: string, source: ImportSource): Promise<ImportScanResult> =>
-  api.post<ImportScanResult>(`/workspaces/${wsId}/connections/import/scan`, { source });
+export const importScan = (wsId: string, source: ImportSource | { content: string }): Promise<ImportScanResult> =>
+  api.post<ImportScanResult>(`/workspaces/${wsId}/connections/import/scan`, typeof source === 'string' ? { source } : source);
 export const importCreate = (wsId: string, body: ImportCreateReq): Promise<ImportCreateResult> =>
   api.post<ImportCreateResult>(`/workspaces/${wsId}/connections/import/create`, body);
 

@@ -1,32 +1,38 @@
-//! Import connection profiles from other DB tools' on-disk config files.
+//! Import connection profiles from other DB tools' config files.
 //!
 //! The daemon runs locally, so it reads each tool's config from its default
-//! macOS location — the user picks a *tool*, never a file. Parsers are PURE
-//! functions over file *content* (tested with synthetic fixtures, never the
-//! user's real files); the locator handles default-path discovery.
+//! macOS location, or parses a file the user picked (`parse_import_file`:
+//! Otto JSON/CSV, Navicat .ncx, RedisInsight JSON, or a copied tool config).
+//! Parsers are PURE functions over file *content* (tested with synthetic
+//! fixtures, never the user's real files); the locator handles default paths.
 //!
-//! Supported tools: MySQL Workbench, DBeaver, DataGrip, NoSQLBooster.
-//!
-//! Imported connections are created through the normal create path with
-//! `secret: None` — every tool keeps its passwords encrypted or in an OS
-//! keychain, so they're unrecoverable here. The user adds passwords later via
-//! the connection editor; for MongoDB we leave an Otto `{secret}` placeholder
-//! so the password substitutes in once supplied.
+//! Tools keep passwords encrypted or in an OS keychain, so most rows import
+//! without one; for MongoDB we leave an Otto `{secret}` placeholder so the
+//! password substitutes in once supplied. Navicat (AES with a public key),
+//! Otto and RedisInsight files carry recoverable passwords: those travel as
+//! `saved_password` (Navicat-AES hex, never plaintext) and the daemon decrypts
+//! them into the secret store at create time.
 
 use std::path::{Path, PathBuf};
 
-use otto_core::domain::ConnectionKind;
+use cbc::cipher::{block_padding::Pkcs7, BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
+use otto_core::domain::{Connection, ConnectionKind, Environment};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 /// A DB tool Otto can import connections from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ImportSource {
+    #[default]
     MysqlWorkbench,
     Dbeaver,
     Datagrip,
     Nosqlbooster,
+    /// File-only sources (no default location): picked by the user.
+    Navicat,
+    Otto,
+    Redisinsight,
 }
 
 impl ImportSource {
@@ -44,6 +50,9 @@ impl ImportSource {
             ImportSource::Dbeaver => "DBeaver",
             ImportSource::Datagrip => "DataGrip",
             ImportSource::Nosqlbooster => "NoSQLBooster",
+            ImportSource::Navicat => "Navicat",
+            ImportSource::Otto => "Otto",
+            ImportSource::Redisinsight => "RedisInsight",
         }
     }
 }
@@ -63,7 +72,7 @@ pub struct SourceStatus {
 
 /// A single connection parsed from a tool's config, ready (when `supported`)
 /// to feed back into Otto's create path.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ParsedConnection {
     pub source: ImportSource,
     pub name: String,
@@ -80,6 +89,18 @@ pub struct ParsedConnection {
     pub needs_password: bool,
     /// Human note explaining a skip or a caveat.
     pub note: Option<String>,
+    /// The source's saved password as Navicat-AES hex (never plaintext); sent
+    /// back on create, where the daemon decrypts it into the secret store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_password: Option<String>,
+    /// The source tool's folder path ("Prod/EU"), when it keeps folders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// Environment and read-only flag carried by an Otto export.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<Environment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
 }
 
 /// Result of scanning a single tool.
@@ -116,6 +137,91 @@ pub struct ImportCreateItem {
     pub environment: Option<otto_core::domain::Environment>,
     #[serde(default)]
     pub read_only: Option<bool>,
+    /// `ParsedConnection::saved_password`, echoed back; stored on create only.
+    #[serde(default)]
+    pub saved_password: Option<String>,
+    /// Section for this row, overriding the request's `section_id`.
+    #[serde(default)]
+    pub section_id: Option<otto_core::Id>,
+}
+
+/// The upsert one import item becomes. An update keeps the target's name,
+/// secret, command and (unless a section is chosen) folder; only a create
+/// stores a saved password.
+pub fn import_upsert(
+    item: ImportCreateItem,
+    section_id: Option<otto_core::Id>,
+    existing: Option<&Connection>,
+) -> otto_core::Result<otto_core::api::UpsertConnectionReq> {
+    use otto_core::Error;
+    let section_id = item.section_id.or(section_id);
+    let mut req = otto_core::api::UpsertConnectionReq {
+        name: item.name,
+        kind: item.kind,
+        params: item.params,
+        secret: None,
+        first_command: None,
+        section_id: section_id.clone(),
+        environment: item.environment,
+        read_only: item.read_only,
+    };
+    match existing {
+        Some(existing) => {
+            if existing.kind != req.kind {
+                return Err(Error::Invalid("import target kind does not match".into()));
+            }
+            let mut params = existing.params.as_object().cloned().unwrap_or_default();
+            params.extend(req.params.as_object().cloned().unwrap_or_default());
+            req.params = Value::Object(params);
+            req.name = existing.name.clone();
+            req.first_command = existing.first_command.clone();
+            req.section_id = section_id.or_else(|| existing.section_id.clone());
+        }
+        None => {
+            if let Some(token) = item.saved_password.as_deref() {
+                req.secret = Some(navicat_decrypt(token).ok_or_else(|| {
+                    Error::Invalid(
+                        "the saved password could not be read; set it after import".into(),
+                    )
+                })?);
+            }
+        }
+    }
+    Ok(req)
+}
+
+// ---------------------------------------------------------------------------
+// Navicat password cipher (12+): AES-128-CBC/PKCS7, fixed public key and IV,
+// upper-case hex. Obfuscation only — anyone with the file can decrypt it.
+// ---------------------------------------------------------------------------
+
+const NCX_KEY: &[u8; 16] = b"libcckeylibcckey";
+const NCX_IV: &[u8; 16] = b"libcciv libcciv ";
+
+/// Decrypt a Navicat 12+ password. `None` for anything else (Navicat 11's
+/// Blowfish, a corrupt value, or text with control characters).
+pub fn navicat_decrypt(hex_text: &str) -> Option<String> {
+    let mut buf = hex::decode(hex_text.trim()).ok()?;
+    if buf.is_empty() || buf.len() % 16 != 0 {
+        return None;
+    }
+    let plain = cbc::Decryptor::<aes::Aes128>::new(NCX_KEY.into(), NCX_IV.into())
+        .decrypt_padded::<Pkcs7>(&mut buf)
+        .ok()?;
+    let s = std::str::from_utf8(plain).ok()?;
+    (!s.is_empty() && !s.chars().any(char::is_control)).then(|| s.to_string())
+}
+
+/// Encrypt like Navicat 12+, so a recoverable password from any file travels
+/// to the browser and back in the same non-plaintext form.
+pub fn navicat_encrypt(plain: &str) -> String {
+    let n = plain.len();
+    let mut buf = vec![0u8; n + 16 - n % 16];
+    buf[..n].copy_from_slice(plain.as_bytes());
+    let ct = cbc::Encryptor::<aes::Aes128>::new(NCX_KEY.into(), NCX_IV.into())
+        .encrypt_padded::<Pkcs7>(&mut buf, n)
+        .expect("buffer holds the padded text");
+    hex::encode_upper(ct)
 }
 
 /// One connection that failed to create.
@@ -399,15 +505,28 @@ pub fn parse_mysql_workbench(content: &str) -> (Vec<ParsedConnection>, Vec<Strin
             };
             params.insert("tls".into(), tls_block(mode, verify, ssl_ca.as_deref()));
         }
+        // "Standard TCP/IP over SSH": sshHost is `host[:port]`.
+        if let Some(ssh_host) = pv.and_then(|n| dict_value(n, "sshHost")) {
+            let (host, port) = split_host_port(&ssh_host);
+            let tunnel = SshTunnel {
+                host: host.to_string(),
+                port,
+                user: pv.and_then(|n| dict_value(n, "sshUserName")),
+                identity_file: pv.and_then(|n| dict_value(n, "sshKeyFile")),
+            };
+            params.insert("ssh".into(), ssh_block(&tunnel));
+        }
+        let params = Value::Object(params);
 
         out.push(ParsedConnection {
             source: ImportSource::MysqlWorkbench,
             name,
             kind: Some(ConnectionKind::Mysql),
-            params: Value::Object(params),
+            note: tls_note(&params),
+            params,
             supported: true,
             needs_password: !user.trim().is_empty(),
-            note: None,
+            ..Default::default()
         });
     }
     (out, warnings)
@@ -491,7 +610,9 @@ pub fn parse_dbeaver(content: &str) -> (Vec<ParsedConnection>, Vec<String>) {
         // SSH tunnel handler.
         let ssh = dbeaver_ssh_tunnel(&cfg);
         // SSL: any handler key containing "ssl" that is enabled, or a `*-ssl`.
-        let tls = dbeaver_ssl(&cfg);
+        // DBeaver only says SSL is on, not whether it verifies: import
+        // required-without-verify (self-signed staging servers connect) and say so.
+        let tls = dbeaver_ssl(&cfg).then(|| tls_block("required", false, None));
 
         // If host is empty, try to recover host/port/db from the JDBC URL.
         let (host, port, database_owned) = if host.is_empty() {
@@ -521,12 +642,19 @@ pub fn parse_dbeaver(content: &str) -> (Vec<ParsedConnection>, Vec<String>) {
             source: ImportSource::Dbeaver,
             name,
             kind: Some(kind),
+            note: tls_note(&params),
             params,
             supported: true,
             // username is in the encrypted store → always treat as needing a
             // password later.
             needs_password: true,
-            note: None,
+            // DBeaver writes a folder's full path ("Prod/EU").
+            folder: c
+                .get("folder")
+                .and_then(Value::as_str)
+                .filter(|f| !f.is_empty())
+                .map(str::to_string),
+            ..Default::default()
         });
     }
     (out, warnings)
@@ -592,8 +720,10 @@ fn dbeaver_ssl(cfg: &Value) -> bool {
 pub struct DatagripLocal {
     /// uuid → username
     pub users: std::collections::HashMap<String, String>,
-    /// uuid → ssl enabled
-    pub ssl: std::collections::HashMap<String, bool>,
+    /// uuid → `<ssl-config><mode>` (e.g. `VERIFY_FULL`; empty when unset), only for enabled SSL
+    pub ssl: std::collections::HashMap<String, String>,
+    /// uuids whose data source goes through an SSH tunnel
+    pub ssh: std::collections::HashSet<String>,
 }
 
 /// Parse a DataGrip `dataSources.local.xml` for `<user-name>` + `<ssl-config>`,
@@ -619,14 +749,25 @@ pub fn parse_datagrip_local(content: &str) -> DatagripLocal {
         }
         // <ssl-config><mode>…</mode></ssl-config> or an `enabled` attr.
         if let Some(ssl) = ds.descendants().find(|n| n.has_tag_name("ssl-config")) {
-            let enabled = ssl.attribute("enabled") != Some("false")
-                && ssl
-                    .descendants()
-                    .find(|n| n.has_tag_name("mode"))
-                    .and_then(|n| n.text())
-                    .map(|m| !m.eq_ignore_ascii_case("disabled"))
-                    .unwrap_or(true);
-            local.ssl.insert(uuid, enabled);
+            let mode = ssl
+                .descendants()
+                .find(|n| n.has_tag_name("mode"))
+                .and_then(|n| n.text())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_uppercase();
+            if ssl.attribute("enabled") != Some("false") && mode != "DISABLED" {
+                local.ssl.insert(uuid.clone(), mode);
+            }
+        }
+        let ssh_on = ds
+            .descendants()
+            .find(|n| n.has_tag_name("ssh-properties"))
+            .and_then(|n| n.descendants().find(|c| c.has_tag_name("enabled")))
+            .and_then(|n| n.text())
+            .is_some_and(|t| t.trim() == "true");
+        if ssh_on {
+            local.ssh.insert(uuid);
         }
     }
     local
@@ -695,7 +836,10 @@ pub fn parse_datagrip(
             }
         };
         let user = local.users.get(uuid).map(String::as_str);
-        let ssl = local.ssl.get(uuid).copied().unwrap_or(false);
+        let tls = local
+            .ssl
+            .get(uuid)
+            .map(|mode| tls_block("required", mode.starts_with("VERIFY"), None));
 
         let params = build_db_params(
             kind,
@@ -705,8 +849,13 @@ pub fn parse_datagrip(
             parts.db.as_deref(),
             &jdbc_url,
             None,
-            ssl,
+            tls,
         );
+        let note = if local.ssh.contains(uuid) {
+            Some("SSH tunnel not imported — add it in the form".to_string())
+        } else {
+            tls_note(&params)
+        };
 
         out.push(ParsedConnection {
             source: ImportSource::Datagrip,
@@ -715,7 +864,12 @@ pub fn parse_datagrip(
             params,
             supported: true,
             needs_password: user.is_some(),
-            note: None,
+            note,
+            folder: ds
+                .attribute("group")
+                .filter(|g| !g.is_empty())
+                .map(str::to_string),
+            ..Default::default()
         });
     }
     (out, warnings)
@@ -761,6 +915,7 @@ pub fn parse_nosqlbooster(content: &str) -> (Vec<ParsedConnection>, Vec<String>)
                         supported: true,
                         needs_password: raw.contains('@'),
                         note: None,
+                        ..Default::default()
                     });
                 } else {
                     warnings.push(format!("'{name}' has no URI — skipped"));
@@ -833,6 +988,352 @@ pub fn parse_nosqlbooster(content: &str) -> (Vec<ParsedConnection>, Vec<String>)
             supported: true,
             needs_password: username.map(|u| !u.is_empty()).unwrap_or(false),
             note: None,
+            ..Default::default()
+        });
+    }
+    (out, warnings)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Picked files: Navicat .ncx, Otto export, RedisInsight JSON
+// ---------------------------------------------------------------------------
+
+/// Largest picked file the scan accepts.
+pub const MAX_IMPORT_FILE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Parse a file the user picked, detecting its format from the content.
+pub fn parse_import_file(content: &str) -> ImportScanResult {
+    use ImportSource::*;
+    let text = content.trim_start_matches('\u{feff}').trim();
+    let json = serde_json::from_str::<Value>(text).ok();
+    let (source, (connections, warnings)) = match &json {
+        _ if text.contains("<Connections") => (Navicat, parse_navicat_ncx(text)),
+        _ if text.starts_with('<') && text.contains("db.mgmt.Connection") => {
+            (MysqlWorkbench, parse_mysql_workbench(text))
+        }
+        _ if text.starts_with('<') && text.contains("<data-source") => {
+            (Datagrip, parse_datagrip(text, &DatagripLocal::default()))
+        }
+        Some(root) if root["format"] == "otto-connections" => {
+            let records = root["connections"].as_array().cloned().unwrap_or_default();
+            (Otto, (parse_otto_export(&records), vec![]))
+        }
+        Some(root) if root["connections"].is_object() => (Dbeaver, parse_dbeaver(text)),
+        Some(root) if root["connections"].is_array() => (Nosqlbooster, parse_nosqlbooster(text)),
+        Some(Value::Array(items)) if items.iter().any(|r| r.get("host").is_some()) => {
+            (Redisinsight, (parse_redisinsight(items), vec![]))
+        }
+        _ => match otto_csv_records(text) {
+            Some(records) => (Otto, (parse_otto_export(&records), vec![])),
+            None => (Otto, (vec![], vec!["Not a connection file Otto can read. Pick an Otto export (.json or .csv), a Navicat .ncx, a RedisInsight export, or a MySQL Workbench, DBeaver, DataGrip or NoSQLBooster config file.".into()])),
+        },
+    };
+    ImportScanResult {
+        source,
+        path: None,
+        connections,
+        warnings,
+    }
+}
+
+/// The records of an Otto CSV export (its last column is `record_json`).
+fn otto_csv_records(text: &str) -> Option<Vec<Value>> {
+    let rows = crate::conn_export::parse_csv(text).ok()?;
+    let (head, rows) = rows.split_first()?;
+    (head.last().map(String::as_str) == Some("record_json")).then(|| {
+        rows.iter()
+            .filter_map(|r| serde_json::from_str(r.last()?).ok())
+            .collect()
+    })
+}
+
+/// Otto's own export records (JSON or CSV `record_json`); every kind imports.
+pub fn parse_otto_export(records: &[Value]) -> Vec<ParsedConnection> {
+    records
+        .iter()
+        .map(|r| {
+            let name = r["name"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Unnamed")
+                .to_string();
+            let Ok(kind) = serde_json::from_value::<ConnectionKind>(r["kind"].clone()) else {
+                return unsupported(
+                    ImportSource::Otto,
+                    name,
+                    format!("kind {} is not known to this Otto", r["kind"]),
+                );
+            };
+            let params = r
+                .get("params")
+                .filter(|p| p.is_object())
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let password = r["password"].as_str().filter(|p| !p.is_empty());
+            let wants_secret = params["user"].as_str().is_some_and(|u| !u.is_empty())
+                || params["conn_string"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("{secret}"));
+            ParsedConnection {
+                source: ImportSource::Otto,
+                name,
+                kind: Some(kind),
+                params,
+                supported: true,
+                needs_password: password.is_none() && wants_secret,
+                saved_password: password.map(navicat_encrypt),
+                environment: serde_json::from_value(r["environment"].clone()).ok(),
+                read_only: r["read_only"].as_bool(),
+                ..Default::default()
+            }
+        })
+        .collect()
+}
+
+/// RedisInsight's JSON export (the shape Otto's own RedisInsight export writes).
+pub fn parse_redisinsight(items: &[Value]) -> Vec<ParsedConnection> {
+    items
+        .iter()
+        .filter_map(|r| {
+            let host = r["host"].as_str().filter(|h| !h.is_empty())?;
+            let mut p = serde_json::Map::new();
+            p.insert("host".into(), json!(host));
+            if let Some(port) = json_port(r.get("port")) {
+                p.insert("port".into(), json!(port));
+            }
+            if let Some(db) = r["db"].as_u64().filter(|d| *d > 0) {
+                p.insert("db".into(), json!(db.to_string()));
+            }
+            if let Some(user) = r["username"]
+                .as_str()
+                .filter(|u| !u.is_empty() && *u != "default")
+            {
+                p.insert("user".into(), json!(user));
+            }
+            if r["tls"].as_bool() == Some(true) {
+                let verify = r["verifyServerCert"].as_bool().unwrap_or(false);
+                let mut tls = tls_block("required", verify, r["caCert"]["certificate"].as_str());
+                for (key, v) in [
+                    ("client_cert", &r["clientCert"]["certificate"]),
+                    ("client_key", &r["clientCert"]["key"]),
+                    ("server_name", &r["tlsServername"]),
+                ] {
+                    if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
+                        tls[key] = json!(s);
+                    }
+                }
+                p.insert("tls".into(), tls);
+            }
+            let params = Value::Object(p);
+            Some(ParsedConnection {
+                source: ImportSource::Redisinsight,
+                name: r["name"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(host)
+                    .to_string(),
+                kind: Some(ConnectionKind::Redis),
+                note: tls_note(&params),
+                params,
+                supported: true,
+                saved_password: r["password"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(navicat_encrypt),
+                ..Default::default()
+            })
+        })
+        .collect()
+}
+
+/// A Navicat attribute, matched case-insensitively; empty means absent.
+fn ncx_attr<'a>(node: &roxmltree::Node<'a, '_>, key: &str) -> Option<&'a str> {
+    node.attributes()
+        .find(|a| a.name().eq_ignore_ascii_case(key))
+        .map(|a| a.value().trim())
+        .filter(|v| !v.is_empty())
+}
+
+fn ncx_true(node: &roxmltree::Node, key: &str) -> bool {
+    ncx_attr(node, key).is_some_and(|v| v.eq_ignore_ascii_case("true"))
+}
+
+/// Navicat's `ConnType`: a numeric code or an engine name; the port decides
+/// when it is missing.
+fn navicat_kind(conn_type: &str, port: Option<u16>) -> Result<ConnectionKind, String> {
+    use ConnectionKind::*;
+    match conn_type {
+        "1" | "5" => Ok(Mysql),
+        "2" => Ok(Postgres),
+        "8" => Ok(Mongodb),
+        "9" => Ok(Redis),
+        "3" => kind_for_engine("sqlite"),
+        "4" => kind_for_engine("oracle"),
+        "7" => kind_for_engine("sqlserver"),
+        "" => match port {
+            Some(3306) => Ok(Mysql),
+            Some(5432) => Ok(Postgres),
+            Some(27017) => Ok(Mongodb),
+            Some(6379) => Ok(Redis),
+            _ => Err("Navicat connection type is missing".into()),
+        },
+        t => kind_for_engine(t),
+    }
+}
+
+/// A mongodb URI from a Navicat node: replica-set members (or Host/Port) and
+/// the options Navicat keeps as attributes. The user is added later.
+fn navicat_mongo_uri(
+    c: &roxmltree::Node,
+    host: &str,
+    port: Option<u16>,
+    db: Option<&str>,
+) -> String {
+    let srv = ncx_true(c, "UseSRVRecord") || ncx_true(c, "SRV");
+    let addr = |h: &str, p: Option<u16>| match p {
+        Some(p) if !srv => format!("{h}:{p}"),
+        _ => h.to_string(),
+    };
+    let mut hosts: Vec<String> = c
+        .descendants()
+        .filter(|n| n.tag_name().name().eq_ignore_ascii_case("member"))
+        .filter_map(|m| {
+            Some(addr(
+                ncx_attr(&m, "Host")?,
+                ncx_attr(&m, "Port").and_then(|p| p.parse().ok()),
+            ))
+        })
+        .collect();
+    if hosts.is_empty() {
+        hosts.push(addr(host, port));
+    }
+    let options: Vec<(String, String)> = [
+        ("ReplicaSetName", "replicaSet"),
+        ("AuthSource", "authSource"),
+        ("AuthMechanism", "authMechanism"),
+        ("ReadPreference", "readPreference"),
+    ]
+    .iter()
+    .filter_map(|(attr, opt)| ncx_attr(c, attr).map(|v| (opt.to_string(), v.to_string())))
+    .collect();
+    build_mongo_conn_string(
+        if srv { "mongodb+srv" } else { "mongodb" },
+        None,
+        &hosts,
+        db,
+        &options,
+    )
+}
+
+/// Parse a Navicat `.ncx` export (File → Export Connections): one
+/// `<Connection …/>` element per connection, everything in attributes.
+pub fn parse_navicat_ncx(content: &str) -> (Vec<ParsedConnection>, Vec<String>) {
+    let mut out = Vec::new();
+    let mut warnings = Vec::new();
+    let doc = match roxmltree::Document::parse(content) {
+        Ok(d) => d,
+        Err(e) => {
+            warnings.push(format!("could not parse the .ncx file: {e}"));
+            return (out, warnings);
+        }
+    };
+    for c in doc.descendants().filter(|n| n.has_tag_name("Connection")) {
+        let a = |key: &str| ncx_attr(&c, key);
+        let name = a("ConnectionName").unwrap_or("Unnamed").to_string();
+        let port = a("Port").and_then(|p| p.parse::<u16>().ok());
+        if ncx_true(&c, "HTTP") {
+            out.push(unsupported(
+                ImportSource::Navicat,
+                name,
+                "HTTP tunnel is not supported by Otto".into(),
+            ));
+            continue;
+        }
+        let kind = match navicat_kind(a("ConnType").unwrap_or(""), port) {
+            Ok(k) => k,
+            Err(note) => {
+                out.push(unsupported(ImportSource::Navicat, name, note));
+                continue;
+            }
+        };
+        let Some(host) = a("Host") else {
+            warnings.push(format!("'{name}' has no host — skipped"));
+            continue;
+        };
+        let user = a("UserName");
+        let mut notes: Vec<&str> = Vec::new();
+
+        let ssh_password =
+            a("SSH_AuthenMethod").is_some_and(|m| m.eq_ignore_ascii_case("PASSWORD"));
+        let ssh = if ncx_true(&c, "SSH") {
+            a("SSH_Host").map(|h| SshTunnel {
+                host: h.to_string(),
+                port: a("SSH_Port").and_then(|p| p.parse().ok()),
+                user: a("SSH_UserName").map(str::to_string),
+                identity_file: a("SSH_PrivateKey")
+                    .filter(|_| !ssh_password)
+                    .map(str::to_string),
+            })
+        } else {
+            None
+        };
+        if ssh.is_some() && ssh_password {
+            notes.push("the SSH tunnel signs in with a password; Otto tunnels use a key or the agent, so add one in the form");
+        }
+        let tls = ncx_true(&c, "SSL").then(|| {
+            let mode = a("SSL_PGSSLMode").unwrap_or("").to_ascii_uppercase();
+            let ca = a("SSL_CACert");
+            let level = if matches!(mode.as_str(), "PREFER" | "ALLOW") {
+                "preferred"
+            } else {
+                "required"
+            };
+            let mut tls = tls_block(level, ca.is_some() || mode.starts_with("VERIFY"), ca);
+            for (key, attr) in [
+                ("client_cert", "SSL_ClientCert"),
+                ("client_key", "SSL_ClientKey"),
+            ] {
+                if let Some(path) = a(attr) {
+                    tls[key] = json!(path);
+                }
+            }
+            tls
+        });
+        let mongo = (kind == ConnectionKind::Mongodb)
+            .then(|| navicat_mongo_uri(&c, host, port, a("Database")));
+        let params = build_db_params(
+            kind,
+            host,
+            port,
+            user,
+            a("Database"),
+            mongo.as_deref().unwrap_or(""),
+            ssh.as_ref(),
+            tls,
+        );
+        if tls_note(&params).is_some() {
+            notes.push("TLS on, certificate not verified");
+        }
+        let (saved_password, needs_password) = match a("Password") {
+            Some(hex) if navicat_decrypt(hex).is_some() => (Some(hex.to_string()), false),
+            Some(_) => {
+                notes.push(
+                    "the saved password could not be read (older Navicat?), so set it after import",
+                );
+                (None, true)
+            }
+            None => (None, user.is_some()),
+        };
+        out.push(ParsedConnection {
+            source: ImportSource::Navicat,
+            name,
+            kind: Some(kind),
+            params,
+            supported: true,
+            needs_password,
+            note: (!notes.is_empty()).then(|| notes.join("; ")),
+            saved_password,
+            ..Default::default()
         });
     }
     (out, warnings)
@@ -853,20 +1354,25 @@ fn build_db_params(
     db: Option<&str>,
     full_url: &str,
     ssh: Option<&SshTunnel>,
-    tls: bool,
+    tls: Option<Value>,
 ) -> Value {
     let mut p = serde_json::Map::new();
     match kind {
         ConnectionKind::Mongodb => {
-            // Prefer reconstructing from a JDBC mongo URL when present so we
-            // keep the replica-set host list and options; else host/port/db.
-            let scheme = "mongodb";
-            let hosts = vec![match port {
-                Some(p) => format!("{host}:{p}"),
-                None => host.to_string(),
-            }];
-            let conn_string = build_mongo_conn_string(scheme, user, &hosts, db, &[]);
-            let _ = full_url;
+            // Keep a mongodb URI whole (every replica-set host and option);
+            // only its password becomes the `{secret}` placeholder.
+            let url = full_url.trim();
+            let url = url.strip_prefix("jdbc:").unwrap_or(url);
+            let conn_string = if url.starts_with("mongodb://") || url.starts_with("mongodb+srv://")
+            {
+                mongo_uri_with_secret(url, user)
+            } else {
+                let hosts = vec![match port {
+                    Some(p) => format!("{host}:{p}"),
+                    None => host.to_string(),
+                }];
+                build_mongo_conn_string("mongodb", user, &hosts, db, &[])
+            };
             p.insert("conn_string".into(), json!(conn_string));
         }
         ConnectionKind::Redis => {
@@ -875,8 +1381,9 @@ fn build_db_params(
                 p.insert("port".into(), json!(port));
             }
             // redis db is numeric; only emit when the path was a bare number.
+            // Both readers (terminal builder, Explorer config) read a string.
             if let Some(db) = db.and_then(|d| d.trim().parse::<u64>().ok()) {
-                p.insert("db".into(), json!(db));
+                p.insert("db".into(), json!(db.to_string()));
             }
         }
         // mysql / clickhouse share { host, port, user, db }.
@@ -896,13 +1403,29 @@ fn build_db_params(
     if let Some(ssh) = ssh {
         p.insert("ssh".into(), ssh_block(ssh));
     }
-    if tls {
-        // DBeaver/DataGrip only tell us SSL is on, not whether they verify the
-        // cert — default to required-without-verify so the import connects to
-        // self-signed/private servers (the user can tighten verification later).
-        p.insert("tls".into(), tls_block("required", false, None));
+    if let Some(tls) = tls {
+        p.insert("tls".into(), tls);
     }
     Value::Object(p)
+}
+
+/// The note for a row whose TLS does not verify the server certificate.
+fn tls_note(params: &Value) -> Option<String> {
+    (params["tls"]["verify"] == json!(false)).then(|| "TLS on, certificate not verified".into())
+}
+
+/// A mongodb URI with any inline password swapped for `{secret}`, and
+/// `user:{secret}@` added when the URI has no userinfo but a user is known.
+fn mongo_uri_with_secret(url: &str, user: Option<&str>) -> String {
+    if let Ok(Some((template, _))) = otto_core::connection_credentials::extract_password(url) {
+        return template;
+    }
+    let (scheme, rest) = url.split_once("://").unwrap_or(("mongodb", url));
+    let auth_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    match user.filter(|u| !u.is_empty()) {
+        Some(u) if !rest[..auth_end].contains('@') => format!("{scheme}://{u}:{{secret}}@{rest}"),
+        _ => url.to_string(),
+    }
 }
 
 /// A `ParsedConnection` for an engine Otto doesn't support.
@@ -915,6 +1438,7 @@ fn unsupported(source: ImportSource, name: String, note: String) -> ParsedConnec
         supported: false,
         needs_password: false,
         note: Some(note),
+        ..Default::default()
     }
 }
 
@@ -948,11 +1472,72 @@ fn home() -> PathBuf {
 /// Locate + read + parse a tool, returning the scan result. Pure parsing is
 /// delegated to the `parse_*` fns; this is the only place that touches disk.
 pub fn scan_source(source: ImportSource) -> ImportScanResult {
+    scan_source_in(&home(), source)
+}
+
+fn scan_source_in(home_dir: &Path, source: ImportSource) -> ImportScanResult {
     match source {
-        ImportSource::MysqlWorkbench => scan_mysql_workbench(),
-        ImportSource::Dbeaver => scan_dbeaver(),
-        ImportSource::Datagrip => scan_datagrip(),
-        ImportSource::Nosqlbooster => scan_nosqlbooster(),
+        ImportSource::MysqlWorkbench => scan_single(
+            source,
+            &home_dir.join("Library/Application Support/MySQL/Workbench/connections.xml"),
+            parse_mysql_workbench,
+        ),
+        ImportSource::Dbeaver => scan_dbeaver(home_dir),
+        ImportSource::Datagrip => scan_datagrip(home_dir),
+        ImportSource::Nosqlbooster => scan_single(
+            source,
+            &home_dir.join("Library/Application Support/NoSQLBooster for MongoDB/app.json"),
+            parse_nosqlbooster,
+        ),
+        ImportSource::Navicat | ImportSource::Otto | ImportSource::Redisinsight => {
+            ImportScanResult {
+                warnings: vec![format!(
+                    "{} connections are imported from an exported file: choose the file",
+                    source.label()
+                )],
+                ..empty_scan(source)
+            }
+        }
+    }
+}
+
+/// Read a config file: `None` when absent; any other error becomes a
+/// warning, so a permission problem never reads as "no connections".
+#[allow(clippy::disallowed_methods)] // sync helper: only reached via scan_source, which http.rs runs in spawn_blocking
+fn read_config(path: &Path, warnings: &mut Vec<String>) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => Some(content),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            warnings.push(format!(
+                "found {} but could not read it: {e}",
+                path.display()
+            ));
+            None
+        }
+    }
+}
+
+/// Scan a tool that keeps one config file.
+fn scan_single(
+    source: ImportSource,
+    path: &Path,
+    parse: fn(&str) -> (Vec<ParsedConnection>, Vec<String>),
+) -> ImportScanResult {
+    let mut warnings = Vec::new();
+    let Some(content) = read_config(path, &mut warnings) else {
+        return ImportScanResult {
+            warnings,
+            ..empty_scan(source)
+        };
+    };
+    let (connections, more) = parse(&content);
+    warnings.extend(more);
+    ImportScanResult {
+        source,
+        path: Some(path.to_string_lossy().into_owned()),
+        connections,
+        warnings,
     }
 }
 
@@ -1012,35 +1597,20 @@ fn probe_source_path(home_dir: &Path, source: ImportSource) -> Option<String> {
                 .next()
                 .map(|p| p.to_string_lossy().into_owned())
         }
+        ImportSource::Navicat | ImportSource::Otto | ImportSource::Redisinsight => None,
     }
 }
 
-fn scan_mysql_workbench() -> ImportScanResult {
-    let path = home().join("Library/Application Support/MySQL/Workbench/connections.xml");
-    match std::fs::read_to_string(&path) {
-        Ok(content) => {
-            let (connections, warnings) = parse_mysql_workbench(&content);
-            ImportScanResult {
-                source: ImportSource::MysqlWorkbench,
-                path: Some(path.to_string_lossy().into_owned()),
-                connections,
-                warnings,
-            }
-        }
-        Err(_) => empty_scan(ImportSource::MysqlWorkbench),
-    }
-}
-
-fn scan_dbeaver() -> ImportScanResult {
+fn scan_dbeaver(home_dir: &Path) -> ImportScanResult {
     // workspace6 is current; older/newer variants exist. Glob all and merge.
-    let base = home().join("Library/DBeaverData");
+    let base = home_dir.join("Library/DBeaverData");
     let mut found = Vec::new();
     let mut warnings = Vec::new();
     let mut first_path: Option<String> = None;
     for ws in glob_dirs(&base, "workspace") {
         // <ws>/<project>/.dbeaver/data-sources.json AND <ws>/.dbeaver/…
         for cand in dbeaver_candidates(&ws) {
-            if let Ok(content) = std::fs::read_to_string(&cand) {
+            if let Some(content) = read_config(&cand, &mut warnings) {
                 if first_path.is_none() {
                     first_path = Some(cand.to_string_lossy().into_owned());
                 }
@@ -1073,17 +1643,17 @@ fn dbeaver_candidates(ws: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn scan_datagrip() -> ImportScanResult {
+fn scan_datagrip(home_dir: &Path) -> ImportScanResult {
     let mut found = Vec::new();
     let mut warnings = Vec::new();
     let mut first_path: Option<String> = None;
 
     // (a) IDE-global: ~/Library/Application Support/JetBrains/DataGrip*/options/dataSources.xml
-    let jb = home().join("Library/Application Support/JetBrains");
+    let jb = home_dir.join("Library/Application Support/JetBrains");
     for ide in glob_dirs(&jb, "DataGrip") {
         let xml = ide.join("options/dataSources.xml");
         let local = ide.join("options/dataSources.local.xml");
-        if let Ok(content) = std::fs::read_to_string(&xml) {
+        if let Some(content) = read_config(&xml, &mut warnings) {
             if first_path.is_none() {
                 first_path = Some(xml.to_string_lossy().into_owned());
             }
@@ -1097,9 +1667,9 @@ fn scan_datagrip() -> ImportScanResult {
     }
 
     // (b) Project-level: bounded walk of $HOME for **/.idea/dataSources.xml.
-    for xml in find_idea_datasources() {
+    for xml in find_idea_datasources_in(home_dir, MAX_IDEA_FILES, MAX_IDEA_SCAN_DIRS) {
         let local = xml.with_file_name("dataSources.local.xml");
-        if let Ok(content) = std::fs::read_to_string(&xml) {
+        if let Some(content) = read_config(&xml, &mut warnings) {
             if first_path.is_none() {
                 first_path = Some(xml.to_string_lossy().into_owned());
             }
@@ -1117,22 +1687,6 @@ fn scan_datagrip() -> ImportScanResult {
         path: first_path,
         connections: dedupe(found),
         warnings: dedupe_warnings(warnings),
-    }
-}
-
-fn scan_nosqlbooster() -> ImportScanResult {
-    let path = home().join("Library/Application Support/NoSQLBooster for MongoDB/app.json");
-    match std::fs::read_to_string(&path) {
-        Ok(content) => {
-            let (connections, warnings) = parse_nosqlbooster(&content);
-            ImportScanResult {
-                source: ImportSource::Nosqlbooster,
-                path: Some(path.to_string_lossy().into_owned()),
-                connections,
-                warnings,
-            }
-        }
-        Err(_) => empty_scan(ImportSource::Nosqlbooster),
     }
 }
 
@@ -1188,10 +1742,6 @@ const MAX_IDEA_SCAN_DIRS: usize = 2_000;
 /// Bounded BFS of `$HOME` (maxdepth 4) for `.idea/dataSources.xml`, skipping
 /// the heavy/system dirs in [`SKIP_DIRS`]. Capped at [`MAX_IDEA_FILES`] and
 /// [`MAX_IDEA_SCAN_DIRS`].
-fn find_idea_datasources() -> Vec<PathBuf> {
-    find_idea_datasources_in(&home(), MAX_IDEA_FILES, MAX_IDEA_SCAN_DIRS)
-}
-
 #[allow(clippy::disallowed_methods)] // sync helper: only reached via scan_source / source_status, which http.rs runs in spawn_blocking
 fn find_idea_datasources_in(root: &Path, max_files: usize, max_dirs: usize) -> Vec<PathBuf> {
     let mut found = Vec::new();
