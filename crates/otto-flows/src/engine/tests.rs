@@ -1429,6 +1429,43 @@ async fn an_unowned_path_failure_discards_the_skill_repair_receipt() {
 }
 
 #[tokio::test]
+async fn a_separate_task_review_step_sees_the_files_the_build_changed() {
+    let executor = MockFlowExecutor::new(|turn, _| match turn.role {
+        AgentRole::Planner => {
+            json!({"checklist":[{"title":"Tests pass"}],"tasks":[{"title":"Update A","owned_files":["a.txt"]}]})
+        }
+        AgentRole::Implementer => {
+            std::fs::write(turn.cwd.join("a.txt"), "built\n").unwrap();
+            json!({"summary":"updated"})
+        }
+        AgentRole::TaskReviewer => json!({"approved":true,"summary":"fine"}),
+        _ => json!({"summary":"covered"}),
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let steps = vec![
+        step("tasks", StepKind::TaskList),
+        step("implement", StepKind::Implement),
+        step("review", StepKind::TaskReview),
+    ];
+    let run = svc
+        .start("w".into(), "u".into(), request(&repo, steps, json!({})))
+        .await
+        .unwrap();
+    until(&svc, &run.run.id, RunStatus::Completed).await;
+    let calls = executor.calls.lock().unwrap();
+    let review = calls
+        .iter()
+        .find(|t| t.role == AgentRole::TaskReviewer)
+        .unwrap();
+    let at = review.prompt.find("(git diff --stat):").unwrap();
+    let end = review.prompt.find("Existing checks and implementation report").unwrap();
+    let stat = &review.prompt[at..end];
+    assert!(stat.contains("a.txt"), "{stat}");
+}
+
+#[tokio::test]
 async fn a_failed_fix_cannot_inherit_passing_skill_evidence_from_an_earlier_attempt() {
     let executor = MockFlowExecutor::new(|turn, _| match turn.role {
         AgentRole::Planner => {

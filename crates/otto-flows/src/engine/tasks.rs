@@ -1127,16 +1127,21 @@ impl Stage<'_> {
                 .repo
                 .holding(&task.owned_files)
                 .map_or("", |(rel, _)| rel);
-            let changed = match (
-                self.prior(&format!("{attempt}-base")).await?,
-                self.prior(&format!("{attempt}-integrated")).await?,
-            ) {
-                (Some(Value::String(base)), Some(Value::String(end))) => {
+            // Kept by the step that built it: Build, or this one for a fix.
+            let mut changed = String::new();
+            for step in self.service.store.snapshot(&self.run.id).await?.steps {
+                let read = |job: &str| {
+                    let key = format!("{}:{attempt}-{job}", step.id);
+                    async move { self.service.store.checkpoint(&self.run.id, &key).await }
+                };
+                if let (Some(Value::String(base)), Some(Value::String(end))) =
+                    (read("base").await?, read("integrated").await?)
+                {
                     let stat = diff_stat(&at(Path::new(&self.run.cwd), rel), &base, &end).await?;
-                    stat_in(rel, &stat)
+                    changed = stat_in(rel, &stat);
+                    break;
                 }
-                _ => String::new(),
-            };
+            }
             let base_prompt = format!(
                 "Review implementation against the task, its linked checks and the skill eval evidence. Return approved: true only if requirements and validation are met. For rejection return approved: false and concrete fixes in summary.\n{}\nFiles this attempt changed, the ones to review (git diff --stat):\n{changed}\nExisting checks and implementation report: {} {}",
                 slice_brief(self.run, &task, &checks),
