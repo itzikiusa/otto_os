@@ -100,3 +100,30 @@ test('page field, ⌘S review and the paging question over drafts', async ({ pag
   await expect(pending).toBeVisible();
   expect(queries.length).toBe(sent);
 });
+
+test('Filter on the server adds a WHERE chip and re-runs; the bar names where it filtered', async ({ page }, info) => {
+  test.skip(info.project.name !== 'desktop-browser', 'desktop-browser only');
+  const { queries } = await open(page, 'xu1-filter');
+  await type(page, 'SELECT * FROM shop.orders');
+  await page.locator('.btn.small.primary', { hasText: 'Run' }).first().click();
+  await expect(page.locator('.grid tbody .cell').filter({ hasText: /^shipped$/ }).first()).toBeVisible();
+  await page.getByRole('button', { name: 'More result actions' }).click();
+  await page.getByRole('menuitem', { name: 'Filter on the server…' }).click();
+  const ask = page.getByRole('dialog', { name: 'Filter on the server' });
+  await ask.getByRole('textbox').fill("status = 'paid'");
+  await ask.getByRole('button', { name: 'Filter' }).click();
+  await expect.poll(() => queries.at(-1)?.statement).toMatch(/WHERE \(status = 'paid'\)/);
+  const bar = page.locator('.filter-bar').first();
+  await expect(bar).toContainText('filtered on the server');
+  await bar.screenshot({ path: info.outputPath('filter-on-server.png') });
+  // A chip that has not run yet filters only the rows on screen and offers the server run.
+  await page.locator('.grid tbody .cell').filter({ hasText: /^paid$/ }).first().click({ button: 'right' });
+  await page.getByRole('menuitem', { name: /^Exclude:\s+status/ }).click();
+  await expect(bar).toContainText('in these rows');
+  await bar.screenshot({ path: info.outputPath('filter-in-rows.png') });
+  const sent = queries.length;
+  await bar.getByRole('button', { name: 'Filter on server' }).click();
+  await expect.poll(() => queries.length).toBe(sent + 1);
+  expect(queries.at(-1)?.statement).toMatch(/\(status = 'paid'\) AND \(`status` <> 'paid'/);
+  await expect(bar).toContainText('filtered on the server');
+});

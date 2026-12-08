@@ -46,6 +46,7 @@
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { obviousWriteVerb, splitModeFor } from '../../lib/database/sql-dialect';
   import { isSingleRead } from '../../lib/database/sql-util';
+  import { confirmer } from '../../lib/confirm.svelte';
   import { buildFilteredQuery, type FilterMode } from './query-filter';
   import { chipsMatch, compileChip, type CompiledChip } from '../../lib/database/filter-chips';
   import { databaseAccessChild } from '../../lib/access-options';
@@ -1388,6 +1389,11 @@
     ];
     setTimeout(() => ctxMenu.showAt(btn, items, { filter: true, filterPlaceholder: 'Find a column…' }));
   }
+  /** C-195: a typed condition joins the tab's WHERE (a removable chip) and the server re-runs it. */
+  async function serverFilter(): Promise<void> {
+    const c = await confirmer.promptText("A condition for the WHERE clause, e.g. status = 'paid'", { title: 'Filter on the server', confirmLabel: 'Filter' });
+    if (c?.trim()) { database.chips.addRawFilter(c); void database.runQuery(); }
+  }
   function moreMenu(e: MouseEvent): void { // a phone keeps the view switch + filter in the toolbar, the rest here
     const btn = e.currentTarget as HTMLElement | null;
     const items: MenuItem[] = viewport.isPhone ? [...(mode === 'grid' ? [{ label: 'Filter row', icon: 'filter', checked: filterRow, action: toggleFilterRow }, { label: 'Row detail', icon: 'info', checked: showDetail, action: toggleDetail }] : []), ...(flow.insert.target ? [{ label: engine === 'mongodb' ? 'Insert document' : 'Add row', icon: 'plus', action: () => void flow.insert.open() }] : []), { separator: true }, ...exportItems(), { separator: true }] : [];
@@ -1414,6 +1420,7 @@
     }
     if (mode === 'grid') items.push({ label: 'Go to column…', icon: 'search', action: () => columnsMenu(btn, true) });
     if (hosted && hideScope) items.push({ label: hiddenNow.length ? `Columns… (${hiddenNow.length} hidden)` : 'Columns…', icon: 'columns', action: () => columnsMenu(btn, false) });
+    if (hosted && database.capabilities?.sql && engine !== 'mongodb' && bufferIsRan(database.tab?.statement, statement)) items.push({ label: 'Filter on the server…', icon: 'filter', action: () => void serverFilter() });
     items.push({ label: 'Find in results', icon: 'search', hint: '⌘F', action: () => findInPage.show() }, { separator: true });
     items.push({ label: 'Send to running agent…', icon: 'send', action: sendToRunningAgent });
     // Same gate as the editor's Ask AI buttons: the DB Assistant runs an agent.
@@ -1763,7 +1770,8 @@
           {/if}
         {/each}
         <button class="fb-clear" onclick={() => database.clearFilters()} title="Clear all filters">Clear all</button>
-        <span class="fb-hint">filtering loaded rows — press Run to re-query the server</span>
+        {#if bufferIsRan(database.tab?.statement, statement)}<span class="fb-hint">filtered on the server</span>
+        {:else}<span class="fb-hint">{result.truncated || hasNextPage || offset > 0 ? 'in loaded rows' : 'in these rows'}</span><button class="fb-clear" onclick={() => void database.runQuery()}>Filter on server</button>{/if}
       </div>
     {/if}
 
