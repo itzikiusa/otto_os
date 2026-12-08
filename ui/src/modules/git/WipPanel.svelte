@@ -794,7 +794,7 @@
     onselect={(path) => selectFile(path, id)}
     onfilemenu={(e, c) => fileMenu(e, c, id)}
     onfoldermenu={(e, n) => folderMenu(e, n, id)}
-    footer={id === 'untracked' ? untrackedCap : undefined}
+    footer={id === (virtualAll ? 'staged' : 'untracked') ? untrackedCap : undefined}
   />
 {/snippet}
 
@@ -803,7 +803,7 @@
     <p class="wp-untracked-cap" role="note">
       <Icon name="info" size={12} />
       <span
-        >{hiddenUntracked.toLocaleString()} more untracked {hiddenUntracked === 1 ? 'file' : 'files'} not shown. If they’re
+        >{hiddenUntracked.toLocaleString()} more untracked {hiddenUntracked === 1 ? 'file' : 'files'} not shown{virtualAll ? ' and not included' : ''}. If they’re
         build output or dependencies, add them to <code>.gitignore</code>.</span
       >
     </p>
@@ -822,7 +822,7 @@
   <WipComposer
     bind:subject bind:body bind:amend bind:signOn
     {amendSubject} {amendPublished} {drafting} {draftElapsed} {draftable} {draftedAt} draftPreview={previewShown ? draftPreview : ''} {draftError}
-    {committing} {canCommit} {commitHint} stagedCount={inStaged.length} totalCount={status.changes.length} {pushTo} {signCfg} {signError}
+    {committing} {canCommit} {commitHint} stagedCount={inStaged.length} totalCount={status.changes.length + hiddenUntracked} {pushTo} {signCfg} {signError}
     onkey={commitKey} ondraft={draftMessage} onstopdraft={stopDraft} oncommit={(push) => void commit(push)}
     onoptions={() => (signCfg || signCfgLoading ? undefined : loadSignCfg(repoId))}
   />
