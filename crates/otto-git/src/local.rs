@@ -166,7 +166,10 @@ pub(crate) fn env_secs(key: &str, default: u64) -> u64 {
 fn budget_for(class: SpawnClass, verb: &str) -> std::time::Duration {
     let secs = match class {
         SpawnClass::Remote => remote_budget_secs(),
-        SpawnClass::LocalWrite if HOOK_VERBS.contains(&verb) => hook_budget_secs(),
+        // `worktree add` checks out a whole tree: a large repo passes 30 s (G-293).
+        SpawnClass::LocalWrite if HOOK_VERBS.contains(&verb) || verb == "worktree" => {
+            hook_budget_secs()
+        }
         SpawnClass::LocalRead | SpawnClass::LocalWrite => local_budget_secs(),
     };
     std::time::Duration::from_secs(secs)
