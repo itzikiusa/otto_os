@@ -457,7 +457,22 @@ impl Store {
                 header.summary_markdown = before.run.summary_markdown.clone();
                 header.comparison = before.run.comparison.clone();
                 if header != before.run {
-                    payloads.push(("run", run_header(&after.run)));
+                    let mut event = run_header(&after.run);
+                    // The header leaves out the request, configuration and
+                    // digest (a run's repositories): a change to one of them
+                    // reaches clients as a snapshot refetch.
+                    if (
+                        &after.run.prompt,
+                        &after.run.config,
+                        &after.run.context_digest,
+                    ) != (
+                        &before.run.prompt,
+                        &before.run.config,
+                        &before.run.context_digest,
+                    ) {
+                        event["_clipped"] = json!(true);
+                    }
+                    payloads.push(("run", event));
                 }
                 if after.run.metrics != before.run.metrics {
                     payloads.push(("metrics", json!(after.run.metrics)));

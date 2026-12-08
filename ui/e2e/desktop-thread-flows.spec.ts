@@ -642,6 +642,36 @@ test('Summary: a run over two repositories offers one pull request each; one fai
   await shoot(page, 'flow-summary-prs-390');
 });
 
+test('Summary: a page open since before the repositories were found refetches and offers one pull request each', async ({ page }) => {
+  const m = await setup(page, 'replies');
+  const repos = ['svc-ledger', 'svc-wallet'];
+  m.tasks = repos.map((group, i) => ({
+    id: `t${i + 1}`, run_id: 'run1', seq: i + 1, title: `${group}: settle payouts`, description: '', owned_files: [`${group}/src`], status: 'done',
+    assigned_provider: 'claude', assigned_model: 'opus', assigned_session_id: null, worktree_path: null, required_skills: [], skill_checks: [], review_notes: null, fix_attempts: 0, tokens_used: 0, created_at: TS, updated_at: TS, group,
+  }));
+  await page.goto('/#/threads/flow-root');
+  await expect(page.getByTestId('thread-flow-banner')).toBeVisible({ timeout: 45_000 });
+  await page.getByTestId('thread-flow-banner').getByRole('button', { name: 'Monitor' }).click();
+  const monitor = page.getByTestId('thread-flow-monitor');
+  await monitor.getByTestId('flow-tab-summary').click();
+  await expect(monitor.getByTestId('flow-summary')).toBeVisible();
+  const rows = monitor.getByTestId('flow-pr-repo');
+  await expect(rows).toHaveCount(0);
+  const gets = m.snapshotGets;
+
+  // The digest lands: its run event leaves the digest out and asks for a refetch.
+  m.runPatch = { context_digest: { repos: repos.map((folder) => ({ folder, branch: 'main' })) } };
+  m.send({ kind: 'run', payload: { id: 'run1', status: 'running', updated_at: '2026-12-04T08:01:00Z', _clipped: true } });
+  await expect(rows).toHaveText([/^svc-ledger\s*Pull request once the flow finishes/, /^svc-wallet\s*Pull request once the flow finishes/]);
+  expect(m.snapshotGets).toBe(gets + 1);
+
+  // The run finishes: a plain header, and each repository offers its own pull request.
+  m.send({ kind: 'run', payload: { id: 'run1', status: 'completed', current_step_id: null, finished_at: TS, updated_at: '2026-12-04T08:02:00Z' } });
+  await expect(rows).toHaveText([/^svc-ledger\s*Create pull request/, /^svc-wallet\s*Create pull request/]);
+  await expect(monitor.getByTestId('flow-create-pr')).toHaveCount(2);
+  expect(m.snapshotGets).toBe(gets + 1);
+});
+
 /** A check row as the daemon sends it. */
 function check(id: string, seq: number, fields: Record<string, unknown>): Record<string, unknown> {
   return {
