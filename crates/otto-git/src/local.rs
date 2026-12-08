@@ -3213,14 +3213,19 @@ impl LocalGit {
         // — secret env) and `.env*` are never swept in. Each exclude opens with
         // a class (`[.]env` = `.env`): an exclude naming an IGNORED path literally
         // fails `add` ("paths are ignored", exit 1), and the reaper kept the tree.
+        // `.env*` at any depth (a monorepo package's `apps/api/.env`): with
+        // `glob` magic only `**/` crosses `/`, and it also matches the root.
         let excludes: Vec<String> = otto_core::paths::LAUNCHER_ARTIFACTS
             .iter()
-            .chain(&[".env", ".env.*"])
             .map(|p| format!(":(exclude,glob)[{}]{}", &p[..1], &p[1..]))
             .collect();
         let mut args = vec!["add", "-A", "--", "."];
         args.extend(excludes.iter().map(String::as_str));
-        args.push(":(exclude,glob)**/.DS_Store");
+        args.extend([
+            ":(exclude,glob)**/[.]env",
+            ":(exclude,glob)**/[.]env.*",
+            ":(exclude,glob)**/.DS_Store",
+        ]);
         self.run(&args).await?;
         let staged = self.run(&["diff", "--cached", "--name-only"]).await?;
         if staged.trim().is_empty() {
@@ -5338,6 +5343,11 @@ mod merge_and_marks_tests {
         std::fs::write(dir.join(".agents/mcp_config.json"), "{\"secret\":1}").unwrap();
         std::fs::write(dir.join(".grok/config.toml"), "secret = 1").unwrap();
         std::fs::write(dir.join(".mcp.json"), "{}").unwrap();
+        // G-012: `.env*` at the root AND nested in a package.
+        std::fs::create_dir_all(dir.join("pkg")).unwrap();
+        for f in [".env", ".env.local", "pkg/.env", "pkg/.env.local"] {
+            std::fs::write(dir.join(f), "TOKEN=secret").unwrap();
+        }
         let git = LocalGit::new(&dir);
         assert!(git.commit_all_if_dirty("noop").await.unwrap().is_none());
         std::fs::write(dir.join("work.txt"), "w").unwrap();
