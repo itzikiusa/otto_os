@@ -142,6 +142,9 @@ impl FlowAgentExecutor for MockFlowExecutor {
 async fn flow_pool() -> sqlx::SqlitePool {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
+        // Like otto_state::test_pool: an acquire cancelled during the health
+        // check drops the only connection, and the in-memory database with it.
+        .test_before_acquire(false)
         .connect("sqlite::memory:")
         .await
         .unwrap();
@@ -153,6 +156,24 @@ async fn flow_pool() -> sqlx::SqlitePool {
         sqlx::raw_sql(ddl).execute(&pool).await.unwrap();
     }
     pool
+}
+
+/// A query cancelled while the pool hands out its only connection must not
+/// take the in-memory database with it (tests cancel admits by timeout).
+#[tokio::test]
+async fn flow_pool_survives_a_cancelled_acquire() {
+    use futures_util::FutureExt;
+    let pool = flow_pool().await;
+    for _ in 0..20 {
+        while pool.num_idle() == 0 {
+            tokio::task::yield_now().await;
+        }
+        drop(pool.acquire().now_or_never());
+        sqlx::query("SELECT 1 FROM thread_flow_runs")
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+    }
 }
 
 async fn setup(
