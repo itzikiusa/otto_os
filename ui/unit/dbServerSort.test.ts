@@ -80,3 +80,11 @@ test('ORDER BY with 2 and 3 keys; refused shapes stay refused', () => {
   assert.equal(serverSortSql('SELECT * FROM t', 'SELECT * FROM t', cols, 0, 'asc', 'mysql', [{ col: 1, dir: 'desc' }]), null, 'a duplicate secondary name');
   assert.equal(serverSortSql('SELECT * FROM t', 'SELECT * FROM t', [{ name: 'id' }, { name: 'n' }], 1, 'desc', 'mysql', [{ col: 0, dir: 'asc' }]), 'SELECT * FROM t\nORDER BY `n` DESC, `id` ASC');
 });
+
+// C-191: the edit target's key breaks ties so offset pages never repeat or skip rows.
+test('serverSortSql appends the primary key as a tie-breaker', () => {
+  const cols = [{ name: 'id' }, { name: 'status' }];
+  assert.equal(serverSortSql('SELECT * FROM t', 'SELECT * FROM t', cols, 1, 'desc', 'mysql', [], ['id']), 'SELECT * FROM t\nORDER BY `status` DESC, `id` DESC');
+  assert.equal(serverSortSql('SELECT * FROM t', 'SELECT * FROM t', cols, 0, 'asc', 'mysql', [], ['id']), 'SELECT * FROM t\nORDER BY `id` ASC', 'sorting on the key adds nothing');
+  assert.equal(serverSortSql('SELECT * FROM t', 'SELECT * FROM t', cols, 1, 'asc', 'mysql', [], ['a b']), 'SELECT * FROM t\nORDER BY `status` ASC', 'an unusual key name drops only the tie-breaker');
+});

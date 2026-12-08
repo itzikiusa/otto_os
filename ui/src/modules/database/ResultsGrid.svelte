@@ -1930,7 +1930,7 @@
           <!-- A capped / paged result sorts only its loaded rows: the chip says so and offers an ORDER BY re-run. -->
           <SortChip name={sortKeys.map((k) => result.columns[k.col]?.name).join(', ')} dir={sortDir} loaded={result.truncated || (showPager && (hasNextPage || offset > 0)) ? liveRows.length : null}
             scopeLabel={ranNode}
-            serverSql={serverSortSql(database.tab?.statement, statement, result.columns, sortCol, sortDir, engine, sortThen)} onclear={() => setSort(null)}
+            serverSql={serverSortSql(database.tab?.statement, statement, result.columns, sortCol, sortDir, engine, sortThen, flow.editPkCols)} onclear={() => setSort(null)}
             onserver={(q) => {
               if (connectionId && database.selectedConnId !== connectionId) { toasts.info('Connection changed', 'Switch back to that connection before re-sorting on the server.'); return; }
               setSort(null); database.setStatementFromCellFilter(q); void database.runQuery(undefined, ranNode);
