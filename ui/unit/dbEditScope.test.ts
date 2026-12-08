@@ -139,3 +139,39 @@ test('typedCellDraft keeps a decimal exactly as typed', () => {
   assert.equal(typedCellDraft('mysql',{kind:'number',raw:' -12345678901234567890.5 '}),'-12345678901234567890.5');
   assert.equal(typedCellDraft('mysql',{kind:'number',raw:'1e3'}),'1000');
 });
+
+// C-268: a table without a primary key is editable through a unique index whose
+// columns are all NOT NULL and in the result; a nullable or partial one is not.
+test('a unique NOT NULL index stands in for a missing primary key', async () => {
+  const { loadSource } = await import('./sourceHarness.ts');
+  const plural = await import('../src/lib/plural.ts');
+  let detail: unknown;
+  const { EditFlow } = loadSource(new URL('../src/modules/database/EditFlow.svelte.ts', import.meta.url), {
+    '../../lib/toast.svelte': { toasts: {} }, './review-batch': {}, './review-reconcile': {}, './delete-guard': {},
+    '../../lib/stores/database.svelte': { database: { capabilities: { sql: true }, fetchObject: async () => detail } },
+    './results-format': {}, './edit-types': { adapterFor: () => ({ target: () => ({ target: { db: 'app', table: 't', pkCols: [] }, reason: null }) }) },
+    './edit-sql': { scopeDatabase: (n: string | null) => n }, './edit-mongo': {}, '../../lib/jsonTree/expansion-plan': {},
+    './insert-flow.svelte': { InsertFlow: class { target = null; form = null; } }, '../../lib/toastError': {}, '../../lib/plural': plural,
+  });
+  const resolve = async (indexes: unknown[], nullable = false) => {
+    detail = { primary_key: [], foreign_keys: [], indexes,
+      columns: [{ name: 'email', nullable }, { name: 'note', nullable: true }] };
+    const f = new EditFlow();
+    Object.assign(f, { engine: 'postgres', statement: 'SELECT * FROM app.t', connectionId: 'c1',
+      result: { columns: [{ name: 'email' }, { name: 'note' }] } });
+    await f.resolveTarget();
+    return f;
+  };
+  const ok = await resolve([{ name: 'u', columns: ['email'], unique: true }]);
+  assert.deepEqual([...ok.editPkCols], ['email']);
+  assert.equal(ok.editByUniqueKey, true);
+  assert.equal(ok.editReason, null);
+  for (const f of [
+    await resolve([{ name: 'u', columns: ['email'], unique: true }], true),
+    await resolve([{ name: 'u', columns: ['email'], unique: true, definition: 'CREATE UNIQUE INDEX u ON t (email) WHERE note IS NULL' }]),
+    await resolve([{ name: 'i', columns: ['email'], unique: false }]),
+  ]) {
+    assert.deepEqual([...f.editPkCols], []);
+    assert.match(f.editReason, /no primary key or unique NOT NULL key/);
+  }
+});

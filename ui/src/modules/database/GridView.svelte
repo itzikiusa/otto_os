@@ -1030,7 +1030,7 @@
           <span class="th-line">
             {#if pinCh !== null}<span class="th-pin" title="Pinned column"><Icon name="pin" size={12} /></span>{/if}
             <span class="th-name">{c.name}</span>
-            {#if isPk}<span class="th-pk" title={flow.engine === 'mongodb' ? 'Document key: a change is reviewed as a copy under the new _id, then a delete of the old one' : 'Primary key (read-only)'}>PK</span>{/if}
+            {#if isPk}<span class="th-pk" title={flow.engine === 'mongodb' ? 'Document key: a change is reviewed as a copy under the new _id, then a delete of the old one' : flow.editByUniqueKey ? 'Unique key, identifies the row (read-only)' : 'Primary key (read-only)'}>{flow.editByUniqueKey ? 'KEY' : 'PK'}</span>{/if}
             {#if fkTargets && fkTargets.length > 0}<span class="th-fk" title="Foreign key → {fkTargets.join(', ')}">FK</span>{/if}
             <span class="th-sort-ind" class:on={sortCol === ci} aria-hidden="true">{sortCol === ci ? (sortDir === 'asc' ? '▲' : '▼') : '↕'}</span>
           </span>

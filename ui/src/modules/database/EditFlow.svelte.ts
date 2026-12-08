@@ -92,6 +92,7 @@ export class EditFlow {
   editDb: string | null = $state(null);
   editTable: string | null = $state(null);
   editPkCols: string[] = $state([]); // pk column name(s) (when editable)
+  editByUniqueKey: boolean = $state(false); // editPkCols is a unique NOT NULL index, not the PK
   editReason: string | null = $state(null); // why editing is unavailable
   // Foreign keys of the resolved single-table result (0003a in-grid FK nav).
   // Populated alongside the PK in resolveTarget; reused (no extra fetch).
@@ -236,9 +237,15 @@ export class EditFlow {
     const detail = database.objects?.peekObject?.(path, conn) ?? (await database.fetchObject(path));
     if (gen !== this.targetGen || !detail) return;
     // Need a primary key (one or more columns), all present in the result so
-    // we can target the exact row. Composite keys are supported.
-    if (detail.primary_key.length === 0) {
-      this.editReason = `“${table}” has no primary key, so rows can’t be safely targeted for edits.`;
+    // we can target the exact row. Composite keys are supported. Without one, a
+    // unique index over NOT NULL columns in the result identifies a row as
+    // safely (a Postgres partial index — `… WHERE …` — does not).
+    const notNull = new Set(detail.columns.filter((c) => !c.nullable).map((c) => c.name));
+    const unique = detail.primary_key.length > 0 ? undefined : detail.indexes.find((ix) =>
+      ix.unique && ix.columns.length > 0 && !(typeof ix.definition === 'string' && /\bwhere\b/i.test(ix.definition))
+      && ix.columns.every((n) => notNull.has(n) && cols.some((c) => c.name === n)));
+    if (detail.primary_key.length === 0 && !unique) {
+      this.editReason = `“${table}” has no primary key or unique NOT NULL key in this result, so rows can’t be safely targeted for edits.`;
       return;
     }
     const missing = detail.primary_key.filter((pk) => !cols.some((c) => c.name === pk));
@@ -249,7 +256,8 @@ export class EditFlow {
     }
     this.editDb = dbName;
     this.editTable = table;
-    this.editPkCols = detail.primary_key;
+    this.editPkCols = unique?.columns ?? detail.primary_key;
+    this.editByUniqueKey = !!unique;
     this.editFks = detail.foreign_keys ?? [];
     this.editReason = null;
   }
