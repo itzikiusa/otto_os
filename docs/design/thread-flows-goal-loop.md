@@ -476,6 +476,58 @@ SKIPPED OR NOT RELEVANT (2)  >
   loaded states; light and dark; keyboard reachable; narrow widths; long
   lists scroll inside the tab.
 
+## Visible verification (added 2026-12-08, after the first live run)
+
+The owner asked to see the verification, not only its verdict: "prepare html
+for the feature, see how it looks", or "postman (otto api) validation,
+including some automation".
+
+### HTML preview for UI checks
+
+- A `ui` check's evidence may include a self-contained HTML file (inline
+  CSS, images as data URIs, at most 2 MB) next to images: a snapshot of the
+  page or state being judged, or a small page that shows the feature.
+- The Checklist row shows it in the existing sandboxed frame
+  (`HtmlFrame`, `sandbox=""`, no scripts, loaded as text) and opens it
+  large. The evidence route sends a sandbox CSP for every file.
+- A `ui` check passes with at least one image or one HTML file produced in
+  the round. The verifier's method: capture with the repository's tooling
+  when it has any, and save the HTML snapshot whenever the thing judged is a
+  web page.
+
+### API checks through Otto's API client
+
+- An `api` check may carry `requests`: an ordered list of
+  `{name, method, url, headers, body, assertions, extract}` in the shape of
+  the API client's automation steps (assertion kinds `status`, `json_path`,
+  `duration_ms`; variables extracted from one step feed the next). URLs use
+  `{{base_url}}`. A check with requests needs no `command`.
+- The daemon runs them, not an agent. The verifier starts the service in its
+  worktree and asks the daemon to run the check, giving only the check id and
+  a loopback `base_url`; the daemon executes the requests that are stored on
+  the check (the ones the person sees in the checklist), through the API
+  client. This is a flow-scoped tool for the run's own verifier thread: it
+  needs no approval card, because it changes nothing and runs only what the
+  plan recorded. Approval-gated API tools are not used; a flow worker cannot
+  wait on a card.
+- Loopback is allowed for these runs only. Any other host follows the
+  workspace's API client rules; Otto's own port and cloud metadata addresses
+  stay blocked.
+- The requests are saved in the API client as a collection named after the
+  run, with one automation per check, and each verification is an automation
+  run there. The Checklist row shows each step (method, URL, status, time,
+  assertions, response excerpt) and links to the automation, where the
+  person can read the full responses and run it again.
+- The check passes only when the daemon's own run of this round passed every
+  assertion. Nothing the verifier says counts.
+
+### Left out
+
+- A daemon-side screenshot of an HTML file or URL for agents (none exists;
+  the live browser is person-only). Screenshots still come from the
+  repository's tooling.
+- Starting the service from the daemon. The verifier's shell does it.
+
 ## Compatibility
 
 - Running and finished runs keep their stored configuration and step rows.
