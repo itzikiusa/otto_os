@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { destructiveMessage, destructiveStatements } from '../src/modules/database/destructive-sql.ts';
+import { destructiveMessage, destructiveStatements, previewSelect } from '../src/modules/database/destructive-sql.ts';
 
 // The query editor asks before running these on a connection the daemon does
 // not guard (not Prod / read-only). Strings and comments never trigger it, and
@@ -14,6 +14,28 @@ test('DELETE / UPDATE without a WHERE are destructive; with any WHERE they are n
   assert.deepEqual(kinds('DELETE FROM orders WHERE id = 7'), []);
   assert.deepEqual(kinds('UPDATE users SET active = 0 WHERE 1=1'), [], 'WHERE 1=1 still has a WHERE');
   assert.deepEqual(kinds('UPDATE users\nSET active = 0\nwhere id IN (1, 2)'), []);
+});
+
+test('the rows an UPDATE / DELETE touches: one table, its WHERE, ORDER BY and LIMIT (C-008)', () => {
+  const pv = (sql: string, engine = 'mysql') => previewSelect(sql, engine as never);
+  assert.deepEqual(pv('DELETE FROM orders'), { rows: 'SELECT * FROM orders', count: 'SELECT COUNT(*) FROM (\nSELECT * FROM orders\n) AS otto_preview' });
+  assert.equal(pv("DELETE FROM t WHERE name = 'bob' -- old rows")?.rows, "SELECT * FROM t WHERE name = 'bob' -- old rows");
+  assert.equal(pv("UPDATE `orders` SET note = 'a where b' WHERE id IN (SELECT id FROM s WHERE x = 1);")?.rows, "SELECT * FROM `orders` WHERE id IN (SELECT id FROM s WHERE x = 1)");
+  assert.equal(pv('DELETE FROM t WHERE a = 1 ORDER BY id LIMIT 5')?.rows, 'SELECT * FROM t WHERE a = 1 ORDER BY id LIMIT 5', 'ORDER BY and LIMIT are kept');
+  assert.equal(pv('UPDATE orders SET total = (SELECT sum(p) FROM items WHERE items.order_id = orders.id)')?.rows, 'SELECT * FROM orders');
+  assert.equal(pv('-- tidy\nDELETE FROM "s"."t" WHERE x IS DISTINCT FROM 1', 'postgres')?.rows, 'SELECT * FROM "s"."t" WHERE x IS DISTINCT FROM 1');
+  for (const refused of [
+    'UPDATE a, b SET a.x = b.x WHERE a.id = b.id',
+    'UPDATE a JOIN b ON a.id = b.id SET a.x = 1',
+    'DELETE t1 FROM t1 JOIN t2 ON t1.id = t2.id',
+    'UPDATE t SET (a, b) = (1, 2)',
+    'SELECT 1; DELETE FROM t',
+    'WITH s AS (SELECT 1) DELETE FROM t',
+  ]) assert.equal(pv(refused), null, refused);
+  for (const refused of ['UPDATE t SET x = s.x FROM s WHERE t.id = s.id', 'DELETE FROM t USING s WHERE t.id = s.id', 'DELETE FROM t RETURNING id']) {
+    assert.equal(pv(refused, 'postgres'), null, refused);
+  }
+  assert.equal(pv('db.t.deleteMany({})', 'mongodb'), null);
 });
 
 test('a WHERE inside a subquery does not count as the statement\'s own (C-002)', () => {

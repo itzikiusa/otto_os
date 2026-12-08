@@ -19,6 +19,8 @@ export interface RiskyStatement {
   kind: RiskKind;
   /** The statement's first line of code, as written (≤ 120 chars). */
   preview: string;
+  /** The whole statement, as written. */
+  sql: string;
 }
 
 /** Engines whose text is SQL this classifier understands. */
@@ -167,7 +169,7 @@ export function destructiveStatements(sql: string, engine: EngineLike): RiskySta
       const trimmed = rawLine.trim();
       if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('--')) continue;
       const kind = classifyRedis(trimmed);
-      if (kind) out.push({ kind, preview: trimmed.length > 120 ? `${trimmed.slice(0, 119)}…` : trimmed });
+      if (kind) out.push({ kind, preview: trimmed.length > 120 ? `${trimmed.slice(0, 119)}…` : trimmed, sql: trimmed });
     }
     return out;
   }
@@ -180,18 +182,53 @@ export function destructiveStatements(sql: string, engine: EngineLike): RiskySta
   const out: RiskyStatement[] = [];
   for (const { text, code } of codeStatements(sql, splitModeFor(engine))) {
     const kind = classify(code);
-    if (kind) out.push({ kind, preview: previewOf(text, code) });
+    if (kind) out.push({ kind, preview: previewOf(text, code), sql: text.trim() });
   }
   return out;
 }
 
 /** The confirm text: the connection, then each risky statement (the first
  *  five, then a count). */
-export function destructiveMessage(risky: readonly RiskyStatement[], connection: string): string {
+export function destructiveMessage(risky: readonly Pick<RiskyStatement, 'kind' | 'preview'>[], connection: string): string {
   const shown = risky.slice(0, 5).map((r) => `• ${r.preview}  (${WHY[r.kind]})`);
   if (risky.length > 5) shown.push(`…and ${risky.length - 5} more`);
   const lead = risky.length === 1
     ? `This statement removes data on “${connection}”, and it can’t be undone from here:`
     : `${risky.length} statements remove data on “${connection}”, and they can’t be undone from here:`;
   return `${lead}\n\n${shown.join('\n')}`;
+}
+
+/**
+ * The SELECT that lists the rows a single-table UPDATE / DELETE would touch —
+ * its own WHERE, ORDER BY and LIMIT kept — and a COUNT of them. Null whenever
+ * that would show the wrong rows: not exactly one statement, a CTE, more than
+ * one table (a join, a comma list, USING, UPDATE … FROM, DELETE t1 FROM …), a
+ * tuple SET or RETURNING.
+ */
+export function previewSelect(sql: string, engine: EngineLike): { rows: string; count: string } | null {
+  if (!engine || !SQL_ENGINES.has(engine)) return null;
+  const stmts = codeStatements(sql, splitModeFor(engine));
+  if (stmts.length !== 1) return null;
+  const { text, code } = stmts[0];
+  // Lower-cased code with parenthesised spans blanked (same offsets as `text`).
+  let flat = code.toLowerCase();
+  for (let prev = ''; prev !== flat; ) [prev, flat] = [flat, flat.replace(/\([^()]*\)/g, (m) => ' '.repeat(m.length))];
+  const end = text.replace(/[\s;]+$/, '').length;
+  const head = /^\s*(?:delete\s+from|update)\s/.exec(flat);
+  if (!head) return null;
+  const isUpdate = head[0].trim() === 'update';
+  // The table reference ends at SET (UPDATE) or the first clause (DELETE).
+  const tableEnd = isUpdate ? flat.search(/\sset\s/) : end;
+  if (tableEnd < 0) return null;
+  const clauses = /\s(where|order\s+by|limit|returning|using|from)\b/g;
+  clauses.lastIndex = isUpdate ? tableEnd + 4 : head[0].length;
+  const first = clauses.exec(flat.slice(0, end));
+  const clauseStart = first ? first.index : end;
+  const table = text.slice(head[0].length, isUpdate ? tableEnd : clauseStart);
+  if (/[,]|\bjoin\b/.test(flat.slice(head[0].length, isUpdate ? tableEnd : clauseStart))) return null;
+  if (/\s(returning|using|from)\b/.test(flat.slice(clauseStart, end).replace(/\sdistinct\s+from\b/g, ' '))) return null;
+  if (isUpdate && /^\s*set\s*\(/.test(code.slice(tableEnd).toLowerCase())) return null;
+  const rows = `SELECT * FROM ${table.trim()} ${text.slice(clauseStart, end).trim()}`.trim();
+  // Line breaks: a trailing `-- comment` must not swallow the closing paren.
+  return { rows, count: `SELECT COUNT(*) FROM (\n${rows}\n) AS otto_preview` };
 }

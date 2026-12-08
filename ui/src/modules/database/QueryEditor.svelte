@@ -557,7 +557,7 @@
     const rendered = Object.fromEntries(names.map((n) => [n, renderVar(tab.vars[n] ?? defaultVarSpec(), splitMode)]));
     const finalSql = names.length > 0 ? substituteVars(base, rendered, splitMode) : base;
     const target = { connId: database.selectedConnId, tabUid: tab.uid, activeDb: database.activeDb, conn: database.selectedConn ? { ...database.selectedConn } : null };
-    void confirmRun(finalSql, target.conn).then((ok) => {
+    void confirmRun(finalSql, target.conn, target.connId).then((ok) => {
       if (!ok) return;
       if (database.selectedConnId !== target.connId || tab.uid !== target.tabUid || database.activeDb !== target.activeDb) {
         toasts.info('Target changed while confirming', 'Run canceled so it doesn’t execute against a different tab or database.');
