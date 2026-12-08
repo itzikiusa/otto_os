@@ -39,7 +39,7 @@ test('the grid delete flow cannot open or execute a Redis list mutation', async 
     './edit-types': { adapterFor: () => adapter },
     './edit-sql': {}, './edit-mongo': {}, '../../lib/jsonTree/expansion-plan': {},
     // "Add row" (InsertFlow) is covered by dbInsertForm.test.ts.
-    './edit-typed': {}, './insert-flow.svelte': { InsertFlow: class { target = null; form = null; } }, './review-batch': {},
+    './edit-typed': {}, './edit-check': loadSource(new URL('../src/modules/database/edit-check.ts', import.meta.url), {}, {}, { relative: true }), './insert-flow.svelte': { InsertFlow: class { target = null; form = null; } }, './review-batch': {},
     './review-reconcile': {}, './delete-guard': { resolveDeleteTargets: async (s: ReadonlySet<number>, n: number) => [...s].filter((i) => i >= 0 && i < n) },
     '../../lib/toastError': {}, '../../lib/plural': plural,
   });
@@ -160,3 +160,4 @@ test('a rename writes the new name first and never lands on an existing one', ()
   // Swapping two names in one batch: each target is free once the other moved.
   assert.deepEqual(commands(adapter.buildUpdate([rename(0, 'b'), rename(2, 'c')], ctx('HGETALL h', [['a'], ['1'], ['b'], ['2']])).sql), ['HSET', 'HDEL', 'HSET', 'HDEL']);
 });
+

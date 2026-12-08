@@ -25,11 +25,12 @@ export function cellRange(anchor: GridPos | null, cursor: GridPos | null): GridR
 }
 
 /** One TSV field as spreadsheets read it: NULL is an empty field, an empty
- *  string is `""`, and a tab, line break or quote is quoted with `"` doubled. */
+ *  string is `""`, the text `NULL` is `"NULL"` (a bare NULL pastes as NULL),
+ *  and a tab, line break or quote is quoted with `"` doubled. */
 function tsvField(v: unknown, text: (v: unknown) => string): string {
   if (v === null || v === undefined) return '';
   const s = text(v);
-  return s === '' || /[\t\r\n"]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; // not-sql: a TSV field
+  return s === '' || s === 'NULL' || /[\t\r\n"]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; // not-sql: a TSV field
 }
 
 /** One TSV line of `row` (the whole-result "Copy as TSV" uses it too, so a

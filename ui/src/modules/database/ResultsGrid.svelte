@@ -64,6 +64,7 @@
   import { exactIntTie } from './sort-keys';
   import SortChip from './SortChip.svelte';
   import { bufferIsRan, serverSortSql } from './server-sort';
+  import { fillMenu, planFill } from './grid-fill';
   import { carryOrDrop, carryScope, parkOpenEditors, restorePending } from './pending-carry';
   import { hiddenCols } from './hidden-cols.svelte';
   import { tableLayoutKey } from './grid-layout';
@@ -1046,6 +1047,7 @@
         ...(isDirtyCell ? [{ label: 'Revert cell edit', icon: 'undo' as const, action: () => flow.revertCell(rowIdx, ci) }] : []),
         { label: 'Set NULL', icon: 'x', disabled: v === null || v === undefined, action: () => flow.parkValue(rowIdx, ci, SET_NULL) },
         { label: 'Set empty string', icon: 'edit', action: () => flow.parkValue(rowIdx, ci, SET_EMPTY) },
+        { label: 'Fill selection', icon: 'edit', children: fillMenu((k) => flow.parkCells(planFill(k, gridView?.selCells({ rowIdx, colIdx: ci }) ?? [{ rowIdx, colIdx: ci }], (c) => flow.shownText(c)))) }, // C-283, C-289
       );
     }
     // Copy as INSERT — acts on the whole selection when this row is part of it,
@@ -1419,7 +1421,7 @@
     return items;
   }
   const exportMenu = (e: MouseEvent): void => showMenu(e, exportItems());
-  let gridView = $state<{ revealColumn: (ci: number) => void } | null>(null);
+  let gridView = $state<{ revealColumn: (ci: number) => void; selCells: (at?: { rowIdx: number; colIdx: number }) => { rowIdx: number; colIdx: number }[] } | null>(null);
   /** C-211 / C-212: a searchable list of the columns — jump to one, or tick which are shown. */
   function columnsMenu(btn: HTMLElement | null, go: boolean): void {
     const names = result?.columns.map((c) => c.name) ?? [];

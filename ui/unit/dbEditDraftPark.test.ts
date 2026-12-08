@@ -8,7 +8,7 @@ import * as plural from '../src/lib/plural.ts';
 // pending changes were saved. `parkDraft` turns a changed draft into one.
 function flow() {
   const { EditFlow } = loadSource(new URL('../src/modules/database/EditFlow.svelte.ts', import.meta.url), {
-    '../../lib/toast.svelte': { toasts: { info() {}, success() {}, error() {} } },
+    '../../lib/toast.svelte': { toasts: { info() {}, success() {}, error() {}, warn() {} } },
     './review-batch': {},
     './review-reconcile': {},
     './delete-guard': {},
@@ -16,7 +16,7 @@ function flow() {
     './results-format': { cellStr: (v: unknown) => String(v), looksLikeSql: () => false, isComplex: (v: unknown) => typeof v === 'object' && v !== null, SET_NULL: '\u0000otto:set-null', SET_EMPTY: '\u0000otto:set-empty' },
     './edit-types': { adapterFor: () => ({}) },
     './edit-sql': { scopeDatabase: (n: string | null) => n }, './edit-mongo': {}, '../../lib/jsonTree/expansion-plan': {},
-    './edit-typed': {}, './insert-flow.svelte': { InsertFlow: class { target = null; form = null; } },
+    './edit-typed': {}, './edit-check': loadSource(new URL('../src/modules/database/edit-check.ts', import.meta.url), {}, {}, { relative: true }), './insert-flow.svelte': { InsertFlow: class { target = null; form = null; } },
     '../../lib/toastError': { toastError() {} }, '../../lib/plural': plural,
   });
   const f = new EditFlow();
@@ -108,4 +108,74 @@ test('Discard is undoable, a batch is one step, a new result forgets the history
   assert.equal(f.undoRedo(1), false, 'a new change drops the redo steps');
   f.resetForResult();
   assert.equal(f.undoRedo(-1), false);
+});
+
+// C-273: a draft the column can't hold stays in the editor with an error.
+test('"abc" on an int column is not parked and sets an error', () => {
+  const f = flow();
+  f.result = { columns: [{ name: 'id', type_hint: 'INT' }, { name: 'v', type_hint: 'int' }] };
+  f.beginEdit(0, 1);
+  f.editing.value = 'abc';
+  assert.equal(f.commitEdit(), false);
+  assert.equal(f.pending.size, 0);
+  assert.equal(f.editError, 'Not a number');
+  assert.ok(f.editing, 'the editor stays open');
+  f.editing.value = '42';
+  assert.equal(f.commitEdit(), true);
+  assert.equal(f.pending.get(0)?.cells.get(1), '42');
+  assert.equal(f.editError, null);
+});
+test('an enum draft outside its members is refused (C-282)', () => {
+  const f = flow();
+  f.editSchema = [{ name: 'v', data_type: "enum('new','done')", nullable: true }];
+  f.beginEdit(0, 1);
+  f.editing.value = 'dnoe';
+  assert.equal(f.commitEdit(), false);
+  f.editing.value = 'done';
+  assert.equal(f.commitEdit(), true);
+});
+// C-274: emptying a NOT NULL text cell means '', not NULL.
+test('an emptied NOT NULL varchar cell parks the empty string; a nullable one parks NULL', () => {
+  const f = flow();
+  f.result = { columns: [{ name: 'id' }, { name: 'v', type_hint: 'VARCHAR' }] };
+  f.editSchema = [{ name: 'v', data_type: 'varchar(20)', nullable: false }];
+  f.beginEdit(0, 1);
+  f.editing.value = '';
+  f.commitEdit();
+  assert.equal(f.pending.get(0)?.cells.get(1), '\u0000otto:set-empty');
+  f.editSchema = [{ name: 'v', data_type: 'varchar(20)', nullable: true }];
+  f.beginEdit(1, 1);
+  f.editing.value = '';
+  f.commitEdit();
+  assert.equal(f.pending.get(1)?.cells.get(1), '');
+});
+
+// C-279: an edit opened over a range writes its value to every selected cell.
+test('a bulk edit parks the typed value in all selected cells as one undo step; empty is NULL', () => {
+  const f = flow();
+  f.liveRows = [[1, 'a'], [2, 'b'], [3, 'c'], [4, 'd'], [5, 'e']];
+  const sel = [0, 1, 2, 3, 4].map((rowIdx) => ({ rowIdx, colIdx: 1 }));
+  f.beginEdit(0, 1, 'done', sel);
+  assert.equal(f.commitEdit(), true);
+  assert.deepEqual([...f.pending.values()].map((p) => p.cells.get(1)), ['done', 'done', 'done', 'done', 'done']);
+  f.undoRedo(-1);
+  assert.equal(f.pending.size, 0, 'one undo step');
+  f.beginEdit(0, 1, '', sel.slice(0, 2));
+  f.commitEdit();
+  assert.deepEqual([...f.pending.values()].map((p) => p.cells.get(1)), ['', '']);
+  f.beginEdit(1, 1, 'x');
+  f.commitEdit();
+  assert.equal(f.pending.get(0)?.cells.get(1), '', 'a plain edit after it is not bulk');
+});
+// C-280: Delete parks NULL on nullable cells and leaves NOT NULL / key cells alone.
+test('Delete over a range: NULL on nullable cells, NOT NULL non-text and key cells refused', () => {
+  const f = flow();
+  f.result = { columns: [{ name: 'id', type_hint: 'INT' }, { name: 'v', type_hint: 'VARCHAR' }, { name: 'n', type_hint: 'INT' }] };
+  f.editSchema = [{ name: 'v', data_type: 'varchar(9)', nullable: true }, { name: 'n', data_type: 'int', nullable: false }];
+  f.liveRows = [[1, 'a', 7]];
+  const bad = f.parkCells([0, 1, 2].map((colIdx) => ({ rowIdx: 0, colIdx, value: null })));
+  assert.equal(bad, 2);
+  assert.equal(f.pending.get(0).cells.size, 1);
+  assert.equal(f.pending.get(0).cells.get(1), '');
+  assert.equal(f.editing, null);
 });

@@ -42,7 +42,7 @@ function setup(
     './edit-sql': { scopeDatabase: (n: string | null) => n },
     './edit-mongo': { mongoStatementId: (s: string) => JSON.parse(/\((\{.*?\})[,)]/.exec(s)?.[1] ?? '{}')._id }, '../../lib/jsonTree/expansion-plan': {},
     // "Add row" (InsertFlow) is covered by dbInsertForm.test.ts.
-    './edit-typed': {}, './insert-flow.svelte': { InsertFlow: class { target = null; form = null; } },
+    './edit-typed': {}, './edit-check': loadSource(new URL('../src/modules/database/edit-check.ts', import.meta.url), {}, {}, { relative: true }), './insert-flow.svelte': { InsertFlow: class { target = null; form = null; } },
     '../../lib/toastError': { toastError: (t: string) => toasts.push(`error:${t}`) }, '../../lib/plural': plural,
   });
   const flow = new EditFlow();
