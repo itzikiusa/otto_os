@@ -1027,4 +1027,5 @@ test('apiEvidence turns the daemon\'s API client run into step rows and an autom
   assert.match(model.presetCheckProblem({ ...api, requests: [health] }), /assertion/);
   const status = { kind: 'status', op: 'eq', value: 200 };
   assert.equal(model.presetCheckProblem({ ...api, requests: [{ ...health, assertions: [status] }] }), null);
+  assert.match(model.presetCheckProblem({ ...api, requests: [{ ...health, url: 'http://127.0.0.1:3000/health', assertions: [status] }] }), /base_url/);
 });

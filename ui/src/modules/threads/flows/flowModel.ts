@@ -739,5 +739,6 @@ export function presetCheckProblem(c: FlowPresetCheck): string | null {
   if ((c.kind === 'command' || c.kind === 'api' || c.kind === 'metric') && !planned && !c.command?.trim()) return 'A command or metric check needs the command that decides it; an API check its command or its requests.';
   if (c.kind === 'metric' && (!c.metric?.name.trim() || !Number.isFinite(c.metric.target))) return 'A metric needs a name and a numeric target.';
   if (planned && c.requests?.some((r) => !r.assertions?.length)) return 'Each request needs at least one assertion, such as its status.';
+  if (planned && c.requests?.some((r) => !r.url.trim().startsWith('{{base_url}}'))) return 'Each request URL starts with {{base_url}}: Otto runs it on the port it chose.';
   return null;
 }
