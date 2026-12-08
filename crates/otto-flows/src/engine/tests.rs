@@ -8655,11 +8655,16 @@ fn flow_user() -> otto_core::domain::User {
 }
 
 /// A stub API client: a step fails when its request is named `broken`.
-struct ApiCtx(Arc<FlowsService>, Arc<dyn otto_core::auth::RoleChecker>);
+/// Each call's collection and the automation id it was handed.
+struct ApiCtx(
+    Arc<FlowsService>,
+    Arc<dyn otto_core::auth::RoleChecker>,
+    Mutex<Vec<(String, Option<Id>)>>,
+);
 
 impl ApiCtx {
     fn new(svc: Arc<FlowsService>) -> Arc<Self> {
-        Arc::new(Self(svc, Arc::new(AnyRole)))
+        Arc::new(Self(svc, Arc::new(AnyRole), Mutex::default()))
     }
 }
 
@@ -8676,11 +8681,13 @@ impl crate::FlowsCtx for ApiCtx {
         user: &otto_core::domain::User,
         wid: &Id,
         _: &Id,
+        collection: &str,
         _: &str,
-        _: &str,
+        automation_id: Option<&Id>,
         requests: &[CheckRequest],
         _: &str,
     ) -> Result<otto_core::api::ApiAutomationRun> {
+        (self.2.lock().unwrap()).push((collection.to_string(), automation_id.cloned()));
         let steps: Vec<_> = requests
             .iter()
             .map(|r| otto_core::api::ApiRunStepResult {
@@ -8933,4 +8940,12 @@ async fn the_api_check_tool_serves_only_the_runs_own_workers_on_loopback() {
     assert_eq!(ran.session_id, "own-worker");
     let key = crate::api_checks::api_run_key(&check.id);
     assert!(svc.store.checkpoint(&id, &key).await.unwrap().is_some());
+    // Again: the check's own automation by id, in a collection of this run.
+    call(Some("own-worker"), check.id.clone(), "http://127.0.0.1:8080")
+        .await
+        .unwrap();
+    let calls = ctx.2.lock().unwrap().clone();
+    assert!(calls[0].0.ends_with(&id[id.len() - 6..]), "{calls:?}");
+    assert_eq!(calls[0].1, None);
+    assert_eq!(calls[1].1.as_deref(), Some("automation-1"));
 }

@@ -71,13 +71,19 @@ impl FlowsService {
                     .into(),
             ));
         }
+        // The check's own automation, never one found by name; the
+        // collection is named per run, so two runs never share request rows.
+        let earlier = self.store.checkpoint(&run_id, &api_run_key(cid)).await?;
+        let earlier = earlier.and_then(|v| serde_json::from_value::<ApiCheckRun>(v).ok());
+        let short = &run_id[run_id.len().saturating_sub(6)..];
         let run = ctx
             .run_api_check(
                 user,
                 &snap.run.workspace_id,
                 &run_id,
-                &format!("Flow · {}", snap.run.title),
+                &format!("Flow · {} · {short}", snap.run.title),
                 &format!("{}. {}", check.seq, check.title),
+                earlier.as_ref().map(|e| &e.automation_id),
                 &check.requests,
                 base_url,
             )

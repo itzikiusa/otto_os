@@ -87,8 +87,9 @@ pub trait FlowsCtx: Send + Sync + 'static {
         Ok((pr.number, pr.url))
     }
     /// Run a flow `api` check's `requests` through the API client against
-    /// `base_url` as `user`: saved as the automation `automation` in the
-    /// collection `collection` and recorded as an automation run attributed
+    /// `base_url` as `user`: saved as the automation `automation` (the check's
+    /// earlier `automation_id` when it has one) in the collection `collection`
+    /// and recorded as an automation run attributed
     /// to flow run `flow_run`. Returns the run as stored.
     #[allow(clippy::too_many_arguments)]
     async fn run_api_check(
@@ -98,6 +99,7 @@ pub trait FlowsCtx: Send + Sync + 'static {
         _flow_run: &Id,
         _collection: &str,
         _automation: &str,
+        _automation_id: Option<&Id>,
         _requests: &[CheckRequest],
         _base_url: &str,
     ) -> Result<otto_core::api::ApiAutomationRun> {

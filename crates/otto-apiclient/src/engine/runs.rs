@@ -314,8 +314,9 @@ async fn prune_history(ctx: &dyn ApiClientCtx, api: &ApiClientRepo, wid: &Id) {
 }
 
 /// Run a Thread Flow check's `requests` as the automation `automation` in the
-/// top-level collection `collection` (both found by name, created or updated
-/// in place), with `{{base_url}}`, as `actor`. Waits for the end and returns
+/// top-level collection `collection` (found by name, so unique per flow run),
+/// with `{{base_url}}`, as `actor`. The automation is `automation_id`, the
+/// check's earlier one, updated in place; never one found by name. Waits for the end and returns
 /// the run as it was stored.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_planned(
@@ -325,6 +326,7 @@ pub async fn run_planned(
     flow_run: &Id,
     collection: &str,
     automation: &str,
+    automation_id: Option<&Id>,
     requests: &[ApiPlannedRequest],
     base_url: &str,
 ) -> EngineResult<ApiAutomationRun> {
@@ -386,12 +388,11 @@ pub async fn run_planned(
             "extract": planned.extract}));
     }
     let steps = Value::Array(steps);
-    let automation = match api
-        .list_automations(wid)
-        .await?
-        .into_iter()
-        .find(|a| a.name == automation)
-    {
+    let known = match automation_id {
+        Some(id) => (api.get_automation(id).await.ok()).filter(|a| a.workspace_id == *wid),
+        None => None,
+    };
+    let automation = match known {
         Some(existing) => api.update_automation(&existing.id, None, Some(&steps)).await?,
         None => {
             api.create_automation(NewApiAutomation {
@@ -543,8 +544,17 @@ mod tests {
     }
 
     async fn run(ctx: &Arc<dyn ApiClientCtx>, base_url: &str, requests: &[ApiPlannedRequest]) -> ApiAutomationRun {
+        run_known(ctx, None, base_url, requests).await
+    }
+
+    async fn run_known(
+        ctx: &Arc<dyn ApiClientCtx>,
+        known: Option<&Id>,
+        base_url: &str,
+        requests: &[ApiPlannedRequest],
+    ) -> ApiAutomationRun {
         let (wid, actor, flow) = ("w".to_string(), "u".to_string(), "flow-1".to_string());
-        run_planned(ctx.clone(), &wid, &actor, &flow, "Flow · Health", "1. Health", requests, base_url)
+        run_planned(ctx.clone(), &wid, &actor, &flow, "Flow · Health", "1. Health", known, requests, base_url)
             .await
             .unwrap()
     }
@@ -563,7 +573,7 @@ mod tests {
         let excerpt = first.report.steps[0].response_excerpt.as_deref().unwrap();
         assert!(excerpt.contains("\"ok\":true"), "{excerpt}");
         // Run again: the same collection, requests and automation are reused.
-        let second = run(&ctx, &base, &requests).await;
+        let second = run_known(&ctx, Some(&first.automation_id), &base, &requests).await;
         assert_eq!(second.automation_id, first.automation_id);
         let repo = ctx.repo();
         let wid = "w".to_string();
@@ -586,6 +596,27 @@ mod tests {
         assert_eq!(person.status, "failed");
         assert!(person.report.steps[0].response_excerpt.is_none());
         assert!(person.report.steps[0].error.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_flow_check_never_rewrites_an_automation_found_by_name() {
+        let ctx = ctx().await;
+        let base = service().await;
+        let repo = ctx.repo();
+        let mine = repo
+            .create_automation(NewApiAutomation {
+                workspace_id: "w".into(),
+                name: "1. Health".into(),
+                steps: json!([]),
+            })
+            .await
+            .unwrap();
+        let requests = [planned("health", "{{base_url}}/health")];
+        let first = run(&ctx, &base, &requests).await;
+        let other = run(&ctx, &base, &requests).await;
+        assert_eq!(repo.get_automation(&mine.id).await.unwrap().steps, json!([]));
+        assert_ne!(first.automation_id, mine.id);
+        assert_ne!(first.automation_id, other.automation_id, "each check keeps its own");
     }
 
     #[tokio::test]

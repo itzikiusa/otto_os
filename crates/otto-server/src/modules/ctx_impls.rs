@@ -334,12 +334,13 @@ impl otto_flows::FlowsCtx for ServerCtx {
         flow_run: &otto_core::Id,
         collection: &str,
         automation: &str,
+        automation_id: Option<&otto_core::Id>,
         requests: &[otto_core::api::ApiPlannedRequest],
         base_url: &str,
     ) -> otto_core::Result<otto_core::api::ApiAutomationRun> {
         use otto_apiclient::engine::{run_planned, ApiClientCtx};
         let (ctx, actor) = (self.clone_arc(), &user.id);
-        Ok(run_planned(ctx, wid, actor, flow_run, collection, automation, requests, base_url).await?)
+        Ok(run_planned(ctx, wid, actor, flow_run, collection, automation, automation_id, requests, base_url).await?)
     }
 }
 

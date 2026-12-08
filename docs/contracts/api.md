@@ -7889,8 +7889,9 @@ status | json_path | duration_ms, path?, op: eq | ne | contains | lt | gt,
 value}], extract?: [{path, var}]}`, at most 20, with URLs on `{{base_url}}`;
 an `api` check with requests needs no `command`. Such a check passes only
 on the daemon's own run of them from this round: the verifier calls
-`otto.run_flow_api_check`, the daemon saves the requests as one automation
-in the collection `Flow · <run title>` and runs it as a normal automation
+`otto.run_flow_api_check`, the daemon saves the requests as the check's own
+automation (kept by id, never found by name) in the collection
+`Flow · <run title> · <last 6 characters of the run id>` and runs it as a normal automation
 run (`ApiAutomationRun`, history marked with `flow_run_id`), with loopback
 allowed for that run only (the daemon's own port and metadata addresses stay
 blocked). The evidence's `api` is `ApiCheckRun` `{automation_id, run_id,
