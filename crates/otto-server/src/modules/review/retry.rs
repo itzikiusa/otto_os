@@ -47,23 +47,19 @@ pub(crate) async fn pr_retry_worktree(
 
 /// The checkout a BRANCH review's (pr #0) retry runs in: the run's recorded
 /// checkout when it still exists at the recorded head, else a throwaway
-/// worktree at that head (returned so the caller tears it down), else — no
-/// context recorded (pre-context reviews) or the head is gone — the repo path,
-/// as before. Never returns a tear-down handle for a checkout Otto didn't make.
+/// worktree at that head (returned so the caller tears it down). No context
+/// recorded (pre-context reviews) ⇒ the repo path, as before; a recorded head
+/// that can't be checked out is refused like the PR path (G-423) rather than
+/// rerun on the person's checkout at another revision. Never returns a
+/// tear-down handle for a checkout Otto didn't make.
 pub(crate) async fn branch_retry_checkout(
-    ctx: &ServerCtx,
-    repo: &otto_core::domain::Repo,
+    rc: Option<otto_state::reviews::ReviewRunContext>,
+    repo_path: &str,
     review_id: &Id,
     suffix: &str,
-) -> (String, Option<PrWorktree>) {
-    let Some(rc) = ctx
-        .reviews_store
-        .get_run_context(review_id)
-        .await
-        .ok()
-        .flatten()
-    else {
-        return (repo.path.clone(), None);
+) -> Result<(String, Option<PrWorktree>)> {
+    let Some(rc) = rc else {
+        return Ok((repo_path.to_string(), None));
     };
     let head = rc.head_sha.as_deref().filter(|h| !h.is_empty());
     if let Some(cwd) = rc
@@ -76,8 +72,8 @@ pub(crate) async fn branch_retry_checkout(
         // moves HEAD, and a worktree at the OLD head would not contain them
         // at all — the checkout itself is still where the reviewed code lives
         // (S2-310). Only Run/workflow worktrees fall back to the recorded head.
-        if same_dir(cwd, &repo.path) {
-            return (cwd.to_string(), None);
+        if same_dir(cwd, repo_path) {
+            return Ok((cwd.to_string(), None));
         }
         let at = otto_git::LocalGit::new(cwd).rev_parse("HEAD").await.ok();
         let same = match (head, at.as_deref()) {
@@ -86,34 +82,33 @@ pub(crate) async fn branch_retry_checkout(
             (Some(_), None) => false,
         };
         if same {
-            return (cwd.to_string(), None);
+            return Ok((cwd.to_string(), None));
         }
     }
     if let Some(h) = head {
-        let git = otto_git::LocalGit::new(&repo.path);
+        let git = otto_git::LocalGit::new(repo_path);
         let path = std::env::temp_dir()
             .join(format!("otto-review-wt-{review_id}{suffix}"))
             .to_string_lossy()
             .into_owned();
         let branch = format!("otto-review-{review_id}{suffix}");
         let _ = git.worktree_remove(&path).await;
-        match git.worktree_add(&path, &branch, h).await {
-            Ok(()) => {
-                return (
-                    path.clone(),
-                    Some(PrWorktree {
-                        path,
-                        branch,
-                        review_ref: None,
-                    }),
-                )
-            }
-            Err(e) => {
-                tracing::warn!(review = %review_id, "retry worktree at {h} failed: {e}; using repo path")
-            }
+        if let Err(e) = git.worktree_add(&path, &branch, h).await {
+            tracing::warn!(review = %review_id, "retry worktree at {h} failed: {e}");
+            return Err(Error::Conflict(
+                "the original reviewed revision cannot be checked out — start a new review".into(),
+            ));
         }
+        return Ok((
+            path.clone(),
+            Some(PrWorktree {
+                path,
+                branch,
+                review_ref: None,
+            }),
+        ));
     }
-    (repo.path.clone(), None)
+    Ok((repo_path.to_string(), None))
 }
 
 /// Agent rows a Retry may restart: settled ones only (`pending` / `running` /
@@ -319,26 +314,26 @@ pub(crate) async fn retry_review_agent(
                                                                                   // checkout (the original run's worktree is gone) — rebuild one, unique
                                                                                   // per retry so concurrent retries never tear down each other's tree.
         let suffix = format!("-a{index}-{}", chrono::Utc::now().timestamp_millis());
-        let (cwd, pr_wt) = if pr_number != 0 {
-            let wt =
-                match pr_retry_worktree(&ctx_bg, &user, &repo, &review_id_bg, pr_number, &suffix)
-                    .await
-                {
-                    Ok(wt) => wt,
-                    Err(error) => {
-                        let mut row = states.lock().await[index].clone();
-                        row.status = "error".into();
-                        row.note = error.to_string();
-                        let _ = reviews.set_agent_at(&review_id_bg, index, &row).await;
-                        drop(agent_registration);
-                        return;
-                    }
-                };
-            (wt.path.clone(), Some(wt))
+        let checkout = if pr_number != 0 {
+            pr_retry_worktree(&ctx_bg, &user, &repo, &review_id_bg, pr_number, &suffix)
+                .await
+                .map(|wt| (wt.path.clone(), Some(wt)))
         } else {
             // A branch review re-enters the checkout it ran in (S2-06), not
             // the user's main checkout on whatever branch it is on now.
-            branch_retry_checkout(&ctx_bg, &repo, &review_id_bg, &suffix).await
+            let rc = reviews.get_run_context(&review_id_bg).await.ok().flatten();
+            branch_retry_checkout(rc, &repo.path, &review_id_bg, &suffix).await
+        };
+        let (cwd, pr_wt) = match checkout {
+            Ok(v) => v,
+            Err(error) => {
+                let mut row = states.lock().await[index].clone();
+                row.status = "error".into();
+                row.note = error.to_string();
+                let _ = reviews.set_agent_at(&review_id_bg, index, &row).await;
+                drop(agent_registration);
+                return;
+            }
         };
         otto_review::session::run_agent_session_with_recovery(
             &manager,
@@ -464,35 +459,40 @@ pub(crate) async fn rerun_summarizer(
         // Fingerprints anchor on the flagged line's TEXT; a PR review's lines
         // are in the PR head, not the user's checkout. Rebuild a head worktree
         // for anchoring so the retry re-keys onto the original findings.
-        let (repo_path, pr_wt) = if pr_number != 0 {
-            let wt =
-                match pr_retry_worktree(&ctx_bg, &user, &repo, &review_id_bg, pr_number, "-sum")
-                    .await
-                {
-                    Ok(wt) => wt,
-                    Err(error) => {
-                        if attempt_cancel.load(std::sync::atomic::Ordering::SeqCst)
-                            || review_is_cancelled(&ctx_bg, &review_id_bg).await
-                        {
-                            return;
-                        }
-                        let error = error.to_string();
-                        let _ = transition(
-                            &ctx_bg,
-                            &workspace.id,
-                            &review_id_bg,
-                            ReviewStatus::Error,
-                            Some(&error),
-                        )
-                        .await;
-                        return;
-                    }
-                };
-            (wt.path.clone(), Some(wt))
+        let checkout = if pr_number != 0 {
+            pr_retry_worktree(&ctx_bg, &user, &repo, &review_id_bg, pr_number, "-sum")
+                .await
+                .map(|wt| (wt.path.clone(), Some(wt)))
         } else {
             // Anchor on the branch review's own checkout/head (S2-06): the
             // user's checkout holds other line text and would re-key nothing.
-            branch_retry_checkout(&ctx_bg, &repo, &review_id_bg, "-sum").await
+            let rc = ctx_bg
+                .reviews_store
+                .get_run_context(&review_id_bg)
+                .await
+                .ok()
+                .flatten();
+            branch_retry_checkout(rc, &repo.path, &review_id_bg, "-sum").await
+        };
+        let (repo_path, pr_wt) = match checkout {
+            Ok(v) => v,
+            Err(error) => {
+                if attempt_cancel.load(std::sync::atomic::Ordering::SeqCst)
+                    || review_is_cancelled(&ctx_bg, &review_id_bg).await
+                {
+                    return;
+                }
+                let error = error.to_string();
+                let _ = transition(
+                    &ctx_bg,
+                    &workspace.id,
+                    &review_id_bg,
+                    ReviewStatus::Error,
+                    Some(&error),
+                )
+                .await;
+                return;
+            }
         };
         let (cfg, context) = match super::resume::load_resumed_review_config(
             &ctx_bg,

@@ -132,3 +132,36 @@ async fn pr_retry_uses_recorded_revision_without_current_forge_metadata() {
             .is_err()
     );
 }
+
+/// G-423: a recorded head that can't be checked out is refused, never
+/// rerun on the person's checkout; no recorded context keeps the repo path.
+#[tokio::test]
+#[allow(clippy::disallowed_methods)] // test setup: runs git to completion
+async fn branch_retry_refuses_an_unreachable_recorded_head() {
+    use otto_state::reviews::ReviewRunContext;
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().to_str().unwrap();
+    let git = |args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C", repo])
+            .args(args)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+    let id = "01JAAAAAAAAAAAAAAAAAAAAAA9".to_string();
+    let gone = ReviewRunContext {
+        source_branch: Some("feat/a".into()),
+        cwd: None,
+        head_sha: Some("0123456789abcdef0123456789abcdef01234567".into()),
+    };
+    let Err(err) = branch_retry_checkout(Some(gone), repo, &id, "-t").await else {
+        panic!("an unreachable head must be refused");
+    };
+    assert!(matches!(err, otto_core::Error::Conflict(_)), "{err}");
+    let (cwd, wt) = branch_retry_checkout(None, repo, &id, "-t").await.unwrap();
+    assert_eq!((cwd.as_str(), wt.is_none()), (repo, true));
+}
