@@ -61,7 +61,7 @@
   import { newExpansionState } from '../../lib/jsonTree/expansion-plan';
   import { cellMatchesFilter, resultSetLabel } from './grid-format';
   import { tsvLine } from './grid-range';
-  import { exactIntTie } from './sort-keys';
+  import { sortView, toggleThen, type SortKey } from './grid-sort';
   import SortChip from './SortChip.svelte';
   import { bufferIsRan, serverSortSql } from './server-sort';
   import { fillMenu, planFill } from './grid-fill';
@@ -354,8 +354,7 @@
       const saved = key ? takeGridState<RowPatch>(key) : null;
       if (saved && saved.colKey === colKey) {
         setSearch(saved.search);
-        sortCol = saved.sortCol;
-        sortDir = saved.sortDir;
+        [sortCol, sortDir, sortThen] = [saved.sortCol, saved.sortDir, []];
         setColFilters(saved.colFilters);
         filterRow = Object.values(saved.colFilters).some((v) => v.trim() !== '');
         detailIdx = null; expansion = newExpansionState();
@@ -375,8 +374,7 @@
     // doesn't jump; reset them only when the shape actually changes.
     if (colKey !== prevColKey) {
       setSearch('');
-      sortCol = null;
-      sortDir = null;
+      setSort(null);
       setColFilters({});
       filterRow = false;
       detailIdx = null; expansion = newExpansionState(); // a different shape invalidates every per-path toggle
@@ -388,6 +386,7 @@
     compare = null; shownResult = resultProp; shownScope = scope;
   });
 
+  $effect(() => { if (flow.pending.size === 0) pendingOnly = false; }); // the filter ends with the last draft
   // Tell the store how many un-applied edits the active tab holds (a tab
   // close asks before discarding them). Explorer grids only.
   $effect(() => {
@@ -727,89 +726,34 @@
   }
 
   // ── Sort (client-side, over the filtered view) ───────────────────────────────
-  // One active sort column at a time, cycling none → asc → desc → none. Type-
-  // aware: numeric compare when both sides are numbers, else case-insensitive
-  // localeCompare; NULL/undefined/complex always sort last in either direction.
+  // A header click cycles the primary column none → asc → desc → none; Shift+
+  // click adds / flips / drops a secondary key (grid-sort.ts compares).
   let sortCol = $state<number | null>(null);
   let sortDir = $state<'asc' | 'desc' | null>(null);
   const sorting = $derived(sortCol !== null && sortDir !== null);
 
-  function cycleSort(colIndex: number): void {
-    if (sortCol !== colIndex) {
-      sortCol = colIndex;
-      sortDir = 'asc';
-    } else if (sortDir === 'asc') {
-      sortDir = 'desc';
-    } else {
-      sortCol = null;
-      sortDir = null;
-    }
+  /** Secondary sort keys after sortCol / sortDir (Shift+click a header, C-218). */
+  let sortThen = $state<SortKey[]>([]);
+  const sortKeys = $derived<SortKey[]>(sortCol !== null && sortDir !== null ? [{ col: sortCol, dir: sortDir }, ...sortThen] : []);
+  function setSort(col: number | null, dir: 'asc' | 'desc' | null = null): void { [sortCol, sortDir, sortThen] = [col, col === null ? null : dir, []]; }
+  function cycleSort(colIndex: number, add = false): void {
+    if (add && sorting && colIndex !== sortCol) sortThen = toggleThen(sortThen, colIndex);
+    else if (sortCol !== colIndex) setSort(colIndex, 'asc');
+    else if (sortDir === 'asc') sortDir = 'desc';
+    else setSort(null);
   }
 
-  function numericVal(v: unknown): number | null {
-    if (typeof v === 'number') return Number.isFinite(v) ? v : null;
-    if (typeof v === 'bigint') return Number(v);
-    if (typeof v === 'string' && v.trim() !== '' && /^-?\d+(\.\d+)?$/.test(v.trim())) return Number(v);
-    return null;
-  }
-  /** NULL/undefined/objects are "empty" → always last regardless of direction. */
-  function isEmptyVal(v: unknown): boolean {
-    return v === null || v === undefined || isComplex(v);
-  }
-
-  // ONE collator for every comparison: `localeCompare(…, { sensitivity })`
-  // built a fresh collator per call in JSC — ~1.5 s to sort 100k strings.
-  const SORT_COLLATOR = new Intl.Collator(undefined, { sensitivity: 'base' });
-
-  // Final displayed rows: filter first, then sort (stable). Both in-memory.
-  // Each value's sort key (empty? / number / string) is computed ONCE per sort
-  // instead of per comparison (~1.7M comparisons at 100k rows).
-  // The last sorted view is kept per rows array: switching back to a sorted
-  // tab skips the 100k-string collator sort (150–400 ms in JSC).
+  // Final displayed rows: filter first, then sort (grid-sort.ts, stable). The
+  // last sorted view is kept per rows array: switching back to a sorted tab
+  // skips the 100k-string collator sort (150–400 ms in JSC).
+  /** "Changed rows only" in the pending bar (C-281): the view keeps rows with a parked draft. */
+  let pendingOnly = $state(false);
   const viewRows = $derived.by<{ row: unknown[]; idx: number }[]>(() => {
-    const base = filteredRows;
-    if (!sorting || sortCol === null || sortDir === null) return base;
-    const col = sortCol;
-    const factor = sortDir === 'asc' ? 1 : -1;
-    return memoSort(liveRows, base, `${col}|${sortDir}`, () => sortView(base, col, factor));
+    const base = pendingOnly && flow.pending.size > 0 ? filteredRows.filter((r) => flow.pending.has(r.idx)) : filteredRows;
+    if (!sortKeys.length) return base;
+    const keys = sortKeys;
+    return memoSort(liveRows, base, keys.map((k) => `${k.col}|${k.dir}`).join(','), () => sortView(base, keys));
   });
-  function sortView(base: { row: unknown[]; idx: number }[], col: number, factor: number): { row: unknown[]; idx: number }[] {
-    const n = base.length;
-    const empty = new Uint8Array(n);
-    const nums = new Float64Array(n);
-    const isNum = new Uint8Array(n);
-    const strs: string[] = new Array(n);
-    for (let i = 0; i < n; i++) {
-      const v = base[i].row[col];
-      if (isEmptyVal(v)) {
-        empty[i] = 1;
-        strs[i] = '';
-        continue;
-      }
-      const num = numericVal(v);
-      if (num !== null) {
-        isNum[i] = 1;
-        nums[i] = num;
-      }
-      strs[i] = String(v);
-    }
-    const order = new Array<number>(n);
-    for (let i = 0; i < n; i++) order[i] = i;
-    order.sort((a, b) => {
-      // Empty values pinned to the bottom in BOTH directions.
-      if (empty[a] || empty[b]) {
-        if (empty[a] && empty[b]) return a - b;
-        return empty[a] ? 1 : -1;
-      }
-      // Equal doubles may be distinct 64-bit ids (exact digit strings): order those exactly.
-      const cmp = isNum[a] && isNum[b] ? nums[a] - nums[b] || exactIntTie(base[a].row[col], base[b].row[col]) : SORT_COLLATOR.compare(strs[a], strs[b]);
-      if (cmp !== 0) return cmp * factor;
-      return a - b; // stable tiebreak
-    });
-    const out = new Array<{ row: unknown[]; idx: number }>(n);
-    for (let i = 0; i < n; i++) out[i] = base[order[i]];
-    return out;
-  }
 
   // Filtered/sorted rows as plain objects (for the JSON / vertical views),
   // capped. `idx` is the ORIGINAL liveRows index so per-document edits can
@@ -1114,9 +1058,9 @@
     const col = result?.columns[ci]?.name;
     if (!col) return;
     showMenu(e, [
-      { label: 'Sort ascending', icon: 'arrowUp', action: () => { sortCol = ci; sortDir = 'asc'; } },
-      { label: 'Sort descending', icon: 'arrowDown', action: () => { sortCol = ci; sortDir = 'desc'; } },
-      { label: 'Clear sort', disabled: sortCol !== ci, action: () => { sortCol = null; sortDir = null; } },
+      { label: 'Sort ascending', icon: 'arrowUp', action: () => setSort(ci, 'asc') },
+      { label: 'Sort descending', icon: 'arrowDown', action: () => setSort(ci, 'desc') },
+      { label: 'Clear sort', disabled: sortCol !== ci, action: () => setSort(null) },
       { separator: true },
       ...(hosted ? [{ label: `Filter by ${col}…`, icon: 'search' as const, action: () => database.addColumnFilter(col) }] : []),
       { label: 'Copy column name', icon: 'file', action: () => copyWithToast(col) },
@@ -1915,7 +1859,7 @@
           onrange={(s) => (rangeSummary = s)}
           oncellmenu={cellMenu}
           onheadermenu={headerMenu}
-          oncyclesort={cycleSort}
+          oncyclesort={cycleSort} sortThen={sortThen}
         />
         {#if !mini}
           <RowDetail open={showDetail} ontoggle={toggleDetail}
@@ -1943,6 +1887,7 @@
           is written until you review &amp; run.
         </span>
         <span class="pending-spacer"></span>
+        <button class="btn small ghost" aria-pressed={pendingOnly} title="Show only the rows with a pending change" onclick={() => (pendingOnly = !pendingOnly)}>{pendingOnly ? 'Show all rows' : 'Changed rows only'}</button>
         <button class="btn small ghost" title="Discard every pending change (⌘Z in the grid brings them back)" onclick={() => flow.discardPending()}>Discard</button>
         <button class="btn small primary" onclick={() => flow.reviewPending()}>Review &amp; apply</button>
       </div>
@@ -1973,12 +1918,12 @@
         {/if}
         {#if sorting && sortCol !== null && sortDir !== null}
           <!-- A capped / paged result sorts only its loaded rows: the chip says so and offers an ORDER BY re-run. -->
-          <SortChip name={result.columns[sortCol].name} dir={sortDir} loaded={result.truncated || (showPager && (hasNextPage || offset > 0)) ? liveRows.length : null}
+          <SortChip name={sortKeys.map((k) => result.columns[k.col]?.name).join(', ')} dir={sortDir} loaded={result.truncated || (showPager && (hasNextPage || offset > 0)) ? liveRows.length : null}
             scopeLabel={ranNode}
-            serverSql={serverSortSql(database.tab?.statement, statement, result.columns, sortCol, sortDir, engine)} onclear={() => { sortCol = null; sortDir = null; }}
+            serverSql={serverSortSql(database.tab?.statement, statement, result.columns, sortCol, sortDir, engine, sortThen)} onclear={() => setSort(null)}
             onserver={(q) => {
               if (connectionId && database.selectedConnId !== connectionId) { toasts.info('Connection changed', 'Switch back to that connection before re-sorting on the server.'); return; }
-              sortCol = null; sortDir = null; database.setStatementFromCellFilter(q); void database.runQuery(undefined, ranNode);
+              setSort(null); database.setStatementFromCellFilter(q); void database.runQuery(undefined, ranNode);
             }} />
         {/if}
         <span class="dot">·</span>

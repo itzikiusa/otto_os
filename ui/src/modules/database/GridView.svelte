@@ -43,6 +43,8 @@
     searchLc: string;
     sortCol: number | null;
     sortDir: 'asc' | 'desc' | null;
+    /** Secondary sort keys (Shift+click), shown as ▲2 / ▼3 on their headers. */
+    sortThen?: { col: number; dir: 'asc' | 'desc' }[];
     /** Column-name signature of the result — widths, order + scroll reset when it changes. */
     resetToken: string;
     /** Show the per-column filter row under the header. */
@@ -70,7 +72,7 @@
         hasCustomLayout: boolean;
       },
     ) => void;
-    oncyclesort: (ci: number) => void;
+    oncyclesort: (ci: number, add?: boolean) => void;
     hidden?: string[]; // column names hidden in this tab (header menu → Hide column; hidden-cols.svelte.ts)
     layoutKey?: string | null; // a table view's key: order / pins / widths persist per table (grid-layout.ts)
   }
@@ -85,6 +87,7 @@
     searchLc,
     sortCol,
     sortDir,
+    sortThen = [],
     resetToken,
     filterRow = false,
     colFilters = {},
@@ -220,6 +223,7 @@
     }
     return map;
   });
+  const thenMark = (ci: number) => { const i = sortThen.findIndex((k) => k.col === ci); return i < 0 ? '' : `${sortThen[i].dir === 'asc' ? '▲' : '▼'}${i + 2}`; };
   function togglePin(ci: number): void { pinnedCols = pinnedCols.includes(ci) ? pinnedCols.filter((x) => x !== ci) : [...pinnedCols, ci]; }
   function resetColumnLayout(): void {
     colWidths = {};
@@ -1015,14 +1019,14 @@
     {#if mini}
       <span class="th-inner one-line"><span class="th-name">{c.name}</span>{#if c.type_hint}<span class="th-type">{c.type_hint}</span>{/if}</span>
     {:else}
-      <button class="th-sort" type="button" draggable="true" ondragstart={(e) => onHeadDragStart(e, pos)} ondragend={onHeadDragEnd} onclick={() => oncyclesort(ci)}>
+      <button class="th-sort" type="button" draggable="true" ondragstart={(e) => onHeadDragStart(e, pos)} ondragend={onHeadDragEnd} onclick={(e) => oncyclesort(ci, e.shiftKey)} title="Sort — Shift+click adds a secondary sort">
         <span class="th-inner">
           <span class="th-line">
             {#if pinCh !== null}<span class="th-pin" title="Pinned column"><Icon name="pin" size={12} /></span>{/if}
             <span class="th-name">{c.name}</span>
             {#if isPk}<span class="th-pk" title={flow.engine === 'mongodb' ? 'Document key: a change is reviewed as a copy under the new _id, then a delete of the old one' : flow.editByUniqueKey ? 'Unique key, identifies the row (read-only)' : 'Primary key (read-only)'}>{flow.editByUniqueKey ? 'KEY' : 'PK'}</span>{/if}
             {#if fkTargets && fkTargets.length > 0}<span class="th-fk" title="Foreign key → {fkTargets.join(', ')}">FK</span>{/if}
-            <span class="th-sort-ind" class:on={sortCol === ci} aria-hidden="true">{sortCol === ci ? (sortDir === 'asc' ? '▲' : '▼') : '↕'}</span>
+            <span class="th-sort-ind" class:on={sortCol === ci || !!thenMark(ci)} aria-hidden="true">{sortCol === ci ? (sortDir === 'asc' ? '▲' : '▼') : thenMark(ci) || '↕'}</span>
           </span>
           <span class="th-type">{c.type_hint ?? ' '}{#if zoneOf(c)}<span class="th-zone" data-testid="db-col-zone"> · {zoneOf(c)?.label}</span>{/if}</span>
         </span>
