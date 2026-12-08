@@ -1768,9 +1768,16 @@ fn format_table_ddl(
     out
 }
 
-/// `SET search_path TO "<schema>"` — the Postgres analogue of MySQL's `USE`.
+/// The selected schema put in FRONT of the role/database default path — the
+/// Postgres analogue of MySQL's `USE`. Replacing the whole path cut `public`
+/// and extension schemas (`citext`, PostGIS, `uuid_generate_v4()`) out of a
+/// schema-scoped tab (C-026).
 fn set_search_path_sql(schema: &str) -> String {
-    format!("SET search_path TO {}", quote_ident(schema))
+    format!(
+        "RESET search_path; SELECT set_config('search_path', \
+         concat_ws(', ', '{}', nullif(current_setting('search_path'), '')), false)",
+        quote_ident(schema).replace('\'', "''")
+    )
 }
 
 /// Capture the backend PID (`pg_backend_pid()`) so a concurrent cancel can
@@ -3059,8 +3066,9 @@ mod tests {
         assert_eq!(quote_ident("plain"), "\"plain\"");
         assert_eq!(quote_ident("we\"ird"), "\"we\"\"ird\"");
         assert_eq!(
-            set_search_path_sql("public"),
-            "SET search_path TO \"public\""
+            set_search_path_sql("we'ird"),
+            "RESET search_path; SELECT set_config('search_path', \
+             concat_ws(', ', '\"we''ird\"', nullif(current_setting('search_path'), '')), false)"
         );
     }
 
@@ -3071,7 +3079,10 @@ mod tests {
     fn session_setup_is_always_explicit() {
         assert_eq!(
             session_setup_sql(Some("shop"), Some(5000)),
-            "SET search_path TO \"shop\"; SET statement_timeout = 5000; SELECT pg_backend_pid()"
+            format!(
+                "{}; SET statement_timeout = 5000; SELECT pg_backend_pid()",
+                set_search_path_sql("shop")
+            )
         );
         assert_eq!(
             session_setup_sql(None, None),
@@ -3087,13 +3098,16 @@ mod tests {
     fn per_run_setup_is_one_round_trip() {
         for (schema, timeout) in [(Some("s"), Some(10)), (None, None), (Some("a"), None)] {
             let sql = session_setup_sql(schema, timeout);
-            // One script; the pid is its only row-returning statement, last.
+            // One script; the pid is its last row-returning statement.
             assert!(sql.ends_with("; SELECT pg_backend_pid()"), "{sql}");
-            assert_eq!(sql.matches("SELECT").count(), 1, "{sql}");
+            assert_eq!(sql.matches("pg_backend_pid").count(), 1, "{sql}");
         }
         assert_eq!(
             governed_begin_sql(Some("shop"), Some(250)),
-            "BEGIN READ ONLY; SET search_path TO \"shop\"; SET LOCAL statement_timeout = 250"
+            format!(
+                "BEGIN READ ONLY; {}; SET LOCAL statement_timeout = 250",
+                set_search_path_sql("shop")
+            )
         );
         assert_eq!(
             governed_begin_sql(None, Some(0)),

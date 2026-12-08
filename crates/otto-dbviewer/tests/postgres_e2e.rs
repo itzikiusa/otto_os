@@ -769,3 +769,30 @@ async fn postgres_returning_rows_reach_the_grid() {
         .expect("run");
     assert_eq!(res.rows, vec![vec![json!(1)], vec![json!(2)]]);
 }
+
+/// A schema-scoped tab still resolves objects in `public` (C-026).
+#[tokio::test]
+#[ignore]
+async fn postgres_schema_scope_keeps_public_on_the_path() {
+    if gated() {
+        return;
+    }
+    let d = PostgresDriver::default();
+    let scoped = |stmt: &str| QueryRequest {
+        node: Some("db:reporting".into()),
+        ..query(stmt)
+    };
+    let res = d
+        .run(&cfg(), &scoped("SHOW search_path"))
+        .await
+        .expect("run");
+    let path = res.rows[0][0].as_str().unwrap().to_string();
+    assert!(
+        path.starts_with("reporting") || path.starts_with("\"reporting\""),
+        "{path}"
+    );
+    assert!(path.contains("public"), "{path}");
+    d.run(&cfg(), &scoped("SELECT count(*) FROM customers"))
+        .await
+        .expect("a public table resolves from a schema-scoped tab");
+}
