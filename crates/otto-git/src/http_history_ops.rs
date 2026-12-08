@@ -31,6 +31,10 @@ pub(super) struct ResetReq {
     expected_head: Option<String>,
     /// A recovery stash to re-apply after the reset (Undo of a hard reset).
     restore: Option<String>,
+    /// Refuse (409) when HEAD is already on a remote (G-139 "Undo last
+    /// commit": moving a published commit away rewrites shared history).
+    #[serde(default)]
+    unpublished_only: bool,
 }
 
 /// Reset the current branch to a commit (G-163); a hard reset first saves
@@ -44,6 +48,14 @@ pub(super) async fn repo_reset(
     let lock = repo_lock(&id);
     let g = lock.lock().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
+    if req.unpublished_only {
+        if let Some(remote) = git.head_remote_refs().await?.first() {
+            return Err(otto_core::Error::Conflict(format!(
+                "This commit is already on {remote}: undoing it would rewrite published history"
+            ))
+            .into());
+        }
+    }
     let (old_head, backup) = git
         .reset_to(
             req.sha.trim(),

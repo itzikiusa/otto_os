@@ -12,7 +12,7 @@
   import { api, isAbortError } from '../../lib/api/client';
   import { gitApi } from '../../lib/api/git';
   import type {
-    CommitConfig, CommitInfo, DiffResp, DiscardReq, DraftCommitMessageResp, FileChange, HeadRemotesResp, PushTarget, RepoStatusResp, StageHunkResp,
+    CommitConfig, CommitInfo, DiffResp, DiscardReq, DraftCommitMessageResp, FileChange, HeadRemotesResp, PushTarget, RepoStatusResp, ResetResp, StageHunkResp,
   } from '../../lib/api/types';
   import { amendPublishedAt } from './refTracking';
   import { wipDiffUrl } from './wip/wipDiffUrl';
@@ -764,7 +764,13 @@
       const message = submittedSubject.trim() + (submittedBody.trim() ? `\n\n${submittedBody.trim()}` : '');
       if (virtualAll) await git.stage(repoId, inStaged.map((c) => c.path));
       const r = await git.commit(repoId, { message, amend, sign: signCfg || signOn ? signOn : undefined });
-      toasts.success('Committed', r.sha.slice(0, 8));
+      // G-139: Undo = soft reset to the parent, refused once pushed or when HEAD moved; the message comes back.
+      const undo = async () => {
+        onstatus((await api.post<ResetResp>(`/repos/${repoId}/reset`, { sha: `${r.sha}~1`, mode: 'soft', expected_head: r.sha, unpublished_only: true })).status);
+        if (!subject.trim() && !body.trim()) [subject, body] = [submittedSubject, submittedBody];
+        toasts.info('Commit undone', 'Its changes are staged again.');
+      };
+      toasts.push('success', 'Committed', r.sha.slice(0, 8), 10_000, amend ? {} : { action: { label: 'Undo', run: undo } });
       if (subject === submittedSubject) subject = '';
       if (body === submittedBody) body = '';
       draftedAt = null;

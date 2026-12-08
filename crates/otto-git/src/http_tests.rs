@@ -2304,3 +2304,66 @@ async fn a_dropped_write_still_bumps_the_status_generation() {
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     assert!(crate::status_cache::generation(id) > before);
 }
+
+
+/// G-139: "Undo last commit" is a soft reset to the parent that keeps the
+/// changes staged, refused once the commit is on a remote and when HEAD moved.
+#[tokio::test]
+async fn undo_last_commit_keeps_changes_and_refuses_published_or_moved_heads() {
+    use super::history_routes::{repo_reset, ResetReq};
+    let (_pool, ctx, user, ws) = fixture().await;
+    let dir = init_git_repo().await;
+    let sh = |args: &[&str]| {
+        let out = std::process::Command::new("git").args(args).current_dir(&dir).output().expect("spawn git");
+        assert!(out.status.success(), "git {args:?} failed");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    sh(&["config", "user.email", "otto@test.local"]);
+    sh(&["config", "user.name", "Otto Test"]);
+    sh(&["config", "commit.gpgsign", "false"]);
+    std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+    sh(&["add", "-A"]);
+    sh(&["commit", "-q", "-m", "first"]);
+    let first = sh(&["rev-parse", "HEAD"]);
+    std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+    sh(&["commit", "-q", "-am", "second"]);
+    let second = sh(&["rev-parse", "HEAD"]);
+    let repo = ctx
+        .store
+        .create_repo(NewRepo {
+            workspace_id: ws.clone(),
+            name: "undo2".into(),
+            path: dir.to_string_lossy().into_owned(),
+            remote_url: None,
+            provider: None,
+            git_account_id: None,
+        })
+        .await
+        .unwrap();
+    let undo = |expected: &str| {
+        let req: ResetReq = serde_json::from_value(serde_json::json!({
+            "sha": format!("{expected}~1"), "mode": "soft", "expected_head": expected, "unpublished_only": true,
+        }))
+        .unwrap();
+        repo_reset(State(dyn_ctx(&ctx)), Extension(auth(&user, false)), Path(repo.id.clone()), Json(req))
+    };
+
+    // A stale expected head is refused and moves nothing.
+    assert!(matches!(undo(&first).await, Err(_)), "stale expected_head must be refused");
+    assert_eq!(sh(&["rev-parse", "HEAD"]), second);
+
+    // Published: a remote-tracking ref containing HEAD → 409, nothing moved.
+    sh(&["update-ref", "refs/remotes/origin/main", &second]);
+    let err = undo(&second).await.err().expect("published commit must be refused");
+    assert!(format!("{err:?}").contains("origin/main"), "{err:?}");
+    assert_eq!(sh(&["rev-parse", "HEAD"]), second);
+
+    // Unpublished: HEAD goes back to the parent, the change stays staged.
+    sh(&["update-ref", "-d", "refs/remotes/origin/main"]);
+    let r = undo(&second).await.unwrap().0;
+    assert_eq!(r.old_head, second);
+    assert_eq!(sh(&["rev-parse", "HEAD"]), first);
+    assert_eq!(sh(&["diff", "--cached", "--name-only"]), "a.txt");
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "two\n");
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
