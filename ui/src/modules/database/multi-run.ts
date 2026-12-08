@@ -4,6 +4,7 @@
 
 import type {
   DbClusterMode,
+  DbMultiRunJob,
   DbMultiRunPlan,
   DbMultiRunSummary,
   DbMultiRunTarget,
@@ -131,4 +132,52 @@ export function clusterLine(c: NonNullable<DbMultiRunPlan['targets'][number]['cl
     default:
       return 'No ON CLUSTER';
   }
+}
+
+/** A target picker selection: connections in pick order and the scopes picked on each. */
+export interface TargetSelection {
+  order: string[];
+  picks: Record<string, string[]>;
+}
+
+/** A selection saved under a name for "Run on…" (per workspace, in localStorage). */
+export interface TargetGroup extends TargetSelection {
+  name: string;
+}
+
+/** The selection that targets only the targets a job's failed runs went to. */
+export function failedTargets(job: Pick<DbMultiRunJob, 'items' | 'targets'>): TargetSelection {
+  const out: TargetSelection = { order: [], picks: {} };
+  for (const it of job.items) {
+    const t = job.targets[it.target];
+    if (it.status !== 'failed' || !t) continue;
+    const scopes = (out.picks[t.connection_id] ??= (out.order.push(t.connection_id), []));
+    if (!scopes.includes(t.node ?? DEFAULT_SCOPE)) scopes.push(t.node ?? DEFAULT_SCOPE);
+  }
+  return out;
+}
+
+/** A saved group narrowed to the connections that still exist: a deleted
+ *  member is dropped, never run on. */
+export function liveGroup(g: TargetGroup, live: ReadonlySet<string>): TargetSelection {
+  const order = g.order.filter((id) => live.has(id));
+  return { order, picks: Object.fromEntries(order.map((id) => [id, [...(g.picks[id] ?? [])]])) };
+}
+
+export const groupsKey = (workspaceId: string): string => `otto_db_multirun_groups:${workspaceId}`;
+
+/** The saved groups in `raw` (localStorage text); anything malformed reads as none. */
+export function readGroups(raw: string | null): TargetGroup[] {
+  try {
+    const v: unknown = JSON.parse(raw ?? '[]');
+    if (!Array.isArray(v)) return [];
+    return v.filter((g) => typeof g?.name === 'string' && Array.isArray(g.order) && g.picks && typeof g.picks === 'object');
+  } catch {
+    return [];
+  }
+}
+
+/** `groups` with `g` saved under its name (replacing one of that name), by name. */
+export function withGroup(groups: readonly TargetGroup[], g: TargetGroup): TargetGroup[] {
+  return [...groups.filter((x) => x.name !== g.name), g].sort((a, b) => a.name.localeCompare(b.name));
 }

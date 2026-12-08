@@ -67,3 +67,34 @@ test('cluster lines explain the decision', () => {
   );
   assert.equal(mr.clusterLine({ ...base, mode: 'off', source: 'not_needed' }), 'ON CLUSTER off');
 });
+
+test('Re-run failed selects only the targets a failed run went to (C-089)', () => {
+  const targets = [
+    { connection_id: 'a', node: null },
+    { connection_id: 'b', node: 'shop' },
+    { connection_id: 'b', node: 'crm' },
+  ];
+  const items = [
+    { target: 0, status: 'ok' },
+    { target: 1, status: 'failed' },
+    { target: 1, status: 'failed' },
+    { target: 2, status: 'skipped' },
+  ];
+  assert.deepEqual(plain(mr.failedTargets({ targets, items })), { order: ['b'], picks: { b: ['shop'] } });
+  assert.deepEqual(plain(mr.buildTargets(['b'], { b: ['shop'] }, { mode: 'auto' }).map((t: any) => [t.connection_id, t.node])), [['b', 'shop']]);
+  const def = mr.failedTargets({ targets, items: [{ target: 0, status: 'failed' }] });
+  assert.deepEqual(plain(mr.buildTargets(def.order, def.picks, { mode: 'auto' }).map((t: any) => t.node)), [null], 'the default database stays the default');
+});
+
+test('saved target groups round-trip and drop deleted connections (C-101)', () => {
+  const g = { name: 'stg', order: ['a', 'gone', 'b'], picks: { a: [], gone: ['x'], b: ['shop'] } };
+  const saved = JSON.stringify(mr.withGroup(mr.withGroup([], { name: 'zeta', order: ['a'], picks: { a: [] } }), g));
+  const back = mr.readGroups(saved);
+  assert.deepEqual(plain(back.map((x: any) => x.name)), ['stg', 'zeta'], 'sorted by name');
+  assert.deepEqual(plain(mr.liveGroup(back[0], new Set(['a', 'b']))), { order: ['a', 'b'], picks: { a: [], b: ['shop'] } });
+  assert.deepEqual(plain(mr.liveGroup(back[0], new Set()).order), [], 'every member gone: nothing to run on');
+  assert.equal(mr.withGroup(back, { ...g, order: ['a'] }).length, 2, 'saving under the same name replaces it');
+  assert.equal(mr.readGroups('not json').length, 0);
+  assert.equal(mr.readGroups('[{"name":1}]').length, 0);
+  assert.equal(mr.groupsKey('w1'), 'otto_db_multirun_groups:w1');
+});
