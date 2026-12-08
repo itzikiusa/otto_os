@@ -324,3 +324,10 @@ test('runPushPreflight blocks push when user declines danger confirmation and al
   assert.equal(bypassed.ok, true);
   if (bypassed.ok) assert.equal(bypassed.bypassed, true);
 });
+
+test('formatPreflightSummary says when part of the push could not be checked (G-010)', () => {
+  const s = formatPreflightSummary({ ok: false, incomplete: true, commits_ahead: 1200 });
+  assert.match(s, /Part of this push could not be checked/);
+  assert.doesNotMatch(s, /flagged an issue/);
+  assert.doesNotMatch(formatPreflightSummary({ ok: false }), /could not be checked/);
+});
