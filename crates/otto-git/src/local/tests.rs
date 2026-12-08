@@ -3586,3 +3586,29 @@ async fn cherry_pick_prediction_matches_the_real_pick() {
     let _ = git.cherry_pick(&conflicting).await;
     assert_eq!(git.conflicted_paths().await.unwrap(), vec!["c.txt"]);
 }
+
+/// G-191: local branches carry their tip's commit time and author.
+#[tokio::test]
+async fn refs_carry_each_local_tip_time_and_author() {
+    let (_tmp, dir) = fixture_on_branch("main");
+    sh_git(&dir, &["checkout", "-q", "-b", "old"]);
+    write(&dir, "old.txt", "old\n");
+    sh_git(&dir, &["add", "."]);
+    #[allow(clippy::disallowed_methods)] // fixture setup: blocking git is fine here
+    let out = std::process::Command::new("git")
+        .current_dir(&dir)
+        .env("GIT_COMMITTER_DATE", "2001-09-09T01:46:40Z")
+        .args(["-c", "user.name=Ada", "commit", "-qm", "old work"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    sh_git(&dir, &["checkout", "-q", "main"]);
+
+    let refs = LocalGit::new(&dir).refs_with_base(None).await.unwrap();
+    let old = refs.local.iter().find(|b| b.name == "old").unwrap();
+    assert_eq!(old.tip_time, 1_000_000_000);
+    assert_eq!(old.tip_author, "Ada");
+    let main = refs.local.iter().find(|b| b.name == "main").unwrap();
+    assert!(main.tip_time > old.tip_time);
+    assert!(refs.remote.iter().all(|b| b.tip_time == 0));
+}

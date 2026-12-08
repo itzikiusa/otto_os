@@ -205,6 +205,15 @@ pub struct RefBranch {
     /// responses that predate the field.
     #[serde(default)]
     pub sha: String,
+    /// Commit time of a local branch's tip (unix seconds): sorts branches by
+    /// recent work and shows their age (G-191). 0 for remote refs and older
+    /// responses.
+    #[serde(default)]
+    pub tip_time: i64,
+    /// Author of a local branch's tip commit. Empty for remote refs and older
+    /// responses.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tip_author: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

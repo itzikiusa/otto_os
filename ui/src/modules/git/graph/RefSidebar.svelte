@@ -17,7 +17,8 @@
   import { gitPhoneMenu } from '../gitPhoneMenu.svelte';
   import { branchTracking } from '../refTracking';
   import { planSection } from '../ref-budget';
-  import { groupBranches, midParts, type BranchFolder, type BranchLeaf } from '../ref-menus';
+  import { groupBranches, midParts, recentBranches, type BranchFolder, type BranchLeaf } from '../ref-menus';
+  import { rel } from '../../../lib/stores/now.svelte';
   import RefSideLists from './RefSideLists.svelte';
   import RefDialogs from './RefDialogs.svelte';
   import { createRefDrag } from './refDrag.svelte';
@@ -138,7 +139,9 @@
   );
 
   // Grouped once per `refs` / filter change.
-  const groupedLocal = $derived(groupBranches(filteredLocal));
+  /** Local branches newest-first with their age (G-191), instead of A–Z folders. */
+  let recent = $state(false);
+  const groupedLocal = $derived(recent ? recentBranches(filteredLocal) : groupBranches(filteredLocal));
   const groupedRemote = $derived(groupBranches(filteredRemote));
 
   // A repo with thousands of `origin/*` branches must not mount thousands of
@@ -274,6 +277,10 @@
       <Icon name="dot" size={12} />
     {/if}
     {@render refName(leaf.label)}
+    {#if recent && b.tip_time}
+      {@const when = new Date(b.tip_time * 1000)}
+      <span class="ref-age dim" title="Last commit {when.toLocaleString()}{b.tip_author ? ` by ${b.tip_author}` : ''}">{rel(when.toISOString(), { compact: true })}</span>
+    {/if}
     {#if into.length > 0}{@render mergedMark(b, into)}{/if}
     {#if wtElsewhere}
       <span class="wt-open-hint" title="Open worktree (do not switch branch)">open worktree</span>
@@ -411,7 +418,10 @@
   {#if refs}
     <div class="refs-panel">
       <SideSection title="Local" count={filteredLocal.length} bind:open={() => (filtering ? filteredLocal.length > 0 : localOpen), (v) => { if (!filtering) localOpen = v; }}>
-        {#snippet actions()}{@render cleanup('local', refs.local)}{/snippet}
+        {#snippet actions()}
+          <button class="icon-btn" aria-pressed={recent} title={recent ? 'Sorted by last commit — click for A–Z' : 'Sort by last commit'} aria-label="Sort local branches by last commit" onclick={() => (recent = !recent)}><Icon name="clock" size={12} /></button>
+          {@render cleanup('local', refs.local)}
+        {/snippet}
         {@render branchRows('local', filteredLocal, preparedLocal)}
       </SideSection>
       <SideSection title="Remote" count={filteredRemote.length} bind:open={() => (filtering ? filteredRemote.length > 0 : remoteOpen), (v) => { if (!filtering) remoteOpen = v; }}>
@@ -546,6 +556,7 @@
   }
   /* Compact "also tracked on remote" glyph that replaces a redundant
      origin/<same-name> upstream string, so the branch NAME keeps the row width. */
+  .ref-age { flex-shrink: 0; font-size: var(--fs-xs); }
   .ref-track {
     flex-shrink: 0;
     display: inline-flex;

@@ -230,3 +230,11 @@ test('G-164: a cherry-pick predicted to conflict asks first; a clean one runs at
   await unknown.a.cherryPick(c);
   assert.equal(unknown.mutated.length, 1);
 });
+
+test('G-191: "Recent" lists local branches newest tip first, flat; untimed ones follow by name', () => {
+  const { recentBranches } = loadSource(git('ref-menus.ts'), {});
+  const b = (name: string, tip_time?: number) => ({ name, is_current: false, upstream: null, remote: false, tip_time });
+  const { loose, folders } = recentBranches([b('feat/a', 100), b('main', 300), b('zeta'), b('alpha'), b('feat/b', 200)]);
+  assert.deepEqual(loose.map((l: { label: string }) => l.label), ['main', 'feat/b', 'feat/a', 'alpha', 'zeta']);
+  assert.equal(folders.length, 0);
+});
