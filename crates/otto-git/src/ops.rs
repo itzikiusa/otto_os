@@ -72,7 +72,48 @@ pub struct RemoteInfo {
 pub enum RemoteOp {
     Add,
     SetUrl,
+    /// A separate push URL (`remote set-url --push`, G-206).
+    SetPushUrl,
+    /// `remote rename` to `new_name`; `branch.*.remote` follows (G-206).
+    Rename,
     Remove,
+}
+
+/// `POST /repos/{id}/remote-check` (G-207): what `git ls-remote` said about
+/// a URL — `result` is reachable | auth | not_found | unreachable | error.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct RemoteCheck {
+    pub result: &'static str,
+    pub message: String,
+}
+
+/// The kind of answer a failed `ls-remote` gave, from git's stderr.
+pub(crate) fn classify_remote_check(ok: bool, stderr: &str) -> &'static str {
+    let e = stderr.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| e.contains(w));
+    if ok {
+        "reachable"
+    } else if has(&[
+        "authentication failed",
+        "could not read username",
+        "terminal prompts disabled",
+        "permission denied",
+        "403",
+        "401",
+    ]) {
+        "auth"
+    } else if has(&["not found", "does not appear to be a git repository", "404"]) {
+        "not_found"
+    } else if has(&[
+        "could not resolve host",
+        "connection refused",
+        "timed out",
+        "network is unreachable",
+    ]) {
+        "unreachable"
+    } else {
+        "error"
+    }
 }
 
 /// The repo's commit-signing configuration, so the WIP composer can pre-set its
@@ -281,7 +322,7 @@ impl LocalGit {
         validate_remote_name(name)?;
         Self::guard_ref(name)?;
         match op {
-            RemoteOp::Add | RemoteOp::SetUrl => {
+            RemoteOp::Add | RemoteOp::SetUrl | RemoteOp::SetPushUrl => {
                 let url = url
                     .map(str::trim)
                     .filter(|u| !u.is_empty())
@@ -289,13 +330,16 @@ impl LocalGit {
                         Error::Invalid("a url is required to add or re-point a remote".into())
                     })?;
                 validate_remote_url(url)?;
-                let sub = if op == RemoteOp::Add {
-                    "add"
-                } else {
-                    "set-url"
+                let args: &[&str] = match op {
+                    RemoteOp::Add => &["remote", "add"],
+                    RemoteOp::SetUrl => &["remote", "set-url"],
+                    _ => &["remote", "set-url", "--push"],
                 };
-                self.run(&["remote", sub, "--end-of-options", name, url])
+                self.run(&[args, &["--end-of-options", name, url]].concat())
                     .await?;
+            }
+            RemoteOp::Rename => {
+                return Err(Error::Invalid("a rename needs new_name".into()));
             }
             RemoteOp::Remove => {
                 self.run(&["remote", "remove", "--end-of-options", name])
@@ -303,6 +347,55 @@ impl LocalGit {
             }
         }
         self.remotes().await
+    }
+
+    /// Rename a remote (G-206); git moves its tracking refs and every
+    /// `branch.*.remote` that named it.
+    pub async fn remote_rename(&self, name: &str, new_name: &str) -> Result<Vec<RemoteInfo>> {
+        for n in [name, new_name] {
+            validate_remote_name(n)?;
+            Self::guard_ref(n)?;
+        }
+        self.run(&["remote", "rename", "--end-of-options", name, new_name])
+            .await?;
+        self.remotes().await
+    }
+
+    /// Test a URL before adding it (G-207): a non-prompting `ls-remote`,
+    /// at most 20 s; the message is git's last stderr line, userinfo stripped.
+    pub async fn remote_check(&self, url: &str) -> Result<RemoteCheck> {
+        let url = url.trim();
+        validate_remote_url(url)?;
+        let args = ["ls-remote", "--end-of-options", url, "HEAD"];
+        let run = self.run_remote_raw(&args, None);
+        let Ok(out) = tokio::time::timeout(std::time::Duration::from_secs(20), run).await else {
+            return Ok(RemoteCheck {
+                result: "unreachable",
+                message: "No answer within 20 s".into(),
+            });
+        };
+        let (ok, _, stderr, _) = out?;
+        let last = stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("");
+        Ok(RemoteCheck {
+            result: classify_remote_check(ok, &stderr),
+            message: last
+                .split(' ')
+                .map(|w| {
+                    if w.contains("://") {
+                        crate::local::strip_url_userinfo(w)
+                    } else {
+                        w.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+                .trim()
+                .to_string(),
+        })
     }
 
     /// [`LocalGit::commit`] plus an explicit signing choice: `Some(true)` → `-S`,
@@ -461,6 +554,25 @@ struct RemoteOpReq {
     name: String,
     #[serde(default)]
     url: Option<String>,
+    /// The new name for `op: "rename"`.
+    #[serde(default)]
+    new_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RemoteCheckReq {
+    url: String,
+}
+
+/// G-207: test a URL before adding it as a remote.
+async fn repo_remote_check(
+    State(s): State<Arc<dyn GitCtx>>,
+    Extension(user): Extension<AuthUser>,
+    Path(id): Path<Id>,
+    Json(req): Json<RemoteCheckReq>,
+) -> ApiResult<Json<RemoteCheck>> {
+    let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
+    Ok(Json(git.remote_check(&req.url).await?))
 }
 
 async fn repo_remote_op(
@@ -476,8 +588,11 @@ async fn repo_remote_op(
     let rlock = remote_lock(&id);
     let _rg = rlock.lock().await;
     let (repo, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
-    let remotes = git.remote_op(req.op, &req.name, req.url.as_deref()).await?;
-    if req.name == "origin" {
+    let remotes = match (req.op, req.new_name.as_deref()) {
+        (RemoteOp::Rename, Some(new)) => git.remote_rename(&req.name, new.trim()).await?,
+        _ => git.remote_op(req.op, &req.name, req.url.as_deref()).await?,
+    };
+    if req.name == "origin" || req.new_name.as_deref() == Some("origin") {
         crate::http::refresh_remote(&s, repo).await?;
     }
     Ok(Json(remotes))
@@ -502,6 +617,7 @@ pub fn router() -> Router<Arc<dyn GitCtx>> {
             "/repos/{id}/remotes",
             get(repo_remotes).post(repo_remote_op),
         )
+        .route("/repos/{id}/remote-check", post(repo_remote_check))
         .route("/repos/{id}/commit-config", get(repo_commit_config))
 }
 
@@ -838,6 +954,82 @@ mod tests {
             .unwrap();
         assert_eq!(remotes.len(), 1);
         assert_eq!(remotes[0].fetch_url, "git@example.com:otto/x.git");
+    }
+
+    /// G-206: a rename carries the tracking branches' `branch.*.remote`, and a
+    /// push URL is set apart from the fetch URL.
+    #[tokio::test]
+    async fn remote_rename_moves_tracking_config_and_push_url_is_separate() {
+        let (_tmp, dir) = repo();
+        sh_git(
+            &dir,
+            &["remote", "add", "origin", "https://example.com/otto/x.git"],
+        );
+        sh_git(&dir, &["config", "branch.main.remote", "origin"]);
+        sh_git(&dir, &["config", "branch.main.merge", "refs/heads/main"]);
+        let git = LocalGit::new(&dir);
+        let remotes = git.remote_rename("origin", "upstream").await.unwrap();
+        assert_eq!(remotes[0].name, "upstream");
+        let cfg = git.run(&["config", "branch.main.remote"]).await.unwrap();
+        assert_eq!(cfg.trim(), "upstream");
+        let remotes = git
+            .remote_op(
+                RemoteOp::SetPushUrl,
+                "upstream",
+                Some("git@example.com:me/x.git"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(remotes[0].fetch_url, "https://example.com/otto/x.git");
+        assert_eq!(remotes[0].push_url, "git@example.com:me/x.git");
+        assert!(matches!(
+            git.remote_rename("upstream", "-x").await,
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            git.remote_op(RemoteOp::Rename, "upstream", None).await,
+            Err(Error::Invalid(_))
+        ));
+    }
+
+    /// G-207: Test connection names what went wrong, from a fixture HTTP
+    /// server answering 404 or 401 (no credential helper, no prompt).
+    #[tokio::test]
+    async fn remote_check_reports_not_found_and_auth_required() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (_tmp, dir) = repo();
+        sh_git(&dir, &["config", "credential.helper", ""]);
+        let git = LocalGit::new(&dir);
+        for (status, want) in [("404 Not Found", "not_found"), ("401 Unauthorized", "auth")] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let server = tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(reply.as_bytes()).await;
+                }
+            });
+            let url = format!("http://127.0.0.1:{port}/otto/x.git");
+            let r = git.remote_check(&url).await.unwrap();
+            server.abort();
+            assert_eq!(r.result, want, "{status}: {r:?}");
+        }
+        assert!(matches!(
+            git.remote_check("file:///etc").await,
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(classify_remote_check(true, ""), "reachable");
+        assert_eq!(
+            classify_remote_check(
+                false,
+                "fatal: unable to access 'https://x/': Could not resolve host: x"
+            ),
+            "unreachable"
+        );
     }
 
     /// `remote -v` is parsed into one row per remote, and a credentialed URL is

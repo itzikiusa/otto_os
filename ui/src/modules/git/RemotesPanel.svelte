@@ -4,7 +4,7 @@
   // any `user:password@` userinfo already stripped by the daemon, so nothing
   // credentialed is ever rendered here. Push/checkout still use `origin`
   // explicitly — renaming or removing it does not re-point them.
-  import type { RemoteInfo, RemoteOpReq } from '../../lib/api/types';
+  import type { RemoteCheckResp, RemoteInfo, RemoteOpReq } from '../../lib/api/types';
   import { loadErrorText } from '../../lib/loadError';
   import { toastError } from '../../lib/toastError';
   import { api } from '../../lib/api/client';
@@ -53,38 +53,65 @@
       });
   });
 
-  /** `label` is the success title; `verb` names the failure ("Couldn’t add the remote"). */
-  async function send(req: RemoteOpReq, label: string, verb: string): Promise<void> {
+  /** `label` is the success title; `verb` names the failure ("Couldn’t add the
+   *  remote"). `inline`: the failure shows only under the form (G-206). */
+  async function send(req: RemoteOpReq, label: string, verb: string, inline = false): Promise<boolean> {
     busy = req.name;
     error = null;
     try {
       remotes = await api.post<RemoteInfo[]>(`/repos/${repoId}/remotes`, req);
-      if (req.name === 'origin') invalidatePr(repoId);
+      if (req.name === 'origin' || req.new_name === 'origin') invalidatePr(repoId);
       git.bumpRefs(repoId); // the toolbar re-reads whether any remote exists
       loadFailed = false;
-      toasts.success(label, req.name);
+      toasts.success(label, req.new_name ?? req.name);
+      return true;
     } catch (e) {
       error = loadErrorText(e);
-      toastError(`Couldn’t ${verb}`, e);
+      if (!inline) toastError(`Couldn’t ${verb}`, e);
+      return false;
     } finally {
       busy = '';
     }
   }
 
+  // G-206: one add form (name, URL, optional push URL); a rejected add keeps
+  // what was typed. G-207: Test runs a non-prompting ls-remote first.
+  let form = $state({ name: '', url: '', push: '' });
+  let check = $state<RemoteCheckResp | 'busy' | null>(null);
+  const CHECK_TEXT: Record<string, string> = {
+    reachable: 'Reachable',
+    auth: 'Needs sign-in or access',
+    not_found: 'Repository not found',
+    unreachable: 'Host unreachable',
+  };
+
+  async function testUrl(): Promise<void> {
+    check = 'busy';
+    try {
+      check = await api.post<RemoteCheckResp>(`/repos/${repoId}/remote-check`, { url: form.url.trim() });
+    } catch (e) {
+      check = { result: 'error', message: loadErrorText(e) };
+    }
+  }
+
   async function addRemote(): Promise<void> {
-    const name = await confirmer.promptText('Name for the new remote', {
-      title: 'Add remote',
-      confirmLabel: 'Next',
-      placeholder: 'upstream',
+    const { name, url, push } = { name: form.name.trim(), url: form.url.trim(), push: form.push.trim() };
+    if (!name || !url) return;
+    if (!(await send({ op: 'add', name, url }, 'Remote added', 'add the remote', true))) return;
+    form = { name: '', url: '', push: '' };
+    check = null;
+    if (push) await send({ op: 'set_push_url', name, url: push }, 'Push URL set', 'set the push URL');
+  }
+
+  async function renameRemote(r: RemoteInfo): Promise<void> {
+    const next = await confirmer.promptText(`New name for \`${r.name}\`. Branches tracking it follow the rename.`, {
+      title: 'Rename remote',
+      confirmLabel: 'Rename',
+      initial: r.name,
+      validate: (v) => (/^[A-Za-z0-9._/-]+$/.test(v.trim()) && !v.trim().startsWith('-') ? null : 'Letters, digits, . _ / - only'),
     });
-    if (!name) return;
-    const url = await confirmer.promptText(`Fetch/push URL for \`${name}\``, {
-      title: 'Add remote',
-      confirmLabel: 'Add',
-      placeholder: 'https://github.com/owner/repo.git',
-    });
-    if (!url) return;
-    await send({ op: 'add', name, url }, 'Remote added', 'add the remote');
+    if (!next || next.trim() === r.name) return;
+    await send({ op: 'rename', name: r.name, new_name: next.trim() }, 'Remote renamed', 'rename the remote');
   }
 
   async function editUrl(r: RemoteInfo): Promise<void> {
@@ -136,6 +163,9 @@
             >
               <Icon name="copy" size={13} />
             </button>
+            <button class="btn ghost small" disabled={busy === r.name} onclick={() => renameRemote(r)}>
+              Rename
+            </button>
             <button class="btn ghost small" disabled={busy === r.name} onclick={() => editUrl(r)}>
               Edit URL
             </button>
@@ -151,6 +181,18 @@
       </ul>
     {/if}
 
+    {#if !loading && !loadFailed}
+      <form id="rp-add-{repoId}" class="rp-add" aria-label="Add remote" onsubmit={(e) => { e.preventDefault(); void addRemote(); }}>
+        <input class="rp-in name" aria-label="Remote name" placeholder="Name (upstream)" bind:value={form.name} />
+        <input class="rp-in" aria-label="Fetch URL" placeholder="https://github.com/owner/repo.git" bind:value={form.url} oninput={() => (check = null)} />
+        <input class="rp-in" aria-label="Push URL (optional)" placeholder="Push URL (optional)" bind:value={form.push} />
+        <button type="button" class="btn small" disabled={!form.url.trim() || check === 'busy'} onclick={testUrl}>{check === 'busy' ? 'Testing…' : 'Test'}</button>
+        {#if check && check !== 'busy'}
+          <span class="rp-check" class:ok={check.result === 'reachable'} role="status">{CHECK_TEXT[check.result] ?? 'Couldn’t connect'}{check.result !== 'reachable' && check.message ? ` — ${check.message}` : ''}</span>
+        {/if}
+      </form>
+    {/if}
+
     {#if error && !loadFailed}
       <p class="rp-err" use:announceShown={{ text: error, assertive: true }}><Icon name="warning" size={12} /> {error}</p>
     {/if}
@@ -158,7 +200,7 @@
 
   {#snippet footer()}
     <button class="btn ghost" onclick={onclose}>Close</button>
-    <button class="btn primary" onclick={addRemote} disabled={!!busy}>Add remote</button>
+    <button class="btn primary" type="submit" form="rp-add-{repoId}" disabled={!!busy || !form.name.trim() || !form.url.trim()}>Add remote</button>
   {/snippet}
 </Modal>
 
@@ -207,6 +249,34 @@
     margin: 0;
     font-size: var(--fs-s);
     color: var(--text-dim);
+  }
+  .rp-add {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .rp-in {
+    flex: 1 1 12rem;
+    min-width: 0;
+    padding: 5px 8px;
+    color: var(--text);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    font-size: var(--fs-s);
+  }
+  .rp-in.name {
+    flex: 0 1 9rem;
+  }
+  .rp-check {
+    flex-basis: 100%;
+    font-size: var(--fs-xs);
+    color: var(--warning, var(--danger));
+    overflow-wrap: anywhere;
+  }
+  .rp-check.ok {
+    color: var(--success);
   }
   .rp-err {
     display: flex;
