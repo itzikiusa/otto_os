@@ -602,7 +602,14 @@
       execBase(tab.statement);
       return;
     }
-    execBase(currentStatement());
+    const stmt = currentStatement();
+    // On a blank line between two statements nothing is "at the cursor" —
+    // never fall through to execBase(''), which runs the whole buffer.
+    if (!stmt.trim()) {
+      toasts.info('No statement at the cursor', 'Put the cursor in a statement, or use Run all.');
+      return;
+    }
+    execBase(stmt);
   }
   /** The selection if there is one, else the statement under the cursor —
    *  what Run sends, and what Explain explains. */

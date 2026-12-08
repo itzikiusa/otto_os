@@ -41,6 +41,21 @@ test('a caret just past a line\'s ; runs that line, not the next statement', () 
   assert.equal(statementAtCursor('GET a\nGET b\n', 'GET a\n'.length, 'line'), 'GET b');
 });
 
+test('a trailing comment belongs to the statement before it; a blank line between runs nothing (C-085)', () => {
+  const sql = 'SELECT 1; -- note\nDELETE FROM t;';
+  assert.equal(statementAtCursor(sql, 'SELECT 1; -- note'.length), 'SELECT 1', 'end of the comment line');
+  assert.equal(statementAtCursor(sql, 'SELECT 1; -- no'.length), 'SELECT 1', 'inside the comment');
+  assert.equal(statementAtCursor(sql, sql.indexOf('DELETE')), 'DELETE FROM t', 'the next line is the next statement');
+  assert.equal(statementAtCursor('SELECT 1; # note\nDELETE FROM t;', 16), 'SELECT 1', 'MySQL # comment');
+  const gap = 'SELECT 1;\n\nDELETE FROM t;';
+  assert.equal(statementAtCursor(gap, 'SELECT 1;\n'.length), '', 'blank line between two statements');
+  const indented = 'SELECT 1;\n\n    DELETE FROM t;';
+  assert.equal(statementAtCursor(indented, 'SELECT 1;\n\n  '.length), 'DELETE FROM t', 'indentation before DELETE');
+  const done = 'SELECT 1;\n-- done';
+  assert.equal(statementAtCursor(done, done.length), 'SELECT 1', 'a comment-only tail is not a statement');
+  assert.equal(statementAtCursor('SELECT 1; /* a\nb */ SELECT 2;', 25), '/* a\nb */ SELECT 2', 'a block comment that crosses lines stays put');
+});
+
 // The editor derives "Run all N" and the Variables bar from `analyzeStatement`
 // (one pass, no mask array) instead of `countStatements` + `extractVars` (two
 // full-buffer scans per keystroke). Both must agree EXACTLY — this pins it.
