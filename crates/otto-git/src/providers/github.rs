@@ -1789,6 +1789,29 @@ impl Github {
             pc.side = Some(c.side.unwrap_or_default());
             return Ok(pc);
         }
+        // A file comment (path, no line) stays on the file: `subject_type: file`.
+        if let Some(path) = c.path.as_deref().filter(|p| !p.is_empty()) {
+            let commit_id = match c.commit_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(sha) => sha.to_string(),
+                None => vstr(&self.pr_raw(r, number).await?, &["head", "sha"]),
+            };
+            let v = self
+                .http
+                .json(
+                    self.req(
+                        reqwest::Method::POST,
+                        &format!("{}/{number}/comments", Self::prs_path(r)),
+                    )
+                    .json(&json!({
+                        "body": c.body,
+                        "commit_id": commit_id,
+                        "path": path,
+                        "subject_type": "file",
+                    })),
+                )
+                .await?;
+            return Ok(comment_from(&v, Some(path.to_string()), None));
+        }
         // General comment → issue comment.
         let v = self
             .http

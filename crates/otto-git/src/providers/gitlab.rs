@@ -897,6 +897,11 @@ impl super::GitProvider for Gitlab {
                     &Self::mr_path(r, &format!("/{number}")),
                 ))
                 .await?;
+            // The author pushed while the reviewer typed: line 40 of the diff
+            // they read is not line 40 of today's — refuse, never mis-anchor.
+            if let Some(sha) = c.commit_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                super::check_head(mr.pointer("/diff_refs/head_sha").and_then(Value::as_str), sha)?;
+            }
             let v = self
                 .http
                 .json(
@@ -914,7 +919,11 @@ impl super::GitProvider for Gitlab {
             let note = varr(&v, &["notes"]).first().cloned().unwrap_or(v.clone());
             return Ok(own(note_to_comment(&note, disc_id)));
         }
-        // General note.
+        // General note; a file comment (path, no line) names its file.
+        let body = match c.path.as_deref().filter(|p| !p.is_empty()) {
+            Some(p) => format!("`{p}`\n\n{}", c.body),
+            None => c.body.clone(),
+        };
         let v = self
             .http
             .json(
@@ -922,7 +931,7 @@ impl super::GitProvider for Gitlab {
                     reqwest::Method::POST,
                     &Self::mr_path(r, &format!("/{number}/notes")),
                 )
-                .json(&json!({ "body": c.body })),
+                .json(&json!({ "body": body })),
             )
             .await?;
         Ok(own(note_to_comment(&v, None)))

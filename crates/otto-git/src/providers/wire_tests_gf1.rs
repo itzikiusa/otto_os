@@ -189,3 +189,73 @@ async fn bitbucket_403_on_a_write_keeps_its_reason_and_is_sent_once() {
     let posts = server.received_requests().await.unwrap().iter().filter(|r| r.method.as_str() == "POST").count();
     assert_eq!(posts, 1);
 }
+
+fn file_comment(line: Option<u32>, commit_id: Option<&str>) -> otto_core::api::NewPrCommentReq {
+    otto_core::api::NewPrCommentReq {
+        body: "should not be committed".into(),
+        path: Some("secrets.env".into()),
+        line,
+        in_reply_to: None,
+        side: None,
+        old_line: None,
+        commit_id: commit_id.map(str::to_string),
+    }
+}
+
+/// G-386: a comment with a path and no line stays on the file — GitHub's
+/// file-level review comment, a GitLab note that names the file.
+#[tokio::test]
+async fn a_file_comment_keeps_its_file_on_github_and_gitlab() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/repos/gf1-file/app/pulls/7/comments"))
+        .and(body_json(json!({
+            "body": "should not be committed", "commit_id": "abc1234",
+            "path": "secrets.env", "subject_type": "file",
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": 1, "body": "should not be committed", "path": "secrets.env",
+            "user": { "login": "me" }, "created_at": "2026-12-01T00:00:00Z",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let gh = super::github::Github::with_base("tok".into(), server.uri());
+    let c = gh.comment(&rr("gf1-file"), 7, &file_comment(None, Some("abc1234"))).await.unwrap();
+    assert_eq!(c.path.as_deref(), Some("secrets.env"));
+
+    Mock::given(method("POST"))
+        .and(path("/api/v4/projects/gf1-file%2Fapp/merge_requests/5/notes"))
+        .and(body_json(json!({ "body": "`secrets.env`\n\nshould not be committed" })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": 2, "body": "x" })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let gl = super::gitlab::Gitlab::new("tok".into(), Some(server.uri()));
+    gl.comment(&rr("gf1-file"), 5, &file_comment(None, None)).await.unwrap();
+}
+
+/// G-387: GitLab anchored a line comment to whatever the MR head is now; a
+/// push while the reviewer typed is a 409, and nothing is posted.
+#[tokio::test]
+async fn gitlab_inline_comment_on_a_moved_head_is_a_conflict() {
+    let server = MockServer::start().await;
+    ok_json(
+        &server,
+        "GET",
+        "/api/v4/projects/gf1-moved%2Fapp/merge_requests/5",
+        json!({ "iid": 5, "diff_refs": { "base_sha": "b", "start_sha": "s", "head_sha": "newhead1234" } }),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({})))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let gl = super::gitlab::Gitlab::new("tok".into(), Some(server.uri()));
+    let err = gl
+        .comment(&rr("gf1-moved"), 5, &file_comment(Some(40), Some("oldhead1234")))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, otto_core::Error::Conflict(_)), "{err}");
+}
