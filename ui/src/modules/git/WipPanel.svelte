@@ -822,7 +822,7 @@
   <WipComposer
     bind:subject bind:body bind:amend bind:signOn
     {amendSubject} {amendPublished} {drafting} {draftElapsed} {draftable} {draftedAt} draftPreview={previewShown ? draftPreview : ''} {draftError}
-    {committing} {canCommit} {commitHint} stagedCount={inStaged.length} totalCount={status.changes.length} {pushTo} {signCfg} {signError}
+    {committing} {canCommit} {commitHint} stagedCount={inStaged.length} totalCount={status.changes.length} {pushTo} {signCfg} {signError} {repoId}
     onkey={commitKey} ondraft={draftMessage} onstopdraft={stopDraft} oncommit={(push) => void commit(push)}
     onoptions={() => (signCfg || signCfgLoading ? undefined : loadSignCfg(repoId))}
   />

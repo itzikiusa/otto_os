@@ -77,12 +77,22 @@ pub enum RemoteOp {
 
 /// The repo's commit-signing configuration, so the WIP composer can pre-set its
 /// toggle instead of guessing.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct CommitConfig {
     pub gpgsign: bool,
     /// `openpgp` | `ssh` | `x509`, or None when unset/unrecognised.
     pub format: Option<String>,
     pub signing_key: Option<String>,
+    /// Who commits here (`user.name` / `user.email`, any scope); None = unset (G-140).
+    pub user_name: Option<String>,
+    pub user_email: Option<String>,
+}
+
+/// `PUT /repos/{id}/commit-config`: this repository's commit identity.
+#[derive(Debug, Deserialize)]
+pub struct IdentityReq {
+    pub user_name: String,
+    pub user_email: String,
 }
 
 impl LocalGit {
@@ -350,6 +360,21 @@ impl LocalGit {
     pub async fn commit_config(&self) -> CommitConfig {
         crate::plumbing::commit_config(self.path().to_path_buf()).await
     }
+
+    /// Write `user.name` / `user.email` to this repository's own config.
+    pub async fn set_identity(&self, name: &str, email: &str) -> Result<()> {
+        for (key, value) in [("user.name", name), ("user.email", email)] {
+            let value = value.trim();
+            if value.is_empty() || value.starts_with('-') || value.contains(['\n', '\r', '<', '>'])
+            {
+                return Err(Error::Invalid(format!(
+                    "{key} must be one line without < or >"
+                )));
+            }
+            self.run(&["config", "--local", key, value]).await?;
+        }
+        Ok(())
+    }
 }
 
 /// `git remote -v` lines: `<name>\t<url> (fetch|push)`, two per remote.
@@ -498,6 +523,18 @@ async fn repo_commit_config(
     Ok(Json(git.commit_config().await))
 }
 
+/// Set `user.name` / `user.email` in this repository's own config (G-140).
+async fn repo_set_identity(
+    State(s): State<Arc<dyn GitCtx>>,
+    Extension(user): Extension<AuthUser>,
+    Path(id): Path<Id>,
+    Json(req): Json<IdentityReq>,
+) -> ApiResult<Json<CommitConfig>> {
+    let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
+    git.set_identity(&req.user_name, &req.user_email).await?;
+    Ok(Json(git.commit_config().await))
+}
+
 /// Routes owned by this module (merged into `crate::http::router`).
 pub fn router() -> Router<Arc<dyn GitCtx>> {
     Router::new()
@@ -508,7 +545,10 @@ pub fn router() -> Router<Arc<dyn GitCtx>> {
             "/repos/{id}/remotes",
             get(repo_remotes).post(repo_remote_op),
         )
-        .route("/repos/{id}/commit-config", get(repo_commit_config))
+        .route(
+            "/repos/{id}/commit-config",
+            get(repo_commit_config).put(repo_set_identity),
+        )
 }
 
 impl LocalGit {
@@ -919,6 +959,27 @@ mod tests {
                 .is_err(),
             "sign:None must not silently disable signing"
         );
+    }
+
+    /// G-140: commit-config says who commits, and set_identity writes it to
+    /// this repository only.
+    #[tokio::test]
+    async fn commit_identity_reads_and_sets_per_repository() {
+        let (_tmp, dir) = repo();
+        let git = LocalGit::new(&dir);
+        sh_git(&dir, &["config", "--local", "--unset", "user.name"]);
+        sh_git(&dir, &["config", "--local", "--unset", "user.email"]);
+        git.set_identity("Grace Hopper", "grace@example.invalid")
+            .await
+            .unwrap();
+        let cfg = git.commit_config().await;
+        assert_eq!(cfg.user_name.as_deref(), Some("Grace Hopper"));
+        assert_eq!(cfg.user_email.as_deref(), Some("grace@example.invalid"));
+        let local = git.run(&["config", "--local", "user.email"]).await.unwrap();
+        assert_eq!(local.trim(), "grace@example.invalid");
+        for bad in ["", "-x", "a\nb", "Eve <e@x>"] {
+            assert!(git.set_identity(bad, "e@x").await.is_err(), "{bad:?}");
+        }
     }
 
     /// `commit-config` reports what the repo asks for, and unset keys are None

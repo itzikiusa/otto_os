@@ -3,7 +3,7 @@
 // the Git module manages its own deeper state on top).
 
 import { api } from '../api/client';
-import { postCommit } from '../gitCommitAnyway';
+import { postCommit } from '../gitCommit';
 import { isBroadNonProjectRootClient } from '../fileUri';
 import { latestOnly } from '../latest';
 import { wipEnded } from '../wipEnd';

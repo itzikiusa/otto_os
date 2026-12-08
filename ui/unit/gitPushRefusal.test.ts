@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { pushRefusal } from '../src/modules/git/push-errors.ts';
-import { isCommitSecretRefusal } from '../src/lib/gitCommitAnyway.ts';
+import { isCommitSecretRefusal, isIdentityMissing, parseIdentity } from '../src/lib/gitCommit.ts';
 
 test('a non-fast-forward 409 is a rejection the user can act on', () => {
   const msg =
@@ -28,4 +28,12 @@ test('a staged-secret 409 can be committed anyway; other failures cannot (G-007)
   assert.equal(isCommitSecretRefusal({ status: 502, message: msg }), false);
   assert.equal(isCommitSecretRefusal({ status: 409, message: 'conflict: nothing to commit' }), false);
   assert.equal(isCommitSecretRefusal(null), false);
+});
+
+test('a missing identity is recognised and Name <email> parses (G-140)', () => {
+  assert.equal(isIdentityMissing({ message: 'upstream: Author identity unknown\n*** Please tell me who you are.' }), true);
+  assert.equal(isIdentityMissing({ message: 'nothing to commit' }), false);
+  assert.deepEqual(parseIdentity(' Ada Lovelace <ada@example.com> '), { user_name: 'Ada Lovelace', user_email: 'ada@example.com' });
+  assert.equal(parseIdentity('Ada Lovelace'), null);
+  assert.equal(parseIdentity('<ada@example.com>'), null);
 });

@@ -1288,25 +1288,13 @@ pub(crate) async fn refs_summary(root: PathBuf, base_override: Option<String>) -
 pub(crate) async fn commit_config(root: PathBuf) -> CommitConfig {
     off_runtime(usize::MAX, move || {
         let Ok(repo) = Repository::open(&root) else {
-            return CommitConfig {
-                gpgsign: false,
-                format: None,
-                signing_key: None,
-            };
+            return CommitConfig::default();
         };
         let Ok(mut cfg) = repo.config() else {
-            return CommitConfig {
-                gpgsign: false,
-                format: None,
-                signing_key: None,
-            };
+            return CommitConfig::default();
         };
         let Ok(snap) = cfg.snapshot() else {
-            return CommitConfig {
-                gpgsign: false,
-                format: None,
-                signing_key: None,
-            };
+            return CommitConfig::default();
         };
         let gpgsign = snap
             .get_string("commit.gpgsign")
@@ -1322,18 +1310,22 @@ pub(crate) async fn commit_config(root: PathBuf) -> CommitConfig {
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
+        let text = |k: &str| {
+            snap.get_string(k)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
         CommitConfig {
             gpgsign,
             format,
             signing_key,
+            user_name: text("user.name"),
+            user_email: text("user.email"),
         }
     })
     .await
-    .unwrap_or(CommitConfig {
-        gpgsign: false,
-        format: None,
-        signing_key: None,
-    })
+    .unwrap_or_default()
 }
 
 #[cfg(unix)]
