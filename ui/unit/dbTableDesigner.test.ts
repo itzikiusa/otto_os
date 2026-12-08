@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { DbColumnDef } from '../src/lib/api/types.ts';
-import { designerSql, rowsFromColumns, seedDefault, type DesignerRow } from '../src/modules/database/table-designer-sql.ts';
+import { designerSql, isGenerated, rowsFromColumns, seedDefault, type DesignerRow } from '../src/modules/database/table-designer-sql.ts';
 
 // The Table Designer's ALTER generators against real `information_schema` /
 // catalog shapes (S16-302): MySQL reports defaults UNQUOTED, and its
@@ -73,4 +73,51 @@ test('Postgres and ClickHouse defaults are already expressions', () => {
     alter('clickhouse', [ch], (r) => (r[0].type = "DateTime('UTC')")),
     "ALTER TABLE `shop`.`t`\n  MODIFY COLUMN `ts` DateTime('UTC') DEFAULT now();",
   );
+});
+
+test('Postgres type change is one ALTER with USING, the default carried across (C-371)', () => {
+  const n = col({ name: 'n', data_type: 'text' });
+  assert.equal(
+    alter('postgres', [n], (r) => (r[0].type = 'integer')),
+    'ALTER TABLE "public"."t" ALTER COLUMN "n" TYPE integer USING "n"::integer;',
+  );
+  const s = col({ name: 's', data_type: 'text', default: "'0'::text" });
+  assert.equal(
+    alter('postgres', [s], (r) => {
+      r[0].type = 'integer';
+      r[0].def = '0';
+    }),
+    'ALTER TABLE "public"."t" ALTER COLUMN "s" DROP DEFAULT, ALTER COLUMN "s" TYPE integer USING "s"::integer, ALTER COLUMN "s" SET DEFAULT 0;',
+  );
+  // Type change and an emptied default: dropped in the same statement, never re-set.
+  assert.equal(
+    alter('postgres', [s], (r) => {
+      r[0].type = 'integer';
+      r[0].def = '';
+    }),
+    'ALTER TABLE "public"."t" ALTER COLUMN "s" DROP DEFAULT, ALTER COLUMN "s" TYPE integer USING "s"::integer;',
+  );
+});
+
+test('ClickHouse: clearing a default emits REMOVE DEFAULT (C-372)', () => {
+  const ch = col({ name: 'ts', data_type: 'DateTime', default: 'now()' });
+  assert.equal(alter('clickhouse', [ch], (r) => (r[0].def = '')), 'ALTER TABLE `shop`.`t`\n  MODIFY COLUMN `ts` REMOVE DEFAULT;');
+  assert.equal(
+    alter('clickhouse', [ch], (r) => {
+      r[0].def = '';
+      r[0].type = "DateTime('UTC')";
+    }),
+    "ALTER TABLE `shop`.`t`\n  MODIFY COLUMN `ts` DateTime('UTC'),\n  MODIFY COLUMN `ts` REMOVE DEFAULT;",
+  );
+});
+
+test('MySQL: a generated column is renamed with RENAME COLUMN, never restated (C-373)', () => {
+  const g = col({ name: 'full', data_type: 'varchar(80)', extra: 'VIRTUAL GENERATED' });
+  assert.ok(isGenerated('mysql', g));
+  assert.ok(!isGenerated('mysql', col({ name: 'at', data_type: 'timestamp', extra: 'DEFAULT_GENERATED' })));
+  const sql = alter('mysql', [g], (r) => (r[0].name = 'full_name'));
+  assert.equal(sql, 'ALTER TABLE `shop`.`t`\n  RENAME COLUMN `full` TO `full_name`;');
+  assert.doesNotMatch(sql, /GENERATED|CHANGE COLUMN/);
+  // Type / default edits on it are not emitted (the row shows them read-only).
+  assert.equal(alter('mysql', [col({ ...g, extra: 'STORED GENERATED' })], (r) => (r[0].type = 'text')), '');
 });

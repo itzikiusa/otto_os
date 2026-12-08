@@ -13,6 +13,7 @@
   import { qualifiedName } from '../../lib/database/sql-dialect';
   import {
     designerSql,
+    isGenerated,
     newRow,
     rowsFromColumns,
     type DesignerFk,
@@ -90,18 +91,20 @@
         <span>Column</span><span>Type</span><span class="ctr">NN</span><span>Default</span><span></span>
       </div>
       {#each rows as r, i (i)}
+        {@const gen = isGenerated(engine, columns.find((c) => c.name === r.orig))}
+        {@const genTitle = gen ? 'Generated column — only its name can be changed here' : undefined}
         <div class="td-row" class:dropped={r.drop}>
           <input dir="ltr" aria-label="Column name" class="mono" bind:value={r.name} placeholder="name" spellcheck="false" />
-          <input dir="ltr" aria-label="Column type" class="mono" bind:value={r.type} placeholder="type" spellcheck="false" />
+          <input dir="ltr" aria-label="Column type" class="mono" bind:value={r.type} placeholder="type" spellcheck="false" readonly={gen} title={genTitle} />
           <span class="ctr">
             <input
               type="checkbox"
               bind:checked={r.notNull}
-              disabled={isClickhouse}
-              title={isClickhouse ? 'ClickHouse nullability lives in the type — use Nullable(T)' : undefined}
+              disabled={isClickhouse || gen}
+              title={isClickhouse ? 'ClickHouse nullability lives in the type — use Nullable(T)' : genTitle}
             />
           </span>
-          <input dir="ltr" aria-label="Column default" class="mono" bind:value={r.def} placeholder="NULL" spellcheck="false" />
+          <input dir="ltr" aria-label="Column default" class="mono" bind:value={r.def} placeholder="NULL" spellcheck="false" readonly={gen} title={genTitle} />
           <button
             class="icon-btn"
             title={r.orig === null ? 'Remove' : r.drop ? 'Keep' : 'Drop column'}

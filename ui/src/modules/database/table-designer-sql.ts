@@ -52,6 +52,12 @@ const NUMBER = /^-?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?$/i;
 const NOW_FN = /^(?:current_timestamp|now|localtime|localtimestamp)(?:\(\d*\))?$/i;
 const STRING_TYPE = /char|text|enum|set\(/i;
 
+/** A MySQL generated column (`extra` = `VIRTUAL GENERATED` / `STORED GENERATED`):
+ *  its expression is not in the metadata, so CHANGE COLUMN cannot restate it —
+ *  the designer only renames it (RENAME COLUMN) and keeps type / NN / default read-only. */
+export const isGenerated = (engine: EngineLike, c: DbColumnDef | undefined): boolean =>
+  engine === 'mysql' && /\b(?:VIRTUAL|STORED) GENERATED\b/i.test(c?.extra ?? '');
+
 /**
  * The editable DEFAULT text for an existing column, as SQL. Postgres and
  * ClickHouse report the default as an expression already (`'x'::text`,
@@ -168,7 +174,9 @@ export function designerSql(input: DesignerInput): string {
         continue;
       }
       const d = diffRow(r);
-      if (d) parts.push(`CHANGE COLUMN ${qi(r.orig)} ${colDef(r, d.orig)}`);
+      if (d && isGenerated(engine, d.orig)) {
+        if (d.renamed) parts.push(`RENAME COLUMN ${qi(r.orig)} TO ${qi(r.name)}`);
+      } else if (d) parts.push(`CHANGE COLUMN ${qi(r.orig)} ${colDef(r, d.orig)}`);
     }
     // New indexes: ADD [UNIQUE] INDEX [name] (cols).
     for (const ix of indexes) {
@@ -209,9 +217,19 @@ export function designerSql(input: DesignerInput): string {
       if (!d) continue;
       if (d.renamed) alter(`RENAME COLUMN ${qi(r.orig)} TO ${qi(r.name)}`);
       const col = qi(r.name);
-      if (d.typeChanged) alter(`ALTER COLUMN ${col} TYPE ${r.type}`);
+      if (d.typeChanged) {
+        // One statement: the old default may not cast to the new type, so it is
+        // dropped and re-set around the TYPE … USING (a failure leaves it intact).
+        const def = r.def.trim();
+        const clauses = [
+          ...(r.origDef.trim() ? [`ALTER COLUMN ${col} DROP DEFAULT`] : []),
+          `ALTER COLUMN ${col} TYPE ${r.type} USING ${col}::${r.type}`,
+          ...(def ? [`ALTER COLUMN ${col} SET DEFAULT ${def}`] : []),
+        ];
+        alter(clauses.join(', '));
+      }
       if (d.nullChanged) alter(`ALTER COLUMN ${col} ${r.notNull ? 'SET' : 'DROP'} NOT NULL`);
-      if (d.defChanged) {
+      if (d.defChanged && !d.typeChanged) {
         alter(
           r.def.trim() !== ''
             ? `ALTER COLUMN ${col} SET DEFAULT ${r.def.trim()}`
@@ -251,7 +269,10 @@ export function designerSql(input: DesignerInput): string {
       const d = diffRow(r);
       if (!d) continue;
       if (d.renamed) parts.push(`RENAME COLUMN ${qi(r.orig)} TO ${qi(r.name)}`);
-      if (d.typeChanged || d.defChanged) parts.push(`MODIFY COLUMN ${colDef(r, d.orig)}`);
+      // MODIFY changes only what it names: an emptied default needs REMOVE DEFAULT.
+      const removeDef = d.defChanged && !r.def.trim() && r.origDef.trim() !== '';
+      if (d.typeChanged || (d.defChanged && !removeDef)) parts.push(`MODIFY COLUMN ${colDef(r, d.orig)}`);
+      if (removeDef) parts.push(`MODIFY COLUMN ${qi(r.name)} REMOVE DEFAULT`);
     }
     return parts.length ? `ALTER TABLE ${tableRef}\n  ${parts.join(',\n  ')};` : '';
   }
