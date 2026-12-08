@@ -6,9 +6,9 @@
   // has Run / Save / Ask AI / Format + ⋯. Results render in the ResultsGrid below.
   import { onDestroy, tick, untrack } from 'svelte';
   import { plural } from '../../lib/plural';
-  import type { Completion, CompletionContext, CompletionResult } from '@codemirror/autocomplete';
+  import type { CompletionContext, CompletionResult } from '@codemirror/autocomplete';
   import { syntaxTree } from '@codemirror/language';
-  import { isInertAt } from './completion-gate';
+  import { isInertAt, snippetCompletions, toCompletions } from './completion-gate';
   import type { EditorState } from '@codemirror/state';
   import CodeEditor from '../../lib/components/CodeEditor.svelte';
   import { loadCmLang } from '../../lib/components/cm-langs';
@@ -40,7 +40,7 @@
   import { clipHistory } from '../../lib/stores/clipHistory.svelte';
   import { parkedEditCount } from '../../lib/database/grid-tab-state';
   import { confirmer } from '../../lib/confirm.svelte';
-  import type { DbCompletionKind, MongoshInfo } from '../../lib/api/types';
+  import type { MongoshInfo } from '../../lib/api/types';
   import TxSessionNotice from './TxSessionNotice.svelte';
   import {
     statementAtCursor, runMarkRange,
@@ -374,31 +374,6 @@
     ]);
   }
 
-  // Map server completion kinds → CodeMirror completion "type" (drives the icon).
-  function cmType(kind: DbCompletionKind): string {
-    switch (kind) {
-      case 'keyword':
-        return 'keyword';
-      case 'function':
-        return 'function';
-      case 'table':
-      case 'view':
-      case 'collection':
-        return 'class';
-      case 'column':
-      case 'field':
-        return 'property';
-      case 'database':
-        return 'namespace';
-      case 'command':
-        return 'method';
-      case 'operator':
-        return 'operator';
-      default:
-        return 'variable';
-    }
-  }
-
   // Word boundary the completion replaces (identifiers, incl. dotted prefixes).
   const TOKEN_RE = /[\w$.]*$/;
   /** Quiet time after the last keystroke before a completion request goes out
@@ -511,20 +486,12 @@
         const suffix = state.sliceDoc(pos, span.to);
         const { items, truncated } = await database.complete(prefix, suffix, undefined, ac.signal);
         if (inflight === ac) inflight = null;
-        if (ac.signal.aborted || items.length === 0) {
+        const options = [...(word ? snippetCompletions(database.savedQueries) : []), ...toCompletions(items)];
+        if (ac.signal.aborted || options.length === 0) {
           resolve(null);
           return;
         }
         if (database.selectedConnId) database.conn?.touchActivity?.(database.selectedConnId);
-        const options: Completion[] = items.map((it) => ({
-          label: it.label,
-          type: cmType(it.kind),
-          detail: it.detail ?? undefined,
-          apply: it.insert_text ?? undefined,
-          // Index columns/fields and in-scope tables carry a higher score, so
-          // they sort above plain columns / keywords among matching options.
-          boost: it.score ?? undefined,
-        }));
         resolve(truncated ? { from, options } : { from, options, validFor: TOKEN_RE });
       }, COMPLETION_DELAY_MS);
       ac.signal.addEventListener('abort', () => {
@@ -1390,7 +1357,7 @@
     <div class="save-bar">
       <input dir="auto" aria-label="Query name"
         class="input grow"
-        placeholder={savedLinked ? 'Name (blank = keep current)' : 'Query name'}
+        placeholder={savedLinked ? 'Name (blank = keep current)' : 'Name, e.g. reports/daily or snippets/sel'}
         bind:value={saveName}
         use:focusOnMount
         onkeydown={(e) => {
