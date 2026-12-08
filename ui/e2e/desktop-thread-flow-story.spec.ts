@@ -108,6 +108,8 @@ test('the root thread tells the whole run; an entry opens its thread, and its co
   await expect(impl.getByTestId('flow-story-thread-a-impl')).toContainText('Return one JSON object only.');
   await expect(impl.getByTestId('flow-story-rule-a-impl')).toContainText('the flow then asks the agent for its report');
   await expect(impl.getByTestId('runtime-composer')).toHaveCount(1);
+  // Its worker threads are told here, not listed again as delegated work.
+  await expect(page.getByTestId('thread-subagents-strip')).toHaveCount(0);
 
   // A finished worker is one line until opened — by keyboard.
   const plan = story(page).getByTestId('flow-story-entry-a-plan');
