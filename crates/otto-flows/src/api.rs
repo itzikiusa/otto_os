@@ -28,25 +28,63 @@ use crate::types::*;
 pub trait FlowsCtx: Send + Sync + 'static {
     fn flows(&self) -> &Arc<FlowsService>;
     fn roles(&self) -> &Arc<dyn RoleChecker>;
+    /// The host's registered repositories; `None` turns pull requests off.
+    fn git(&self) -> Option<&dyn otto_git::GitCtx> {
+        None
+    }
     /// The Otto repository registered at Git root `root` that `user` may
     /// open pull requests in; `None` when there is none.
-    async fn flow_repo(&self, _user: &User, _root: &std::path::Path) -> Result<Option<FlowRepo>> {
-        Ok(None)
+    async fn flow_repo(&self, user: &User, root: &std::path::Path) -> Result<Option<FlowRepo>> {
+        let Some(git) = self.git() else {
+            return Ok(None);
+        };
+        let Some(repo) = git
+            .store()
+            .get_repo_by_path(&root.to_string_lossy())
+            .await?
+        else {
+            return Ok(None);
+        };
+        if self
+            .roles()
+            .check(user, &repo.workspace_id, WorkspaceRole::Editor)
+            .await
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let default_branch = otto_git::LocalGit::new(&repo.path)
+            .default_branch()
+            .await
+            .unwrap_or_else(|| "main".into());
+        Ok(Some(FlowRepo {
+            id: repo.id,
+            name: repo.name,
+            default_branch,
+        }))
     }
     /// Push `req.source_branch` from `checkout` and open the pull request:
     /// its number and URL. `replace`: an earlier attempt pushed this
     /// flow-owned branch, so push it with a lease.
     async fn open_flow_pr(
         &self,
-        _user: &User,
-        _repo_id: &Id,
-        _checkout: &std::path::Path,
-        _req: &otto_core::api::CreatePrReq,
-        _replace: bool,
+        user: &User,
+        repo_id: &Id,
+        checkout: &std::path::Path,
+        req: &otto_core::api::CreatePrReq,
+        replace: bool,
     ) -> Result<(u64, String)> {
-        Err(Error::Conflict(
-            "pull requests are not available here".into(),
-        ))
+        let Some(git) = self.git() else {
+            return Err(Error::Conflict(
+                "pull requests are not available here".into(),
+            ));
+        };
+        // flow_repo checked the Editor role in this request.
+        let repo = git.store().get_repo(repo_id).await?;
+        let user = AuthUser(user.clone());
+        let pr =
+            otto_git::http::push_and_create_pr(git, &user, &repo, checkout, req, replace).await?;
+        Ok((pr.number, pr.url))
     }
 }
 

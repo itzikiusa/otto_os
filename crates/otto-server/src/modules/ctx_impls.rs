@@ -316,7 +316,6 @@ impl otto_aws::AwsCtx for ServerCtx {
     }
 }
 
-#[async_trait::async_trait]
 impl otto_flows::FlowsCtx for ServerCtx {
     fn flows(&self) -> &Arc<otto_flows::FlowsService> {
         &self.flows
@@ -324,57 +323,8 @@ impl otto_flows::FlowsCtx for ServerCtx {
     fn roles(&self) -> &Arc<dyn RoleChecker> {
         &self.roles
     }
-    async fn flow_repo(
-        &self,
-        user: &otto_core::domain::User,
-        root: &std::path::Path,
-    ) -> Result<Option<otto_flows::FlowRepo>> {
-        let Some(repo) = self
-            .git_store
-            .get_repo_by_path(&root.to_string_lossy())
-            .await?
-        else {
-            return Ok(None);
-        };
-        if self
-            .roles
-            .check(
-                user,
-                &repo.workspace_id,
-                otto_core::domain::WorkspaceRole::Editor,
-            )
-            .await
-            .is_err()
-        {
-            return Ok(None);
-        }
-        let default_branch = otto_git::LocalGit::new(&repo.path)
-            .default_branch()
-            .await
-            .unwrap_or_else(|| "main".into());
-        Ok(Some(otto_flows::FlowRepo {
-            id: repo.id,
-            name: repo.name,
-            default_branch,
-        }))
-    }
-    async fn open_flow_pr(
-        &self,
-        user: &otto_core::domain::User,
-        repo_id: &Id,
-        checkout: &std::path::Path,
-        req: &otto_core::api::CreatePrReq,
-        replace: bool,
-    ) -> Result<(u64, String)> {
-        // flow_repo checked the Editor role in this request.
-        let repo = self.git_store.get_repo(repo_id).await?;
-        let token = crate::modules::review::service::repo_transport_credential(self, &repo).await;
-        otto_git::LocalGit::new(checkout)
-            .push_with(token, Some(&req.source_branch), replace)
-            .await?;
-        let auth = otto_core::auth::AuthUser(user.clone());
-        let pr = otto_git::http::create_pr_for_repo(self, &auth, &repo, req).await?;
-        Ok((pr.number, pr.url))
+    fn git(&self) -> Option<&dyn otto_git::GitCtx> {
+        Some(self)
     }
 }
 

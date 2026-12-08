@@ -4504,6 +4504,7 @@ dependencies = [
  "otto-agent-protocol",
  "otto-agent-run",
  "otto-core",
+ "otto-git",
  "otto-git-cmd",
  "otto-sessions",
  "otto-state",

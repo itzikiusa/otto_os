@@ -3566,6 +3566,24 @@ pub async fn create_pr_for_repo(
     provider.create_pr(&remote, req).await
 }
 
+/// Push `req.source_branch` from `checkout` with the repo's token, then open
+/// the PR through [`create_pr_for_repo`]. `force_with_lease` replaces an
+/// earlier push of that branch. The caller has checked the workspace role.
+pub async fn push_and_create_pr(
+    s: &dyn GitCtx,
+    user: &AuthUser,
+    repo: &Repo,
+    checkout: &FsPath,
+    req: &CreatePrReq,
+    force_with_lease: bool,
+) -> Result<PrSummary> {
+    let token = optional_token(s, user, repo).await?;
+    LocalGit::new(checkout)
+        .push_with(token, Some(&req.source_branch), force_with_lease)
+        .await?;
+    create_pr_for_repo(s, user, repo, req).await
+}
+
 #[derive(Deserialize, Default)]
 struct PrDetailQuery {
     /// Bypass the 45 s provider GET cache (explicit manual Refresh or
