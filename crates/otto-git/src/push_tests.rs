@@ -268,7 +268,10 @@ async fn confirmed_force_push_moves_the_tracking_ref() {
 async fn plain_push_sends_only_the_checked_out_branch() {
     let dir = tempfile::tempdir().unwrap();
     let (bare, work) = (dir.path().join("remote.git"), dir.path().join("work"));
-    git(dir.path(), &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+    git(
+        dir.path(),
+        &["init", "-q", "--bare", "-b", "main", "remote.git"],
+    );
     git(dir.path(), &["clone", "-q", bare.to_str().unwrap(), "work"]);
     for (k, v) in [
         ("user.name", "Fixture"),

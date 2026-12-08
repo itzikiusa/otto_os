@@ -129,8 +129,14 @@ async fn merge_preview_that_could_not_tell_says_so() {
         .await
         .unwrap();
     assert!(!p.conflicts);
-    assert_eq!(p.unknown.as_deref(), Some("error: unknown option write-tree"));
-    let clean = LocalGit::new(&dir).merge_preview("b", "main").await.unwrap();
+    assert_eq!(
+        p.unknown.as_deref(),
+        Some("error: unknown option write-tree")
+    );
+    let clean = LocalGit::new(&dir)
+        .merge_preview("b", "main")
+        .await
+        .unwrap();
     assert_eq!(clean.unknown, None);
 }
 
@@ -149,18 +155,33 @@ async fn keep_refuses_leftover_markers_and_sides_check_staleness() {
     let _ = git.run(&["merge", "b"]).await;
     let (_, fp) = git.conflict_file_with_fingerprint("a.txt").await.unwrap();
 
-    let err = git.resolve_take_side("a.txt", "keep", None, false).await.unwrap_err();
-    assert!(matches!(&err, Error::Conflict(m) if m.contains("line 1")), "{err:?}");
+    let err = git
+        .resolve_take_side("a.txt", "keep", None, false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Conflict(m) if m.contains("line 1")),
+        "{err:?}"
+    );
     std::fs::write(dir.join("a.txt"), "edited in the IDE\n").unwrap();
     let err = git
         .resolve_take_side("a.txt", "ours", fp.as_deref(), false)
         .await
         .unwrap_err();
-    assert!(matches!(&err, Error::Conflict(m) if m.contains("changed on disk")), "{err:?}");
+    assert!(
+        matches!(&err, Error::Conflict(m) if m.contains("changed on disk")),
+        "{err:?}"
+    );
     assert_eq!(git.conflicted_paths().await.unwrap(), vec!["a.txt"]);
 
-    std::fs::write(dir.join("a.txt"), "docs: a line starts with\n<<<<<<< like this\n").unwrap();
-    git.resolve_take_side("a.txt", "keep", None, true).await.unwrap();
+    std::fs::write(
+        dir.join("a.txt"),
+        "docs: a line starts with\n<<<<<<< like this\n",
+    )
+    .unwrap();
+    git.resolve_take_side("a.txt", "keep", None, true)
+        .await
+        .unwrap();
     assert!(git.conflicted_paths().await.unwrap().is_empty());
 }
 
@@ -211,7 +232,12 @@ async fn a_failed_status_after_a_write_is_not_an_error() {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
     let st = crate::http::status_after_write(&LocalGit::new(&dir).with_git_bin(&shim)).await;
-    assert!(st.status_error.as_deref().is_some_and(|e| e.contains("timed out")), "{st:?}");
+    assert!(
+        st.status_error
+            .as_deref()
+            .is_some_and(|e| e.contains("timed out")),
+        "{st:?}"
+    );
     let ok = crate::http::status_after_write(&LocalGit::new(&dir)).await;
     assert_eq!((ok.status_error, ok.branch.as_str()), (None, "main"));
 }
@@ -221,12 +247,25 @@ async fn a_failed_status_after_a_write_is_not_an_error() {
 #[test]
 fn hook_running_writes_get_their_own_budget() {
     let local = budget_for(SpawnClass::LocalWrite, "add");
-    for verb in ["commit", "merge", "rebase", "cherry-pick", "revert", "checkout"] {
+    for verb in [
+        "commit",
+        "merge",
+        "rebase",
+        "cherry-pick",
+        "revert",
+        "checkout",
+    ] {
         let hooked = budget_for(SpawnClass::LocalWrite, verb);
-        assert!(hooked >= std::time::Duration::from_secs(600), "{verb}: {hooked:?}");
+        assert!(
+            hooked >= std::time::Duration::from_secs(600),
+            "{verb}: {hooked:?}"
+        );
     }
     assert!(local < std::time::Duration::from_secs(600), "{local:?}");
-    assert_eq!(budget_for(SpawnClass::LocalRead, "commit"), budget_for(SpawnClass::LocalRead, "log"));
+    assert_eq!(
+        budget_for(SpawnClass::LocalRead, "commit"),
+        budget_for(SpawnClass::LocalRead, "log")
+    );
 }
 
 /// G-015: a failed git is logged by verb and argument count — a commit a
@@ -260,7 +299,10 @@ async fn failed_git_logs_never_carry_the_commit_message() {
     std::fs::write(dir.join("a.txt"), "changed\n").unwrap();
     sh(&dir, &["add", "a.txt"]);
     let canary = "PRIVATE_canary_subject_7f3a";
-    let err = LocalGit::new(&dir).person_initiated().commit(canary, false).await;
+    let err = LocalGit::new(&dir)
+        .person_initiated()
+        .commit(canary, false)
+        .await;
     assert!(err.is_err());
     let log = String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned();
     assert!(log.contains("git failed"), "the failure is logged: {log}");
@@ -282,8 +324,15 @@ async fn a_silent_remote_fails_as_a_stall() {
     let url = format!("http://127.0.0.1:{port}/r.git");
     sh(&dir, &["remote", "add", "origin", &url]);
     let started = std::time::Instant::now();
-    let err = LocalGit::new(&dir).run_automation(&["fetch", "origin"], true).await.unwrap_err();
-    assert!(started.elapsed() < std::time::Duration::from_secs(40), "{:?}", started.elapsed());
+    let err = LocalGit::new(&dir)
+        .run_automation(&["fetch", "origin"], true)
+        .await
+        .unwrap_err();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(40),
+        "{:?}",
+        started.elapsed()
+    );
     assert!(err.to_string().contains("connection stalled"), "{err}");
 }
 
@@ -301,7 +350,16 @@ async fn discard_backup_restores_modified_and_untracked_files() {
     git.discard_with(&paths, false).await.unwrap();
     assert!(!dir.join("new.bin").exists());
     git.stash_apply(&sha).await.unwrap();
-    assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"edited\r\nno newline");
-    assert_eq!(std::fs::read(dir.join("new.bin")).unwrap(), [0u8, 159, 146, 150, 10]);
-    assert_eq!(std::fs::read_to_string(dir.join("other.txt")).unwrap(), "not discarded\n");
+    assert_eq!(
+        std::fs::read(dir.join("a.txt")).unwrap(),
+        b"edited\r\nno newline"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("new.bin")).unwrap(),
+        [0u8, 159, 146, 150, 10]
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("other.txt")).unwrap(),
+        "not discarded\n"
+    );
 }

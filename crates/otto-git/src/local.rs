@@ -2926,8 +2926,15 @@ impl LocalGit {
                 .verify_commit_ref(&format!("refs/remotes/{remote}"))
                 .await
             {
-                self.run(&["checkout", "--no-overwrite-ignore", "-b", branch, "--track", &remote])
-                    .await?;
+                self.run(&[
+                    "checkout",
+                    "--no-overwrite-ignore",
+                    "-b",
+                    branch,
+                    "--track",
+                    &remote,
+                ])
+                .await?;
             } else {
                 self.run(&["checkout", "--no-overwrite-ignore", "-b", branch])
                     .await?;
@@ -2941,8 +2948,14 @@ impl LocalGit {
             // an origin-only name still DWIM-creates its tracking branch.
             // `--no-overwrite-ignore` everywhere here: an ignored `.env` that
             // the target tracks is refused, never silently replaced.
-            self.run(&["checkout", "--no-overwrite-ignore", "--end-of-options", branch, "--"])
-                .await?;
+            self.run(&[
+                "checkout",
+                "--no-overwrite-ignore",
+                "--end-of-options",
+                branch,
+                "--",
+            ])
+            .await?;
         }
         Ok(())
     }
@@ -3799,7 +3812,14 @@ impl LocalGit {
                 .await
         {
             let args: &[&str] = if checkout {
-                &["checkout", "--no-overwrite-ignore", "-b", name, "--track", &remote]
+                &[
+                    "checkout",
+                    "--no-overwrite-ignore",
+                    "-b",
+                    name,
+                    "--track",
+                    &remote,
+                ]
             } else {
                 &["branch", "--track", "--end-of-options", name, &remote]
             };
@@ -3807,7 +3827,13 @@ impl LocalGit {
             return Ok(());
         }
         let mut args: Vec<&str> = if checkout {
-            vec!["checkout", "--no-overwrite-ignore", "-b", name, "--end-of-options"]
+            vec![
+                "checkout",
+                "--no-overwrite-ignore",
+                "-b",
+                name,
+                "--end-of-options",
+            ]
         } else {
             vec!["branch", "--end-of-options", name]
         };
@@ -4487,7 +4513,10 @@ impl LocalGit {
             return Ok(());
         }
         let (_, out, ..) = self
-            .exec(&GitCmd::read(&["check-ignore", "-z", "--stdin"]), Some(&stdin))
+            .exec(
+                &GitCmd::read(&["check-ignore", "-z", "--stdin"]),
+                Some(&stdin),
+            )
             .await?;
         let out = String::from_utf8_lossy(&out);
         let ignored: Vec<&str> = nul_records(&out).collect();

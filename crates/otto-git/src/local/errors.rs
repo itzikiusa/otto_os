@@ -196,7 +196,11 @@ pub(crate) fn upstream_err(stderr: &str, stdout: &str, code: Option<i32>) -> Err
     }
     if local_refusal(&full) {
         // git lists the files after "…would be overwritten by checkout:".
-        let files: Vec<&str> = stderr.lines().filter_map(|l| l.strip_prefix('\t')).take(10).collect();
+        let files: Vec<&str> = stderr
+            .lines()
+            .filter_map(|l| l.strip_prefix('\t'))
+            .take(10)
+            .collect();
         if pick.ends_with(':') && !files.is_empty() {
             return Error::Conflict(format!("{pick} {}", files.join(", ")));
         }

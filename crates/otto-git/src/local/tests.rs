@@ -90,7 +90,9 @@ async fn binary_and_marker_free_conflicts_preserve_exact_bytes() {
         if side == "keep" {
             std::fs::write(dir.join("blob"), b"manual resolution").unwrap();
         }
-        git.resolve_take_side("blob", side, None, false).await.unwrap();
+        git.resolve_take_side("blob", side, None, false)
+            .await
+            .unwrap();
         if side == "delete" {
             assert!(!dir.join("blob").exists());
         } else {
@@ -103,7 +105,9 @@ async fn binary_and_marker_free_conflicts_preserve_exact_bytes() {
         }
         assert!(git.conflicted_paths().await.unwrap().is_empty());
         assert!(
-            git.resolve_take_side("blob", "delete", None, false).await.is_err(),
+            git.resolve_take_side("blob", "delete", None, false)
+                .await
+                .is_err(),
             "stale action cannot delete a resolved file"
         );
     }
@@ -3068,7 +3072,10 @@ async fn next_write_waits_for_a_dropped_requests_git() {
         .args(["log", "-1", "--format=%s"])
         .output()
         .unwrap();
-    assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "feat: slow hook");
+    assert_eq!(
+        String::from_utf8_lossy(&log.stdout).trim(),
+        "feat: slow hook"
+    );
 }
 
 /// G-028: a write Otto had to SIGKILL leaves no `index.lock` behind — the
@@ -3082,9 +3089,14 @@ async fn a_killed_write_leaves_no_index_lock() {
         "stubborn-add",
         "if [ \"$1\" = add ] && [ ! -f done ]; then touch done; trap '' TERM; touch .git/index.lock; sleep 30; fi\nexec git \"$@\"",
     );
-    let git = LocalGit::new(&dir).with_git_bin(&sh).with_budget(SHIM_BUDGET);
+    let git = LocalGit::new(&dir)
+        .with_git_bin(&sh)
+        .with_budget(SHIM_BUDGET);
     let err = git.run(&["add", "x.txt"]).await.unwrap_err();
-    assert!(matches!(&err, Error::Upstream(m) if m.contains("timed out")), "{err:?}");
+    assert!(
+        matches!(&err, Error::Upstream(m) if m.contains("timed out")),
+        "{err:?}"
+    );
     git.stage(&["x.txt".to_string()]).await.unwrap();
     assert!(!dir.join(".git/index.lock").exists());
 }

@@ -353,7 +353,11 @@ pub(super) async fn repo_branches_delete(
     let tips = match locals.iter().all(Vec::is_empty) {
         true => String::new(),
         false => git
-            .run_read(&["for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads"])
+            .run_read(&[
+                "for-each-ref",
+                "--format=%(refname:short) %(objectname)",
+                "refs/heads",
+            ])
             .await
             .unwrap_or_default(),
     };
@@ -466,23 +470,47 @@ async fn a_deleted_branch_comes_back_at_its_reported_tip() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let sh = |args: &[&str]| {
-        let out = crate::hardened_std_command().current_dir(dir).args(args).output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let out = crate::hardened_std_command()
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     };
     sh(&["init", "-q", "-b", "main"]);
-    sh(&["-c", "user.name=T", "-c", "user.email=t@e", "commit", "-q", "--allow-empty", "-m", "base"]);
+    sh(&[
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@e",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "base",
+    ]);
     sh(&["branch", "feat/a"]);
     sh(&["branch", "feat/a-2"]);
     let git = crate::local::LocalGit::new(dir);
     let before = sh(&["rev-parse", "feat/a"]);
     let listing = git
-        .run_read(&["for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads"])
+        .run_read(&[
+            "for-each-ref",
+            "--format=%(refname:short) %(objectname)",
+            "refs/heads",
+        ])
         .await
         .unwrap();
     let tip = tip_of(&listing, "feat/a").unwrap();
     assert!(git.delete_branches(&["feat/a".into()], false).await[0].is_ok());
-    git.create_branch("feat/a", Some(&tip), false).await.unwrap();
+    git.create_branch("feat/a", Some(&tip), false)
+        .await
+        .unwrap();
     assert_eq!(sh(&["rev-parse", "feat/a"]), before);
     assert_eq!(tip_of(&listing, "feat/b"), None);
 }
