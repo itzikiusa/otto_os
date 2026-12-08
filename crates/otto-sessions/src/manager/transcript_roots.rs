@@ -91,7 +91,9 @@ impl SessionManager {
                 // The codex shadow home links its state into the daemon's own
                 // `CODEX_HOME` (`sync_codex_shadow_home`); keep that writable too.
                 let src = std::env::var_os("CODEX_HOME").map(std::path::PathBuf::from);
-                if let Some(src) = src.filter(|s| key == "CODEX_HOME" && s.is_absolute() && !out.contains(s)) {
+                if let Some(src) =
+                    src.filter(|s| key == "CODEX_HOME" && s.is_absolute() && !out.contains(s))
+                {
                     out.push(src);
                 }
             }
