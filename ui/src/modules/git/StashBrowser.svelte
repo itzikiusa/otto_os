@@ -3,12 +3,13 @@
   import type { StashInfo as Stash } from '../../lib/api/types';
   import { confirmer as ask } from '../../lib/confirm.svelte';
   import { stashTitle as title } from './gitopsPlan';
+  import { toastStashDropped } from './stashUndo';
   /** The Git header's Pop caret: every stash (pop / apply / drop — a drop
    *  confirms), then this browser. Here, not in the header's chunk: it loads
    *  with the first click. */
   export function stashMenuItems(list: Stash[], run: (op: 'pop' | 'apply' | 'drop', s: Stash) => void, browse: () => void): MenuItem[] {
     const drop = async (s: Stash): Promise<void> => {
-      const what = `Drop ${s.ref} — “${title(s.message)}”? Its changes are discarded and cannot be recovered from Otto.`;
+      const what = `Drop ${s.ref} — “${title(s.message)}”? Its changes leave the stash list; the toast offers Undo.`;
       if (await ask.ask(what, { title: 'Drop stash', confirmLabel: 'Drop', danger: true })) run('drop', s);
     };
     return [
@@ -158,7 +159,7 @@
     const files = s.files != null ? ` (${plural(s.files, 'file')})` : '';
     if (op === 'drop') {
       const ok = await confirmer.ask(
-        `Drop ${s.ref} — “${label}”${files}? Its changes are discarded and cannot be recovered from Otto.`,
+        `Drop ${s.ref} — “${label}”${files}? Its changes leave the stash list; the toast offers Undo.`,
         { title: 'Drop stash', confirmLabel: 'Drop', danger: true },
       );
       if (!ok) return;
@@ -179,8 +180,10 @@
           op === 'pop' ? 'Popped with conflicts' : 'Applied with conflicts',
           `${needResolution(conflicts)}. The stash entry was kept.`,
         );
+      } else if (op === 'drop') {
+        toastStashDropped(repoId, s, async (st) => { onchanged(st); await loadList(s.sha); });
       } else {
-        toasts.success(op === 'apply' ? 'Stash applied' : op === 'pop' ? 'Stash popped' : 'Stash dropped', label);
+        toasts.success(op === 'apply' ? 'Stash applied' : 'Stash popped', label);
       }
       await loadList(op === 'apply' ? s.sha : null);
     } catch (e) {

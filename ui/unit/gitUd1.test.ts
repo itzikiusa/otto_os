@@ -32,3 +32,20 @@ test('G-114: w and i work outside PR mode too', () => {
   dispatchDiffKeydown(key('i'), { ...h, canIgnoreWs: false });
   assert.deepEqual(hits, ['wrap', 'ws']);
 });
+
+test('G-242: "Stash dropped" offers Undo, which restores the same commit with its message', async () => {
+  const posts: [string, unknown][] = [];
+  let pushed: { title: string; opts: { action: { label: string; run: () => Promise<void> } } } | null = null;
+  const { toastStashDropped } = loadSource(src('modules/git/stashUndo.ts'), {
+    '../../lib/api/client': { api: { post: async (url: string, body: unknown) => (posts.push([url, body]), { changes: [] }) } },
+    '../../lib/toast.svelte': { toasts: { push: (_l: string, title: string, _b: string, _t: number, opts: never) => (pushed = { title, opts }) } },
+    './gitopsPlan': { stashTitle: (m: string) => m },
+  });
+  const after: unknown[] = [];
+  toastStashDropped('r', { sha: 'a'.repeat(40), message: 'On main: wip', ref: 'stash@{0}' }, (st: unknown) => after.push(st));
+  assert.equal(pushed!.title, 'Stash dropped');
+  assert.equal(pushed!.opts.action.label, 'Undo');
+  await pushed!.opts.action.run();
+  assert.equal(JSON.stringify(posts), JSON.stringify([['/repos/r/stash', { op: 'restore', sha: 'a'.repeat(40), message: 'On main: wip' }]]));
+  assert.equal(after.length, 1);
+});

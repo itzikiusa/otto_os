@@ -4202,6 +4202,23 @@ impl LocalGit {
         crate::stash_identity::drop_selected(self, &self.repo_path, sha).await
     }
 
+    /// Put a dropped stash commit back at `stash@{0}` under `message` (its
+    /// old reflog subject) — the Undo of [`Self::stash_drop`].
+    pub async fn stash_store(&self, sha: &str, message: &str) -> Result<String> {
+        if !is_full_oid(sha) {
+            return Err(Error::Invalid(
+                "stash restore needs a full commit id".into(),
+            ));
+        }
+        let (ok, out, err, code) = self
+            .run_raw_retry_lock(&["stash", "store", "-m", message, sha])
+            .await?;
+        if ok {
+            return Ok(out.trim().to_string());
+        }
+        Err(upstream_err(&err, &out, code))
+    }
+
     // -- merge + conflict resolution ----------------------------------------
 
     /// True when a merge is in progress (`MERGE_HEAD` exists).

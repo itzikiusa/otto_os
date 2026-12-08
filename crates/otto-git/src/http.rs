@@ -3319,6 +3319,9 @@ struct StashReq {
     /// (absent = top of the stack); ignored by `save`.
     #[serde(default)]
     sha: Option<String>,
+    /// `restore`: the reflog subject to store the commit under.
+    #[serde(default)]
+    message: Option<String>,
 }
 
 async fn repo_stash(
@@ -3355,6 +3358,12 @@ async fn repo_stash(
             } else {
                 git.stash_drop(sha).await?;
             }
+        }
+        // Undo of a drop: the dropped commit back at stash@{0} with its message.
+        "restore" => {
+            let sha = req.sha.as_deref().unwrap_or_default();
+            git.stash_store(sha, req.message.as_deref().unwrap_or("Restored stash"))
+                .await?;
         }
         other => return Err(Error::Invalid(format!("bad stash op: {other}")).into()),
     }

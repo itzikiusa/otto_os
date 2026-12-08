@@ -570,6 +570,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropped_stash_is_restored_with_its_message() {
+        let dir = fixture(2);
+        let before = entries(dir.path());
+        let local = LocalGit::new(dir.path());
+        local.stash_drop(&before[0].new).await.unwrap();
+        assert_eq!(entries(dir.path()).len(), 1);
+        let message = String::from_utf8(before[0].message.clone().unwrap()).unwrap();
+        local.stash_store(&before[0].new, &message).await.unwrap();
+        let after = entries(dir.path());
+        let pairs = |v: &[Entry]| {
+            v.iter()
+                .map(|e| (e.new.clone(), e.message.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pairs(&after), pairs(&before));
+        assert!(local.stash_store("HEAD", "x").await.is_err());
+    }
+
+    #[tokio::test]
     async fn drops_top_middle_oldest_and_last_without_losing_other_entries() {
         for (count, index) in [(3, 0), (3, 1), (3, 2), (1, 0)] {
             let dir = fixture(count);
