@@ -34,6 +34,16 @@ const repo = (repoId: string): string => `/repos/${encodeURIComponent(repoId)}`;
 /** Commit records never change: one read per (repo, sha), failures retried. */
 const commitDetails = new Map<string, Promise<CommitDetail>>();
 
+/** Raster images git stores as binary: shown as a before/after pair (G-112). */
+export function isImagePath(path: string): boolean {
+  return /\.(png|jpe?g|gif|webp|bmp|ico|avif)$/i.test(path);
+}
+
+/** `GET /repos/{id}/file/raw`: a blob's exact bytes at `rev`. */
+export function rawFileUrl(repoId: string, path: string, rev: string): string {
+  return `${repo(repoId)}/file/raw?path=${encodeURIComponent(path)}&rev=${encodeURIComponent(rev)}`;
+}
+
 /** A commit's whole message: subject, a blank line, then the body. */
 export function fullMessage(d: Pick<CommitDetail, 'subject' | 'body'>): string {
   return d.body ? `${d.subject}\n\n${d.body}` : d.subject;

@@ -170,6 +170,7 @@ pub fn router(ctx: Arc<dyn GitCtx>) -> Router {
         .route("/repos/{id}/status", get(repo_status))
         .route("/repos/{id}/overview", get(repo_overview_http))
         .route("/repos/{id}/file", get(file_routes::repo_file))
+        .route("/repos/{id}/file/raw", get(file_routes::repo_file_raw))
         .route("/repos/{id}/branches", get(repo_branches))
         .route("/repos/{id}/refs", get(repo_refs))
         .route(

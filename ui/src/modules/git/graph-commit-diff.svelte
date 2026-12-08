@@ -38,6 +38,8 @@
   import { loadErrorText } from '../../lib/loadError';
   import { api } from '../../lib/api/client';
   import { diffKey } from './graph-diff-cache';
+  import { isImagePath } from '../../lib/api/git';
+  import ImageDiff from './ImageDiff.svelte';
   import { bodyCache, summaryCache, summaryFlights, summaryUrl, type Body, type SumFile, type SumResp } from './graph/commitDiffCache';
 
   interface Props {
@@ -429,7 +431,9 @@
     </div>
 
     {#if open}
-      {#if file.is_binary}
+      {#if file.is_binary && repoId && sha && isImagePath(file.path)}
+        <ImageDiff {repoId} {sha} path={file.path} oldPath={file.old_path} status={file.status} />
+      {:else if file.is_binary}
         <div class="df-note dim">Binary file — no text diff.</div>
       {:else if body?.kind === 'ready'}
         {@const limit = rowLimit.get(file.path) ?? ROW_CAP}
