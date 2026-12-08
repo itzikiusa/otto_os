@@ -1027,6 +1027,28 @@ mod tests {
         assert_eq!(margs[s_idx + 1], sample_sock.to_string_lossy());
     }
 
+    /// A dead daemon's `omux-<pid>` dir (and its stale sockets) is swept; a
+    /// live process's dir, and anything not named `omux-<pid>`, is kept.
+    #[test]
+    fn sweep_removes_only_dead_daemons_mux_dirs() {
+        let base = std::env::temp_dir().join(format!("omux-sweep-test-{}", std::process::id()));
+        let mut live = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let dead = base.join("omux-999999");
+        let alive = base.join(format!("omux-{}", live.id()));
+        let other = base.join("omux-test-1");
+        for d in [&dead, &alive, &other] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("x.s"), b"").unwrap();
+        }
+        mux::sweep_dead_mux_dirs(&base);
+        let _ = live.kill();
+        let _ = live.wait();
+        assert!(!dead.exists(), "dead daemon's dir must go");
+        assert!(alive.join("x.s").exists(), "a live pid's dir is kept");
+        assert!(other.exists(), "not an omux-<pid> dir");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// Write a mock executable `ssh` script in a unique temp dir for deterministic
     /// ControlMaster pool tests (no network, no real ssh).
     fn write_mock_ssh(dir: &std::path::Path, script: &str) -> std::path::PathBuf {
