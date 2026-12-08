@@ -3318,6 +3318,12 @@ impl LocalGit {
         };
         let mut args = vec!["push"];
         args.extend_from_slice(force);
+        if branch.is_none() {
+            // A plain push is what the confirm and the safety check described:
+            // this one branch — no matching branches, tags or submodules.
+            self.refuse_multi_ref_push().await?;
+            args.extend_from_slice(&["--no-follow-tags", "--recurse-submodules=no"]);
+        }
         // `branch: Some(b)` pushes THAT branch explicitly regardless of what's
         // checked out; `None` is a plain `git push` of the current branch to
         // its configured upstream. The explicit form names `refs/heads/b` (a

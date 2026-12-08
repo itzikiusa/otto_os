@@ -260,3 +260,49 @@ async fn confirmed_force_push_moves_the_tracking_ref() {
     assert_eq!(git(&bare, &["rev-parse", "main"]), head);
     assert_eq!(git(&work, &["rev-parse", "refs/remotes/origin/main"]), head);
 }
+
+/// G-014: a plain Push sends only the checked-out branch. `push.default=
+/// matching` is refused instead of publishing every matching branch, and a
+/// configured `push.followTags` does not ride along.
+#[tokio::test]
+async fn plain_push_sends_only_the_checked_out_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bare, work) = (dir.path().join("remote.git"), dir.path().join("work"));
+    git(dir.path(), &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+    git(dir.path(), &["clone", "-q", bare.to_str().unwrap(), "work"]);
+    for (k, v) in [
+        ("user.name", "Fixture"),
+        ("user.email", "fixture@example.test"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git(&work, &["config", k, v]);
+    }
+    git(&work, &["commit", "--allow-empty", "-qm", "base"]);
+    git(&work, &["push", "-q", "-u", "origin", "main"]);
+    git(&work, &["branch", "other"]);
+    git(&work, &["push", "-q", "origin", "other"]);
+    git(&work, &["checkout", "-q", "other"]);
+    git(&work, &["commit", "--allow-empty", "-qm", "other work"]);
+    git(&work, &["checkout", "-q", "main"]);
+    git(&work, &["commit", "--allow-empty", "-qm", "main work"]);
+    git(&work, &["tag", "-a", "v1", "-m", "v1"]);
+    let remote_other = git(&bare, &["rev-parse", "refs/heads/other"]);
+    let remote_main = git(&bare, &["rev-parse", "refs/heads/main"]);
+    let local = LocalGit::new(&work);
+
+    git(&work, &["config", "push.default", "matching"]);
+    let err = local.push_with(None, None, false).await.unwrap_err();
+    assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+    assert_eq!(git(&bare, &["rev-parse", "refs/heads/other"]), remote_other);
+    assert_eq!(git(&bare, &["rev-parse", "refs/heads/main"]), remote_main);
+
+    git(&work, &["config", "push.default", "simple"]);
+    git(&work, &["config", "push.followTags", "true"]);
+    local.push_with(None, None, false).await.unwrap();
+    assert_eq!(
+        git(&bare, &["rev-parse", "refs/heads/main"]),
+        git(&work, &["rev-parse", "main"])
+    );
+    assert_eq!(git(&bare, &["rev-parse", "refs/heads/other"]), remote_other);
+    assert_eq!(git(&bare, &["tag", "-l"]), "");
+}
