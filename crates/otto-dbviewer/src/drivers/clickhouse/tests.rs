@@ -276,6 +276,11 @@ fn value_scalars_to_json() {
     assert_eq!(value_to_json(&V::UInt64(5)), json!("5"));
     assert_eq!(value_to_json(&V::Float64(1.5)), json!(1.5));
     assert_eq!(value_to_json(&V::String(b"hello".to_vec())), json!("hello"));
+    // Decimals keep their leading zeros and sign (C-025).
+    assert_eq!(value_to_json(&V::Decimal32(4, 12)), json!("0.0012"));
+    assert_eq!(value_to_json(&V::Decimal64(4, -500)), json!("-0.0500"));
+    assert_eq!(value_to_json(&V::Decimal128(0, 7)), json!("7"));
+    assert_eq!(value_to_json(&V::Decimal32(2, -12345)), json!("-123.45"));
     // 128-bit ints render as strings (out of f64/i64 range safely).
     assert_eq!(
         value_to_json(&V::Int128(170141183460469231731687303715884105727i128)),

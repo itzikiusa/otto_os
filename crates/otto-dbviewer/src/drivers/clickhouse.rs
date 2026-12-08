@@ -2334,10 +2334,12 @@ fn value_to_json(v: &klickhouse::Value) -> Value {
         V::Float64(x) => json_num_f(*x),
         V::BFloat16(x) => json_num_f(f32::from(*x) as f64),
 
-        // Decimals render with their fractional point via Display (no f64 loss).
-        V::Decimal32(..) | V::Decimal64(..) | V::Decimal128(..) | V::Decimal256(..) => {
-            Value::String(v.to_string())
-        }
+        // Decimals as exact text from (scale, unscaled integer); klickhouse's
+        // Display drops the leading zeros and slices the sign (C-025).
+        V::Decimal32(s, x) => Value::String(decimal_text(*s, *x as i128)),
+        V::Decimal64(s, x) => Value::String(decimal_text(*s, *x as i128)),
+        V::Decimal128(s, x) => Value::String(decimal_text(*s, *x)),
+        V::Decimal256(..) => Value::String(v.to_string()),
 
         // String/FixedString arrive as raw bytes; decode lossily to text.
         V::String(bytes) => Value::String(String::from_utf8_lossy(bytes).into_owned()),
@@ -2403,6 +2405,19 @@ fn value_to_json(v: &klickhouse::Value) -> Value {
 }
 
 /// A JSON number from an i64.
+/// An unscaled decimal as ClickHouse prints it: `(4, 12)` → `0.0012`,
+/// `(4, -500)` → `-0.0500`, `(0, 7)` → `7`.
+fn decimal_text(scale: usize, unscaled: i128) -> String {
+    let digits = format!("{:0>width$}", unscaled.unsigned_abs(), width = scale + 1);
+    let (int, frac) = digits.split_at(digits.len() - scale);
+    let sign = if unscaled < 0 { "-" } else { "" };
+    if scale == 0 {
+        format!("{sign}{int}")
+    } else {
+        format!("{sign}{int}.{frac}")
+    }
+}
+
 fn json_num_i(x: i64) -> Value {
     Value::Number(x.into())
 }
