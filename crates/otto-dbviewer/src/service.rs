@@ -129,6 +129,12 @@ pub const READ_ONLY_PREFIX: &str = "read_only: ";
 /// agent's context.
 pub const MCP_MAX_ROWS: usize = 200;
 
+tokio::task_local! {
+    /// What a recorded run is, for its history row's `origin` (an agent's
+    /// read-only query, a multi-run item); unset = the person's own run.
+    static HISTORY_ORIGIN: &'static str;
+}
+
 /// Characters of one cell an agent receives; a longer value (text, or JSON
 /// serialized) is cut there with a marker naming its true length, so one
 /// TEXT / JSON column cannot fill the model's context. The agent reads the
@@ -2921,6 +2927,7 @@ impl DbViewerService {
                         elapsed,
                         res.stats.row_count as i64,
                         None,
+                        HISTORY_ORIGIN.try_with(|o| *o).ok(),
                     )
                     .await;
             }
@@ -2935,6 +2942,7 @@ impl DbViewerService {
                         elapsed,
                         0,
                         Some(&e.to_string()),
+                        HISTORY_ORIGIN.try_with(|o| *o).ok(),
                     )
                     .await;
             }
@@ -3108,7 +3116,9 @@ impl DbViewerService {
         // and Redis have no such mode; their gate is a positive allow-list of
         // read operations (Mongo: find/count/countDocuments/distinct/getIndexes
         // and aggregations without `$out`/`$merge`; Redis: known read commands only).
-        let mut res = self.run_inner(conn_id, user_id, &safe, true).await?;
+        let mut res = HISTORY_ORIGIN
+            .scope("agent", self.run_inner(conn_id, user_id, &safe, true))
+            .await?;
         clip_cells(&mut res, MCP_CELL_CHARS);
         Ok(res)
     }

@@ -1115,7 +1115,7 @@ impl DbViewerService {
         };
         let started = Instant::now();
         let outcome = tokio::select! {
-            r = self.run(&conn_id, user_id, &req) => Some(r),
+            r = HISTORY_ORIGIN.scope("multirun", self.run(&conn_id, user_id, &req)) => Some(r),
             _ = async {
                 // A dropped sender never cancels (the job owns it while running).
                 if cancel.wait_for(|c| *c).await.is_err() {

@@ -386,6 +386,7 @@ impl DbViewerService {
                 started.elapsed().as_millis() as i64,
                 rows as i64,
                 result.as_ref().err().map(|e| e.to_string()).as_deref(),
+                Some("import"),
             )
             .await;
         result.map(|rows| ImportCounts { rows, batches: 1 })
@@ -535,6 +536,7 @@ impl DbViewerService {
                             started.elapsed().as_millis() as i64,
                             counts.rows as i64,
                             failure.as_ref().map(|e| e.to_string()).as_deref(),
+                            Some("import"),
                         )
                         .await;
                 }
@@ -588,6 +590,7 @@ impl DbViewerService {
                         0,
                         inserted as i64,
                         None,
+                        Some("import"),
                     )
                     .await;
                 Ok(ImportCounts {

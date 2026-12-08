@@ -361,6 +361,9 @@ async fn agent_reads_clip_long_cells() {
         .unwrap()
         .ends_with("… [608 chars total]"));
     assert_eq!(res.rows[1][1], json!({"k": 1}));
+    // C-096: the agent's run is marked in history.
+    let history = fx.svc.list_history(&conn, 10).await.unwrap();
+    assert_eq!(history[0].origin.as_deref(), Some("agent"));
 }
 
 /// C-090: the restart warning counts a running query.

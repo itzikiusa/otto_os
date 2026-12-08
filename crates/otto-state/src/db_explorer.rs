@@ -41,6 +41,10 @@ pub struct HistoryEntry {
     /// The full text comes from [`DbExplorerRepo::get_history`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub statement_len: Option<i64>,
+    /// What ran it: `agent`, `import`, `export` or `multirun`; absent
+    /// for the person's own run in the editor and for rows before 0261.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 /// How much of each statement a history LIST returns. An import or a pasted
@@ -78,7 +82,7 @@ fn redact_credentials(statement: &str) -> std::borrow::Cow<'_, str> {
 /// Column list for history LIST queries: the statement is clipped in SQL so the
 /// full text never leaves SQLite.
 const HISTORY_LIST_COLS: &str = "id, connection_id, ok, duration_ms, row_count, error, user_id, \
-     created_at, substr(statement, 1, 16384) AS statement, length(statement) AS statement_len";
+     origin, created_at, substr(statement, 1, 16384) AS statement, length(statement) AS statement_len";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Dashboard {
@@ -162,6 +166,7 @@ fn row_to_history(r: &sqlx::sqlite::SqliteRow) -> Result<HistoryEntry> {
         row_count: r.get("row_count"),
         error: r.get("error"),
         user_id: r.get("user_id"),
+        origin: r.get("origin"),
         created_at: ts(&r.get::<String, _>("created_at"))?,
         // Only list queries select `statement_len`; set it only when clipped.
         statement_len: r
@@ -286,13 +291,14 @@ impl DbExplorerRepo {
         duration_ms: i64,
         row_count: i64,
         error: Option<&str>,
+        origin: Option<&str>,
     ) -> Result<()> {
         let id = new_id();
         let now = fmt(Utc::now());
         sqlx::query(
             "INSERT INTO db_query_history (id, connection_id, user_id, statement, ok, duration_ms,
-                                           row_count, error, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                           row_count, error, origin, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(connection_id)
@@ -302,6 +308,7 @@ impl DbExplorerRepo {
         .bind(duration_ms)
         .bind(row_count)
         .bind(error)
+        .bind(origin)
         .bind(&now)
         .execute(&self.pool)
         .await
@@ -800,7 +807,7 @@ mod tests {
         let conn_id = seed_connection(&pool, &ws_id, &user_a).await;
 
         // A records a query.
-        repo.add_history(&conn_id, &user_a, "SELECT 1", true, 10, 1, None)
+        repo.add_history(&conn_id, &user_a, "SELECT 1", true, 10, 1, None, None)
             .await
             .unwrap();
 
@@ -827,10 +834,10 @@ mod tests {
         let ws_id = seed_workspace(&pool).await;
         let conn_id = seed_connection(&pool, &ws_id, &user_a).await;
 
-        repo.add_history(&conn_id, &user_a, "SELECT 1", true, 5, 1, None)
+        repo.add_history(&conn_id, &user_a, "SELECT 1", true, 5, 1, None, None)
             .await
             .unwrap();
-        repo.add_history(&conn_id, &user_b, "SELECT 2", true, 5, 1, None)
+        repo.add_history(&conn_id, &user_b, "SELECT 2", true, 5, 1, None, None)
             .await
             .unwrap();
 
@@ -853,10 +860,10 @@ mod tests {
         let ws_id = seed_workspace(&pool).await;
         let conn_id = seed_connection(&pool, &ws_id, &user_a).await;
 
-        repo.add_history(&conn_id, &user_a, "SELECT 1", true, 5, 1, None)
+        repo.add_history(&conn_id, &user_a, "SELECT 1", true, 5, 1, None, None)
             .await
             .unwrap();
-        repo.add_history(&conn_id, &user_b, "SELECT 2", true, 5, 1, None)
+        repo.add_history(&conn_id, &user_b, "SELECT 2", true, 5, 1, None, None)
             .await
             .unwrap();
 
@@ -909,18 +916,40 @@ mod tests {
         let ws_id = seed_workspace(&pool).await;
         let conn_id = seed_connection(&pool, &ws_id, &user_a).await;
 
-        repo.add_history(&conn_id, &user_a, "SELECT 42", true, 7, 1, None)
+        repo.add_history(&conn_id, &user_a, "SELECT 42", true, 7, 1, None, None)
             .await
             .unwrap();
-        repo.add_history(&conn_id, &user_a, "AUTH hunter2", true, 1, 0, None)
-            .await
-            .unwrap();
+        repo.add_history(
+            &conn_id,
+            &user_a,
+            "AUTH hunter2",
+            true,
+            1,
+            0,
+            None,
+            Some("agent"),
+        )
+        .await
+        .unwrap();
+        // A row an older build wrote (no origin column in its INSERT).
+        sqlx::query(
+            "INSERT INTO db_query_history (id, connection_id, user_id, statement, ok, duration_ms,
+                                           row_count, created_at)
+             VALUES ('old', ?, ?, 'SELECT 0', 1, 1, 1, '2026-01-01T00:00:00Z')",
+        )
+        .bind(&conn_id)
+        .bind(&user_a)
+        .execute(&pool)
+        .await
+        .unwrap();
 
         let mut all = repo.list_history(&conn_id, 100).await.unwrap();
         assert!(
-            all.iter().any(|e| e.statement == "AUTH ***"),
-            "a credential never reaches the history row"
+            all.iter()
+                .any(|e| e.statement == "AUTH ***" && e.origin.as_deref() == Some("agent")),
+            "a credential never reaches the history row; the origin is kept"
         );
+        assert!(all.iter().any(|e| e.id == "old" && e.origin.is_none()));
         all.retain(|e| e.statement == "SELECT 42");
         assert_eq!(all.len(), 1);
         assert_eq!(
@@ -941,10 +970,10 @@ mod tests {
         let conn_id = seed_connection(&pool, &ws_id, &user_a).await;
 
         let big = format!("INSERT INTO t VALUES {}", "(1),".repeat(20_000));
-        repo.add_history(&conn_id, &user_a, &big, true, 7, 1, None)
+        repo.add_history(&conn_id, &user_a, &big, true, 7, 1, None, None)
             .await
             .unwrap();
-        repo.add_history(&conn_id, &user_a, "SELECT 1", true, 7, 1, None)
+        repo.add_history(&conn_id, &user_a, "SELECT 1", true, 7, 1, None, None)
             .await
             .unwrap();
 

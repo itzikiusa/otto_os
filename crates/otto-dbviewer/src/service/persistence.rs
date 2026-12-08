@@ -123,7 +123,7 @@ impl DbViewerService {
         let limit = limit.clamp(1, 200);
         let placeholders = vec!["?"; conn_ids.len()].join(", ");
         let mut sql = format!(
-            "SELECT id, connection_id, ok, duration_ms, row_count, error, user_id, \
+            "SELECT id, connection_id, ok, duration_ms, row_count, error, user_id, origin, \
              created_at, substr(statement, 1, 16384) AS statement, length(statement) AS statement_len \
              FROM db_query_history WHERE connection_id IN ({placeholders})"
         );
@@ -207,6 +207,7 @@ impl DbViewerService {
                 row_count: row.try_get("row_count").unwrap_or(0),
                 error: row.try_get("error").ok().flatten(),
                 user_id: row.try_get("user_id").ok().flatten(),
+                origin: row.try_get("origin").ok().flatten(),
                 created_at,
                 statement_len,
             });
