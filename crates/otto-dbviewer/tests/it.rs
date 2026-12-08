@@ -9,6 +9,8 @@
 mod builder_golden_oracle;
 #[path = "clickhouse_e2e.rs"]
 mod clickhouse_e2e;
+#[path = "conformance_e2e.rs"]
+mod conformance_e2e;
 #[path = "mcp_query.rs"]
 mod mcp_query;
 #[path = "mongodb_e2e.rs"]
