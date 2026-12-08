@@ -598,6 +598,54 @@ of execution: tasks still run in parallel by ownership.
   multi-repository run, linked or ordered PRs, repositories outside the flow
   folder.
 
+## A thorough checklist, and checks that come with the preset (added 2026-12-08)
+
+The owner, after the first live run produced three checks: "normally, we will
+have dozens", and "allow the user to have preset verifications (if not
+relevant, they will be skipped)".
+
+### Coverage rules for the blueprint
+
+The blueprint derives checks; it does not pick a few. It must write:
+
+- at least one check for every requirement and constraint stated in the
+  request, quoting the requirement in the check's detail;
+- for every task: the behaviour it adds or changes in the normal case, each
+  error path, and the edge cases of its inputs (empty, large, duplicate,
+  concurrent, unauthorised, malformed, where they apply);
+- regressions: the existing behaviour around every file the tasks touch that
+  must not change, tied to the existing tests when they cover it and to a new
+  command when they do not;
+- the general set found in the repository: build, the test suites, lint,
+  types, formatting, each as its own check;
+- one check per rule of every selected skill that applies to the change;
+- for a user-facing change: each state of the surface (loading, empty,
+  failure, loaded), narrow width, and the visible check;
+- for an API change: each response field and status, compatibility with
+  existing clients, and the request-based check;
+- for performance work: the metric, and guardrails for correctness and for
+  the other paths that share the changed code.
+
+There is no target number; a small change has few checks and a twenty-task
+change has dozens. Before the blueprint is accepted, one coverage turn by the
+plan reviewer (falling back to the planner's assignment) reads the request,
+tasks and checklist and returns only what is missing or unfalsifiable; the
+additions are merged. Checks stay one statement each and cheap to run:
+many checks may share one command (a test suite run once verifies every
+check that names it; the verifier runs each distinct command once per round).
+
+### Preset checks
+
+- A preset carries `checks`: standing checks with the same fields a person
+  can add by hand (title, detail, kind, priority, command, how, expect,
+  metric, requests). The preset editor has a "Checks" section to add, edit
+  and remove them. Built-in presets ship with none.
+- Every run of the preset starts with these checks, source `preset`. The
+  blueprint sees them, links each to the tasks it concerns, and may mark one
+  not relevant to this run with a reason; such a check is `not_relevant`
+  with the reason shown, and the person can reopen it. The blueprint cannot
+  edit or delete a preset check.
+
 ## Compatibility
 
 - Running and finished runs keep their stored configuration and step rows.
