@@ -58,10 +58,16 @@
     }
   }
 
+  /** A Moonshot target: its decision is continue, keep what was won, or drop it. */
+  const moonshot = (c: ThreadFlowCheck): boolean => snap.run.config.explore_on_miss && c.kind === 'metric';
+
   /** The row's ⋯: what its main button doesn't do. */
   function more(e: MouseEvent, c: ThreadFlowCheck): void {
     const items: MenuItem[] = [];
-    if (c.status === 'needs_decision') {
+    if (c.status === 'needs_decision' && moonshot(c)) {
+      items.push({ label: 'Keep what was won', icon: 'check', title: 'Stop here with the wins measured so far', action: () => void save(c, { decision: 'skip' }) });
+      items.push({ label: 'Drop the target', icon: 'x', title: 'The target no longer applies', action: () => void save(c, { decision: 'not_relevant' }) });
+    } else if (c.status === 'needs_decision') {
       items.push({ label: 'Skip', icon: 'stepOver', title: 'Accept it as unmet; the summary lists it as an open risk', action: () => void save(c, { decision: 'skip' }) });
       items.push({ label: 'Not relevant', icon: 'x', title: 'Out of scope for this change', action: () => void save(c, { decision: 'not_relevant' }) });
     } else if (needsYou(c)) {
@@ -195,7 +201,7 @@
         <span class="fcl-line ellipsis" title={line(c)} data-testid="flow-check-line-{c.id}">{line(c)}</span>
       </button>
       {#if open && stuck}
-        <button type="button" class="btn small primary" disabled={busy !== null} data-testid="flow-check-fix-{c.id}" title="Agents get another set of rounds" onclick={() => void save(c, { decision: 'fix' })}>Fix it</button>
+        <button type="button" class="btn small primary" disabled={busy !== null} data-testid="flow-check-fix-{c.id}" title={moonshot(c) ? 'The planner gets another set of explore rounds' : 'Agents get another set of rounds'} onclick={() => void save(c, { decision: 'fix' })}>{moonshot(c) ? 'Continue' : 'Fix it'}</button>
       {:else if open && human}
         <button type="button" class="btn small primary" disabled={busy !== null} data-testid="flow-check-pass-{c.id}" onclick={() => void save(c, { decision: 'passed' })}>Passed</button>
       {/if}

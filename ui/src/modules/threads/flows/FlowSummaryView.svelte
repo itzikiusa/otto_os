@@ -9,7 +9,7 @@
   import Markdown from '../../agents/conversation/Markdown.svelte'; // ui-guards: allow — shared chat markdown
   import FlowBadge from './FlowBadge.svelte';
   import FlowPrSheet from './FlowPrSheet.svelte';
-  import { TREND, comparisonTrend, compactNumber, durationLabel } from './flowModel';
+  import { BET, TREND, betLedger, betOutcome, comparisonTrend, compactNumber, durationLabel, timesLabel } from './flowModel';
   let { snap }: { snap: FlowRunSnapshot } = $props();
   const run = $derived(snap.run);
   const m = $derived(run.metrics ?? {});
@@ -20,6 +20,8 @@
   let sheet = $state(false);
   const pr = $derived(run.pull_requests?.[0] ?? (created?.url ? created : null));
   const canPr = $derived(run.status === 'completed' && !run.config.read_only && !pr);
+  const ledger = $derived(betLedger(snap));
+  const kept = $derived(ledger.bets.filter((b) => b.bet.kept === true).length);
   const trends = $derived((run.comparison ?? []).map((c) => ({ c, t: comparisonTrend(c) })));
   const trendLine = $derived((['improved', 'unchanged', 'regressed'] as const).map((t) => `${trends.filter((x) => x.t === t).length} ${t}`).join(' · '));
   // What the run spent vs what the shared digest, dedup and delta re-reviews saved.
@@ -99,6 +101,30 @@
                 <td>{withUnit(c.baseline, c.unit)}</td>
                 <td>{withUnit(c.after, c.unit)}</td>
                 <td class="fsv-change">{typeof c.delta === 'number' ? withUnit(c.delta, c.unit) : c.delta} <FlowBadge meta={TREND[t]} testid="flow-trend-{c.metric}" /></td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  {/if}
+
+  {#if ledger.bets.length > 0}
+    {@const m = ledger.metric}
+    <section>
+      <h4>Bets</h4>
+      <p class="fsv-dim" data-testid="flow-ledger-result">
+        {kept} of {ledger.bets.length} kept{m?.best != null ? ` · best ${m.best}${m.unit}` : ''}{timesLabel(m?.best, m) ? ` · ${timesLabel(m?.best, m)} the baseline` : ''}{m ? ` · target ${m.direction === 'lower' ? '≤' : '≥'} ${m.target}${m.unit}` : ''}
+      </p>
+      <div class="fsv-scroll">
+        <table class="fsv-table" data-testid="flow-ledger">
+          <thead><tr><th scope="col">Bet</th><th scope="col">Measured</th><th scope="col">Outcome</th></tr></thead>
+          <tbody>
+            {#each ledger.bets as { task, bet } (task.id)}
+              <tr>
+                <th scope="row" class="fsv-bet" title={bet.hypothesis}>{task.title}{#if bet.note}<span class="fsv-why">{bet.note}</span>{/if}</th>
+                <td>{bet.measured != null ? `${bet.measured}${m?.unit ?? ''}` : '—'}{timesLabel(bet.measured, m) ? ` · ${timesLabel(bet.measured, m)}` : ''}</td>
+                <td><FlowBadge meta={BET[betOutcome(bet.kept)]} /></td>
               </tr>
             {/each}
           </tbody>
@@ -230,6 +256,15 @@
     font-size: var(--fs-xs);
     color: var(--text-dim);
     font-weight: 500;
+  }
+  .fsv-bet {
+    font-weight: 400;
+    overflow-wrap: anywhere;
+  }
+  .fsv-why {
+    display: block;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
   }
   .fsv-change {
     white-space: nowrap;

@@ -54,6 +54,11 @@ impl Stage<'_> {
         } else {
             self.run.skills.join(", ")
         };
+        let moonshot = if self.run.config.keep_only_measured_wins {
+            "MOONSHOT: the target is ONE metric check, first in the checklist, with its measuring command, target, unit and direction; give its baseline only when it was measured. If the repository has no harness that measures it, the first task writes the harness and has no bet. Every other task is a bet with bet: {hypothesis, expected (the multiplier you expect), cost, kill_if}, ranked best first, each owning disjoint files. Add guardrail checks: the existing tests stay green and the API contract holds.\n"
+        } else {
+            ""
+        };
         let base_prompt = format!(
             "PLANNING ONLY — DO NOT edit, create, or delete any files. Write the blueprint for this run: its goal, the tasks for downstream implementer agents, the verification checklist, and the stages the run needs. Return one JSON object: \
              {{summary, goal: one sentence stating the outcome, \
@@ -69,7 +74,7 @@ impl Stage<'_> {
              5. For performance work, metric checks with the measured baseline, the target and the command that measures them; that command prints a final line OTTO_METRIC <name>=<number>.\n\
              Kinds: command (a command exits 0), api (a request returns the stated fields), ui (a behaviour shown by captured images), metric (a measured number meets a target), inspect (an independent agent confirms it by reading the code and cites file and line), human (only the person can judge). Priority says how much a failing check is worth fixing; every check is still verified.\n\
              Apply one test to every check: would this check fail if the work were broken? Rewrite or drop any check that would not.\n\
-             Stages: build is false when nothing needs changing; task_review is true when the tasks are risky enough to deserve a review each; review is false only for trivial changes. Give a one-line reason for each stage you drop. lenses lists the review lenses that apply to this change, chosen from: {}.\n{previous}\nVerified findings: {}",
+             {moonshot}Stages: build is false when nothing needs changing; task_review is true when the tasks are risky enough to deserve a review each; review is false only for trivial changes. Give a one-line reason for each stage you drop. lenses lists the review lenses that apply to this change, chosen from: {}.\n{previous}\nVerified findings: {}",
             self.run.config.review_lenses.join(", "),
             clip(&json!(findings).to_string(), 10000),
         );
@@ -138,6 +143,7 @@ impl Stage<'_> {
                 for planned in tasks {
                     let mut task = self.task(s.tasks.len() + 1, planned.task);
                     task.context = task_context(&planned.read_first, &planned.notes);
+                    task.bet = planned.bet.as_ref().map(super::moonshot::bet_draft);
                     for index in planned.checks.iter().filter_map(|i| i.trim().parse::<usize>().ok()) {
                         // A link to a check that does not exist is dropped.
                         if let Some(link) = links.get_mut(index) {
@@ -310,7 +316,12 @@ impl Stage<'_> {
             task_ids,
             status: CheckStatus::Pending,
             attempts: 0,
-            rounds_allowed: self.run.config.verify_fix_rounds,
+            // A Moonshot target explores in rounds of bets instead.
+            rounds_allowed: if self.run.config.explore_on_miss && kind == CheckKind::Metric {
+                self.run.config.explore_rounds
+            } else {
+                self.run.config.verify_fix_rounds
+            },
             preexisting: false,
             evidence: Vec::new(),
             triage: None,
@@ -404,7 +415,8 @@ impl Stage<'_> {
                 .checkpoint(&self.run.id, "task-review")
                 .await?
                 == Some(json!(true));
-        let tasks = snap
+        // Moonshot: the harness and other plain tasks first, then the bets.
+        let (bets, tasks): (Vec<_>, Vec<_>) = snap
             .tasks
             .into_iter()
             .filter(|t| {
@@ -413,10 +425,11 @@ impl Stage<'_> {
                     TaskStatus::Pending | TaskStatus::InProgress | TaskStatus::NeedsFixes
                 )
             })
-            .collect();
+            .partition(|t| t.bet.is_some() && self.measures_bets());
         if !self
             .task_batch(tasks, false, reviews_later || review_here)
             .await?
+            || (!bets.is_empty() && !Box::pin(self.run_bets(bets)).await?)
         {
             return Ok(None);
         }
@@ -583,6 +596,24 @@ impl Stage<'_> {
                 "task {} did not pass its required skill checks",
                 task.seq
             )));
+        }
+        // A bet is measured now and integrated later, only if it wins.
+        if task.bet.is_some()
+            && self.measures_bets()
+            && let (Some(root), Some(worker)) = (self.repo.root.as_deref(), worktree.as_deref())
+        {
+            let Some(measured) = self.measure_bet(&key, Path::new(root), worker).await? else {
+                return Ok(false);
+            };
+            self.edit_task(id, |row| {
+                row.skill_checks = checks.skill_checks;
+                row.review_notes = Some(receipt.report.summary);
+                if let Some(bet) = row.bet.as_mut() {
+                    bet.measured = measured;
+                }
+            })
+            .await?;
+            return Ok(true);
         }
         let _integrate = match self.repo.root.as_deref() {
             Some(root) => Some(self.service.integrate(root).await),
@@ -859,7 +890,7 @@ fn merge_checks(task: &mut ThreadFlowTask, checks: Vec<SkillCheckResult>) {
     }
 }
 
-fn valid_drafts(
+pub(super) fn valid_drafts(
     mut drafts: Vec<PlannedTask>,
     allow_empty_paths: bool,
     allow_external_paths: bool,
@@ -906,7 +937,7 @@ fn valid_drafts(
 
 /// What a worker should know beyond its task: the files to read first and
 /// the blueprint's notes.
-fn task_context(read_first: &[String], notes: &str) -> String {
+pub(super) fn task_context(read_first: &[String], notes: &str) -> String {
     let mut parts = Vec::new();
     if !read_first.is_empty() {
         parts.push(format!("Read first: {}", read_first.join(", ")));

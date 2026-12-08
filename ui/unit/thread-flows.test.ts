@@ -908,3 +908,21 @@ test('store: a run event of an unheld run still updates its thread\'s flow statu
   await settle();
   assert.deepEqual(lists, ['ws1::20', 'ws1::20'], 'a reconnect re-seeds');
 });
+
+test('a Moonshot ledger reads bets against the first metric check', () => {
+  const metric = { name: 'p95', baseline: 100, target: 50, unit: 'ms', direction: 'lower', best: 60 };
+  const bet = (measured: number | null, kept: boolean | null) => ({ hypothesis: 'h', expected: '2x', cost: 's', kill_if: '', measured, kept, note: '' });
+  const snap = {
+    checks: [{ seq: 2, metric: { ...metric, baseline: 1 } }, { seq: 1, metric }, { seq: 0, metric: null }],
+    tasks: [{ id: 'h', bet: null }, { id: 'a', bet: bet(60, true) }, { id: 'c', bet: bet(98, false) }],
+  };
+  const ledger = plainOf(model.betLedger(snap));
+  assert.equal(ledger.metric.baseline, 100);
+  assert.deepEqual(ledger.bets.map((b: { task: { id: string } }) => b.task.id), ['a', 'c']);
+  assert.equal(model.timesLabel(60, metric), '1.67×');
+  assert.equal(model.timesLabel(400, { baseline: 100, direction: 'higher' }), '4×');
+  assert.equal(model.timesLabel(5, { baseline: 100, direction: 'lower' }), '20×');
+  assert.equal(model.timesLabel(null, metric), '');
+  assert.equal(model.timesLabel(60, { baseline: null, direction: 'lower' }), '');
+  assert.deepEqual([true, false, null].map((k) => model.betOutcome(k)), ['kept', 'discarded', 'open']);
+});

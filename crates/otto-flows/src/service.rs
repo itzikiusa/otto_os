@@ -1122,7 +1122,9 @@ impl FlowsService {
             .store
             .change(id, |snap, _| {
                 ensure_open(snap)?;
-                let rounds = snap.run.config.verify_fix_rounds;
+                let config = &snap.run.config;
+                let (rounds, explore) = (config.verify_fix_rounds, config.explore_rounds);
+                let explores = config.explore_on_miss;
                 let check = snap
                     .checks
                     .iter_mut()
@@ -1199,7 +1201,12 @@ impl FlowsService {
                         }
                         CheckDecisionKind::Fix => {
                             check.status = CheckStatus::Failed;
-                            check.rounds_allowed += rounds;
+                            // Continuing a Moonshot target grants explore rounds.
+                            check.rounds_allowed += if explores && check.kind == CheckKind::Metric {
+                                explore
+                            } else {
+                                rounds
+                            };
                         }
                         CheckDecisionKind::Skip => check.status = CheckStatus::Skipped,
                         CheckDecisionKind::NotRelevant => check.status = CheckStatus::NotRelevant,

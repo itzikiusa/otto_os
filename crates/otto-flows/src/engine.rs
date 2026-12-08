@@ -11,6 +11,7 @@ use crate::token_opt::{build_context_digest, clip, git_root, is_owned, tree};
 use crate::types::*;
 
 mod agents;
+mod moonshot;
 mod review;
 mod tasks;
 mod verify;
@@ -68,6 +69,8 @@ pub(crate) struct PlannedTask {
     /// Indexes into the blueprint's `checklist`.
     #[serde(deserialize_with = "crate::types::lenient_strings")]
     pub(crate) checks: Vec<String>,
+    /// A Moonshot bet: `{hypothesis, expected, cost, kill_if}`.
+    pub(crate) bet: Option<Value>,
 }
 
 /// A blueprint check; words the engine does not know fall back to defaults.
@@ -569,7 +572,10 @@ impl Stage<'_> {
                 // Baseline measurements compete for the machine like builds.
                 let mut call = agents::Call::new(role, &key, prompt)
                     .assignment(assignment)
-                    .heavy(self.spec.key == "perf_scan");
+                    .heavy(matches!(
+                        self.spec.key.as_str(),
+                        "perf_scan" | "moonshot_scan"
+                    ));
                 // In a Git repo, require an isolated worktree before granting
                 // shell/write access so measurements never mutate the live tree.
                 if needs_shell && (isolated_cwd.is_some() || self.repo.root.is_none()) {
@@ -758,6 +764,15 @@ impl Stage<'_> {
             })
             .collect::<Vec<_>>();
         let measured = measured(&snap.checks);
+        let bets = moonshot::ledger(&snap);
+        let bets = if bets.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\nLedger (Moonshot bets; add a Ledger section after Measurements: each bet, its measured value and multiplier, kept or discarded and why, then the cumulative result):\n{}",
+                clip(&json!(bets).to_string(), 8000)
+            )
+        };
         let perf = if self.run.config.capture_before_after {
             "Run the same baseline measurement commands in the same conditions when available, using the recorded process and evidence. Populate the top-level JSON `comparison` array with rows `{metric,baseline,after,delta,improved,unit}` (in addition to Markdown `summary`). Document where comparable measurements are unavailable."
         } else {
@@ -769,7 +784,7 @@ impl Stage<'_> {
             clip(&json!(checks).to_string(), 16_000),
             clip(&json!(findings).to_string(), 8000),
             json!(measured),
-        );
+        ) + &bets;
         let final_isolated = if self.run.config.capture_before_after
             && !self.run.config.read_only
             && let Some(root) = self.repo.root.as_deref()

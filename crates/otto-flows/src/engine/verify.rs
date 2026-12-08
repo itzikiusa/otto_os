@@ -10,6 +10,7 @@ use otto_core::{Id, Result};
 use serde_json::json;
 
 use super::agents::{Call, wait_for_human};
+use super::moonshot;
 use super::review::command_matches_any_evidence_in;
 use super::{GateCheck, Stage, TaskDraft};
 use crate::executor::ObservedCommand;
@@ -69,15 +70,23 @@ impl Stage<'_> {
                 }
                 continue;
             }
+            // A Moonshot target that misses goes back to the planner, not to a fixer.
+            let explore = self
+                .run
+                .config
+                .explore_on_miss
+                .then(|| moonshot::target(&snap).map(|c| c.id.clone()))
+                .flatten();
             let (mut fixable, mut stuck) = (Vec::new(), Vec::new());
             for c in snap
                 .checks
                 .iter()
                 .filter(|c| c.status == CheckStatus::Failed)
             {
-                if !self.run.config.read_only
-                    && (c.kind == CheckKind::Human || c.attempts < c.rounds_allowed)
-                {
+                let left = c.attempts < c.rounds_allowed
+                    && !(explore.as_ref() == Some(&c.id)
+                        && moonshot::flat(c, self.run.config.min_gain_pct));
+                if !self.run.config.read_only && (c.kind == CheckKind::Human || left) {
                     fixable.push(c.clone());
                 } else {
                     stuck.push(c.clone());
@@ -90,7 +99,15 @@ impl Stage<'_> {
                 continue;
             }
             if !fixable.is_empty() {
-                if !Box::pin(self.fix_checks(round, fixable, review)).await? {
+                // Other failures are fixed first; the target explores on its own.
+                let is_target = |c: &ThreadFlowCheck| explore.as_ref() == Some(&c.id);
+                let done = if fixable.len() == 1 && is_target(&fixable[0]) {
+                    Box::pin(self.explore(round, fixable.remove(0))).await?
+                } else {
+                    fixable.retain(|c| !is_target(c));
+                    Box::pin(self.fix_checks(round, fixable, review)).await?
+                };
+                if !done {
                     return Ok(None);
                 }
                 round = self
@@ -141,7 +158,7 @@ impl Stage<'_> {
         }
     }
 
-    async fn next_round(&self, round: u32) -> Result<u32> {
+    pub(super) async fn next_round(&self, round: u32) -> Result<u32> {
         self.mark("verify-round", json!(round + 1)).await?;
         Ok(round + 1)
     }
@@ -322,6 +339,43 @@ impl Stage<'_> {
         Ok(recorded)
     }
 
+    /// Measure `check` with the verifier in `checkout`, a detached checkout
+    /// removed once the reply is saved: the value the daemon read from the
+    /// command it observed. `None` when the run stopped.
+    pub(super) async fn measure(
+        &self,
+        key: &str,
+        checkout: &Path,
+        check: &ThreadFlowCheck,
+    ) -> Result<Option<Option<f64>>> {
+        let cwd = self.subdir(checkout);
+        let prompt = verifier_prompt(std::slice::from_ref(check));
+        let call = Call::new(AgentRole::Skeptic, key, &prompt)
+            .assignment(self.verifier())
+            .heavy(true)
+            .gate(Some(&cwd))
+            .write();
+        let Some(receipt) = Box::pin(self.call(call)).await? else {
+            return Ok(None);
+        };
+        let reply = receipt.report.checks.iter().find(|r| r.id == check.id);
+        let verdict = judge(
+            check,
+            reply,
+            &receipt.commands,
+            Some(&cwd),
+            Some(checkout),
+            false,
+            &[],
+        );
+        if let Some(root) = self.repo.root.as_deref() {
+            self.service
+                .remove_checkout(Path::new(root), checkout)
+                .await;
+        }
+        Ok(Some(verdict.value))
+    }
+
     /// Copy the named evidence files of one check into the evidence store:
     /// regular files directly in the check's evidence folder, written in this
     /// round, of an accepted type, at most 5 MB each and ten per round.
@@ -376,7 +430,7 @@ impl Stage<'_> {
     }
 
     /// Ask why each stuck check still fails, then hand them to the person.
-    async fn triage(&self, round: u32, stuck: Vec<ThreadFlowCheck>) -> Result<bool> {
+    pub(super) async fn triage(&self, round: u32, stuck: Vec<ThreadFlowCheck>) -> Result<bool> {
         use sha2::{Digest, Sha256};
         let ids: Vec<_> = stuck.iter().map(|c| (&c.id, c.updated_at)).collect();
         let hash = Sha256::digest(serde_json::to_vec(&ids)?);
@@ -389,8 +443,22 @@ impl Stage<'_> {
                 "attempts": c.attempts, "evidence": c.evidence.last()})
             })
             .collect();
+        // A Moonshot target stops with the ledger and the next bets.
+        let snap = self.service.store.snapshot(&self.run.id).await?;
+        let target = self
+            .run
+            .config
+            .explore_on_miss
+            .then(|| moonshot::target(&snap))
+            .flatten()
+            .filter(|t| stuck.iter().any(|c| c.id == t.id))
+            .map(|t| t.id.clone());
+        let bets = target.as_ref().map(|id| format!(
+            "The metric target {id} missed through its explore rounds: in to_fix give the next bets with their costs. Ledger of bets: {}\n",
+            clip(&json!(moonshot::ledger(&snap)).to_string(), 12_000)
+        )).unwrap_or_default();
         let prompt = format!(
-            "These checks still fail after their fix rounds. Do NOT edit files. For each, read the code and the evidence and say why it still fails, what it would take to make it pass, the effort (small, medium or large) and the risk of that fix. The person decides from this whether to fix, skip or drop it. Return triage: [{{id, why, to_fix, effort, risk}}] with one entry per id.\nChecks: {}",
+            "These checks still fail after their fix rounds. Do NOT edit files. For each, read the code and the evidence and say why it still fails, what it would take to make it pass, the effort (small, medium or large) and the risk of that fix. The person decides from this whether to fix, skip or drop it. Return triage: [{{id, why, to_fix, effort, risk}}] with one entry per id.\n{bets}Checks: {}",
             clip(&json!(rows).to_string(), 24_000)
         );
         let key = format!("triage-{round}-{hash}");
@@ -415,13 +483,18 @@ impl Stage<'_> {
                     else {
                         continue;
                     };
+                    let reached = if target.as_ref() == Some(&c.id) {
+                        format!("{} ", moonshot::reached(c))
+                    } else {
+                        String::new()
+                    };
                     c.triage = receipt
                         .report
                         .triage
                         .iter()
                         .find(|t| t.id == c.id)
                         .map(|t| CheckTriage {
-                            why: t.why.clone(),
+                            why: format!("{reached}{}", t.why),
                             to_fix: t.to_fix.clone(),
                             effort: serde_json::from_value(json!(
                                 t.effort.trim().to_ascii_lowercase()

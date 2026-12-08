@@ -143,7 +143,7 @@ export const FLOW_ROLES: readonly { role: FlowRole; label: string }[] = [
 
 const ICONS: Record<string, IconName> = {
   sparkle: 'sparkle', zap: 'zap', pr: 'pr', check: 'check', bug: 'bug', split: 'split',
-  shield: 'shield', repeat: 'refresh', book: 'book', rocket: 'send',
+  shield: 'shield', repeat: 'refresh', book: 'book', rocket: 'send', target: 'target',
 };
 /** A preset's `icon` as an Icon name (unknown → split). */
 export function presetIcon(icon: string | null | undefined): IconName {
@@ -554,6 +554,29 @@ export function evidencePath(c: Pick<ThreadFlowCheck, 'run_id' | 'id'>, round: n
  *  (skipped, the reason in `output_summary`) for an "N not needed" disclosure. */
 export function stagesShown(steps: readonly ThreadFlowStep[]): { shown: ThreadFlowStep[]; dropped: ThreadFlowStep[] } {
   return { shown: steps.filter((s) => s.status !== 'skipped'), dropped: steps.filter((s) => s.status === 'skipped') };
+}
+
+/** A Moonshot bet's outcome: kept, discarded, or not settled yet. */
+export const BET: Record<'kept' | 'discarded' | 'open', StatusMeta> = {
+  kept: { label: 'Kept', tone: 'success' },
+  discarded: { label: 'Discarded', tone: 'muted' },
+  open: { label: 'Not settled', tone: 'neutral' },
+};
+export const betOutcome = (kept: boolean | null): keyof typeof BET => (kept === true ? 'kept' : kept === false ? 'discarded' : 'open');
+
+/** How many times better than `baseline` a value is, as "1.67×" ('' when unknown). */
+export function timesLabel(value: number | null | undefined, metric: { baseline: number | null; direction: 'lower' | 'higher' } | null): string {
+  if (value == null || !metric?.baseline || !value) return '';
+  const x = metric.direction === 'lower' ? metric.baseline / value : value / metric.baseline;
+  return Number.isFinite(x) ? `${x >= 10 ? Math.round(x) : +x.toFixed(2)}×` : '';
+}
+
+/** A Moonshot run's target metric (its first metric check) and the bets
+ *  measured against it; empty when the run made no bets. */
+export function betLedger(snap: FlowRunSnapshot) {
+  const metric = [...(snap.checks ?? [])].filter((c) => c.metric).sort((a, b) => a.seq - b.seq)[0]?.metric ?? null;
+  const bets = snap.tasks.flatMap((t) => (t.bet ? [{ task: t, bet: t.bet }] : []));
+  return { metric, bets };
 }
 
 export type Trend = 'improved' | 'unchanged' | 'regressed';

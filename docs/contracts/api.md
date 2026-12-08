@@ -7723,7 +7723,7 @@ PUT accepts the same fields as a partial object. A built-in keeps its stable
 slug. Supply `workspace_id` to edit or reset a workspace override. The merged
 preset list applies workspace overrides after global presets. Set `shortcut` to
 `null` to clear it. Factory shortcuts are `/feat`, `/perf`, `/review`, `/tests`,
-`/bugfix`, `/refactor`, `/security`, `/fixloop`, `/docs`, and `/release`.
+`/bugfix`, `/refactor`, `/security`, `/fixloop`, `/docs`, `/release`, and `/moonshot`.
 Categories are `feature`, `performance`, `review`, `testing`, `debugging`,
 `refactor`, `security`, `docs`, `release`, and `custom`.
 

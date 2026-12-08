@@ -73,6 +73,13 @@ const RELEASE_SCAN: Step = (
     "Compare the release diff, changelog, and rollout assumptions.",
 );
 
+const MOONSHOT_SCAN: Step = (
+    "moonshot_scan",
+    "Cost & Target Scan",
+    Scan,
+    "Change nothing. Attribute the cost (where the time or memory goes) with what the repository already has, state what would have to be true to reach the target, and name the command that measures it, or specify the harness to write when there is none.",
+);
+
 /// The stages every built-in flow shares after its understanding steps.
 const PIPELINE: [Step; 5] = [
     (
@@ -209,6 +216,15 @@ const BUILTINS: &[Builtin] = &[
         shortcut: "/release",
         steps: &[RELEASE_SCAN],
     },
+    Builtin {
+        id: "moonshot",
+        name: "Moonshot",
+        category: Performance,
+        description: "Chase a measured target ordinary tuning will not reach: attribute the cost, build ranked bets in parallel, keep only measured wins, and replan on a miss.",
+        icon: "target",
+        shortcut: "/moonshot",
+        steps: &[MOONSHOT_SCAN],
+    },
 ];
 
 pub fn builtins() -> Vec<FlowPreset> {
@@ -226,7 +242,8 @@ pub fn builtins() -> Vec<FlowPreset> {
                     enabled: true,
                     skippable: kind != FinalSummary,
                     delegate_to_ai: false,
-                    multi_model: kind == Plan || matches!(key, "perf_scan" | "security_scan"),
+                    multi_model: kind == Plan
+                        || matches!(key, "perf_scan" | "security_scan" | "moonshot_scan"),
                     // 0 = unlimited (no hard active-time kill while the agent is working).
                     budget_secs: 0,
                     description: description.into(),
@@ -234,6 +251,7 @@ pub fn builtins() -> Vec<FlowPreset> {
                 .collect();
             let read_only = b.id == "pr-review-readonly";
             let review_fix_iterations = if b.id == "review-fix-loop" { 3 } else { 2 };
+            let moonshot = b.id == "moonshot";
             FlowPreset {
                 id: b.id.into(),
                 workspace_id: None,
@@ -248,6 +266,8 @@ pub fn builtins() -> Vec<FlowPreset> {
                     read_only,
                     review_fix_iterations,
                     capture_before_after: b.id == "performance-optimization",
+                    explore_on_miss: moonshot,
+                    keep_only_measured_wins: moonshot,
                     ..FlowPresetConfig::default()
                 },
                 created_by: None,

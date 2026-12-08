@@ -545,7 +545,7 @@ async fn boot_recovery_pauses_interrupted_runs_and_retries_their_pending_step() 
 async fn preset_overrides_are_scoped_and_reset_with_the_factory_shortcut() {
     let (svc, _, _) = setup(MockFlowExecutor::new(|_, _| json!({}))).await;
     let presets = crate::presets::list(&svc.store, None).await.unwrap();
-    assert_eq!(presets.len(), 10);
+    assert_eq!(presets.len(), 11);
     let shortcuts: Vec<_> = presets
         .iter()
         .filter_map(|p| p.shortcut.as_deref())
@@ -562,7 +562,8 @@ async fn preset_overrides_are_scoped_and_reset_with_the_factory_shortcut() {
             "/security",
             "/fixloop",
             "/docs",
-            "/release"
+            "/release",
+            "/moonshot"
         ]
     );
     let initial = crate::presets::resolve(&svc.store, Some("one"), "feature-implementation")
@@ -1018,7 +1019,7 @@ async fn rest_contract_exercises_preset_crud_and_workspace_roles() {
     assert_eq!(response.status(), StatusCode::OK);
     let value: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 262144).await.unwrap()).unwrap();
-    assert_eq!(value["presets"].as_array().unwrap().len(), 10);
+    assert_eq!(value["presets"].as_array().unwrap().len(), 11);
     let draft = json!({
         "workspace_id":"visible", "name":"My preset", "shortcut":"/custom", "category":"custom",
         "config":{"steps":[step("plan", StepKind::Plan)]}
@@ -2857,9 +2858,9 @@ async fn performance_optimization_multi_repo_external_paths_and_wrapped_gate_com
 }
 
 #[tokio::test]
-async fn all_ten_builtin_presets_complete_end_to_end_in_git_repo() {
+async fn every_builtin_preset_completes_end_to_end_in_git_repo() {
     let presets = crate::presets::builtins();
-    assert_eq!(presets.len(), 10);
+    assert_eq!(presets.len(), 11);
 
     for preset in presets {
         let executor = MockFlowExecutor::new(|turn, n| match turn.role {
@@ -6596,4 +6597,291 @@ async fn a_file_dirty_before_the_run_blocks_its_pull_request() {
             .pull_requests
             .is_empty()
     );
+}
+
+// ---- Moonshot ------------------------------------------------------------
+
+const IS_REPLAN: &str = "MOONSHOT REPLAN";
+
+/// p95 as the harness measures a checkout: nothing without the harness,
+/// 100 ms, 60 with bet A, 70 with bet B, 65 with both, 98 with bet C.
+fn p95(cwd: &Path) -> Option<f64> {
+    let fast =
+        |file: &str| std::fs::read_to_string(cwd.join(file)).is_ok_and(|t| t.contains("fast"));
+    cwd.join("bench.txt")
+        .exists()
+        .then(|| match (fast("a.txt"), fast("b.txt")) {
+            (true, true) => 65.0,
+            (true, false) => 60.0,
+            (false, true) => 70.0,
+            _ if fast("c.txt") => 98.0,
+            _ => 100.0,
+        })
+}
+
+fn bet(title: &str, file: &str) -> Value {
+    json!({"title":title,"description":"try it","owned_files":[file],
+        "bet":{"hypothesis":format!("{file} is the cost"),"expected":2,"cost":"small","kill_if":"under 5%"}})
+}
+
+fn moonshot_plan(target: f64, tasks: Value) -> Value {
+    json!({"summary":"blueprint","goal":"p95 down","stages":{"review":false},"tasks":tasks,
+        "checklist":[{"title":"p95 meets its target","kind":"metric","priority":"high","command":"bench",
+            "metric":{"name":"p95","target":target,"unit":"ms","direction":"lower"}}]})
+}
+
+/// The verifier measures its checkout with `p95`; builders write "fast"
+/// (or the harness) into the file their task title names; replans answer
+/// from `replans` in turn, then with no bets.
+fn moonshot_executor(blueprint: Value, replans: Vec<Value>) -> Arc<OutputExecutor> {
+    let replans = Mutex::new(replans.into_iter());
+    OutputExecutor::new(move |turn, n| {
+        let ids = verifier_ids(&turn.prompt);
+        if turn.prompt.contains(IS_VERIFY) {
+            let ran = match p95(&turn.cwd) {
+                Some(v) => observed("bench", 0, &format!("OTTO_METRIC p95={v}\n")),
+                None => observed("bench", 1, "no harness"),
+            };
+            let rows = ids
+                .iter()
+                .map(|id| json!({"id":id,"passed":true,"command":"bench"}))
+                .collect();
+            return verifier_output(turn, n, rows, vec![ran]);
+        }
+        if turn.prompt.contains(IS_TRIAGE) {
+            let rows: Vec<_> = ids
+                .iter()
+                .map(|id| json!({"id":id,"why":"the rest is one ledger read","to_fix":"Bet F: cache the read (cost large)","effort":"large","risk":"medium"}))
+                .collect();
+            return turn_output(
+                turn,
+                n,
+                json!({"summary":"triaged","triage":rows}).to_string(),
+            );
+        }
+        if turn.prompt.contains(IS_REPLAN) {
+            let next = replans.lock().unwrap().next().unwrap_or_else(|| json!([]));
+            return turn_output(
+                turn,
+                n,
+                json!({"summary":"next bets","tasks":next}).to_string(),
+            );
+        }
+        match turn.role {
+            AgentRole::Planner => turn_output(turn, n, blueprint.to_string()),
+            AgentRole::Implementer | AgentRole::Fixer => {
+                for (title, file) in [
+                    ("Harness", "bench.txt"),
+                    ("Bet A", "a.txt"),
+                    ("Bet B", "b.txt"),
+                    ("Bet C", "c.txt"),
+                    ("Bet D", "d.txt"),
+                    ("Bet E", "e.txt"),
+                ] {
+                    if turn.prompt.contains(&format!(": {title}\n")) {
+                        std::fs::write(turn.cwd.join(file), "fast\n").unwrap();
+                    }
+                }
+                turn_output(turn, n, json!({"summary":"built"}).to_string())
+            }
+            _ => turn_output(turn, n, json!({"summary":"final report"}).to_string()),
+        }
+    })
+}
+
+async fn start_moonshot(
+    executor: Arc<OutputExecutor>,
+    harness: bool,
+) -> (Arc<FlowsService>, Id, PathBuf, tempfile::TempDir) {
+    let (svc, _, fs) = setup(executor).await;
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    if harness {
+        tokio::fs::write(repo.join("bench.txt"), "harness\n")
+            .await
+            .unwrap();
+    }
+    let run = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            request(
+                &repo,
+                vec![
+                    step("tasks", StepKind::TaskList),
+                    step("implement", StepKind::Implement),
+                    step("verify", StepKind::VerifyGate),
+                    step("summary", StepKind::FinalSummary),
+                ],
+                json!({"explore_on_miss":true,"keep_only_measured_wins":true}),
+            ),
+        )
+        .await
+        .unwrap();
+    (svc, run.run.id, repo, fs)
+}
+
+#[test]
+fn the_moonshot_preset_explores_and_keeps_only_measured_wins() {
+    let preset = crate::presets::builtins()
+        .into_iter()
+        .find(|p| p.id == "moonshot")
+        .unwrap();
+    assert_eq!(preset.shortcut.as_deref(), Some("/moonshot"));
+    let c = &preset.config;
+    assert!(c.explore_on_miss && c.keep_only_measured_wins && !c.read_only);
+    assert_eq!((c.min_gain_pct, c.explore_rounds), (5.0, 4));
+    assert_eq!(c.steps[0].key, "moonshot_scan");
+}
+
+#[tokio::test]
+async fn moonshot_bets_are_measured_and_only_combined_wins_are_kept() {
+    let blueprint = moonshot_plan(
+        50.0,
+        json!([{"title":"Harness","owned_files":["bench.txt"]},
+            bet("Bet B", "b.txt"), bet("Bet A", "a.txt"), bet("Bet C", "c.txt")]),
+    );
+    let executor = moonshot_executor(blueprint, Vec::new());
+    let (svc, id, repo, _fs) = start_moonshot(executor.clone(), false).await;
+    let waiting = until(&svc, &id, RunStatus::WaitingInput).await;
+    let task = |title: &str| waiting.tasks.iter().find(|t| t.title == title).unwrap();
+    let outcome = |title: &str| {
+        let b = task(title).bet.clone().unwrap();
+        (task(title).status, b.measured, b.kept)
+    };
+    assert_eq!(task("Harness").status, TaskStatus::Done);
+    assert!(task("Harness").bet.is_none());
+    assert_eq!(outcome("Bet A"), (TaskStatus::Done, Some(60.0), Some(true)));
+    // B beat the baseline alone, but not the best once applied on top of A.
+    assert_eq!(
+        outcome("Bet B"),
+        (TaskStatus::Skipped, Some(70.0), Some(false))
+    );
+    let note = &task("Bet B").bet.as_ref().unwrap().note;
+    assert!(note.contains("65ms on top of the earlier wins"), "{note}");
+    // C is under the minimum gain; its number is kept.
+    assert_eq!(
+        outcome("Bet C"),
+        (TaskStatus::Skipped, Some(98.0), Some(false))
+    );
+    assert_eq!(task("Bet B").bet.as_ref().unwrap().expected, "2");
+    // Only the winner reached the checkout.
+    let text = |f: &str| std::fs::read_to_string(repo.join(f)).unwrap_or_default();
+    assert_eq!(
+        (text("a.txt"), text("b.txt"), text("c.txt")),
+        ("fast\n".into(), "base\n".into(), String::new())
+    );
+    // The harness ran alone first; the baseline was measured after it, before any bet.
+    let calls = executor.calls.lock().unwrap().clone();
+    let at = |pred: &dyn Fn(&FlowTurn) -> bool| calls.iter().position(pred).unwrap();
+    let harness = at(&|t| t.prompt.contains(": Harness\n"));
+    let baseline = at(&|t| t.prompt.contains(IS_VERIFY));
+    let first_bet = at(&|t| t.role == AgentRole::Implementer && t.prompt.contains(": Bet "));
+    assert!(
+        harness < baseline && baseline < first_bet,
+        "{harness} {baseline} {first_bet}"
+    );
+    let target = &waiting.checks[0];
+    let m = target.metric.as_ref().unwrap();
+    assert_eq!((m.baseline, m.best), (Some(100.0), Some(60.0)));
+    assert_eq!(
+        (target.status, target.rounds_allowed),
+        (CheckStatus::NeedsDecision, 4)
+    );
+    // The miss went to the planner with the ledger, which offered no more bets.
+    let replan = calls.iter().find(|t| t.prompt.contains(IS_REPLAN)).unwrap();
+    assert_eq!(replan.role, AgentRole::Planner);
+    for part in ["Bet B", "\"measured\":70.0", "Bet C", "\"kept\":false"] {
+        assert!(replan.prompt.contains(part), "{part}: {}", replan.prompt);
+    }
+    let why = &target.triage.as_ref().unwrap().why;
+    assert!(
+        why.starts_with("Reached 1.67x of the baseline (best 60ms, target 50ms)."),
+        "{why}"
+    );
+}
+
+#[tokio::test]
+async fn a_moonshot_stops_after_two_flat_rounds_and_the_person_decides() {
+    let executor = moonshot_executor(
+        moonshot_plan(30.0, json!([bet("Bet A", "a.txt")])),
+        vec![
+            json!([bet("Bet D", "d.txt")]),
+            json!([bet("Bet E", "e.txt")]),
+        ],
+    );
+    let (svc, id, repo, _fs) = start_moonshot(executor.clone(), true).await;
+    let replans = || {
+        executor
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| t.prompt.contains(IS_REPLAN))
+            .count()
+    };
+    let waiting = until(&svc, &id, RunStatus::WaitingInput).await;
+    let target = &waiting.checks[0];
+    // 100 → 60, then two rounds at 60: stopped before its four explore rounds.
+    assert_eq!(
+        (target.status, target.attempts),
+        (CheckStatus::NeedsDecision, 3)
+    );
+    assert_eq!(replans(), 2);
+    for title in ["Bet D", "Bet E"] {
+        let t = waiting.tasks.iter().find(|t| t.title == title).unwrap();
+        assert_eq!(t.bet.as_ref().unwrap().kept, Some(false));
+    }
+    assert!(!repo.join("d.txt").exists());
+    let triage = target.triage.as_ref().unwrap();
+    assert!(triage.why.starts_with("Reached 1.67x"), "{}", triage.why);
+    assert!(triage.to_fix.contains("Bet F"));
+    let triage_call = executor
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|t| t.prompt.contains(IS_TRIAGE))
+        .unwrap()
+        .prompt
+        .clone();
+    assert!(triage_call.contains("next bets with their costs") && triage_call.contains("Bet E"));
+    // Continue: another set of explore rounds, and the planner is asked again.
+    let target_id = target.id.clone();
+    let check = svc
+        .update_check(&id, &target_id, "u", decide(CheckDecisionKind::Fix, ""))
+        .await
+        .unwrap();
+    assert_eq!(check.rounds_allowed, 8);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while replans() < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let again = until(&svc, &id, RunStatus::WaitingInput).await;
+    assert_eq!(again.checks[0].status, CheckStatus::NeedsDecision);
+    // Keep what was won: the summary reports the ledger.
+    svc.update_check(
+        &id,
+        &target_id,
+        "u",
+        decide(CheckDecisionKind::Skip, "keep the win"),
+    )
+    .await
+    .unwrap();
+    let done = until(&svc, &id, RunStatus::Completed).await;
+    assert_eq!(done.checks[0].status, CheckStatus::Skipped);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+        "fast\n"
+    );
+    let calls = executor.calls.lock().unwrap();
+    let summary = calls
+        .iter()
+        .find(|t| t.role == AgentRole::Summarizer)
+        .unwrap();
+    assert!(summary.prompt.contains("Ledger (Moonshot bets"));
+    assert!(summary.prompt.contains("Bet D") && summary.prompt.contains("\"multiplier\""));
 }
