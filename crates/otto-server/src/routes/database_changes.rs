@@ -134,11 +134,9 @@ async fn detail(
         .chain(history.iter().flat_map(|e| [&e.actor_id, &e.real_actor_id]));
     let mut people = std::collections::BTreeMap::new();
     let users = UsersRepo::new(ctx.pool.clone());
-    for id in ids {
-        if !people.contains_key(id.as_str()) {
-            if let Ok(user) = users.get(id).await {
-                people.insert(id.to_string(), user.display_name);
-            }
+    for id in ids.collect::<std::collections::BTreeSet<_>>() {
+        if let Ok(user) = users.get(id).await {
+            people.insert(id.to_string(), user.display_name);
         }
     }
     Ok(Json(Detail {

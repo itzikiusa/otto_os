@@ -253,10 +253,9 @@ fn result_progress(result: &otto_dbviewer::types::QueryResult) -> (bool, usize) 
     }
     (success, completed)
 }
-/// The executor's credential while a target runs. A token that no longer
-/// authenticates (expired, signed out) lets the running target finish: the
-/// next one is not started, because the loop re-authenticates before each.
-/// A restricted credential or a different identity is a revocation: stop now.
+/// The executor's credential while a target runs. A token that no longer authenticates
+/// (expired, signed out) lets the running target finish; the loop re-authenticates
+/// before the next one. A restricted credential or another identity stops it now.
 fn executor_token_holds(live: Result<AuthContext>, auth: &AuthContext) -> Result<()> {
     let live = match live {
         Err(Error::Unauthorized) => return Ok(()),
