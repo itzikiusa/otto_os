@@ -49,3 +49,10 @@ test('G-242: "Stash dropped" offers Undo, which restores the same commit with it
   assert.equal(JSON.stringify(posts), JSON.stringify([['/repos/r/stash', { op: 'restore', sha: 'a'.repeat(40), message: 'On main: wip' }]]));
   assert.equal(after.length, 1);
 });
+
+test('G-322/G-329: file history reads HEAD, follows renames and pages with skip', () => {
+  const { fileLogUrl } = loadSource(src('lib/api/git.ts'), { './client': { api: {} }, '../plural': { plural: () => '' } });
+  const url = fileLogUrl('r 1', 'src/a b.ts', 200, 400);
+  assert.equal(url, '/repos/r%201/log?limit=200&skip=400&follow=true&path=src%2Fa%20b.ts');
+  assert.ok(!url.includes('all=true'), 'not every branch');
+});

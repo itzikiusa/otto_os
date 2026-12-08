@@ -45,6 +45,12 @@ export function rawFileUrl(repoId: string, path: string, rev: string): string {
 }
 
 /** A commit's whole message: subject, a blank line, then the body. */
+/** One file's history from HEAD (not every branch — Blame beside it reads
+ *  HEAD too), followed across renames. */
+export function fileLogUrl(repoId: string, path: string, limit: number, skip = 0): string {
+  return `/repos/${encodeURIComponent(repoId)}/log?limit=${limit}&skip=${skip}&follow=true&path=${encodeURIComponent(path)}`;
+}
+
 export function fullMessage(d: Pick<CommitDetail, 'subject' | 'body'>): string {
   return d.body ? `${d.subject}\n\n${d.body}` : d.subject;
 }

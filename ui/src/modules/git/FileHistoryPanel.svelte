@@ -6,6 +6,7 @@
   // the reason the flag exists. Clicking a commit selects it in the graph.
   import type { CommitInfo } from '../../lib/api/types';
   import { api } from '../../lib/api/client';
+  import { fileLogUrl } from '../../lib/api/git';
   import { copyWithToast } from '../../lib/clipboard';
   import { rel } from '../../lib/stores/now.svelte';
   import { gitBridge } from '../../lib/diff/gitBridge.svelte';
@@ -31,8 +32,7 @@
   let hasMore = $state(false);
   let moreBusy = $state(false);
   let moreError = $state<string | null>(null);
-  const logUrl = (id: string, p: string, skip: number): string =>
-    `/repos/${id}/log?all=true&limit=${PAGE}&skip=${skip}&follow=true&path=${encodeURIComponent(p)}`;
+  const logUrl = (id: string, p: string, skip: number): string => fileLogUrl(id, p, PAGE, skip);
 
   const filteredCommits = $derived.by(() => {
     const q = filter.trim().toLowerCase();
