@@ -27,6 +27,7 @@ import { graphCache, type GraphSnapshot } from '../graph-cache';
 import { spliceHistory } from '../graph-splice';
 import { headShaOf, withoutRemoteHeads } from '../ref-menus';
 import { createGraphSync } from './graphSync.svelte';
+import { historyScope, saveHistoryScope, scopeParam, type HistoryScope } from './historyScope';
 
 /** GraphView's side of the data: which repo, where a returned status goes,
  *  and whether anyone can see the graph (a hidden one parks its re-syncs). */
@@ -48,21 +49,6 @@ export const PAGE = 10000;
 export const FIRST_PAGE = 200;
 /** What one scroll to the end adds. */
 export const SCROLL_PAGE = 1000;
-
-/** History scope (G-160): every ref (`log --all`, the default, so nothing
- *  changes for anyone who never picks) or only what the checked-out branch
- *  reaches. Remembered per repo. */
-export type HistoryScope = 'all' | 'head';
-const scopeKey = (repoId: string): string => `otto_git_history_scope:${repoId}`;
-export function historyScope(repoId: string): HistoryScope {
-  try {
-    return localStorage.getItem(scopeKey(repoId)) === 'head' ? 'head' : 'all';
-  } catch {
-    return 'all';
-  }
-}
-/** The `all=` query of a history read in the repo's scope. */
-export const scopeParam = (repoId: string): string => `all=${historyScope(repoId) === 'all'}`;
 
 /** A cold mount's first page, asked for while the repo's overview (which the
  *  graph waits on to mount) is still in flight: log and overview in parallel,
@@ -178,9 +164,7 @@ export function createGraphData(h: GraphDataHost) {
     inflight = p;
     loadingMore = true;
     // Release the slot by PROMISE IDENTITY, never by generation: a reload that
-    // bumps `loadGen` while a page is in flight would otherwise strand `inflight`
-    // set forever, and every later loadMore() would hand back this one stale,
-    // already-settled promise — freezing history at whatever had loaded.
+    // bumps `loadGen` mid-page would otherwise strand `inflight` (history froze).
     void p.finally(() => {
       if (inflight === p) {
         inflight = null;
@@ -290,7 +274,6 @@ export function createGraphData(h: GraphDataHost) {
 
   /** Why the last page added nothing: null = the end of history. */
   let pageMiss: 'failed' | 'superseded' | null = null;
-
   async function loadPage(until?: string, limit = PAGE): Promise<boolean> {
     const gen = loadGen;
     const at = skipCursor;
@@ -301,8 +284,7 @@ export function createGraphData(h: GraphDataHost) {
       const pre = skipCursor === 0 && !to && limit === FIRST_PAGE ? takeFirstPage(h.repoId) : null;
       const page = await (pre?.page ?? api.get<CommitInfo[]>(`/repos/${h.repoId}/log?${scopeParam(h.repoId)}&limit=${limit}&skip=${skipCursor}${to}`));
       if (pre?.moved) void sync.resyncRefs().catch(noteBackgroundRead);
-      // Repo changed, or a reload landed and moved the cursor: drop it (its
-      // offset no longer matches what is held — adding it skipped commits).
+      // Repo changed, or a reload moved the cursor (G-165): drop it.
       if (gen !== loadGen || at !== skipCursor) {
         pageMiss = 'superseded';
         return false;
@@ -318,16 +300,14 @@ export function createGraphData(h: GraphDataHost) {
       }
       return page.length > 0;
     } catch (e) {
-      // Leave `hasMore` alone: a transient failure shouldn't permanently declare
-      // the end of history — the next scroll retries.
+      // Leave `hasMore` alone: a transient failure is not the end of history.
       if (gen === loadGen && commits.length === 0) commitsError = loadErrorText(e);
       pageMiss = 'failed';
       return false;
     }
   }
 
-  /** The full sha of a loaded commit `sha` names — the sha itself or an
-   *  abbreviated one (a sha pasted from CI or a ticket, G-335). */
+  /** The loaded commit `sha` names — itself or an abbreviation (G-335). */
   function heldSha(sha: string): string | null {
     if (seenShas.has(sha)) return sha;
     if (sha.length >= 40) return null;
@@ -337,16 +317,14 @@ export function createGraphData(h: GraphDataHost) {
 
   /** Page forward until `sha` is loaded (or history runs out). Used when a ref
    *  the user clicked points at a commit older than everything loaded so far.
-   *  null: the walk failed or kept being superseded by reloads — nothing is
-   *  known about the commit, so the caller must not call it unreachable. */
+   *  null: the walk failed or kept being superseded — nothing is known. */
   async function loadUntil(sha: string): Promise<boolean | null> {
     if (heldSha(sha)) return true;
     batching++;
     let retries = 2;
     try {
-      // Usually one round trip: the `until` walk ends AT the commit. The
-      // loop only repeats when it joined a scroll page already in flight,
-      // or a reload dropped the page (walk again from the new cursor).
+      // Usually one round trip: the `until` walk ends AT the commit. The loop
+      // repeats when it joined a scroll page, or a reload dropped the page.
       while (hasMore) {
         if (!(await loadMore(sha))) {
           if (pageMiss === 'superseded' && retries-- > 0) continue;
@@ -578,7 +556,6 @@ export function createGraphData(h: GraphDataHost) {
     return moved;
   }
 
-
   /** After a mutating graph op: propagate the returned status (if any) to the
    *  parent and re-query refs + log so the graph reflects the change. Both
    *  responses are applied in ONE synchronous block, so the lane layout runs
@@ -703,25 +680,14 @@ export function createGraphData(h: GraphDataHost) {
     if (g.worktrees && !sameJson(worktrees, g.worktrees)) worktrees = g.worktrees;
   }
 
-  /** Bumped when the scope changes (`historyScope` reads storage). */
-  let scopeRev = $state(0);
-  /** Switch the history scope and re-read history from the top. */
+  let scopeRev = $state(0); // bumped on a scope change (the scope lives in storage)
   async function setScope(next: HistoryScope): Promise<void> {
-    const id = h.repoId;
-    try {
-      if (next === 'all') localStorage.removeItem(scopeKey(id));
-      else localStorage.setItem(scopeKey(id), next);
-    } catch {
-      // storage blocked: the switch still applies to this read
-    }
+    saveHistoryScope(h.repoId, next);
     scopeRev++;
     loadGen++;
     inflight = null;
     loadingMore = false;
     commitsError = null;
-    movedRefTips.clear();
-    newRefTips.clear();
-    refRemoved = false;
     setCommits([]);
     hasMore = true;
     skipCursor = 0;

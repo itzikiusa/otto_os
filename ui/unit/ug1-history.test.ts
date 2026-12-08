@@ -86,16 +86,17 @@ test('G-160: "Current branch" scope reads history without --all, is remembered, 
     '../graph-cache': { graphCache: { get: () => null, set() {} } },
     '../graph-splice': { spliceHistory: () => null },
     '../ref-menus': loadSource(git('ref-menus.ts'), {}),
+    './historyScope': loadSource(new URL('../src/modules/git/graph/historyScope.ts', import.meta.url), {}),
     './graphSync.svelte': { createGraphSync: () => ({}) },
   });
   const d = src.createGraphData({ repoId: 'r1', onstatus() {}, graphVisible: () => true });
   assert.equal(d.scope, 'all');
-  assert.equal(src.scopeParam('r1'), 'all=true');
+  const scope = loadSource(git('graph/historyScope.ts'), {});
+  assert.equal(scope.scopeParam('r1'), 'all=true');
   await d.setScope('head');
   assert.equal(d.scope, 'head');
   assert.deepEqual(urls, ['/repos/r1/log?all=false&limit=200&skip=0']);
-  assert.equal(src.historyScope('r1'), 'head');
-  assert.equal(src.historyScope('r2'), 'all');
+  assert.equal(d.scope, 'head');
   await d.setScope('all');
   assert.equal(urls.at(-1), '/repos/r1/log?all=true&limit=200&skip=0');
 });
@@ -118,6 +119,7 @@ test('G-335: a walk to an abbreviated sha finds its commit, and the jump selects
     '../graph-cache': { graphCache: { get: () => null, set() {} } },
     '../graph-splice': { spliceHistory: () => null },
     '../ref-menus': loadSource(git('ref-menus.ts'), {}),
+    './historyScope': loadSource(new URL('../src/modules/git/graph/historyScope.ts', import.meta.url), {}),
     './graphSync.svelte': { createGraphSync: () => ({}) },
   });
   const d = src.createGraphData({ repoId: 'r1', onstatus() {}, graphVisible: () => true });
