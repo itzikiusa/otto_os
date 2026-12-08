@@ -86,6 +86,23 @@ pub trait FlowsCtx: Send + Sync + 'static {
             otto_git::http::push_and_create_pr(git, &user, &repo, checkout, req, replace).await?;
         Ok((pr.number, pr.url))
     }
+    /// Run a flow `api` check's `requests` through the API client against
+    /// `base_url` as `user`: saved as the automation `automation` in the
+    /// collection `collection` and recorded as an automation run attributed
+    /// to flow run `flow_run`. Returns the run as stored.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_api_check(
+        &self,
+        _user: &User,
+        _wid: &Id,
+        _flow_run: &Id,
+        _collection: &str,
+        _automation: &str,
+        _requests: &[CheckRequest],
+        _base_url: &str,
+    ) -> Result<otto_core::api::ApiAutomationRun> {
+        Err(Error::Conflict("API checks are not available here".into()))
+    }
 }
 
 /// A registered repository a flow's pull request can target.
@@ -120,6 +137,7 @@ pub fn api_router(ctx: Arc<dyn FlowsCtx>) -> Router {
             "/thread-flows/{run_id}/checks/{cid}/evidence/{round}/{name}",
             get(evidence_file),
         )
+        .route("/thread-flows/checks/{cid}/api-run", post(run_api_check))
         .route("/thread-flows/{run_id}/pull-request", post(pull_request))
         .route("/thread-flows/{run_id}/findings", post(report_finding))
         .route(
@@ -544,6 +562,31 @@ async fn add_check(
     Ok((
         StatusCode::CREATED,
         Json(ctx.flows().add_check(&run, req).await?),
+    ))
+}
+
+#[derive(Deserialize)]
+struct RunApiCheckReq {
+    base_url: String,
+}
+
+/// The run's own worker thread asks the daemon to run a check's requests.
+async fn run_api_check(
+    State(ctx): State<Arc<dyn FlowsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Path(check): Path<Id>,
+    Json(req): Json<RunApiCheckReq>,
+) -> ApiResult<Json<ApiCheckRun>> {
+    let service = ctx.flows();
+    service.initialize().await?;
+    let run = service.store.run_for_check(&check).await?;
+    run_access(&*ctx, &user, auth.as_deref(), &run, WorkspaceRole::Editor).await?;
+    let session = auth.as_deref().and_then(|a| a.managed_session_id.as_ref());
+    Ok(Json(
+        service
+            .run_api_check(&*ctx, &user, session, &check, &req.base_url)
+            .await?,
     ))
 }
 

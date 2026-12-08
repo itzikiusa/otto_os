@@ -14,6 +14,9 @@ pub const DEFAULT_ENABLED: &[&str] = &[
     "list_thread_flow_presets",
     "list_thread_flows",
     "get_thread_flow",
+    // A flow's own worker thread only (checked by the route): runs the
+    // requests the plan stored on the check, so no approval card.
+    "run_flow_api_check",
     "get_context_packet",
     "ask_human_approval",
     // Asks the thread's owner for a secret in a private card: the value goes

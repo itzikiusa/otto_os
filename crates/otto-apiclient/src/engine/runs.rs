@@ -1,0 +1,614 @@
+//! Durable, cancellable automation runs (moved out of `otto-server`'s run
+//! route so a Thread Flow check can run one too). Inputs are pinned before the
+//! run starts; each completed step is saved before the next outbound request.
+
+use std::future::Future;
+use std::pin::Pin;
+
+use otto_core::api::{
+    ApiAutomationRun, ApiPlannedRequest, ApiRunResult, StartApiAutomationRunReq,
+};
+use otto_core::domain::ApiAutomation;
+use otto_core::new_id;
+use otto_state::api_runs::ApiRunsRepo;
+use otto_state::{NewApiAutomation, NewApiCollection, NewApiRequest};
+use tokio::sync::watch;
+
+use super::*;
+
+struct LiveRun {
+    cancel: watch::Sender<bool>,
+    progress: watch::Sender<usize>,
+}
+
+fn live() -> &'static StdMutex<HashMap<Id, LiveRun>> {
+    static LIVE: OnceLock<StdMutex<HashMap<Id, LiveRun>>> = OnceLock::new();
+    LIVE.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+/// Progress channel for an in-flight run (`None` once finished or unknown).
+pub fn subscribe(run_id: &Id) -> Option<watch::Receiver<usize>> {
+    live()
+        .lock()
+        .unwrap()
+        .get(run_id)
+        .map(|r| r.progress.subscribe())
+}
+
+/// Ask an in-flight run to stop before its next step.
+pub fn cancel_run(run_id: &Id) {
+    if let Some(live) = live().lock().unwrap().get(run_id) {
+        let _ = live.cancel.send(true);
+    }
+}
+
+fn publish_progress(ctx: &dyn ApiClientCtx, run: &ApiAutomationRun, steps_done: usize) {
+    ctx.broadcast(Event::ApiRunProgress {
+        workspace_id: run.workspace_id.clone(),
+        automation_id: run.automation_id.clone(),
+        run_id: run.id.clone(),
+        status: run.status.clone(),
+        steps_done,
+    });
+}
+
+fn db_error(e: impl fmt::Display) -> EngineError {
+    EngineError::Internal(e.to_string())
+}
+
+pub fn validate_run(options: &StartApiAutomationRunReq, step_count: usize) -> Result<(), String> {
+    if step_count == 0 {
+        return Err("Add at least one saved request before running.".into());
+    }
+    if step_count.saturating_mul(options.dataset.len().max(1)) > 1000 {
+        return Err("A run supports at most 1000 request executions across dataset rows.".into());
+    }
+    if serde_json::to_vec(&options.dataset)
+        .map_err(|e| e.to_string())?
+        .len()
+        > 1024 * 1024
+    {
+        return Err("Dataset exceeds 1 MiB.".into());
+    }
+    Ok(())
+}
+
+/// The task that carries a started run to its end.
+pub type RunTask = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Start `automation` as `actor`: the run's first record (saved) and the task
+/// that runs it. `agent`: an agent started it, so every stored secret stays on
+/// its bound host. `flow_run`: a Thread Flow check's run (loopback allowed,
+/// response excerpts kept, history attributed to that flow run).
+pub async fn start_run(
+    ctx: Arc<dyn ApiClientCtx>,
+    automation: ApiAutomation,
+    options: StartApiAutomationRunReq,
+    actor: &Id,
+    agent: bool,
+    flow_run: Option<Id>,
+) -> EngineResult<(ApiAutomationRun, RunTask)> {
+    let wid = automation.workspace_id.clone();
+    let api = ctx.repo();
+    let steps = automation.steps.as_array().cloned().unwrap_or_default();
+    validate_run(&options, steps.len()).map_err(EngineError::Invalid)?;
+    let (initial_vars, environment, env_secrets) =
+        resolve_environment(ctx.as_ref(), &api, &wid, options.environment_id.as_ref()).await?;
+    let mut secret_values: Vec<String> = env_secrets.values().cloned().collect();
+    // An agent-started run keeps every stored secret on its bound host (see
+    // `run_step`); a person's run is theirs to aim.
+    let mut binding = StepSecretBinding::for_caller(
+        agent,
+        &api,
+        &wid,
+        &initial_vars,
+        environment.as_ref(),
+        &env_secrets,
+    )
+    .await?;
+    if let Some(binding) = binding.as_mut() {
+        binding.flow_check = flow_run.is_some();
+    }
+    let mut req_cache: HashMap<String, ApiRequest> = HashMap::new();
+    let mut requests = Vec::with_capacity(steps.len());
+    let mut snapshot = Vec::with_capacity(steps.len());
+    for step in &steps {
+        let rid = step.get("request_id").and_then(Value::as_str).unwrap_or("");
+        let request = match req_cache.get(rid) {
+            Some(cached) => cached.clone(),
+            None => {
+                let loaded = api.get_request(&rid.to_string()).await?;
+                if loaded.workspace_id != wid {
+                    return Err(EngineError::NotFound("request".into()));
+                }
+                secret_values.extend(
+                    api_secrets::load_blob_async(ctx.secrets(), &api_secrets::request_ref(rid))
+                        .await
+                        .into_values(),
+                );
+                req_cache.insert(rid.to_string(), loaded.clone());
+                loaded
+            }
+        };
+        snapshot.push(json!({"request_id":rid,"name":request.name,"method":request.method,"url":request.url,"updated_at":request.updated_at,
+            "assertions":step.get("assertions"),"extract":step.get("extract")}));
+        requests.push(request);
+    }
+    for row in &options.dataset {
+        secret_values.extend(row.values().filter_map(Value::as_str).map(str::to_string));
+    }
+    let mut snapshot = Value::Array(snapshot);
+    api_secrets::scrub_json(&mut snapshot, &secret_values);
+    let mut run = ApiAutomationRun {
+        id: new_id(),
+        workspace_id: wid.clone(),
+        automation_id: automation.id.clone(),
+        environment_id: environment.map(|e| e.id),
+        created_by: actor.clone(),
+        status: "running".into(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+        finished_at: None,
+        stop_on_failure: options.stop_on_failure,
+        dataset_rows: options.dataset.len().max(1),
+        snapshot,
+        report: ApiRunResult {
+            automation_id: automation.id,
+            steps: vec![],
+            passed: false,
+        },
+        result_rows: vec![],
+        result_ids: vec![],
+        error: None,
+        steps_total: None,
+        steps_passed: None,
+    };
+    let reports = ApiRunsRepo(api.pool().clone());
+    reports.save_header(&run).await.map_err(db_error)?;
+    let initial = run.clone();
+    let (cancel, mut cancelled) = watch::channel(false);
+    let (progress, _) = watch::channel(0usize);
+    live()
+        .lock()
+        .unwrap()
+        .insert(run.id.clone(), LiveRun { cancel, progress });
+    let task = async move {
+        let ctx = ctx.as_ref();
+        let rows = if options.dataset.is_empty() {
+            vec![serde_json::Map::new()]
+        } else {
+            options.dataset
+        };
+        let (mut steps_done, mut steps_passed) = (0usize, 0usize);
+        'rows: for (row_idx, row) in rows.into_iter().enumerate() {
+            let mut vars = initial_vars.clone();
+            vars.extend(row);
+            for (step, request) in steps.iter().zip(&requests) {
+                if *cancelled.borrow() {
+                    run.status = "cancelled".into();
+                    break 'rows;
+                }
+                let mut result = tokio::select! {
+                    result = run_step(ctx, &api, &wid, step, &mut vars, Some(request.clone()), &run.created_by, binding.as_ref()) => result,
+                    _ = cancelled.changed() => { run.status = "cancelled".into(); break 'rows; }
+                };
+                let step_id = new_id();
+                let failed = !result.ok;
+                result.name = api_secrets::scrub_str(&result.name, &secret_values);
+                api_secrets::scrub_json(&mut result.assertions, &secret_values);
+                for text in [result.error.as_mut(), result.response_excerpt.as_mut()]
+                    .into_iter()
+                    .flatten()
+                {
+                    *text = api_secrets::scrub_str(text, &secret_values);
+                }
+                let hist_resp = serde_json::to_value(&result).expect("serializable step");
+                let (inserted, appended) = tokio::join!(
+                    api.insert_history(NewApiHistory {
+                        workspace_id: wid.clone(), method: request.method.clone(), url: api_secrets::scrub_str(&request.url, &secret_values),
+                        status: result.status.map(i64::from), duration_ms: Some(result.duration_ms),
+                        request: json!({"source":"automation_run","automation_run_id":run.id,"automation_id":run.automation_id,"request_id":request.id,"dataset_row":row_idx,"step_result_id":step_id,"flow_run_id":flow_run}),
+                        response: hist_resp,
+                    }),
+                    reports.append_step(&run.id, steps_done, row_idx, &step_id, &result),
+                );
+                if let Ok(entry) = inserted {
+                    ctx.broadcast(Event::ApiHistoryAppended {
+                        workspace_id: entry.workspace_id,
+                        entry_id: entry.id,
+                        source: if flow_run.is_some() { "agent" } else { "human" }.into(),
+                        session_id: None,
+                        request_id: Some(request.id.clone()),
+                    });
+                }
+                if (steps_done + 1).is_multiple_of(PRUNE_EVERY) {
+                    prune_history(ctx, &api, &wid).await;
+                }
+                if let Err(e) = appended {
+                    run.status = "interrupted".into();
+                    run.error = Some(format!("Could not persist step result: {e}"));
+                    break 'rows;
+                }
+                steps_done += 1;
+                if !failed {
+                    steps_passed += 1;
+                }
+                if let Some(live) = live().lock().unwrap().get(&run.id) {
+                    live.progress.send_replace(steps_done);
+                }
+                publish_progress(ctx, &run, steps_done);
+                if failed && options.stop_on_failure {
+                    run.status = "failed".into();
+                    break 'rows;
+                }
+            }
+        }
+        run.report.passed =
+            steps_done == steps.len() * run.dataset_rows && steps_passed == steps_done;
+        if run.status == "running" {
+            run.status = if run.report.passed {
+                "passed"
+            } else {
+                "failed"
+            }
+            .into();
+        }
+        if run.status == "cancelled" {
+            run.error = Some(
+                "Run cancelled. An in-flight request may already have reached its server.".into(),
+            );
+        }
+        run.finished_at = Some(chrono::Utc::now().to_rfc3339());
+        // Pass lightweight pass/fail counts to save_header without retaining step payloads in memory.
+        run.report.steps = (0..steps_done)
+            .map(|i| ApiRunStepResult {
+                ok: i < steps_passed,
+                ..not_sent(String::new(), String::new(), String::new())
+            })
+            .collect();
+        if let Err(e) = reports.save_header(&run).await {
+            tracing::error!(run_id=%run.id,error=%e,"could not finalize API automation run");
+        }
+        run.report.steps.clear();
+        if steps_done > 0 {
+            prune_history(ctx, &api, &wid).await;
+        }
+        let keep = runs_keep(ctx, &wid).await;
+        if keep > 0
+            && reports
+                .prune_runs(&wid, &run.automation_id, keep)
+                .await
+                .is_ok_and(|n| n > 0)
+        {
+            invalidate_storage_gauge(&wid);
+        }
+        live().lock().unwrap().remove(&run.id);
+        publish_progress(ctx, &run, steps_done);
+    };
+    Ok((initial, Box::pin(task)))
+}
+
+const PRUNE_EVERY: usize = 50;
+
+/// How many runs per automation to keep (`settings.api_client.automation_runs_keep`).
+pub async fn runs_keep(ctx: &dyn ApiClientCtx, wid: &Id) -> i64 {
+    ctx.workspace_settings(wid)
+        .await
+        .and_then(|settings| {
+            settings
+                .pointer("/api_client/automation_runs_keep")
+                .and_then(Value::as_i64)
+        })
+        .filter(|v| *v > 0)
+        .unwrap_or(otto_state::api_runs::RUNS_KEEP_DEFAULT)
+}
+
+async fn prune_history(ctx: &dyn ApiClientCtx, api: &ApiClientRepo, wid: &Id) {
+    let (max_rows, max_days) = history_retention(ctx, wid).await;
+    if api
+        .prune_history(wid, max_rows, max_days)
+        .await
+        .is_ok_and(|n| n > 0)
+    {
+        invalidate_storage_gauge(wid);
+    }
+}
+
+/// Run a Thread Flow check's `requests` as the automation `automation` in the
+/// top-level collection `collection` (both found by name, created or updated
+/// in place), with `{{base_url}}`, as `actor`. Waits for the end and returns
+/// the run as it was stored.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_planned(
+    ctx: Arc<dyn ApiClientCtx>,
+    wid: &Id,
+    actor: &Id,
+    flow_run: &Id,
+    collection: &str,
+    automation: &str,
+    requests: &[ApiPlannedRequest],
+    base_url: &str,
+) -> EngineResult<ApiAutomationRun> {
+    let api = ctx.repo();
+    let collection_id = match api
+        .list_collections(wid)
+        .await?
+        .into_iter()
+        .find(|c| c.name == collection && c.parent_id.is_none())
+    {
+        Some(c) => c.id,
+        None => {
+            api.create_collection(NewApiCollection {
+                workspace_id: wid.clone(),
+                name: collection.into(),
+                parent_id: None,
+                position: 0,
+            })
+            .await?
+            .id
+        }
+    };
+    let saved = api.list_requests(wid, Some(&collection_id)).await?;
+    let mut steps = Vec::with_capacity(requests.len());
+    for (i, planned) in requests.iter().enumerate() {
+        let name = format!("{automation} · {}. {}", i + 1, planned.name);
+        let (body_mode, body) = match &planned.body {
+            None | Some(Value::Null) => ("none", String::new()),
+            Some(Value::String(text)) => ("raw", text.clone()),
+            Some(json) => ("json", json.to_string()),
+        };
+        let row = NewApiRequest {
+            id: None,
+            workspace_id: wid.clone(),
+            collection_id: Some(collection_id.clone()),
+            name: name.clone(),
+            method: planned.method.to_uppercase(),
+            url: planned.url.clone(),
+            headers: Value::Array(
+                planned
+                    .headers
+                    .iter()
+                    .map(|(key, value)| json!({"key": key, "value": value, "enabled": true}))
+                    .collect(),
+            ),
+            query: json!([]),
+            body_mode: body_mode.into(),
+            body,
+            auth: json!({"type": "none"}),
+            ssh_connection_id: None,
+            extras: None,
+            position: i as i64,
+        };
+        let request = match saved.iter().find(|r| r.name == name) {
+            Some(existing) => api.update_request(&existing.id, row).await?,
+            None => api.create_request(row).await?,
+        };
+        steps.push(json!({"request_id": request.id, "assertions": planned.assertions,
+            "extract": planned.extract}));
+    }
+    let steps = Value::Array(steps);
+    let automation = match api
+        .list_automations(wid)
+        .await?
+        .into_iter()
+        .find(|a| a.name == automation)
+    {
+        Some(existing) => api.update_automation(&existing.id, None, Some(&steps)).await?,
+        None => {
+            api.create_automation(NewApiAutomation {
+                workspace_id: wid.clone(),
+                name: automation.into(),
+                steps,
+            })
+            .await?
+        }
+    };
+    for kind in ["collection", "request", "automation"] {
+        ctx.broadcast(Event::ApiClientChanged {
+            workspace_id: wid.clone(),
+            kind: kind.into(),
+            id: None,
+            deleted: false,
+        });
+    }
+    let mut vars = serde_json::Map::new();
+    vars.insert("base_url".into(), Value::from(base_url.trim_end_matches('/')));
+    let (run, task) = start_run(
+        ctx,
+        automation,
+        StartApiAutomationRunReq {
+            dataset: vec![vars],
+            ..Default::default()
+        },
+        actor,
+        true,
+        Some(flow_run.clone()),
+    )
+    .await?;
+    task.await;
+    ApiRunsRepo(api.pool().clone())
+        .get(wid, &run.id)
+        .await
+        .map_err(db_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use otto_core::api::{ApiStepAssertion, ApiStepExtract};
+    use otto_core::domain::Connection;
+    use otto_core::secrets::SecretStore;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct NoSecrets;
+    impl SecretStore for NoSecrets {
+        fn put(&self, _: &str, _: &str) -> otto_core::Result<()> {
+            Ok(())
+        }
+        fn get(&self, _: &str) -> otto_core::Result<Option<String>> {
+            Ok(None)
+        }
+        fn delete(&self, _: &str) -> otto_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone)]
+    struct TestCtx(ApiClientRepo, Arc<dyn SecretStore>);
+
+    #[async_trait::async_trait]
+    impl ApiClientCtx for TestCtx {
+        fn clone_arc(&self) -> Arc<dyn ApiClientCtx> {
+            Arc::new(self.clone())
+        }
+        fn repo(&self) -> ApiClientRepo {
+            self.0.clone()
+        }
+        fn secrets(&self) -> &Arc<dyn SecretStore> {
+            &self.1
+        }
+        async fn workspace_settings(&self, _: &Id) -> Option<Value> {
+            None
+        }
+        async fn require_editor(&self, _: &User, _: &Id) -> otto_core::Result<()> {
+            Ok(())
+        }
+        async fn tunnel_connection(&self, _: &Id, _: &Id) -> Result<Connection, String> {
+            Err("no tunnels here".into())
+        }
+        fn broadcast(&self, _: Event) {}
+        fn park_body(&self, _: &Id, _: &Id, _: Option<String>, _: Vec<u8>) -> Id {
+            String::new()
+        }
+    }
+
+    async fn ctx() -> Arc<dyn ApiClientCtx> {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .in_memory(true)
+                    .foreign_keys(false),
+            )
+            .await
+            .unwrap();
+        otto_state::migrator().run(&pool).await.unwrap();
+        Arc::new(TestCtx(ApiClientRepo::new(pool), Arc::new(NoSecrets)))
+    }
+
+    /// A loopback service answering every request with `{"ok":true,"id":7}`.
+    async fn service() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let body = r#"{"ok":true,"id":7}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn planned(name: &str, url: &str) -> ApiPlannedRequest {
+        ApiPlannedRequest {
+            name: name.into(),
+            method: "GET".into(),
+            url: url.into(),
+            headers: Default::default(),
+            body: None,
+            assertions: vec![
+                ApiStepAssertion {
+                    kind: "status".into(),
+                    path: None,
+                    op: "eq".into(),
+                    value: json!(200),
+                },
+                ApiStepAssertion {
+                    kind: "json_path".into(),
+                    path: Some("$.ok".into()),
+                    op: "eq".into(),
+                    value: json!(true),
+                },
+            ],
+            extract: vec![ApiStepExtract {
+                path: "$.id".into(),
+                var: "item".into(),
+            }],
+        }
+    }
+
+    async fn run(ctx: &Arc<dyn ApiClientCtx>, base_url: &str, requests: &[ApiPlannedRequest]) -> ApiAutomationRun {
+        let (wid, actor, flow) = ("w".to_string(), "u".to_string(), "flow-1".to_string());
+        run_planned(ctx.clone(), &wid, &actor, &flow, "Flow · Health", "1. Health", requests, base_url)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_flow_check_reaches_its_loopback_service_and_is_stored_as_a_run() {
+        let ctx = ctx().await;
+        let base = service().await;
+        let requests = [
+            planned("health", "{{base_url}}/health"),
+            planned("item", "{{base_url}}/items/{{item}}"),
+        ];
+        let first = run(&ctx, &format!("{base}/"), &requests).await;
+        assert_eq!(first.status, "passed", "{:?}", first.report.steps);
+        assert_eq!(first.report.steps.len(), 2);
+        let excerpt = first.report.steps[0].response_excerpt.as_deref().unwrap();
+        assert!(excerpt.contains("\"ok\":true"), "{excerpt}");
+        // Run again: the same collection, requests and automation are reused.
+        let second = run(&ctx, &base, &requests).await;
+        assert_eq!(second.automation_id, first.automation_id);
+        let repo = ctx.repo();
+        let wid = "w".to_string();
+        assert_eq!(repo.list_collections(&wid).await.unwrap().len(), 1);
+        assert_eq!(repo.list_automations(&wid).await.unwrap().len(), 1);
+        assert_eq!(repo.list_requests(&wid, None).await.unwrap().len(), 2);
+        // A person's run of the same automation has no loopback allowance.
+        let automation = repo.get_automation(&first.automation_id).await.unwrap();
+        let mut vars = serde_json::Map::new();
+        vars.insert("base_url".into(), json!(base));
+        let options = StartApiAutomationRunReq {
+            dataset: vec![vars],
+            ..Default::default()
+        };
+        let (person, task) = start_run(ctx.clone(), automation, options, &"u".into(), false, None)
+            .await
+            .unwrap();
+        task.await;
+        let person = ApiRunsRepo(repo.pool().clone()).get(&wid, &person.id).await.unwrap();
+        assert_eq!(person.status, "failed");
+        assert!(person.report.steps[0].response_excerpt.is_none());
+        assert!(person.report.steps[0].error.is_some());
+    }
+
+    #[tokio::test]
+    async fn the_daemon_port_and_metadata_stay_blocked_for_a_flow_check() {
+        let ctx = ctx().await;
+        let own = run(&ctx, "http://127.0.0.1:7700", &[planned("own", "{{base_url}}/api/v1/health")]).await;
+        let error = own.report.steps[0].error.clone().unwrap_or_default();
+        assert!(error.contains("Otto's own daemon"), "{error}");
+        let metadata = [planned("metadata", "http://169.254.169.254/latest/meta-data")];
+        let metadata = run(&ctx, "http://127.0.0.1:1", &metadata).await;
+        assert_eq!(metadata.status, "failed");
+        let error = metadata.report.steps[0].error.clone().unwrap_or_default();
+        assert!(error.contains("blocked"), "{error}");
+    }
+
+    #[test]
+    fn bounds_dataset_work_and_rejects_empty_automation() {
+        assert!(validate_run(&StartApiAutomationRunReq::default(), 0).is_err());
+        let options = StartApiAutomationRunReq {
+            dataset: vec![serde_json::Map::new(); 11],
+            ..Default::default()
+        };
+        assert!(validate_run(&options, 100).is_err());
+        assert!(validate_run(&options, 90).is_ok());
+    }
+}

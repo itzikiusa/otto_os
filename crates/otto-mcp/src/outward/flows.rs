@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use super::exec::{arg_str, opt_query, seg, SelfCall};
 
-pub fn specs() -> [Value; 9] {
+pub fn specs() -> [Value; 10] {
     [
         json!({"name":"otto.list_thread_flow_presets","mutating":false,"category":"Agents",
             "description":"List the built-in Thread Flow presets and any visible custom presets and overrides.",
@@ -44,7 +44,7 @@ pub fn specs() -> [Value; 9] {
             "inputSchema":{"type":"object","required":["run_id"],"properties":{"run_id":{"type":"string"},"workspace_id":{"type":"string","description":"Workspace constraint. Required for workspace-pinned MCP tokens."},"check_id":{"type":"string"},
                 "title":{"type":"string"},"detail":{"type":"string"},"kind":{"type":"string","enum":["command","api","ui","metric","inspect","human"]},
                 "priority":{"type":"string","enum":["high","medium","low"]},"command":{"type":["string","null"]},"how":{"type":"string"},"expect":{"type":"string"},
-                "metric":{"type":["object","null"]},"task_ids":{"type":"array","items":{"type":"string"}},"status":{"type":"string","enum":["not_relevant","pending"]},
+                "metric":{"type":["object","null"]},"method":{"type":"string"},"requests":{"type":"array"},"task_ids":{"type":"array","items":{"type":"string"}},"status":{"type":"string","enum":["not_relevant","pending"]},
                 "decision":{"type":"string","enum":["fix","skip","not_relevant","passed","fails"]},"note":{"type":"string"}}}}),
         json!({"name":"otto.report_flow_finding","mutating":true,"category":"Agents",
             "description":"Report a review finding for fingerprint deduplication, or transition an existing finding and attach verifier evidence.",
@@ -55,6 +55,10 @@ pub fn specs() -> [Value; 9] {
                 "claim":{"type":"string"},"evidence":{"type":"string"},"reviewer_session_id":{"type":["string","null"]},
                 "status":{"type":"string","enum":["verified","refuted","deduped","assigned","fixed","reverified"]},
                 "verifier_note":{"type":["string","null"]},"assigned_task_id":{"type":["string","null"],"description":"Required when assigning a finding. Must be a task in this run."},"duplicate_of":{"type":["string","null"],"description":"Required for deduped status. Must be a primary finding in this run."}}}}),
+        json!({"name":"otto.run_flow_api_check","mutating":false,"category":"Agents",
+            "description":"Flow verifier: run an api check's requests via the API client against base_url (loopback).",
+            "inputSchema":{"type":"object","required":["check_id","base_url"],"properties":{"check_id":{"type":"string"},
+                "base_url":{"type":"string"}}}}),
     ]
 }
 
@@ -69,6 +73,7 @@ pub(super) fn route_for(tool: &str, args: &Value) -> Option<Result<SelfCall, Err
         "update_flow_task",
         "update_flow_check",
         "report_flow_finding",
+        "run_flow_api_check",
     ];
     TOOLS.contains(&tool).then(|| build_route(tool, args))
 }
@@ -146,7 +151,7 @@ fn build_route(tool: &str, args: &Value) -> Result<SelfCall, Error> {
         "update_flow_check" => {
             let fields = body(&[
                 "title", "detail", "kind", "priority", "command", "how", "expect", "metric",
-                "task_ids", "status", "decision", "note",
+                "method", "requests", "task_ids", "status", "decision", "note",
             ]);
             let checks = format!("{ROOT}/{}/checks", field("run_id")?);
             match args.get("check_id") {
@@ -193,6 +198,10 @@ fn build_route(tool: &str, args: &Value) -> Result<SelfCall, Error> {
                 "reviewer_session_id",
             ]),
         ),
+        "run_flow_api_check" => SelfCall::post(
+            format!("{ROOT}/checks/{}/api-run", field("check_id")?),
+            body(&["base_url"]),
+        ),
         _ => return Err(Error::NotFound(tool.into())),
     })
 }
@@ -233,7 +242,7 @@ pub(super) fn dangerous_detail(tool: &str, args: &Value) -> Option<String> {
                     .collect();
                 let edited: Vec<&str> = [
                     "title", "detail", "kind", "priority", "command", "how", "expect", "metric",
-                    "task_ids", "note",
+                    "method", "requests", "task_ids", "note",
                 ]
                 .into_iter()
                 .filter(|k| args.get(*k).is_some() && !(*k == "command" && shown(k).is_some()))

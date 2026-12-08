@@ -104,7 +104,7 @@ row!(ThreadFlowTask, "thread_flow_tasks", "seq, id";
 
 row!(ThreadFlowCheck, "thread_flow_checks", "seq, id";
     id, run_id, seq, title, detail, kind, priority, command, how, expect,
-    metric_json: Json => metric, method, source, task_ids_json: Json => task_ids, status, attempts,
+    metric_json: Json => metric, requests_json: Json => requests, method, source, task_ids_json: Json => task_ids, status, attempts,
     rounds_allowed, preexisting: Bool, evidence_json: Json => evidence,
     triage_json: Json => triage, decision_json: Json => decision, created_at, updated_at,
 );
@@ -249,6 +249,15 @@ impl Store {
         let snap = snapshot(&mut tx, id).await?;
         tx.commit().await.map_err(db)?;
         Ok(snap)
+    }
+
+    pub async fn run_for_check(&self, id: &str) -> Result<Id> {
+        sqlx::query_scalar("SELECT run_id FROM thread_flow_checks WHERE id = ?")
+            .bind(id)
+            .fetch_optional(self.pool.reader())
+            .await
+            .map_err(db)?
+            .ok_or_else(|| Error::NotFound("flow check".into()))
     }
 
     pub async fn workspace_for_run(&self, id: &str) -> Result<Id> {

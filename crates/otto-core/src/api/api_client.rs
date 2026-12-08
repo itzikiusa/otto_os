@@ -213,6 +213,59 @@ pub struct ApiRunStepResult {
     /// `[{ "desc", "passed" }]`
     pub assertions: Value,
     pub error: Option<String>,
+    /// The first 2 KiB of the response body; kept only for a Thread Flow
+    /// check's run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_excerpt: Option<String>,
+}
+
+/// One request a Thread Flow `api` check plans, run as one automation step:
+/// `url` may use `{{base_url}}`; `assertions` and `extract` keep the
+/// automation step's shape, and an extracted variable feeds later requests.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiPlannedRequest {
+    pub name: String,
+    #[serde(default = "get_method")]
+    pub method: String,
+    pub url: String,
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
+    /// A string is sent raw; any other JSON value is sent as JSON.
+    #[serde(default)]
+    pub body: Option<Value>,
+    #[serde(default)]
+    pub assertions: Vec<ApiStepAssertion>,
+    #[serde(default)]
+    pub extract: Vec<ApiStepExtract>,
+}
+
+fn get_method() -> String {
+    "GET".into()
+}
+
+/// An automation step assertion: `kind` `status`, `json_path` (with `path`)
+/// or `duration_ms`; `op` `eq`, `ne`, `contains`, `lt` or `gt`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiStepAssertion {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default = "eq_op")]
+    pub op: String,
+    #[serde(default)]
+    pub value: Value,
+}
+
+fn eq_op() -> String {
+    "eq".into()
+}
+
+/// Save a response value into `{{var}}`: `path` is a JSON path, `status` or
+/// `header:<name>`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiStepExtract {
+    pub path: String,
+    pub var: String,
 }
 
 /// `POST /workspaces/{wid}/api-client/automations/{id}/run` → run report.

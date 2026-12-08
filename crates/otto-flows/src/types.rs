@@ -340,6 +340,9 @@ pub struct PresetCheck {
     pub expect: String,
     #[serde(default)]
     pub metric: Option<CheckMetric>,
+    /// An `api` check's requests; with them it needs no command.
+    #[serde(default)]
+    pub requests: Vec<CheckRequest>,
     /// Defaults from `kind`.
     #[serde(default)]
     pub method: Option<CheckMethod>,
@@ -361,6 +364,7 @@ impl PresetCheck {
             how: self.how.clone(),
             expect: self.expect.clone(),
             metric: self.metric.clone(),
+            requests: self.requests.clone(),
             method: self.method.unwrap_or(CheckMethod::for_kind(self.kind)),
             source: "preset".into(),
             task_ids: Vec::new(),
@@ -718,6 +722,40 @@ pub struct CheckEvidence {
     pub files: Vec<String>,
     pub session_id: Option<Id>,
     pub at: DateTime<Utc>,
+    /// The daemon's own API client run of an `api` check with requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<ApiCheckRun>,
+}
+
+/// A planned request of an `api` check, in the API client's step shape.
+pub use otto_core::api::ApiPlannedRequest as CheckRequest;
+
+/// One API client run of an `api` check's requests, recorded by the daemon
+/// when the run's verifier asked for it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiCheckRun {
+    pub automation_id: Id,
+    pub run_id: Id,
+    /// Every step ran and passed every assertion.
+    pub passed: bool,
+    pub steps: Vec<ApiCheckStep>,
+    /// The worker thread that asked for the run.
+    pub session_id: Id,
+    pub at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiCheckStep {
+    pub name: String,
+    pub method: String,
+    pub url: String,
+    pub status: Option<u16>,
+    pub duration_ms: i64,
+    pub ok: bool,
+    /// `[{desc, passed, actual}]`
+    pub assertions: Value,
+    pub response_excerpt: Option<String>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -750,6 +788,9 @@ pub struct ThreadFlowCheck {
     pub how: String,
     pub expect: String,
     pub metric: Option<CheckMetric>,
+    /// An `api` check's requests, run by the daemon through the API client.
+    #[serde(default)]
+    pub requests: Vec<CheckRequest>,
     /// The verification ladder's rung.
     #[serde(default = "judgment")]
     pub method: CheckMethod,
@@ -945,6 +986,8 @@ pub struct AddFlowCheckReq {
     #[serde(default)]
     pub expect: String,
     pub metric: Option<CheckMetric>,
+    #[serde(default)]
+    pub requests: Vec<CheckRequest>,
     /// Defaults from `kind`.
     pub method: Option<CheckMethod>,
     #[serde(default)]
@@ -963,6 +1006,7 @@ pub struct UpdateFlowCheckReq {
     pub expect: Option<String>,
     #[serde(default, deserialize_with = "nullable")]
     pub metric: Option<Option<CheckMetric>>,
+    pub requests: Option<Vec<CheckRequest>>,
     pub method: Option<CheckMethod>,
     pub task_ids: Option<Vec<Id>>,
     /// Only `not_relevant`, or `pending` to reopen.

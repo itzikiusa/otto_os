@@ -98,6 +98,11 @@ pub trait FlowAgentExecutor: Send + Sync + 'static {
 
     async fn discard_root(&self, _id: &Id) {}
 
+    /// The flow run whose worker thread `id` is, from the thread's metadata.
+    async fn flow_run_of(&self, _id: &Id) -> Option<Id> {
+        None
+    }
+
     async fn stop(&self, _id: &Id) -> Result<()> {
         Ok(())
     }
@@ -490,6 +495,14 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
             question: native_question,
             commands: observed,
         })
+    }
+
+    async fn flow_run_of(&self, id: &Id) -> Option<Id> {
+        let session = self.runtime.get(id).await.ok()?;
+        let meta = session.meta.as_ref()?;
+        (meta["source"] == "thread_flow")
+            .then(|| meta["run_id"].as_str().map(str::to_string))
+            .flatten()
     }
 
     async fn stop(&self, id: &Id) -> Result<()> {

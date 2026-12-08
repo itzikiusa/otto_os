@@ -209,7 +209,7 @@ pub async fn prune_storage(
     if max_rows > 0 || max_days > 0 {
         repo.prune_history(&wid, max_rows, max_days).await?;
     }
-    let keep = super::api_automation_runs::runs_keep(&ctx, &wid).await;
+    let keep = otto_apiclient::engine::runs_keep(&ctx, &wid).await;
     if keep > 0 {
         let runs = otto_state::api_runs::ApiRunsRepo(ctx.pool.clone());
         for automation in repo.run_automation_ids(&wid).await? {

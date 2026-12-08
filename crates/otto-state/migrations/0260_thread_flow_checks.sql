@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS thread_flow_checks (
     how TEXT NOT NULL DEFAULT '',
     expect TEXT NOT NULL DEFAULT '',
     metric_json TEXT,
+    requests_json TEXT NOT NULL DEFAULT '[]',
     method TEXT NOT NULL DEFAULT 'judgment',
     source TEXT NOT NULL DEFAULT 'plan',
     task_ids_json TEXT NOT NULL DEFAULT '[]',

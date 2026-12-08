@@ -36,6 +36,7 @@ struct Verdict {
     exit_code: Option<i32>,
     output_tail: String,
     value: Option<f64>,
+    api: Option<ApiCheckRun>,
 }
 
 impl Stage<'_> {
@@ -256,15 +257,26 @@ impl Stage<'_> {
                     }
                     _ => Vec::new(),
                 };
-                let verdict = judge(
-                    check,
-                    reply,
-                    &receipt.commands,
-                    cwd.as_deref(),
-                    checkout.as_deref(),
-                    own_thread,
-                    &files,
-                );
+                let verdict = if check.requests.is_empty() {
+                    judge(
+                        check,
+                        reply,
+                        &receipt.commands,
+                        cwd.as_deref(),
+                        checkout.as_deref(),
+                        own_thread,
+                        &files,
+                    )
+                } else {
+                    // Only the daemon's own run, asked for by this round's thread.
+                    let key = crate::api_checks::api_run_key(&check.id);
+                    let run = self.service.store.checkpoint(&self.run.id, &key).await?;
+                    let run = run
+                        .and_then(|v| serde_json::from_value::<ApiCheckRun>(v).ok())
+                        .filter(|r| Some(&r.session_id) == receipt.session.as_ref())
+                        .filter(|r| r.at >= started);
+                    judge_api(run)
+                };
                 verdicts.push((check.clone(), verdict, files, receipt.session.clone()));
             }
         }
@@ -326,6 +338,7 @@ impl Stage<'_> {
                             files,
                             session_id: session,
                             at: now,
+                            api: verdict.api,
                         },
                     );
                     c.updated_at = now;
@@ -735,13 +748,15 @@ fn verifier_prompt(batch: &[ThreadFlowCheck]) -> String {
         .iter()
         .map(|c| {
             json!({"id": c.id, "title": c.title, "detail": c.detail, "kind": c.kind,
-            "command": c.command, "how": c.how, "expect": c.expect, "metric": c.metric})
+            "command": c.command, "how": c.how, "expect": c.expect, "metric": c.metric,
+            "requests": c.requests.iter().map(|r| format!("{} {}", r.method, r.url)).collect::<Vec<_>>()})
         })
         .collect();
     format!(
         "VERIFY THESE CHECKS ON THE CURRENT WORKING COPY ONLY. Do NOT modify source files. Run every command as its own command from your working directory (an optional leading `cd <folder> &&` is fine; no pipes, `;`, `&&` chains or `||`), so its exit code is attested.\n\
          - command: run its command exactly as given; the exit code is the verdict.\n\
-         - api: run its command exactly as given; its exit code asserts the stated fields.\n\
+         - api with requests: Otto runs the requests, not you. Start the service in your working directory as `how` says (in the background), wait until it answers, call otto_run_flow_api_check with the check id and its loopback base_url (http://127.0.0.1:<port>), then stop the service. If it cannot start, say why in evidence.\n\
+         - api without requests: run its command exactly as given; its exit code asserts the stated fields.\n\
          - metric: run its measuring command; it must print a final line `OTTO_METRIC <name>=<number>`. The measured value is read from the output, never from your reply.\n\
          - ui: capture what `how` describes with the repository's own tooling when it has any, and save the images under `{EVIDENCE_DIR}/<check id>/` in your working directory. Whenever the thing judged is a web page, also save there a self-contained HTML snapshot of the page in the state being judged (inline CSS, images as data URIs, no external requests, no script needed to render; at most 2 MB). List every file name in files.\n\
          - inspect: read the code and confirm or refute the statement; cite path:line in evidence.\n\
@@ -779,6 +794,7 @@ fn judge(
         exit_code: None,
         output_tail: String::new(),
         value: None,
+        api: None,
     };
     let Some(reply) = reply else {
         return fail("The verifier returned no result for this check.".into());
@@ -812,6 +828,7 @@ fn judge(
                 exit_code: ran.exit_code,
                 output_tail: ran.output_tail.clone().unwrap_or_default(),
                 value: None,
+                api: None,
             };
             if ran.exit_code.is_none() && ran.output_tail.is_none() {
                 verdict.passed = false;
@@ -885,6 +902,45 @@ fn judge(
                 ..fail(String::new())
             }
         }
+    }
+}
+
+/// An `api` check with requests passes only on the daemon's own API client
+/// run of them in this round, when every step passed every assertion; what the
+/// verifier says is not read.
+fn judge_api(run: Option<ApiCheckRun>) -> Verdict {
+    let summary = match &run {
+        None => "No API client run of this check's requests was recorded for this round; \
+                 the verifier must start the service and call otto_run_flow_api_check."
+            .to_string(),
+        Some(run) if run.passed => format!(
+            "{} request(s) passed every assertion (API client run {}).",
+            run.steps.len(),
+            run.run_id
+        ),
+        Some(run) => {
+            let failed: Vec<&str> = run
+                .steps
+                .iter()
+                .filter(|s| !s.ok)
+                .map(|s| s.name.as_str())
+                .collect();
+            if failed.is_empty() {
+                format!("API client run {} did not complete.", run.run_id)
+            } else {
+                format!("Failed: {}.", failed.join(", "))
+            }
+        }
+    };
+    Verdict {
+        passed: run.as_ref().is_some_and(|r| r.passed),
+        kind: EvidenceKind::Http,
+        summary,
+        command: None,
+        exit_code: None,
+        output_tail: String::new(),
+        value: None,
+        api: run,
     }
 }
 

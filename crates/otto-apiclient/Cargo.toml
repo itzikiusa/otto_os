@@ -49,8 +49,10 @@ encoding_rs.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 rand.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
+sqlx.workspace = true
 # The gRPC endpoint test builds a TLS config, which needs the process-level
 # rustls provider `ottod` installs at startup. Same version/feature ottod pins.
 rustls = { version = "0.23.46", default-features = false, features = ["ring"] }

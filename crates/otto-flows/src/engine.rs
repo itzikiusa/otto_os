@@ -119,6 +119,8 @@ pub(crate) struct CheckDraft {
     pub(crate) expect: String,
     pub(crate) skill: Option<String>,
     pub(crate) metric: Option<Value>,
+    /// An `api` check's requests; dropped when they do not parse.
+    pub(crate) requests: Option<Value>,
     /// The verification ladder's rung; defaults from `kind`.
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) method: String,

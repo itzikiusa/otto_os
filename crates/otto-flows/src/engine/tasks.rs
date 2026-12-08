@@ -417,6 +417,11 @@ impl Stage<'_> {
             .metric
             .and_then(|m| serde_json::from_value::<CheckMetric>(m).ok());
         let command = draft.command.filter(|c| !c.trim().is_empty());
+        let requests: Vec<CheckRequest> = draft
+            .requests
+            .filter(|_| kind == CheckKind::Api)
+            .and_then(|r| serde_json::from_value(r).ok())
+            .unwrap_or_default();
         if draft.title.trim().is_empty()
             || (kind == CheckKind::Metric && (metric.is_none() || command.is_none()))
         {
@@ -424,7 +429,8 @@ impl Stage<'_> {
         }
         // Without a command an agent reads the code instead.
         let kind = match kind {
-            CheckKind::Command | CheckKind::Api if command.is_none() => CheckKind::Inspect,
+            CheckKind::Command if command.is_none() => CheckKind::Inspect,
+            CheckKind::Api if command.is_none() && requests.is_empty() => CheckKind::Inspect,
             kind => kind,
         };
         let method = serde_json::from_value(word(&draft.method))
@@ -460,6 +466,7 @@ impl Stage<'_> {
             how: draft.how,
             expect: draft.expect,
             metric,
+            requests,
             source,
             task_ids,
             status: CheckStatus::Pending,
@@ -477,6 +484,8 @@ impl Stage<'_> {
             created_at: now,
             updated_at: now,
         })
+        // Requests that do not hold together are not a plan to verify.
+        .filter(|c| crate::service::check_fields(c, true).is_ok())
     }
 
     /// One coverage turn on the accepted blueprint, by the plan reviewer's

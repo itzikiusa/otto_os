@@ -99,7 +99,7 @@ pub async fn run_automation(
     .await?;
     // Wait on the run's progress channel (closed once the final record is
     // saved) instead of decoding the run from the DB every 100 ms (perf F2).
-    if let Some(mut progress) = crate::routes::api_automation_runs::subscribe(&run.id) {
+    if let Some(mut progress) = otto_apiclient::engine::subscribe(&run.id) {
         while progress.changed().await.is_ok() {}
     }
     let reports = otto_state::api_runs::ApiRunsRepo(ctx.pool.clone());

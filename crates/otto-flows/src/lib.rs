@@ -1,6 +1,7 @@
 //! Persistent Thread Flows orchestration on the structured agent runtime.
 
 mod api;
+mod api_checks;
 mod engine;
 pub mod executor;
 pub mod heavy_lock;

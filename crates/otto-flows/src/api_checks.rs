@@ -1,0 +1,157 @@
+//! A Thread Flow `api` check's requests, run by the daemon through Otto's API
+//! client when the run's own worker thread asks (`otto.run_flow_api_check`):
+//! the run is recorded on the flow, and only that record can pass the check.
+
+use chrono::Utc;
+use otto_core::{Error, Id, Result, api::ApiAutomationRun, domain::User};
+
+use crate::api::FlowsCtx;
+use crate::service::{FlowsService, checkpoint};
+use crate::types::*;
+
+/// The checkpoint holding check `cid`'s latest API client run.
+pub(crate) fn api_run_key(cid: &str) -> String {
+    format!("api-run:{cid}")
+}
+
+/// `http(s)://127.0.0.1|localhost|[::1][:port][/…]`, with no userinfo.
+pub(crate) fn is_loopback(base_url: &str) -> bool {
+    let Some(rest) = base_url
+        .strip_prefix("http://")
+        .or_else(|| base_url.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().map(|h| format!("[{h}]")),
+        None => authority.split(':').next().map(str::to_string),
+    };
+    !authority.contains('@')
+        && matches!(host.as_deref(), Some("127.0.0.1" | "localhost" | "[::1]"))
+}
+
+impl FlowsService {
+    /// Run check `cid`'s requests against `base_url` for `session`, a worker
+    /// thread of the check's own run, and record the run on the flow.
+    pub(crate) async fn run_api_check(
+        &self,
+        ctx: &dyn FlowsCtx,
+        user: &User,
+        session: Option<&Id>,
+        cid: &str,
+        base_url: &str,
+    ) -> Result<ApiCheckRun> {
+        let refused = || {
+            Error::Forbidden("only a worker thread of the check's own flow runs its API check".into())
+        };
+        let session = session.ok_or_else(refused)?;
+        let run_id = self.store.run_for_check(cid).await?;
+        let snap = self.store.snapshot(&run_id).await?;
+        let worker = snap
+            .agents
+            .iter()
+            .any(|a| a.session_id.as_ref() == Some(session))
+            || self.executor.flow_run_of(session).await.as_ref() == Some(&run_id);
+        if !worker {
+            return Err(refused());
+        }
+        let check = snap
+            .checks
+            .iter()
+            .find(|c| c.id == cid)
+            .ok_or_else(|| Error::NotFound("flow check".into()))?;
+        if check.requests.is_empty() {
+            return Err(Error::Invalid("this check has no requests to run".into()));
+        }
+        if !is_loopback(base_url) {
+            return Err(Error::Invalid(
+                "base_url must be this Mac's loopback, such as http://127.0.0.1:8080: start the \
+                 service in your working copy and pass the address it listens on"
+                    .into(),
+            ));
+        }
+        let run = ctx
+            .run_api_check(
+                user,
+                &snap.run.workspace_id,
+                &run_id,
+                &format!("Flow · {}", snap.run.title),
+                &format!("{}. {}", check.seq, check.title),
+                &check.requests,
+                base_url,
+            )
+            .await?;
+        let record = record(check, &run, base_url, session);
+        self.store
+            .change(&run_id, |_, out| {
+                checkpoint(out, &api_run_key(cid), &record);
+                Ok(())
+            })
+            .await?;
+        Ok(record)
+    }
+}
+
+/// The flow's record of `run`, the API client's stored run of `check`.
+pub(crate) fn record(
+    check: &ThreadFlowCheck,
+    run: &ApiAutomationRun,
+    base_url: &str,
+    session: &Id,
+) -> ApiCheckRun {
+    let base = base_url.trim_end_matches('/');
+    let steps: Vec<ApiCheckStep> = run
+        .report
+        .steps
+        .iter()
+        .zip(&check.requests)
+        .map(|(step, planned)| ApiCheckStep {
+            name: planned.name.clone(),
+            method: planned.method.to_uppercase(),
+            url: planned.url.replace("{{base_url}}", base),
+            status: step.status,
+            duration_ms: step.duration_ms,
+            ok: step.ok,
+            assertions: step.assertions.clone(),
+            response_excerpt: step.response_excerpt.clone(),
+            error: step.error.clone(),
+        })
+        .collect();
+    ApiCheckRun {
+        automation_id: run.automation_id.clone(),
+        run_id: run.id.clone(),
+        passed: run.status == "passed"
+            && steps.len() == check.requests.len()
+            && steps.iter().all(|s| s.ok),
+        steps,
+        session_id: session.clone(),
+        at: Utc::now(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_loopback_base_urls_are_accepted() {
+        for ok in [
+            "http://127.0.0.1:8080",
+            "http://localhost:3000/api",
+            "https://[::1]:8443/",
+        ] {
+            assert!(is_loopback(ok), "{ok}");
+        }
+        for refused in [
+            "http://10.0.0.5:8080",
+            "http://example.com",
+            "http://127.0.0.1@evil.test/",
+            "http://localhost.evil.test",
+            "ftp://127.0.0.1",
+            "127.0.0.1:8080",
+        ] {
+            assert!(!is_loopback(refused), "{refused}");
+        }
+    }
+}

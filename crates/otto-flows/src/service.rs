@@ -1081,6 +1081,7 @@ impl FlowsService {
                     expect: req.expect,
                     method: req.method.unwrap_or(CheckMethod::for_kind(req.kind)),
                     metric: req.metric,
+                    requests: req.requests,
                     source: "user".into(),
                     task_ids: req.task_ids,
                     status: CheckStatus::Pending,
@@ -1148,13 +1149,15 @@ impl FlowsService {
                     || req.command.is_some()
                     || req.how.is_some()
                     || req.expect.is_some()
-                    || req.metric.is_some();
+                    || req.metric.is_some()
+                    || req.requests.is_some();
                 // A check stored before the command rule still takes decisions.
-                let commanded = req.kind.is_some() || req.command.is_some();
+                let commanded =
+                    req.kind.is_some() || req.command.is_some() || req.requests.is_some();
                 macro_rules! set {
                     ($($field:ident),+) => { $(if let Some(v) = req.$field { check.$field = v; })+ };
                 }
-                set!(title, detail, kind, priority, command, how, expect, metric, method, task_ids);
+                set!(title, detail, kind, priority, command, how, expect, metric, requests, method, task_ids);
                 if edited {
                     reset(check);
                 }
@@ -1196,6 +1199,7 @@ impl FlowsService {
                         files: Vec::new(),
                         session_id: None,
                         at: now,
+                        api: None,
                     };
                     match decision {
                         CheckDecisionKind::Passed | CheckDecisionKind::Fails if !human => {
@@ -1681,15 +1685,41 @@ pub(crate) fn check_fields(check: &ThreadFlowCheck, commanded: bool) -> Result<(
     if check.kind == CheckKind::Metric && check.metric.is_none() {
         return Err(Error::Invalid("a metric check needs its metric".into()));
     }
+    if !check.requests.is_empty() {
+        if check.kind != CheckKind::Api {
+            return Err(Error::Invalid("only an api check carries requests".into()));
+        }
+        if check.requests.len() > 20 {
+            return Err(Error::Invalid("an api check runs at most 20 requests".into()));
+        }
+        let valid = |r: &CheckRequest| {
+            !r.name.trim().is_empty()
+                && !r.url.trim().is_empty()
+                && r.assertions.iter().all(|a| {
+                    matches!(a.kind.as_str(), "status" | "duration_ms")
+                        || a.kind == "json_path" && a.path.is_some()
+                })
+        };
+        if !check.requests.iter().all(valid) {
+            return Err(Error::Invalid(
+                "each request needs a name and a url; assertions are status, duration_ms or \
+                 json_path with a path"
+                    .into(),
+            ));
+        }
+    }
     if commanded
         && matches!(
             check.kind,
             CheckKind::Command | CheckKind::Api | CheckKind::Metric
         )
+        && check.requests.is_empty()
         && check.command.as_deref().is_none_or(|c| c.trim().is_empty())
     {
         return Err(Error::Invalid(
-            "a command, api or metric check needs the command that decides it".into(),
+            "a command or metric check needs the command that decides it; an api check its \
+             command or its requests"
+                .into(),
         ));
     }
     Ok(())

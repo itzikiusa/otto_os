@@ -172,6 +172,7 @@
     "otto_routine_delete",
     "otto_routine_list",
     "otto_routine_update",
+    "otto_run_flow_api_check",
     "otto_run_goal_loop",
     "otto_run_personal_agent",
     "otto_run_scheduled_task",
@@ -330,6 +331,7 @@
     "otto_rollback_improvement_edit",
     "otto_room_post",
     "otto_room_read",
+    "otto_run_flow_api_check",
     "otto_run_scheduled_task",
     "otto_run_self_improvement",
     "otto_run_workflow",
@@ -545,6 +547,7 @@
     "otto_routine_delete",
     "otto_routine_list",
     "otto_routine_update",
+    "otto_run_flow_api_check",
     "otto_run_goal_loop",
     "otto_run_personal_agent",
     "otto_run_scheduled_task",
@@ -703,6 +706,7 @@
     "otto_request_secret",
     "otto_revert_production",
     "otto_rollback_improvement_edit",
+    "otto_run_flow_api_check",
     "otto_run_goal_loop",
     "otto_run_personal_agent",
     "otto_run_scheduled_task",
@@ -842,6 +846,7 @@
     "otto_rollback_improvement_edit",
     "otto_room_post",
     "otto_room_read",
+    "otto_run_flow_api_check",
     "otto_run_scheduled_task",
     "otto_run_self_improvement",
     "otto_run_workflow",
@@ -5443,6 +5448,12 @@
             "null"
           ]
         },
+        "method": {
+          "type": "string"
+        },
+        "requests": {
+          "type": "array"
+        },
         "task_ids": {
           "type": "array",
           "items": {
@@ -5593,6 +5604,21 @@
             "null"
           ],
           "description": "Required for deduped status. Must be a primary finding in this run."
+        }
+      }
+    },
+    "otto_run_flow_api_check": {
+      "type": "object",
+      "required": [
+        "check_id",
+        "base_url"
+      ],
+      "properties": {
+        "check_id": {
+          "type": "string"
+        },
+        "base_url": {
+          "type": "string"
         }
       }
     },

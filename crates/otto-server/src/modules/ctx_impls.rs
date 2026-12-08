@@ -316,6 +316,7 @@ impl otto_aws::AwsCtx for ServerCtx {
     }
 }
 
+#[async_trait::async_trait]
 impl otto_flows::FlowsCtx for ServerCtx {
     fn flows(&self) -> &Arc<otto_flows::FlowsService> {
         &self.flows
@@ -325,6 +326,20 @@ impl otto_flows::FlowsCtx for ServerCtx {
     }
     fn git(&self) -> Option<&dyn otto_git::GitCtx> {
         Some(self)
+    }
+    async fn run_api_check(
+        &self,
+        user: &otto_core::domain::User,
+        wid: &otto_core::Id,
+        flow_run: &otto_core::Id,
+        collection: &str,
+        automation: &str,
+        requests: &[otto_core::api::ApiPlannedRequest],
+        base_url: &str,
+    ) -> otto_core::Result<otto_core::api::ApiAutomationRun> {
+        use otto_apiclient::engine::{run_planned, ApiClientCtx};
+        let (ctx, actor) = (self.clone_arc(), &user.id);
+        Ok(run_planned(ctx, wid, actor, flow_run, collection, automation, requests, base_url).await?)
     }
 }
 

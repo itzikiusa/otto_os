@@ -4605,6 +4605,7 @@ fn check_row(run_id: &str, seq: usize, kind: CheckKind) -> ThreadFlowCheck {
         how: "run it".into(),
         expect: "exit 0".into(),
         metric: None,
+        requests: Vec::new(),
         method: CheckMethod::Test,
         source: "plan".into(),
         task_ids: Vec::new(),
@@ -4630,6 +4631,7 @@ fn add_req(title: &str, kind: CheckKind) -> AddFlowCheckReq {
         how: String::new(),
         expect: String::new(),
         metric: None,
+        requests: Vec::new(),
         method: None,
         task_ids: Vec::new(),
     }
@@ -4679,6 +4681,7 @@ async fn checks_and_new_run_and_task_fields_round_trip_through_the_store() {
         files: vec!["chart.png".into()],
         session_id: Some("verifier-1".into()),
         at: now,
+        api: None,
     }];
     check.triage = Some(CheckTriage {
         why: "a synchronous read".into(),
@@ -5657,6 +5660,12 @@ fn preset_checks_are_validated_like_a_persons_check() {
     assert!(crate::presets::validate(&config).is_err());
     config.checks = vec![check("api", Some("  "))];
     assert!(crate::presets::validate(&config).is_err());
+    // An api check with requests needs no command.
+    let mut planned = check("api", None);
+    planned.requests =
+        vec![serde_json::from_value(json!({"name":"health","url":"{{base_url}}/health"})).unwrap()];
+    config.checks = vec![planned];
+    crate::presets::validate(&config).unwrap();
     config.checks = vec![check("inspect", None); 101];
     assert!(crate::presets::validate(&config).is_err());
     let mut untitled = check("inspect", None);
@@ -8068,4 +8077,298 @@ fn review_scores_parse_leniently_and_are_never_invented() {
         assert_eq!(score(none), None);
     }
     assert_eq!(review_score(None), None);
+}
+
+/// The verifier's `otto_run_flow_api_check` call, made by the daemon itself:
+/// wraps the scripted executor and, after a verifier turn, runs the api
+/// check through `FlowsService::run_api_check` with a stubbed API client.
+struct ApiToolExecutor {
+    inner: Arc<OutputExecutor>,
+    svc: std::sync::OnceLock<Arc<FlowsService>>,
+    /// Whether the verifier asks for the run at all.
+    calls_tool: bool,
+}
+
+#[async_trait]
+impl FlowAgentExecutor for ApiToolExecutor {
+    async fn resolve(&self, w: &str, a: &FlowRoleAssignment) -> Result<FlowRoleAssignment> {
+        self.inner.resolve(w, a).await
+    }
+    async fn root(&self, run: &ThreadFlowRun) -> Result<Option<Id>> {
+        self.inner.root(run).await
+    }
+    async fn execute(
+        &self,
+        turn: FlowTurn,
+        progress: mpsc::UnboundedSender<AgentProgress>,
+        cancel: CancelSignal,
+    ) -> Result<AgentOutput> {
+        let verify = turn.prompt.contains(IS_VERIFY);
+        let output = self.inner.execute(turn.clone(), progress, cancel).await?;
+        if verify && self.calls_tool {
+            // On its own task, as the tool's HTTP call is: the engine's
+            // bookkeeping runs while this turn is still in flight.
+            let svc = self.svc.get().unwrap().clone();
+            let session = output.session_id.clone();
+            let ids = verifier_ids(&turn.prompt);
+            tokio::spawn(async move {
+                let ctx = ApiCtx::new(svc.clone());
+                for id in ids {
+                    svc.run_api_check(&*ctx, &flow_user(), session.as_ref(), &id, "http://127.0.0.1:8080")
+                        .await
+                        .unwrap();
+                }
+            })
+            .await
+            .unwrap();
+        }
+        Ok(output)
+    }
+    /// Every thread this executor opened belongs to the one run under test.
+    async fn flow_run_of(&self, _: &Id) -> Option<Id> {
+        let svc = self.svc.get()?;
+        Some(svc.store.runs("w", ListRuns::default()).await.ok()?.first()?.id.clone())
+    }
+}
+
+fn flow_user() -> otto_core::domain::User {
+    otto_core::domain::User {
+        id: "u".into(),
+        username: "u".into(),
+        display_name: "U".into(),
+        is_root: false,
+        disabled: false,
+        created_at: Utc::now(),
+    }
+}
+
+/// A stub API client: a step fails when its request is named `broken`.
+struct ApiCtx(Arc<FlowsService>, Arc<dyn otto_core::auth::RoleChecker>);
+
+impl ApiCtx {
+    fn new(svc: Arc<FlowsService>) -> Arc<Self> {
+        Arc::new(Self(svc, Arc::new(AnyRole)))
+    }
+}
+
+#[async_trait]
+impl crate::FlowsCtx for ApiCtx {
+    fn flows(&self) -> &Arc<FlowsService> {
+        &self.0
+    }
+    fn roles(&self) -> &Arc<dyn otto_core::auth::RoleChecker> {
+        &self.1
+    }
+    async fn run_api_check(
+        &self,
+        user: &otto_core::domain::User,
+        wid: &Id,
+        _: &Id,
+        _: &str,
+        _: &str,
+        requests: &[CheckRequest],
+        _: &str,
+    ) -> Result<otto_core::api::ApiAutomationRun> {
+        let steps: Vec<_> = requests
+            .iter()
+            .map(|r| otto_core::api::ApiRunStepResult {
+                request_id: format!("req-{}", r.name),
+                name: r.name.clone(),
+                status: Some(if r.name == "broken" { 500 } else { 200 }),
+                duration_ms: 12,
+                ok: r.name != "broken",
+                assertions: json!([{"desc":"status eq 200","passed":r.name != "broken","actual":200}]),
+                error: None,
+                response_excerpt: Some("{\"ok\":true}".into()),
+            })
+            .collect();
+        let passed = steps.iter().all(|s| s.ok);
+        Ok(otto_core::api::ApiAutomationRun {
+            id: "api-run-1".into(),
+            workspace_id: wid.clone(),
+            automation_id: "automation-1".into(),
+            environment_id: None,
+            created_by: user.id.clone(),
+            status: if passed { "passed" } else { "failed" }.into(),
+            created_at: Utc::now().to_rfc3339(),
+            finished_at: Some(Utc::now().to_rfc3339()),
+            stop_on_failure: false,
+            dataset_rows: 1,
+            snapshot: json!([]),
+            report: otto_core::api::ApiRunResult {
+                automation_id: "automation-1".into(),
+                steps,
+                passed,
+            },
+            result_rows: vec![0],
+            result_ids: vec![],
+            error: None,
+            steps_total: None,
+            steps_passed: None,
+        })
+    }
+}
+
+/// A Blueprint, Build, Verify and Summary run with one api check whose
+/// requests are `names`; the verifier claims a pass either way.
+async fn api_check_run(
+    names: &[&str],
+    calls_tool: bool,
+) -> (FlowRunSnapshot, tempfile::TempDir) {
+    let requests: Vec<_> = names
+        .iter()
+        .map(|name| json!({"name":name,"url":"{{base_url}}/health",
+            "assertions":[{"kind":"status","op":"eq","value":200}]}))
+        .collect();
+    let checklist = json!([{"title":"Health answers","kind":"api","priority":"high",
+        "how":"cargo run","requests":requests}]);
+    let inner = checklist_executor(
+        plan(checklist, true, json!({})),
+        Arc::new(|turn, n, ids, _| {
+            let rows = ids
+                .iter()
+                .map(|id| json!({"id":id,"passed":true,"evidence":"all green"}))
+                .collect();
+            verifier_output(turn, n, rows, Vec::new())
+        }),
+    );
+    let executor = Arc::new(ApiToolExecutor {
+        inner,
+        svc: std::sync::OnceLock::new(),
+        calls_tool,
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    executor.svc.set(svc.clone()).ok();
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let steps = vec![
+        step("tasks", StepKind::TaskList),
+        step("implement", StepKind::Implement),
+        step("verify", StepKind::VerifyGate),
+        step("summary", StepKind::FinalSummary),
+    ];
+    let run = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            request(&repo, steps, json!({"verify_fix_rounds":1})),
+        )
+        .await
+        .unwrap();
+    let id = run.run.id;
+    let snap = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let snap = svc.snapshot(&id).await.unwrap();
+            if snap.run.status.terminal() || snap.run.status == RunStatus::WaitingInput {
+                return snap;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the run settles");
+    (snap, fs)
+}
+
+#[tokio::test]
+async fn an_api_check_passes_only_on_the_daemons_own_run_of_this_round() {
+    let (snap, _fs) = api_check_run(&["health"], true).await;
+    let check = &snap.checks[0];
+    assert_eq!(check.status, CheckStatus::Passed, "{:?}", check.evidence);
+    let evidence = &check.evidence[0];
+    assert_eq!(evidence.kind, EvidenceKind::Http);
+    let api = evidence.api.as_ref().expect("the daemon's run is the evidence");
+    assert_eq!((api.run_id.as_str(), api.automation_id.as_str()), ("api-run-1", "automation-1"));
+    assert_eq!(api.steps[0].url, "http://127.0.0.1:8080/health");
+    assert_eq!(api.steps[0].status, Some(200));
+    assert_eq!(api.steps[0].response_excerpt.as_deref(), Some("{\"ok\":true}"));
+}
+
+#[tokio::test]
+async fn an_api_check_claimed_without_a_run_fails() {
+    let (snap, _fs) = api_check_run(&["health"], false).await;
+    let check = &snap.checks[0];
+    assert_ne!(check.status, CheckStatus::Passed);
+    assert!(check.evidence[0].summary.contains("No API client run"), "{}", check.evidence[0].summary);
+    assert!(check.evidence[0].api.is_none());
+}
+
+#[tokio::test]
+async fn a_failing_assertion_fails_the_api_check_with_its_steps() {
+    let (snap, _fs) = api_check_run(&["health", "broken"], true).await;
+    assert_eq!(snap.run.status, RunStatus::WaitingInput, "{:?}", snap.run.error_message);
+    let check = &snap.checks[0];
+    assert_ne!(check.status, CheckStatus::Passed);
+    let evidence = &check.evidence[0];
+    assert!(evidence.summary.contains("Failed: broken"), "{}", evidence.summary);
+    let steps = &evidence.api.as_ref().unwrap().steps;
+    assert_eq!((steps[0].ok, steps[1].ok), (true, false));
+    assert_eq!(steps[1].assertions[0]["passed"], false);
+}
+
+#[tokio::test]
+async fn the_api_check_tool_serves_only_the_runs_own_workers_on_loopback() {
+    let (svc, id, _fs) = held_run().await;
+    let mut req = add_req("Health answers", CheckKind::Api);
+    req.command = None;
+    req.requests = vec![serde_json::from_value(json!({"name":"health","url":"{{base_url}}/health"})).unwrap()];
+    let check = svc.add_check(&id, req).await.unwrap();
+    let ctx = ApiCtx::new(svc.clone());
+    let call = |session: Option<&'static str>, cid: String, url: &'static str| {
+        let (svc, ctx) = (svc.clone(), ctx.clone());
+        async move {
+            let session = session.map(Id::from);
+            svc.run_api_check(&*ctx, &flow_user(), session.as_ref(), &cid, url).await
+        }
+    };
+    // Not a session, and a session that is not one of this run's workers.
+    assert!(matches!(call(None, check.id.clone(), "http://127.0.0.1:8080").await, Err(Error::Forbidden(_))));
+    assert!(matches!(call(Some("stranger"), check.id.clone(), "http://127.0.0.1:8080").await, Err(Error::Forbidden(_))));
+    // A worker of another run asking for this run's check.
+    let held = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(agent) = svc.snapshot(&id).await.unwrap().agents.first().cloned() {
+                return agent;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the held agent");
+    let foreign = svc
+        .start("w".into(), "u".into(), request(_fs.path(), vec![step("plan", StepKind::Plan)], json!({})))
+        .await
+        .unwrap();
+    let worker = |run: &Id, session: &str| {
+        let mut agent = held.clone();
+        agent.id = format!("agent-{session}");
+        agent.run_id = run.clone();
+        agent.session_id = Some(session.into());
+        agent
+    };
+    let stranger = worker(&foreign.run.id, "foreign-worker");
+    svc.store
+        .change(&foreign.run.id, |snap, _| {
+            snap.agents.push(stranger);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(matches!(call(Some("foreign-worker"), check.id.clone(), "http://127.0.0.1:8080").await, Err(Error::Forbidden(_))));
+    // This run's worker: loopback only.
+    let own = worker(&id, "own-worker");
+    svc.store
+        .change(&id, |snap, _| {
+            snap.agents.push(own);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let remote = call(Some("own-worker"), check.id.clone(), "http://10.0.0.5:8080").await;
+    assert!(matches!(remote, Err(Error::Invalid(ref m)) if m.contains("loopback")), "{remote:?}");
+    let ran = call(Some("own-worker"), check.id.clone(), "http://127.0.0.1:8080/").await.unwrap();
+    assert!(ran.passed);
+    assert_eq!(ran.session_id, "own-worker");
+    let key = crate::api_checks::api_run_key(&check.id);
+    assert!(svc.store.checkpoint(&id, &key).await.unwrap().is_some());
 }

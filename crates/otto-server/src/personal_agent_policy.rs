@@ -542,6 +542,8 @@ const READ_ONLY_POST_ALLOW: &[&str] = &[
     "/aws/accounts/{}/logs/insights",
     // The Jenkins Declarative linter only parses (`otto.jenkins_lint`).
     "/jenkins/controllers/{}/lint",
+    // A flow worker's run of its own api check (`otto.run_flow_api_check`).
+    "/thread-flows/checks/{}/api-run",
 ];
 
 fn template_matches(pattern: &str, template: &str) -> bool {
