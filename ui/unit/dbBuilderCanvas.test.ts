@@ -88,14 +88,14 @@ test('renameAlias / dropAlias keep every clause consistent', () => {
     { kind: 'column', id: 's3', ref: { alias: 'x', column: 'id' } },
   ];
   c.where.items.push({ kind: 'cond', id: 'c1', target: { ref: { alias: 'o', column: 'id' } }, op: '=', value: '1' });
-  c.groupBy = [{ alias: 'o', column: 'id' }];
+  c.groupBy = [{ alias: 'o', column: 'id' }, { kind: 'ordinal', n: 1 }];
   c.orderBy = [
     { id: 'o1', target: { kind: 'column', ref: { alias: 'o', column: 'id' } }, dir: 'ASC', nulls: 'default' },
     { id: 'o2', target: { kind: 'select', id: 's3' }, dir: 'ASC', nulls: 'default' },
   ];
   const r = renameAlias(c, 'o', 'ord');
   assert.equal((r.select[0] as { ref: { alias: string } }).ref.alias, 'ord');
-  assert.equal(r.groupBy[0].alias, 'ord');
+  assert.deepEqual(r.groupBy, [{ alias: 'ord', column: 'id' }, { kind: 'ordinal', n: 1 }], 'an ordinal names no table');
   assert.equal((r.where.items[0] as { target: { ref: { alias: string } } }).target.ref.alias, 'ord');
   const d = dropAlias(r, 'x');
   assert.deepEqual(d.select.map((s) => s.id), ['s1', 's2']);

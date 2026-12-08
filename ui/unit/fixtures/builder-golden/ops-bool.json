@@ -1,0 +1,64 @@
+{
+  "model": {
+    "distinct": false,
+    "from": {
+      "alias": "orders",
+      "schema": null,
+      "table": "orders"
+    },
+    "joins": [],
+    "select": [],
+    "where": {
+      "kind": "group",
+      "id": "g1",
+      "conj": "OR",
+      "items": [
+        {
+          "kind": "cond",
+          "id": "c20",
+          "target": {
+            "ref": {
+              "alias": "orders",
+              "column": "is_gift"
+            }
+          },
+          "op": "IS_TRUE"
+        },
+        {
+          "kind": "cond",
+          "id": "c21",
+          "target": {
+            "ref": {
+              "alias": "orders",
+              "column": "is_gift"
+            }
+          },
+          "op": "IS_FALSE"
+        }
+      ]
+    },
+    "groupBy": [],
+    "having": {
+      "kind": "group",
+      "id": "g2",
+      "conj": "AND",
+      "items": []
+    },
+    "orderBy": [],
+    "limit": null,
+    "offset": null,
+    "types": {
+      "orders.id": "bigint",
+      "orders.status": "varchar(20)",
+      "orders.total": "decimal(10,2)",
+      "orders.region": "varchar(32)",
+      "orders.is_gift": "boolean",
+      "orders.created_at": "datetime",
+      "orders.customer_id": "int",
+      "orders.note": "text"
+    }
+  },
+  "mysql": "SELECT *\nFROM `orders`\nWHERE `is_gift` IS TRUE\n  OR `is_gift` IS FALSE;",
+  "postgres": "SELECT *\nFROM \"orders\"\nWHERE \"is_gift\" IS TRUE\n  OR \"is_gift\" IS FALSE;",
+  "clickhouse": "SELECT *\nFROM `orders`\nWHERE `is_gift` = true\n  OR `is_gift` = false;"
+}

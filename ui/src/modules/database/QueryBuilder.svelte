@@ -60,6 +60,7 @@
     parseSelect,
     splitList,
     suggestGroupBy,
+    findTable,
     mergeGroupBy,
     validate,
     valueKind,
@@ -68,6 +69,7 @@
     type CondGroup,
     type Condition,
     type Dialect,
+    type GroupItem,
     type JoinType,
     type Op,
     type OrderItem,
@@ -76,6 +78,7 @@
   import {
     dropAlias,
     fkSuggestions,
+    parseKey,
     renameAlias,
     toQuery,
     uniqueAlias,
@@ -395,11 +398,8 @@
   }
 
   // ── Columns on cards ↔ SELECT items ─────────────────────────────────────────
-  const refKey = (r: ColRef): string => `${r.alias}.${r.column}`;
-  function parseKey(k: string): ColRef {
-    const i = k.indexOf('.');
-    return { alias: k.slice(0, i), column: k.slice(i + 1) };
-  }
+  /** `alias.column` (a GROUP BY ordinal: the number as written) — option keys and chip labels. */
+  const refKey = (r: GroupItem): string => ('kind' in r ? String(r.n) : `${r.alias}.${r.column}`);
   function isSelected(alias: string, column: string): boolean {
     return clauses.select.some((s) => s.kind === 'column' && s.ref.alias === alias && s.ref.column === column);
   }
@@ -861,7 +861,7 @@
           importError = `Couldn’t load the tables of ${want || 'this database'}. ${loadErrorText(e)}`;
           return;
         }
-        const hit = list.find((t) => t.label === s.table);
+        const hit = findTable(list, s.table, dialect);
         if (!hit) {
           importError = `Table “${s.table}” was not found in ${want || 'this database'}.`;
           return;

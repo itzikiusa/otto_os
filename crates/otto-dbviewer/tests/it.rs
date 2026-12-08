@@ -5,6 +5,8 @@
 //! `autotests = false`, so an unlisted file would otherwise never run).
 #![allow(clippy::disallowed_methods)] // integration tests: plain sync fs is fine
 
+#[path = "builder_golden_oracle.rs"]
+mod builder_golden_oracle;
 #[path = "clickhouse_e2e.rs"]
 mod clickhouse_e2e;
 #[path = "mcp_query.rs"]

@@ -1,0 +1,102 @@
+{
+  "model": {
+    "distinct": false,
+    "from": {
+      "alias": "orders",
+      "schema": null,
+      "table": "orders"
+    },
+    "joins": [],
+    "select": [],
+    "where": {
+      "kind": "group",
+      "id": "g1",
+      "conj": "AND",
+      "items": [
+        {
+          "kind": "cond",
+          "id": "c28",
+          "target": {
+            "ref": {
+              "alias": "orders",
+              "column": "status"
+            }
+          },
+          "op": "=",
+          "value": "O'Brien"
+        },
+        {
+          "kind": "cond",
+          "id": "c29",
+          "target": {
+            "ref": {
+              "alias": "orders",
+              "column": "note"
+            }
+          },
+          "op": "=",
+          "value": "back\\slash"
+        },
+        {
+          "kind": "cond",
+          "id": "c30",
+          "target": {
+            "ref": {
+              "alias": "orders",
+              "column": "note"
+            }
+          },
+          "op": "!=",
+          "value": "line\nbreak"
+        },
+        {
+          "kind": "cond",
+          "id": "c31",
+          "target": {
+            "ref": {
+              "alias": "orders",
+              "column": "region"
+            }
+          },
+          "op": "=",
+          "value": "ünï 名前"
+        },
+        {
+          "kind": "cond",
+          "id": "c32",
+          "target": {
+            "ref": {
+              "alias": "orders",
+              "column": "status"
+            }
+          },
+          "op": "=",
+          "value": "x'); DROP TABLE orders; --"
+        }
+      ]
+    },
+    "groupBy": [],
+    "having": {
+      "kind": "group",
+      "id": "g2",
+      "conj": "AND",
+      "items": []
+    },
+    "orderBy": [],
+    "limit": null,
+    "offset": null,
+    "types": {
+      "orders.id": "bigint",
+      "orders.status": "varchar(20)",
+      "orders.total": "decimal(10,2)",
+      "orders.region": "varchar(32)",
+      "orders.is_gift": "boolean",
+      "orders.created_at": "datetime",
+      "orders.customer_id": "int",
+      "orders.note": "text"
+    }
+  },
+  "mysql": "SELECT *\nFROM `orders`\nWHERE `status` = 'O''Brien'\n  AND `note` = 'back\\\\slash'\n  AND `note` <> 'line\nbreak'\n  AND `region` = 'ünï 名前'\n  AND `status` = 'x''); DROP TABLE orders; --';",
+  "postgres": "SELECT *\nFROM \"orders\"\nWHERE \"status\" = 'O''Brien'\n  AND \"note\" = 'back\\slash'\n  AND \"note\" <> 'line\nbreak'\n  AND \"region\" = 'ünï 名前'\n  AND \"status\" = 'x''); DROP TABLE orders; --';",
+  "clickhouse": "SELECT *\nFROM `orders`\nWHERE `status` = 'O''Brien'\n  AND `note` = 'back\\\\slash'\n  AND `note` <> 'line\nbreak'\n  AND `region` = 'ünï 名前'\n  AND `status` = 'x''); DROP TABLE orders; --';"
+}

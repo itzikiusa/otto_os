@@ -1,6 +1,6 @@
-// The visual query builder's model + SQL generator + round-trip parser, for
-// the SQL engines (MySQL, PostgreSQL, ClickHouse). Pure — no Svelte; its only
-// value import is the dependency-free dialect module — so node:test runs it
+// The visual query builder's SQL generator + round-trip parser over the model
+// in model.ts, for the SQL engines (MySQL, PostgreSQL, ClickHouse). Pure — no
+// Svelte; its only value imports are dependency-free modules — so node:test runs it
 // directly (unit/dbQueryBuilder.test.ts).
 //
 // Safety model: every identifier goes through `quoteIdent` and every VALUE the
@@ -12,146 +12,28 @@
 
 import { quoteIdent, stringLiteral } from '../../../lib/database/sql-dialect.ts';
 import { loadErrorText } from '../../../lib/loadError.ts';
-// ── Model ─────────────────────────────────────────────────────────────────────
+// ── Model (model.ts) ──────────────────────────────────────────────────────────
 
-export type Dialect = 'mysql' | 'postgres' | 'clickhouse';
-
-export type AggFn =
-  | 'COUNT'
-  | 'COUNT_DISTINCT'
-  | 'SUM'
-  | 'AVG'
-  | 'MIN'
-  | 'MAX'
-  | 'GROUP_CONCAT'
-  | 'STRING_AGG'
-  | 'groupArray'
-  | 'uniq';
-
-/** `column === '*'` only with COUNT. `alias` is the table alias in FROM/JOIN. */
-export interface ColRef {
-  alias: string;
-  column: string;
-}
-
-export interface SourceTable {
-  alias: string;
-  schema?: string | null;
-  table: string;
-}
-
-export type JoinType = 'INNER' | 'LEFT' | 'RIGHT' | 'FULL';
-
-export interface JoinSpec {
-  type: JoinType;
-  table: SourceTable;
-  /** Equality pairs, ANDed. `left` is on an already-joined table. */
-  on: { left: ColRef; right: ColRef }[];
-}
-
-export type SelectItem =
-  | { kind: 'column'; id: string; ref: ColRef; as?: string }
-  | { kind: 'aggregate'; id: string; fn: AggFn; ref: ColRef | null; as?: string }
-  | { kind: 'expr'; id: string; sql: string; as?: string };
-
-export type Op =
-  | '='
-  | '!='
-  | '<'
-  | '<='
-  | '>'
-  | '>='
-  | 'CONTAINS'
-  | 'NOT_CONTAINS'
-  | 'STARTS_WITH'
-  | 'ENDS_WITH'
-  | 'LIKE'
-  | 'NOT_LIKE'
-  | 'IN'
-  | 'NOT_IN'
-  | 'BETWEEN'
-  | 'NOT_BETWEEN'
-  | 'IS_NULL'
-  | 'IS_NOT_NULL'
-  | 'IS_TRUE'
-  | 'IS_FALSE';
-
-/** A predicate's left-hand side: a column, or (HAVING) an aggregate of one. */
-export interface CondTarget {
-  ref: ColRef;
-  fn?: AggFn | null;
-}
-
-export interface Condition {
-  kind: 'cond';
-  id: string;
-  target: CondTarget;
-  op: Op;
-  value?: string;
-  /** Upper bound for BETWEEN. */
-  value2?: string;
-  /** Items for IN / NOT IN. */
-  values?: string[];
-}
-
-export interface CondGroup {
-  kind: 'group';
-  id: string;
-  conj: 'AND' | 'OR';
-  items: (Condition | CondGroup)[];
-}
-
-export type OrderTarget = { kind: 'column'; ref: ColRef } | { kind: 'select'; id: string };
-
-export interface OrderItem {
-  id: string;
-  target: OrderTarget;
-  dir: 'ASC' | 'DESC';
-  nulls: 'default' | 'first' | 'last';
-}
-
-export interface BuilderQuery {
-  dialect: Dialect;
-  distinct: boolean;
-  from: SourceTable | null;
-  joins: JoinSpec[];
-  select: SelectItem[];
-  where: CondGroup;
-  groupBy: ColRef[];
-  having: CondGroup;
-  orderBy: OrderItem[];
-  limit: number | null;
-  offset: number | null;
-  /** `alias.column` → engine type, for value typing and operator choice. */
-  types?: Record<string, string>;
-}
-
-let seq = 0;
-/** Monotonic id for model nodes (unique within a session). */
-export function nid(prefix = 'n'): string {
-  seq += 1;
-  return `${prefix}${seq}`;
-}
-
-export function emptyGroup(conj: 'AND' | 'OR' = 'AND'): CondGroup {
-  return { kind: 'group', id: nid('g'), conj, items: [] };
-}
-
-export function emptyQuery(dialect: Dialect): BuilderQuery {
-  return {
-    dialect,
-    distinct: false,
-    from: null,
-    joins: [],
-    select: [],
-    where: emptyGroup(),
-    groupBy: [],
-    having: emptyGroup(),
-    orderBy: [],
-    limit: 100,
-    offset: null,
-  };
-}
+export * from './model.ts';
+import { emptyGroup, emptyQuery, nid } from './model.ts';
+import { Parser, fold, tokenize, type Tok } from './sql-lexer.ts';
+import type {
+  Dialect,
+  AggFn,
+  ColRef,
+  SourceTable,
+  JoinType,
+  JoinSpec,
+  SelectItem,
+  Op,
+  CondTarget,
+  Condition,
+  CondGroup,
+  GroupItem,
+  OrderTarget,
+  OrderItem,
+  BuilderQuery,
+} from './model.ts';
 
 // ── Types → value kinds and operators ─────────────────────────────────────────
 
@@ -454,7 +336,7 @@ export function buildSelect(q: BuilderQuery): string {
   }
   const where = groupSql(q, q.where);
   if (where) lines.push(`WHERE ${where}`);
-  if (q.groupBy.length) lines.push(`GROUP BY ${q.groupBy.map((r) => colSql(q, r)).join(', ')}`);
+  if (q.groupBy.length) lines.push(`GROUP BY ${q.groupBy.map((g) => ('kind' in g ? String(g.n) : colSql(q, g))).join(', ')}`);
   const having = groupSql(q, q.having);
   if (having) lines.push(`HAVING ${having}`);
   const order = q.orderBy.map((o) => orderSql(q, o)).filter((s): s is string => !!s);
@@ -484,6 +366,15 @@ export interface Issue {
 
 const refKey = (r: ColRef): string => `${r.alias}.${r.column}`;
 
+/** The column refs GROUP BY covers; an ordinal stands for the output column it points at. */
+function groupedRefs(q: BuilderQuery): ColRef[] {
+  return q.groupBy.flatMap((g) => {
+    if (!('kind' in g)) return [g];
+    const it = q.select[g.n - 1];
+    return it?.kind === 'column' ? [it.ref] : [];
+  });
+}
+
 /** First occurrence of each column, in order. The select list may name the same
  *  column twice ("+ Column" always appends the first column), and the GROUP BY
  *  chips are keyed by `alias.column` — a duplicate ref there threw. */
@@ -493,8 +384,8 @@ function uniqueRefs(refs: readonly ColRef[]): ColRef[] {
 
 /** `groupBy` plus the refs it doesn't already hold — what the "Group by them"
  *  fix applies (the same guard the GROUP BY picker has). */
-export function mergeGroupBy(groupBy: readonly ColRef[], refs: readonly ColRef[]): ColRef[] {
-  const have = new Set(groupBy.map(refKey));
+export function mergeGroupBy(groupBy: readonly GroupItem[], refs: readonly ColRef[]): GroupItem[] {
+  const have = new Set(groupBy.flatMap((g) => ('kind' in g ? [] : [refKey(g)])));
   return [...groupBy, ...uniqueRefs(refs).filter((r) => !have.has(refKey(r)))];
 }
 
@@ -505,7 +396,7 @@ export function validate(q: BuilderQuery): Issue[] {
   if (!q.from) return out;
   const aggregated = q.select.some((s) => s.kind === 'aggregate') || q.groupBy.length > 0;
   if (aggregated) {
-    const grouped = new Set(q.groupBy.map(refKey));
+    const grouped = new Set(groupedRefs(q).map(refKey));
     const loose = uniqueRefs(
       q.select
         .filter((s): s is Extract<SelectItem, { kind: 'column' }> => s.kind === 'column')
@@ -521,6 +412,11 @@ export function validate(q: BuilderQuery): Issue[] {
     }
     if (q.select.some((s) => s.kind === 'column' && s.ref.column === '*')) {
       out.push({ level: 'error', message: 'SELECT * can’t be combined with GROUP BY — pick columns.' });
+    }
+  }
+  for (const g of q.groupBy) {
+    if ('kind' in g && q.select[g.n - 1]?.kind !== 'column' && q.select[g.n - 1]?.kind !== 'expr') {
+      out.push({ level: 'error', message: `GROUP BY ${g.n} doesn’t point at a column of the output.` });
     }
   }
   const hasHaving = groupSql(q, q.having) !== null;
@@ -549,7 +445,7 @@ export function validate(q: BuilderQuery): Issue[] {
 
 /** Plain column items not covered by GROUP BY — what "Group by them" adds. */
 export function suggestGroupBy(q: BuilderQuery): ColRef[] {
-  const grouped = new Set(q.groupBy.map(refKey));
+  const grouped = new Set(groupedRefs(q).map(refKey));
   return uniqueRefs(
     q.select
       .filter((s): s is Extract<SelectItem, { kind: 'column' }> => s.kind === 'column' && s.ref.column !== '*')
@@ -567,110 +463,14 @@ export function suggestGroupBy(q: BuilderQuery): ColRef[] {
 // functions in WHERE) returns an error naming what didn't fit — the editor
 // keeps the statement untouched.
 
-type Tok =
-  | { t: 'id'; v: string; quoted: boolean }
-  | { t: 'str'; v: string }
-  | { t: 'num'; v: string }
-  | { t: 'op'; v: string }
-  | { t: 'eof'; v: '' };
-
-function tokenize(sql: string, dialect: Dialect): Tok[] {
-  const out: Tok[] = [];
-  let i = 0;
-  const n = sql.length;
-  while (i < n) {
-    const ch = sql[i];
-    if (/\s/.test(ch)) {
-      i++;
-      continue;
-    }
-    if (ch === '-' && sql[i + 1] === '-') {
-      while (i < n && sql[i] !== '\n') i++;
-      continue;
-    }
-    if (ch === '/' && sql[i + 1] === '*') {
-      const end = sql.indexOf('*/', i + 2);
-      i = end < 0 ? n : end + 2;
-      continue;
-    }
-    if (ch === "'") {
-      let v = '';
-      i++;
-      while (i < n) {
-        const c = sql[i];
-        if (c === '\\' && dialect !== 'postgres') {
-          const nx = sql[i + 1] ?? '';
-          v += nx === '0' ? '\0' : nx === 'n' ? '\n' : nx === 't' ? '\t' : nx === 'r' ? '\r' : nx;
-          i += 2;
-          continue;
-        }
-        if (c === "'") {
-          if (sql[i + 1] === "'") {
-            v += "'";
-            i += 2;
-            continue;
-          }
-          i++;
-          break;
-        }
-        v += c;
-        i++;
-      }
-      out.push({ t: 'str', v });
-      continue;
-    }
-    if (ch === '`' || ch === '"') {
-      let v = '';
-      i++;
-      while (i < n) {
-        const c = sql[i];
-        if (c === '\\' && dialect === 'clickhouse' && ch === '`') {
-          v += sql[i + 1] ?? '';
-          i += 2;
-          continue;
-        }
-        if (c === ch) {
-          if (sql[i + 1] === ch) {
-            v += ch;
-            i += 2;
-            continue;
-          }
-          i++;
-          break;
-        }
-        v += c;
-        i++;
-      }
-      out.push({ t: 'id', v, quoted: true });
-      continue;
-    }
-    const num = /^(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?/.exec(sql.slice(i));
-    if (num) {
-      out.push({ t: 'num', v: num[0] });
-      i += num[0].length;
-      continue;
-    }
-    const word = /^[A-Za-z_][A-Za-z0-9_$]*/.exec(sql.slice(i));
-    if (word) {
-      out.push({ t: 'id', v: word[0], quoted: false });
-      i += word[0].length;
-      continue;
-    }
-    const op = /^(<>|!=|<=|>=|::|[=<>(),.*;+\-/%])/.exec(sql.slice(i));
-    if (op) {
-      out.push({ t: 'op', v: op[0] });
-      i += op[0].length;
-      continue;
-    }
-    throw new Error(`unexpected character “${ch}”`);
-  }
-  out.push({ t: 'eof', v: '' });
-  return out;
-}
-
 const CLAUSE_WORDS = new Set([
   'from', 'where', 'group', 'having', 'order', 'limit', 'offset', 'join', 'inner', 'left', 'right',
   'full', 'cross', 'on', 'union', 'as', 'and', 'or', 'not', 'settings', 'format', 'with',
+  // Table modifiers and join prefixes, never an alias: taking `FINAL` or `ANY`
+  // as one silently drops what it does (ClickHouse dedup / join strictness).
+  'final', 'sample', 'prewhere', 'array', 'any', 'all', 'asof', 'global', 'semi', 'anti', 'paste',
+  'natural', 'straight_join', 'use', 'force', 'ignore', 'for', 'tablesample', 'lateral', 'using',
+  'window', 'qualify',
 ]);
 const AGG_NAMES: Record<string, AggFn> = {
   count: 'COUNT',
@@ -685,75 +485,27 @@ const AGG_NAMES: Record<string, AggFn> = {
   uniqexact: 'COUNT_DISTINCT',
 };
 
-class Parser {
-  i = 0;
-  toks: Tok[];
-  dialect: Dialect;
-  constructor(toks: Tok[], dialect: Dialect) {
-    this.toks = toks;
-    this.dialect = dialect;
-  }
-  peek(k = 0): Tok {
-    return this.toks[Math.min(this.i + k, this.toks.length - 1)];
-  }
-  next(): Tok {
-    const t = this.peek();
-    this.i++;
-    return t;
-  }
-  isKw(w: string, k = 0): boolean {
-    const t = this.peek(k);
-    return t.t === 'id' && !t.quoted && t.v.toLowerCase() === w;
-  }
-  eatKw(w: string): boolean {
-    if (this.isKw(w)) {
-      this.i++;
-      return true;
-    }
-    return false;
-  }
-  expectKw(w: string): void {
-    if (!this.eatKw(w)) throw new Error(`expected ${w.toUpperCase()}`);
-  }
-  isOp(v: string, k = 0): boolean {
-    const t = this.peek(k);
-    return t.t === 'op' && t.v === v;
-  }
-  eatOp(v: string): boolean {
-    if (this.isOp(v)) {
-      this.i++;
-      return true;
-    }
-    return false;
-  }
-  expectOp(v: string): void {
-    if (!this.eatOp(v)) throw new Error(`expected “${v}”`);
-  }
-  ident(): string {
-    const t = this.next();
-    if (t.t !== 'id') throw new Error('expected a name');
-    return t.v;
-  }
-  /** `a`, `a.b`, `a.b.c` → the name parts. */
-  dotted(): string[] {
-    const parts = [this.ident()];
-    while (this.isOp('.')) {
-      this.i++;
-      if (this.isOp('*')) {
-        this.i++;
-        parts.push('*');
-        break;
-      }
-      parts.push(this.ident());
-    }
-    return parts;
-  }
+/** STRING_AGG(x::text, ', ') — accept the builder's own spelling after the column. */
+function stringAggTail(p: Parser, fn: AggFn): void {
+  if (fn !== 'STRING_AGG') return;
+  if (p.eatOp('::')) p.ident();
+  if (p.eatOp(',')) p.next();
 }
 
 function isAggStart(p: Parser): AggFn | null {
   const t = p.peek();
   if (t.t !== 'id' || t.quoted || !p.isOp('(', 1)) return null;
   return AGG_NAMES[t.v.toLowerCase()] ?? null;
+}
+
+/** The listed table a parsed name means: the exact name, else on MySQL (names
+ *  are case-insensitive on macOS/Windows) the only case-insensitive match.
+ *  Postgres names are already folded by the parser; ClickHouse's are exact. */
+export function findTable<T extends { label: string }>(list: readonly T[], name: string, dialect: Dialect): T | undefined {
+  const exact = list.find((t) => t.label === name);
+  if (exact || dialect !== 'mysql') return exact;
+  const ci = list.filter((t) => t.label.toLowerCase() === name.toLowerCase());
+  return ci.length === 1 ? ci[0] : undefined;
 }
 
 export type ParseResult = { ok: true; query: BuilderQuery } | { ok: false; error: string };
@@ -795,6 +547,9 @@ export function parseSelect(sql: string, dialect: Dialect): ParseResult {
       } else if (depth === 0 && p.isKw('from')) {
         rawItems.push({ start, end: p.i });
         break;
+      } else if (depth === 0 && t.t === 'id' && !t.quoted && /^(into|straight_join|high_priority|sql_\w+)$/i.test(t.v)) {
+        // SELECT … INTO and MySQL's select modifiers are not a select-list expression.
+        throw new Error(`“${t.v.toUpperCase()}” is beyond what the builder can edit`);
       }
       p.i++;
     }
@@ -882,11 +637,7 @@ export function parseSelect(sql: string, dialect: Dialect): ParseResult {
         }
         if (sub.eatOp('*')) ref = null;
         else ref = resolve(sub.dotted());
-        if (fn === 'STRING_AGG') {
-          // STRING_AGG(x::text, ', ') — accept the builder's own spelling.
-          if (sub.eatOp('::')) sub.ident();
-          if (sub.eatOp(',')) sub.next();
-        }
+        stringAggTail(sub, fn);
         if (sub.eatOp(')')) {
           const as = aliasOf();
           if (sub.peek().t === 'eof') {
@@ -919,12 +670,19 @@ export function parseSelect(sql: string, dialect: Dialect): ParseResult {
       const last = slice[slice.length - 1];
       const beforeLast = slice[slice.length - 2];
       if (last?.t === 'id' && beforeLast?.t === 'id' && !beforeLast.quoted && beforeLast.v.toLowerCase() === 'as') {
-        as = last.v;
+        as = fold(last, dialect);
         body = slice.slice(0, -2);
       }
       q.select.push({ kind: 'expr', id, sql: renderTokens(body, dialect), as });
     }
     p.i = saved;
+    /** `GROUP BY 2` / `ORDER BY 2`: the n-th output column, when every one was parsed (not `*`). */
+    const ordinal = (): number => {
+      const n = Number(p.next().v);
+      const star = q.select.length !== rawItems.length || q.select.some((s) => s.kind === 'column' && s.ref.column === '*');
+      if (!Number.isInteger(n) || n < 1 || n > q.select.length || star) throw new Error(`position ${n} is not a column of the output`);
+      return n;
+    };
 
     const valueTok = (): string => {
       const t = p.next();
@@ -941,6 +699,7 @@ export function parseSelect(sql: string, dialect: Dialect): ParseResult {
         let f: AggFn = fn;
         if (p.eatKw('distinct')) f = 'COUNT_DISTINCT';
         const ref = p.eatOp('*') ? { alias: q.from!.alias, column: '*' } : resolve(p.dotted());
+        stringAggTail(p, fn);
         p.expectOp(')');
         target = { ref, fn: f };
       } else {
@@ -951,8 +710,11 @@ export function parseSelect(sql: string, dialect: Dialect): ParseResult {
       if (p.eatKw('is')) {
         const not = p.eatKw('not');
         if (p.eatKw('null')) return { kind: 'cond', id, target, op: not ? 'IS_NOT_NULL' : 'IS_NULL' };
-        if (p.eatKw('true')) return { kind: 'cond', id, target, op: not ? 'IS_FALSE' : 'IS_TRUE' };
-        if (p.eatKw('false')) return { kind: 'cond', id, target, op: not ? 'IS_TRUE' : 'IS_FALSE' };
+        // IS NOT TRUE also matches NULL rows, IS FALSE does not: no operator
+        // holds it, so it is refused rather than rewritten.
+        if (not && (p.isKw('true') || p.isKw('false'))) throw new Error(`“IS NOT ${p.ident().toUpperCase()}” is beyond what the builder can edit`);
+        if (p.eatKw('true')) return { kind: 'cond', id, target, op: 'IS_TRUE' };
+        if (p.eatKw('false')) return { kind: 'cond', id, target, op: 'IS_FALSE' };
         throw new Error('expected NULL, TRUE or FALSE after IS');
       }
       const not = p.eatKw('not');
@@ -978,7 +740,9 @@ export function parseSelect(sql: string, dialect: Dialect): ParseResult {
       const t = p.next();
       if (t.t !== 'op' || !['=', '!=', '<>', '<', '<=', '>', '>='].includes(t.v)) throw new Error('expected a comparison');
       const op = (t.v === '<>' ? '!=' : t.v) as Op;
-      if (p.isKw('true') || p.isKw('false')) {
+      // ClickHouse spells IS TRUE as `= true` (buildSelect). Elsewhere `= TRUE` is not
+      // IS TRUE (MySQL: x = 1 vs x <> 0), so it stays a comparison.
+      if (dialect === 'clickhouse' && (p.isKw('true') || p.isKw('false'))) {
         const b = p.ident().toLowerCase() === 'true';
         if (op === '=' || op === '!=') return { kind: 'cond', id, target, op: (op === '=') === b ? 'IS_TRUE' : 'IS_FALSE' };
       }
@@ -1004,12 +768,15 @@ export function parseSelect(sql: string, dialect: Dialect): ParseResult {
         return g;
       }
       if (p.isKw('not')) throw new Error('NOT (…) groups are not supported');
-      return predicate(allowAgg);
+      const c = predicate(allowAgg);
+      // The model reads an empty value as a half-typed row and leaves it out.
+      if (!condIsComplete(c)) throw new Error('a comparison with an empty value is beyond what the builder can edit');
+      return c;
     };
     if (p.eatKw('where')) q.where = asTopGroup(orExpr(false));
     if (p.isKw('group') && p.isKw('by', 1)) {
       p.i += 2;
-      do q.groupBy.push(resolve(p.dotted()));
+      do q.groupBy.push(p.peek().t === 'num' ? { kind: 'ordinal', n: ordinal() } : resolve(p.dotted()));
       while (p.eatOp(','));
     }
     if (p.eatKw('having')) q.having = asTopGroup(orExpr(true));
@@ -1018,12 +785,17 @@ export function parseSelect(sql: string, dialect: Dialect): ParseResult {
       do {
         let target: OrderTarget;
         const fn = isAggStart(p);
-        if (fn) {
+        const from = p.i;
+        const ordinalTarget = p.peek().t === 'num';
+        if (ordinalTarget) {
+          target = { kind: 'select', id: q.select[ordinal() - 1].id };
+        } else if (fn) {
           const at = p.i;
           p.i += 2;
           let f: AggFn = fn;
           if (p.eatKw('distinct')) f = 'COUNT_DISTINCT';
           const ref = p.eatOp('*') ? null : resolve(p.dotted());
+          stringAggTail(p, fn);
           p.expectOp(')');
           const hit = q.select.find(
             (s) => s.kind === 'aggregate' && s.fn === f && (s.ref ? ref && refKey(s.ref) === refKey(ref) : !ref),
@@ -1037,21 +809,26 @@ export function parseSelect(sql: string, dialect: Dialect): ParseResult {
           const parts = p.dotted();
           const byAlias = parts.length === 1 ? q.select.find((s) => s.as === parts[0]) : undefined;
           target = byAlias ? { kind: 'select', id: byAlias.id } : { kind: 'column', ref: resolve(parts) };
-          // MySQL's NULLS FIRST/LAST emulation (as emitted by buildSelect):
-          //   `x IS NULL DESC, x ASC` → x ASC NULLS FIRST.
-          if (p.isKw('is') && p.isKw('null', 1)) {
-            p.i += 2;
-            const first = p.eatKw('desc');
-            if (!first) p.eatKw('asc');
-            p.expectOp(',');
-            const again = p.dotted();
-            if (again.join('.') !== parts.join('.')) throw new Error('unsupported ORDER BY … IS NULL');
-            let dir2: 'ASC' | 'DESC' = 'ASC';
-            if (p.eatKw('desc')) dir2 = 'DESC';
-            else p.eatKw('asc');
-            q.orderBy.push({ id: nid('o'), target, dir: dir2, nulls: first ? 'first' : 'last' });
-            continue;
+        }
+        // MySQL's NULLS FIRST/LAST emulation (as emitted by buildSelect), for a
+        // column or an aggregate: `x IS NULL DESC, x ASC` → x ASC NULLS FIRST.
+        // (`2 IS NULL` is an expression, not the ordinal.)
+        if (!ordinalTarget && p.isKw('is') && p.isKw('null', 1)) {
+          const span = p.toks.slice(from, p.i);
+          p.i += 2;
+          const first = p.eatKw('desc');
+          if (!first) p.eatKw('asc');
+          p.expectOp(',');
+          const again = p.toks.slice(p.i, p.i + span.length);
+          if (again.length !== span.length || again.some((t, k) => t.t !== span[k].t || t.v !== span[k].v)) {
+            throw new Error('unsupported ORDER BY … IS NULL');
           }
+          p.i += span.length;
+          let dir2: 'ASC' | 'DESC' = 'ASC';
+          if (p.eatKw('desc')) dir2 = 'DESC';
+          else p.eatKw('asc');
+          q.orderBy.push({ id: nid('o'), target, dir: dir2, nulls: first ? 'first' : 'last' });
+          continue;
         }
         let dir: 'ASC' | 'DESC' = 'ASC';
         if (p.eatKw('desc')) dir = 'DESC';
@@ -1076,7 +853,8 @@ export function parseSelect(sql: string, dialect: Dialect): ParseResult {
         q.offset = Number(a.v);
         q.limit = Number(b.v);
       } else {
-        q.limit = Number(a.v);
+        // MySQL's "no limit" (buildSelect's OFFSET-only idiom) is no limit.
+        q.limit = a.v === '18446744073709551615' ? null : Number(a.v);
         if (p.eatKw('offset')) {
           const o = p.next();
           if (o.t !== 'num') throw new Error('expected an OFFSET number');
@@ -1099,6 +877,65 @@ export function parseSelect(sql: string, dialect: Dialect): ParseResult {
   return { ok: true, query: q };
 }
 
+// ── Opening a statement without rewriting it (visual-builder.md 2.6) ─────────
+
+export type OpenMode =
+  | { mode: 'editable'; query: BuilderQuery }
+  | { mode: 'read-only'; query: BuilderQuery; sql: string }
+  | { mode: 'text-only'; error: string };
+
+/** Keywords and the aggregate names the generator spells in upper case. */
+const KEYWORDS = new Set([
+  'select', 'distinct', 'from', 'where', 'group', 'by', 'having', 'order', 'limit', 'offset', 'join',
+  'inner', 'left', 'right', 'full', 'outer', 'cross', 'on', 'and', 'or', 'not', 'is', 'null', 'true',
+  'false', 'in', 'between', 'like', 'asc', 'desc', 'nulls', 'first', 'last', 'count', 'sum', 'avg',
+  'min', 'max', 'group_concat', 'string_agg',
+]);
+
+/** Token stream compared by openMode: ignores whitespace, keyword case, AS,
+ *  quotes the dialect does not need and a trailing semicolon — nothing else. */
+function normalTokens(toks: Tok[], dialect: Dialect): string[] {
+  const out: string[] = [];
+  for (const t of toks) {
+    if (t.t === 'eof') break;
+    if (t.t === 'id' && !t.quoted && t.v.toLowerCase() === 'as') continue;
+    if (t.t === 'id') {
+      const kw = !t.quoted && KEYWORDS.has(t.v.toLowerCase());
+      out.push(kw ? `k:${t.v.toLowerCase()}` : `i:${fold(t, dialect)}`);
+    } else out.push(`${t.t}:${t.v}`);
+  }
+  if (out[out.length - 1] === 'op:;') out.pop();
+  return out;
+}
+
+/**
+ * How the builder may open a statement: `editable` when generating it back
+ * gives the same tokens (the text is left alone until the person edits);
+ * `read-only` when it would rewrite something (`sql` is what it would
+ * write); `text-only` when it does not parse or has comments, which a
+ * regenerated statement cannot keep. `tableTypes` (table → column → type)
+ * types the values as the canvas does.
+ */
+export function openMode(sql: string, dialect: Dialect, tableTypes: Record<string, Record<string, string>> = {}): OpenMode {
+  let toks: Tok[];
+  try {
+    toks = tokenize(sql, dialect, true);
+  } catch (e) {
+    return { mode: 'text-only', error: loadErrorText(e) };
+  }
+  if (toks.some((t) => t.t === 'op' && t.v === '--')) return { mode: 'text-only', error: 'comments can’t be kept by the builder' };
+  const r = parseSelect(sql, dialect);
+  if (!r.ok) return { mode: 'text-only', error: r.error };
+  const q = r.query;
+  q.types = {};
+  for (const s of [q.from!, ...q.joins.map((j) => j.table)]) {
+    for (const [col, type] of Object.entries(tableTypes[s.table] ?? {})) q.types[`${s.alias}.${col}`] = type;
+  }
+  const g = buildSelect(q);
+  const same = normalTokens(tokenize(g, dialect), dialect).join('\u0000') === normalTokens(toks, dialect).join('\u0000');
+  return same ? { mode: 'editable', query: q } : { mode: 'read-only', query: q, sql: g };
+}
+
 /** Map a LIKE pattern back onto contains / starts / ends when it is one. */
 function likeToOp(pat: string, not: boolean): Pick<Condition, 'op' | 'value'> {
   const unesc = (s: string): string | null => {
@@ -1113,17 +950,20 @@ function likeToOp(pat: string, not: boolean): Pick<Condition, 'op' | 'value'> {
     }
     return out;
   };
-  if (pat.length >= 2 && pat.startsWith('%') && pat.endsWith('%') && !pat.endsWith('\\%')) {
+  // A trailing % is a wildcard unless an odd run of backslashes escapes it.
+  const wildEnd = pat.endsWith('%') && (pat.slice(0, -1).match(/\\*$/)?.[0].length ?? 0) % 2 === 0;
+  // An empty inner text is no contains / starts / ends value (the model drops it).
+  if (pat.length >= 2 && pat.startsWith('%') && wildEnd) {
     const inner = unesc(pat.slice(1, -1));
-    if (inner !== null) return { op: not ? 'NOT_CONTAINS' : 'CONTAINS', value: inner };
+    if (inner) return { op: not ? 'NOT_CONTAINS' : 'CONTAINS', value: inner };
   }
-  if (!not && pat.endsWith('%') && !pat.endsWith('\\%')) {
+  if (!not && wildEnd) {
     const inner = unesc(pat.slice(0, -1));
-    if (inner !== null) return { op: 'STARTS_WITH', value: inner };
+    if (inner) return { op: 'STARTS_WITH', value: inner };
   }
   if (!not && pat.startsWith('%')) {
     const inner = unesc(pat.slice(1));
-    if (inner !== null) return { op: 'ENDS_WITH', value: inner };
+    if (inner) return { op: 'ENDS_WITH', value: inner };
   }
   return { op: not ? 'NOT_LIKE' : 'LIKE', value: pat };
 }

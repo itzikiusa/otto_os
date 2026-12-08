@@ -1,5 +1,5 @@
 // Bridges the builder's JOIN canvas (cards + drawn edges) and its clause
-// model (sql-builder.ts). Pure; type-only imports, so node:test can load it.
+// model (model.ts). Pure; type-only imports, so node:test can load it.
 
 import type {
   BuilderQuery,
@@ -7,11 +7,12 @@ import type {
   CondGroup,
   Condition,
   Dialect,
+  GroupItem,
   JoinSpec,
   JoinType,
   OrderItem,
   SelectItem,
-} from './sql-builder';
+} from './model';
 
 /** A table card on the canvas. `db` is the schema/database qualifier ('' =
  *  the connection's implicit one); `columns` come from its object detail. */
@@ -42,7 +43,7 @@ export interface Clauses {
   distinct: boolean;
   select: SelectItem[];
   where: CondGroup;
-  groupBy: ColRef[];
+  groupBy: GroupItem[];
   having: CondGroup;
   orderBy: OrderItem[];
   limit: number | null;
@@ -123,7 +124,7 @@ export function toQuery(dialect: Dialect, tables: CardTable[], edges: CanvasEdge
     joins,
     select: c.select.filter((s) => s.kind === 'expr' || ok(s.ref)),
     where: keepGroup(c.where),
-    groupBy: c.groupBy.filter(ok),
+    groupBy: c.groupBy.filter((g) => 'kind' in g || ok(g)),
     having: keepGroup(c.having),
     orderBy: c.orderBy.filter((o) => o.target.kind === 'select' || ok(o.target.ref)),
     limit: c.limit,
@@ -160,7 +161,7 @@ export function mapRefs(c: Clauses, f: (r: ColRef) => ColRef | null): Clauses {
     ...c,
     select,
     where: mapGroup(c.where, f),
-    groupBy: c.groupBy.map(f).filter((r): r is ColRef => !!r),
+    groupBy: c.groupBy.map((g) => ('kind' in g ? g : f(g))).filter((g): g is GroupItem => !!g),
     having: mapGroup(c.having, f),
     orderBy: c.orderBy.flatMap((o): OrderItem[] => {
       if (o.target.kind === 'select') return selIds.has(o.target.id) ? [o] : [];
@@ -168,6 +169,12 @@ export function mapRefs(c: Clauses, f: (r: ColRef) => ColRef | null): Clauses {
       return ref ? [{ ...o, target: { kind: 'column', ref } }] : [];
     }),
   };
+}
+
+/** `alias.column` (a column picker's option key) back to a ref. */
+export function parseKey(k: string): ColRef {
+  const i = k.indexOf('.');
+  return { alias: k.slice(0, i), column: k.slice(i + 1) };
 }
 
 /** A card was renamed: every ref to its alias follows. */
