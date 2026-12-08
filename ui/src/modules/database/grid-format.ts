@@ -24,6 +24,17 @@ const BOOL_RE = /^(?:nullable\()?\s*(?:bool(?:ean)?|bit\(1\)|tinyint\(1\))/i;
 const TIME_RE = /^(?:nullable\()?\s*(?:date(?:time\d*)?|timestamp(?:tz)?|time(?:tz)?|interval|year)\b/i;
 const JSON_RE = /^(?:nullable\()?\s*(?:jsonb?|object|array|map|tuple)\b/i;
 
+/** The image type a binary cell's leading bytes announce (PNG, JPEG, GIF,
+ *  WebP), else null — the cell viewer previews those. */
+export function imageMime(b: Uint8Array): string | null {
+  const at = (sig: number[], off = 0): boolean => sig.every((x, i) => b[off + i] === x);
+  if (at([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return 'image/png';
+  if (at([0xff, 0xd8, 0xff])) return 'image/jpeg';
+  if (at([0x47, 0x49, 0x46, 0x38]) && (b[4] === 0x37 || b[4] === 0x39) && b[5] === 0x61) return 'image/gif';
+  if (at([0x52, 0x49, 0x46, 0x46]) && at([0x57, 0x45, 0x42, 0x50], 8)) return 'image/webp';
+  return null;
+}
+
 /**
  * Classify a column from its engine type hint, falling back to a sample of
  * its values (Mongo / Redis / computed columns carry no type). A boolean

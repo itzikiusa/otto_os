@@ -6,6 +6,7 @@ import ts from 'typescript';
 import * as dialect from '../src/lib/database/sql-dialect.ts';
 import { binaryCellBytes, binaryFilterOff, bytesToHex, bytesToHexCompact } from '../src/lib/database/binary-cells.ts';
 import { plural } from '../src/lib/plural.ts';
+import { imageMime } from '../src/modules/database/grid-format.ts';
 
 // MySQL BINARY / VARBINARY / BLOB and Postgres BYTEA cells arrive as base64
 // TEXT. Every statement the grid builds from them must write / compare the
@@ -105,4 +106,17 @@ test('WHERE-building cell actions are disabled for binary cells, with the reason
   assert.deepEqual({ ...binaryFilterOff({ binary: true }, null) }, {}, 'NULL still filters as IS NULL');
   assert.deepEqual({ ...binaryFilterOff({ name: 'x' } as never, 'abc') }, {});
   assert.deepEqual({ ...binaryFilterOff(undefined, 'abc') }, {});
+});
+
+// C-202: the cell viewer previews an image blob by its leading bytes.
+test('image signatures are recognised, other bytes are not', () => {
+  const b = (...xs: number[]) => Uint8Array.from(xs);
+  assert.equal(imageMime(b(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0)), 'image/png');
+  assert.equal(imageMime(b(0xff, 0xd8, 0xff, 0xe0)), 'image/jpeg');
+  assert.equal(imageMime(Buffer.from('GIF89a..')), 'image/gif');
+  assert.equal(imageMime(Buffer.from('GIF87a..')), 'image/gif');
+  assert.equal(imageMime(Buffer.from('RIFF\0\0\0\0WEBPVP8 ')), 'image/webp');
+  assert.equal(imageMime(Buffer.from('RIFF\0\0\0\0WAVEfmt ')), null, 'a WAV is RIFF but not an image');
+  assert.equal(imageMime(b(0x89, 0x50, 0x4e)), null, 'a truncated PNG header');
+  assert.equal(imageMime(b(0, 1, 2, 255)), null);
 });

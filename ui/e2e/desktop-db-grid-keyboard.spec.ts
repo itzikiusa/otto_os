@@ -200,3 +200,17 @@ test('the grid keeps double spaces and marks line breaks', async ({ page }, info
   await expect(multi.locator('.nl-glyph')).toHaveText('↵');
   await expect(multi).toContainText('top↵bottom');
 });
+
+// C-202: a binary cell saves its original bytes and previews an image.
+test('a binary image cell previews and saves its original bytes', async ({ page }, info) => {
+  test.skip(info.project.name !== 'desktop-browser', 'desktop-browser only');
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(1016, 7)]);
+  await openRows(page, 1, 'SELECT 1', [{ name: 'id', type_hint: 'BIGINT' }, { name: 'logo', type_hint: 'BLOB', binary: true } as never], () => [1, png.toString('base64')]);
+  await page.locator('.grid tbody td[data-c="1"]').hover();
+  await page.locator('.grid tbody td[data-c="1"] .cell-expand').click();
+  await expect(page.locator('.cv-img')).toBeVisible();
+  const [download] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: 'Save as file' }).click()]);
+  expect(download.suggestedFilename()).toBe('logo.png');
+  const { size } = await (await import('node:fs/promises')).stat((await download.path())!);
+  expect(size).toBe(1024);
+});
