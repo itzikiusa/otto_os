@@ -231,22 +231,13 @@ impl Gitlab {
     /// GitLab exposes `GET /projects/:id/merge_requests/:iid/pipelines`.
     /// A failed read is `CiStatus::unknown()`.
     pub async fn fetch_ci_status(&self, r: &RemoteRef, number: u64) -> CiStatus {
-        let path = Self::mr_path(r, &format!("/{number}/pipelines?per_page=5"));
-        let v = match self
-            .http
-            .get_cached_json(self.req(reqwest::Method::GET, &path))
-            .await
-        {
-            Ok(v) => v,
+        let latest = match self.head_pipeline(r, number, true).await {
+            Ok(Some(p)) => p,
+            Ok(None) => return CiStatus::none(),
             Err(_) => return CiStatus::unknown(),
         };
-        let pipelines = varr(&v, &[]);
-        // Take the most-recent pipeline (list is newest-first).
-        let Some(latest) = pipelines.first() else {
-            return CiStatus::none();
-        };
-        let gl_status = vstr(latest, &["status"]);
-        let url = vstr_opt(latest, &["web_url"]);
+        let gl_status = vstr(&latest, &["status"]);
+        let url = vstr_opt(&latest, &["web_url"]);
         // GitLab pipeline statuses: created, waiting_for_resource, preparing,
         // pending, running, success, failed, canceled, skipped, manual, scheduled.
         let (state, passed, failed) = match gl_status.as_str() {
@@ -1266,31 +1257,33 @@ impl super::GitProvider for Gitlab {
         self.fetch_ci_status(r, number).await
     }
 
-    /// Jobs of the MR's latest pipeline — GitLab's per-check unit. Two hops:
-    /// `/merge_requests/:iid/pipelines` (newest-first) → `/pipelines/:id/jobs`.
-    /// An MR with no pipeline yields no rows rather than an error.
+    /// Jobs of the MR head's pipeline — GitLab's per-check unit — every page,
+    /// plus its bridges (downstream / child pipelines). An MR with no pipeline
+    /// for its head yields no rows rather than an error.
     async fn list_checks(&self, r: &RemoteRef, number: u64) -> Result<Vec<PrCheck>> {
-        let path = Self::mr_path(r, &format!("/{number}/pipelines?per_page=5"));
-        let v = self
-            .http
-            .json(self.req(reqwest::Method::GET, &path))
-            .await?;
-        let Some(pipeline_id) = varr(&v, &[])
-            .first()
-            .map(|p| vu64(p, &["id"]))
+        let Some(pipeline_id) = self
+            .head_pipeline(r, number, false)
+            .await?
+            .map(|p| vu64(&p, &["id"]))
             .filter(|id| *id > 0)
         else {
             return Ok(Vec::new());
         };
-        let jobs_path = format!(
-            "/projects/{}/pipelines/{pipeline_id}/jobs?per_page=100",
-            Self::project_id(r)
-        );
-        let jobs = self
-            .http
-            .json(self.req(reqwest::Method::GET, &jobs_path))
-            .await?;
-        Ok(checks_from_jobs(&jobs))
+        let rows = |kind: &str| {
+            let path = format!(
+                "/projects/{}/pipelines/{pipeline_id}/{kind}",
+                Self::project_id(r)
+            );
+            self.http.paginate_json(
+                self.req(reqwest::Method::GET, &path)
+                    .query(&[("per_page", "100")]),
+                self.http.client(),
+                self.auth_header(),
+            )
+        };
+        // A failing job on page 2 used to read green.
+        let (jobs, bridges) = tokio::try_join!(rows("jobs"), rows("bridges"))?;
+        Ok(checks_from_jobs(&Value::Array([jobs, bridges].concat())))
     }
 
     /// GitLab exposes the current PAT via `GET /personal_access_tokens/self`,
@@ -1302,6 +1295,33 @@ impl super::GitProvider for Gitlab {
             .json(self.req(reqwest::Method::GET, "/personal_access_tokens/self"))
             .await?;
         Ok(vstr_opt(&v, &["expires_at"]).and_then(|s| parse_gitlab_expiry(&s)))
+    }
+}
+
+impl Gitlab {
+    /// The newest pipeline of the MR's HEAD commit (its `sha`). The newest
+    /// pipeline overall may be the previous head's (`[skip ci]`, a `rules:`
+    /// miss, the seconds before GitLab creates one): green for unbuilt code.
+    async fn head_pipeline(&self, r: &RemoteRef, number: u64, cached: bool) -> Result<Option<Value>> {
+        let get = |tail: String| {
+            let rb = self.req(reqwest::Method::GET, &Self::mr_path(r, &tail));
+            async move {
+                if cached {
+                    self.http.get_cached_json(rb).await
+                } else {
+                    self.http.json(rb).await
+                }
+            }
+        };
+        let (mr, list) = tokio::try_join!(
+            get(format!("/{number}")),
+            get(format!("/{number}/pipelines?per_page=20"))
+        )?;
+        let head = vstr(&mr, &["sha"]);
+        Ok(varr(&list, &[])
+            .iter()
+            .find(|p| !head.is_empty() && vstr(p, &["sha"]) == head)
+            .cloned())
     }
 }
 
@@ -1373,17 +1393,21 @@ fn parse_pipeline_fixture(json_str: &str) -> crate::types::CiStatus {
 use super::PrCheck;
 
 /// Pipeline `jobs[]` → one [`PrCheck`] per job. GitLab job statuses:
-/// `success` → success, `failed`/`canceled` → failure, `skipped` → skipped,
-/// everything still queued or running (`created`, `pending`, `running`,
-/// `manual`, `waiting_for_resource`, `preparing`, `scheduled`) → pending.
+/// `success` → success, `failed` with `allow_failure` → neutral, `failed`/
+/// `canceled` → failure, `skipped`/`manual` → skipped, everything still
+/// queued or running (`created`, `pending`, `running`,
+/// `waiting_for_resource`, `preparing`, `scheduled`) → pending.
 pub(crate) fn checks_from_jobs(v: &Value) -> Vec<PrCheck> {
     varr(v, &[])
         .iter()
         .map(|job| {
             let state = match vstr(job, &["status"]).as_str() {
                 "success" => "success",
+                // `allow_failure: true`: GitLab says "passed with warnings".
+                "failed" if job.get("allow_failure") == Some(&Value::Bool(true)) => "neutral",
                 "failed" | "canceled" => "failure",
-                "skipped" => "skipped",
+                // An optional manual job never runs on its own.
+                "skipped" | "manual" => "skipped",
                 _ => "pending",
             };
             PrCheck {
@@ -1571,6 +1595,7 @@ mod tests {
                 {"name":"build","status":"success","web_url":"https://gl.example.com/j/1",
                  "started_at":"2026-01-01T00:00:00Z","finished_at":"2026-01-01T00:02:00Z"},
                 {"name":"lint","status":"failed","web_url":null},
+                {"name":"lint-opt","status":"failed","allow_failure":true,"web_url":null},
                 {"name":"deploy","status":"manual","web_url":null},
                 {"name":"docs","status":"skipped","web_url":null},
                 {"name":"e2e","status":"running","web_url":null}
@@ -1587,7 +1612,8 @@ mod tests {
             vec![
                 ("build", "success"),
                 ("lint", "failure"),
-                ("deploy", "pending"),
+                ("lint-opt", "neutral"),
+                ("deploy", "skipped"),
                 ("docs", "skipped"),
                 ("e2e", "pending"),
             ]

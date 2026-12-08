@@ -1,7 +1,7 @@
 //! Wiremock coverage for the forge-client batch GF1 (G-3xx items).
 
 use serde_json::json;
-use wiremock::matchers::{body_json, method, path, query_param};
+use wiremock::matchers::{body_json, method, path, path_regex, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::{GitProvider, RemoteRef};
@@ -89,4 +89,73 @@ async fn github_keeps_a_source_branch_another_open_pr_is_based_on() {
     gh.merge(&rr("gf1-stack"), 7, otto_core::api::MergeStrategy::Merge, true)
         .await
         .unwrap();
+}
+
+/// G-366: the newest pipeline is the previous head's (the new head started
+/// none yet): never green for code nobody built, and no jobs are read.
+#[tokio::test]
+async fn gitlab_ci_ignores_a_pipeline_of_an_older_head() {
+    let server = MockServer::start().await;
+    ok_json(&server, "GET", "/api/v4/projects/gf1-head%2Fapp/merge_requests/5", json!({ "iid": 5, "sha": "bbb2222" })).await;
+    ok_json(
+        &server,
+        "GET",
+        "/api/v4/projects/gf1-head%2Fapp/merge_requests/5/pipelines",
+        json!([{ "id": 9, "sha": "aaa1111", "status": "success" }]),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"/pipelines/9/(jobs|bridges)$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let gl = super::gitlab::Gitlab::new("tok".into(), Some(server.uri()));
+    let ci = gl.fetch_ci_status(&rr("gf1-head"), 5).await;
+    assert_ne!(ci.state, "success");
+    assert!(gl.list_checks(&rr("gf1-head"), 5).await.unwrap().is_empty());
+}
+
+/// G-365: a failing job on page 2 of the jobs list, and a failing
+/// downstream pipeline (bridge), both show as failures.
+#[tokio::test]
+async fn gitlab_checks_read_every_job_page_and_bridges() {
+    let server = MockServer::start().await;
+    ok_json(&server, "GET", "/api/v4/projects/gf1-jobs%2Fapp/merge_requests/5", json!({ "iid": 5, "sha": "ccc3333" })).await;
+    ok_json(
+        &server,
+        "GET",
+        "/api/v4/projects/gf1-jobs%2Fapp/merge_requests/5/pipelines",
+        json!([{ "id": 9, "sha": "ccc3333", "status": "failed" }]),
+    )
+    .await;
+    let jobs = "/api/v4/projects/gf1-jobs%2Fapp/pipelines/9/jobs";
+    Mock::given(method("GET"))
+        .and(path(jobs))
+        .and(query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{ "name": "e2e", "status": "failed" }])))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(jobs))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("link", format!(r#"<{}{jobs}?per_page=100&page=2>; rel="next""#, server.uri()).as_str())
+                .set_body_json(json!([{ "name": "build", "status": "success" }])),
+        )
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    ok_json(
+        &server,
+        "GET",
+        "/api/v4/projects/gf1-jobs%2Fapp/pipelines/9/bridges",
+        json!([{ "name": "deploy-child", "status": "failed" }]),
+    )
+    .await;
+    let gl = super::gitlab::Gitlab::new("tok".into(), Some(server.uri()));
+    let rows = gl.list_checks(&rr("gf1-jobs"), 5).await.unwrap();
+    let got: Vec<(&str, &str)> = rows.iter().map(|c| (c.name.as_str(), c.state.as_str())).collect();
+    assert_eq!(got, [("build", "success"), ("e2e", "failure"), ("deploy-child", "failure")]);
 }
