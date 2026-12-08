@@ -3071,6 +3071,24 @@ async fn next_write_waits_for_a_dropped_requests_git() {
     assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "feat: slow hook");
 }
 
+/// G-028: a write Otto had to SIGKILL leaves no `index.lock` behind — the
+/// next stage just works.
+#[tokio::test]
+async fn a_killed_write_leaves_no_index_lock() {
+    let (tmp, dir) = fixture_n_commits(1);
+    write(&dir, "x.txt", "x\n");
+    let sh = shim(
+        tmp.path(),
+        "stubborn-add",
+        "if [ \"$1\" = add ] && [ ! -f done ]; then touch done; trap '' TERM; touch .git/index.lock; sleep 30; fi\nexec git \"$@\"",
+    );
+    let git = LocalGit::new(&dir).with_git_bin(&sh).with_budget(SHIM_BUDGET);
+    let err = git.run(&["add", "x.txt"]).await.unwrap_err();
+    assert!(matches!(&err, Error::Upstream(m) if m.contains("timed out")), "{err:?}");
+    git.stage(&["x.txt".to_string()]).await.unwrap();
+    assert!(!dir.join(".git/index.lock").exists());
+}
+
 /// G-027: a detached write whose caller is gone still has a deadline — the
 /// budget and the group kill belong to the task, not to the dropped waiter.
 #[tokio::test]

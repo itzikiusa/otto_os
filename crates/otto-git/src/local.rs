@@ -1525,6 +1525,8 @@ impl LocalGit {
                 // `collect` is not dropped first — that SIGKILLs git before
                 // the SIGTERM that lets it remove `index.lock`.
                 let pid_task = pid_seen.clone();
+                let me = self.clone();
+                let started = std::time::SystemTime::now();
                 let jh = tokio::spawn(async move {
                     tokio::pin!(collect);
                     tokio::select! {
@@ -1533,6 +1535,7 @@ impl LocalGit {
                             let pid = pid_task.load(std::sync::atomic::Ordering::SeqCst);
                             if pid > 0 {
                                 kill_group(pid).await;
+                                me.remove_own_index_lock(started).await;
                             }
                             None
                         }
@@ -1562,6 +1565,23 @@ impl LocalGit {
                      process is running"
                 )))
             }
+        }
+    }
+
+    /// G-028: git removes `index.lock` on SIGTERM, but not after the SIGKILL a
+    /// stubborn hook earns. A lock created since our killed spawn started was
+    /// ours (no other git takes it while ours holds it): remove it, instead of
+    /// asking the person to find a terminal.
+    async fn remove_own_index_lock(&self, started: std::time::SystemTime) {
+        let Some(lock) = self.git_dir().await.map(|d| d.join("index.lock")) else {
+            return;
+        };
+        let ours = tokio::fs::metadata(&lock)
+            .await
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t >= started);
+        if ours && tokio::fs::remove_file(&lock).await.is_ok() {
+            tracing::warn!(repo = %self.repo_path.display(), "removed the index.lock a killed git left");
         }
     }
 
