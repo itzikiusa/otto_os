@@ -23,16 +23,11 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 fn strip_userinfo_token(tok: &str) -> String {
     if let Some(scheme_end) = tok.find("://") {
         let after = scheme_end + 3;
+        // The last `@`, not the first `/`: an unencoded `/` in a password
+        // (`u:p/w@h/db`) would otherwise end the authority early.
         let rest = &tok[after..];
-        let auth_end = rest.find('/').unwrap_or(rest.len());
-        let authority = &rest[..auth_end];
-        if let Some(at) = authority.rfind('@') {
-            return format!(
-                "{}{}{}",
-                &tok[..after],
-                &authority[at + 1..],
-                &rest[auth_end..]
-            );
+        if let Some(at) = rest.rfind('@') {
+            return format!("{}{}", &tok[..after], &rest[at + 1..]);
         }
     }
     tok.to_string()
@@ -43,24 +38,28 @@ fn strip_userinfo_token(tok: &str) -> String {
 /// scrubs `scheme://user:pass@host` userinfo and `--password <x>` / `-p <x>` /
 /// `--password=<x>` argv. Everything else (the actual error text) is preserved.
 pub(crate) fn redact_secrets(s: &str) -> String {
-    let mut out: Vec<String> = Vec::new();
+    let mut out = String::with_capacity(s.len());
     let mut redact_next = false;
-    for tok in s.split_whitespace() {
-        if redact_next {
-            out.push("<redacted>".into());
+    // Token by token, keeping the original separators (a client's hint lines).
+    for piece in s.split_inclusive(char::is_whitespace) {
+        let tok = piece.trim_end_matches(char::is_whitespace);
+        let sep = &piece[tok.len()..];
+        if tok.is_empty() {
+            // a run of separators: keep it, and keep waiting for the value
+        } else if redact_next {
+            out.push_str("<redacted>");
             redact_next = false;
-            continue;
-        }
-        if tok == "--password" || tok == "-p" {
-            out.push(tok.into());
+        } else if tok == "--password" || tok == "-p" {
+            out.push_str(tok);
             redact_next = true;
         } else if tok.starts_with("--password=") {
-            out.push("--password=<redacted>".into());
+            out.push_str("--password=<redacted>");
         } else {
-            out.push(strip_userinfo_token(tok));
+            out.push_str(&strip_userinfo_token(tok));
         }
+        out.push_str(sep);
     }
-    out.join(" ")
+    out
 }
 
 /// Resolve the SSH private-key path a connection authenticates with, if any.
@@ -1260,6 +1259,21 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some("replacement")
+        );
+    }
+
+    /// C-545: an unencoded `/` in a URL password is still scrubbed, and a
+    /// multi-line client error keeps its lines.
+    #[test]
+    fn redact_secrets_handles_slash_passwords_and_keeps_line_breaks() {
+        let out = redact_secrets("ERROR mysql://u:p/w@h:3306/db refused");
+        assert!(!out.contains("p/w"), "{out}");
+        assert_eq!(out, "ERROR mysql://h:3306/db refused");
+        assert_eq!(
+            redact_secrets("psql: error: failed
+HINT:  -p  s3cret --password=x"),
+            "psql: error: failed
+HINT:  -p  <redacted> --password=<redacted>"
         );
     }
 
