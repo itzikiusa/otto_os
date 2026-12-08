@@ -7895,7 +7895,8 @@ automation (kept by id, never found by name) in the collection
 `Flow · <run title> · <last 6 characters of the run id>` and runs it as a normal automation
 run (`ApiAutomationRun`, history marked with `flow_run_id`), with loopback
 allowed for that run only (the daemon's own port and metadata addresses stay
-blocked). The evidence's `api` is `ApiCheckRun` `{automation_id, run_id,
+blocked), no redirect followed, and a cookie jar of its own, apart from the
+person's. The evidence's `api` is `ApiCheckRun` `{automation_id, run_id,
 passed, steps: [{name, method, url, status, duration_ms, ok, assertions,
 response_excerpt (≤ 2 KiB), error}], session_id, at}`. `ApiRunStepResult`
 gains an optional `response_excerpt`, set only for flow check runs. `triage` is null or `{why, to_fix, effort: "small" | "medium" |

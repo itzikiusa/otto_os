@@ -244,8 +244,14 @@ pub async fn run_step(
     // and metadata addresses stay refused by the allow-local guard.
     let allow_local = (flow_check && is_loopback_url(&substitute(&exec.url, vars)))
         || workspace_allows_local(ctx, wid).await;
+    // A flow check's cookies stay out of the person's own jar.
+    let jar = if flow_check {
+        jar_scope(wid, &format!("{actor}\u{1f}flow"))
+    } else {
+        jar_scope(wid, actor)
+    };
     match build_and_send_captured(
-        &jar_scope(wid, actor),
+        &jar,
         &exec,
         vars,
         proxy.as_ref().map(LeasedSocksProxy::url),

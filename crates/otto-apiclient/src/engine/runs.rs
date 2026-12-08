@@ -377,7 +377,8 @@ pub async fn run_planned(
             body,
             auth: json!({"type": "none"}),
             ssh_connection_id: None,
-            extras: None,
+            // Loopback is allowed for this run only: never a hop beyond it.
+            extras: Some(json!({"settings": {"follow_redirects": false}})),
             position: i as i64,
         };
         let request = match saved.iter().find(|r| r.name == name) {
@@ -633,6 +634,35 @@ mod tests {
         .expect("the run reaches a final state");
         assert_eq!(stored.status, "passed", "{:?}", stored.report.steps);
         assert!(subscribe(&id).is_none(), "its live entry is gone");
+    }
+
+    #[tokio::test]
+    async fn a_flow_check_follows_no_redirect_and_keeps_out_of_the_persons_cookies() {
+        let ctx = ctx().await;
+        let beyond = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = format!("http://{}/", beyond.local_addr().unwrap());
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((_socket, _)) = beyond.accept().await {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let reply = format!("HTTP/1.1 302 Found\r\nlocation: {target}\r\nset-cookie: sid=agent\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+        let run = run(&ctx, &base, &[planned("health", "{{base_url}}/health")]).await;
+        assert_eq!(run.report.steps[0].status, Some(302), "{:?}", run.report.steps);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "no second hop");
+        let person = crate::engine::client::cookie_jar(&crate::engine::client::jar_scope(&"w".into(), &"u".into()));
+        assert_eq!(person.lock().unwrap().iter_any().count(), 0, "the person's jar is untouched");
     }
 
     #[tokio::test]
