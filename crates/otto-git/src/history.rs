@@ -48,7 +48,7 @@ pub(crate) async fn log_page_cached(
 ) -> Result<Bytes> {
     let gen = crate::status_cache::ref_generation(repo_id);
     let key = format!(
-        "{repo_id}\0{gen}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
+        "{repo_id}\0{gen}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
         opts.limit,
         opts.skip,
         u8::from(opts.all),
@@ -57,6 +57,7 @@ pub(crate) async fn log_page_cached(
         opts.grep.as_deref().unwrap_or(""),
         opts.author.as_deref().unwrap_or(""),
         opts.until.as_deref().unwrap_or(""),
+        opts.pickaxe.as_deref().unwrap_or(""),
     );
     if let Some(hit) = log_pages_cache()
         .lock()
@@ -113,6 +114,8 @@ pub struct LogOpts {
     /// `max(limit, position of the target + 1)` records; a target that is not
     /// in the walk reads to the end (bounded by the stdout ceiling).
     pub until: Option<String>,
+    /// `-S<text>`: only commits that add or remove that literal text (G-336).
+    pub pickaxe: Option<String>,
 }
 
 /// Blame of a file bigger than this is refused rather than buffered: the
@@ -221,6 +224,7 @@ impl LocalGit {
             && o.path.is_none()
             && o.grep.is_none()
             && o.author.is_none()
+            && o.pickaxe.is_none()
         {
             if let Some(res) = crate::plumbing::log_fast(
                 self.path().to_path_buf(),
@@ -238,6 +242,7 @@ impl LocalGit {
         let skip_s = o.skip.to_string();
         let grep_arg = o.grep.as_deref().map(|g| format!("--grep={g}"));
         let author_arg = o.author.as_deref().map(|a| format!("--author={a}"));
+        let pickaxe_arg = o.pickaxe.as_deref().map(|p| format!("-S{p}"));
 
         // `--no-show-signature`: `log.showSignature=true` would put gpg output
         // ahead of each record and corrupt the parsed SHAs (see `LocalGit::log`).
@@ -261,6 +266,9 @@ impl LocalGit {
         }
         if let Some(a) = &author_arg {
             args.push(a);
+        }
+        if let Some(p) = &pickaxe_arg {
+            args.push(p);
         }
         if grep_arg.is_some() || author_arg.is_some() {
             args.push("--regexp-ignore-case");
@@ -583,6 +591,51 @@ mod tests {
             ..opts.clone()
         };
         assert_eq!(git.log_with(&no_follow).await.unwrap().len(), 1);
+    }
+
+    /// `pickaxe` (G-336): exactly the commits that add or remove the text.
+    #[tokio::test]
+    async fn log_pickaxe_finds_the_commits_that_add_and_remove_text() {
+        let (_tmp, dir) = repo();
+        write(
+            &dir, "a.txt", "keep
+",
+        );
+        sh_git(&dir, &["add", "."]);
+        sh_git(&dir, &["commit", "-m", "base"]);
+        write(
+            &dir,
+            "a.txt",
+            "keep
+call_foo()
+",
+        );
+        sh_git(&dir, &["commit", "-am", "add the call"]);
+        write(
+            &dir, "b.txt", "other
+",
+        );
+        sh_git(&dir, &["add", "."]);
+        sh_git(&dir, &["commit", "-m", "unrelated"]);
+        write(
+            &dir, "a.txt", "keep
+",
+        );
+        sh_git(&dir, &["commit", "-am", "drop the call"]);
+
+        let git = LocalGit::new(&dir);
+        let found: Vec<String> = git
+            .log_with(&LogOpts {
+                limit: 50,
+                pickaxe: Some("call_foo".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.subject)
+            .collect();
+        assert_eq!(found, ["drop the call", "add the call"]);
     }
 
     /// `--grep` / `--author` are literal + case-insensitive, and a value that

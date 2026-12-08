@@ -358,6 +358,9 @@ export interface FileChange {
 /** Multi-step git operation a worktree can be in the middle of. */
 export type GitOpInProgress = 'merge' | 'rebase' | 'cherry_pick' | 'revert';
 
+/** POST /repos/{id}/reset (G-163): status, the HEAD before, a hard reset's recovery stash. */
+export interface ResetResp { status: RepoStatusResp; old_head: string; backup?: string }
+
 export interface RepoStatusResp {
   branch: string;
   upstream: string | null;
@@ -524,6 +527,10 @@ export interface RefBranch {
    *  its tip is outside the currently loaded page of history. Absent on responses
    *  that predate the field. */
   sha?: string;
+  /** Local branch tip's commit time, unix seconds (G-191); 0/absent for remote refs and older daemons. */
+  tip_time?: number;
+  /** Local branch tip's author; absent for remote refs and older daemons. */
+  tip_author?: string;
 }
 
 export interface RefTag {

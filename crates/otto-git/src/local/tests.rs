@@ -3290,7 +3290,7 @@ async fn unstage_and_branch_name_before_the_first_commit() {
 async fn merge_preview_lists_only_conflicted_file_names() {
     let (_tmp, dir) = conflicted_fixture("c.txt");
     let git = LocalGit::new(&dir);
-    let p = git.merge_preview("side", "main").await.unwrap();
+    let p = git.merge_preview("side", "main", None).await.unwrap();
     assert!(p.conflicts);
     assert_eq!(p.conflicted_files, vec!["c.txt".to_string()]);
 }
@@ -3492,4 +3492,123 @@ async fn working_diff_errors_on_a_broken_head_and_still_handles_an_unborn_one() 
     let git = LocalGit::new(&dir);
     let err = git.diff(DiffTarget::Working, None).await.unwrap_err();
     assert!(err.to_string().contains("bad object"), "{err}");
+}
+
+#[tokio::test]
+async fn reset_modes_refuse_a_moved_head_and_a_hard_reset_undoes_without_loss() {
+    let (_tmp, dir) = fixture();
+    let git = LocalGit::new(&dir);
+    let tip = git.rev_parse("HEAD").await.unwrap();
+    let parent = git.rev_parse("HEAD~1").await.unwrap();
+    let before = std::fs::read_to_string(dir.join("a.txt")).unwrap();
+
+    // Stale view: HEAD is not what the person looked at.
+    let err = git
+        .reset_to(&parent, "hard", Some(&parent), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+    assert_eq!(git.rev_parse("HEAD").await.unwrap(), tip);
+    assert!(matches!(
+        git.reset_to(&parent, "keep", None, None).await,
+        Err(Error::Invalid(_))
+    ));
+
+    // Hard: uncommitted work (staged, unstaged, untracked) goes to a backup.
+    let (old, backup) = git
+        .reset_to(&parent, "hard", Some(&tip), None)
+        .await
+        .unwrap();
+    assert_eq!(old, tip);
+    let backup = backup.expect("dirty tree is backed up");
+    assert_eq!(git.rev_parse("HEAD").await.unwrap(), parent);
+    assert!(!dir.join("f.txt").exists());
+
+    // Undo: back to the old tip with every change restored.
+    git.reset_to(&tip, "hard", Some(&parent), Some(&backup))
+        .await
+        .unwrap();
+    assert_eq!(git.rev_parse("HEAD").await.unwrap(), tip);
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), before);
+    assert!(dir.join("f.txt").exists());
+    assert!(dir.join("d.txt").exists());
+
+    // Soft keeps the undone commit's change staged.
+    let (_, none) = git.reset_to(&parent, "soft", None, None).await.unwrap();
+    assert!(none.is_none());
+    let st = git.status().await.unwrap();
+    assert!(
+        st.changes.iter().any(|c| c.path == "a.txt" && c.staged),
+        "{:?}",
+        st.changes
+    );
+}
+
+/// G-164: `base = <sha>^` predicts a cherry-pick — the prediction matches
+/// what the real pick then does, clean and conflicting.
+#[tokio::test]
+async fn cherry_pick_prediction_matches_the_real_pick() {
+    let (_tmp, dir) = conflicted_fixture("c.txt");
+    sh_git(&dir, &["checkout", "-q", "side"]);
+    write(
+        &dir,
+        "clean.txt",
+        "only on side
+",
+    );
+    sh_git(&dir, &["add", "."]);
+    sh_git(&dir, &["commit", "-qm", "clean"]);
+    sh_git(&dir, &["checkout", "-q", "main"]);
+    let git = LocalGit::new(&dir);
+    let clean = git.rev_parse("side").await.unwrap();
+    let conflicting = git.rev_parse("side~1").await.unwrap();
+
+    let p = git
+        .merge_preview(&clean, "HEAD", Some(&format!("{clean}^")))
+        .await
+        .unwrap();
+    assert!(!p.conflicts, "{p:?}");
+    // Without the base the same commit "conflicts" (its whole branch merges).
+    assert!(
+        git.merge_preview(&clean, "HEAD", None)
+            .await
+            .unwrap()
+            .conflicts
+    );
+    let p = git
+        .merge_preview(&conflicting, "HEAD", Some(&format!("{conflicting}^")))
+        .await
+        .unwrap();
+    assert_eq!(p.conflicted_files, vec!["c.txt".to_string()]);
+
+    git.cherry_pick(&clean).await.unwrap();
+    assert!(dir.join("clean.txt").exists());
+    let _ = git.cherry_pick(&conflicting).await;
+    assert_eq!(git.conflicted_paths().await.unwrap(), vec!["c.txt"]);
+}
+
+/// G-191: local branches carry their tip's commit time and author.
+#[tokio::test]
+async fn refs_carry_each_local_tip_time_and_author() {
+    let (_tmp, dir) = fixture_on_branch("main");
+    sh_git(&dir, &["checkout", "-q", "-b", "old"]);
+    write(&dir, "old.txt", "old\n");
+    sh_git(&dir, &["add", "."]);
+    #[allow(clippy::disallowed_methods)] // fixture setup: blocking git is fine here
+    let out = std::process::Command::new("git")
+        .current_dir(&dir)
+        .env("GIT_COMMITTER_DATE", "2001-09-09T01:46:40Z")
+        .args(["-c", "user.name=Ada", "commit", "-qm", "old work"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    sh_git(&dir, &["checkout", "-q", "main"]);
+
+    let refs = LocalGit::new(&dir).refs_with_base(None).await.unwrap();
+    let old = refs.local.iter().find(|b| b.name == "old").unwrap();
+    assert_eq!(old.tip_time, 1_000_000_000);
+    assert_eq!(old.tip_author, "Ada");
+    let main = refs.local.iter().find(|b| b.name == "main").unwrap();
+    assert!(main.tip_time > old.tip_time);
+    assert!(refs.remote.iter().all(|b| b.tip_time == 0));
 }

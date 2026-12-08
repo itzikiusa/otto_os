@@ -189,3 +189,50 @@ test('the viewport focuses that row once rendered, else the WIP row, else the sc
   await vp.focusRow('s4');
   assert.deepEqual(focused, ['[data-sha="s3"] .graph-select', '.wip-row', 'panel']);
 });
+
+test('G-069: a slow jump that finishes after a newer click does not move the graph back', async () => {
+  const { sel, host, log, commits } = selection();
+  let release!: (v: boolean) => void;
+  host.loadUntil = (sha: string) => { log.push(`loadUntil ${sha}`); return new Promise<boolean>((r) => { release = r; }); };
+  const jump = sel.revealSha('s40', 'old-tag');
+  sel.selectCommit(commits[2]);
+  release(true);
+  await jump;
+  assert.equal(sel.selectedSha, 's2');
+  assert.ok(!log.includes('scroll s40'), log.join(', '));
+});
+
+test('G-180: a history read that failed is not reported as "Not in this graph"', async () => {
+  const s2 = selection();
+  s2.host.loadUntil = async () => null as unknown as boolean;
+  await s2.sel.revealSha('s49x', 'topic');
+  assert.equal(s2.sel.selectedSha, null);
+  assert.equal(s2.toasts.length, 1);
+  assert.doesNotMatch(s2.toasts[0], /Not in this graph/);
+  assert.equal(s2.sel.revealBusy, '');
+});
+
+test('G-335: revealing an abbreviated sha selects and scrolls to the full commit', async () => {
+  // The daemon's `until` walk accepts a prefix; the fixture's says "loaded".
+  const { sel, log } = selection({ loaded: () => true });
+  await sel.revealSha('S12', 's12');
+  assert.equal(sel.selectedSha, 's12');
+  assert.ok(log.includes('scroll s12'), log.join(', '));
+});
+
+test('G-546: paging keys move a viewport at a time, Home/End reach the ends, other keys are ignored', () => {
+  const { vp } = viewport(3000);
+  // 640 px at 32 px rows: 20 rows, one kept for context.
+  assert.equal(vp.keyTarget('PageDown', 0), 19);
+  assert.equal(vp.keyTarget('PageDown', 2995), 2999);
+  assert.equal(vp.keyTarget('PageUp', 10), 0);
+  assert.equal(vp.keyTarget('Home', 1500), 0);
+  assert.equal(vp.keyTarget('End', 3), 2999);
+  assert.equal(vp.keyTarget('ArrowDown', -1), 0);
+  assert.equal(vp.keyTarget('ArrowUp', 0), -1);
+  assert.equal(vp.keyTarget('Enter', 3), null);
+  // 300th commit from the top in 16 PageDowns.
+  let at = 0;
+  for (let i = 0; i < 16; i++) at = vp.keyTarget('PageDown', at)!;
+  assert.ok(at >= 299, String(at));
+});

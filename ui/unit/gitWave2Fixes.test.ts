@@ -13,6 +13,9 @@ function branchMenuLabels(opts: { canOpenPr: boolean; worktreeBranch?: string },
     '../../../lib/stores/ui.svelte': { ui: {} },
     '../refTracking': refTracking(),
     '../../../lib/diff/gitBridge.svelte': { gitBridge: {} },
+    '../../../lib/stores/git.svelte': { git: { allRepos: [{ id: 'r1', remote_url: 'git@github.com:o/r.git', forge: 'github' }], repos: [] } },
+    '../../../lib/external': { openExternal: () => {} },
+    '../forgeLinks': loadSource(new URL('../src/modules/git/forgeLinks.ts', import.meta.url), {}),
   });
   const wt = new Map(opts.worktreeBranch ? [[opts.worktreeBranch, { path: '/wt', branch: opts.worktreeBranch }]] : []);
   const host = {

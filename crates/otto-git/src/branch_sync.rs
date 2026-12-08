@@ -18,6 +18,7 @@
 
 use crate::local::{upstream_err, AskPass, LocalGit, SpawnClass};
 use crate::transport::TransportCredential;
+use otto_core::{Error, Result};
 
 /// What [`LocalGit::sync_branch_with_origin`] found / did for one branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,6 +325,48 @@ impl LocalGit {
             short(&remote)
         );
         done(BranchSyncOutcome::Diverged, Some(remote_ref))
+    }
+
+    /// Fast-forward local `branch`, checked out nowhere, to its upstream
+    /// (G-193). Never forces: a branch with no upstream, with commits the
+    /// upstream lacks, or checked out in any worktree (moving it would desync
+    /// that tree's index) is refused with the reason. Compare-and-swap, so a
+    /// ref that moved meanwhile is left alone.
+    pub async fn fast_forward_branch(&self, branch: &str) -> Result<()> {
+        Self::guard_ref(branch)?;
+        let local_ref = format!("refs/heads/{branch}");
+        let Some(local) = self.commit_of(&local_ref).await else {
+            return Err(Error::NotFound(format!("no local branch {branch}")));
+        };
+        if let Some(path) = self.worktree_for_branch(branch).await {
+            return Err(Error::Conflict(format!(
+                "{branch} is checked out in {path}: switch to it and pull instead"
+            )));
+        }
+        let Some(upstream) = self.commit_of(&format!("{branch}@{{upstream}}")).await else {
+            return Err(Error::Conflict(format!("{branch} has no upstream")));
+        };
+        if local == upstream {
+            return Ok(());
+        }
+        if !self.is_ancestor(&local, &upstream).await {
+            return Err(Error::Conflict(format!(
+                "{branch} has commits its upstream lacks: merge or rebase it instead"
+            )));
+        }
+        let msg = format!("otto: fast-forward {branch} to its upstream");
+        match self
+            .run_raw(
+                &["update-ref", "-m", &msg, &local_ref, &upstream, &local],
+                &[],
+            )
+            .await
+        {
+            Ok((true, ..)) => Ok(()),
+            _ => Err(Error::Conflict(format!(
+                "{branch} moved while fast-forwarding: try again"
+            ))),
+        }
     }
 
     /// Full sha of `full_ref`'s commit; `None` when it doesn't exist. Raw

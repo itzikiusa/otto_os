@@ -8,7 +8,7 @@
 
 import { api, ApiError, isDirtyGitRefusal } from '../../../lib/api/client';
 import { worktreeName, worktreeRemovePlan } from '../gitopsPlan';
-import type { CommitInfo, RebasePreview, RefBranch, Repo, RepoStatusResp, StashInfo, SubmoduleInfo, WorktreeInfo } from '../../../lib/api/types';
+import type { CommitInfo, MergePreview, RebasePreview, RefBranch, Repo, RepoStatusResp, ResetResp, StashInfo, SubmoduleInfo, WorktreeInfo } from '../../../lib/api/types';
 import { toasts } from '../../../lib/toast.svelte';
 import { confirmer } from '../../../lib/confirm.svelte';
 import { confirmOutward } from '../../../lib/confirmOutward';
@@ -91,7 +91,21 @@ export function createGraphActions(h: GraphActionsHost) {
     await mutate('/branch', { name, start_point: startPoint, checkout: true }, `${label} branch created`, name);
   }
 
+  /** G-164: look before the leap — a pick predicted to conflict asks first
+   *  (a clean one, or one the prediction can't judge, runs as before). */
   async function cherryPick(c: CommitInfo): Promise<void> {
+    const p = await api
+      .post<MergePreview>(`/repos/${h.repoId}/merge/preview`, { source: c.sha, target: 'HEAD', base: `${c.sha}^` })
+      .catch(() => null);
+    if (p?.conflicts) {
+      const files = p.conflicted_files;
+      const list = files.slice(0, 5).join(', ') + (files.length > 5 ? ', …' : '');
+      const ok = await confirmer.ask(
+        `Cherry-picking ${c.short_sha} will conflict in ${plural(files.length, 'file')}: ${list}. You can resolve or abort it afterwards.`,
+        { title: 'Cherry-pick will conflict', confirmLabel: 'Cherry-pick anyway' },
+      );
+      if (!ok) return;
+    }
     await mutate('/cherry-pick', { sha: c.sha }, 'Cherry-picked', c.short_sha);
   }
 
@@ -174,6 +188,46 @@ export function createGraphActions(h: GraphActionsHost) {
       { title: 'Rename branch', confirmLabel: 'Rename', initial: from },
       (to) => mutate('/branch/rename', { from, to }, 'Branch renamed', `${from} → ${to}`),
     );
+  }
+
+  /** Reset the checked-out branch to `c` (G-163). `head`: the HEAD the menu
+   *  was built on (a HEAD that moved since is refused). Hard first saves the
+   *  uncommitted changes as a recovery stash; the toast's Undo puts the old
+   *  tip — and those changes — back. */
+  async function resetTo(c: CommitInfo, head: string | null): Promise<void> {
+    const branch = h.refKnowledge.currentBranch ?? 'HEAD';
+    const { value: mode } = await confirmer.choose(
+      `Move ${branch} to ${c.short_sha} “${c.subject}”. Soft keeps the undone commits’ changes staged, Mixed keeps them unstaged, Hard matches the commit (uncommitted changes are saved to a recovery stash first).`,
+      {
+        title: `Reset ${branch}?`,
+        options: [
+          { label: 'Soft', value: 'soft', kind: 'normal' },
+          { label: 'Mixed', value: 'mixed', kind: 'primary' },
+          { label: 'Hard', value: 'hard', kind: 'danger' },
+        ],
+      },
+    );
+    if (!mode) return;
+    const reset = (body: Record<string, string | undefined>) => api.post<ResetResp>(`/repos/${h.repoId}/reset`, body);
+    try {
+      const r = await reset({ sha: c.sha, mode, expected_head: head ?? undefined });
+      await refreshAfter(r.status);
+      const undo = async () => {
+        const u = await reset({ sha: r.old_head, mode, expected_head: c.sha, restore: r.backup });
+        await refreshAfter(u.status);
+      };
+      const saved = r.backup ? 'Uncommitted changes were saved to a recovery stash.' : undefined;
+      toasts.push('success', `Reset ${branch} to ${c.short_sha}`, saved, 10_000, { action: { label: 'Undo', run: undo } });
+    } catch (e) {
+      toastError('Couldn’t reset the branch', e);
+      await refreshAfter().catch(() => {});
+    }
+  }
+
+  /** Move a branch you are not on up to its upstream (G-193); the daemon
+   *  refuses (with the reason) anything that is not a clean fast-forward. */
+  async function fastForward(name: string, upstream: string): Promise<void> {
+    await mutate('/branch/fast-forward', { name }, 'Branch fast-forwarded', `${name} → ${upstream}`);
   }
 
   /** `remote` names WHICH remote the `alsoRemote` half deletes on; it is sent
@@ -574,6 +628,8 @@ export function createGraphActions(h: GraphActionsHost) {
     createTagAt,
     createBranchFrom,
     renameBranch,
+    fastForward,
+    resetTo,
     deleteLocalBranch,
     deleteRemoteBranch,
     pushTag,

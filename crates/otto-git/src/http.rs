@@ -222,6 +222,7 @@ pub fn router(ctx: Arc<dyn GitCtx>) -> Router {
         .route("/repos/{id}/revert", post(repo_revert))
         .route("/repos/{id}/branch", post(repo_branch_create))
         .route("/repos/{id}/branch/rename", post(repo_branch_rename))
+        .merge(history_routes::routes())
         .route("/repos/{id}/branch/delete", post(repo_branch_delete))
         .route("/repos/{id}/tag", post(repo_tag_create))
         .route("/repos/{id}/tag/push", post(repo_tag_push))
@@ -2164,6 +2165,8 @@ struct LogQuery {
     author: Option<String>,
     /// Page TO this commit sha in one spawn (see `LogOpts::until`).
     until: Option<String>,
+    /// Commits that add or remove this literal text (`-S`).
+    pickaxe: Option<String>,
 }
 
 async fn repo_log(
@@ -2193,6 +2196,7 @@ async fn repo_log(
         grep: blank(&q.grep),
         author: blank(&q.author),
         until: blank(&q.until),
+        pickaxe: blank(&q.pickaxe),
     };
     let body = crate::history::log_page_cached(&id, &git, &opts).await?;
     Ok((
@@ -3386,7 +3390,8 @@ async fn repo_merge_preview(
     Json(req): Json<MergePreviewReq>,
 ) -> ApiResult<Json<MergePreview>> {
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Viewer).await?;
-    Ok(Json(git.merge_preview(&req.source, &req.target).await?))
+    let (src, dst, base) = (&req.source, &req.target, req.base.as_deref());
+    Ok(Json(git.merge_preview(src, dst, base).await?))
 }
 
 async fn repo_merge_status(
@@ -4021,6 +4026,8 @@ pub use file_routes::RepoFileResp;
 
 #[path = "http_gitops.rs"]
 mod gitops_routes;
+#[path = "http_history_ops.rs"]
+mod history_routes;
 
 #[cfg(test)]
 #[path = "http_tests.rs"]

@@ -145,11 +145,11 @@
     initialSelection: cachedUi ? { selectedSha: cachedUi.selectedSha, wipSelected: cachedUi.wipSelected } : undefined,
     onselectionchange: (s) => graphCache.patchUi(repoId, s),
   });
+  const tabSha = $derived(vp.tabStop(sel.selectedSha)); // G-546: one Tab stop in the list
   function moveGraphSelection(e: KeyboardEvent, sha: string | null): void {
-    const step = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0;
-    if (!step || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+    const next = vp.keyTarget(e.key, vp.rowIndex(sha));
+    if (next === null || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
     e.preventDefault();
-    const next = vp.rowIndex(sha) + step;
     const commit = vp.laneRows[next]?.commit;
     if (commit) {
       if (commit.sha !== sel.selectedSha) sel.selectCommit(commit, { quiet: detailSheet });
@@ -242,14 +242,13 @@
     return Number.isNaN(d.getTime()) ? '' : d.toLocaleString();
   }
 
-  // A file's history / blame (a diff header's ⋯ › History / Blame, through
-  // `gitBridge`) takes the Detail pane's slot while it is open; a request
-  // for another repo never renders here.
+  // A file's history / blame or a compare (through `gitBridge`) takes the Detail pane while open.
   const FileHistoryLazy = lazyComponent(() => import('./FileHistoryPanel.svelte'));
   const BlameLazy = lazyComponent(() => import('./BlamePanel.svelte'));
+  const CompareLazy = lazyComponent(() => import('./graph/ComparePane.svelte'));
   const fileTool = $derived(gitBridge.fileTool?.repoId === repoId ? gitBridge.fileTool : null);
   const detailTitle = $derived(
-    fileTool ? (fileTool.kind === 'history' ? 'File history' : 'Blame') : sel.wipSelected ? 'Changes' : 'Commit detail',
+    fileTool ? { history: 'File history', blame: 'Blame', compare: 'Compare' }[fileTool.kind] : sel.wipSelected ? 'Changes' : 'Commit detail',
   );
   function closeDetail(): void {
     if (fileTool) gitBridge.closeFileTool();
@@ -310,7 +309,7 @@
   {/snippet}
 
   <div class="graphview" class:touch={!viewport.isDesktop}>
-  <GraphSearchBar {repoId} />
+  <GraphSearchBar {repoId} scope={data.scope} onscope={(s) => void data.setScope(s)} />
   <div class="graph-panel" bind:this={vp.panelEl} onscroll={vp.onScroll}>
     {#if data.commitsError && data.commits.length === 0}
       <LoadState what="commits" error={data.commitsError} empty loading={data.commitsLoading} onretry={() => data.retryCommits()} />
@@ -330,9 +329,8 @@
         </div>
       {/if}
       <div class="graph-list">
-        <!-- Column header — orients the three zones (which column holds refs,
-             which holds the graph) so the ref gutter isn't read as part of the
-             commit text. Sticky so it survives scrolling a long history. -->
+        <!-- Sticky column header: orients the zones so the ref gutter isn't
+             read as part of the commit text. -->
         <div class="graph-head" aria-hidden="true">
           <span class="gh-branch" title="Branch / tag">BRANCH / TAG</span>
           <!-- The label is hidden (not clipped to "GRA") when a 1-lane gutter is
@@ -431,8 +429,10 @@
         <div class="file-tool" tabindex="-1" {@attach toolFocus}>
           {#if fileTool.kind === 'history'}
             <LazyMount lazy={FileHistoryLazy} what="the file history" variant="panel" props={{ repoId, path: fileTool.path }} />
-          {:else}
+          {:else if fileTool.kind === 'blame'}
             <LazyMount lazy={BlameLazy} what="the blame view" variant="panel" props={{ repoId, path: fileTool.path, rev: fileTool.rev }} />
+          {:else}
+            <LazyMount lazy={CompareLazy} what="the comparison" variant="panel" props={{ repoId, base: fileTool.base ?? '', rev: fileTool.rev ?? '' }} />
           {/if}
         </div>
       {/if}
@@ -521,7 +521,7 @@
       {/if}
     </div>
 
-    <button use:rowMenu class="graph-select" title={row.commit.subject} aria-label={row.commit.subject} aria-pressed={isSelected} onclick={() => sel.selectCommit(row.commit)} onkeydown={(e) => moveGraphSelection(e, row.commit.sha)} oncontextmenu={(e) => commitMenu(e, row.commit)}>
+    <button use:rowMenu class="graph-select" tabindex={row.commit.sha === tabSha ? 0 : -1} title={row.commit.subject} aria-label={row.commit.subject} aria-pressed={isSelected} onclick={() => sel.selectCommit(row.commit)} onkeydown={(e) => moveGraphSelection(e, row.commit.sha)} oncontextmenu={(e) => commitMenu(e, row.commit)}>
     <svg class="gutter" width={svgW} height={rowH} style="flex-shrink: 0; width: {svgW}px;">
       <!-- Lane lines (behind the node). Each segment gets an invisible WIDE
            companion stroke carrying the <title>: the real line is 1.5px, far
@@ -543,8 +543,8 @@
           </path>
         {/if}
       {/each}
-      <!-- Leader line tying this row's ref chip(s) to their node, so a label
-           visibly belongs to ONE lane. Faint: a connector, never a lane. -->
+      {#if row.hiddenLanes}<text x={svgW - 1} y={cy + 3} text-anchor="end" font-size="9" fill="var(--text-dim)"><title>{plural(row.hiddenLanes, 'more lane')} not shown</title>+{row.hiddenLanes}</text>{/if}
+      <!-- Faint leader line tying this row's ref chip(s) to their node. -->
       {#if chips.length > 0 && cx > NODE_R}
         <line x1={0} y1={cy} x2={cx - NODE_R} y2={cy} stroke={row.color} stroke-width="1" opacity="0.45" />
       {/if}

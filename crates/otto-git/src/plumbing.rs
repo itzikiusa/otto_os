@@ -936,6 +936,8 @@ pub(crate) async fn refs_summary(root: PathBuf, base_override: Option<String>) -
             behind: u32,
             oid: Oid,
             sha: String,
+            tip_time: i64,
+            tip_author: String,
         }
         struct RemoteRow {
             name: String,
@@ -962,6 +964,8 @@ pub(crate) async fn refs_summary(root: PathBuf, base_override: Option<String>) -
                         continue;
                     };
                     let oid = commit.id();
+                    let tip_time = commit.time().seconds();
+                    let tip_author = commit.author().name().unwrap_or("").to_string();
                     let is_current = head_ref_name.as_deref() == Some(full.as_str());
                     let branch = git2::Branch::wrap(r);
                     let (upstream, ahead, behind) = match branch.upstream() {
@@ -1002,6 +1006,8 @@ pub(crate) async fn refs_summary(root: PathBuf, base_override: Option<String>) -
                         behind,
                         oid,
                         sha: oid.to_string(),
+                        tip_time,
+                        tip_author,
                     });
                 } else if let Some(name) = full.strip_prefix("refs/remotes/") {
                     if full.ends_with("/HEAD") {
@@ -1230,6 +1236,8 @@ pub(crate) async fn refs_summary(root: PathBuf, base_override: Option<String>) -
                     merged_into_base: merged,
                     merged_into,
                     sha: l.sha,
+                    tip_time: l.tip_time,
+                    tip_author: l.tip_author,
                 }
             })
             .collect();
@@ -1252,6 +1260,8 @@ pub(crate) async fn refs_summary(root: PathBuf, base_override: Option<String>) -
                     merged_into_base: merged,
                     merged_into,
                     sha: r.sha,
+                    tip_time: 0,
+                    tip_author: String::new(),
                 }
             })
             .collect();

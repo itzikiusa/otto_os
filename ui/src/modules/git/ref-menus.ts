@@ -50,6 +50,14 @@ export function groupBranches(list: RefBranch[]): { loose: BranchLeaf[]; folders
   return { loose, folders };
 }
 
+/** "Recent" order (G-191): newest tip first, flat; branches without a tip
+ *  time (remote refs, older daemons) follow in name order. */
+export function recentBranches(list: RefBranch[]): { loose: BranchLeaf[]; folders: BranchFolder[] } {
+  const loose = list.map((b) => ({ b, label: b.name }));
+  loose.sort((x, y) => (y.b.tip_time ?? 0) - (x.b.tip_time ?? 0) || x.label.localeCompare(y.label));
+  return { loose, folders: [] };
+}
+
 export function isTagRef(ref: string): boolean {
   return ref.startsWith('tag: ') || ref.startsWith('tag:');
 }

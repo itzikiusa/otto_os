@@ -142,6 +142,17 @@ pub struct RepoStatusResp {
     pub untracked_truncated: bool,
 }
 
+/// `POST /repos/{id}/reset` (G-163): the status after the reset plus what
+/// its Undo needs — the HEAD before it and the recovery stash a hard reset
+/// saved the uncommitted changes to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResetResp {
+    pub status: RepoStatusResp,
+    pub old_head: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BranchInfo {
     pub name: String,
@@ -194,6 +205,15 @@ pub struct RefBranch {
     /// responses that predate the field.
     #[serde(default)]
     pub sha: String,
+    /// Commit time of a local branch's tip (unix seconds): sorts branches by
+    /// recent work and shows their age (G-191). 0 for remote refs and older
+    /// responses.
+    #[serde(default)]
+    pub tip_time: i64,
+    /// Author of a local branch's tip commit. Empty for remote refs and older
+    /// responses.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tip_author: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -581,6 +601,10 @@ pub struct MergeBranchReq {
 pub struct MergePreviewReq {
     pub source: String,
     pub target: String,
+    /// Merge base to use instead of the computed one: `<sha>^` with
+    /// `source = <sha>` predicts a cherry-pick of that commit (G-164).
+    #[serde(default)]
+    pub base: Option<String>,
 }
 
 /// Result of a merge dry-run.

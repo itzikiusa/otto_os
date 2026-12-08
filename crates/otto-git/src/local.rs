@@ -2852,6 +2852,55 @@ impl LocalGit {
         Ok(())
     }
 
+    /// Move the checked-out branch (or detached HEAD) to `target` (G-163):
+    /// `soft` keeps index and tree, `mixed` keeps the tree, `hard` matches
+    /// the commit — after saving every uncommitted change (untracked too) as a
+    /// recovery stash, so nothing is lost. `expected_head` (the HEAD the
+    /// person looked at) turns a HEAD that moved meanwhile into a 409.
+    /// `restore` re-applies such a backup afterwards (Undo of a hard reset).
+    /// Returns the old HEAD and the backup stash, if one was made.
+    pub async fn reset_to(
+        &self,
+        target: &str,
+        mode: &str,
+        expected_head: Option<&str>,
+        restore: Option<&str>,
+    ) -> Result<(String, Option<String>)> {
+        let flag = match mode {
+            "soft" => "--soft",
+            "mixed" => "--mixed",
+            "hard" => "--hard",
+            _ => return Err(Error::Invalid(format!("unknown reset mode: {mode}"))),
+        };
+        Self::guard_ref(target)?;
+        let old = self.rev_parse("HEAD").await?;
+        if expected_head.is_some_and(|e| e != old) {
+            return Err(Error::Conflict(
+                "HEAD moved since you looked: refresh and try again".into(),
+            ));
+        }
+        let spec = format!("{target}^{{commit}}");
+        let commit = self
+            .run_read(&["rev-parse", "--verify", "--end-of-options", &spec])
+            .await?;
+        let backup = if mode == "hard" {
+            self.stash_save_unique("otto: reset recovery backup")
+                .await?
+        } else {
+            None
+        };
+        if let Err(e) = self.run(&["reset", "-q", flag, commit.trim()]).await {
+            if let Some(sha) = &backup {
+                self.pop_stash_sha(sha).await?;
+            }
+            return Err(e);
+        }
+        if let Some(sha) = restore {
+            self.pop_stash_sha(sha).await?;
+        }
+        Ok((old, backup))
+    }
+
     /// Switch with an automatic stash around a dirty tree: stash -u → checkout
     /// → apply the captured SHA (including its index), retaining a recovery backup. NEVER pulls, fetches or merges — a branch switch is a switch (the
     /// removed stash·pull·pop gesture pulled here, which turned "go look at
@@ -4229,9 +4278,20 @@ impl LocalGit {
     /// Dry-run a merge of `source` into `target` via `git merge-tree --write-tree`
     /// (writes only to the object DB — the index and working tree are NEVER
     /// touched). Lets callers warn about conflicts BEFORE starting a real merge.
-    pub async fn merge_preview(&self, source: &str, target: &str) -> Result<MergePreview> {
+    /// `base` replaces the computed merge base: `<sha>^` with `source = <sha>`
+    /// predicts a cherry-pick of that commit onto `target` (G-164).
+    pub async fn merge_preview(
+        &self,
+        source: &str,
+        target: &str,
+        base: Option<&str>,
+    ) -> Result<MergePreview> {
         Self::guard_ref(source)?;
         Self::guard_ref(target)?;
+        if let Some(b) = base {
+            Self::guard_ref(b)?;
+        }
+        let base_arg = base.map(|b| format!("--merge-base={b}"));
         // No-op merge: source already contained in target.
         if self.is_ancestor_of(source, target).await.unwrap_or(false) {
             return Ok(MergePreview {
@@ -4243,20 +4303,17 @@ impl LocalGit {
         // `--no-messages -z`: without them the "Auto-merging x" / "CONFLICT
         // (content): …" message block that follows the name list was read as
         // more conflicted FILE names, and a quoted name never matched.
+        let mut args = vec![
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            "-z",
+        ];
+        args.extend(base_arg.as_deref());
+        args.extend([target, source]);
         let (ok, stdout, _stderr, code) = self
-            .run_raw_class(
-                &[
-                    "merge-tree",
-                    "--write-tree",
-                    "--name-only",
-                    "--no-messages",
-                    "-z",
-                    target,
-                    source,
-                ],
-                &[],
-                SpawnClass::LocalRead,
-            )
+            .run_raw_class(&args, &[], SpawnClass::LocalRead)
             .await?;
         if ok {
             return Ok(MergePreview {

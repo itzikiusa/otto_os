@@ -75,13 +75,28 @@ export function createGraphSync(h: GraphSyncHost) {
   // it, the phone accordion folded) doesn't re-sync on every auto-fetch
   // round: the request is parked and replayed once it is visible again.
   let resyncPending = false;
+  /** One `/refs` re-sync at a time: bumps during it re-read ONCE after it,
+   *  so an older answer can never land after a newer one. */
+  let resyncing = false;
+  let resyncAgain = false;
   function requestResync(): void {
     if (!h.graphVisible()) {
       resyncPending = true;
       return;
     }
     resyncPending = false;
-    void resyncRefs().catch(h.noteBackgroundRead);
+    if (resyncing) {
+      resyncAgain = true;
+      return;
+    }
+    resyncing = true;
+    void resyncRefs().catch(h.noteBackgroundRead).finally(() => {
+      resyncing = false;
+      if (resyncAgain) {
+        resyncAgain = false;
+        requestResync();
+      }
+    });
   }
   function flushResync(): void {
     if (resyncPending && h.graphVisible()) requestResync();

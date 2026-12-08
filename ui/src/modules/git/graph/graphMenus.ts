@@ -9,6 +9,9 @@ import type { CommitInfo, RefBranch, RefTag, RefsResp, StashInfo, SubmoduleInfo,
 import { ui } from '../../../lib/stores/ui.svelte';
 import { splitRemoteRef } from '../refTracking';
 import { gitBridge } from '../../../lib/diff/gitBridge.svelte';
+import { git } from '../../../lib/stores/git.svelte';
+import { openExternal } from '../../../lib/external';
+import { commitWebUrl, forgeLabel, forgeOf } from '../forgeLinks';
 import type { RefChip } from '../ref-menus';
 import type { GraphActions, RefKnowledge } from './graphActions.svelte';
 
@@ -42,6 +45,8 @@ export function createGraphMenus(h: GraphMenusHost, a: GraphActions) {
     createTagAt,
     createBranchFrom,
     renameBranch,
+    fastForward,
+    resetTo,
     deleteLocalBranch,
     deleteRemoteBranch,
     pushTag,
@@ -153,6 +158,11 @@ export function createGraphMenus(h: GraphMenusHost, a: GraphActions) {
     items.push(
       { separator: true },
       { label: 'Revert commit…', icon: 'refresh', action: () => void revertCommit(c) },
+      {
+        label: `Reset ${currentBranch ?? 'HEAD'} to this commit…`,
+        icon: 'undo',
+        action: () => void resetTo(c, h.refs?.local.find((b) => b.is_current)?.sha || null),
+      },
       { separator: true },
       { label: 'Copy commit SHA', icon: 'note', action: () => void clip(c.sha, c.sha) },
       { label: 'Copy short SHA', icon: 'note', action: () => void clip(c.short_sha, c.short_sha) },
@@ -162,6 +172,16 @@ export function createGraphMenus(h: GraphMenusHost, a: GraphActions) {
         action: () => void clip(c.subject, c.subject),
       },
     );
+    // G-173: the commit's page on the forge.
+    const repo = git.allRepos.find((r) => r.id === h.repoId) ?? git.repos.find((r) => r.id === h.repoId);
+    const forge = forgeOf(repo?.remote_url, repo?.forge ?? repo?.provider);
+    const link = commitWebUrl(forge, c.sha);
+    if (forge && link) {
+      items.push(
+        { label: `Open commit on ${forgeLabel(forge)}`, icon: 'globe', action: () => void openExternal(link) },
+        { label: 'Copy commit link', icon: 'note', action: () => void clip(link, link) },
+      );
+    }
     ctxMenu.show(e, items, { filter: items.length > 12 });
   }
 
@@ -283,6 +303,14 @@ export function createGraphMenus(h: GraphMenusHost, a: GraphActions) {
           icon: 'merge',
           action: () => void rebaseOnto(b.name),
         });
+      }
+      if (!isCurrent && currentBranch) {
+        items.push({ label: `Compare with ${currentBranch}`, icon: 'swap', action: () => gitBridge.openFileTool({ kind: 'compare', repoId: h.repoId, path: '', base: currentBranch, rev: b.name }) });
+      }
+      // Behind and nothing of its own: catch it up without switching to it.
+      if (!isCurrent && !wtElsewhere && b.upstream && (b.behind ?? 0) > 0 && !b.ahead) {
+        const up = b.upstream;
+        items.push({ label: `Fast-forward to ${up}`, icon: 'arrowDown', action: () => void fastForward(b.name, up) });
       }
       items.push({ separator: true });
       items.push({
