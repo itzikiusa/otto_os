@@ -3,7 +3,9 @@
   // it needs — Needs you · Failing · Pending · Passed · Skipped or not
   // relevant — each high → low priority. One main action per row (Fix it on a
   // stuck check, Passed on a human one); the rest in its ⋯ menu. A row opens
-  // to its detail, evidence per round, triage and linked tasks.
+  // to its detail, evidence per round, triage and linked tasks. With two or
+  // more task groups the sections are the groups ("Whole change" last), a group
+  // whose checks all passed starts collapsed. One filter; the ladder mix in the head.
   import type { FlowCheckKind, FlowCheckPriority, FlowRunSnapshot, ThreadFlowCheck, UpdateFlowCheckReq } from '../../../lib/api/types';
   import { authedBlobUrl, authedText } from '../../../lib/api/client';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
@@ -17,15 +19,22 @@
   import { toastError } from '../../../lib/toastError';
   import FlowBadge from './FlowBadge.svelte';
   import FlowThreadLink from './FlowThreadLink.svelte';
-  import { apiEvidence, checkCounts, checkGroups, checkMeta, evidencePath, evidenceView, needsYou, priorityMeta } from './flowModel';
+  import { METHOD, apiEvidence, checkCounts, checkFilter, checkGroups, checkMeta, checkMix, checksByTaskGroup, evidencePath, evidenceRound, evidenceView, needsYou, priorityMeta, type CheckFilter } from './flowModel';
   import { threadFlows } from './threadFlowsStore.svelte';
 
   let { snap }: { snap: FlowRunSnapshot } = $props();
 
   const KINDS: Record<FlowCheckKind, string> = { command: 'Command', api: 'API', ui: 'UI', metric: 'Metric', inspect: 'Code reading', human: 'You judge' };
   const checks = $derived(snap.checks ?? []);
-  const groups = $derived(checkGroups(checks));
   const counts = $derived(checkCounts(checks));
+  /** The one filter: a status section or high priority. */
+  let filter = $state<CheckFilter>('');
+  const shown = $derived(checkFilter(checks, filter));
+  const groups = $derived(checkGroups(shown));
+  /** By task group (service or feature slice) once the tasks have two or more. */
+  const byTask = $derived(checksByTaskGroup(shown, snap.tasks));
+  const FILTERS: [CheckFilter, string][] = [['needsYou', 'Needs you'], ['failing', 'Failing'], ['pending', 'Pending'], ['passed', 'Passed'], ['high', 'High priority']];
+  const filterCount = (f: CheckFilter): number => checkFilter(checks, f).length;
   const open = $derived(snap.run.status !== 'completed' && snap.run.status !== 'cancelled');
   const taskTitle = $derived(new Map(snap.tasks.map((t) => [t.id, t.title])));
   const SECTIONS = [
@@ -156,10 +165,17 @@
         {#if counts.total}{[`${counts.passed} of ${counts.total} passed`, counts.failing && `${counts.failing} failing`].filter(Boolean).join(' · ')}{/if}
         {#if counts.needsYou}· <strong class="fcl-you">{plural(counts.needsYou, 'needs', 'need')} you</strong>{/if}
       </span>
+      {#if counts.total > 1}
+        <select class="input fcl-filter" aria-label="Show checks" bind:value={filter} data-testid="flow-check-filter">
+          <option value="">All ({counts.total})</option>
+          {#each FILTERS as [f, label] (f)}{#if filterCount(f) || filter === f}<option value={f}>{label} ({filterCount(f)})</option>{/if}{/each}
+        </select>
+      {/if}
       {#if open && counts.total}
         <button type="button" class="btn small" data-testid="flow-check-add" onclick={() => (form = { check: null, d: blank() })}><Icon name="plus" size={12} /> Add check</button>
       {/if}
     </div>
+    {#if counts.total}<p class="fcl-mix num" data-testid="flow-checklist-mix">{checkMix(checks)}</p>{/if}
   </header>
 
   {#if counts.total === 0}
@@ -172,6 +188,15 @@
       actionKind="secondary"
       onaction={open ? () => (form = { check: null, d: blank() }) : undefined}
     />
+  {:else if shown.length === 0}
+    <p class="fcl-dim">No checks match. <button type="button" class="btn small ghost" onclick={() => (filter = '')}>Show all</button></p>
+  {:else if byTask.length}
+    {#each byTask as g (g.name)}
+      <details class="fcl-group fcl-task-group" open={g.passed < g.checks.length} data-testid="flow-check-group">
+        <summary class="fcl-h"><span dir="auto">{g.name}</span> <span class="num">{g.passed} of {g.checks.length} passed{g.failing ? ` · ${g.failing} failing` : ''}</span></summary>
+        <ul class="fcl-list">{#each g.checks as c (c.id)}{@render row(c)}{/each}</ul>
+      </details>
+    {/each}
   {:else}
     {#each SECTIONS as [key, label] (key)}
       {#if groups[key].length}
@@ -200,7 +225,7 @@
         <Icon name={isOpen ? 'chevronDown' : 'chevronRight'} size={12} />
         <FlowBadge meta={priorityMeta(c.priority)} />
         <span class="fcl-title" dir="auto">{c.title}</span>
-        <span class="fcl-kind">{KINDS[c.kind] ?? c.kind}</span>
+        <span class="fcl-kind"><span class="fcl-kind-name">{KINDS[c.kind] ?? c.kind}</span><span class="fcl-rung" title="Verification ladder rung">{METHOD[c.method]?.label ?? c.method}</span></span>
         <span class="fcl-line ellipsis" title={line(c)} data-testid="flow-check-line-{c.id}">{line(c)}</span>
       </button>
       {#if open && stuck}
@@ -220,7 +245,7 @@
     {:else if human && c.how}
       <p class="fcl-triage" dir="auto"><span>How:</span> {c.how}</p>
     {/if}
-    {#if c.status === 'failed' && c.rounds_allowed}<p class="fcl-triage">Round {Math.min(c.attempts, c.rounds_allowed)} of {c.rounds_allowed}</p>{/if}
+    {#if c.status === 'failed' && c.rounds_allowed && c.attempts}<p class="fcl-triage">Round {Math.min(c.attempts, c.rounds_allowed)} of {c.rounds_allowed}</p>{/if}
     {#if noting?.id === c.id}
       <form class="fcl-note" onsubmit={async (e) => { e.preventDefault(); if (noting?.text.trim() && (await save(c, { decision: 'fails', note: noting.text.trim() }))) noting = null; }}>
         <textarea class="input" rows="2" dir="auto" placeholder="What is wrong? Agents get this as the evidence." aria-label="Why {c.title} fails" bind:value={noting.text} data-testid="flow-check-note-{c.id}"></textarea>
@@ -254,7 +279,7 @@
           <ol class="fcl-evidence" aria-label="Evidence">
             {#each [...c.evidence].reverse() as ev, i (i)}
               <li class="fcl-ev" class:pass={ev.passed}>
-                <p class="fcl-ev-head"><Icon name={ev.passed ? 'check' : 'x'} size={12} /> Round {ev.round} · {ev.summary || (ev.passed ? 'Passed' : 'Failed')}{#if ev.session_id}<FlowThreadLink sessionId={ev.session_id} label="Verifier’s thread" />{/if}</p>
+                <p class="fcl-ev-head"><Icon name={ev.passed ? 'check' : 'x'} size={12} /> {evidenceRound(c, ev.round)} · {ev.summary || (ev.passed ? 'Passed' : 'Failed')}{#if ev.session_id}<FlowThreadLink sessionId={ev.session_id} label="Verifier’s thread" />{/if}</p>
                 {#if ev.command}<p><code>{ev.command}</code>{ev.exit_code != null ? ` · exit ${ev.exit_code}` : ''}</p>{/if}
                 {#if ev.value != null}<p class="num">Measured {ev.value}{c.metric?.unit ?? ''}{c.metric ? ` · target ${c.metric.target}${c.metric.unit}` : ''}</p>{/if}
                 {#if ev.output_tail}<pre class="fcl-pre">{ev.output_tail}</pre>{/if}
@@ -387,6 +412,38 @@
     min-inline-size: 0;
     font-size: var(--fs-xs);
     color: var(--text-dim);
+  }
+  .fcl-filter {
+    inline-size: auto;
+    max-inline-size: 170px;
+    min-block-size: 28px;
+    padding-block: 2px;
+    font-size: var(--fs-xs);
+  }
+  .fcl-mix {
+    margin: 0;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
+  .fcl-task-group:not([open]) > summary {
+    color: var(--success);
+  }
+  .fcl-task-group > summary .num {
+    margin-inline-start: 6px;
+    font-weight: 400;
+    text-transform: none;
+    letter-spacing: 0;
+  }
+  .fcl-task-group[open] > summary {
+    margin-block-end: 4px;
+  }
+  .fcl-rung {
+    margin-inline-start: 6px;
+    padding: 0 6px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    color: var(--text-dim);
+    white-space: nowrap;
   }
   .fcl-you {
     color: var(--warning);
@@ -654,7 +711,7 @@
     color: var(--text-dim);
   }
   @container flow-monitor (max-width: 420px) {
-    .fcl-kind {
+    .fcl-kind-name {
       display: none;
     }
   }

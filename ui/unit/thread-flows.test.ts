@@ -533,6 +533,28 @@ test('checkGroups: grouped by what each check needs, high → low priority, then
   assert.deepEqual(plainOf(model.checkCounts([])), { total: 0, needsYou: 0, failing: 0, pending: 0, passed: 0, closed: 0 });
 });
 
+test('checksByTaskGroup, checkMix, checkFilter: groups by task group, the ladder mix, one filter', () => {
+  const tasks = [{ id: 'a1', group: 'api' }, { id: 'a2', group: 'api' }, { id: 'l1', group: 'ledger' }];
+  const checks = [
+    check('x', 1, { task_ids: ['a1'], status: 'failed', method: 'static' }),
+    check('y', 2, { task_ids: ['a1', 'a2'], status: 'passed' }),
+    check('z', 3, { task_ids: ['l1'], status: 'passed', priority: 'high', method: 'judgment' }),
+    check('w', 4, { task_ids: ['a1', 'l1'] }),
+    check('v', 5, { task_ids: [] }),
+  ];
+  const g = plainOf(model.checksByTaskGroup(checks, tasks).map((g: { name: string; checks: { id: string }[]; passed: number; failing: number }) => [g.name, g.checks.map((c) => c.id), g.passed, g.failing]));
+  assert.deepEqual(g, [['api', ['x', 'y'], 1, 1], ['ledger', ['z'], 1, 0], ['Whole change', ['w', 'v'], 0, 0]], 'one group when every linked task shares it; spanning or unlinked is the whole change, last');
+  assert.deepEqual(plainOf(model.checksByTaskGroup(checks, [{ id: 'a1', group: 'api' }])), [], 'one group: no grouping');
+  assert.equal(model.checkMix(checks), '5 checks · 1 static · 3 tests · 1 judgment');
+  assert.deepEqual(plainOf(model.checkFilter(checks, 'high').map((c: { id: string }) => c.id)), ['z']);
+  assert.deepEqual(plainOf(model.checkFilter(checks, 'failing').map((c: { id: string }) => c.id)), ['x']);
+  assert.equal(model.checkFilter(checks, '').length, 5);
+  assert.deepEqual(plainOf(model.taskCheckState(checks, 'a1')), { total: 3, passed: 1, failing: 1 });
+  assert.equal(model.evidenceRound({ kind: 'command' }, 0), 'Task check');
+  assert.equal(model.evidenceRound({ kind: 'human' }, 0), 'Round 0');
+  assert.equal(model.evidenceRound({ kind: 'command' }, 2), 'Round 2');
+});
+
 test('stagesShown: skipped stages are "not needed", the rest keep their order', () => {
   const step = (id: string, status: string, output_summary: string | null = null) => ({ id, step_key: id, title: id, step_order: 0, status, output_summary, iteration: 0 });
   const r = model.stagesShown([step('plan', 'completed'), step('build', 'skipped', 'Read-only'), step('verify', 'running'), step('review', 'skipped', 'Docs only'), step('summary', 'pending')]);

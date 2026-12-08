@@ -10,6 +10,7 @@ import type {
   FlowPresetCheck,
   FlowPresetConfig,
   FlowQuestionStatus,
+  FlowCheckMethod,
   FlowCheckPriority,
   FlowCheckStatus,
   FlowRole,
@@ -546,6 +547,61 @@ export function checkCounts(checks: readonly ThreadFlowCheck[]): Record<keyof Ch
   const g = checkGroups(checks);
   return { total: checks.length, needsYou: g.needsYou.length, failing: g.failing.length, pending: g.pending.length, passed: g.passed.length, closed: g.closed.length };
 }
+
+/** The verification ladder's rungs, strongest first: chip label and the header's plural. */
+export const METHOD: Record<FlowCheckMethod, { label: string; many: string }> = {
+  shape: { label: 'Shape', many: 'shape' },
+  static: { label: 'Static', many: 'static' },
+  test: { label: 'Test', many: 'tests' },
+  formal: { label: 'Formal', many: 'formal' },
+  runtime: { label: 'Runtime', many: 'runtime' },
+  loop: { label: 'Loop', many: 'loop' },
+  judgment: { label: 'Judgment', many: 'judgment' },
+};
+
+/** The header's ladder mix: "31 checks · 4 static · 19 tests · 6 judgment". */
+export function checkMix(checks: readonly ThreadFlowCheck[]): string {
+  const n = (m: string) => checks.filter((c) => (c.method ?? 'test') === m).length;
+  const parts = Object.entries(METHOD).filter(([m]) => n(m)).map(([m, v]) => `${n(m)} ${v.many}`);
+  return [plural(checks.length, 'check'), ...parts].join(' · ');
+}
+
+/** The one Checklist filter: a status section or high priority. */
+export type CheckFilter = '' | keyof CheckGroups | 'high';
+export function checkFilter(checks: readonly ThreadFlowCheck[], f: CheckFilter): ThreadFlowCheck[] {
+  if (f === 'high') return checks.filter((c) => c.priority === 'high');
+  return f ? checkGroups(checks)[f] : [...checks];
+}
+
+export const WHOLE_CHANGE = 'Whole change';
+
+/** Checks by the group of their linked tasks: one group when every linked
+ *  task shares it, else "Whole change" (last); rows ordered needs you →
+ *  failing → pending → passed → closed. Empty when the tasks have under two groups. */
+export function checksByTaskGroup(checks: readonly ThreadFlowCheck[], tasks: readonly { id: string; group?: string }[]): { name: string; checks: ThreadFlowCheck[]; passed: number; failing: number }[] {
+  const groupOf = new Map(tasks.map((t) => [t.id, t.group?.trim() ?? '']));
+  if (new Set([...groupOf.values()].filter(Boolean)).size < 2) return [];
+  const out = new Map<string, ThreadFlowCheck[]>();
+  const g = checkGroups(checks);
+  for (const c of [...g.needsYou, ...g.failing, ...g.pending, ...g.passed, ...g.closed]) {
+    const names = new Set(c.task_ids.map((id) => groupOf.get(id) ?? ''));
+    const [only] = names;
+    const name = names.size === 1 && only ? only : WHOLE_CHANGE;
+    out.set(name, [...(out.get(name) ?? []), c]);
+  }
+  return [...out]
+    .sort(([a], [b]) => Number(a === WHOLE_CHANGE) - Number(b === WHOLE_CHANGE) || a.localeCompare(b))
+    .map(([name, list]) => ({ name, checks: list, passed: list.filter((c) => c.status === 'passed').length, failing: list.filter((c) => c.status === 'failed' || c.status === 'needs_decision').length }));
+}
+
+/** A task's linked checks: how many and how they stand. */
+export function taskCheckState(checks: readonly ThreadFlowCheck[], taskId: string): { total: number; passed: number; failing: number } {
+  const own = checks.filter((c) => c.task_ids.includes(taskId));
+  return { total: own.length, passed: own.filter((c) => c.status === 'passed').length, failing: own.filter((c) => c.status === 'failed' || c.status === 'needs_decision').length };
+}
+
+/** An evidence entry's label: round 0 on an agent-verified check is its task's own verification. */
+export const evidenceRound = (c: Pick<ThreadFlowCheck, 'kind'>, round: number): string => (round === 0 && c.kind !== 'human' ? 'Task check' : `Round ${round}`);
 
 /** Where a check's evidence file is served (`GET …/evidence/{round}/{name}`). */
 export function evidencePath(c: Pick<ThreadFlowCheck, 'run_id' | 'id'>, round: number, name: string): string {

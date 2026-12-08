@@ -68,6 +68,8 @@ interface Mock {
   runPatch: Record<string, unknown>;
   /** The run's checklist (empty: an older run, or one still planning). */
   checks: Record<string, unknown>[];
+  /** The run's tasks, when not the one default task. */
+  tasks?: Record<string, unknown>[];
   send(ev: Record<string, unknown>): void;
   workspaceId: string;
 }
@@ -89,7 +91,7 @@ async function setup(page: Page, fixture?: 'inbox' | 'replies'): Promise<Mock> {
     run: { id: 'run1', workspace_id: workspaceId, root_session_id: 'flow-root', preset_id: 'custom-1', preset_name: 'Ship it', title: 'Ship the release notes', prompt: 'build the release notes', cwd: '/tmp/flows', status: fixture === 'inbox' ? 'paused' : 'running', current_step_id: 's3', current_iteration: 0, config: config(), external_links: [], skills: [], instructions: '', metrics: { tokens_in: 1200, tokens_out: 300, tokens_cached: 800, tokens_saved_estimate: 500, lock_wait_secs: 12, heavy_lock_holder: null, heavy_lock_queue_depth: 0, resources: { free_disk_gb: 140, cpu_load_pct: 40, ram_used_pct: 60, warning: null, sampled_at: TS } }, summary_markdown: null, comparison: null, error_message: null, created_by: 'root', created_at: TS, updated_at: TS, finished_at: null, goal: null, pull_requests: [], ...m.runPatch },
     // Understand and Blueprint done, Build running, the rest still to come.
     steps: STEPS.map(([key, title], i) => ({ id: `s${i + 1}`, run_id: 'run1', step_key: key, title, step_order: i + 1, status: i < 2 ? 'completed' : i === 2 ? 'running' : 'pending', delegated_to_ai: false, iteration: 0, budget_secs: 0, active_secs: i <= 2 ? 30 : 0, lock_wait_secs: 0, output_summary: null, started_at: i <= 2 ? TS : null, finished_at: i < 2 ? TS : null })),
-    tasks: [{ id: 't1', run_id: 'run1', seq: 1, title: 'Draft the changelog', description: 'From merged PRs', owned_files: ['docs/CHANGELOG.md'], status: 'pending', assigned_provider: 'claude', assigned_model: 'opus', assigned_session_id: null, worktree_path: null, required_skills: [], skill_checks: [], review_notes: null, fix_attempts: 0, tokens_used: 0, created_at: TS, updated_at: TS }],
+    tasks: m.tasks ?? [{ id: 't1', run_id: 'run1', seq: 1, title: 'Draft the changelog', description: 'From merged PRs', owned_files: ['docs/CHANGELOG.md'], status: 'pending', assigned_provider: 'claude', assigned_model: 'opus', assigned_session_id: null, worktree_path: null, required_skills: [], skill_checks: [], review_notes: null, fix_attempts: 0, tokens_used: 0, created_at: TS, updated_at: TS }],
     questions: [], findings: [], agents: [], checks: m.checks,
   });
   const json = (r: Route, body: unknown, status = 200) => r.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
@@ -707,6 +709,76 @@ test('Checklist: a stuck check waits for a decision, evidence opens, checks chan
   await page.keyboard.press('Escape');
   await expect(sheet).toBeHidden();
   expect(errors, 'no page errors').toEqual([]);
+});
+
+test('Checklist: 64 checks by task group with the ladder mix and one filter; Tasks by group', async ({ page }) => {
+  test.setTimeout(120_000);
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  const m = await setup(page, 'replies');
+  m.runPatch = { status: 'running', current_step_id: 's4', goal: 'Payouts settle across four services' };
+  const services = ['api', 'ledger', 'notifier', 'wallet'];
+  m.tasks = services.flatMap((group, g) => [0, 1].map((k) => ({
+    id: `t${g * 2 + k + 1}`, run_id: 'run1', seq: g * 2 + k + 1, title: `${group}: part ${k + 1}`, description: '', owned_files: [`${group}/${k}`], status: g === 1 ? 'done' : 'in_progress',
+    assigned_provider: 'claude', assigned_model: 'opus', assigned_session_id: null, worktree_path: null, required_skills: [], skill_checks: [], review_notes: null, fix_attempts: 0, tokens_used: 0, created_at: TS, updated_at: TS, group,
+  })));
+  const methods = ['test', 'test', 'test', 'static', 'test', 'runtime', 'judgment', 'test'];
+  m.checks = Array.from({ length: 64 }, (_, i) => {
+    const task = i < 56 ? `t${(i % 8) + 1}` : null;
+    const ledger = task === 't3' || task === 't4';
+    const status = ledger ? 'passed' : i % 9 === 0 ? 'failed' : i % 4 === 0 ? 'passed' : 'pending';
+    return check(`c${i + 1}`, i + 1, {
+      title: `Check ${i + 1}: ${i % 5 === 0 ? 'the settlement batch stays idempotent when the same payout arrives twice' : 'behaves'}`,
+      command: 'npm test', method: methods[i % 8], priority: i % 7 === 0 ? 'high' : 'medium', status,
+      task_ids: task ? [task] : i < 60 ? ['t1', 't7'] : [],
+      evidence: status === 'pending' ? [] : [evidence({ round: 0, passed: status === 'passed', summary: status === 'passed' ? 'The command passed.' : 'The command failed with exit 1.', command: 'npm test', exit_code: status === 'passed' ? 0 : 1 })],
+    });
+  });
+  await page.goto('/#/threads/flow-root');
+  const banner = page.getByTestId('thread-flow-banner');
+  await expect(banner).toBeVisible({ timeout: 45_000 });
+  await banner.getByRole('button', { name: 'Monitor' }).click();
+  const monitor = page.getByTestId('thread-flow-monitor');
+  const list = monitor.getByTestId('flow-checklist');
+  await expect(list.getByTestId('flow-checklist-mix')).toHaveText('64 checks · 8 static · 40 tests · 8 runtime · 8 judgment');
+  const groups = list.getByTestId('flow-check-group');
+  await expect(groups).toHaveCount(5);
+  await expect(groups.locator('summary')).toHaveText([/^api/, /^ledger 14 of 14 passed/, /^notifier/, /^wallet/, /^Whole change/]);
+  // Every check of ledger passed: the group starts collapsed; Enter opens it.
+  await expect(groups.nth(1)).not.toHaveAttribute('open', '');
+  await expect(groups.nth(0)).toHaveAttribute('open', '');
+  await groups.nth(1).locator('summary').focus();
+  await page.keyboard.press('Enter');
+  await expect(groups.nth(1)).toHaveAttribute('open', '');
+  // The ladder rung on each row; a task's own verification is labelled as such.
+  await expect(list.getByTestId('flow-check-c4').locator('.fcl-rung')).toHaveText('Static');
+  await list.getByTestId('flow-check-c10').locator('.fcl-toggle').click();
+  await expect(list.getByTestId('flow-check-c10')).toContainText('Task check · The command failed with exit 1.');
+  await shoot(page, 'flow-checklist-groups');
+  // One filter: failing only.
+  await list.getByTestId('flow-check-filter').selectOption('failing');
+  await expect(list.locator('.fcl-row')).toHaveCount(m.checks.filter((c) => c.status === 'failed').length);
+  await shoot(page, 'flow-checklist-groups-failing');
+  await list.getByTestId('flow-check-filter').selectOption('');
+  // Tasks: by group, each with its checks' state.
+  await monitor.getByTestId('flow-tab-tasks').click();
+  const taskGroups = monitor.getByTestId('flow-task-group');
+  await expect(taskGroups).toHaveCount(4);
+  await expect(taskGroups.nth(1).locator('h4')).toHaveText(/ledger\s+2/);
+  await expect(monitor.getByTestId('flow-task-checks-t3')).toHaveText('7 of 7 checks passed');
+  await expect(monitor.getByTestId('flow-task-checks-t1')).toContainText('failing');
+  await shoot(page, 'flow-tasks-groups');
+  // 390 px: nothing spills sideways.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByTestId('thread-flow-banner').getByRole('button', { name: 'Monitor' }).click();
+  await expect(page.getByTestId('flow-task-group')).toHaveCount(4);
+  await expectNoHorizontalOverflow(page);
+  await shoot(page, 'flow-tasks-groups-390');
+  await page.getByTestId('flow-tab-checklist').click();
+  await expect(page.getByTestId('flow-checklist').getByTestId('flow-check-group')).toHaveCount(5);
+  await expectNoHorizontalOverflow(page);
+  await shoot(page, 'flow-checklist-groups-390');
+  expect(errors).toEqual([]);
 });
 
 test('Checklist: an api check shows the daemon\'s API client run, step by step, and opens its automation', async ({ page }) => {
