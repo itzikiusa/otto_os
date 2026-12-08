@@ -1342,6 +1342,84 @@ async fn dropped_auto_stash_checkout_still_restores_the_work() {
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
 
+/// G-009: the push route refuses a potential secret in the outgoing commits
+/// unless the person acknowledged the safety check; nothing reaches the remote.
+#[tokio::test]
+async fn push_route_refuses_a_secret_without_the_acknowledgement() {
+    let (_pool, ctx, user, ws) = fixture().await;
+    let dir = init_git_repo().await;
+    let remote = dir.with_extension("remote.git");
+    let sh = |cwd: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .expect("spawn git");
+        assert!(out.status.success(), "git {args:?} failed");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    sh(&dir, &["config", "user.email", "otto@test.local"]);
+    sh(&dir, &["config", "user.name", "Otto Test"]);
+    sh(&dir, &["config", "commit.gpgsign", "false"]);
+    sh(&dir, &["checkout", "-q", "-b", "main"]);
+    std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+    sh(&dir, &["add", "-A"]);
+    sh(&dir, &["commit", "-q", "-m", "init"]);
+    sh(
+        dir.parent().unwrap(),
+        &["init", "-q", "--bare", remote.to_str().unwrap()],
+    );
+    sh(&dir, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    sh(&dir, &["push", "-q", "-u", "origin", "main"]);
+    let before = sh(&remote, &["rev-parse", "main"]);
+    let tok = format!("ghp_{}", "Q".repeat(36));
+    std::fs::write(dir.join("cfg.txt"), format!("token={tok}\n")).unwrap();
+    sh(&dir, &["add", "-A"]);
+    sh(&dir, &["commit", "-q", "-m", "leak"]);
+    let repo = ctx
+        .store
+        .create_repo(NewRepo {
+            workspace_id: ws.clone(),
+            name: "secret-push".into(),
+            path: dir.to_string_lossy().into_owned(),
+            remote_url: None,
+            provider: None,
+            git_account_id: None,
+        })
+        .await
+        .unwrap();
+    let push = |ack: bool| {
+        repo_push(
+            State(dyn_ctx(&ctx)),
+            Extension(auth(&user, false)),
+            Path(repo.id.clone()),
+            Some(Json(PushReq {
+                preflight_ack: ack,
+                ..Default::default()
+            })),
+        )
+    };
+    let err = push(false).await.unwrap_err();
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("push refused") && msg.contains("cfg.txt:1"),
+        "{msg}"
+    );
+    assert!(!msg.contains(&tok));
+    assert_eq!(
+        sh(&remote, &["rev-parse", "main"]),
+        before,
+        "nothing was pushed"
+    );
+    push(true).await.unwrap();
+    assert_eq!(
+        sh(&remote, &["rev-parse", "main"]),
+        sh(&dir, &["rev-parse", "HEAD"])
+    );
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    let _ = tokio::fs::remove_dir_all(&remote).await;
+}
+
 /// R1: a push holds only the network-leg lock. A stage issued while a
 /// push is stuck on a slow remote (a `pre-receive` hook that sleeps)
 /// returns at once instead of queueing for the whole round-trip; the

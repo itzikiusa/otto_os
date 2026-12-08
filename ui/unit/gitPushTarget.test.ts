@@ -31,5 +31,6 @@ test('force retry carries the source and destination captured before the initial
   runInNewContext(ts.transpileModule(functions, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, ctx);
   await ctx.runPush('repo', { branch: 'feature-a', upstream: 'upstream/review-a' }, () => {});
   assert.equal(requests.length, 2);
-  assert.deepEqual(requests[1], { force_with_lease: true, expected_target: target });
+  assert.deepEqual(requests[0], { preflight_ack: true });
+  assert.deepEqual(requests[1], { preflight_ack: true, force_with_lease: true, expected_target: target });
 });

@@ -471,6 +471,31 @@ impl LocalGit {
         })
     }
 
+    /// The binding half of the check (G-009): refuse a push whose outgoing
+    /// commits carry a potential secret. Agents and automation always pass
+    /// through it; a person's push skips it only after the confirm listed the
+    /// findings (`preflight_ack`).
+    pub async fn refuse_secret_push(&self, branch: Option<&str>) -> Result<()> {
+        let req = PushPreflightReq {
+            branch: branch.map(str::to_string),
+            ..Default::default()
+        };
+        let found = self.push_preflight(&req).await?.secrets;
+        if found.is_empty() {
+            return Ok(());
+        }
+        let list: Vec<String> = found
+            .iter()
+            .take(5)
+            .map(|f| format!("{}:{}", f.path, f.line.unwrap_or(0)))
+            .collect();
+        Err(Error::Conflict(format!(
+            "push refused: the safety check found {} potential secret(s) in the outgoing commits ({}) — remove them from the commits, or push from the Git page and choose Push anyway",
+            found.len(),
+            list.join(", ")
+        )))
+    }
+
     async fn batch_blob_sizes<'a>(
         &self,
         oids: impl Iterator<Item = &'a str>,

@@ -269,7 +269,16 @@ pub(in crate::workflow_engine) async fn execute(
         let push_token =
             crate::modules::review::service::repo_transport_credential(ctx, &repo).await;
         logs.extend(hooks_note.take());
-        match otto_git::LocalGit::new(&wt).push(push_token).await {
+        // An automation push never publishes a potential secret (G-009).
+        let wt_git = otto_git::LocalGit::new(&wt);
+        if let Err(e) = wt_git.refuse_secret_push(None).await {
+            notes.push(format!(
+                "{}: push of {} blocked: {e}",
+                repo.name, draft.source_branch
+            ));
+            continue;
+        }
+        match wt_git.push(push_token).await {
             Ok(_) => logs.push(format!(
                 "git_pr: pushed {} to remote for {}",
                 draft.source_branch, repo.name

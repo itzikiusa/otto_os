@@ -2601,6 +2601,10 @@ struct PushReq {
     /// Captured before the original push; mandatory for a confirmed rewrite.
     #[serde(default)]
     expected_target: Option<crate::push::PushTarget>,
+    /// The person saw the push safety check (and chose Push anyway on its
+    /// findings); absent, the push is refused on a potential secret (G-009).
+    #[serde(default)]
+    preflight_ack: bool,
 }
 
 async fn repo_push_target(
@@ -2638,6 +2642,9 @@ async fn repo_push(
     let branch = body.as_ref().and_then(|b| b.branch.clone());
     let branch = branch.as_deref().map(str::trim).filter(|b| !b.is_empty());
     let force = body.as_ref().is_some_and(|b| b.force_with_lease);
+    if !body.as_ref().is_some_and(|b| b.preflight_ack) {
+        git.refuse_secret_push(branch).await?;
+    }
     if force {
         let target = body
             .as_ref()
@@ -3610,8 +3617,9 @@ pub async fn push_and_create_pr(
     force_with_lease: bool,
 ) -> Result<PrSummary> {
     let token = optional_token(s, user, repo).await?;
-    LocalGit::new(checkout)
-        .push_with(token, Some(&req.source_branch), force_with_lease)
+    let git = LocalGit::new(checkout);
+    git.refuse_secret_push(Some(&req.source_branch)).await?;
+    git.push_with(token, Some(&req.source_branch), force_with_lease)
         .await?;
     create_pr_for_repo(s, user, repo, req).await
 }

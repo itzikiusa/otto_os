@@ -52,7 +52,9 @@ export async function runPush(
 ): Promise<boolean> {
   const resolvedTarget =
     opts?.target ?? (await gitApi.pushTarget(repoId).catch(() => null)) ?? undefined;
-  const body: PushReq = {};
+  // The safety check below runs first (a force retry follows one that did) and
+  // the person confirmed any findings, so the daemon need not refuse (G-009).
+  const body: PushReq = { preflight_ack: true };
   if (opts?.forceWithLease) {
     body.force_with_lease = true;
     body.expected_target = resolvedTarget;
