@@ -169,14 +169,75 @@ fn read_pem_file(path: &Path) -> std::result::Result<String, String> {
     }
 }
 
-/// Persist inline PEM to `$TMPDIR/otto-dbv-<prefix>-<sha256>.pem`, owner-only.
+/// This process's directory for inline PEM, `$TMPDIR/otto-dbv-<pid>/` (0700),
+/// owned while the process holds an exclusive lock on the sibling
+/// `otto-dbv-<pid>.lock`. Files stay for the life of the process (two pools
+/// can share one CA file, and sqlx reads the path again on every new
+/// connection); the first use in a new process removes the directories of
+/// processes that have exited (their lock is free) and the flat
+/// `otto-dbv-*.pem` files older builds left, each a plain-text private key.
+fn pem_dir() -> Result<&'static Path> {
+    type Claimed = std::result::Result<(PathBuf, std::fs::File), String>;
+    static DIR: std::sync::OnceLock<Claimed> = std::sync::OnceLock::new();
+    let root = if cfg!(test) {
+        std::env::temp_dir().join("otto-dbv-tests")
+    } else {
+        std::env::temp_dir()
+    };
+    DIR.get_or_init(|| claim_pem_dir(&root).map_err(|e| e.to_string()))
+        .as_ref()
+        .map(|(dir, _lock)| dir.as_path())
+        .map_err(|e| Error::Internal(format!("tls pem dir: {e}")))
+}
+
+fn claim_pem_dir(root: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    use std::os::unix::fs::DirBuilderExt;
+    let mkdir = |p: &Path| std::fs::DirBuilder::new().recursive(true).mode(0o700).create(p);
+    mkdir(root)?;
+    let name = format!("otto-dbv-{}", std::process::id());
+    let lock = std::fs::File::create(root.join(format!("{name}.lock")))?;
+    lock.lock()?;
+    sweep_pem_dirs(root, &name);
+    let dir = root.join(name);
+    mkdir(&dir)?;
+    Ok((dir, lock))
+}
+
+/// Remove what exited processes and older builds left under `root`.
+fn sweep_pem_dirs(root: &Path, own: &str) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("otto-dbv-") {
+            continue;
+        }
+        if name.ends_with(".pem") {
+            let _ = std::fs::remove_file(entry.path());
+            continue;
+        }
+        let Some(stem) = name.strip_suffix(".lock").filter(|s| *s != own) else {
+            continue;
+        };
+        let Ok(lock) = std::fs::File::open(entry.path()) else {
+            continue;
+        };
+        if lock.try_lock().is_ok() {
+            let _ = std::fs::remove_dir_all(root.join(stem));
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Persist inline PEM to `<pem_dir>/otto-dbv-<prefix>-<sha256>.pem`, owner-only.
 ///
 /// The file is created with mode 0600 from the start (a fresh `tempfile`,
 /// which is 0600, renamed into place) — never written world-readable and then
 /// tightened. An existing file is reused only when it is already owner-only;
 /// one left world-readable by an older build is atomically replaced.
 fn temp_pem(prefix: &str, pem: &str) -> Result<PathBuf> {
-    temp_pem_in(&std::env::temp_dir(), prefix, pem)
+    temp_pem_in(pem_dir()?, prefix, pem)
 }
 
 fn temp_pem_in(dir: &Path, prefix: &str, pem: &str) -> Result<PathBuf> {
@@ -451,6 +512,30 @@ mod tests {
         assert_eq!(mode, 0o600);
         assert_eq!(std::fs::read_to_string(&a).unwrap(), KEY);
         assert_eq!(temp_pem_in(dir.path(), "key", KEY).unwrap(), a);
+    }
+
+    #[test]
+    fn claiming_the_pem_dir_removes_what_exited_processes_left() {
+        let root = tempfile::tempdir().unwrap();
+        let p = |name: &str| root.path().join(name);
+        std::fs::write(p("otto-dbv-key-0123.pem"), KEY).unwrap();
+        for pid in ["1", "2"] {
+            std::fs::create_dir(p(&format!("otto-dbv-{pid}"))).unwrap();
+            std::fs::write(p(&format!("otto-dbv-{pid}/otto-dbv-key-0123.pem")), KEY).unwrap();
+            std::fs::write(p(&format!("otto-dbv-{pid}.lock")), "").unwrap();
+        }
+        // Process 1 is alive: it holds its lock.
+        let live = std::fs::File::open(p("otto-dbv-1.lock")).unwrap();
+        live.lock().unwrap();
+
+        let (dir, _lock) = claim_pem_dir(root.path()).unwrap();
+        assert!(!p("otto-dbv-key-0123.pem").exists(), "legacy flat key removed");
+        assert!(!p("otto-dbv-2").exists() && !p("otto-dbv-2.lock").exists());
+        assert!(p("otto-dbv-1/otto-dbv-key-0123.pem").exists(), "a live process keeps its files");
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let key = temp_pem_in(&dir, "key", KEY).unwrap();
+        assert_eq!(std::fs::read_to_string(key).unwrap(), KEY);
     }
 
     #[test]
