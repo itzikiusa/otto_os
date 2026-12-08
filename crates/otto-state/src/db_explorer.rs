@@ -1030,7 +1030,10 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(repo.get_saved(&saved.id).await.unwrap().builder, Some(doc.clone()));
+        assert_eq!(
+            repo.get_saved(&saved.id).await.unwrap().builder,
+            Some(doc.clone())
+        );
         let kept = repo
             .update_saved(&saved.id, None, Some("SELECT 2"), None)
             .await
