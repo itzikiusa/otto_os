@@ -67,7 +67,7 @@ async fn tasks_in_two_repositories_integrate_apart_and_checks_see_both() {
             match turn.role {
                 AgentRole::Planner => {
                     json!({"checklist":[{"title":"Services agree","kind":"command","command":"check"}],"tasks":[
-                        {"title":"A","description":"update service a","owned_files":["svc-a/a.txt"],"repo":"svc-a","checks":[0]},
+                        {"title":"A","description":"update service a","owned_files":["svc-a/a.txt"],"repo":"svc-a","group":"payments","checks":[0]},
                         {"title":"B","description":"update service b","owned_files":["svc-b/b.txt"],"checks":[0]}
                     ]})
                 }

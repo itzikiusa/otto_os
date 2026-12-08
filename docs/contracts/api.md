@@ -7794,8 +7794,8 @@ carries `goal` (string or null), `pull_requests`
 change per review round, one decimal; `score` is null when the reviewer gave
 none; the review stop rule never reads it). A task also carries
 `group` (string: the service it belongs to, or its feature slice; `""` when
-the plan gave none; on a run over several repositories it defaults to the
-task's repository folder), `context` (string) and `bet` (null, or `{hypothesis, expected,
+the plan gave none; on a run over several repositories it is the task's
+repository folder, so Tasks and Checklist group by repository), `context` (string) and `bet` (null, or `{hypothesis, expected,
 cost, kill_if, measured, kept, note}` on Moonshot bets). A run started in a
 folder that is not in Git but holds repositories side by side (up to three
 levels down) works over all of them: its `context_digest` carries `repos`

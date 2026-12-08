@@ -235,7 +235,8 @@ impl Stage<'_> {
                     let mut task = self.task(s.tasks.len() + 1, planned.task);
                     task.context = task_context(&planned.read_first, &planned.notes);
                     task.bet = planned.bet.as_ref().map(super::moonshot::bet_draft);
-                    if !planned.group.trim().is_empty() {
+                    // Over several repositories a task's group is its repository.
+                    if !self.repo.multi() && !planned.group.trim().is_empty() {
                         task.group = planned.group.trim().to_string();
                     }
                     ids.push(task.id.clone());
