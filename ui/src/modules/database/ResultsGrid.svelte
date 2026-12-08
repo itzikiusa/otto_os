@@ -1419,7 +1419,22 @@
     return items;
   }
   const exportMenu = (e: MouseEvent): void => showMenu(e, exportItems());
+  let gridView = $state<{ revealColumn: (ci: number) => void } | null>(null);
+  /** C-211 / C-212: a searchable list of the columns — jump to one, or tick which are shown. */
+  function columnsMenu(btn: HTMLElement | null, go: boolean): void {
+    const names = result?.columns.map((c) => c.name) ?? [];
+    const setHidden = (next: string[]) => { hiddenCols.showAll(hideScope, colKey); for (const n of next) hiddenCols.hide(hideScope, colKey, n, names); };
+    const empty = liveRows.length ? names.filter((_n, ci) => liveRows.every((r) => r[ci] == null)) : [];
+    const items: MenuItem[] = go ? names.flatMap((n, ci) => (hiddenNow.includes(n) ? [] : [{ label: n, action: () => gridView?.revealColumn(ci) }])) : [
+      { label: 'Show all columns', icon: 'eye', pinned: true, disabled: !hiddenNow.length, action: () => setHidden([]) },
+      { label: `Hide empty columns (${empty.length})`, icon: 'eyeOff', pinned: true, disabled: !empty.length, title: 'Columns that are NULL in every loaded row', action: () => setHidden([...new Set([...hiddenNow, ...empty])]) },
+      { separator: true, pinned: true },
+      ...names.map((n) => ({ label: n, checked: !hiddenNow.includes(n), action: () => setHidden(hiddenNow.includes(n) ? hiddenNow.filter((x) => x !== n) : [...hiddenNow, n]) })),
+    ];
+    setTimeout(() => ctxMenu.showAt(btn, items, { filter: true, filterPlaceholder: 'Find a column…' }));
+  }
   function moreMenu(e: MouseEvent): void { // a phone keeps the view switch + filter in the toolbar, the rest here
+    const btn = e.currentTarget as HTMLElement | null;
     const items: MenuItem[] = viewport.isPhone ? [...(mode === 'grid' ? [{ label: 'Filter row', icon: 'filter', checked: filterRow, action: toggleFilterRow }, { label: 'Row detail', icon: 'info', checked: showDetail, action: toggleDetail }] : []), ...(flow.insert.target ? [{ label: engine === 'mongodb' ? 'Insert document' : 'Add row', icon: 'plus', action: () => void flow.insert.open() }] : []), { separator: true }, ...exportItems(), { separator: true }] : [];
     if (engine === 'mongodb' && connectionId) {
       items.push({ label: 'Aggregate pipeline…', icon: 'layers', action: () => (pipelineOpen = true) });
@@ -1442,6 +1457,8 @@
         action: () => (expandJson = !expandJson),
       });
     }
+    if (mode === 'grid') items.push({ label: 'Go to column…', icon: 'search', action: () => columnsMenu(btn, true) });
+    if (hosted && hideScope) items.push({ label: hiddenNow.length ? `Columns… (${hiddenNow.length} hidden)` : 'Columns…', icon: 'columns', action: () => columnsMenu(btn, false) });
     items.push({ label: 'Find in results', icon: 'search', hint: '⌘F', action: () => findInPage.show() }, { separator: true });
     items.push({ label: 'Send to running agent…', icon: 'send', action: sendToRunningAgent });
     // Same gate as the editor's Ask AI buttons: the DB Assistant runs an agent.
@@ -1875,6 +1892,7 @@
     {:else}
       <div class="grid-body" class:mini>
         <GridView
+          bind:this={gridView}
           {result}
           {liveRows}
           {viewRows}

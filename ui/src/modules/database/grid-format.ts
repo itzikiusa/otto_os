@@ -91,6 +91,12 @@ export function rowNumberWidthCh(totalRows: number): number {
   return Math.max(3, digits) + 1;
 }
 
+/** A display order with the pinned columns (still shown) moved to the front, in pin order. */
+export function pinFirst(base: number[], pinned: readonly number[]): number[] {
+  if (pinned.length === 0) return base;
+  return [...pinned.filter((ci) => base.includes(ci)), ...base.filter((ci) => !pinned.includes(ci))];
+}
+
 /** Move `from` to `to` in a column order (display positions). */
 export function moveColumn(order: number[], from: number, to: number): number[] {
   if (from === to || from < 0 || to < 0 || from >= order.length || to >= order.length) return order;

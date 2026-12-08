@@ -294,3 +294,39 @@ test('Messages lists every statement of a batch and opens one', async ({ page },
   await expect(page.locator('.rg-msgs')).toHaveCount(0);
   await expect(page.locator('.rg-switch .rg-seg').nth(1)).toHaveAttribute('aria-selected', 'true');
 });
+
+// C-211: Go to column scrolls a far-right column of a 120-column result into view.
+test('Go to column brings a far column into view', async ({ page }, info) => {
+  test.skip(info.project.name !== 'desktop-browser', 'desktop-browser only');
+  const columns = Array.from({ length: 120 }, (_, i) => ({ name: i === 118 ? 'zz_far_total' : `c${i}`, type_hint: 'INT' }));
+  await openRows(page, 5, 'SELECT 1', columns, (r) => columns.map((_, i) => r * 1000 + i));
+  await page.getByRole('button', { name: 'More result actions' }).click();
+  await page.getByRole('menuitem', { name: 'Go to column…' }).click();
+  await page.getByLabel('Find a column…').fill('far');
+  await page.getByRole('menuitem', { name: 'zz_far_total' }).click();
+  await expect(page.locator('.grid thead th', { hasText: 'zz_far_total' })).toBeInViewport();
+  await expect(page.locator('.grid tbody td.kbd-focus')).toHaveText('118');
+});
+
+// C-212: the Columns chooser finds columns by name, toggles them and hides all-NULL ones.
+test('the Columns chooser hides found columns and empty ones', async ({ page }, info) => {
+  test.skip(info.project.name !== 'desktop-browser', 'desktop-browser only');
+  const columns = Array.from({ length: 30 }, (_, i) => ({ name: i === 29 ? 'always_null' : `col_${i}`, type_hint: 'INT' }));
+  await openRows(page, 4, 'SELECT 1', columns, (r) => columns.map((_, i) => (i === 29 ? null : r + i)));
+  const heads = page.locator('.grid thead tr:first-child th:not(.rownum):not(.hpad):not(.fill)');
+  await expect(heads).toHaveCount(30);
+  const choose = async (q: string, name: string) => {
+    await page.getByRole('button', { name: 'More result actions' }).click();
+    await page.getByRole('menuitem', { name: /^Columns…/ }).click();
+    await page.getByLabel('Find a column…').fill(q);
+    await page.getByRole('menuitemcheckbox', { name, exact: true }).click();
+  };
+  await choose('l_1', 'col_12');
+  await choose('l_1', 'col_17');
+  await expect(heads).toHaveCount(28);
+  await page.getByRole('button', { name: 'More result actions' }).click();
+  await page.getByRole('menuitem', { name: 'Columns… (2 hidden)' }).click();
+  await page.getByRole('menuitem', { name: 'Hide empty columns (1)' }).click();
+  await expect(heads).toHaveCount(27);
+  await expect(page.locator('.grid thead th', { hasText: 'always_null' })).toHaveCount(0);
+});

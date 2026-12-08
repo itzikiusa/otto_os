@@ -21,7 +21,7 @@
   import type { EditFlow } from './EditFlow.svelte';
   import { CELL_MAX, cellDisplay, cellStr, clip, copyWithToast, isComplex, previewJson, SET_EMPTY } from './results-format';
   import { registerFindProvider } from '../../lib/findProviders';
-  import { autoWidthCh, columnKind, columnZone, edgeAt, MIN_CH, moveColumn, rowNumberWidthCh, visibleOrder, withHidden, type ColumnKind } from './grid-format';
+  import { autoWidthCh, columnKind, columnZone, edgeAt, MIN_CH, moveColumn, pinFirst, rowNumberWidthCh, visibleOrder, withHidden, type ColumnKind } from './grid-format';
   import { buildCell, editorCell, hpadCell, sameSig, widthStyle } from './grid-cells';
   import { cellRange, navTarget, nextCell, paintFocus, paintRange, rangeStats, rangeTsv, type GridPos } from './grid-range';
   import { layoutOf, layoutState, readLayout, writeLayout } from './grid-layout';
@@ -197,13 +197,7 @@
   const baseCols = $derived(
     visibleOrder(order.length === result.columns.length ? order : result.columns.map((_c, i) => i), result.columns, hidden),
   );
-  const cols = $derived.by(() => {
-    if (pinnedCols.length === 0) return baseCols;
-    const pinSet = new Set(pinnedCols);
-    const pinned = pinnedCols.filter((ci) => baseCols.includes(ci));
-    const rest = baseCols.filter((ci) => !pinSet.has(ci));
-    return [...pinned, ...rest];
-  });
+  const cols = $derived(pinFirst(baseCols, pinnedCols));
   const pinOffsets = $derived.by(() => {
     const out = new Map<number, number>();
     let offset = 0;
@@ -374,6 +368,15 @@
   });
   const colStart = $derived(colWindow[0]);
   const colEnd = $derived(colWindow[1]);
+  /** C-211: put the cursor on result column `ci` and scroll it into view. */
+  export function revealColumn(ci: number): void {
+    const c = cols.indexOf(ci);
+    if (c < 0 || !scrollEl) return;
+    [anchor, focusCell] = [null, { r: focusCell?.r ?? 0, c }];
+    ensureColVisible(c);
+    scrollEl.focus({ preventScroll: true });
+    void tick().then(() => scrollEl?.querySelector('tbody td.kbd-focus')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }));
+  }
   /** Bring display column `pos` into the horizontal viewport (keyboard cursor). */
   function ensureColVisible(pos: number): void {
     if (!scrollEl || !hvirt) return;
