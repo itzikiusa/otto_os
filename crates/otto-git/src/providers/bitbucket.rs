@@ -1,6 +1,7 @@
 //! Bitbucket Cloud 2.0 client (api.bitbucket.org/2.0).
 //!
-//! Auth: HTTP Basic with `username:app-password`. PR id is the provider-native
+//! Auth: HTTP Basic with `username:token` — Atlassian e-mail + API token
+//! (or a legacy app password with its Bitbucket username). PR id is the provider-native
 //! numeric id. Inline comments use `inline: {path, to: line}`; replies use
 //! `parent: {id}`. Merge strategies: merge_commit | squash | fast_forward
 //! (`rebase` is mapped to fast_forward — Bitbucket has no true rebase merge).

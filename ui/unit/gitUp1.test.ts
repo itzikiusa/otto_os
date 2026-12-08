@@ -95,3 +95,10 @@ test('G-354 / G-356: running checks and unpushed local commits are reasons that 
   st.readiness = { unpushed: 0 };
   assert.deepEqual([...st.mergeReasons()], []);
 });
+
+test('G-353 / G-351: the account form asks for what the forges issue today', async () => {
+  const text = (await import('node:fs')).readFileSync(new URL('../src/modules/git/GitAccounts.svelte', import.meta.url), 'utf8');
+  assert.match(text, /bitbucket: 'API token with pull request read\/write scopes .*username = your Atlassian e-mail/);
+  assert.doesNotMatch(text, /App password/);
+  assert.match(text, /placeholder="https:\/\/gitlab\.example\.com"/);
+});
