@@ -1,6 +1,6 @@
 // Pure side-effect preflight classifier for Workflow graphs. Identifies
 // outward/mutating steps (live product_publish, git_pr, post_review_comments,
-// http_request / api_run, prod db_query, channel_notify — including loop inner steps) for canvas badges and the
+// http_request / api_run, prod db_query, db_execute, channel_notify — including loop inner steps) for canvas badges and the
 // RunInputPanel "What this run will touch" summary.
 import type { Connection, WorkflowGraph, WorkflowNode } from '../../lib/api/types';
 
@@ -98,6 +98,17 @@ function classifyStep(
         danger,
       };
     }
+    case 'db_execute': {
+      const conn = dbConnections?.find((c) => c.id === strParam(params, 'connection_id'));
+      return {
+        nodeId,
+        nodeName,
+        kind,
+        badge: 'Writes DB',
+        summary: `Writes to database “${conn?.name || 'a saved connection'}”`,
+        danger: true,
+      };
+    }
     case 'db_query': {
       const connId = strParam(params, 'connection_id');
       if (!connId || !dbConnections?.length) return null;
@@ -162,13 +173,13 @@ export function graphSideEffects(
   return out.sort((a, b) => Number(b.danger) - Number(a.danger));
 }
 
-/** Whether a graph contains any `db_query` node (top-level or inside a loop). */
+/** Whether a graph contains any DB step (`db_query` / `db_execute`) (top-level or inside a loop). */
 export function graphHasDbQuery(graph: WorkflowGraph | null | undefined): boolean {
   if (!graph?.nodes?.length) return false;
   return graph.nodes.some((n) => {
-    if (n.kind === 'db_query') return true;
+    if (n.kind === 'db_query' || n.kind === 'db_execute') return true;
     if (n.kind !== 'loop') return false;
     const steps = (n.params as { steps?: { kind?: string }[] } | undefined)?.steps;
-    return Array.isArray(steps) && steps.some((s) => s?.kind === 'db_query');
+    return Array.isArray(steps) && steps.some((s) => s?.kind === 'db_query' || s?.kind === 'db_execute');
   });
 }
