@@ -93,7 +93,7 @@
   import { composerStopKey, isStopChord } from './stopKeys';
   import { failureView, turnErrorItem } from './turnFailure';
 
-  const FlowMonitorView = lazyComponent(() => import('../flows/ThreadFlowMonitor.svelte'));
+  const FlowStoryView = lazyComponent(() => import('../flows/FlowStory.svelte'));
   const RuntimeQuestions = lazyComponent(() => import('./RuntimeQuestions.svelte'));
 
   interface Props {
@@ -569,14 +569,13 @@
     <div class="rt-stream" bind:this={streamEl} data-runtime-stream>
       <div class="rt-col">
         <LoadState what="conversation" loading={!p && !loadError} error={p ? staleError : loadError} empty={!p} onretry={() => runtimeViews.retry(sessionId)}>
-          {#if showInlineFlow}
-            <LazyMount lazy={FlowMonitorView} what="the flow monitor" variant="panel" props={{ sessionId, workspaceId: session?.workspace_id ?? null, inline: true, visible: focused }} />
-          {:else if rows.length === 0}
-            <EmptyState
+          {#if isFlowRoot}<LazyMount lazy={FlowStoryView} what="the flow’s story" variant="panel" props={{ sessionId, workspaceId: session?.workspace_id ?? null }} />{/if}
+          {#if rows.length === 0}
+            {#if !isFlowRoot}<EmptyState
               icon="threads"
               title="Start the conversation"
               body="Replies, tool calls and approvals stream here as the agent works."
-            />
+            />{/if}
           {:else if p}
             <RuntimeHistoryBar
               {sessionId} hasOlder={p.hasOlder} olderTurns={p.olderTurns} {loadingOlder} totalRows={rows.length}

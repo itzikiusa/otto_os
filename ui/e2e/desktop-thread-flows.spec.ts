@@ -446,8 +446,9 @@ test('a working Flow family rises above Pinned, then a Flow question stays visib
 
   await root.click();
   const thread = page.getByTestId('runtime-thread-flow-root');
-  // A lifecycle notice exists in the snapshot, but no chat messages yet.
-  await expect(thread.getByTestId('thread-flow-inline-monitor').getByTestId('flow-monitor-status')).toHaveText('Paused');
+  // A lifecycle notice exists in the snapshot, but no chat messages yet: the body is the flow's story.
+  await expect(thread.getByTestId('flow-story')).toBeVisible();
+  await expect(page.getByTestId('thread-flow-banner').getByTestId('thread-flow-status')).toHaveText('Paused');
   const ts = '2026-12-04T08:01:00Z';
   for (const id of ['flow-worker', 'waiting-worker']) {
     const event: RuntimeEvent = {

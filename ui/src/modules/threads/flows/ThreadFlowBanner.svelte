@@ -4,12 +4,11 @@
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { plural } from '../../../lib/plural';
   import { viewport } from '../../../lib/stores/viewport.svelte';
+  import { scrollBehavior } from '../../../lib/motion';
   import { threads } from '../threadsStore.svelte';
   import FlowBadge from './FlowBadge.svelte';
   import { controlFlow, flowControlsPending, hasFlowReply } from './flowControls.svelte';
   import { checkCounts, flowCounts, runIsLive, runMeta, stagesShown, stepMeta, type MonitorTab } from './flowModel';
-  import { openFlowThread } from './flowNav';
-  import { phaseAgentThreads } from './flowPhaseThreads';
   import { threadFlows } from './threadFlowsStore.svelte';
 
   let { sessionId, workspaceId }: { sessionId: string; workspaceId: string } = $props();
@@ -29,7 +28,6 @@
   const stages = $derived(snap ? stagesShown(snap.steps) : null);
   /** Checks that need a decision and open questions: one alert, landing on the checklist first. */
   const waiting = $derived((checks?.needsYou ?? 0) + (counts?.openQuestions ?? 0));
-  const phaseThreads = $derived(snap ? phaseAgentThreads(snap) : null);
   const current = $derived(
     snap?.steps.find((s) => s.id === run?.current_step_id)
       ?? snap?.steps.find((s) => s.status === 'running' || s.status === 'waiting_input' || s.status === 'failed')
@@ -43,6 +41,13 @@
   function openMonitor(tab?: MonitorTab): void {
     if (run && tab) threadFlows.setTab(run.id, tab);
     threads.setInspectorTab('flow');
+  }
+
+  /** A stage chip reads that stage in the story below (FlowStory); one not reached yet opens Steps. */
+  function showStage(id: string): void {
+    const el = document.getElementById(`flow-story-stage-${id}`);
+    if (el) el.scrollIntoView({ block: 'start', behavior: scrollBehavior() });
+    else openMonitor('agents');
   }
 
   function moreMenu(e: MouseEvent): void {
@@ -116,15 +121,14 @@
     {#if !collapsed}
       <ol class="tfb-steps" aria-label="Phases">
         {#each stages?.shown ?? [] as s (s.id)}
-          {@const sid = phaseThreads?.get(s.id)}
           {@const sm = stepMeta(s.status)}
           <li>
             <button
               type="button"
               class="btn small ghost tfb-step"
               aria-current={s.id === current?.id ? 'step' : undefined}
-              title="{s.title} · {sm.label} · {sid ? 'Open thread' : 'Open in Monitor'}"
-              onclick={() => sid ? void openFlowThread(sid) : openMonitor('agents')}
+              title="{s.title} · {sm.label}"
+              onclick={() => showStage(s.id)}
             >
               <span class="ellipsis">{s.title}{s.iteration > 0 && (s.status === 'running' || s.status === 'waiting_input') ? ` · round ${s.iteration}` : ''}</span><FlowBadge meta={sm} />
             </button>

@@ -42,7 +42,7 @@ Every built-in flow goes through the same stages:
 | Summary | The final report, and the offer to open a pull request. |
 
 The blueprint can drop stages a run does not need, for example Review for a
-one-line docs change, and says why. The flow bar and the Agents tab list only
+one-line docs change, and says why. The flow bar and the Steps tab list only
 the stages that run; the dropped ones sit behind **N not needed** with their
 reasons. A read-only preset never builds, Verify runs whenever a check is
 open, and Summary always runs. A looping stage shows its round, such as
@@ -245,6 +245,30 @@ it. Clear the shortcut to keep the preset available through the picker. For API
 launches, exact preset IDs take priority, then workspace shortcuts, then global
 shortcuts.
 
+## The story
+
+The flow's root thread reads as the whole run, top to bottom: what you asked,
+then each stage (with its round on a loop) and every worker thread it opened,
+in order — who it is (role, provider · model), what it worked on, its state,
+time and tokens. Questions and answers, check decisions, review scores and the
+pull request sit between them where they happened. A thread the flow used for
+several turns (a repair turn, a follow-up) is one entry.
+
+A finished entry is one line with what it came to; open it (click, or Enter on
+the row) to read the thread itself — the prompt it was given and everything it
+did, in the normal Threads view — and write to it with its own composer. A
+running entry is open. **Open thread** shows it full size.
+
+- While the flow's turn runs in a thread, its composer is closed: the flow
+  reads that thread's last reply as the agent's report, so a message then would
+  replace the report. Approvals and questions in it stay answerable.
+- After the turn, a message starts a normal turn in that thread. The flow does
+  not read it — except after a failure: **Continue** takes the failed step's
+  latest worker's reply after the failure as the step's result if it is the
+  JSON report. **Use last reply** imports from the root thread.
+
+The stage chips in the flow bar jump to their stage in the story.
+
 ## Follow the run
 
 The flow bar shows the stages, checks passed, task and question counts, token
@@ -254,7 +278,7 @@ usage, lock wait and machine health. Choose **Monitor** for the Flow Monitor.
 |---|---|
 | Checklist | The goal and every check with its evidence. Decide on stuck checks, answer checks you judge, add or edit checks. |
 | Tasks | Each slice's status, owned paths, assigned agent, skill evidence and review notes. Open linked worker threads to see the work. |
-| Agents | The stages that run, with their rounds, and every agent the flow started. |
+| Steps | The stages that run, with their rounds and summaries. Every agent is in the story. |
 | Questions | Answer or dismiss an open clarification. Work resumes when every blocking question is settled. If enabled, the conductor answers eligible questions from project evidence and hands the rest to you. |
 | Findings | Reviewers, and each finding's claim, location, verifier evidence, duplicates and fix. |
 | Summary | The report, the pull request, measured comparisons, token estimates, and disk, CPU and RAM readings. |

@@ -460,7 +460,7 @@ test('phone: active & failed Flow thread keeps composer visible (incl. keyboard 
     ['questions', 'Should we include staging clusters or production only?'],
     ['review', 'Unbounded slice allocation in hot parser loop'],
     ['summary', 'Baseline captured and 2 hot paths optimized.'],
-    ['agents', 'Baseline scan'],
+    ['agents', 'Every agent’s thread is in the flow’s story.'],
   ] as const;
   for (const [tab, text] of tabs) {
     await mon.getByTestId(`flow-tab-${tab}`).tap();
@@ -478,8 +478,9 @@ test('phone: active & failed Flow thread keeps composer visible (incl. keyboard 
     }
   }
   await shot(page, 'flow-monitor-agents');
-  await panel.getByTestId('flow-agent-open-baseline-agent').tap();
+  await panel.getByTestId('flow-open-story').tap();
   await expect(inspector).toBeHidden();
+  await thread.getByTestId('flow-story-open-baseline-agent').tap();
   await expect(page.getByTestId('runtime-thread-flow-perf-child')).toBeVisible();
   const back = page.getByTestId('threads-back-to-parent');
   await expect(back).toBeVisible();

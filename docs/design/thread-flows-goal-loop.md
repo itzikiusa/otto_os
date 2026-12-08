@@ -700,6 +700,48 @@ How the flow uses it:
   Summary reports how much of the change was decided by tools and how much by
   judgment.
 
+## The story in the main thread (added 2026-12-08)
+
+The owner: "in the main workflow thread, i want to see the whole threads which
+we opened, and the entire flow, not only see there the tasks, and links from
+there, but the full: first prompt given, that he opened the first planning
+thread and so on, for each one, with full history. user may still interact
+with it."
+
+- The root thread's body is the story: the request, a header per stage (round
+  on a loop), one entry per worker thread in the order it was opened, and the
+  run's questions, check decisions, review scores and pull requests between
+  them by time. It is built from the snapshot (`flows/flowStory.ts`); no wire
+  field was added. A turn's stage is the stage whose title starts its label
+  (the time window settles a tie); its round is read from the engine's job key
+  (`lens-2-…`, `verifier-3-…`).
+- An open entry is the worker thread itself through the Threads embed
+  (`EmbeddedRuntimeThread`): the same timeline, tool rows, images and composer.
+  Closed entries mount and load nothing; running ones start open.
+- **Interaction rules**, read from the daemon:
+  - The engine's turn waits until the thread settles, including anything
+    queued (`unattended.rs` header), and takes the LAST turn's reply as the
+    report (`unattended.rs:635` → `step_runner.rs:618` →
+    `engine/agents.rs:239`). A message queued during the flow's turn would
+    become that last turn and be parsed as the report; steering is not
+    guaranteed (a provider that refuses queues it, `RuntimeThread.svelte:351`).
+    So while a flow turn runs in a thread its composer is closed, with that
+    reason; approval and question cards stay answerable.
+  - After the turn the thread is closed (`executor.rs` `runner.close`); a
+    message reopens it and runs a normal turn the flow does not read. If the
+    engine starts another turn in that thread meanwhile (a follow-up), its
+    `run_turn` is refused (`unattended.rs:275`) and the engine retries in a
+    fresh thread (`engine/agents.rs:192`): no wrong reply, only lost context.
+  - After a failure, plain **Continue** reads the failed step's latest worker
+    for a completed reply after the failure and adopts it if it is the JSON
+    report (`service.rs:692`); the entry says so. **Use last reply** reads the
+    root thread only.
+- Folded away: the Agents tab's per-agent cards (the tab is now **Steps**,
+  with a link to the story), the banner's stage links into a guessed phase
+  thread (`flowPhaseThreads.ts`, removed: a chip now scrolls to its stage),
+  flow workers in the root's "Delegated work" strip, and the inline monitor in
+  an empty root (the monitor stays in the inspector).
+
 ## Compatibility
 
 - Running and finished runs keep their stored configuration and step rows.

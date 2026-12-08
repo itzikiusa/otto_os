@@ -1,6 +1,5 @@
 <script lang="ts">
-  // Flow Monitor — the Threads inspector surface 'flow' (lazy), and inline in
-  // an empty Flow root thread: the thread's flow — its objective, why it
+  // Flow Monitor — the Threads inspector surface 'flow' (lazy): the thread's flow — its objective, why it
   // stopped — in six views (Checklist · Tasks · Agents · Questions · Review &
   // findings · Summary & health), all patched live from `thread_flow_updated`.
   import { untrack } from 'svelte';
@@ -25,12 +24,10 @@
   interface Props {
     sessionId: string | null;
     workspaceId: string | null;
-    /** In a thread's body (an empty Flow root) rather than the inspector: the host scrolls. */
-    inline?: boolean;
     /** False while off screen (a closed inspector): findings only count as seen when shown. */
     visible?: boolean;
   }
-  let { sessionId, workspaceId, inline = false, visible = true }: Props = $props();
+  let { sessionId, workspaceId, visible = true }: Props = $props();
 
   $effect(() => {
     const sid = sessionId;
@@ -72,7 +69,7 @@
   const tabs = $derived([
     { id: 'checklist' as const, label: 'Checklist', count: alerts?.checks ? `${alerts.checks} need you` : checks?.total ? `${checks.passed}/${checks.total}` : undefined, title: 'Goal, checks and evidence', testid: 'flow-tab-checklist' },
     { id: 'tasks' as const, label: 'Tasks', count: snap?.tasks.length || undefined, testid: 'flow-tab-tasks' },
-    { id: 'agents' as const, label: 'Agents', title: 'Steps & every agent', count: live ? `${live} live` : snap?.agents.length || undefined, testid: 'flow-tab-agents' },
+    { id: 'agents' as const, label: 'Steps', title: 'The stages and how each went', count: live ? `${live} live` : snap?.agents.length || undefined, testid: 'flow-tab-agents' },
     { id: 'questions' as const, label: 'Questions', count: alerts?.questions ? `${alerts.questions} open` : undefined, title: alerts?.questions ? 'Waiting for your answer' : undefined, testid: 'flow-tab-questions' },
     { id: 'review' as const, label: 'Findings', title: 'Review agents & findings', count: alerts?.newFindings ? `${alerts.newFindings} new` : snap?.findings.length || undefined, testid: 'flow-tab-review' },
     { id: 'summary' as const, label: 'Summary', title: 'Summary, before/after, tokens & machine health', count: alerts?.ended && snap?.run.summary_markdown ? 'ready' : undefined, testid: 'flow-tab-summary' },
@@ -83,7 +80,7 @@
   const uid = $props.id();
 </script>
 
-<div class="tfm" class:inline data-testid={inline ? 'thread-flow-inline-monitor' : 'thread-flow-monitor'}>
+<div class="tfm" data-testid="thread-flow-monitor">
   {#if !snap && lookup?.loading}
     <div class="tfm-pad"><Skeleton rows={4} height={24} /></div>
   {:else if !snap && lookup?.error}
@@ -188,9 +185,6 @@
     display: flex;
     flex-direction: column;
   }
-  .tfm.inline {
-    flex: none;
-  }
   .tfm-pad {
     padding: 12px 14px;
   }
@@ -293,8 +287,5 @@
     min-block-size: 0;
     overflow-y: auto;
     padding: 10px 12px;
-  }
-  .tfm.inline .tfm-body {
-    overflow-y: visible;
   }
 </style>
