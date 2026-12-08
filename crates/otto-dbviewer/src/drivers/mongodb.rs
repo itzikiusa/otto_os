@@ -1894,8 +1894,10 @@ impl MongoDriver {
         if !status.success() {
             // The script's own prints ARE the diagnostic (e.g. a "[FAIL] idx…"
             // line before an assertion throws) — surface the tail of both
-            // streams, not just stderr.
+            // streams, not just stderr. A syntax error's code frame can echo
+            // the connect prelude, so the credential-bearing URI is scrubbed.
             let clip = |s: &str| -> String {
+                let s = scrub_uri(s, &uri);
                 let t = s.trim();
                 let start = t
                     .char_indices()
@@ -2223,6 +2225,14 @@ fn mongosh_invocation(cfg: &ResolvedConfig, node: Option<&str>) -> Result<String
         uri.push_str(&format!("{sep}proxyHost=127.0.0.1&proxyPort={port}"));
     }
     Ok(uri)
+}
+
+/// Replaces the connection URI (raw or as the prelude's JSON literal) in mongosh output.
+fn scrub_uri(text: &str, uri: &str) -> String {
+    let literal = Value::String(uri.to_string()).to_string();
+    let literal = &literal[1..literal.len() - 1];
+    text.replace(uri, "<connection uri>")
+        .replace(literal, "<connection uri>")
 }
 
 /// The one-line prelude prepended to a mongosh script so the 0600 temp FILE —
