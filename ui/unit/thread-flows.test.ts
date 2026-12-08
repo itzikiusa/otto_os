@@ -1023,5 +1023,8 @@ test('apiEvidence turns the daemon\'s API client run into step rows and an autom
   assert.equal(model.apiEvidence({ ...ev, api: undefined }), null);
   const api = { title: 'Health', kind: 'api', priority: 'high' };
   assert.match(model.presetCheckProblem(api), /command/);
-  assert.equal(model.presetCheckProblem({ ...api, requests: [{ name: 'health', url: '{{base_url}}/health' }] }), null);
+  const health = { name: 'health', url: '{{base_url}}/health' };
+  assert.match(model.presetCheckProblem({ ...api, requests: [health] }), /assertion/);
+  const status = { kind: 'status', op: 'eq', value: 200 };
+  assert.equal(model.presetCheckProblem({ ...api, requests: [{ ...health, assertions: [status] }] }), null);
 });

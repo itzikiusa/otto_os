@@ -5788,10 +5788,15 @@ fn preset_checks_are_validated_like_a_persons_check() {
     assert!(crate::presets::validate(&config).is_err());
     config.checks = vec![check("api", Some("  "))];
     assert!(crate::presets::validate(&config).is_err());
-    // An api check with requests needs no command.
+    // An api check with requests needs no command, but each request needs
+    // an assertion: with none, any answer (a 500 too) would pass.
     let mut planned = check("api", None);
     planned.requests =
         vec![serde_json::from_value(json!({"name":"health","url":"{{base_url}}/health"})).unwrap()];
+    config.checks = vec![planned.clone()];
+    assert!(crate::presets::validate(&config).is_err());
+    planned.requests[0].assertions =
+        serde_json::from_value(json!([{"kind":"status","op":"eq","value":200}])).unwrap();
     config.checks = vec![planned];
     crate::presets::validate(&config).unwrap();
     config.checks = vec![check("inspect", None); 101];
@@ -8851,8 +8856,11 @@ async fn the_api_check_tool_serves_only_the_runs_own_workers_on_loopback() {
     let (svc, id, _fs) = held_run().await;
     let mut req = add_req("Health answers", CheckKind::Api);
     req.command = None;
-    req.requests =
-        vec![serde_json::from_value(json!({"name":"health","url":"{{base_url}}/health"})).unwrap()];
+    req.requests = vec![
+        serde_json::from_value(json!({"name":"health","url":"{{base_url}}/health",
+            "assertions":[{"kind":"status","op":"eq","value":200}]}))
+        .unwrap(),
+    ];
     let check = svc.add_check(&id, req).await.unwrap();
     let ctx = ApiCtx::new(svc.clone());
     let call = |session: Option<&'static str>, cid: String, url: &'static str| {

@@ -1727,6 +1727,7 @@ pub(crate) fn check_fields(check: &ThreadFlowCheck, commanded: bool) -> Result<(
         let valid = |r: &CheckRequest| {
             !r.name.trim().is_empty()
                 && !r.url.trim().is_empty()
+                && !r.assertions.is_empty()
                 && r.assertions.iter().all(|a| {
                     matches!(a.kind.as_str(), "status" | "duration_ms")
                         || a.kind == "json_path" && a.path.is_some()
@@ -1734,8 +1735,8 @@ pub(crate) fn check_fields(check: &ThreadFlowCheck, commanded: bool) -> Result<(
         };
         if !check.requests.iter().all(valid) {
             return Err(Error::Invalid(
-                "each request needs a name and a url; assertions are status, duration_ms or \
-                 json_path with a path"
+                "each request needs a name, a url and at least one assertion; assertions are \
+                 status, duration_ms or json_path with a path"
                     .into(),
             ));
         }
