@@ -178,6 +178,22 @@ async fn remove_refuses_a_risky_worktree_until_forced_and_keeps_the_branch() {
     sh(&repo, &["rev-parse", "--verify", "refs/heads/feat/wt"]);
 }
 
+/// G-300: a worktree named through a symlinked parent or with a trailing
+/// slash is still this repo's worktree.
+#[tokio::test]
+async fn inspect_matches_a_worktree_through_a_symlink_or_trailing_slash() {
+    let (tmp, repo) = fixture();
+    let wt = add_wt(&repo, "wt-link", "feat/link");
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(wt.parent().unwrap(), &link).unwrap();
+    let via = link.join(wt.file_name().unwrap());
+    let git = LocalGit::new(&repo);
+    git.worktree_inspect(via.to_str().unwrap()).await.unwrap();
+    git.worktree_inspect(&format!("{}/", wt.display()))
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn remove_takes_a_clean_worktree_with_ignored_bulk_without_force() {
     let (_tmp, repo) = fixture();
