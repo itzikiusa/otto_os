@@ -64,7 +64,8 @@ In his words, condensed:
 
 - Merging Thread Flows with the Workflows engine. The criterion vocabulary is
   borrowed; the engines stay separate.
-- Multi-repository runs. A run keeps one folder and one Git root.
+- A task that spans repositories. Several repositories side by side are
+  supported with one task per repository (see "Several repositories").
 - An MCP tool that lets an agent drive the live browser. Screenshots come
   from what the repository can already run (see Evidence).
 - Changing how worktrees, file ownership, heavy lock, watchdog and token
@@ -527,6 +528,75 @@ including some automation".
   the live browser is person-only). Screenshots still come from the
   repository's tooling.
 - Starting the service from the daemon. The verifier's shell does it.
+
+## Per-task verification, review score, several repositories (added 2026-12-08)
+
+The owner's words: "the tasks/verification can be per task … we have 20
+tasks, involving 4 services, group them, or by feature. 1. create relevant
+agents to implement. 2. once an agent completes, verify vs the verification
+that all is done and the requirement is met, send back to the agent if not.
+3. complete re-verification once all is complete, send back to agents if not
+(or new agents). 4. review: 3 rounds is not a must; if no issues after round
+1 — and we should have minimal issues, as verification should have caught a
+lot — we stop after 1; a score should be given. 5. offer PR; more than one
+microservice should be supported."
+
+### Groups
+
+The blueprint gives every task a `group`: the service it belongs to, or the
+feature slice when the work is in one service. Tasks and checks are shown
+grouped (a check's group is that of its linked tasks; checks that span
+groups or link to none are "Whole change"). A group is a label, not a unit
+of execution: tasks still run in parallel by ownership.
+
+### Verify each task when its agent finishes
+
+- When an implementer finishes a task, the checks linked to that task alone
+  are verified at once, in that task's worktree, by the verifier (never the
+  implementer's thread), with the same pass rules and evidence as the Verify
+  stage.
+- A failed check goes back to the same implementer thread with the evidence.
+  The task is not integrated until its checks pass or its attempts
+  (`MAX_TASK_FIXES`) are used up; then it is integrated as it stands and the
+  failing checks stay `failed` for the Verify stage, which has fixers and
+  the decision.
+- This replaces the opinion-based per-task review as the default per-task
+  gate. A blueprint can still ask for a per-task review; it runs after the
+  task's checks pass.
+- Checks linked to several tasks, or to none, are verified only in the
+  Verify stage, which re-verifies everything on the integrated tree. A check
+  that passed per task is verified again there: integration can break it.
+
+### Review: stop when clean, give a score
+
+- After a round and its skeptic pass, review ends when no confirmed blocker
+  or major finding exists. Confirmed minors are fixed in one pass with no
+  further lens round. A further round happens only after confirmed blocker
+  or major findings, up to `review_fix_iterations`.
+- Each lens returns a score from 0 to 10 with a one-line reason. Scores are
+  stored per round and lens and shown in Findings and Summary with the reason
+  review stopped. The score is the reviewer's opinion; the stop rule uses
+  confirmed findings only.
+
+### Several repositories (stage 1)
+
+- A flow started in a folder that is not a repository but contains
+  repositories (services side by side) runs in multi-repository mode. A flow
+  started inside a repository behaves exactly as before.
+- Every task belongs to one repository: all its files fall under one of
+  them, and the blueprint names it. Each repository has its own baseline,
+  worktrees, integration lock, written-files record and end tree.
+- Verification, the gate and review get a workspace that mirrors the parent
+  folder, one worktree per repository, so a check that spans services can run
+  with all of them side by side. Loose files in the parent folder are copied
+  in read-only and cannot be owned by a task.
+- Fix tasks own one repository each.
+- Summary offers one pull request per repository the run wrote to, each with
+  its own preview and confirmation; one failing leaves the others
+  unaffected.
+- Not in stage 1: a task that spans repositories, Moonshot on a
+  multi-repository run, linked or ordered PRs, repositories outside the flow
+  folder.
 
 ## Compatibility
 
