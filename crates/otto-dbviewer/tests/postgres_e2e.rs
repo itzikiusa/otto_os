@@ -739,3 +739,33 @@ async fn postgres_types_render_as_the_server_prints_them() {
         .expect("run");
     assert_eq!(res.rows[0][0], json!("2024-01-15 07:00:00-05"));
 }
+
+/// RETURNING / parenthesised SELECT rows come back with the affected count
+/// instead of only "N row(s) affected" (C-027).
+#[tokio::test]
+#[ignore]
+async fn postgres_returning_rows_reach_the_grid() {
+    if gated() {
+        return;
+    }
+    let d = PostgresDriver::default();
+    let res = d
+        .run(
+            &cfg(),
+            &query(
+                "CREATE TEMP TABLE otto_ret (id int, name text); \
+                 INSERT INTO otto_ret VALUES (1, 'a') RETURNING id, name",
+            ),
+        )
+        .await
+        .expect("run");
+    let ins = &res.more_results[0];
+    assert_eq!(ins.columns.len(), 2);
+    assert_eq!(ins.rows, vec![vec![json!(1), json!("a")]]);
+    assert_eq!(ins.rows_affected, Some(1));
+    let res = d
+        .run(&cfg(), &query("(SELECT 1) UNION (SELECT 2) ORDER BY 1"))
+        .await
+        .expect("run");
+    assert_eq!(res.rows, vec![vec![json!(1)], vec![json!(2)]]);
+}

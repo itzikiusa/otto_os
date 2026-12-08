@@ -871,7 +871,7 @@ impl Driver for PostgresDriver {
             )
         } else {
             (
-                run_write(&pool, statement, active_schema, token).await,
+                run_write(&pool, statement, max_rows, active_schema, token).await,
                 None,
             )
         };
@@ -1902,6 +1902,7 @@ async fn run_read(
 async fn run_write(
     pool: &sqlx::PgPool,
     statement: &str,
+    max_rows: usize,
     active_schema: Option<&str>,
     token: &CancelToken,
 ) -> Result<QueryResult> {
@@ -1911,7 +1912,13 @@ async fn run_write(
     if types::sql_leaves_session_state(statement) {
         conn.close_on_drop();
     }
-    exec_write_conn(&mut conn, statement).await
+    exec_write_conn(
+        &mut conn,
+        statement,
+        max_rows,
+        &mut types::ByteBudget::default(),
+    )
+    .await
 }
 
 /// Execute a true multi-statement batch (>1 statement) on ONE shared session, in
@@ -1958,7 +1965,7 @@ async fn run_batch(
                 out.result
             })
         } else {
-            exec_write_conn(&mut conn, stmt).await
+            exec_write_conn(&mut conn, stmt, max_rows, &mut budget).await
         };
         match outcome {
             Ok(mut r) => {
@@ -2327,13 +2334,49 @@ fn pg_cell(
     hit.unwrap_or_else(|| pg_value_to_json(row, idx, limit, cells_truncated))
 }
 
-async fn exec_write_conn(conn: &mut sqlx::PgConnection, statement: &str) -> Result<QueryResult> {
-    let res = sqlx::query(sqlx::AssertSqlSafe(statement))
-        .execute(&mut *conn)
-        .await
-        .map_err(types::upstream)?;
-    let affected = res.rows_affected();
-    let mut result = QueryResult::message(format!("{affected} row(s) affected"));
+/// Run a statement the read classifier did not take. `… RETURNING`, `CALL`
+/// with OUT parameters and `(SELECT …) UNION …` return rows: they are kept
+/// (capped by `max_rows` and the response `budget`) beside the affected
+/// count (C-027). Every row is read to the end — stopping early would abort
+/// the write. Simple-query protocol, so no named statement is left behind.
+async fn exec_write_conn(
+    conn: &mut sqlx::PgConnection,
+    statement: &str,
+    max_rows: usize,
+    budget: &mut types::ByteBudget,
+) -> Result<QueryResult> {
+    use futures_util::TryStreamExt as _;
+    let mut stream = sqlx::raw_sql(sqlx::AssertSqlSafe(statement)).fetch_many(&mut *conn);
+    let (mut result, mut decoders, mut kept) = (QueryResult::empty(), Vec::new(), Vec::new());
+    let mut affected = 0;
+    while let Some(step) = stream.try_next().await.map_err(types::upstream)? {
+        match step {
+            sqlx::Either::Left(done) => affected += done.rows_affected(),
+            sqlx::Either::Right(row) => {
+                if decoders.is_empty() {
+                    for col in row.columns() {
+                        result
+                            .columns
+                            .push(Column::typed(col.name(), col.type_info().name()));
+                        decoders.push(pg_cell_decoder(col.type_info().name()));
+                    }
+                }
+                if kept.len() >= max_rows {
+                    result.truncated = true;
+                } else if !budget.charge_row(raw_row_json_len(&row, &decoders)) {
+                    result.truncated = true;
+                    result.truncated_reason = Some(types::TruncatedReason::Bytes);
+                } else {
+                    kept.push(row);
+                }
+            }
+        }
+    }
+    if result.columns.is_empty() {
+        result = QueryResult::message(format!("{affected} row(s) affected"));
+    } else {
+        (result.rows, result.cells_truncated) = decode_pg_rows(&kept, &decoders);
+    }
     result.rows_affected = Some(affected);
     Ok(result)
 }
