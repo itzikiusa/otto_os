@@ -983,7 +983,35 @@ fn checklist_summary(checks: &[ThreadFlowCheck]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{cites_line, metric_value};
+    use super::{cites_line, judge, metric_value};
+    use crate::engine::GateCheck;
+    use crate::types::{CheckKind, ThreadFlowCheck};
+    use serde_json::json;
+
+    #[test]
+    fn a_ui_check_from_the_builders_thread_does_not_pass() {
+        let check: ThreadFlowCheck = serde_json::from_value(json!({"id":"c","run_id":"r",
+            "seq":1,"title":"Shows the toggle","detail":"","kind":"ui","priority":"medium",
+            "command":null,"how":"","expect":"","metric":null,"source":"plan","task_ids":[],
+            "status":"pending","attempts":1,"rounds_allowed":3,"preexisting":false,
+            "evidence":[],"triage":null,"decision":null,
+            "created_at":"2026-12-08T00:00:00Z","updated_at":"2026-12-08T00:00:00Z"}))
+        .unwrap();
+        assert_eq!(check.kind, CheckKind::Ui);
+        let reply = GateCheck {
+            passed: true,
+            ..Default::default()
+        };
+        let files = ["shot.png".to_string()];
+        let verdict = |own| judge(&check, Some(&reply), &[], None, None, own, &files);
+        assert!(verdict(false).passed);
+        let own = verdict(true);
+        assert!(
+            !own.passed && own.summary.contains("built the change"),
+            "{}",
+            own.summary
+        );
+    }
 
     #[test]
     fn metrics_and_citations_are_read_strictly() {

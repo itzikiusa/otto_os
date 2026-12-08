@@ -5963,6 +5963,84 @@ async fn a_ui_check_passes_only_on_a_copied_image() {
     ));
 }
 
+/// A check the regression pass reopens gets fresh fix rounds: it failed
+/// only after its own rounds were spent, and is fixed instead of stuck.
+#[tokio::test]
+async fn a_regression_pass_grants_fresh_rounds() {
+    let checklist = json!([
+        {"title":"Tests pass","kind":"command","command":"cargo test"},
+        {"title":"a.txt keeps its header","kind":"inspect"},
+    ]);
+    let counts: Arc<Mutex<std::collections::HashMap<String, usize>>> = Arc::default();
+    let executor = checklist_executor(
+        plan(checklist, true, json!({})),
+        Arc::new(move |turn, n, _, _| {
+            let mut counts = counts.lock().unwrap();
+            let (mut rows, mut ran) = (Vec::new(), Vec::new());
+            for (id, kind) in verifier_rows(&turn.prompt) {
+                let count = {
+                    let c = counts.entry(kind.clone()).or_default();
+                    *c += 1;
+                    *c
+                };
+                if kind == "command" {
+                    // Fails once, so a fix changes the tree.
+                    ran.push(observed("cargo test", i32::from(count == 1), "out"));
+                    rows.push(json!({"id":id,"passed":true,"command":"cargo test"}));
+                } else {
+                    // The regression pass finds it broken once.
+                    rows.push(json!({"id":id,"passed":count != 2,"evidence":"a.txt:1 holds it"}));
+                }
+            }
+            verifier_output(turn, n, rows, ran)
+        }),
+    );
+    let (svc, id, _fs) = start_checklist_run(executor, json!({"verify_fix_rounds":2})).await;
+    let done = until(&svc, &id, RunStatus::Completed).await;
+    let inspect = &done.checks[1];
+    let rounds: Vec<_> = inspect.evidence.iter().map(|e| e.passed).collect();
+    assert_eq!(rounds, [true, false, true]);
+    assert_eq!(
+        (inspect.status, inspect.rounds_allowed),
+        (CheckStatus::Passed, 3)
+    );
+}
+
+/// Without a Git checkout the verifier writes into the flow folder; its
+/// evidence folder is gone once the round is recorded.
+#[tokio::test]
+async fn a_run_without_git_removes_the_evidence_folder_from_the_flow_folder() {
+    let checklist = json!([{"title":"Settings shows the toggle","kind":"ui"}]);
+    let executor = checklist_executor(
+        plan(checklist, true, json!({})),
+        Arc::new(|turn, n, ids, _| {
+            let dir = turn.cwd.join(".otto-flow-evidence").join(&ids[0]);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("shot.png"), b"png").unwrap();
+            let rows = vec![json!({"id":ids[0],"passed":true,"files":["shot.png"]})];
+            verifier_output(turn, n, rows, Vec::new())
+        }),
+    );
+    let (svc, _, fs) = setup(executor).await;
+    let folder = fs.path().join("plain");
+    std::fs::create_dir_all(&folder).unwrap();
+    let req = request(
+        &folder,
+        vec![
+            step("tasks", StepKind::TaskList),
+            step("implement", StepKind::Implement),
+            step("verify", StepKind::VerifyGate),
+            step("summary", StepKind::FinalSummary),
+        ],
+        json!({}),
+    );
+    let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
+    let done = until(&svc, &id, RunStatus::Completed).await;
+    assert_eq!(done.checks[0].status, CheckStatus::Passed);
+    assert_eq!(done.checks[0].evidence[0].files, ["shot.png"]);
+    assert!(!folder.join(".otto-flow-evidence").exists());
+}
+
 #[tokio::test]
 async fn an_inspect_pass_needs_a_citation_from_a_thread_that_did_not_build() {
     let checklist = json!([{"title":"Guard is in place","kind":"inspect"}]);

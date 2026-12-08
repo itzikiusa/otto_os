@@ -475,3 +475,17 @@ impl Stage<'_> {
             .await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::gains;
+    use crate::types::MetricDirection;
+
+    #[test]
+    fn with_no_reference_nothing_gains() {
+        assert!(!gains(None, Some(1.0), MetricDirection::Lower, 5.0));
+        assert!(!gains(Some(100.0), None, MetricDirection::Lower, 5.0));
+        assert!(gains(Some(100.0), Some(90.0), MetricDirection::Lower, 5.0));
+        assert!(!gains(Some(100.0), Some(97.0), MetricDirection::Lower, 5.0));
+    }
+}
