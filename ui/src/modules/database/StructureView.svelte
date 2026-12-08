@@ -20,6 +20,7 @@
   import type { DbForeignKey, DbIndexDef, SchemaNode } from '../../lib/api/types';
   import { copyTextOrThrow } from '../../lib/clipboard';
   import { quoteIdent, stringLiteral } from '../../lib/database/sql-dialect';
+  import { indexEditSql, pgIndexFromDef, pgIndexHasExtras } from './table-designer-sql';
 
   const scope = $derived(databaseAccessChild(database.selectedObjectPath ?? database.activeDb));
   const canSchema = $derived(!!database.selectedConnId && resourceAccess.can('connection',database.selectedConnId,'db_schema','database','edit',scope));
@@ -651,17 +652,49 @@
       `This will drop the index ${idx.name}. Press Run to apply.`,
     );
   }
-  // Prepare a CREATE INDEX / createIndex statement (preceded by the DROP when
-  // editing) and open it in a query tab for the user to review and run.
+  /** The CREATE for an edited index. Postgres rebuilds from pg_get_indexdef
+   *  when the keys are untouched (expressions, INCLUDE, DESC, opclass, WITH stay
+   *  verbatim); when they changed but the original has such parts, it opens the
+   *  original definition to edit by hand instead of dropping them silently. */
+  function editedCreate(editing: DbIndexDef, keysUntouched: boolean): string {
+    const def = editing.definition;
+    if (engine === 'postgres' && typeof def === 'string' && (keysUntouched || pgIndexHasExtras(def))) {
+      const fromDef = pgIndexFromDef(def, q(effectiveIdxName), idxUnique);
+      if (fromDef) {
+        return keysUntouched
+          ? fromDef
+          : `-- This index has parts the builder cannot represent (expressions, INCLUDE,\n-- DESC, opclass, WITH): edit its definition below.\n${fromDef}`;
+      }
+    }
+    const create = createIndexStmt(effectiveIdxName, idxCols, idxUnique, editing);
+    // A MySQL functional key part has no column name, so the builder cannot carry it.
+    return engine === 'mysql' && editing.columns.includes('')
+      ? `-- This index has an expression key part the builder cannot carry: add it back below.\n${create}`
+      : create;
+  }
+  // Prepare a CREATE INDEX / createIndex statement (or the edit of an existing
+  // index) and open it in a query tab for the user to review and run.
   function buildIndex(): void {
     if (!detail || idxCols.length === 0) return;
     const editing = idxEditing;
-    const create = createIndexStmt(effectiveIdxName, idxCols, idxUnique, editing);
-    const stmt = editing ? `${dropIndexStmt(editing)}\n${create}` : create;
+    let stmt = createIndexStmt(effectiveIdxName, idxCols, idxUnique, editing);
+    if (editing) {
+      const orig = editing.columns.filter((c) => c !== '');
+      const keysUntouched = idxConds.length === 0 && idxCols.length === orig.length && idxCols.every((c, i) => c === orig[i]);
+      stmt = indexEditSql(engine, {
+        tableRef: qualifiedObj(),
+        idxRef: objSchema ? `${q(objSchema)}.${q(editing.name)}` : q(editing.name),
+        oldName: editing.name,
+        newName: effectiveIdxName,
+        drop: dropIndexStmt(editing),
+        create: editedCreate(editing, keysUntouched),
+        renameOnly: keysUntouched && idxUnique === editing.unique && effectiveIdxName !== editing.name,
+      });
+    }
     void database.openInNewTab(stmt, {
       name: editing ? `EDIT ${editing.name}` : effectiveIdxName,
     });
-    if (editing) {
+    if (editing && engine !== 'mysql' && engine !== 'postgres') {
       toasts.warn(
         'Review before running',
         `No engine edits an index in place — this drops ${editing.name} and recreates it. The table is unindexed on that key in between.`,

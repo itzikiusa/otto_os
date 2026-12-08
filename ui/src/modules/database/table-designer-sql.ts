@@ -281,3 +281,85 @@ export function designerSql(input: DesignerInput): string {
   if (engine === 'clickhouse') return clickhouseSql();
   return mysqlSql();
 }
+
+
+// ── Index edits (StructureView's index builder) ─────────────────────────────
+
+/** Split a Postgres `pg_get_indexdef` text into its key list and what follows
+ *  it before WHERE (INCLUDE / NULLS NOT DISTINCT / WITH / TABLESPACE); null when
+ *  the text is not that shape. Parens and quotes are balanced by hand. */
+function pgDefParts(def: string): { keys: string[]; rest: string } | null {
+  const using = /\sUSING\s+\w+\s*\(/i.exec(def);
+  if (!using) return null;
+  const keys: string[] = [];
+  let depth = 1;
+  let quote = '';
+  let start = using.index + using[0].length;
+  let i = start;
+  for (; i < def.length && depth > 0; i++) {
+    const ch = def[i];
+    if (quote) {
+      if (ch === quote) quote = '';
+    } else if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === '(') depth++;
+    else if (ch === ')') depth--;
+    else if (ch === ',' && depth === 1) {
+      keys.push(def.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  if (depth !== 0) return null;
+  keys.push(def.slice(start, i - 1).trim());
+  return { keys, rest: def.slice(i).split(/\sWHERE\s/i)[0].trim() };
+}
+
+/** True when a Postgres index has parts a plain column list cannot carry:
+ *  expression keys, DESC / NULLS ordering, an opclass or COLLATE, INCLUDE,
+ *  NULLS NOT DISTINCT, WITH (…) or TABLESPACE. */
+export function pgIndexHasExtras(def: string): boolean {
+  const p = pgDefParts(def);
+  return !p || p.rest !== '' || p.keys.some((k) => !/^(?:"(?:[^"]|"")+"|[a-z_][a-z0-9_$]*)$/.test(k));
+}
+
+/** Recreate a Postgres index from its `pg_get_indexdef` text under a new name
+ *  / UNIQUE, keeping every other part verbatim; null when it is not that shape. */
+export function pgIndexFromDef(def: string, nameSql: string, unique: boolean): string | null {
+  const t = def.trim().replace(/;$/, '');
+  const m = /^CREATE (?:UNIQUE )?INDEX (?:"(?:[^"]|"")+"|\S+) ON /i.exec(t);
+  return m ? `CREATE ${unique ? 'UNIQUE ' : ''}INDEX ${nameSql} ON ${t.slice(m[0].length)};` : null;
+}
+
+export interface IndexEdit {
+  tableRef: string;
+  /** The index as DROP INDEX / ALTER INDEX names it (Postgres: schema-qualified). */
+  idxRef: string;
+  oldName: string;
+  newName: string;
+  /** The statements StructureView builds for the old and the new index. */
+  drop: string;
+  create: string;
+  /** Only the name changed (same keys, unique and predicate). */
+  renameOnly: boolean;
+}
+
+/** Compose an index edit so the table is never left without it: a rename when
+ *  only the name changed; otherwise MySQL drops and adds in ONE ALTER, Postgres
+ *  wraps both in a transaction, and the other engines drop then create. */
+export function indexEditSql(engine: EngineLike, e: IndexEdit): string {
+  const qi = (s: string): string => quoteIdent(engine, s);
+  if (engine === 'mysql' && e.renameOnly && e.oldName !== 'PRIMARY') {
+    return `ALTER TABLE ${e.tableRef} RENAME INDEX ${qi(e.oldName)} TO ${qi(e.newName)};`;
+  }
+  if (engine === 'postgres' && e.renameOnly) return `ALTER INDEX ${e.idxRef} RENAME TO ${qi(e.newName)};`;
+  if (engine === 'postgres') return `BEGIN;\n${e.drop}\n${e.create}\nCOMMIT;`;
+  const alter = `ALTER TABLE ${e.tableRef} `;
+  const on = ` ON ${e.tableRef} `;
+  const at = e.create.indexOf('CREATE ');
+  const onAt = e.create.indexOf(on, at);
+  if (engine === 'mysql' && e.drop.startsWith(alter) && at >= 0 && onAt > at) {
+    const dropClause = e.drop.slice(alter.length).replace(/;$/, '');
+    const what = e.create.slice(at + 'CREATE '.length, onAt);
+    return `${e.create.slice(0, at)}${alter}${dropClause},\n  ADD ${what} ${e.create.slice(onAt + on.length)}`;
+  }
+  return `${e.drop}\n${e.create}`;
+}

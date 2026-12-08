@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { DbColumnDef } from '../src/lib/api/types.ts';
-import { designerSql, isGenerated, rowsFromColumns, seedDefault, type DesignerRow } from '../src/modules/database/table-designer-sql.ts';
+import { designerSql, indexEditSql, isGenerated, pgIndexFromDef, pgIndexHasExtras, rowsFromColumns, seedDefault, type DesignerRow } from '../src/modules/database/table-designer-sql.ts';
 
 // The Table Designer's ALTER generators against real `information_schema` /
 // catalog shapes (S16-302): MySQL reports defaults UNQUOTED, and its
@@ -120,4 +120,50 @@ test('MySQL: a generated column is renamed with RENAME COLUMN, never restated (C
   assert.doesNotMatch(sql, /GENERATED|CHANGE COLUMN/);
   // Type / default edits on it are not emitted (the row shows them read-only).
   assert.equal(alter('mysql', [col({ ...g, extra: 'STORED GENERATED' })], (r) => (r[0].type = 'text')), '');
+});
+
+test('Postgres index edit keeps expression, INCLUDE and ordering parts (C-366)', () => {
+  const expr = 'CREATE UNIQUE INDEX users_email ON public.users USING btree (lower((email)::text)) WHERE (deleted_at IS NULL)';
+  assert.ok(pgIndexHasExtras(expr));
+  assert.equal(
+    pgIndexFromDef(expr, '"users_email_ci"', true),
+    'CREATE UNIQUE INDEX "users_email_ci" ON public.users USING btree (lower((email)::text)) WHERE (deleted_at IS NULL);',
+  );
+  const inc = 'CREATE INDEX "Ord Idx" ON public.orders USING btree (customer_id DESC NULLS LAST) INCLUDE (total)';
+  assert.ok(pgIndexHasExtras(inc));
+  assert.equal(pgIndexFromDef(inc, '"ord_idx"', false), 'CREATE INDEX "ord_idx" ON public.orders USING btree (customer_id DESC NULLS LAST) INCLUDE (total);');
+  assert.ok(pgIndexHasExtras('CREATE INDEX t ON public.t USING btree (name text_pattern_ops)'));
+  assert.ok(pgIndexHasExtras('CREATE INDEX t ON public.t USING btree (a) WITH (fillfactor=70)'));
+  // Plain keys (and a predicate with parens) are representable.
+  assert.ok(!pgIndexHasExtras('CREATE INDEX t ON public.t USING btree (a, "B c") WHERE (a > 0)'));
+});
+
+test('Index edit is atomic: one MySQL ALTER, a Postgres transaction, a rename when only the name changed (C-369)', () => {
+  const my = {
+    tableRef: '`shop`.`orders`',
+    idxRef: '`idx_status`',
+    oldName: 'idx_status',
+    newName: 'idx_status',
+    drop: 'ALTER TABLE `shop`.`orders` DROP INDEX `idx_status`;',
+    create: 'CREATE UNIQUE INDEX `idx_status` ON `shop`.`orders` (`status`, `id`);',
+    renameOnly: false,
+  };
+  assert.equal(indexEditSql('mysql', my), 'ALTER TABLE `shop`.`orders` DROP INDEX `idx_status`,\n  ADD UNIQUE INDEX `idx_status` (`status`, `id`);');
+  assert.equal(
+    indexEditSql('mysql', { ...my, newName: 'by_status', renameOnly: true }),
+    'ALTER TABLE `shop`.`orders` RENAME INDEX `idx_status` TO `by_status`;',
+  );
+  const pg = {
+    tableRef: '"public"."orders"',
+    idxRef: '"public"."idx_status"',
+    oldName: 'idx_status',
+    newName: 'by_status',
+    drop: 'DROP INDEX "public"."idx_status";',
+    create: 'CREATE INDEX "by_status" ON "public"."orders" ("status");',
+    renameOnly: false,
+  };
+  assert.equal(indexEditSql('postgres', pg), `BEGIN;\n${pg.drop}\n${pg.create}\nCOMMIT;`);
+  assert.equal(indexEditSql('postgres', { ...pg, renameOnly: true }), 'ALTER INDEX "public"."idx_status" RENAME TO "by_status";');
+  // Mongo keeps its two calls.
+  assert.equal(indexEditSql('mongodb', { ...pg, drop: 'd', create: 'c' }), 'd\nc');
 });
