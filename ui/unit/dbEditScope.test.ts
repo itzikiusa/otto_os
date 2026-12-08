@@ -157,3 +157,26 @@ test('a unique NOT NULL index stands in for a missing primary key', () => {
     key([{ name: 'u', columns: ['gone'], unique: true }]),
   ]) assert.match(k, /no primary key or unique NOT NULL key/);
 });
+
+// C-263: a comment or a "--" inside a literal no longer makes a result read-only.
+test('comments and literals do not hide a simple SELECT', () => {
+  const {parseSimpleSelect}=sqlModule();
+  assert.equal(JSON.stringify(parseSimpleSelect("-- note\nSELECT * FROM t WHERE x = 'a--b' /* c */")), '{"db":null,"table":"t"}');
+  assert.equal(JSON.stringify(parseSimpleSelect('SELECT * FROM t -- JOIN u')), '{"db":null,"table":"t"}');
+  assert.equal(JSON.stringify(parseSimpleSelect("SELECT * FROM t WHERE x = 'it''s; JOIN'", 'postgres')), '{"db":null,"table":"t"}');
+  assert.equal(parseSimpleSelect('SELECT * FROM t JOIN u ON t.id = u.id'), null);
+  assert.equal(parseSimpleSelect('SELECT * FROM t /* x */ JOIN u ON true'), null);
+});
+
+// C-285: quoted names with a dash, a space, a non-ASCII letter or a doubled quote.
+test('quoted identifiers hold any character', () => {
+  const {parseSimpleSelect,sqlAdapter,qid}=sqlModule();
+  assert.equal(JSON.stringify(parseSimpleSelect('SELECT * FROM `shop`.`order-items`', 'mysql')), '{"db":"shop","table":"order-items"}');
+  assert.equal(JSON.stringify(parseSimpleSelect('SELECT * FROM "Order Items"', 'postgres')), '{"db":null,"table":"Order Items"}');
+  assert.equal(JSON.stringify(parseSimpleSelect('SELECT "créé", id FROM t', 'postgres')), '{"db":null,"table":"t"}');
+  assert.equal(JSON.stringify(parseSimpleSelect('SELECT * FROM `用户`', 'mysql')), '{"db":null,"table":"用户"}');
+  const odd=parseSimpleSelect('SELECT * FROM `a``b`', 'mysql');
+  assert.equal(odd.table, 'a`b');
+  const ctx={engine:'mysql',target:{...odd,pkCols:['id']},columns:[{name:'id'},{name:'n'}],liveRows:[[1,'x']],qid:(s:string)=>qid('mysql',s)};
+  assert.equal(sqlAdapter.buildUpdate([{rowIdx:0,patch:{cells:new Map([[1,'y']])}}],ctx).sql, "UPDATE `a``b` SET `n` = 'y' WHERE `id` = 1 AND `n` = 'x';");
+});
