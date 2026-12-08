@@ -133,34 +133,45 @@ export function prCacheSnapshot(): [string, number][] {
   return [...prCache].map(([k, e]) => [k, e.bytes]);
 }
 
-const PREF_IGNORE_WS = 'otto_pr_ignore_ws';
-let ignoreWs = ((): boolean => {
-  try {
-    return localStorage.getItem(PREF_IGNORE_WS) === '1';
-  } catch {
-    return false;
-  }
-})();
-const wsListeners = new Set<() => void>();
-export function prIgnoreWhitespace(): boolean {
-  return ignoreWs;
-}
-export function setPrIgnoreWhitespace(v: boolean): void {
-  if (v === ignoreWs) return;
-  ignoreWs = v;
-  try {
-    localStorage.setItem(PREF_IGNORE_WS, v ? '1' : '0');
-  } catch {
-    /* blocked storage: the choice just doesn't persist */
-  }
-  for (const fn of wsListeners) fn();
-}
-export function onPrWhitespaceChange(fn: () => void): () => void {
-  wsListeners.add(fn);
-  return () => {
-    wsListeners.delete(fn);
+/** A device-wide on/off preference in localStorage, with change listeners. */
+function boolPref(key: string) {
+  let on = ((): boolean => {
+    try {
+      return localStorage.getItem(key) === '1';
+    } catch {
+      return false;
+    }
+  })();
+  const listeners = new Set<() => void>();
+  return {
+    get: (): boolean => on,
+    set(v: boolean): void {
+      if (v === on) return;
+      on = v;
+      try {
+        localStorage.setItem(key, v ? '1' : '0');
+      } catch {
+        /* blocked storage: the choice just doesn't persist */
+      }
+      for (const fn of listeners) fn();
+    },
+    /** Subscribe to changes (returns the unsubscribe). */
+    on(fn: () => void): () => void {
+      listeners.add(fn);
+      return () => {
+        listeners.delete(fn);
+      };
+    },
   };
 }
+const prWs = boolPref('otto_pr_ignore_ws');
+export const prIgnoreWhitespace = prWs.get;
+/** Change the preference; the Code tab (onPrWhitespaceChange) re-reads its diff. */
+export const setPrIgnoreWhitespace = prWs.set;
+export const onPrWhitespaceChange = prWs.on;
+/** "Hide whitespace changes" for local (working tree) diffs — its own switch,
+ *  since hunk staging is off while it is on. */
+export const localWs = boolPref('otto_local_ignore_ws');
 const prCacheKey = (repoId: string, num: number, ws: boolean): string => `${repoId}#${num}${ws ? '~ws' : ''}`;
 
 function prEntry(repoId: string, num: number, head?: string | null, ws = false): PrEntry {

@@ -9,6 +9,7 @@
   import { announceShown } from '../../../lib/announce.svelte';
   import DiffViewer from '../DiffViewer.svelte';
   import { splitPath } from './wipTree';
+  import { localWs } from '../../../lib/diff/diff-load';
 
   interface Props {
     path: string;
@@ -61,11 +62,14 @@
     {#if loading && !diff}
       <div class="wp-diff-skel"><Skeleton rows={5} height={20} /></div>
     {:else if diff && diff.files.length > 0}
-      <DiffViewer {diff} {repoId} {loadFile} {wip} />
+      <DiffViewer {diff} {repoId} {loadFile} {wip} canIgnoreWs />
     {:else if error}
       <LoadState variant="compact" what="this file’s diff" {error} empty {onretry} />
     {:else}
-      <div class="wp-diff-empty">No textual diff for this file.</div>
+      <div class="wp-diff-empty">
+        {#if localWs.get()}Only whitespace changed. <button type="button" class="btn small ghost" onclick={() => localWs.set(false)}>Show whitespace changes</button>
+        {:else}No textual diff for this file.{/if}
+      </div>
     {/if}
   </div>
 </div>

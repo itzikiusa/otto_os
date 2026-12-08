@@ -78,33 +78,33 @@
    sideways as one unit; every row spans the widest line so add/del tints
    reach the end, and the gutters stay pinned while the code scrolls. */
 @media (min-width: 1025px) {
-  .diff-root.pr.nowrap .dtable {
+  .diff-root.nowrap .dtable {
     display: grid;
     grid-template-columns: minmax(100%, max-content);
     overflow-x: auto;
   }
-  .diff-root.pr.nowrap .dtable .vrow .code {
+  .diff-root.nowrap .dtable .vrow .code {
     white-space: pre;
     word-break: normal;
   }
-  .diff-root.pr.nowrap .dtable:not(.split) .vrow {
+  .diff-root.nowrap .dtable:not(.split) .vrow {
     grid-template-columns: 42px 42px 16px max-content;
   }
-  .diff-root.pr.nowrap .dtable:not(.split) .vrow .gut,
-  .diff-root.pr.nowrap .dtable:not(.split) .vrow .sign {
+  .diff-root.nowrap .dtable:not(.split) .vrow .gut,
+  .diff-root.nowrap .dtable:not(.split) .vrow .sign {
     position: sticky;
     z-index: 1;
     background: var(--surface);
   }
-  .diff-root.pr.nowrap .dtable:not(.split) .vrow .gut.old { inset-inline-start: 0; }
-  .diff-root.pr.nowrap .dtable:not(.split) .vrow .gut.new { inset-inline-start: 42px; }
-  .diff-root.pr.nowrap .dtable:not(.split) .vrow .sign { inset-inline-start: 84px; }
+  .diff-root.nowrap .dtable:not(.split) .vrow .gut.old { inset-inline-start: 0; }
+  .diff-root.nowrap .dtable:not(.split) .vrow .gut.new { inset-inline-start: 42px; }
+  .diff-root.nowrap .dtable:not(.split) .vrow .sign { inset-inline-start: 84px; }
   /* Side by side: each half scrolls on its own inside its column. */
-  .diff-root.pr.nowrap .dtable.split {
+  .diff-root.nowrap .dtable.split {
     display: block;
     overflow-x: visible;
   }
-  .diff-root.pr.nowrap .dtable .split-vrow .code.half {
+  .diff-root.nowrap .dtable .split-vrow .code.half {
     overflow-x: auto;
     scrollbar-width: thin;
   }

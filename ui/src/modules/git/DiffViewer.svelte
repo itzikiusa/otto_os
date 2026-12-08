@@ -54,7 +54,7 @@
   import { gitBridge } from '../../lib/diff/gitBridge.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import CommentThread from './CommentThread.svelte';
-  import { prDiffCacheNearCap, prIgnoreWhitespace, setPrIgnoreWhitespace, type DiffFileLoader } from '../../lib/diff/diff-load';
+  import { localWs, prDiffCacheNearCap, prIgnoreWhitespace, setPrIgnoreWhitespace, type DiffFileLoader } from '../../lib/diff/diff-load';
   import {
     COLLAPSE_ALL_FILES,
     COLLAPSE_ALL_LINES,
@@ -124,7 +124,8 @@
      *  is pinned to the file's status + line counts (+ patch hash once loaded),
      *  so a push that changes the file drops it; an untouched one stays viewed. */
     viewedStorageKey?: string;
-    /** PR mode: offer "Hide whitespace changes" (the host's loaders follow it). */
+    /** Offer "Hide whitespace changes" (the host's loaders follow it; outside
+     *  PR mode it is the local-diff switch and turns hunk staging off). */
     canIgnoreWs?: boolean;
     /** PR mode: inline AI review draft comments & persisted findings overlay (E-08). */
     aiOverlay?: DiffAiOverlayData;
@@ -160,8 +161,10 @@
   function toggleHideTests(): void { hideTests = !hideTests; writePref(PREF_HIDE_TESTS, hideTests); }
   function toggleWrap(): void { wrapLines = !wrapLines; writePref(PREF_WRAP, wrapLines); }
   /** Whitespace-only changes left out (diff-load.ts; the host re-reads its diff). */
-  let ignoreWs = $state(prIgnoreWhitespace());
-  function toggleWs(): void { ignoreWs = !ignoreWs; setPrIgnoreWhitespace(ignoreWs); }
+  let ignoreWs = $state(prMode ? prIgnoreWhitespace() : localWs.get());
+  function toggleWs(): void { ignoreWs = !ignoreWs; (prMode ? setPrIgnoreWhitespace : localWs.set)(ignoreWs); }
+  /** A whitespace-ignoring patch can't be staged by hunk index. */
+  const wsNoStage = $derived(!prMode && canIgnoreWs && ignoreWs);
   /** The files this view shows: everything, minus test files when hidden (PR mode). */
   const visibleFiles = $derived(prMode && hideTests ? diff.files.filter((f) => !isTestPath(f.path)) : diff.files);
   const hiddenTests = $derived(diff.files.length - visibleFiles.length);
@@ -1096,7 +1099,7 @@
 <div
   class="diff-root"
   class:pr={prMode}
-  class:nowrap={prMode && !wrapLines}
+  class:nowrap={!wrapLines}
   bind:this={rootEl}
   {@attach (el) => { el.addEventListener('keydown', onDiffKeydown); return () => el.removeEventListener('keydown', onDiffKeydown); }}
   role="region"
@@ -1246,13 +1249,15 @@
           <span class="grow"></span>
           <button
             class="hunk-btn"
-            disabled={applying}
+            disabled={applying || wsNoStage}
+            title={wsNoStage ? 'Show whitespace changes to stage parts of a file' : undefined}
             onclick={() => void applyHunk(r.eff, r.hi, r.hunk, w.target === 'staged' ? 'unstage' : 'stage')}
           >{selLabel(w.target === 'staged' ? 'Unstage' : 'Stage', r.file.path, r.hi)}</button>
           {#if w.target === 'worktree'}
             <button
               class="hunk-btn danger"
-              disabled={applying}
+              disabled={applying || wsNoStage}
+              title={wsNoStage ? 'Show whitespace changes to discard parts of a file' : undefined}
               onclick={() => void applyHunk(r.eff, r.hi, r.hunk, 'discard')}
             >{selLabel('Discard', r.file.path, r.hi)}</button>
           {/if}
@@ -1260,7 +1265,7 @@
       </div>
     {:else if r.kind === 'line'}
       {@const lang = langOf(r.file.path)}
-      {@const pick = !!wip && r.line.origin !== 'context'}
+      {@const pick = !!wip && !wsNoStage && r.line.origin !== 'context'}
       {@const act = wip ? (pick ? (e: MouseEvent) => selectLine(e, r.file.path, r.hi, r.li, r.line, (vs.loaded.get(r.file.path) ?? r.file).hunks[r.hi]?.lines) : null) : prMode && onAddComment ? () => gutterClick(r.file.path, r.line) : null}
       {@const picked = pick ? isSelected(r.file.path, r.hi, r.li) : undefined}
       <div
@@ -1399,6 +1404,10 @@
           <button class:active={mode === 'unified'} aria-pressed={mode === 'unified'} onclick={() => (mode = 'unified')}>Unified</button>
           <button class:active={mode === 'split'} aria-pressed={mode === 'split'} onclick={() => (mode = 'split')}>Side by side</button>
         </div>
+        <button class="icon-btn" aria-pressed={wrapLines} aria-label="Wrap long lines" title={wrapLines ? 'Long lines wrap (w) — click to scroll them sideways instead' : 'Long lines scroll sideways (w) — click to wrap them'} onclick={toggleWrap}><Icon name="wrap" size={14} /></button>
+      {/if}
+      {#if canIgnoreWs}
+        <button class="icon-btn" aria-pressed={ignoreWs} aria-label="Hide whitespace changes" title={ignoreWs ? 'Whitespace-only changes hidden, hunk staging off (i) — click to show them' : 'Hide whitespace-only changes (i)'} onclick={toggleWs}><Icon name="format" size={14} /></button>
       {/if}
     </div>
 

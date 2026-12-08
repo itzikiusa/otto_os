@@ -1459,6 +1459,7 @@ async fn diff_route_summary_per_file_and_memo() {
         old_path: old.map(str::to_string),
         summary: Some(summary),
         full: None,
+        ignore_whitespace: None,
     };
 
     let (c1, s1) = call(q("commit:HEAD", true, None, None)).await;
@@ -1487,6 +1488,16 @@ async fn diff_route_summary_per_file_and_memo() {
     // The worktree is never memoized.
     let (c3, _) = call(q("worktree", true, None, None)).await;
     assert_eq!(c3, "off");
+
+    // `ignore_whitespace` reaches git: an indentation-only edit has no hunks.
+    std::fs::write(dir.join("other.txt"), "  x\n").unwrap();
+    let ws = |on| DiffQuery {
+        ignore_whitespace: Some(on),
+        ..q("worktree", false, Some("other.txt"), None)
+    };
+    let hunks = |d: &DiffResp| d.files.iter().map(|f| f.hunks.len()).sum::<usize>();
+    assert_eq!(hunks(&call(ws(false)).await.1), 1);
+    assert_eq!(hunks(&call(ws(true)).await.1), 0);
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
 

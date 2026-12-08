@@ -2223,6 +2223,8 @@ struct DiffQuery {
     summary: Option<bool>,
     /// With `path`: lift the per-file cap to the hard ceiling.
     full: Option<bool>,
+    /// Leave whitespace-only changes out (`git diff -w`).
+    ignore_whitespace: Option<bool>,
 }
 
 impl DiffQuery {
@@ -2243,7 +2245,7 @@ impl DiffQuery {
             old_path,
             summary,
             caps,
-            ignore_whitespace: false,
+            ignore_whitespace: self.ignore_whitespace.unwrap_or(false),
         }
     }
 }
@@ -3677,6 +3679,7 @@ async fn pr_diff(
         old_path: q.old_path.clone(),
         summary: q.summary,
         full: q.full,
+        ignore_whitespace: None,
     }
     .opts();
     if ignore_ws && !ws_applied {
