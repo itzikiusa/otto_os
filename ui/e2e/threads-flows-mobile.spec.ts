@@ -63,6 +63,7 @@ function flowConfig() {
     keep_only_measured_wins: false,
     min_gain_pct: 5,
     explore_rounds: 4,
+    checks: [],
   };
 }
 

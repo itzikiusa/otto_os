@@ -3437,6 +3437,22 @@ async fn stored_budgets(svc: &FlowsService, id: &str) -> (u64, Vec<u64>) {
 }
 
 #[tokio::test]
+async fn a_preset_stored_before_checks_existed_still_sends_an_empty_list() {
+    let (svc, _, _) = setup(MockFlowExecutor::new(|_, _| json!({}))).await;
+    let stripped = sqlx::query(
+        "UPDATE thread_flow_presets SET config_json = json_remove(config_json, '$.checks')",
+    )
+    .execute(&svc.store.pool)
+    .await
+    .unwrap();
+    assert!(stripped.rows_affected() > 0);
+    for preset in crate::presets::list(&svc.store, None).await.unwrap() {
+        let wire = serde_json::to_value(&preset).unwrap();
+        assert_eq!(wire["config"]["checks"], json!([]), "{}", preset.id);
+    }
+}
+
+#[tokio::test]
 async fn legacy_600s_builtin_budgets_are_lifted_on_seed_and_after_restore() {
     let (svc, _, _) = setup(MockFlowExecutor::new(|_, _| json!({}))).await;
     // A workspace override keeps `builtin = 1` under its `@one` storage id.

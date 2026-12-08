@@ -47,6 +47,7 @@ function config() {
     shared_context_digest: true, enforce_skill_evals: true, use_heavy_lock: true, default_step_budget_secs: 600, max_total_tokens: null,
     min_free_disk_gb: 20, max_ram_percent: 92, read_only: false, capture_before_after: false, skills: [], instructions: '',
     verify_fix_rounds: 3, pause_after_planning: false, explore_on_miss: false, keep_only_measured_wins: false, min_gain_pct: 5, explore_rounds: 4,
+    checks: [],
   };
 }
 
