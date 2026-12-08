@@ -171,6 +171,12 @@ export function mapRefs(c: Clauses, f: (r: ColRef) => ColRef | null): Clauses {
   };
 }
 
+/** `alias.column` (a column picker's option key) back to a ref. */
+export function parseKey(k: string): ColRef {
+  const i = k.indexOf('.');
+  return { alias: k.slice(0, i), column: k.slice(i + 1) };
+}
+
 /** A card was renamed: every ref to its alias follows. */
 export function renameAlias(c: Clauses, from: string, to: string): Clauses {
   return mapRefs(c, (r) => (r.alias === from ? { ...r, alias: to } : r));
