@@ -36,13 +36,12 @@ fn gain_pct(from: f64, to: f64, direction: MetricDirection) -> f64 {
     delta / from.abs().max(f64::EPSILON) * 100.0
 }
 
-/// Whether `value` beats `best` by `min` percent; with no reference yet,
-/// any measured value does.
+/// Whether `value` beats `best` by `min` percent; with no reference,
+/// nothing does.
 fn gains(best: Option<f64>, value: Option<f64>, direction: MetricDirection, min: f64) -> bool {
     match (best, value) {
-        (_, None) => false,
-        (None, Some(_)) => true,
         (Some(best), Some(value)) => gain_pct(best, value, direction) >= min,
+        _ => false,
     }
 }
 

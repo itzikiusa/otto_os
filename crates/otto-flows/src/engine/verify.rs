@@ -229,11 +229,7 @@ impl Stage<'_> {
         let folder = cwd.clone().unwrap_or_else(|| PathBuf::from(&self.run.cwd));
         let mut verdicts = Vec::new();
         for (chunk, batch) in pending.chunks(BATCH).enumerate() {
-            use sha2::{Digest, Sha256};
-            let ids: Vec<_> = batch.iter().map(|c| (&c.id, c.updated_at)).collect();
-            let hash = Sha256::digest(serde_json::to_vec(&ids)?);
-            let hash: String = hash.iter().take(8).map(|b| format!("{b:02x}")).collect();
-            let key = format!("verifier-{round}-{chunk}-{hash}");
+            let key = format!("verifier-{round}-{chunk}-{}", digest(batch)?);
             let prompt = verifier_prompt(batch);
             let mut call = Call::new(AgentRole::Skeptic, &key, &prompt)
                 .assignment(self.verifier())
@@ -339,6 +335,9 @@ impl Stage<'_> {
             .await?;
         if recorded && let (Some(root), Some(path)) = (root, checkout.as_deref()) {
             self.service.remove_checkout(root, path).await;
+        } else if recorded && checkout.is_none() {
+            // No checkout to remove: the verifier wrote into the flow folder.
+            let _ = tokio::fs::remove_dir_all(folder.join(EVIDENCE_DIR)).await;
         }
         Ok(recorded)
     }
@@ -435,10 +434,6 @@ impl Stage<'_> {
 
     /// Ask why each stuck check still fails, then hand them to the person.
     pub(super) async fn triage(&self, round: u32, stuck: Vec<ThreadFlowCheck>) -> Result<bool> {
-        use sha2::{Digest, Sha256};
-        let ids: Vec<_> = stuck.iter().map(|c| (&c.id, c.updated_at)).collect();
-        let hash = Sha256::digest(serde_json::to_vec(&ids)?);
-        let hash: String = hash.iter().take(8).map(|b| format!("{b:02x}")).collect();
         let rows: Vec<_> = stuck
             .iter()
             .map(|c| {
@@ -465,7 +460,7 @@ impl Stage<'_> {
             "These checks still fail after their fix rounds. Do NOT edit files. For each, read the code and the evidence and say why it still fails, what it would take to make it pass, the effort (small, medium or large) and the risk of that fix. The person decides from this whether to fix, skip or drop it. Return triage: [{{id, why, to_fix, effort, risk}}] with one entry per id.\n{bets}Checks: {}",
             clip(&json!(rows).to_string(), 24_000)
         );
-        let key = format!("triage-{round}-{hash}");
+        let key = format!("triage-{round}-{}", digest(&stuck)?);
         let Some(receipt) = Box::pin(
             self.call(Call::new(AgentRole::Skeptic, &key, &prompt).assignment(self.verifier())),
         )
@@ -686,22 +681,24 @@ impl Stage<'_> {
                 Ok(false)
             })
             .await?;
-        if waiting {
-            let list = titles
+        let intro = format!(
+            "❓ Thread Flow needs your decision on {} check(s) that still fail ({}): fix, skip or mark not relevant.",
+            titles.len(),
+            self.spec.title
+        );
+        self.hold(if waiting { &titles } else { &[] }, &intro).await
+    }
+
+    /// Tell the person which checks the run waits on, then wait until it
+    /// runs again; false when it stopped.
+    async fn hold(&self, titles: &[String], intro: &str) -> Result<bool> {
+        if !titles.is_empty() {
+            let list: Vec<_> = titles
                 .iter()
                 .map(|t| format!("• {}", clip(t, 200)))
-                .collect::<Vec<_>>()
-                .join("\n");
-            self.service
-                .notify_root(
-                    self.run,
-                    &format!(
-                        "❓ Thread Flow needs your decision on {} check(s) that still fail ({}): fix, skip or mark not relevant.\n{list}",
-                        titles.len(),
-                        self.spec.title
-                    ),
-                )
-                .await;
+                .collect();
+            let message = format!("{intro}\n{}", list.join("\n"));
+            self.service.notify_root(self.run, &message).await;
         }
         Ok(Box::pin(self.when_runnable()).await?.is_some())
     }
@@ -737,22 +734,20 @@ impl Stage<'_> {
             if titles.is_empty() {
                 return Ok(true);
             }
-            let list = titles
-                .iter()
-                .map(|t| format!("• {}", clip(t, 200)))
-                .collect::<Vec<_>>()
-                .join("\n");
-            self.service
-                .notify_root(
-                    self.run,
-                    &format!("❓ Thread Flow waits for your verdict on these checks before its summary:\n{list}"),
-                )
-                .await;
-            if Box::pin(self.when_runnable()).await?.is_none() {
+            let intro = "❓ Thread Flow waits for your verdict on these checks before its summary:";
+            if !self.hold(&titles, intro).await? {
                 return Ok(false);
             }
         }
     }
+}
+
+/// A short key for these checks as they are now: an edit gives a new one.
+fn digest(checks: &[ThreadFlowCheck]) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let ids: Vec<_> = checks.iter().map(|c| (&c.id, c.updated_at)).collect();
+    let hash = Sha256::digest(serde_json::to_vec(&ids)?);
+    Ok(hash.iter().take(8).map(|b| format!("{b:02x}")).collect())
 }
 
 fn verifier_prompt(batch: &[ThreadFlowCheck]) -> String {
@@ -877,6 +872,9 @@ fn judge(
             }
             verdict
         }
+        _ if own_thread => {
+            fail("Verified from the thread that built the change; that does not count.".into())
+        }
         CheckKind::Ui => {
             let images = files.iter().filter(|f| is_image(f)).count();
             let passed = reply.passed && images > 0;
@@ -892,9 +890,6 @@ fn judge(
                 summary,
                 ..fail(String::new())
             }
-        }
-        _ if own_thread => {
-            fail("Verified from the thread that built the change; that does not count.".into())
         }
         _ => {
             let cited = cites_line(&note);
