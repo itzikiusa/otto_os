@@ -5652,6 +5652,7 @@ async fn the_coverage_turn_adds_replaces_and_flags_checks_once_across_a_restart(
                 .contains("checks that share a command name the same command verbatim")
         );
         assert!(calls[0].prompt.contains("Walk the verification ladder"));
+        assert!(calls[0].prompt.contains("no task may depend on another task's work"));
         assert_eq!(calls[1].role, AgentRole::PlanReviewer);
         assert!(
             calls[1].prompt.contains(IS_COVERAGE)
