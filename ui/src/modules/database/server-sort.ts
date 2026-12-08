@@ -48,6 +48,13 @@ export function withServerOrder(
   return tail ? `${head}\n${order}\n${tail}` : `${head}\n${order}`;
 }
 
+/** Whether the editor buffer holds exactly the statement that ran (a trailing
+ *  `;` aside) — only then may a rewrite of it replace the whole buffer. */
+export function bufferIsRan(buffer: string | null | undefined, ran: string | null | undefined): boolean {
+  const norm = (s: string | null | undefined) => (s ?? '').trim().replace(/;\s*$/, '');
+  return !!ran && norm(buffer) === norm(ran);
+}
+
 /** The rewrite for "Sort on server", only when the editor still holds exactly
  *  the statement on screen (so nothing else in the buffer is replaced) and the
  *  column name is unique in the result. */
@@ -59,8 +66,7 @@ export function serverSortSql(
   dir: 'asc' | 'desc',
   engine: EngineLike,
 ): string | null {
-  const norm = (s: string | null | undefined) => (s ?? '').trim().replace(/;\s*$/, '');
-  if (!ran || norm(buffer) !== norm(ran)) return null;
+  if (!ran || !bufferIsRan(buffer, ran)) return null;
   const name = columns[col]?.name;
   if (!name || columns.filter((c) => c.name === name).length !== 1) return null;
   return withServerOrder(ran, name, dir, engine);

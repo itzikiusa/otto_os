@@ -137,9 +137,16 @@
     }
   }
 
+  /** C-200: the widget's statement in a new query tab on its own connection (not run). */
+  async function openInTab(): Promise<void> {
+    await database.openConnection(widget.connection_id);
+    if (database.selectedConnId === widget.connection_id) database.newTab(widget.statement);
+  }
+
   function menu(e: MouseEvent): void {
     ctxMenu.show(e, [
       { label: 'Refresh', icon: 'refresh', action: () => void run(true) },
+      { label: 'Open in query tab', icon: 'external', action: () => void openInTab() },
       ...(canEdit && onedit ? [{ label: 'Edit…', icon: 'edit', action: () => onedit?.(widget) }] : []),
       ...(canEdit
         ? [

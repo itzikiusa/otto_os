@@ -297,7 +297,15 @@ export class EditFlow {
   pendingValue(rowIdx: number, colIdx: number): string | undefined {
     return this.pending.get(rowIdx)?.cells.get(colIdx);
   }
-  discardPending(): void { this.pending = new Map(); }
+  discardPending(): void { this.setPending(new Map()); }
+  // ⌘Z / ⇧⌘Z: every draft change replaces `pending` wholesale, so one step back is the Map before it.
+  private undoStack: Map<number, RowPatch>[] = []; private redoStack: Map<number, RowPatch>[] = []; private batching = false;
+  private record(before: Map<number, RowPatch>): void { this.undoStack = [...this.undoStack.slice(-99), before]; this.redoStack = []; }
+  private setPending(next: Map<number, RowPatch>): void { if (!this.batching) this.record(this.pending); this.pending = next; }
+  /** Step back (-1) or forward (1) through the drafts; false when there is no step. */
+  undoRedo(dir: -1 | 1): boolean { const [from, to] = dir < 0 ? [this.undoStack, this.redoStack] : [this.redoStack, this.undoStack]; const m = from.pop(); if (m) { to.push(this.pending); this.pending = m; } return !!m; }
+  /** Run `fn` as ONE undo step (a paste parks many cells). */
+  batchEdits(fn: () => void): void { const before = this.pending; this.batching = true; try { fn(); } finally { this.batching = false; } if (this.pending !== before) this.record(before); }
   /** The grid's view state is being parked (tab/view switch, unmount): a
    *  half-typed, changed cell draft becomes a pending change, not lost. */
   parkDraft(): Map<number, RowPatch> { const e = this.editing; if (e && this.liveRows[e.rowIdx]) this.commitEdit(); this.editing = null; return this.pending; }
@@ -315,7 +323,7 @@ export class EditFlow {
     const next = new Map(this.pending);
     if (p.cells.size + p.set.size + p.unset.size + p.rename.size === 0) next.delete(rowIdx);
     else next.set(rowIdx, p);
-    this.pending = next;
+    this.setPending(next);
   }
 
   /** Park a value directly (context menu Set NULL / Set empty) — review-gated like a typed draft. */
@@ -729,7 +737,7 @@ export class EditFlow {
       if (only && !only.has(row)) continue;
       if (next.get(row) === patch) next.delete(row);
     }
-    if (next.size !== this.pending.size) this.pending = next;
+    if (next.size !== this.pending.size) [this.pending, this.undoStack, this.redoStack] = [next, [], []]; // undo must not re-park written drafts
   }
 
   /** A batch that stopped on an error answered 200: name the statement, say
@@ -828,7 +836,7 @@ export class EditFlow {
   resetForResult(): void {
     this.selected = new Set();
     this.lastClickedIdx = null;
-    this.pending = new Map(); this.editing = null; // an open editor's index means another row now (pending-carry parks it first)
+    [this.pending, this.undoStack, this.redoStack] = [new Map(), [], []]; this.editing = null; // an open editor's index means another row now (pending-carry parks it first)
   }
 
   readonly allInViewSelected: boolean = $derived(

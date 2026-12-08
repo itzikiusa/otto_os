@@ -19,12 +19,16 @@
   import Icon from '../../lib/components/Icon.svelte';
   import type { QueryResult } from '../../lib/api/types';
   import type { EditFlow } from './EditFlow.svelte';
-  import { CELL_MAX, cellDisplay, cellStr, clip, copyWithToast, isComplex, previewJson } from './results-format';
+  import { CELL_MAX, cellDisplay, cellStr, clip, copyWithToast, isComplex, previewJson, SET_EMPTY } from './results-format';
   import { registerFindProvider } from '../../lib/findProviders';
-  import { autoWidthCh, columnKind, columnZone, edgeAt, MIN_CH, moveColumn, rowNumberWidthCh, visibleOrder, withHidden, type ColumnKind } from './grid-format';
-  import { buildCell, hpadCell, sameSig, widthStyle } from './grid-cells';
-  import { cellRange, nextCell, paintFocus, paintRange, rangeTsv, type GridPos } from './grid-range';
+  import { autoWidthCh, columnKind, columnZone, edgeAt, MIN_CH, moveColumn, pinFirst, rowNumberWidthCh, visibleOrder, withHidden, type ColumnKind } from './grid-format';
+  import { buildCell, editorCell, hpadCell, sameSig, widthStyle } from './grid-cells';
+  import { cellRange, navTarget, nextCell, paintFocus, paintRange, rangeStats, rangeTsv, type GridPos } from './grid-range';
   import { layoutOf, layoutState, readLayout, writeLayout } from './grid-layout';
+  import { catchPaste, parseTsv, pasteNote, planPaste, type PastePlan } from './grid-paste';
+  import { toasts } from '../../lib/toast.svelte';
+  import { toastError } from '../../lib/toastError';
+  import { plural } from '../../lib/plural';
 
   interface Props {
     result: QueryResult;
@@ -51,6 +55,8 @@
     onfocusrow?: (idx: number | null) => void;
     /** The keyboard/click cursor moved onto a column (its original column index). */
     onfocuscol?: (ci: number | null) => void;
+    /** C-210: footer stats of the selected range, null without one. */
+    onrange?: (stats: string | null) => void;
     oncellmenu: (e: MouseEvent, ci: number, v: unknown, rowIdx: number) => void;
     onheadermenu: (
       e: MouseEvent,
@@ -85,6 +91,7 @@
     oncolfocus,
     onfocusrow,
     onfocuscol,
+    onrange,
     oncellmenu,
     onheadermenu,
     oncyclesort,
@@ -190,13 +197,7 @@
   const baseCols = $derived(
     visibleOrder(order.length === result.columns.length ? order : result.columns.map((_c, i) => i), result.columns, hidden),
   );
-  const cols = $derived.by(() => {
-    if (pinnedCols.length === 0) return baseCols;
-    const pinSet = new Set(pinnedCols);
-    const pinned = pinnedCols.filter((ci) => baseCols.includes(ci));
-    const rest = baseCols.filter((ci) => !pinSet.has(ci));
-    return [...pinned, ...rest];
-  });
+  const cols = $derived(pinFirst(baseCols, pinnedCols));
   const pinOffsets = $derived.by(() => {
     const out = new Map<number, number>();
     let offset = 0;
@@ -367,6 +368,15 @@
   });
   const colStart = $derived(colWindow[0]);
   const colEnd = $derived(colWindow[1]);
+  /** C-211: put the cursor on result column `ci` and scroll it into view. */
+  export function revealColumn(ci: number): void {
+    const c = cols.indexOf(ci);
+    if (c < 0 || !scrollEl) return;
+    [anchor, focusCell] = [null, { r: focusCell?.r ?? 0, c }];
+    ensureColVisible(c);
+    scrollEl.focus({ preventScroll: true });
+    void tick().then(() => scrollEl?.querySelector('tbody td.kbd-focus')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }));
+  }
   /** Bring display column `pos` into the horizontal viewport (keyboard cursor). */
   function ensureColVisible(pos: number): void {
     if (!scrollEl || !hvirt) return;
@@ -506,6 +516,11 @@
   // Range selection: the far corner from the cursor (Shift+arrows / Shift+click / drag).
   let anchor = $state<GridPos | null>(null);
   const range = $derived(cellRange(anchor, focusCell));
+  $effect(() => {
+    const g = range; // stats over at most 200k cells keep a drag responsive
+    onrange?.(g && (g.r1 - g.r0 + 1) * (g.c1 - g.c0 + 1) <= 200_000 ? rangeStats(rangeCells(g)) : null);
+  });
+  const rangeCells = (g: NonNullable<typeof range>) => viewRows.slice(g.r0, g.r1 + 1).flatMap((v) => cols.slice(g.c0, g.c1 + 1).map((ci) => v.row[ci]));
   let rangeFrom: GridPos | null = null;
 
   // ── Delegated cell events ───────────────────────────────────────────────
@@ -673,7 +688,7 @@
           const ci = order[pos];
           const td =
             ci === editCol
-              ? editorCell(ci, pos)
+              ? editorCell(flow, ci, pos, widthStyle(widthFor(ci)), (r, step) => editNextCell(r, ci, step), focusEditor)
               : buildCell(row[ci], idx, ci, pos, {
                   kind: kindsNow[ci],
                   editable: editableNow[ci],
@@ -723,33 +738,6 @@
     HTMLTableRowElement,
     { sig: unknown[]; cells: Map<number, HTMLTableCellElement>; pads: HTMLTableCellElement[]; pending: boolean }
   >();
-  /** The open inline editor (the old `bind:value` + `use:focusEditor` input). */
-  function editorCell(ci: number, pos: number): HTMLTableCellElement {
-    const td = document.createElement('td');
-    td.className = 'cell editing';
-    td.dataset.p = String(pos);
-    td.setAttribute('style', widthStyle(widthFor(ci)));
-    const input = document.createElement('input');
-    input.className = 'cell-input mono';
-    input.value = flow.editing?.value ?? '';
-    input.addEventListener('input', () => {
-      if (flow.editing) flow.editing.value = input.value;
-    });
-    const mine = flow.editing;
-    input.addEventListener('keydown', (e) => {
-      if (e.key === 'Tab' && mine) {
-        e.preventDefault();
-        flow.commitEdit();
-        editNextCell(mine.rowIdx, ci, e.shiftKey ? -1 : 1);
-      } else flow.onEditKeydown(e);
-    });
-    // Only this cell's edit: after Tab the next cell's editor is already open.
-    input.addEventListener('blur', () => { if (flow.editing?.rowIdx === mine?.rowIdx && flow.editing?.colIdx === ci) flow.commitEdit(); });
-    td.append(input);
-    focusEditor(input);
-    return td;
-  }
-
   /** Keep a row's cell widths in step with auto widths / drag-resizes. */
   const rowWidths: Attachment<HTMLTableRowElement> = (tr) => {
     const styles = widthStyles;
@@ -835,16 +823,9 @@
       ensureColVisible(focusCell.c);
       e.preventDefault();
     };
-    switch (e.key) {
-      case 'ArrowDown': setFocus(focusCell ? cur.r + 1 : 0, cur.c); return;
-      case 'ArrowUp': setFocus(cur.r - 1, cur.c); return;
-      case 'ArrowRight': setFocus(cur.r, focusCell ? cur.c + 1 : 0); return;
-      case 'ArrowLeft': setFocus(cur.r, cur.c - 1); return;
-      case 'Home': setFocus(cur.r, 0); return;
-      case 'End': setFocus(cur.r, nCols - 1); return;
-      case 'PageDown': setFocus(cur.r + page, cur.c); return;
-      case 'PageUp': setFocus(cur.r - page, cur.c); return;
-    }
+    const to = navTarget(e.key, e.metaKey || e.ctrlKey, cur, !focusCell, nRows, nCols, page);
+    if (to) return setFocus(to.r, to.c);
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') return void (flow.undoRedo(e.shiftKey ? 1 : -1) && e.preventDefault()); // C-271: drafts
     if (!focusCell) return;
     const entry = viewRows[focusCell.r];
     if (!entry) return;
@@ -864,6 +845,7 @@
       caretAtEnd = true;
       return;
     }
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'v' && flow.editable && scrollEl) return catchPaste(scrollEl, pasteText);
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'c' && range) {
       e.preventDefault();
       const n = (range.r1 - range.r0 + 1) * (range.c1 - range.c0 + 1);
@@ -883,6 +865,21 @@
       return;
     }
     if (e.key === 'Escape') [anchor, focusCell] = anchor ? [null, focusCell] : [null, null];
+  }
+  /** C-270: park pasted TSV from the range's corner (or the cursor) as drafts, one undo step. */
+  function pasteText(text: string): void {
+    const at = range ? { r: range.r0, c: range.c0 } : focusCell;
+    let plan: PastePlan;
+    try {
+      plan = planPaste(parseTsv(text), at!, range, viewRows.length, cols.length, (p) => editableCols[cols[p.c]] && !isComplex(viewRows[p.r].row[cols[p.c]]));
+    } catch (err) { return void toastError('Couldn’t paste', err); }
+    flow.batchEdits(() => {
+      for (const x of plan.cells) {
+        flow.editing = { rowIdx: viewRows[x.r].idx, colIdx: cols[x.c], value: x.value === null ? '' : x.value || SET_EMPTY };
+        flow.commitEdit();
+      }
+    });
+    toasts.info(`Pasted ${plural(plan.cells.length, 'cell')}`, pasteNote(plan) ?? 'Nothing is written until you review & apply.');
   }
   function gridFrame(el: HTMLDivElement, p: { mini: boolean; active: string | undefined }) {
     const sync = (v: { mini: boolean; active: string | undefined }) => {
@@ -922,7 +919,7 @@
         <th class="rownum" aria-colindex={mini ? undefined : 1}>
           <!-- The checkbox slot is ALWAYS reserved (see the layout-stability note). -->
           <span class="sel-slot">
-            {#if flow.editable}
+            {#if !mini}
               <input
                 class="sel-box"
                 type="checkbox"
@@ -970,7 +967,7 @@
         >
           <td class="rownum" data-find-skip aria-colindex={mini ? undefined : 1}>
             <span class="sel-slot">
-              {#if flow.editable}
+              {#if !mini}
                 <input
                   class="sel-box"
                   type="checkbox"
@@ -1461,6 +1458,9 @@
     letter-spacing: .06em;
   }
   /* Empty string (""): subtly distinct from NULL so "" vs NULL is immediately legible. */
+  /* Plain text keeps its spaces ("a  b" ≠ "a b"); line breaks are a dim ↵ (grid-cells.ts). */
+  .grid :global(.cell[data-k='p']) { white-space: pre; }
+  .grid :global(.nl-glyph) { color: var(--text-dim); }
   .grid :global(.empty-glyph) {
     display: inline-block;
     padding: 0 var(--sp-1);

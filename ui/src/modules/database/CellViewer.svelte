@@ -11,6 +11,8 @@
   import type { EditFlow } from './EditFlow.svelte';
   import { copyWithToast } from './results-format';
   import { binaryCellBytes, bytesToHex, bytesToHexCompact } from '../../lib/database/binary-cells';
+  import { downloadBlob } from '../../lib/downloadBlob';
+  import { imageMime } from './grid-format';
 
   interface Props {
     flow: EditFlow;
@@ -38,6 +40,11 @@
   // length (a hex dump of a huge blob is capped like any other long value).
   const bytes = $derived(flow.viewer?.binary ? binaryCellBytes(flow.viewer.raw) : null);
   const HEX_MAX_BYTES = 64 * 1024;
+  // C-202: an image blob is previewed; any blob can be saved with its original bytes.
+  const imgMime = $derived(bytes ? imageMime(bytes) : null);
+  function saveBytes(): void {
+    if (bytes) downloadBlob(new Blob([bytes.slice()], { type: imgMime ?? 'application/octet-stream' }), `${flow.viewer?.colName || 'cell'}.${imgMime?.slice(6) ?? 'bin'}`);
+  }
   const hexShown = $derived(bytes ? bytesToHex(clipped ? bytes.subarray(0, HEX_MAX_BYTES) : bytes) : '');
 
   const modalTitle = $derived.by(() => {
@@ -195,6 +202,7 @@
           {#if bytes}
             <button class="btn small" onclick={() => bytes && copyWithToast(bytesToHexCompact(bytes), ['Copied', 'Bytes copied as hex'])} title="Copy the bytes as hex"><Icon name="file" size={12} />Copy as hex</button>
             <button class="btn small" onclick={() => copyWithToast(flow.viewerText, ['Copied', 'Bytes copied as base64'])} title="Copy the bytes as base64"><Icon name="file" size={12} />Copy as base64</button>
+            <button class="btn small" onclick={saveBytes} title="Save the bytes to a file"><Icon name="download" size={12} />Save as file</button>
           {:else if flow.viewer.isNull}
             <button class="btn small" onclick={() => copyWithToast('NULL', ['Copied', 'SQL NULL copied'])} title="Copy SQL NULL literal"><Icon name="copy" size={12} />Copy SQL NULL</button>
             <button class="btn small" onclick={() => copyWithToast('null', ['Copied', 'JSON null copied'])} title="Copy JSON null literal"><Icon name="copy" size={12} />Copy JSON null</button>
@@ -238,6 +246,7 @@
           <button class="btn small primary" onclick={() => flow.saveViewerEdit()} title="Validate and review the update (⌘⏎)">Save…</button>
         </div>
       {:else}
+        {#if imgMime}<img class="cv-img" src="data:{imgMime};base64,{flow.viewer.raw}" alt="Image preview of {flow.viewer.colName ?? 'the cell'}" />{/if}
         <pre class="cv-body mono">{bytes ? hexShown : displayText}</pre>
         {#if clipped}
           <div class="cv-more">
@@ -345,6 +354,14 @@
     gap: 8px;
     font-size: var(--fs-xs);
     color: var(--text-dim);
+  }
+  .cv-img {
+    max-inline-size: 100%;
+    max-block-size: 240px;
+    object-fit: contain;
+    align-self: flex-start;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
   }
   .cv-binary {
     font-size: var(--fs-xs);

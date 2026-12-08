@@ -4,6 +4,7 @@
 // Self-contained on purpose (node:test imports it directly, without a bundler).
 export { columnZone, type ColumnZone } from './temporal-zone.ts';
 import { bsonScalar } from '../../lib/jsonTree/bson.ts';
+import { isNumericType } from '../../lib/database/filter-chips.ts';
 
 /** Structured (object/array) and not a one-key Extended-JSON scalar sentinel
  *  (`{"$oid": …}`, `{"$date": …}` …) — the classification `isComplex` makes in
@@ -19,11 +20,33 @@ function isComplex(v: unknown): boolean {
  *  figures, JSON as a link-styled summary, everything else left-aligned. */
 export type ColumnKind = 'num' | 'bool' | 'json' | 'time' | 'text';
 
-const NUM_RE =
-  /^(?:nullable\()?\s*(?:u?int\d*|(?:tiny|small|medium|big)?int(?:eger)?|serial|bigserial|smallserial|dec(?:imal)?|numeric|number|float\d*|double(?: precision)?|real|money|decimal\d*)\b/i;
 const BOOL_RE = /^(?:nullable\()?\s*(?:bool(?:ean)?|bit\(1\)|tinyint\(1\))/i;
 const TIME_RE = /^(?:nullable\()?\s*(?:date(?:time\d*)?|timestamp(?:tz)?|time(?:tz)?|interval|year)\b/i;
 const JSON_RE = /^(?:nullable\()?\s*(?:jsonb?|object|array|map|tuple)\b/i;
+
+/** A batch result set's switcher label (C-215): its leading comment, else the
+ *  first table it reads (`FROM` / `JOIN` / `INTO` / `UPDATE` / `db.<coll>`),
+ *  else "Result N"; long labels are cut in the middle at 24 chars. `preview`
+ *  is the server's one-line statement preview (newlines collapsed). */
+export function resultSetLabel(preview: string | null | undefined, i: number): string {
+  const s = (preview ?? '').trim();
+  const comment = /^--\s*(.+?)(?:\s+(?=(?:select|with|insert|update|delete|replace|set|show|explain|create|alter|drop|call|values|db\.)\b)|$)/i.exec(s)?.[1]
+    ?? /^\/\*\s*(.+?)\s*\*\//.exec(s)?.[1];
+  const table = /^db\.([\w$-]+)\./.exec(s)?.[1] ?? /\b(?:from|join|into|update)\s+([`"[]?[\w$.`"\]]+)/i.exec(s)?.[1]?.replace(/[`"[\]]/g, '');
+  const label = comment || table || `Result ${i + 1}`;
+  return label.length > 24 ? `${label.slice(0, 11)}…${label.slice(-12)}` : label;
+}
+
+/** The image type a binary cell's leading bytes announce (PNG, JPEG, GIF,
+ *  WebP), else null — the cell viewer previews those. */
+export function imageMime(b: Uint8Array): string | null {
+  const at = (sig: number[], off = 0): boolean => sig.every((x, i) => b[off + i] === x);
+  if (at([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return 'image/png';
+  if (at([0xff, 0xd8, 0xff])) return 'image/jpeg';
+  if (at([0x47, 0x49, 0x46, 0x38]) && (b[4] === 0x37 || b[4] === 0x39) && b[5] === 0x61) return 'image/gif';
+  if (at([0x52, 0x49, 0x46, 0x46]) && at([0x57, 0x45, 0x42, 0x50], 8)) return 'image/webp';
+  return null;
+}
 
 /**
  * Classify a column from its engine type hint, falling back to a sample of
@@ -35,7 +58,7 @@ export function columnKind(typeHint: string | null | undefined, sample: unknown[
   const t = (typeHint ?? '').trim();
   if (t) {
     if (BOOL_RE.test(t)) return 'bool';
-    if (NUM_RE.test(t)) return 'num';
+    if (isNumericType(t)) return 'num';
     if (TIME_RE.test(t)) return 'time';
     if (JSON_RE.test(t)) return 'json';
     return 'text';
@@ -66,6 +89,12 @@ export function columnKind(typeHint: string | null | undefined, sample: unknown[
 export function rowNumberWidthCh(totalRows: number): number {
   const digits = String(Math.max(1, totalRows)).length;
   return Math.max(3, digits) + 1;
+}
+
+/** A display order with the pinned columns (still shown) moved to the front, in pin order. */
+export function pinFirst(base: number[], pinned: readonly number[]): number[] {
+  if (pinned.length === 0) return base;
+  return [...pinned.filter((ci) => base.includes(ci)), ...base.filter((ci) => !pinned.includes(ci))];
 }
 
 /** Move `from` to `to` in a column order (display positions). */

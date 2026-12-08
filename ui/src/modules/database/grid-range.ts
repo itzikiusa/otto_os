@@ -32,6 +32,12 @@ function tsvField(v: unknown, text: (v: unknown) => string): string {
   return s === '' || /[\t\r\n"]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; // not-sql: a TSV field
 }
 
+/** One TSV line of `row` (the whole-result "Copy as TSV" uses it too, so a
+ *  multi-line value survives the trip through a spreadsheet). */
+export function tsvLine(row: readonly unknown[], text: (v: unknown) => string): string {
+  return row.map((v) => tsvField(v, text)).join('\t');
+}
+
 /** The range as TSV: rows from `rowAt` (view position → row values), columns
  *  in display order (`cols` maps a display position to a result column). */
 export function rangeTsv(
@@ -43,9 +49,28 @@ export function rangeTsv(
   const lines: string[] = [];
   for (let r = g.r0; r <= g.r1; r++) {
     const row = rowAt(r) ?? [];
-    lines.push(cols.slice(g.c0, g.c1 + 1).map((ci) => tsvField(row[ci], text)).join('\t'));
+    lines.push(tsvLine(cols.slice(g.c0, g.c1 + 1).map((ci) => row[ci]), text));
   }
   return lines.join('\n');
+}
+
+/** Where a navigation key moves the cursor from `cur` (`fresh`: no cursor
+ *  yet, so the first arrow lands on the first row / column) in an `nRows` ×
+ *  `nCols` grid, before clamping; null for any other key. ⌘/Ctrl + an arrow
+ *  jumps to that edge, ⌘/Ctrl + Home / End to the first / last cell. */
+export function navTarget(key: string, mod: boolean, cur: GridPos, fresh: boolean, nRows: number, nCols: number, page: number): GridPos | null {
+  const [lastR, lastC] = [nRows - 1, nCols - 1];
+  switch (key) {
+    case 'ArrowDown': return { r: mod ? lastR : fresh ? 0 : cur.r + 1, c: cur.c };
+    case 'ArrowUp': return { r: mod ? 0 : cur.r - 1, c: cur.c };
+    case 'ArrowRight': return { r: cur.r, c: mod ? lastC : fresh ? 0 : cur.c + 1 };
+    case 'ArrowLeft': return { r: cur.r, c: mod ? 0 : cur.c - 1 };
+    case 'Home': return { r: mod ? 0 : cur.r, c: 0 };
+    case 'End': return { r: mod ? lastR : cur.r, c: lastC };
+    case 'PageDown': return { r: cur.r + page, c: cur.c };
+    case 'PageUp': return { r: cur.r - page, c: cur.c };
+  }
+  return null;
 }
 
 /** The cell `step` (±1) away from `at` in reading order (wrapping across rows
@@ -98,4 +123,32 @@ export function paintFocus(el: HTMLElement, r: number | null, c: number | undefi
   td.setAttribute('aria-colindex', String(c + 2)); // column 1 is the row number
   td.setAttribute('aria-label', name ? `${name}: ${value || 'empty'}` : value);
   return id;
+}
+
+/** Footer stats for a selected range (C-210): cell count, then sum / avg /
+ *  min / max over its numeric cells. NULLs and text are skipped; the sum is
+ *  exact (decimal strings added as scaled BigInts, so 0.1 + 0.2 is 0.3 and
+ *  64-bit ids stay whole). */
+export function rangeStats(vals: readonly unknown[]): string {
+  const nums: string[] = [];
+  for (const v of vals) {
+    const s = typeof v === 'number' || typeof v === 'bigint' ? String(v) : typeof v === 'string' ? v.trim() : '';
+    if (/^-?\d+(?:\.\d+)?$/.test(s)) nums.push(s);
+  }
+  const cells = `${vals.length.toLocaleString()} cells`;
+  if (!nums.length) return cells;
+  const scale = nums.reduce((m, s) => Math.max(m, (s.split('.')[1] ?? '').length), 0);
+  let total = 0n;
+  for (const s of nums) {
+    const [i, f = ''] = s.replace('-', '').split('.');
+    const n = BigInt(i + f.padEnd(scale, '0'));
+    total += s.startsWith('-') ? -n : n;
+  }
+  const digits = (total < 0n ? -total : total).toString().padStart(scale + 1, '0');
+  const sum = `${total < 0n ? '-' : ''}${digits.slice(0, digits.length - scale)}${scale ? `.${digits.slice(-scale)}`.replace(/\.?0+$/, '') : ''}`;
+  const byNum = nums.map(Number);
+  const fmt = (n: number) => n.toLocaleString(undefined, { maximumFractionDigits: 4 });
+  const min = nums[byNum.indexOf(byNum.reduce((a, b) => Math.min(a, b)))];
+  const max = nums[byNum.indexOf(byNum.reduce((a, b) => Math.max(a, b)))];
+  return `${cells} · sum ${sum} · avg ${fmt(Number(sum) / nums.length)} · min ${min} · max ${max}`;
 }

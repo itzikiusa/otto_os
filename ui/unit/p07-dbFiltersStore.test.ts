@@ -74,3 +74,32 @@ test('a cell "query by value" drops the chips without rebuilding the WHERE from 
   assert.equal(h.f.filters.length, 0);
   assert.deepEqual(h.set, ['SELECT * FROM t WHERE c = 2']);
 });
+
+// C-131: digits typed into a chip are a number only on a numeric column.
+test('a typed chip value follows the column type, not the look of the text', async () => {
+  const { parseFilterValText } = await import('../src/lib/database/filter-chips.ts');
+  const h = setup('SELECT * FROM t', 'postgres');
+  h.f.addColumnFilter('zip');
+  h.f.addFilterValue(0, '00123', 'varchar');
+  assert.match(h.tab.statement, /"zip" = '00123'/);
+  assert.equal(parseFilterValText('42', 'int4').numeric, true);
+  assert.equal(parseFilterValText('42', 'text').numeric, false);
+  assert.equal(parseFilterValText('42', 'Nullable(UInt64)').numeric, true);
+  assert.equal(parseFilterValText('007').numeric, false, 'unknown type: a leading zero keeps it text');
+  assert.equal(parseFilterValText('-1.5').numeric, true);
+});
+
+// C-203: a WHERE condition typed after the first chip survives the next chip.
+test('a hand edit of the WHERE after a chip is kept when another chip is added', () => {
+  const h = setup('SELECT * FROM t');
+  h.f.addQuickFilter('a', 1, 'include');
+  h.tab.statement = h.tab.statement + ' AND c > 5';
+  h.f.addQuickFilter('b', 'x', 'include');
+  assert.match(h.tab.statement, /c > 5/);
+  assert.match(h.tab.statement, /`b` = 'x'/);
+  const g = setup('SELECT * FROM t');
+  g.f.addQuickFilter('a', 1, 'include');
+  g.f.addQuickFilter('a', 2, 'include');
+  assert.equal(g.f.filters.length, 1, 'chips the user did not touch stay chips');
+  assert.match(g.tab.statement, /`a` IN \(1, 2\)/);
+});

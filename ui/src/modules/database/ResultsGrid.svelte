@@ -20,7 +20,7 @@
 <script lang="ts">
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { formatBytes } from '../../lib/metric-format';
-  import { pluralNoun } from '../../lib/plural';
+  import { plural, pluralNoun } from '../../lib/plural';
   // Result view orchestrator (GridView / JsonView / VerticalView) with
   // toolbar search, copy/export, quick-filter chips, selection, pending edits and footer.
   import { onDestroy, untrack } from 'svelte';
@@ -59,10 +59,11 @@
   import { qid, valueLiteral } from './edit-sql';
   import { ALT_BATCH, altBatchSize, cellStr, copyWithToast, isComplex } from './results-format';
   import { newExpansionState } from '../../lib/jsonTree/expansion-plan';
-  import { cellMatchesFilter } from './grid-format';
+  import { cellMatchesFilter, resultSetLabel } from './grid-format';
+  import { tsvLine } from './grid-range';
   import { exactIntTie } from './sort-keys';
   import SortChip from './SortChip.svelte';
-  import { serverSortSql } from './server-sort';
+  import { bufferIsRan, serverSortSql } from './server-sort';
   import { carryOrDrop, carryScope, parkOpenEditors, restorePending } from './pending-carry';
   import { hiddenCols } from './hidden-cols.svelte';
   import { tableLayoutKey } from './grid-layout';
@@ -208,6 +209,7 @@
   // picks which set is shown; everything below reads `result` (the SHOWN set), so
   // Grid/Vertical/JSON, export, editing and the footer all follow the selection.
   let resultIdx = $state(0);
+  let showMessages = $state(false); // C-103: one line per statement of the batch
   const resultSets = $derived<QueryResult[]>(
     resultProp ? [resultProp, ...(resultProp.more_results ?? [])] : [],
   );
@@ -216,6 +218,7 @@
   $effect(() => {
     void resultProp;
     resultIdx = 0;
+    showMessages = false;
   });
 
   // What to say when a result carries no columns. SQL engines return column
@@ -1134,7 +1137,8 @@
   function submitFilterValue(i: number): void {
     const text = (addValText[i] ?? '').trim();
     if (!text) return;
-    database.addFilterValue(i, text);
+    const c = database.filters[i];
+    database.chips.addFilterValue(i, text, c?.kind === 'col' ? result?.columns.find((x) => x.name === c.column)?.type_hint : null);
     addValText[i] = '';
   }
 
@@ -1177,12 +1181,9 @@
       if (id !== null) toasts.dismiss(id);
     }
   }
-  function tsvLine(r: unknown[]): string {
-    return r.map((v) => exportText(v).replace(/\t/g, ' ').replace(/\n/g, ' ')).join('\t');
-  }
   function tsvParts(): Promise<string[]> {
     if (!result) return Promise.resolve(['']);
-    return buildParts(`${result.columns.map((c) => c.name).join('\t')}\n`, tsvLine);
+    return buildParts(`${tsvLine(result.columns.map((c) => c.name), String)}\n`, (r) => tsvLine(r, cellStr));
   }
   function csvParts(): Promise<string[]> {
     if (!result) return Promise.resolve(['']);
@@ -1291,6 +1292,7 @@
   // Focused column quick stats (sum · avg · distinct) for `.grid-foot`.
   let focusCol = $state<number | null>(null);
   let statsColOverride = $state<number | null>(null);
+  let rangeSummary = $state<string | null>(null);
   $effect(() => {
     void colKey;
     focusCol = null;
@@ -1417,7 +1419,22 @@
     return items;
   }
   const exportMenu = (e: MouseEvent): void => showMenu(e, exportItems());
+  let gridView = $state<{ revealColumn: (ci: number) => void } | null>(null);
+  /** C-211 / C-212: a searchable list of the columns — jump to one, or tick which are shown. */
+  function columnsMenu(btn: HTMLElement | null, go: boolean): void {
+    const names = result?.columns.map((c) => c.name) ?? [];
+    const setHidden = (next: string[]) => { hiddenCols.showAll(hideScope, colKey); for (const n of next) hiddenCols.hide(hideScope, colKey, n, names); };
+    const empty = liveRows.length ? names.filter((_n, ci) => liveRows.every((r) => r[ci] == null)) : [];
+    const items: MenuItem[] = go ? names.flatMap((n, ci) => (hiddenNow.includes(n) ? [] : [{ label: n, action: () => gridView?.revealColumn(ci) }])) : [
+      { label: 'Show all columns', icon: 'eye', pinned: true, disabled: !hiddenNow.length, action: () => setHidden([]) },
+      { label: `Hide empty columns (${empty.length})`, icon: 'eyeOff', pinned: true, disabled: !empty.length, title: 'Columns that are NULL in every loaded row', action: () => setHidden([...new Set([...hiddenNow, ...empty])]) },
+      { separator: true, pinned: true },
+      ...names.map((n) => ({ label: n, checked: !hiddenNow.includes(n), action: () => setHidden(hiddenNow.includes(n) ? hiddenNow.filter((x) => x !== n) : [...hiddenNow, n]) })),
+    ];
+    setTimeout(() => ctxMenu.showAt(btn, items, { filter: true, filterPlaceholder: 'Find a column…' }));
+  }
   function moreMenu(e: MouseEvent): void { // a phone keeps the view switch + filter in the toolbar, the rest here
+    const btn = e.currentTarget as HTMLElement | null;
     const items: MenuItem[] = viewport.isPhone ? [...(mode === 'grid' ? [{ label: 'Filter row', icon: 'filter', checked: filterRow, action: toggleFilterRow }, { label: 'Row detail', icon: 'info', checked: showDetail, action: toggleDetail }] : []), ...(flow.insert.target ? [{ label: engine === 'mongodb' ? 'Insert document' : 'Add row', icon: 'plus', action: () => void flow.insert.open() }] : []), { separator: true }, ...exportItems(), { separator: true }] : [];
     if (engine === 'mongodb' && connectionId) {
       items.push({ label: 'Aggregate pipeline…', icon: 'layers', action: () => (pipelineOpen = true) });
@@ -1440,6 +1457,8 @@
         action: () => (expandJson = !expandJson),
       });
     }
+    if (mode === 'grid') items.push({ label: 'Go to column…', icon: 'search', action: () => columnsMenu(btn, true) });
+    if (hosted && hideScope) items.push({ label: hiddenNow.length ? `Columns… (${hiddenNow.length} hidden)` : 'Columns…', icon: 'columns', action: () => columnsMenu(btn, false) });
     items.push({ label: 'Find in results', icon: 'search', hint: '⌘F', action: () => findInPage.show() }, { separator: true });
     items.push({ label: 'Send to running agent…', icon: 'send', action: sendToRunningAgent });
     // Same gate as the editor's Ask AI buttons: the DB Assistant runs an agent.
@@ -1569,26 +1588,38 @@
     {#each resultSets as rs, i (i)}
       <button
         class="rg-seg"
-        class:on={resultIdx === i}
+        class:on={resultIdx === i && !showMessages}
         class:err={rs.errored}
         role="tab"
-        aria-selected={resultIdx === i}
-        tabindex={resultIdx === i ? 0 : -1}
+        aria-selected={resultIdx === i && !showMessages}
+        tabindex={resultIdx === i && !showMessages ? 0 : -1}
         onkeydown={onTabKey}
         title={rs.statement ?? `Result ${i + 1}`}
-        onclick={() => (resultIdx = i)}
+        onclick={() => { resultIdx = i; showMessages = false; }}
       >
         {#if rs.errored}<span class="rg-seg-dot" aria-hidden="true"></span>{/if}
-        Result {i + 1}
+        {resultSetLabel(rs.statement, i)}
         <span class="rg-seg-meta">
           ({rs.errored ? 'err' : rs.columns.length > 0 ? rs.stats.row_count.toLocaleString() : rs.rows_affected != null ? `${rs.rows_affected.toLocaleString()} aff` : 'ok'})
         </span>
         {#if rs.errored}<span class="sr-only">, failed</span>{/if}
       </button>
     {/each}
+    <button class="rg-seg" class:on={showMessages} role="tab" aria-selected={showMessages} tabindex={showMessages ? 0 : -1} onkeydown={onTabKey} onclick={() => (showMessages = true)} title="Every statement of the run: outcome, time and error">Messages</button>
   </div>
 {/if}
-{#if error}
+{#if showMessages && resultSets.length > 1}
+  <ol class="rg-msgs" aria-label="Messages">
+    {#each resultSets as rs, i (i)}
+      <li><button class="rg-msg" class:err={rs.errored} onclick={() => { resultIdx = i; showMessages = false; }}>
+        <strong>{resultSetLabel(rs.statement, i)}</strong>
+        <span class="mono rg-msg-stmt">{rs.statement}</span>
+        <span class="rg-seg-meta">{rs.errored ? 'failed' : rs.columns.length > 0 ? plural(rs.stats.row_count, 'row') : rs.rows_affected != null ? `${rs.rows_affected.toLocaleString()} affected` : 'ok'} · {rs.stats.duration_ms.toLocaleString()} ms</span>
+        {#if rs.errored && rs.message}<span class="mono rg-msg-err">{rs.message}</span>{/if}
+      </button></li>
+    {/each}
+  </ol>
+{:else if error}
   {#if mini}
     <div class="grid-error mono">
       <Icon name="x" size={14} />
@@ -1807,7 +1838,8 @@
         props={{
           statement,
           columns: result.columns.map((c) => c.name),
-          onrun: (q: string) => { database.setStatementFromCellFilter(q); void database.runQuery(); },
+          // The buffer holds more than the find on screen: run the rewrite without replacing it (C-205).
+          onrun: (q: string) => { if (bufferIsRan(database.tab?.statement, statement)) { database.setStatementFromCellFilter(q); void database.runQuery(); } else void database.runQuery(q, undefined, { transient: true }); },
         }}
       />
     {/if}
@@ -1860,6 +1892,7 @@
     {:else}
       <div class="grid-body" class:mini>
         <GridView
+          bind:this={gridView}
           {result}
           {liveRows}
           {viewRows}
@@ -1877,6 +1910,7 @@
           oncolfocus={onColFilterFocus}
           onfocusrow={(i) => { if (i !== null) detailIdx = i; }}
           onfocuscol={(ci) => { if (ci !== null) focusCol = ci; }}
+          onrange={(s) => (rangeSummary = s)}
           oncellmenu={cellMenu}
           onheadermenu={headerMenu}
           oncyclesort={cycleSort}
@@ -1907,7 +1941,7 @@
           is written until you review &amp; run.
         </span>
         <span class="pending-spacer"></span>
-        <button class="btn small ghost" onclick={() => flow.discardPending()}>Discard</button>
+        <button class="btn small ghost" title="Discard every pending change (⌘Z in the grid brings them back)" onclick={() => flow.discardPending()}>Discard</button>
         <button class="btn small primary" onclick={() => flow.reviewPending()}>Review &amp; apply</button>
       </div>
     {/if}
@@ -1923,7 +1957,8 @@
         {:else}
           <span><strong>{result.stats.row_count.toLocaleString()}</strong> {pluralNoun(result.stats.row_count, 'row')}</span>
         {/if}
-        {#if colStats}
+        {#if rangeSummary && !mini}<span class="foot-stats mono" data-testid="range-stats">{rangeSummary}</span>
+        {:else if colStats}
           <button
             type="button"
             class="foot-stats mono"
@@ -2754,6 +2789,12 @@
   .msg { color: var(--text-dim); font-style: italic; }
   .edit-note { color: var(--text-dim); font-style: italic; opacity: 0.85; }
   .grow { flex: 1; }
+  .rg-msgs { list-style: none; margin: 0; padding: 0; overflow: auto; min-block-size: 0; }
+  .rg-msg { display: flex; flex-wrap: wrap; gap: var(--sp-1) var(--sp-2); inline-size: 100%; text-align: start; padding: var(--sp-1) var(--sp-2); border: 0; border-block-end: 1px solid var(--border); background: none; color: var(--text); cursor: pointer; }
+  .rg-msg:hover, .rg-msg:focus-visible { background: var(--surface-2); }
+  .rg-msg.err strong, .rg-msg-err { color: var(--danger); }
+  .rg-msg-stmt { color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 1 12rem; min-inline-size: 0; }
+  .rg-msg-err { flex-basis: 100%; white-space: pre-wrap; font-size: var(--fs-xs); }
   .rg-seg-meta { color: var(--text-dim); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; margin-inline-start: var(--sp-1); }
   .foot-stats { border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text); padding: 0 var(--sp-2); height: 18px; font-size: var(--fs-xs); font-variant-numeric: tabular-nums; cursor: pointer; max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .foot-stats:hover { border-color: var(--accent-line); color: var(--accent-text); }

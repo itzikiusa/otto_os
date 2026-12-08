@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { serverSortSql, withServerOrder } from '../src/modules/database/server-sort.ts';
+import { bufferIsRan, serverSortSql, withServerOrder } from '../src/modules/database/server-sort.ts';
 
 // The grid sorts only the loaded rows; on a capped / paged result "Sort on
 // server" re-runs the statement with an ORDER BY — only for a single plain
@@ -60,4 +60,11 @@ test('only when the editor still holds the statement on screen and the column is
   assert.equal(serverSortSql('SELECT * FROM t; SELECT 2', 'SELECT * FROM t', cols, 1, 'asc', 'mysql'), null);
   assert.equal(serverSortSql('SELECT * FROM t', 'SELECT * FROM t', [{ name: 'id' }, { name: 'id' }], 0, 'asc', 'mysql'), null);
   assert.equal(serverSortSql('SELECT * FROM t', null, cols, 0, 'asc', 'mysql'), null);
+});
+
+// C-205: a rewrite may replace the buffer only when it holds exactly the statement that ran.
+test('bufferIsRan: exact statement (trailing ; aside) only', () => {
+  assert.equal(bufferIsRan('db.b.find({});', 'db.b.find({})'), true);
+  assert.equal(bufferIsRan('db.a.find({});\ndb.b.find({})', 'db.b.find({})'), false);
+  assert.equal(bufferIsRan('x', null), false);
 });
