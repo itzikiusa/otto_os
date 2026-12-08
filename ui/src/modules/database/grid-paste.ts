@@ -2,7 +2,7 @@
 // (C-270). Pure parsing and mapping, so node tests import it; GridView owns
 // the keypress and parks each cell through EditFlow (nothing is written until
 // Review & apply), and the whole paste is one undo step.
-import { plural } from '../../lib/plural';
+import { plural } from '../../lib/plural.ts';
 import type { GridPos, GridRange } from './grid-range';
 
 export const PASTE_MAX_ROWS = 100_000;

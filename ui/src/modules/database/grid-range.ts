@@ -32,6 +32,12 @@ function tsvField(v: unknown, text: (v: unknown) => string): string {
   return s === '' || /[\t\r\n"]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; // not-sql: a TSV field
 }
 
+/** One TSV line of `row` (the whole-result "Copy as TSV" uses it too, so a
+ *  multi-line value survives the trip through a spreadsheet). */
+export function tsvLine(row: readonly unknown[], text: (v: unknown) => string): string {
+  return row.map((v) => tsvField(v, text)).join('\t');
+}
+
 /** The range as TSV: rows from `rowAt` (view position → row values), columns
  *  in display order (`cols` maps a display position to a result column). */
 export function rangeTsv(
@@ -43,7 +49,7 @@ export function rangeTsv(
   const lines: string[] = [];
   for (let r = g.r0; r <= g.r1; r++) {
     const row = rowAt(r) ?? [];
-    lines.push(cols.slice(g.c0, g.c1 + 1).map((ci) => tsvField(row[ci], text)).join('\t'));
+    lines.push(tsvLine(cols.slice(g.c0, g.c1 + 1).map((ci) => row[ci]), text));
   }
   return lines.join('\n');
 }

@@ -60,6 +60,7 @@
   import { ALT_BATCH, altBatchSize, cellStr, copyWithToast, isComplex } from './results-format';
   import { newExpansionState } from '../../lib/jsonTree/expansion-plan';
   import { cellMatchesFilter } from './grid-format';
+  import { tsvLine } from './grid-range';
   import { exactIntTie } from './sort-keys';
   import SortChip from './SortChip.svelte';
   import { serverSortSql } from './server-sort';
@@ -1177,12 +1178,9 @@
       if (id !== null) toasts.dismiss(id);
     }
   }
-  function tsvLine(r: unknown[]): string {
-    return r.map((v) => exportText(v).replace(/\t/g, ' ').replace(/\n/g, ' ')).join('\t');
-  }
   function tsvParts(): Promise<string[]> {
     if (!result) return Promise.resolve(['']);
-    return buildParts(`${result.columns.map((c) => c.name).join('\t')}\n`, tsvLine);
+    return buildParts(`${tsvLine(result.columns.map((c) => c.name), String)}\n`, (r) => tsvLine(r, cellStr));
   }
   function csvParts(): Promise<string[]> {
     if (!result) return Promise.resolve(['']);

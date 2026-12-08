@@ -2,6 +2,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
+import { tsvLine } from '../src/modules/database/grid-range.ts';
+import { parseTsv } from '../src/modules/database/grid-paste.ts';
 import { dropGridState, parkedEditCount, stashGridState, takeGridState } from '../src/lib/database/grid-tab-state.ts';
 
 type ClipEntry = { text: string; source: string; at: number; pinned: boolean };
@@ -58,4 +60,12 @@ test('editor history: memory tier outlives the editor, bounded, forgettable', as
   h.forgetEditorStates('dbtab:x');
   assert.equal(h.loadEditorState('dbtab:x59'), null);
   await h.flushEditorHistory(); // no IndexedDB in node: a no-op, never a throw
+});
+
+// C-201: "Copy as TSV" quotes a tab / line break / quote instead of flattening it.
+test('a TSV line round-trips multi-line and tabbed values', () => {
+  const row = ['a\tb\nc', 'say "hi"', 'plain', null, ''];
+  const line = tsvLine(row, String);
+  assert.equal(line, '"a\tb\nc"\t"say ""hi"""\tplain\t\t""');
+  assert.deepEqual(parseTsv(line), [row]);
 });
