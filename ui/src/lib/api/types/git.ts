@@ -705,7 +705,7 @@ export interface DiffLine {
   origin: LineOrigin;
   content: string;
   old_line: number | null;
-  new_line: number | null;
+  new_line: number | null; eol?: 'crlf' | 'lf'; // set only on a -/+ pair whose line endings differ (G-122)
 }
 
 export interface Hunk {

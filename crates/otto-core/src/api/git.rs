@@ -480,6 +480,19 @@ pub struct DiffLine {
     pub content: String,
     pub old_line: Option<u32>,
     pub new_line: Option<u32>,
+    /// This line's ending, set only on a removed line and the added line
+    /// paired with it when their endings differ (a CRLF↔LF conversion would
+    /// otherwise read as identical lines removed and re-added).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eol: Option<Eol>,
+}
+
+/// A line ending (`DiffLine.eol`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Eol {
+    Crlf,
+    Lf,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
