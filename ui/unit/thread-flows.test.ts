@@ -564,6 +564,20 @@ test('runRepos, writtenRepos: the repositories of a run over several, and those 
   assert.deepEqual(plainOf(model.writtenRepos({ run, tasks })), ['svc-b'], 'only repositories with a finished task');
 });
 
+test('agentRole: the checklist verifier reads as the verifier, a finding skeptic stays the skeptic', () => {
+  const a = (role: string, label: string) => ({ role, label });
+  for (const job of ['verifier-task-01ABC-0-checks-0-0-ffdb', 'verifier-verify-3-0-1a2b', 'triage-1-f846', 'baseline-2', 'bet-3-measure', 'bet-3-combined']) {
+    assert.equal(model.agentRole(a('skeptic', `Build · ${job}`)), 'Verifier', job);
+    assert.equal(model.isVerifierAgent(a('skeptic', `Build · ${job}`)), true, job);
+  }
+  for (const job of ['verify-2-0-2826c9eb', 'pre-fix-1-0-9f81', 'verify-3-0-6666-repair']) {
+    assert.equal(model.agentRole(a('skeptic', `Review · ${job}`)), 'Skeptic', job);
+  }
+  assert.equal(model.agentRole(a('lens_reviewer', 'Review · verifier-x')), 'Lens reviewer');
+  assert.equal(model.agentRole(a('conductor', 'Flow')), 'Conductor');
+  assert.equal(model.agentRole(a('new_role', 'X · y')), 'new role');
+});
+
 test('stagesShown: skipped stages are "not needed", the rest keep their order', () => {
   const step = (id: string, status: string, output_summary: string | null = null) => ({ id, step_key: id, title: id, step_order: 0, status, output_summary, iteration: 0 });
   const r = model.stagesShown([step('plan', 'completed'), step('build', 'skipped', 'Read-only'), step('verify', 'running'), step('review', 'skipped', 'Docs only'), step('summary', 'pending')]);

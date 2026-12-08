@@ -588,6 +588,32 @@ impl std::error::Error for Layer {
     }
 }
 
+/// A by-hand send to a loopback literal (a flow's saved automation re-run in
+/// the API client) names the setting that allows it; metadata never offers it.
+#[tokio::test]
+async fn a_blocked_loopback_send_names_the_setting_that_allows_it() {
+    let refused = |url: &'static str| async move {
+        prepare_request(
+            &"guard-hint".into(),
+            &exec(url),
+            &serde_json::Map::new(),
+            None,
+            false,
+            true,
+        )
+        .await
+        .err()
+        .unwrap()
+    };
+    let loopback = refused("http://127.0.0.1:4100/accounts").await;
+    assert!(
+        loopback.contains("SSRF guard") && loopback.contains("\"Allow private addresses\""),
+        "{loopback}"
+    );
+    let metadata = refused("http://169.254.169.254/latest/").await;
+    assert!(!metadata.contains("Allow private addresses"), "{metadata}");
+}
+
 #[test]
 fn send_failures_name_their_cause() {
     let chain = Layer(

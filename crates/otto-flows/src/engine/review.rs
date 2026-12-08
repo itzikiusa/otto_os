@@ -313,6 +313,9 @@ impl Stage<'_> {
             .checkpoint(&self.run.id, PREEXISTING)
             .await?;
         let known = known.as_ref().and_then(|known| known["summary"].as_str());
+        if self.repo.multi() {
+            scope.push_str("\nEach fix task owns one repository: a problem that needs changes in several repositories is one finding per repository, each with its file_path in that repository, the same title, and a claim naming the part the other repository's finding covers.");
+        }
         if let Some(summary) = known {
             scope.push_str("\nChecks that already failed on the working copy this flow started from (not caused by this flow; report only new failures):\n");
             scope.push_str(clip(summary, 2_000));
@@ -883,7 +886,10 @@ impl Stage<'_> {
                 }
                 let mut tasks = Vec::new();
                 for (folder, indexes) in by_folder {
-                    let description = indexes
+                    let owner = self
+                        .fix_owners([std::slice::from_ref(&folder)])
+                        .swap_remove(0);
+                    let mut description = indexes
                         .iter()
                         .map(|&index| {
                             let f = &snap.findings[index];
@@ -897,15 +903,15 @@ impl Stage<'_> {
                         })
                         .collect::<Vec<_>>()
                         .join("\n\n");
+                    if self.repo.multi() {
+                        description.push_str(&format!("\n\nThis task owns {owner} only. A part of these findings in another repository is that repository's own finding and fix task: leave it, name it in your summary, and do not ask to widen this task."));
+                    }
                     let task = self.task(
                         snap.tasks.len() + 1,
                         TaskDraft {
                             title: fix_title("Fix review findings", &folder),
                             description,
-                            owned_files: vec![
-                                self.fix_owners([std::slice::from_ref(&folder)])
-                                    .swap_remove(0),
-                            ],
+                            owned_files: vec![owner],
                         },
                     );
                     for index in indexes {

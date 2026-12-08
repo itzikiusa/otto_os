@@ -4487,6 +4487,61 @@ async fn clipped_live_events_are_marked_for_a_snapshot_refetch() {
     );
 }
 
+/// The run event leaves the digest out, so a page open since before the
+/// repositories were found refetches when the digest lands.
+#[tokio::test]
+async fn a_new_digest_marks_the_run_event_for_a_snapshot_refetch() {
+    use tokio::sync::broadcast::error::RecvError;
+    let (svc, mut rx, fs) = setup(MockFlowExecutor::with_held_first_turn()).await;
+    let run = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            request(fs.path(), vec![step("plan", StepKind::Plan)], json!({})),
+        )
+        .await
+        .unwrap();
+    let id = &run.run.id;
+    let digest = json!({"repos": [{"folder": "svc-a"}, {"folder": "svc-b"}]});
+    for change in [None, Some(digest)] {
+        svc.store
+            .change(id, |snap, _| {
+                match change {
+                    Some(digest) => snap.run.context_digest = Some(digest),
+                    None => snap.run.title = "renamed".into(),
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+    let (renamed, digested) = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut renamed = None;
+        loop {
+            match rx.recv().await {
+                Ok(Event::ThreadFlowUpdated { kind, payload, .. })
+                    if kind == "run" && payload["title"] == "renamed" =>
+                {
+                    match renamed {
+                        None => renamed = Some(payload),
+                        Some(renamed) if payload.get("_clipped").is_some() => {
+                            return (renamed, payload);
+                        }
+                        Some(_) => {}
+                    }
+                }
+                Err(RecvError::Lagged(_)) | Ok(_) => {}
+                Err(RecvError::Closed) => panic!("event stream closed"),
+            }
+        }
+    })
+    .await
+    .expect("both run events");
+    assert!(renamed.get("_clipped").is_none(), "{renamed}");
+    assert_eq!(digested["_clipped"], json!(true), "{digested}");
+    assert!(digested.get("context_digest").is_none());
+}
+
 /// Asks for an approval, reports late activity, then finishes once answered.
 struct ApprovalExecutor {
     answered: tokio::sync::Notify,

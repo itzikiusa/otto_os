@@ -11,12 +11,11 @@
   import EmbeddedRuntimeThread from '../runtime/EmbeddedRuntimeThread.svelte';
   import FlowBadge from './FlowBadge.svelte';
   import FlowThreadLink from './FlowThreadLink.svelte';
-  import { FLOW_ROLES, agentMeta, compactNumber, durationLabel, runIsLive, taskMeta } from './flowModel';
+  import { agentMeta, agentRole, compactNumber, durationLabel, runIsLive, taskMeta } from './flowModel';
   import { harnessLabel, modelLabel } from './flowProviders';
   import { storyComposer, type StoryEntry } from './flowStory';
 
   let { entry, snap, workspaceId, adopts }: { entry: StoryEntry; snap: FlowRunSnapshot; workspaceId: string | null; adopts: boolean } = $props();
-  const ROLE: Record<string, string> = { conductor: 'Conductor', scanner: 'Scanner', ...Object.fromEntries(FLOW_ROLES.map((r) => [r.role, r.label])) };
   const first = $derived(entry.turns[0]);
   const last = $derived(entry.turns[entry.turns.length - 1]);
   const task = $derived(first.task_id ? snap.tasks.find((t) => t.id === first.task_id) : undefined);
@@ -50,7 +49,7 @@
   <div class="fse-row">
     <button type="button" class="fse-toggle" aria-expanded={open} aria-controls="{uid}-body" data-testid="flow-story-toggle-{first.id}" onclick={() => (picked = !open)}>
       <Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} />
-      <strong class="fse-role">{ROLE[first.role] ?? first.role.replace(/_/g, ' ')}</strong>
+      <strong class="fse-role">{agentRole(first)}</strong>
       <span class="fse-subject ellipsis" dir="auto" title={subject}>{subject}</span>
     </button>
     <FlowBadge meta={agentMeta(last.status)} />

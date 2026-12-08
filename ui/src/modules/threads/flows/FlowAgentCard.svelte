@@ -5,12 +5,11 @@
   import type { ThreadFlowAgent } from '../../../lib/api/types';
   import FlowBadge from './FlowBadge.svelte';
   import FlowThreadLink from './FlowThreadLink.svelte';
-  import { FLOW_ROLES, agentMeta, durationLabel } from './flowModel';
+  import { agentMeta, agentRole, durationLabel } from './flowModel';
   import { harnessLabel, modelLabel } from './flowProviders';
 
   let { a }: { a: ThreadFlowAgent } = $props();
-  const ROLE: Record<string, string> = { conductor: 'Conductor', scanner: 'Scanner', ...Object.fromEntries(FLOW_ROLES.map((r) => [r.role, r.label])) };
-  const role = $derived(ROLE[a.role] ?? a.role.replace(/_/g, ' '));
+  const role = $derived(agentRole(a));
 </script>
 
 <li class="fac" data-testid="flow-agent-{a.id}" data-status={a.status}>

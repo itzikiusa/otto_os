@@ -9,7 +9,7 @@
   import FlowAgentCard from './FlowAgentCard.svelte';
   import FlowBadge from './FlowBadge.svelte';
   import FlowThreadLink from './FlowThreadLink.svelte';
-  import { FINDING_STATUS, SEVERITY, findingMeta, reviewRoundLabel, reviewRounds, severityMeta, type ReviewRound } from './flowModel';
+  import { FINDING_STATUS, SEVERITY, findingMeta, isVerifierAgent, reviewRoundLabel, reviewRounds, severityMeta, type ReviewRound } from './flowModel';
 
   let { snap }: { snap: FlowRunSnapshot } = $props();
   const REVIEW_ROLES = new Set(['task_reviewer', 'lens_reviewer', 'skeptic', 'fixer', 'plan_reviewer']);
@@ -19,7 +19,7 @@
   let lens = $state('');
   let status = $state('');
   const findingSessions = $derived(new Set(snap.findings.flatMap((f) => [f.reviewer_session_id, f.fixer_session_id]).filter(Boolean)));
-  const agents = $derived(snap.agents.filter((a) => REVIEW_ROLES.has(a.role) || (a.session_id && findingSessions.has(a.session_id))));
+  const agents = $derived(snap.agents.filter((a) => (REVIEW_ROLES.has(a.role) && !isVerifierAgent(a)) || (a.session_id && findingSessions.has(a.session_id))));
   const rounds = $derived(reviewRounds(snap.run));
   const notes = (r: ReviewRound): string => r.scores.map((s) => `${s.lens}: ${s.note || 'no note'}`).join('\n');
   const lenses = $derived([...new Set(snap.findings.map((f) => f.lens))].sort());
