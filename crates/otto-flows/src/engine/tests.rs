@@ -4163,6 +4163,37 @@ async fn a_usage_limit_without_a_reset_pauses_the_flow_instead_of_failing_it() {
     assert_eq!(executor.calls.lock().unwrap().len(), 1);
 }
 
+/// agy's quota notice is the turn's reply and its error (the ACP driver
+/// fails the turn): the run pauses on the limit, not on a missing JSON
+/// report, and spends no format-repair turn on an exhausted account.
+#[tokio::test]
+async fn a_quota_failure_with_a_prose_reply_pauses_without_a_repair_turn() {
+    let quota = "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 110h49m43s.";
+    let executor = OutputExecutor::new(move |turn, n| AgentOutput {
+        error: Some(quota.into()),
+        error_class: Some("usage_limit".into()),
+        ..turn_output(turn, n, format!("\n⚠ {quota}\n"))
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let run = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            request(
+                fs.path(),
+                vec![step("security_scan", StepKind::Scan)],
+                json!({}),
+            ),
+        )
+        .await
+        .unwrap();
+    let paused = until(&svc, &run.run.id, RunStatus::Paused).await;
+    let reason = paused.run.error_message.unwrap_or_default();
+    assert!(reason.contains(quota), "{reason}");
+    assert!(!reason.contains("JSON report"), "{reason}");
+    assert_eq!(executor.calls.lock().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn parallel_agents_waiting_for_resources_notify_the_thread_once() {
     let executor = OutputExecutor::new(|_, _| panic!("must wait before starting a worker"));
