@@ -36,7 +36,7 @@ static PRODUCT_SKILLS: Dir = include_dir!("$CARGO_MANIFEST_DIR/assets/product-sk
 const PRODUCT_SKILLS_SEED_VERSION: u32 = 5;
 
 /// The skills this feature owns, by library name.
-pub const SKILL_NAMES: [&str; 12] = [
+pub const SKILL_NAMES: [&str; 13] = [
     "po-story-overview",
     "story-clarifying-questions",
     "story-architecture-overview",
@@ -52,6 +52,9 @@ pub const SKILL_NAMES: [&str; 12] = [
     "db-mongodb",
     "db-clickhouse",
     "db-redis",
+    // Added after seed version 5 without a bump (a bump overwrites every
+    // user-edited skill dir): existing installs inline the compiled-in body.
+    "db-postgres",
 ];
 
 /// The bundled body of a product skill's `SKILL.md`, or `None` if the name is
