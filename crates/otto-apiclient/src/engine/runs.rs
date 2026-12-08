@@ -425,7 +425,9 @@ pub async fn run_planned(
         Some(flow_run.clone()),
     )
     .await?;
-    task.await;
+    // Its own task: a caller that gives up (the self-call's budget) must
+    // not cancel the run halfway and leave it "running" forever.
+    let _ = otto_core::supervise::spawn_boxed(task).await;
     ApiRunsRepo(api.pool().clone())
         .get(wid, &run.id)
         .await
@@ -596,6 +598,41 @@ mod tests {
         assert_eq!(person.status, "failed");
         assert!(person.report.steps[0].response_excerpt.is_none());
         assert!(person.report.steps[0].error.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_flow_check_run_ends_even_when_its_caller_gives_up() {
+        let ctx = ctx().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                let body = r#"{"ok":true,"id":7}"#;
+                let reply = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+        let requests = [planned("health", "{{base_url}}/health")];
+        let dropped = tokio::time::timeout(std::time::Duration::from_millis(100), run(&ctx, &base, &requests)).await;
+        assert!(dropped.is_err(), "the caller gave up first");
+        let runs = ApiRunsRepo(ctx.repo().pool().clone());
+        let id = runs.list("w", None, None).await.unwrap()[0].id.clone();
+        let stored = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let stored = runs.get("w", &id).await.unwrap();
+                if stored.status != "running" {
+                    return stored;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the run reaches a final state");
+        assert_eq!(stored.status, "passed", "{:?}", stored.report.steps);
+        assert!(subscribe(&id).is_none(), "its live entry is gone");
     }
 
     #[tokio::test]

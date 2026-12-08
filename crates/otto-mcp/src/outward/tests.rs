@@ -1700,6 +1700,7 @@ fn long_running_tools_get_a_longer_self_call_budget() {
         75
     );
     assert!(call_timeout("api_run_automation", &json!({})).as_secs() >= 120);
+    assert!(call_timeout("run_flow_api_check", &json!({})).as_secs() >= 120);
     assert!(call_timeout("k8s_logs", &json!({})).as_secs() > 60);
 }
 
