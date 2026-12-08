@@ -30,6 +30,9 @@
     /** Side labels for the A/B pickers (checked-out branch vs merge source). */
     oursLabel?: string;
     theirsLabel?: string;
+    /** Short side names for the quick-pick pills (G-261). */
+    oursName?: string;
+    theirsName?: string;
     /** Previously saved per-hunk choices for this file (preserved across file switches). */
     initialChoices?: (string[] | null)[] | null;
     /** Report per-hunk choice updates up so switching files doesn't lose partial work. */
@@ -42,6 +45,8 @@
     path,
     oursLabel = 'OURS',
     theirsLabel = 'THEIRS',
+    oursName,
+    theirsName,
     initialChoices = null,
     onchoiceschange,
     onresolved,
@@ -430,6 +435,8 @@
                 {path}
                 {oursLabel}
                 {theirsLabel}
+                {oursName}
+                {theirsName}
                 fileCrlf={crlfFile}
                 initialChoice={choices[ord] ?? null}
                 onresolve={(lines) => setChoice(ord, lines)}
