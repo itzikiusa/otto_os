@@ -253,6 +253,21 @@ fn result_progress(result: &otto_dbviewer::types::QueryResult) -> (bool, usize) 
     }
     (success, completed)
 }
+/// The executor's credential while a target runs. A token that no longer
+/// authenticates (expired, signed out) lets the running target finish: the
+/// next one is not started, because the loop re-authenticates before each.
+/// A restricted credential or a different identity is a revocation: stop now.
+fn executor_token_holds(live: Result<AuthContext>, auth: &AuthContext) -> Result<()> {
+    let live = match live {
+        Err(Error::Unauthorized) => return Ok(()),
+        live => live?,
+    };
+    token_gate(&live)?;
+    if live.effective_user.id != auth.effective_user.id || live.real_user.id != auth.real_user.id {
+        return Err(Error::Forbidden("executor identity changed".into()));
+    }
+    Ok(())
+}
 /// Detached after durable claim so closing a browser does not abandon the ledger.
 /// Each target is reauthorized, and an unknown target stops the remaining rollout.
 pub async fn run_claimed(ctx: ServerCtx, change: DatabaseChange, auth: AuthContext, token: String) {
@@ -291,9 +306,7 @@ pub async fn run_claimed(ctx: ServerCtx, change: DatabaseChange, auth: AuthConte
                         result=&mut execution=>break match result {Ok(result)=>{let (ok,n)=result_progress(&result);(ok,Some(n))},Err(_)=>(false,None)},
                         _=interval.tick()=>{
                             let eligible:Result<()>=async {
-                                let live=ctx.authenticator.authenticate(&token).await?;
-                                token_gate(&live)?;
-                                if live.effective_user.id!=auth.effective_user.id || live.real_user.id!=auth.real_user.id {return Err(Error::Forbidden("executor identity changed".into()))}
+                                executor_token_holds(ctx.authenticator.authenticate(&token).await,&auth)?;
                                 let author=UsersRepo::new(ctx.pool.clone()).get(&current.author_id).await?;
                                 authorize(&ctx,&author,&current.targets,"change_submit").await?;
                                 authorize(&ctx,&approver,&current.targets,"change_approve").await
@@ -351,6 +364,25 @@ pub async fn run_claimed(ctx: ServerCtx, change: DatabaseChange, auth: AuthConte
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A lapsed executor token lets the running target finish; a changed
+    /// identity or a restricted credential still stops it (C-013).
+    #[tokio::test]
+    async fn a_lapsed_executor_token_finishes_the_running_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = otto_state::open(&dir.path().join("t.db")).await.unwrap();
+        let users = UsersRepo::new(pool.clone());
+        let me = users.create("me", "h", "Me", false).await.unwrap();
+        let other = users.create("other", "h", "Other", false).await.unwrap();
+        let auth = AuthContext::automation(&me, "test");
+        assert!(executor_token_holds(Err(Error::Unauthorized), &auth).is_ok());
+        assert!(executor_token_holds(Ok(auth.clone()), &auth).is_ok());
+        let swapped = AuthContext::automation(&other, "test");
+        assert!(executor_token_holds(Ok(swapped), &auth).is_err());
+        let mut restricted = auth.clone();
+        restricted.mcp_only = true;
+        assert!(executor_token_holds(Ok(restricted), &auth).is_err());
+        assert!(executor_token_holds(Err(Error::Internal("db".into())), &auth).is_err());
+    }
     #[test]
     fn targets_are_canonical_and_cannot_alias_the_lock() {
         let input = ChangeInput {
