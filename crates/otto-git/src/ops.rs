@@ -96,6 +96,9 @@ pub struct CommitConfig {
     /// Who commits here (`user.name` / `user.email`, any scope); None = unset (G-140).
     pub user_name: Option<String>,
     pub user_email: Option<String>,
+    /// `commit.template`'s text without `#` hints (≤ 64 KiB); the composer
+    /// starts from it when empty (G-143).
+    pub template: Option<String>,
 }
 
 /// `PUT /repos/{id}/commit-config`: this repository's commit identity.
@@ -1112,6 +1115,24 @@ mod tests {
                 "abort={abort}"
             );
         }
+    }
+
+    /// G-143: commit-config carries commit.template's text without its hints.
+    #[tokio::test]
+    async fn commit_config_reads_the_commit_template() {
+        let (_tmp, dir) = repo();
+        let git = LocalGit::new(&dir);
+        assert_eq!(git.commit_config().await.template, None);
+        write(
+            &dir,
+            ".gitmessage",
+            "feat: \n\n# Why this change?\nRefs: \n",
+        );
+        sh_git(&dir, &["config", "commit.template", ".gitmessage"]);
+        assert_eq!(
+            git.commit_config().await.template.as_deref(),
+            Some("feat: \n\nRefs:")
+        );
     }
 
     /// G-140: commit-config says who commits, and set_identity writes it to

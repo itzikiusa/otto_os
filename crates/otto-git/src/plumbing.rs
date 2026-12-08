@@ -1285,6 +1285,22 @@ pub(crate) async fn refs_summary(root: PathBuf, base_override: Option<String>) -
 }
 
 /// Read `commit.gpgsign`, `gpg.format`, and `user.signingkey` in ONE `git2` open.
+/// `commit.template` (G-143): `~/` and repo-relative paths, at most 64 KiB,
+/// without its `#` hint lines; None when unreadable or empty.
+fn read_commit_template(root: &Path, path: &str) -> Option<String> {
+    let path = match path.strip_prefix("~/") {
+        Some(rest) => PathBuf::from(std::env::var_os("HOME")?).join(rest),
+        None => root.join(path),
+    };
+    if std::fs::metadata(&path).ok()?.len() > 64 * 1024 {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let kept: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
+    let body = kept.join("\n").trim().to_string();
+    (!body.is_empty()).then_some(body)
+}
+
 pub(crate) async fn commit_config(root: PathBuf) -> CommitConfig {
     off_runtime(usize::MAX, move || {
         let Ok(repo) = Repository::open(&root) else {
@@ -1322,6 +1338,7 @@ pub(crate) async fn commit_config(root: PathBuf) -> CommitConfig {
             signing_key,
             user_name: text("user.name"),
             user_email: text("user.email"),
+            template: text("commit.template").and_then(|p| read_commit_template(&root, &p)),
         }
     })
     .await

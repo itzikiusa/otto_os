@@ -11,6 +11,7 @@
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { ctxMenu } from '../../../lib/contextmenu.svelte';
   import { askIdentity } from '../../../lib/gitCommit';
+  import { api } from '../../../lib/api/client';
 
   interface Props {
     subject: string;
@@ -55,6 +56,16 @@
   /** An identity saved from ⋯ here, newer than the panel's `signCfg`. */
   let identity = $state<CommitConfig | null>(null);
   const who = $derived(identity ?? signCfg);
+  // G-143: an empty composer starts from the repository's commit.template.
+  $effect(() => {
+    const id = repoId;
+    api.get<CommitConfig>(`/repos/${id}/commit-config`).then((c) => {
+      if (id !== repoId || !c.template || subject || body) return;
+      const [first, ...rest] = c.template.split('\n');
+      subject = first;
+      body = rest.join('\n').trim();
+    }).catch(() => {});
+  });
 
   /** git's 50/72 convention: a quiet count from 50, warning past 72. */
   const len = $derived(subject.trim().length);

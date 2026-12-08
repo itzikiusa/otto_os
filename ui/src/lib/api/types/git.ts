@@ -790,7 +790,7 @@ export interface CommitConfig {
   gpgsign: boolean;
   format: 'openpgp' | 'ssh' | 'x509' | null;
   signing_key: string | null;
-  /** Who commits here (G-140); null when unset. */ user_name?: string | null; user_email?: string | null;
+  /** Who commits here (G-140); commit.template text (G-143); null when unset. */ user_name?: string | null; user_email?: string | null; template?: string | null;
 }
 
 export interface CommitReq {
