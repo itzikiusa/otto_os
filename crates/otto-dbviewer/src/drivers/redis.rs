@@ -478,7 +478,7 @@ impl Driver for RedisDriver {
 
     async fn run(&self, cfg: &ResolvedConfig, req: &QueryRequest) -> Result<QueryResult> {
         // Parse every command line upfront (honouring single/double quotes,
-        // `\xHH` binary escapes, and inline `#` comments) and validate against
+        // `\xHH` binary escapes; whole-line `#` comments are skipped) and validate against
         // continuous-stream / framing guards before opening the connection.
         let mut commands: Vec<(String, Vec<Vec<u8>>)> = Vec::new();
         for raw_line in req.statement.lines() {
@@ -1597,7 +1597,8 @@ fn bytes_to_json(bytes: Vec<u8>) -> JsonValue {
 /// - Single-quoted `'...'` strings preserve all characters literally except
 ///   `\'` (so `'a\\b'` retains both backslashes and `'{"a": "b c"}'` stays intact).
 /// - A closing quote (`"` or `'`) must be followed by whitespace or end-of-line.
-/// - Unquoted `#` at a token boundary starts an inline comment to end-of-line.
+/// - `#` is an ordinary character (`SET color #ff0000`); only a whole line
+///   starting with `#` is a comment, and callers skip it before splitting.
 /// - Unclosed single or double quotes return an error instead of executing a
 ///   mangled command.
 fn try_split_args(line: &str) -> Result<Vec<Vec<u8>>> {
@@ -1680,10 +1681,6 @@ fn try_split_args(line: &str) -> Result<Vec<Vec<u8>>> {
                 '\'' => {
                     in_single = true;
                     has_token = true;
-                }
-                '#' if !has_token => {
-                    // Inline `#` comment after whitespace (or at start of line).
-                    break;
                 }
                 c if c.is_whitespace() => {
                     if has_token {
@@ -1841,7 +1838,16 @@ fn command_is_read_only(parts: &[Vec<u8>]) -> bool {
         .map(str::to_ascii_uppercase);
 
     match upper.as_str() {
-        "CONFIG" => matches!(sub.as_deref(), Some("GET" | "HELP")),
+        // A CONFIG GET pattern that can match a credential parameter is not a read.
+        "CONFIG" => match sub.as_deref() {
+            Some("GET") => parts[2..].iter().all(|p| {
+                let p = String::from_utf8_lossy(p).to_ascii_lowercase();
+                !p.contains(['[', '\\'])
+                    && !REDIS_SECRET_CONFIGS.iter().any(|s| glob_matches(p.as_bytes(), s.as_bytes()))
+            }),
+            Some("HELP") => true,
+            _ => false,
+        },
         "CLIENT" => matches!(
             sub.as_deref(),
             Some("ID" | "INFO" | "LIST" | "GETNAME" | "GETREDIR" | "TRACKINGINFO" | "HELP")
@@ -1851,7 +1857,8 @@ fn command_is_read_only(parts: &[Vec<u8>]) -> bool {
             Some("USAGE" | "STATS" | "DOCTOR" | "MALLOC-STATS" | "HELP")
         ),
         "ACL" => match sub.as_deref() {
-            Some("WHOAMI" | "LIST" | "USERS" | "GETUSER" | "CAT" | "DRYRUN" | "HELP") => true,
+            // LIST and GETUSER return password hashes: not offered as reads.
+            Some("WHOAMI" | "USERS" | "CAT" | "DRYRUN" | "HELP") => true,
             Some("LOG") => match parts.get(2).and_then(|b| std::str::from_utf8(b).ok()) {
                 None => true,
                 Some(arg) => parts.len() == 3 && arg.parse::<u64>().is_ok(),
@@ -1903,6 +1910,27 @@ fn command_is_read_only(parts: &[Vec<u8>]) -> bool {
             )
         ),
         other => REDIS_READ_ONLY_VERBS.contains(&other),
+    }
+}
+
+/// Config parameters holding credentials; CONFIG GET of any of them is never a read.
+const REDIS_SECRET_CONFIGS: &[&str] = &[
+    "requirepass",
+    "masterauth",
+    "masteruser",
+    "tls-key-file-pass",
+    "tls-client-key-file-pass",
+];
+
+/// Redis-style glob match for `*` and `?` (callers refuse `[` and `\\`).
+fn glob_matches(pattern: &[u8], name: &[u8]) -> bool {
+    match pattern.first() {
+        None => name.is_empty(),
+        Some(b'*') => (0..=name.len()).any(|i| glob_matches(&pattern[1..], &name[i..])),
+        Some(&c) => {
+            name.first().is_some_and(|&n| c == b'?' || c == n)
+                && glob_matches(&pattern[1..], &name[1..])
+        }
     }
 }
 
@@ -2454,14 +2482,14 @@ mod tests {
         // Empty quoted strings produce an empty argument (`SET k ""` or `SET k ''`).
         assert_eq!(split_args(r#"SET empty """#), vec!["SET", "empty", ""]);
         assert_eq!(split_args("SET empty ''"), vec!["SET", "empty", ""]);
-        // Inline `#` comment after whitespace is stripped, while `#` inside a
-        // token or inside quotes is preserved.
+        // `#` is an ordinary argument character, as in redis-cli (no inline comments).
         assert_eq!(
-            split_args("INCR counter:visits   # increment visit counter"),
-            vec!["INCR", "counter:visits"]
+            split_args("MSET a 1 #b 2"),
+            vec!["MSET", "a", "1", "#b", "2"]
         );
+        assert_eq!(split_args("SET color #ff0000"), vec!["SET", "color", "#ff0000"]);
         assert_eq!(
-            split_args(r##"HSET user#1 tag "#vip" # inline note"##),
+            split_args(r##"HSET user#1 tag "#vip""##),
             vec!["HSET", "user#1", "tag", "#vip"]
         );
         // Unclosed quotes or closing quotes not followed by whitespace fail with a validation error.
@@ -2585,6 +2613,20 @@ mod tests {
         assert!(!statement_is_read_only("MEMORY PURGE"));
         assert!(!statement_is_read_only("MEMORY UNKNOWN"));
         assert!(!statement_is_read_only("CONFIG SET maxmemory 100"));
+        // Credentials are not reads: a CONFIG GET pattern that can match one, and ACL LIST/GETUSER.
+        assert!(statement_is_read_only("CONFIG GET maxmemory max* save"));
+        for secret in [
+            "CONFIG GET requirepass",
+            "CONFIG GET *",
+            "config get \"require*\"",
+            "CONFIG GET maxmemory *auth",
+            "CONFIG GET ?asteruser",
+            "CONFIG GET [r]equirepass",
+            "ACL LIST",
+            "ACL GETUSER default",
+        ] {
+            assert!(!statement_is_read_only(secret), "{secret}");
+        }
         assert!(!statement_is_read_only("CONFIG RESETSTAT"));
         assert!(!statement_is_read_only("CLIENT KILL ID 7"));
         assert!(!statement_is_read_only("ACL LOG RESET"));
