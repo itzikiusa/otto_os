@@ -114,6 +114,7 @@ jobs:
             python3 -B -m unittest discover -s crates/otto-skills/assets/skills/insights/insights/scripts -p test_collect_window.py
             python3 -B -m unittest discover -s scripts -p 'test_check_nextest_filters.py'
             python3 -B -m unittest discover -s scripts -p 'test_macos_ci_crates.py'
+            python3 -B -m unittest discover -s scripts -p 'test_db_drivers_paths.py'
             python3 -B -m unittest discover -s scripts -p 'test_loc_ratchet.py'
             python3 -B -m unittest discover -s scripts -p 'test_ci_apt_install.py'
             python3 -B -m unittest discover -s scripts -p 'test_ci_download_artifact.py'
