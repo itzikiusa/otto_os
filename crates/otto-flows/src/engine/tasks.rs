@@ -23,6 +23,8 @@ pub(super) const REVERT_CHECK: &str = "Revert check: confirm it fails with the c
 const MAX_CHECKS: usize = 200;
 const PAUSE_QUESTION: &str = "Review the checklist, then continue";
 /// How the blueprint covers the change with checks.
+/// An api check's requests, as the blueprint and the coverage turn write them.
+const API_REQUESTS: &str = "requests: for an api check, [{name, method, url on {{base_url}}, headers, body, assertions: [{kind: status|json_path|duration_ms, path, op: eq|ne|contains|lt|gt, value: a literal, never a {{var}}}], extract: [{path, var}]: a saved var fills {{var}} in a later request's url, headers and body only}]";
 const COVERAGE: &str = "Derive the checks; do not pick a few. There is no target number: a small change has few checks and a twenty-task change has dozens. Write: \
      at least one check for every requirement and constraint stated in the request, quoting the requirement in the check's detail; \
      for every task, the behaviour it adds or changes in the normal case, each error path, and the edge cases of its inputs (empty, large, duplicate, concurrent, unauthorised, malformed, where they apply); \
@@ -111,7 +113,7 @@ impl Stage<'_> {
             "PLANNING ONLY — DO NOT edit, create, or delete any files. Write the blueprint for this run: its goal, the tasks for downstream implementer agents, the verification checklist, and the stages the run needs. Return one JSON object: \
              {{summary, goal: one sentence stating the outcome, \
              tasks: [{{title, description (what to do and how to test it), owned_files: [string], read_first: [files to read before editing], notes: the part of the plan this task implements (decisions, interfaces, pitfalls), checks: [0-based indexes into checklist that this task must make pass], group: the service the task belongs to, or its feature slice when the work is in one service}}], \
-             checklist: [{{title: what must be true, detail: how to judge it, kind: command|api|ui|metric|inspect|human, priority: high|medium|low, command: one command whose exit code is the verdict (no pipes or chaining), how: the procedure, expect: the expected fields or look, skill: the skill it comes from, metric: {{name, baseline, target, unit, direction: lower|higher}}, requests: for an api check, [{{name, method, url on {{{{base_url}}}}, headers, body, assertions: [{{kind: status|json_path|duration_ms, path, op: eq|ne|contains|lt|gt, value: a literal, never a {{{{var}}}}}}], extract: [{{path, var}}]: a saved var fills {{{{var}}}} in a later request's url, headers and body only}}], method: shape|static|test|formal|runtime|loop|judgment, why_judgment: for a judgment check, why no tool can decide it}}], \
+             checklist: [{{title: what must be true, detail: how to judge it, kind: command|api|ui|metric|inspect|human, priority: high|medium|low, command: one command whose exit code is the verdict (no pipes or chaining), how: the procedure, expect: the expected fields or look, skill: the skill it comes from, metric: {{name, baseline, target, unit, direction: lower|higher}}, {API_REQUESTS}, method: shape|static|test|formal|runtime|loop|judgment, why_judgment: for a judgment check, why no tool can decide it}}], \
              preset_checks: [{{id, tasks: [0-based task indexes], relevant: bool, reason}}], \
              stages: {{build: {{run: bool, reason}}, task_review: {{run: bool, reason}}, review: {{run: bool, reason}}, lenses: [string]}}}}.\n\
              {path_rule} A file or subtree can be assigned to only one task. Scope prerequisite and shared work to the same owner. Tasks run at the same time from the same starting point and each task's own checks are verified on its worktree before it is merged, so no task may depend on another task's work: a check that needs several tasks' work is listed in the checks of every one of them (it is then verified after they are merged). Only set tasks to [] if there is genuinely no work to implement.\n\
@@ -526,11 +528,11 @@ impl Stage<'_> {
             .map(|(i, t)| json!({"index": i, "title": t.task.title, "description": t.task.description, "owned_files": t.task.owned_files, "checks": t.checks}))
             .collect();
         let checks: Vec<_> = (checklist.iter().enumerate())
-            .map(|(i, c)| json!({"index": i, "title": c.title, "detail": c.detail, "kind": c.kind, "priority": c.priority, "method": c.method, "command": c.command, "how": c.how}))
+            .map(|(i, c)| json!({"index": i, "title": c.title, "detail": c.detail, "kind": c.kind, "priority": c.priority, "method": c.method, "command": c.command, "how": c.how, "expect": c.expect, "requests": c.requests}))
             .collect();
         let prompt = format!(
             "PLANNING ONLY — DO NOT edit, create, or delete any files. CHECKLIST COVERAGE REVIEW: read the request, the blueprint's tasks and its checklist below, and return ONLY what is missing or unfalsifiable as one JSON object: \
-             {{summary, checklist: [{{title, detail, kind, priority, command, how, expect, skill, metric, method, why_judgment, tasks: [0-based task indexes it concerns], replaces: the index of the existing check it replaces}}], revert: [indexes of high-priority test checks whose test would still pass with the change reverted]}}.\n\
+             {{summary, checklist: [{{title, detail, kind, priority, command: one command whose exit code is the verdict, never one that starts a service, how, expect, skill, metric, {API_REQUESTS}, method, why_judgment, tasks: [0-based task indexes it concerns], replaces: the index of the existing check it replaces}}], revert: [indexes of high-priority test checks whose test would still pass with the change reverted]}}.\n\
              Add a check for each case the rules below call for that the checklist misses. Replace a check that would still pass if the work were broken, and a judgment check a tool could decide, with one that fails. Return an empty checklist when nothing is missing; never repeat a check that is there.\n\
              {COVERAGE}\n{LADDER}\n{presets}Tasks: {}\nChecklist: {}",
             clip(&json!(rows).to_string(), 20_000),

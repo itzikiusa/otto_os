@@ -5652,13 +5652,25 @@ async fn the_coverage_turn_adds_replaces_and_flags_checks_once_across_a_restart(
                 .contains("checks that share a command name the same command verbatim")
         );
         assert!(calls[0].prompt.contains("Walk the verification ladder"));
-        assert!(calls[0].prompt.contains("no task may depend on another task's work"));
-        assert!(calls[0].prompt.contains("value: a literal, never a {{var}}"));
+        assert!(
+            calls[0]
+                .prompt
+                .contains("no task may depend on another task's work")
+        );
+        assert!(
+            calls[0]
+                .prompt
+                .contains("value: a literal, never a {{var}}")
+        );
         assert_eq!(calls[1].role, AgentRole::PlanReviewer);
         assert!(
             calls[1].prompt.contains(IS_COVERAGE)
                 && calls[1].prompt.contains("The code reads well")
         );
+        // The coverage turn sees and can write an api check's requests.
+        assert!(calls[1].prompt.contains("url on {{base_url}}"));
+        assert!(calls[1].prompt.contains("never one that starts a service"));
+        assert!(calls[1].prompt.contains(r#""requests":null"#));
     }
     let after = MockFlowExecutor::new(coverage_script);
     let (events, _) = broadcast::channel(512);
