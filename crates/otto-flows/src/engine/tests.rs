@@ -5143,7 +5143,15 @@ async fn a_blueprint_records_goal_tasks_checks_links_and_stage_choices() {
                 {"skill":"skill-a","kind":"eval","passed":true,"detail":"ran its eval"},
             ]})
         }
-        AgentRole::TaskReviewer => json!({"approved":true,"summary":"fine"}),
+        AgentRole::TaskReviewer => {
+            assert!(
+                turn.prompt
+                    .contains("the ones to review (git diff --stat):\n a.txt | 2"),
+                "{}",
+                turn.prompt
+            );
+            json!({"approved":true,"summary":"fine"})
+        }
         _ => json!({"summary":"done"}),
     });
     let (svc, _, fs) = setup(executor.clone()).await;

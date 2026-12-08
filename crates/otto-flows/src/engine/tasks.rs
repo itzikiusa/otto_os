@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use futures_util::{StreamExt, stream};
 use otto_core::{Error, Id, Result, new_id};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::agents::{Call, wait_for_human};
 use super::{
@@ -11,8 +11,8 @@ use super::{
 };
 use crate::service::{checkpoint, skills_passed};
 use crate::token_opt::{
-    apply_slice, clip, is_owned, normalize_owned_path, owned_path, prepare_worktree, slice_brief,
-    task_owned_path, tree,
+    apply_slice, clip, diff_stat, is_owned, normalize_owned_path, owned_path, prepare_worktree,
+    slice_brief, task_owned_path, tree,
 };
 use crate::types::*;
 
@@ -862,8 +862,20 @@ impl Stage<'_> {
             }
             let key = format!("review-{}-{}", task.id, task.fix_attempts);
             let checks = self.service.store.snapshot(&self.run.id).await?.checks;
+            // What this attempt wrote into the checkout (a fix task may
+            // change any file in the flow folder).
+            let attempt = format!("task-{}-{}", task.id, task.fix_attempts);
+            let changed = match (
+                self.prior(&format!("{attempt}-base")).await?,
+                self.prior(&format!("{attempt}-integrated")).await?,
+            ) {
+                (Some(Value::String(base)), Some(Value::String(end))) => {
+                    diff_stat(Path::new(&self.run.cwd), &base, &end).await?
+                }
+                _ => String::new(),
+            };
             let base_prompt = format!(
-                "Review implementation against the task, its linked checks and the skill eval evidence. Return approved: true only if requirements and validation are met. For rejection return approved: false and concrete fixes in summary.\n{}\nExisting checks and implementation report: {} {}",
+                "Review implementation against the task, its linked checks and the skill eval evidence. Return approved: true only if requirements and validation are met. For rejection return approved: false and concrete fixes in summary.\n{}\nFiles this attempt changed, the ones to review (git diff --stat):\n{changed}\nExisting checks and implementation report: {} {}",
                 slice_brief(self.run, &task, &checks),
                 json!(task.skill_checks),
                 task.review_notes.as_deref().unwrap_or_default(),
