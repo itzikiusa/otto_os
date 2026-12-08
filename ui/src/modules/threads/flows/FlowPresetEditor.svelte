@@ -4,6 +4,7 @@
   // "Advanced". Edits a deep copy the modal owns (bind:draft); nothing saves
   // until the modal's Save. The shortcut takes `/name` or a recorded key combo.
   import type { FlowCategory, FlowPreset } from '../../../lib/api/types';
+  import FlowPresetChecks from './FlowPresetChecks.svelte';
   import FlowPresetRoles from './FlowPresetRoles.svelte';
   import FlowPresetSteps from './FlowPresetSteps.svelte';
   import { chordFromEvent, clampInt, normalizeShortcut, splitList, tokenCap } from './flowModel';
@@ -107,6 +108,8 @@
     <span>Standing instructions</span>
     <textarea id="{id}-instr" class="input" rows="3" dir="auto" placeholder="Anything every agent in this flow should know" bind:value={draft.config.instructions}></textarea>
   </label>
+
+  <FlowPresetChecks bind:checks={draft.config.checks} />
 
   <details class="fpe-adv" data-testid="flow-edit-advanced">
     <summary>Advanced <span>models per role · run limits · {TOGGLES.length} behaviors · review lenses</span></summary>

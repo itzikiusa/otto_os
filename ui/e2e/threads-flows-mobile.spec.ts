@@ -68,7 +68,7 @@ function flowConfig() {
 
 function check(id: string, seq: number, title: string, kind: FlowCheckKind, status: FlowCheckStatus): ThreadFlowCheck {
   return {
-    id, run_id: 'run-mob-1', seq, title, detail: '', kind, priority: 'high', command: null, how: '', expect: '', metric: null, source: 'plan',
+    id, run_id: 'run-mob-1', seq, title, detail: '', kind, priority: 'high', command: null, how: '', expect: '', metric: null, method: 'test', source: 'plan',
     task_ids: ['t1'], status, attempts: 1, rounds_allowed: 3, preexisting: false, evidence: [], triage: null, decision: null, created_at: TS, updated_at: TS,
   };
 }

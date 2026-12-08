@@ -962,3 +962,16 @@ test('review stop: the fix step\'s closing line, nothing before it', () => {
   assert.equal(model.reviewStop({ run, steps }), line);
   assert.equal(model.reviewStop({ run, steps: [steps[0], { step_order: 1, output_summary: null }] }), null);
 });
+
+test('presetCheckProblem applies the daemon\'s rules to a preset check', () => {
+  const ok = { title: 'Lint passes', kind: 'command', priority: 'high', command: 'cargo clippy' };
+  assert.equal(model.presetCheckProblem(ok), null);
+  assert.equal(model.presetCheckProblem({ ...ok, title: '  ' }), 'Say what must be true.');
+  assert.match(model.presetCheckProblem({ ...ok, command: ' ' }), /needs the command/);
+  assert.match(model.presetCheckProblem({ ...ok, kind: 'api', command: null }), /needs the command/);
+  assert.equal(model.presetCheckProblem({ ...ok, kind: 'inspect', command: null }), null);
+  const metric = { ...ok, kind: 'metric', metric: { name: 'p95_ms', target: 40, unit: 'ms', direction: 'lower', baseline: null, best: null } };
+  assert.equal(model.presetCheckProblem(metric), null);
+  assert.match(model.presetCheckProblem({ ...metric, metric: { ...metric.metric, target: NaN } }), /numeric target/);
+  assert.match(model.presetCheckProblem({ ...metric, metric: null }), /numeric target/);
+});

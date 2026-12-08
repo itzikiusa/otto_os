@@ -97,6 +97,17 @@ is judged:
 Priority never makes Otto skip a check. It tells you how much a failing check
 is worth when you decide what to do with it.
 
+The blueprint derives checks rather than picking a few: each requirement in
+your request, each task's normal case, error paths and edge cases, the
+behaviour around the files it touches, the repository's build, tests, lint,
+types and formatting, and the states of anything you can see or call. A small
+change gets a few checks and a large one dozens. Each check records the rung
+it stands on, strongest first: shape, static analysis, test, formal, runtime,
+feedback loop, and agent judgment, which is kept for what no tool can decide.
+Before the plan is accepted, one coverage turn by the plan reviewer adds what
+is missing, replaces checks that would still pass if the work were broken, and
+marks tests to confirm against a reverted change.
+
 While the run is not finished you can change the checklist at any time:
 
 - **Add check** adds one of your own.
@@ -215,6 +226,12 @@ override. **Reset built-in** removes that override, so the workspace inherits
 the shared version again; an override saved before this pipeline keeps its old
 steps until you reset it. Global preset edits require root access through the
 API. Existing runs keep their saved configuration.
+
+Open **Checks** in the editor to give a preset standing checks, such as "the
+linter passes", that every run starts with. The plan links each to the tasks it
+concerns, and may set one aside as not relevant to that run with its reason;
+reopen it from the Checklist if you disagree. The plan cannot change or remove
+them.
 
 Every task-list step returns a blueprint, so custom presets get a checklist
 too. A run without checks, such as one started before checklists existed,

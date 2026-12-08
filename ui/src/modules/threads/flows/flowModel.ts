@@ -6,6 +6,7 @@ import type {
   FlowFindingSeverity,
   FlowFindingStatus,
   FlowPreset,
+  FlowPresetCheck,
   FlowPresetConfig,
   FlowQuestionStatus,
   FlowCheckPriority,
@@ -632,3 +633,11 @@ export function comparisonTrend(c: ThreadFlowComparison): Trend {
   return c.improved ? 'improved' : 'regressed';
 }
 type ThreadFlowComparison = NonNullable<ThreadFlowRun['comparison']>[number];
+
+/** Why a preset's standing check cannot be saved (the daemon's own rules), or null. */
+export function presetCheckProblem(c: FlowPresetCheck): string | null {
+  if (!c.title.trim()) return 'Say what must be true.';
+  if ((c.kind === 'command' || c.kind === 'api' || c.kind === 'metric') && !c.command?.trim()) return 'A command, API or metric check needs the command that decides it.';
+  if (c.kind === 'metric' && (!c.metric?.name.trim() || !Number.isFinite(c.metric.target))) return 'A metric needs a name and a numeric target.';
+  return null;
+}

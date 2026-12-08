@@ -78,7 +78,26 @@ export interface FlowPresetConfig {
   keep_only_measured_wins: boolean;
   min_gain_pct: number;
   explore_rounds: number;
+  /** Standing checks every run of the preset starts with (source `preset`); at most 100. */
+  checks: FlowPresetCheck[];
 }
+
+/** A preset's standing check: the fields a person adds to a run by hand. */
+export interface FlowPresetCheck {
+  title: string;
+  detail?: string;
+  kind: FlowCheckKind;
+  priority: FlowCheckPriority;
+  command?: string | null;
+  how?: string;
+  expect?: string;
+  metric?: FlowCheckMetric | null;
+  /** Defaults from `kind`. */
+  method?: FlowCheckMethod | null;
+}
+
+/** The verification ladder's rung, strongest first. */
+export type FlowCheckMethod = 'shape' | 'static' | 'test' | 'formal' | 'runtime' | 'loop' | 'judgment';
 
 export interface FlowPreset {
   id: string;
@@ -257,6 +276,8 @@ export interface ThreadFlowTask {
   context: string;
   /** Moonshot bets only. */
   bet: FlowTaskBet | null;
+  /** The service the task belongs to, or its feature slice ('' when the plan gave none). */
+  group: string;
 }
 
 export interface FlowTaskBet {
@@ -320,7 +341,9 @@ export interface ThreadFlowCheck {
   how: string;
   expect: string;
   metric: FlowCheckMetric | null;
-  /** `plan`, `skill:<name>`, `review` or `user`. */
+  /** The verification ladder's rung (defaults from `kind` when a request leaves it out). */
+  method: FlowCheckMethod;
+  /** `plan`, `skill:<name>`, `review`, `user` or `preset` (a preset's standing check; a plan's not-relevant mark has `decision.by` `plan`). */
   source: string;
   task_ids: Id[];
   status: FlowCheckStatus;
@@ -466,6 +489,8 @@ export interface AddFlowCheckReq {
   how?: string;
   expect?: string;
   metric?: FlowCheckMetric | null;
+  /** Defaults from `kind`. */
+  method?: FlowCheckMethod;
   task_ids?: Id[];
 }
 

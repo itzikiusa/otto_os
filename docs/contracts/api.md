@@ -7762,8 +7762,15 @@ the preceding Git source checkpoint.
 `instructions`, `verify_fix_rounds` (0..=20, default 3),
 `pause_after_planning` (default false), `explore_on_miss` and
 `keep_only_measured_wins` (default false), `min_gain_pct` (0..=1000, default
-5) and `explore_rounds` (0..=20, default 4). Stored presets and runs without
-the newer fields read the defaults. Each role is `{provider, model, effort}`, with nullable picks.
+5), `explore_rounds` (0..=20, default 4) and `checks` (default `[]`, at
+most 100): a preset's standing checks, each `{title, detail?, kind, priority,
+command?, how?, expect?, metric?, method?}`, validated like a check a person
+adds (a `command`, `api` or `metric` check needs its command, a `metric`
+check its `metric`; 400 otherwise). Every run starts with them as checks of
+source `preset`; the blueprint links them to its tasks and may set one to
+`not_relevant` with `decision` `{decision: "not_relevant", note: <its reason>,
+by: "plan"}`, never editing or removing one; a person reopens it with `status:
+"pending"`. Stored presets and runs without the newer fields read the defaults. Each role is `{provider, model, effort}`, with nullable picks.
 The role keys are `planner`, `plan_reviewer`, `implementer`, `task_reviewer`,
 `lens_reviewer`, `skeptic`, `fixer`, `summarizer` and `verifier` (runs as a
 skeptic agent; an empty pick falls back to `skeptic`). Session mode is `new`
@@ -7785,7 +7792,8 @@ carries `goal` (string or null), `pull_requests`
 (`[{round, lens, score, note}]`: each lens reviewer's own 0–10 score of the
 change per review round, one decimal; `score` is null when the reviewer gave
 none; the review stop rule never reads it). A task also carries
-`context` (string) and `bet` (null, or `{hypothesis, expected,
+`group` (string: the service it belongs to, or its feature slice; `""` when
+the plan gave none), `context` (string) and `bet` (null, or `{hypothesis, expected,
 cost, kill_if, measured, kept, note}` on Moonshot bets). Older rows read
 `null`, `[]` and `""`. Run metrics
 include `tokens_in`, `tokens_out`, `tokens_cached`, `tokens_saved_estimate`,
@@ -7851,12 +7859,15 @@ finding in the run through `duplicate_of`. A previously refuted report can be
 reopened as a new finding in a later round when the claim or evidence changes.
 A check (`ThreadFlowCheck`) is one falsifiable statement about the result:
 `{id, run_id, seq, title, detail, kind, priority, command, how, expect, metric,
-source, task_ids, status, attempts, rounds_allowed, preexisting, evidence,
+method, source, task_ids, status, attempts, rounds_allowed, preexisting, evidence,
 triage, decision, created_at, updated_at}`. `kind` is `command`, `api`, `ui`,
 `metric`, `inspect` or `human`; `priority` is `high`, `medium` or `low` and
 never makes the engine skip a check. `metric` is null or `{name, baseline,
-target, unit, direction: "lower" | "higher", best}`. `source` is `plan`,
-`skill:<name>`, `review` or `user`. `attempts` counts verification rounds;
+target, unit, direction: "lower" | "higher", best}`. `method` is the
+verification ladder's rung: `shape`, `static`, `test`, `formal`, `runtime`,
+`loop` or `judgment`; a request without it gets `test` for `command`, `api`,
+`ui` and `metric` and `judgment` for `inspect` and `human`. `source` is
+`plan`, `skill:<name>`, `review`, `user` or `preset`. `attempts` counts verification rounds;
 `rounds_allowed` starts at `verify_fix_rounds`. `preexisting` marks a check
 that failed on the untouched baseline. `evidence` keeps the last three rounds
 of `{round, kind, passed, summary, command, exit_code, output_tail, value,
@@ -7865,11 +7876,11 @@ files, session_id, at}` (kind `command`, `http`, `image`, `metric` or
 "large", risk}`; `decision` is null or `{decision, note, by, at}`.
 
 Adding a check takes `{title, detail?, kind, priority, command?, how?, expect?,
-metric?, task_ids?}`; a `metric` check needs `metric`, and `task_ids` must
+metric?, method?, task_ids?}`; a `metric` check needs `metric`, and `task_ids` must
 be tasks of the run. The update takes any of those fields plus `status?`,
 `decision?` and `note?`. Changing `title`, `detail`, `kind`, `command`,
 `how`, `expect` or `metric` resets the check to `pending` and clears its
-triage and decision; `priority` and `task_ids` do not. `status` accepts only
+triage and decision; `priority`, `method` and `task_ids` do not. `status` accepts only
 `not_relevant`, or `pending` to reopen (400 otherwise). `decision` is
 accepted on a `needs_decision` check or on a `human` check that is
 `pending`, `failed` or `needs_decision` (409 otherwise): `fix` makes it
