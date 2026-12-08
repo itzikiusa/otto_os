@@ -408,8 +408,8 @@ measured values, and outcome.
 - New table `thread_flow_checks` in a new migration after 0259, in the
   JSON-row shape of the other flow tables. It is archived automatically.
 - `FlowRunSnapshot.checks`; `ThreadFlowRun.goal` and
-  `ThreadFlowRun.pull_requests`; `ThreadFlowTask` gains `context`,
-  `check_ids` and, for bets, `bet`; `FlowRoles.verifier`;
+  `ThreadFlowRun.pull_requests`; `ThreadFlowTask` gains `context` and, for
+  bets, `bet` (a check's `task_ids` holds the link to tasks); `FlowRoles.verifier`;
   `FlowPresetConfig` gains `verify_fix_rounds`, `pause_after_planning`,
   `explore_on_miss`, `keep_only_measured_wins`, `min_gain_pct` and
   `explore_rounds`. Every new field has a serde default so stored rows and
