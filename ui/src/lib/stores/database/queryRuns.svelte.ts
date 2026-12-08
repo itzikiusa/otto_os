@@ -720,6 +720,8 @@ export class DbQueryRunsStore {
   ): Promise<void> {
     t.running = true;
     let failures = 0;
+    let lostSince = 0;
+    const LOST = 'Lost contact with Otto while this query ran — retrying';
     // Re-entrancy / staleness guard: stop when the tab moved on to a different
     // run (a new runQuery replaces `pending`) or the marker was cleared.
     while (t.pending && t.pending.queryId === pending.queryId) {
@@ -729,16 +731,17 @@ export class DbQueryRunsStore {
           query_id: pending.queryId,
         });
         failures = 0;
+        if (t.error === LOST) t.error = null;
       } catch {
-        // Daemon unreachable (sleep/restart in progress): retry a few times,
-        // then give up for now — the persisted marker lets a later visit retry.
-        if (++failures >= 5) {
-          t.running = false;
-          return;
-        }
-        await new Promise((r) => setTimeout(r, 2000));
+        // Daemon unreachable (laptop sleep, VPN, restart): back off (2 s → 30 s)
+        // for as long as the marker stands — giving up left a dead spinner
+        // over a query that may still run. After a minute, say so; Stop stays.
+        lostSince ||= Date.now();
+        if (Date.now() - lostSince >= 60_000 && t.pending?.queryId === pending.queryId) t.error = LOST;
+        await new Promise((r) => setTimeout(r, Math.min(30_000, 2000 * 2 ** failures++)));
         continue;
       }
+      lostSince = 0;
       if (st.status === 'running') {
         // A run this page didn't start (agent, other window, an old marker):
         // backfill its real start so the timer doesn't count from 0.
@@ -776,6 +779,7 @@ export class DbQueryRunsStore {
       this.clearPending(t);
       return;
     }
+    if (t.error === LOST) t.error = null; // stopped or superseded while out of contact
   }
 
   /** Kick off re-attach polling for every tab restored with a pending run. */

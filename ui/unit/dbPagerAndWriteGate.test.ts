@@ -24,7 +24,7 @@ function withSrcKeys(m: Record<string, unknown>): Record<string, unknown> {
 
 class ApiError extends Error {}
 
-function setup(opts: { typed?: string | null } = {}) {
+function setup(opts: { typed?: string | null; fastTimers?: boolean } = {}) {
   const noop = () => {};
   const toasts: string[] = [];
   const prompts: { message: string; title: string }[] = [];
@@ -32,11 +32,13 @@ function setup(opts: { typed?: string | null } = {}) {
   const queries: any[] = [];
   const posts: { path: string; body: any }[] = [];
   let nextPlan: () => Promise<unknown> = async () => ({});
+  let nextStatus: () => Promise<unknown> = async () => ({ status: 'unknown' });
   const api = {
     get: async () => [],
     post: async (path: string, body: any) => {
       posts.push({ path, body });
       if (path.endsWith('/query-plan')) return nextPlan();
+      if (path.endsWith('/query-status')) return nextStatus();
       if (path.endsWith('/query')) {
         queries.push(body);
         return nextQuery();
@@ -120,7 +122,10 @@ function setup(opts: { typed?: string | null } = {}) {
       '../lazyModule': { announceModule: noop },
       '../loadError': { loadErrorText: (e: unknown) => (e instanceof Error ? e.message : String(e)) },
     }),
-    { localStorage, crypto: globalThis.crypto, performance: globalThis.performance, sessionStorage: { getItem: () => null, setItem: noop, removeItem: noop } },
+    {
+      localStorage, crypto: globalThis.crypto, performance: globalThis.performance, sessionStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+      ...(opts.fastTimers ? { setTimeout: (fn: () => void) => setImmediate(fn) } : {}),
+    },
     { relative: true },
   );
   const db = mod.database;
@@ -137,6 +142,7 @@ function setup(opts: { typed?: string | null } = {}) {
     db, t, toasts, prompts, queries, posts,
     setNext: (fn: () => Promise<unknown>) => (nextQuery = fn),
     setPlan: (fn: () => Promise<unknown>) => (nextPlan = fn),
+    setStatus: (fn: () => Promise<unknown>) => (nextStatus = fn),
   };
 }
 
@@ -233,4 +239,22 @@ test('the raw EXPLAIN fallback is a tracked run: Stop cancels it and the grid na
   h2.setNext(async () => ({ columns: ['id', 'select_type'], rows: [[1, 'SIMPLE']] }));
   await h2.db.runs.runExplain({ statement: 'SELECT * FROM orders' });
   assert.equal(h2.t.ran_statement, 'EXPLAIN SELECT * FROM orders');
+});
+
+test('a lost run keeps being polled past five failures and installs its result (C-099)', async () => {
+  const h = setup({ fastTimers: true });
+  let calls = 0;
+  const api = h.db.runs;
+  const t = h.t;
+  t.pending = { queryId: 'q1', connId: 'a', sql: 'SELECT 1', node: null, startedAt: Date.now() };
+  h.setStatus(async () => {
+    if (++calls <= 6) throw new Error('daemon unreachable');
+    return { status: 'done', result: { columns: ['x'], rows: [[1]] } };
+  });
+  await api.reattach(t);
+  assert.equal(calls, 7, 'polled again after the fifth failure');
+  assert.equal(t.running, false);
+  assert.deepEqual(JSON.parse(JSON.stringify(t.result.rows)), [[1]], 'the result is installed');
+  assert.equal(t.ran_statement, 'SELECT 1');
+  assert.ok(!t.pending, 'the marker is cleared');
 });
