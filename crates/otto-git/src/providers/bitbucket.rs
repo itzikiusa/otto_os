@@ -1193,24 +1193,24 @@ impl super::GitProvider for Bitbucket {
     }
 
     async fn update_pr(&self, r: &RemoteRef, number: u64, req: &UpdatePrReq) -> Result<()> {
-        let mut body = serde_json::Map::new();
-        if let Some(t) = &req.title {
-            body.insert("title".into(), json!(t));
-        }
-        if let Some(d) = &req.description {
-            body.insert("description".into(), json!(d));
-        }
-        if body.is_empty() {
+        if req.title.is_none() && req.description.is_none() {
             return Ok(());
         }
-        let body_val = Value::Object(body);
-        self.send(
-            reqwest::Method::PUT,
-            &Self::pr_path(r, &format!("/{number}")),
-            Some(&body_val),
-        )
-        .await
-        .map(|_| ())
+        // Bitbucket's PUT replaces the PR: an omitted `reviewers` clears them
+        // and `title` is required, so the current values ride along.
+        let pr_path = Self::pr_path(r, &format!("/{number}"));
+        let pr = self.send_json(reqwest::Method::GET, &pr_path, None).await?;
+        let body = json!({
+            "title": req.title.clone().unwrap_or_else(|| vstr(&pr, &["title"])),
+            "description": req.description.clone().unwrap_or_else(|| vstr(&pr, &["description"])),
+            "reviewers": varr(&pr, &["reviewers"])
+                .iter()
+                .map(|u| json!({ "uuid": vstr(u, &["uuid"]) }))
+                .collect::<Vec<_>>(),
+        });
+        self.send(reqwest::Method::PUT, &pr_path, Some(&body))
+            .await
+            .map(|_| ())
     }
 
     async fn comment(&self, r: &RemoteRef, number: u64, c: &NewPrCommentReq) -> Result<PrComment> {

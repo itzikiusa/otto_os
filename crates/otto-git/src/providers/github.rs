@@ -93,7 +93,9 @@ impl Github {
                 .json(&merge_json(method, expected_head_sha)))
             .await
             .map_err(super::pinned_merge_err)?;
-        if !head_ref.is_empty() {
+        if let Some(why) = self.keep_branch_reason(r, &head_ref).await {
+            tracing::warn!(pr = number, branch = %head_ref, "merged; source branch kept: {why}");
+        } else if !head_ref.is_empty() {
             let path = format!(
                 "/repos/{}/{}/git/refs/heads/{}",
                 r.owner,
@@ -113,6 +115,26 @@ impl Github {
             }
         }
         Ok(())
+    }
+
+    /// Why the merged source `branch` must stay: an open PR is based on it
+    /// (a ref deleted through the API closes that PR; GitHub retargets only
+    /// for its own auto-delete), or that could not be checked.
+    async fn keep_branch_reason(&self, r: &RemoteRef, branch: &str) -> Option<String> {
+        if branch.is_empty() {
+            return None;
+        }
+        let path = format!(
+            "{}?base={}&state=open&per_page=1",
+            Self::prs_path(r),
+            urlencoding::encode(branch)
+        );
+        match self.http.json(self.req(reqwest::Method::GET, &path)).await {
+            Ok(v) => varr(&v, &[])
+                .first()
+                .map(|p| format!("open PR #{} is based on it", super::vu64(p, &["number"]))),
+            Err(e) => Some(format!("could not check for PRs based on it: {e}")),
+        }
     }
 
     pub fn new(token: String) -> Self {

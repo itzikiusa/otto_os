@@ -18,6 +18,8 @@ mod wire_tests_review;
 mod wire_tests_round2;
 #[cfg(test)]
 mod wire_tests_wave2;
+#[cfg(test)]
+mod wire_tests_gf1;
 
 use std::sync::Arc;
 

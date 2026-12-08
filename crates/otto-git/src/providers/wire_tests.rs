@@ -125,6 +125,12 @@ mod github {
                 .respond_with(ResponseTemplate::new(204))
                 .mount(&server)
                 .await;
+            // No open PR is based on the branch (G-359).
+            Mock::given(method("GET"))
+                .and(path("/repos/acme/app/pulls"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+                .mount(&server)
+                .await;
             gh.merge(&rr(), 7, otto_core::api::MergeStrategy::Merge, true)
                 .await
                 .unwrap();
