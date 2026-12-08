@@ -98,3 +98,12 @@ test('navigation keys: plain steps, modified jumps to the edges', () => {
   assert.deepEqual(navTarget('ArrowDown', false, { r: 0, c: 0 }, true, 10, 3, 5), { r: 0, c: 0 }, 'the first arrow lands on row 1');
   assert.equal(go('x'), null);
 });
+
+// C-210: selection stats add decimals exactly and skip NULL / text.
+test('rangeStats: exact decimal sum, NULL and text skipped', async () => {
+  const { rangeStats } = await import('../src/modules/database/grid-range.ts');
+  assert.equal(rangeStats([0.1, 0.2]), '2 cells · sum 0.3 · avg 0.15 · min 0.1 · max 0.2');
+  assert.equal(rangeStats(['1.10', null, 'abc', -3, undefined]), '5 cells · sum -1.9 · avg -0.95 · min -3 · max 1.10');
+  assert.equal(rangeStats(['9007199254740993', '1']), '2 cells · sum 9007199254740994 · avg 4,503,599,627,370,497 · min 1 · max 9007199254740993');
+  assert.equal(rangeStats([null, 'x']), '2 cells');
+});

@@ -23,7 +23,7 @@
   import { registerFindProvider } from '../../lib/findProviders';
   import { autoWidthCh, columnKind, columnZone, edgeAt, MIN_CH, moveColumn, rowNumberWidthCh, visibleOrder, withHidden, type ColumnKind } from './grid-format';
   import { buildCell, editorCell, hpadCell, sameSig, widthStyle } from './grid-cells';
-  import { cellRange, navTarget, nextCell, paintFocus, paintRange, rangeTsv, type GridPos } from './grid-range';
+  import { cellRange, navTarget, nextCell, paintFocus, paintRange, rangeStats, rangeTsv, type GridPos } from './grid-range';
   import { layoutOf, layoutState, readLayout, writeLayout } from './grid-layout';
   import { catchPaste, parseTsv, pasteNote, planPaste, type PastePlan } from './grid-paste';
   import { toasts } from '../../lib/toast.svelte';
@@ -55,6 +55,8 @@
     onfocusrow?: (idx: number | null) => void;
     /** The keyboard/click cursor moved onto a column (its original column index). */
     onfocuscol?: (ci: number | null) => void;
+    /** C-210: footer stats of the selected range, null without one. */
+    onrange?: (stats: string | null) => void;
     oncellmenu: (e: MouseEvent, ci: number, v: unknown, rowIdx: number) => void;
     onheadermenu: (
       e: MouseEvent,
@@ -89,6 +91,7 @@
     oncolfocus,
     onfocusrow,
     onfocuscol,
+    onrange,
     oncellmenu,
     onheadermenu,
     oncyclesort,
@@ -510,6 +513,11 @@
   // Range selection: the far corner from the cursor (Shift+arrows / Shift+click / drag).
   let anchor = $state<GridPos | null>(null);
   const range = $derived(cellRange(anchor, focusCell));
+  $effect(() => {
+    const g = range; // stats over at most 200k cells keep a drag responsive
+    onrange?.(g && (g.r1 - g.r0 + 1) * (g.c1 - g.c0 + 1) <= 200_000 ? rangeStats(rangeCells(g)) : null);
+  });
+  const rangeCells = (g: NonNullable<typeof range>) => viewRows.slice(g.r0, g.r1 + 1).flatMap((v) => cols.slice(g.c0, g.c1 + 1).map((ci) => v.row[ci]));
   let rangeFrom: GridPos | null = null;
 
   // ── Delegated cell events ───────────────────────────────────────────────

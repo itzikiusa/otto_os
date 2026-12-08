@@ -1290,6 +1290,7 @@
   // Focused column quick stats (sum · avg · distinct) for `.grid-foot`.
   let focusCol = $state<number | null>(null);
   let statsColOverride = $state<number | null>(null);
+  let rangeSummary = $state<string | null>(null);
   $effect(() => {
     void colKey;
     focusCol = null;
@@ -1877,6 +1878,7 @@
           oncolfocus={onColFilterFocus}
           onfocusrow={(i) => { if (i !== null) detailIdx = i; }}
           onfocuscol={(ci) => { if (ci !== null) focusCol = ci; }}
+          onrange={(s) => (rangeSummary = s)}
           oncellmenu={cellMenu}
           onheadermenu={headerMenu}
           oncyclesort={cycleSort}
@@ -1923,7 +1925,8 @@
         {:else}
           <span><strong>{result.stats.row_count.toLocaleString()}</strong> {pluralNoun(result.stats.row_count, 'row')}</span>
         {/if}
-        {#if colStats}
+        {#if rangeSummary && !mini}<span class="foot-stats mono" data-testid="range-stats">{rangeSummary}</span>
+        {:else if colStats}
           <button
             type="button"
             class="foot-stats mono"

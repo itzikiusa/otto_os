@@ -248,3 +248,16 @@ test('the Mongo filter bar leaves the rest of the editor buffer alone', async ({
   await expect(editor).toContainText('db.a.find({});');
   await expect(editor).toContainText('db.b.find({})');
 });
+
+// C-210: a selected range shows count / exact sum / avg / min / max in the footer.
+test('the footer shows stats of the selected range', async ({ page }, info) => {
+  test.skip(info.project.name !== 'desktop-browser', 'desktop-browser only');
+  const vals = ['0.1', '0.2', null];
+  await openRows(page, 3, 'SELECT 1', [{ name: 'id', type_hint: 'BIGINT' }, { name: 'amount', type_hint: 'DECIMAL(10,2)' }], (i) => [i + 1, vals[i]]);
+  await page.locator('.grid tbody td[data-c="1"]').first().click();
+  await page.keyboard.press('Shift+ArrowDown');
+  await page.keyboard.press('Shift+ArrowDown');
+  await expect(page.getByTestId('range-stats')).toHaveText('3 cells · sum 0.3 · avg 0.15 · min 0.1 · max 0.2');
+  await page.keyboard.press('ArrowUp');
+  await expect(page.getByTestId('range-stats')).toHaveCount(0);
+});
