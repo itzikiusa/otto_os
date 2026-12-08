@@ -563,7 +563,14 @@ impl ConnectionsService {
             .await?;
         if let Some(secret) = req.secret {
             let secret_ref = secret_ref_for(&conn.id);
-            otto_core::secrets::put_async(&self.secrets, &secret_ref, &secret).await?;
+            // A profile without the password it was created with is worse
+            // than none: a retry would leave a password-less twin behind.
+            if let Err(e) = otto_core::secrets::put_async(&self.secrets, &secret_ref, &secret).await {
+                if let Err(error) = self.repo.delete(&conn.id).await {
+                    tracing::warn!(connection = %conn.id, %error, "failed to roll back a connection whose secret was not stored");
+                }
+                return Err(e);
+            }
             return self
                 .repo
                 .update(
@@ -1260,6 +1267,40 @@ mod tests {
                 .as_deref(),
             Some("replacement")
         );
+    }
+
+    /// A Keychain that refuses the write (locked, prompt denied) leaves no
+    /// password-less profile behind.
+    #[tokio::test]
+    async fn create_rolls_back_when_the_secret_write_fails() {
+        struct Refuse;
+        impl SecretStore for Refuse {
+            fn put(&self, _: &str, _: &str) -> Result<()> {
+                Err(Error::Internal("keychain locked".into()))
+            }
+            fn get(&self, _: &str) -> Result<Option<String>> {
+                Ok(None)
+            }
+            fn delete(&self, _: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+        let f = fixture().await;
+        let svc = ConnectionsService::new(
+            ConnectionsRepo::new(f.repo.pool()),
+            ConnectionSectionsRepo::new(f.repo.pool()),
+            Arc::new(Refuse),
+        );
+        let req = UpsertConnectionReq {
+            secret: Some("pw".into()),
+            ..edit("needs-a-password")
+        };
+        assert!(svc.create(None, &f.root, req).await.is_err());
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM connections")
+            .fetch_one(&f.repo.pool())
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
     }
 
     /// C-545: an unencoded `/` in a URL password is still scrubbed, and a
