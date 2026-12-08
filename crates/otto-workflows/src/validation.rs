@@ -236,6 +236,17 @@ fn graph_rules<'a>(graph: &'a WorkflowGraph, successors: &Adjacency<'a>, push: &
             }
         }
     }
+    for n in graph.nodes.iter().filter(|n| unattended_write(n)) {
+        if !approval_on_every_path(&n.id, &predecessors, &by_id) {
+            push(
+                Some(&n.id),
+                None,
+                "allow_write",
+                format!("{}: a Write SQL step needs a Human Approval before it on every path, or Allow writes on a dev/staging connection.", n.name),
+                IssueClass::Run,
+            );
+        }
+    }
     for (from, steps) in continuers {
         for (j, &b) in steps.iter().enumerate().skip(1) {
             let up = reachable(b, &predecessors);
@@ -403,7 +414,7 @@ fn validate_node(node: &WorkflowNode, root_id: &str, depth: usize, push: &mut Pu
     let p = &node.params;
     let required: &[&str] = match node.kind.as_str() {
         "http_request" | "api_run" => &["url"],
-        "db_query" => &["connection_id", "statement"],
+        "db_query" | "db_execute" => &["connection_id", "statement"],
         "broker_peek" => &["cluster_id", "topic"],
         "script" => &["command"],
         _ => &[],
@@ -489,6 +500,9 @@ fn validate_node(node: &WorkflowNode, root_id: &str, depth: usize, push: &mut Pu
     if node.kind == "check" {
         validate_criteria(node, &mut issue);
     }
+    if matches!(node.kind.as_str(), "db_query" | "db_execute") {
+        validate_db_step(node, &mut issue);
+    }
     let expression_key = match node.kind.as_str() {
         "condition" => Some("expr"),
         "loop" => Some("until"),
@@ -543,6 +557,95 @@ fn validate_node(node: &WorkflowNode, root_id: &str, depth: usize, push: &mut Pu
             }
         }
     }
+}
+
+/// A DB step's own params (C-506, C-509): statement text is never templated,
+/// `binds` are literals or `{"expr": …}`, `allow_write` names who allowed it.
+fn validate_db_step(node: &WorkflowNode, issue: &mut impl FnMut(&str, String, IssueClass)) {
+    let p = &node.params;
+    if str_param(p, "statement").is_some_and(|s| s.contains("{{")) {
+        issue(
+            "statement",
+            format!("{}: statement text is not templated; put the value in binds and write :name in the statement.", node.name),
+            IssueClass::Run,
+        );
+    }
+    if let Some(binds) = p.get("binds").filter(|b| !b.is_null()) {
+        let bad = binds.as_object().map_or(
+            Some("binds must be an object of name → value".to_string()),
+            |m| {
+                m.iter().find_map(|(name, v)| match v {
+                    Value::Array(_) => Some(format!("bind '{name}' must be a single value")),
+                    Value::Object(o) => match o.get("expr").and_then(Value::as_str) {
+                        Some(e) => otto_core::expr::validate(e)
+                            .err()
+                            .map(|e| format!("bind '{name}': invalid expression: {e}")),
+                        None => Some(format!("bind '{name}' must be a value or {{\"expr\": …}}")),
+                    },
+                    _ => None,
+                })
+            },
+        );
+        if let Some(m) = bad {
+            issue("binds", format!("{}: {m}", node.name), IssueClass::Save);
+        }
+    }
+    if p.get("allow_write")
+        .is_some_and(|v| !v.is_null() && !allows_write(p))
+    {
+        issue(
+            "allow_write",
+            format!(
+                "{}: allow_write must name who allowed it (by) and when (at).",
+                node.name
+            ),
+            IssueClass::Save,
+        );
+    }
+}
+
+/// `allow_write` set through the confirm sheet (or by the db_query migration).
+fn allows_write(params: &Value) -> bool {
+    let a = params.get("allow_write").unwrap_or(&Value::Null);
+    str_param(a, "by").is_some() && str_param(a, "at").is_some()
+}
+
+/// A Write SQL step (top level or inside a loop) that runs unattended: no
+/// `allow_write`, so a Human Approval must precede it on every path.
+fn unattended_write(n: &WorkflowNode) -> bool {
+    let bare = |kind: Option<&str>, p: &Value| kind == Some("db_execute") && !allows_write(p);
+    bare(Some(&n.kind), &n.params)
+        || n.kind == "loop"
+            && n.params
+                .get("steps")
+                .and_then(Value::as_array)
+                .is_some_and(|steps| {
+                    steps
+                        .iter()
+                        .any(|s| bare(s.get("kind").and_then(Value::as_str), &s["params"]))
+                })
+}
+
+/// True when every path from a start step to `id` passes a Human Approval.
+fn approval_on_every_path(
+    id: &str,
+    predecessors: &Adjacency<'_>,
+    by_id: &HashMap<&str, &WorkflowNode>,
+) -> bool {
+    let mut work = vec![id];
+    let mut seen = HashSet::new();
+    while let Some(cur) = work.pop() {
+        let preds = predecessors.get(cur).map(Vec::as_slice).unwrap_or_default();
+        if preds.is_empty() {
+            return false;
+        }
+        for &p in preds {
+            if by_id.get(p).is_some_and(|n| n.kind != "human_approval") && seen.insert(p) {
+                work.push(p);
+            }
+        }
+    }
+    true
 }
 
 /// A `check` node's criteria (goal.md §2.1): duplicate ids, unknown verify

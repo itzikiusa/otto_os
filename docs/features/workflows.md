@@ -564,7 +564,8 @@ any "not wired" stub kinds** — the four former product/review stubs are now wi
 | `log` | Log / Flow | Records the incoming data in the run log; passes it through. | — | **Real** |
 | `game_engine` | Game Engine / Game | Assembles a slot/crash/scratch game *spec* (RNG/paytable/reels) from inputs. | `game` (`slots`/`crash`/`scratch`) | **Real (scaffold)** ¹ |
 | `verifier` | Verifier / Game | Verifies a built game. In the **game path** (`play_url` present) it does real file-existence/size checks and **errors** if they fail; otherwise it emits a scaffold "passed" report. | — | **Real (scaffold)** ¹ |
-| `db_query` | DB Query / Data | Runs a **read-only** SQL/CH query against a saved Database-Explorer connection. `confirm_write` is forced `false`. | `connection_id`, `statement`, `max_rows` (default 100, cap 1000) | **Real** |
+| `db_query` | DB Query / Data | Runs a query against a saved Database-Explorer connection, **read-only on every connection** (classified first, then the engine's native read-only mode); rows handed on are PII-masked unless `mask: false`; a cancelled run kills the statement. | `connection_id`, `statement`, `max_rows` (default 100, cap 5000), `binds` (name → value or `{"expr": …}` for `:name` placeholders, rendered as escaped literals; `{{…}}` in the statement is invalid), `database`, `timeout_ms` (default 60000), `mask` | **Real** |
+| `db_execute` | Write SQL / Data | Runs a write on a dev/staging connection. Runs only with a Human Approval before it on every path, or `allow_write` (`{by, at}`, set by the confirm sheet). Read-only and production connections refuse it. Not resumed after a daemon restart. Stored `db_query` steps whose statement writes load as this step with `allow_write.by = "migrated from db_query"`; one saved later gets no `allow_write`. | as `db_query`, plus `allow_write` | **Real** |
 | `broker_peek` | Broker Peek / Data | Consumes up to N recent messages from a Kafka topic on a saved broker cluster (read-only). | `cluster_id`, `topic`, `limit` (default 20, cap 50) | **Real** |
 | `channel_notify` | Channel Notify / Integrations | Sends a message to a configured Slack/Telegram integration. Supports `{key}` substitution from the incoming object. | `message`, `channel` (`slack`/`telegram`/any) | **Real** |
 | `budget_gate` | Budget Gate / Flow | Checks the provider spend cap: **errors the run if blocked**; otherwise passes (`exceeded` is warn-only). | `provider` (whose usage budget; empty ⇒ run's resolved default) | **Real** |
@@ -2273,9 +2274,9 @@ are **append-only** — never edit or renumber an existing one.
   input; `chat_updates` is dropped from a webhook body. Files sent with a
   chat message are copied under sanitised names, never through a symlink, and
   served for download as attachments (`nosniff`).
-- **`db_query` is read-only by construction** — the engine forces
-  `confirm_write = false`, so a workflow can never silently issue DB writes (a
-  graph that genuinely needs a write must set the param explicitly).
+- **`db_query` is read-only by construction** — every statement runs as a
+  read-only request on every connection; writes go through `db_execute`
+  (Write SQL), which needs an approval on every path or `allow_write`.
 - **`broker_peek` is consume-only** (peek, not produce).
 - **`budget_gate`** lets you hard-stop a run when a provider spend cap is
   exceeded (errors the run if `blocked`).

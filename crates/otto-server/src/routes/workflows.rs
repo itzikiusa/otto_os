@@ -82,7 +82,8 @@ pub async fn create_workflow(
     if name.is_empty() {
         return Err(ApiError(Error::Invalid("name must not be empty".into())));
     }
-    let graph = req.graph.unwrap_or_default();
+    let mut graph = req.graph.unwrap_or_default();
+    crate::workflow_engine::migrate_db_writes(&ctx, &mut graph, None).await;
     crate::workflow_validation::ensure_savable(&graph).map_err(ApiError)?;
     let wf = repo(&ctx)
         .create(
@@ -104,8 +105,10 @@ pub async fn get_workflow(
     State(ctx): State<ServerCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Workflow>> {
-    let wf = repo(&ctx).get(&id).await.map_err(ApiError)?;
+    let mut wf = repo(&ctx).get(&id).await.map_err(ApiError)?;
     crate::auth::require_ws_role(&ctx, &user, &wf.workspace_id, WorkspaceRole::Viewer).await?;
+    let at = wf.updated_at.to_rfc3339();
+    crate::workflow_engine::migrate_db_writes(&ctx, &mut wf.graph, Some(&at)).await;
     Ok(Json(wf))
 }
 
@@ -115,7 +118,7 @@ pub async fn update_workflow(
     State(ctx): State<ServerCtx>,
     auth: crate::auth::CurrentAuthContext,
     CurrentUser(user): CurrentUser,
-    Json(req): Json<UpdateWorkflowReq>,
+    Json(mut req): Json<UpdateWorkflowReq>,
 ) -> ApiResult<Json<Workflow>> {
     // S3-301: an agent credential never rewrites a workflow graph — it could
     // drop the `human_approval` node that supervises it, then run the result.
@@ -125,7 +128,8 @@ pub async fn update_workflow(
     let wf = repo(&ctx).get(&id).await.map_err(ApiError)?;
     crate::auth::require_ws_role(&ctx, &user, &wf.workspace_id, WorkspaceRole::Editor).await?;
     req.check(wf.version).map_err(ApiError)?;
-    if let Some(g) = &req.graph {
+    if let Some(g) = &mut req.graph {
+        crate::workflow_engine::migrate_db_writes(&ctx, g, None).await;
         crate::workflow_validation::ensure_savable(g).map_err(ApiError)?;
     }
     Ok(Json(
@@ -272,7 +276,8 @@ pub async fn generate_workflow(
     }
     let ws = ctx.workspaces.get(&wid).await.map_err(ApiError)?;
 
-    let graph = generate_graph(&ctx, &ws.root_path, description).await;
+    let mut graph = generate_graph(&ctx, &ws.root_path, description).await;
+    crate::workflow_engine::migrate_db_writes(&ctx, &mut graph, None).await;
     let name = req
         .name
         .as_deref()

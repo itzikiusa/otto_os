@@ -48,7 +48,9 @@ pub fn node_catalog() -> Vec<NodeTypeSpec> {
           "Verify the built game (RNG fairness, RTP, asset integrity).", 1, 1, "#57d98b", "check"),
         // --- Module-native nodes (wired into in-process services) -----------
         n("db_query", "DB Query", "Data",
-          "Run a read-only SQL query against a saved DB-Explorer connection.", 1, 1, "#5aafdf", "database"),
+          "Run a read-only query against a saved DB-Explorer connection (params: binds for :name placeholders, database, timeout_ms, mask). Writes are refused on every connection.", 1, 1, "#5aafdf", "database"),
+        n("db_execute", "Write SQL", "Data",
+          "Run a write (INSERT/UPDATE/DELETE/DDL) on a saved dev or staging DB-Explorer connection. Needs a Human Approval before it on every path, or allow_write. Read-only and production connections refuse it.", 1, 1, "#5aafdf", "database"),
         n("broker_peek", "Broker Peek", "Data",
           "Consume up to N recent messages from a Kafka topic.", 1, 1, "#f0a040", "list"),
         n("channel_notify", "Channel Notify", "Integrations",
@@ -234,10 +236,12 @@ pub fn output_schema_for(kind: &str) -> Option<Value> {
             ("truncated", "boolean"),
             ("too_large", "boolean"),
         ]),
-        "db_query" => obj(&[
+        "db_query" | "db_execute" => obj(&[
             ("columns", "array"),
             ("rows", "array"),
             ("rows_returned", "number"),
+            ("rows_affected", "number"),
+            ("truncated", "boolean"),
         ]),
         "broker_peek" => obj(&[
             ("topic", "string"),

@@ -4209,7 +4209,7 @@ are root; workflow trigger routes ride the Workflows prefix; the webhook is publ
 | POST /workflow-runs/{id}/approve | ws editor (Workflows:Edit) | `{node_id,approved,note?,expected_detail_version?}` | decision result. Product preview gates require the `detail_version` of the full node body actually displayed, on approve **and deny**. `409` for missing/stale Product identity, a changed pending snapshot, non-running run or concurrent decision; `400` when not waiting at `node_id`. Ordinary non-Product gates retain the request without identity. |
 
 New workflow node kinds (node-types catalog): product_analyze, product_rewrite, product_plan,
-product_publish, review_run, canvas, git_pr, condition, loop, api_run, db_query,
+product_publish, review_run, canvas, git_pr, condition, loop, api_run, db_query, db_execute,
 broker_peek, channel_notify, budget_gate, human_approval, prepare_context. The four formerly-stub product/review
 kinds are now wired (real single-agent turns + the local-review engine); `condition`/`loop` plus
 `WorkflowEdge.condition` provide branching and bounded iterate-until control flow. The schedule
