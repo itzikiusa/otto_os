@@ -282,3 +282,48 @@ async fn gitlab_lists_requested_reviewers_who_have_not_answered() {
     assert_eq!(rows, [("Cy", true), ("Bea", false)]);
     assert_eq!(d.approved_by, ["Cy"]);
 }
+
+/// G-368: an approval is tied to the commit the reviewer read — GitHub's
+/// `commit_id`, GitLab's `sha` (its 409 reads "PR changed"), and Bitbucket
+/// compares the head first and approves nothing on a moved head.
+#[tokio::test]
+async fn approvals_are_pinned_to_the_read_head() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/repos/gf1-pin/app/pulls/7/reviews"))
+        .and(body_json(json!({ "event": "APPROVE", "commit_id": "abc1234" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": 1 })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let gh = super::github::Github::with_base("tok".into(), server.uri());
+    gh.approve_pinned(&rr("gf1-pin"), 7, Some("abc1234")).await.unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/api/v4/projects/gf1-pin%2Fapp/merge_requests/5/approve"))
+        .and(body_json(json!({ "sha": "abc1234" })))
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({ "message": "SHA does not match HEAD of source branch: def5678" })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let gl = super::gitlab::Gitlab::new("tok".into(), Some(server.uri()));
+    let err = gl.approve_pinned(&rr("gf1-pin"), 5, Some("abc1234")).await.unwrap_err().to_string();
+    assert!(err.contains("PR changed"), "{err}");
+
+    ok_json(
+        &server,
+        "GET",
+        "/repositories/gf1-pin/app/pullrequests/9",
+        json!({ "id": 9, "source": { "commit": { "hash": "def5678abcd" } } }),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/repositories/gf1-pin/app/pullrequests/9/approve"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let bb = super::bitbucket::Bitbucket::with_base("u".into(), "tok".into(), server.uri());
+    let err = bb.approve_pinned(&rr("gf1-pin"), 9, Some("abc1234")).await.unwrap_err();
+    assert!(matches!(err, otto_core::Error::Conflict(_)), "{err}");
+}

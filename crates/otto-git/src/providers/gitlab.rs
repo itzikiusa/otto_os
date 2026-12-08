@@ -1007,12 +1007,21 @@ impl super::GitProvider for Gitlab {
     }
 
     async fn approve(&self, r: &RemoteRef, number: u64) -> Result<()> {
-        self.http
-            .ok(self.req(
-                reqwest::Method::POST,
-                &Self::mr_path(r, &format!("/{number}/approve")),
-            ))
-            .await
+        self.approve_pinned(r, number, None).await
+    }
+
+    /// GitLab refuses (409 "SHA does not match HEAD") an approval whose `sha`
+    /// is no longer the MR head.
+    async fn approve_pinned(&self, r: &RemoteRef, number: u64, pin: Option<&str>) -> Result<()> {
+        let rb = self.req(
+            reqwest::Method::POST,
+            &Self::mr_path(r, &format!("/{number}/approve")),
+        );
+        let rb = match pin {
+            Some(sha) => rb.json(&json!({ "sha": sha })),
+            None => rb,
+        };
+        self.http.ok(rb).await.map_err(super::pinned_merge_err)
     }
 
     /// `POST …/unapprove` withdraws the bound account's approval. (GitLab's

@@ -3924,14 +3924,22 @@ async fn pr_resolve_thread(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `?expected_head_sha=`: the head the reviewer read (see `approve_pinned`).
+#[derive(Deserialize)]
+struct ApproveQuery {
+    expected_head_sha: Option<String>,
+}
+
 async fn pr_approve(
     State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((id, number)): Path<(Id, u64)>,
+    Query(q): Query<ApproveQuery>,
 ) -> ApiResult<StatusCode> {
     let (repo, _) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     let (provider, remote) = provider_ctx(&s, &user, &repo).await?;
-    provider.approve(&remote, number).await?;
+    let pin = q.expected_head_sha.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    provider.approve_pinned(&remote, number, pin).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

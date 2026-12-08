@@ -246,6 +246,17 @@ impl Bitbucket {
     /// remembering the winning mode process-wide so Bearer tokens don't pay
     /// an extra 401 RTT on every API call. When the retry fails too, the
     /// FIRST answer is the error.
+    /// Refuse (409 "PR changed — re-check") when the PR head, read UNCACHED
+    /// (a 15 s cached detail could hide the very push), is no longer `want`.
+    async fn check_head_now(&self, r: &RemoteRef, number: u64, want: Option<&str>) -> Result<()> {
+        let Some(want) = want.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let pr_path = Self::pr_path(r, &format!("/{number}"));
+        let pr = self.send_json(reqwest::Method::GET, &pr_path, None).await?;
+        super::check_head(vstr_opt(&pr, &["source", "commit", "hash"]).as_deref(), want)
+    }
+
     async fn send(
         &self,
         method: reqwest::Method,
@@ -1371,20 +1382,14 @@ impl super::GitProvider for Bitbucket {
         delete_source_branch: bool,
         expected_head_sha: Option<&str>,
     ) -> Result<()> {
-        if let Some(want) = expected_head_sha.map(str::trim).filter(|s| !s.is_empty()) {
-            let pr = self
-                .send_json(
-                    reqwest::Method::GET,
-                    &Self::pr_path(r, &format!("/{number}")),
-                    None,
-                )
-                .await?;
-            super::check_head(
-                vstr_opt(&pr, &["source", "commit", "hash"]).as_deref(),
-                want,
-            )?;
-        }
+        self.check_head_now(r, number, expected_head_sha).await?;
         self.merge(r, number, strategy, delete_source_branch).await
+    }
+
+    /// No forge-side pin either: the same uncached head check as a merge.
+    async fn approve_pinned(&self, r: &RemoteRef, number: u64, pin: Option<&str>) -> Result<()> {
+        self.check_head_now(r, number, pin).await?;
+        self.approve(r, number).await
     }
 
     async fn decline(&self, r: &RemoteRef, number: u64) -> Result<()> {

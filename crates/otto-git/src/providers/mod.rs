@@ -291,6 +291,22 @@ pub trait GitProvider: Send + Sync {
         }
         self.merge(r, number, strategy, delete_source_branch).await
     }
+    /// [`Self::approve`] tied to the head the reviewer read: with
+    /// `expected_head_sha` set, a head pushed since is a 409 "PR changed —
+    /// re-check" (or, on GitHub, the review is recorded on the read commit).
+    /// This default compares the PR's head first.
+    async fn approve_pinned(
+        &self,
+        r: &RemoteRef,
+        number: u64,
+        expected_head_sha: Option<&str>,
+    ) -> Result<()> {
+        if let Some(want) = expected_head_sha {
+            let pr = self.get_pr(r, number).await?;
+            check_head(pr.summary.head_sha.as_deref(), want)?;
+        }
+        self.approve(r, number).await
+    }
     async fn decline(&self, r: &RemoteRef, number: u64) -> Result<()>;
     async fn request_changes(&self, r: &RemoteRef, number: u64, body: Option<&str>) -> Result<()>;
     async fn list_pr_commits(&self, r: &RemoteRef, number: u64) -> Result<Vec<PrCommit>>;

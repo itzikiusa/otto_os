@@ -1463,13 +1463,23 @@ impl super::GitProvider for Github {
     }
 
     async fn approve(&self, r: &RemoteRef, number: u64) -> Result<()> {
+        self.approve_pinned(r, number, None).await
+    }
+
+    /// `commit_id` records the approval on the commit the reviewer read, not
+    /// on a head the author pushed since.
+    async fn approve_pinned(&self, r: &RemoteRef, number: u64, pin: Option<&str>) -> Result<()> {
+        let mut body = json!({ "event": "APPROVE" });
+        if let Some(sha) = pin {
+            body["commit_id"] = json!(sha);
+        }
         self.http
             .ok(self
                 .req(
                     reqwest::Method::POST,
                     &format!("{}/{number}/reviews", Self::prs_path(r)),
                 )
-                .json(&json!({ "event": "APPROVE" })))
+                .json(&body))
             .await
     }
 

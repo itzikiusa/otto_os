@@ -495,7 +495,9 @@
     busy = kind;
     try {
       invalidatePr(repoId, number);
-      await api.post(`/repos/${repoId}/prs/${number}/${kind}`);
+      // Approve the head the diff was read at: a push since is a 409 (GitHub records it on that commit).
+      const head = approve ? diffHead || pr?.head_sha || '' : '';
+      await api.post(`/repos/${repoId}/prs/${number}/${kind}${head ? `?expected_head_sha=${encodeURIComponent(head)}` : ''}`);
       if (approve) { rememberReviewedHead(repoId, number, diffHead || pr?.head_sha || ''); reviewReconciler.note(repoId, number, 'approved'); }
       if (disposed) return;
       toasts.success(`PR ${approve ? 'approved' : closeCopy.toastDone}`, `#${number}`);
