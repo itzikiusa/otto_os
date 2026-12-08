@@ -108,6 +108,7 @@ const FIXTURES: string[] = [
   'CREATE FUNCTION f() RETURNS int AS $$ SELECT 1; $$ LANGUAGE sql; SELECT :v',
   // Mongo buffers (sql mode) and a mongosh script.
   'db.users.find({ name: "a;b", age: { $gt: 1 } }); db.orders.find({})',
+  'db.users.find({"active":true,"b":null,"_id":ObjectId("x")}); SELECT arr[:n], \'k\':v, `c`:w',
   'const x = 1;\nfunction f() { return db.c.find({ k: "{v}" }); }\nprint(f());',
   // Redis (line mode): one command per line, `{tag}` is a hash tag, `;` lines.
   'SET user:1 "a;b"\nGET {user}:1\n;\n  ;  \n\nHGETALL :key\nSET k `v:x`',
@@ -182,4 +183,11 @@ test('Mongo shell marker text in native literals and trailing comments stays nat
     "db.c.find({note:'db.getSiblingDB('})",
     "db.c.find({}) // process.env db.getSiblingDB(",
   ]) assert.equal(looksLikeMongoshScript(query), false, query);
+});
+
+test('compact JSON keys are not variables; placeholders still are', () => {
+  const find = 'db.users.find({"active":true,"b":null,"_id":ObjectId("x")})';
+  assert.deepEqual(extractVars(find), []);
+  assert.deepEqual(analyzeStatement(find).vars, []);
+  assert.deepEqual(extractVars('SELECT * FROM t WHERE a=:id AND b IN (:ids)'), ['id', 'ids']);
 });
