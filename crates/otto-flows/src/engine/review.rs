@@ -6,7 +6,9 @@ use futures_util::{StreamExt, stream};
 use otto_core::{Error, Id, Result};
 use serde_json::json;
 
-use super::{GateCheck, Stage, TaskDraft, Verification, agents::Call, sanitize_llm_finding};
+use super::{
+    GateCheck, QuestionDraft, Stage, TaskDraft, Verification, agents::Call, sanitize_llm_finding,
+};
 use crate::service::{checkpoint, record_finding};
 use crate::token_opt::{
     clip, delta_review, diff_stat, is_owned, owned_path, prepare_worktree, tracked_changed, tree,
@@ -16,6 +18,11 @@ use crate::types::*;
 /// The checkpoint of build-gate checks that already failed on the working
 /// copy the flow started from: `{commands: [gate_key], summary}`.
 const PREEXISTING: &str = "preexisting-gate-failures";
+
+/// The checkpoint of findings the person accepted as known issues.
+const KNOWN_ISSUES: &str = "known-issues";
+const FIX_MORE: &str = "Fix more";
+const ACCEPT: &str = "Accept as known issue";
 
 /// A gate check command, whitespace-normalized, as one excused failure.
 fn gate_key(command: &str) -> String {
@@ -511,12 +518,14 @@ impl Stage<'_> {
         };
         // Resume after the last finished iteration instead of replaying
         // earlier rounds (and their verifications) from the start round.
-        let (mut round, finished): (u32, u32) = match self.prior("fix-progress").await? {
+        let (mut round, mut finished): (u32, u32) = match self.prior("fix-progress").await? {
             Some(value) => serde_json::from_value(value)?,
             None => (start, 0),
         };
-        let prior_steps = self.service.store.snapshot(&self.run.id).await?.steps;
-        let need_gate = self.need_gate(&prior_steps);
+        let snap = self.service.store.snapshot(&self.run.id).await?;
+        let need_gate = self.need_gate(&snap);
+        let checked = !snap.checks.is_empty();
+        let prior_steps = snap.steps;
         // Without a verification step, blocker and major claims are fixed
         // unverified (the loop's own re-review still verifies the result).
         let unverified = self.skipped_before(&prior_steps, StepKind::VerifyFindings);
@@ -544,33 +553,245 @@ impl Stage<'_> {
         if self.run.config.read_only {
             return Ok(Some(format!("Verified review round {round}.")));
         }
-        for iteration in finished..self.run.config.review_fix_iterations {
-            let tasks = self.split_fixes(round, unverified).await?;
-            if tasks.is_empty() {
-                break;
+        // Fix rounds while the preset allows them, then one more each time
+        // the person asks to fix what still stands.
+        let mut more = false;
+        loop {
+            if finished < self.run.config.review_fix_iterations || more {
+                let Some(next) =
+                    Box::pin(self.fix_round(round, unverified, need_gate, checked)).await?
+                else {
+                    return Ok(None);
+                };
+                if let Some(next) = next {
+                    (round, finished, more) = (next, finished + 1, false);
+                    self.mark("fix-progress", json!([round, finished])).await?;
+                    continue;
+                }
+                if more {
+                    break;
+                }
             }
-            let snap = self.service.store.snapshot(&self.run.id).await?;
-            let tasks = snap
-                .tasks
-                .into_iter()
-                .filter(|t| tasks.contains(&t.id))
-                .collect();
-            if !self.fix_batch(tasks).await? {
-                return Ok(None);
+            match Box::pin(self.leftovers(round)).await? {
+                None => return Ok(None),
+                Some(true) => more = true,
+                Some(false) => break,
             }
-            if !self.record_fixed(round).await? {
-                return Ok(None);
-            }
-            round += 1;
-            if !self.review_round(round, need_gate).await?
-                || !self.verify(round, &format!("verify-{round}")).await?
-            {
-                return Ok(None);
-            }
-            self.mark("fix-progress", json!([round, iteration + 1]))
-                .await?;
+        }
+        // The fixes changed the tree Verify passed: verify the checklist
+        // again, reviewing each fix it needs on its own.
+        if checked
+            && round > start
+            && !Box::pin(self.recheck("closing-verify", |c| c.kind != CheckKind::Human, true))
+                .await?
+        {
+            return Ok(None);
         }
         Ok(Some(format!("Finished on review round {round}.")))
+    }
+
+    /// One fix round on the round's verified findings, then the command
+    /// checks and a re-review. `Some(None)` = nothing to fix; `None` = the
+    /// run stopped.
+    async fn fix_round(
+        &self,
+        round: u32,
+        unverified: bool,
+        need_gate: bool,
+        checked: bool,
+    ) -> Result<Option<Option<u32>>> {
+        let tasks = self.split_fixes(round, unverified).await?;
+        if tasks.is_empty() {
+            return Ok(Some(None));
+        }
+        let snap = self.service.store.snapshot(&self.run.id).await?;
+        let tasks = snap
+            .tasks
+            .into_iter()
+            .filter(|t| tasks.contains(&t.id))
+            .collect();
+        if !Box::pin(self.fix_batch(tasks, false)).await? || !self.record_fixed(round).await? {
+            return Ok(None);
+        }
+        let next = round + 1;
+        // A fix that breaks a command check goes to the verify fix path
+        // before the delta review sees it.
+        if (checked
+            && !Box::pin(self.recheck(
+                &format!("recheck-{next}"),
+                |c| c.kind == CheckKind::Command,
+                false,
+            ))
+            .await?)
+            || !Box::pin(self.review_round(next, need_gate)).await?
+            || !Box::pin(self.verify(next, &format!("verify-{next}"))).await?
+        {
+            return Ok(None);
+        }
+        Ok(Some(Some(next)))
+    }
+
+    /// Send the passed checks `which` selects back to verification (once
+    /// per `key`, with a fresh set of rounds) and run the verify loop.
+    async fn recheck(
+        &self,
+        key: &str,
+        which: impl Fn(&ThreadFlowCheck) -> bool + Send + Sync,
+        review: bool,
+    ) -> Result<bool> {
+        if self.prior(key).await?.is_none() {
+            let fresh = self.run.config.verify_fix_rounds;
+            self.service
+                .store
+                .change(&self.run.id, |snap, out| {
+                    if self.live(snap) {
+                        let now = Utc::now();
+                        for c in snap
+                            .checks
+                            .iter_mut()
+                            .filter(|c| c.status == CheckStatus::Passed && which(c))
+                        {
+                            c.status = CheckStatus::Pending;
+                            c.rounds_allowed = c.rounds_allowed.max(c.attempts + fresh);
+                            c.updated_at = now;
+                        }
+                        checkpoint(out, &self.key(key), true);
+                    }
+                    Ok(())
+                })
+                .await?;
+        }
+        Ok(Box::pin(self.verify_checks(review)).await?.is_some())
+    }
+
+    /// Ask the person about each blocker or major finding still standing
+    /// after the fix rounds: one blocking question per finding. `Some(true)`
+    /// = fix more, `Some(false)` = nothing left to fix, `None` = stopped.
+    async fn leftovers(&self, round: u32) -> Result<Option<bool>> {
+        let key = format!("leftovers-{round}");
+        let asked: Vec<(Id, Id)> = match self.prior(&key).await? {
+            Some(value) => serde_json::from_value(value)?,
+            None => {
+                let known = self.known_issues().await?;
+                let asked: Vec<(Id, Id)> = self
+                    .service
+                    .store
+                    .change(&self.run.id, |snap, out| {
+                        if !self.live(snap) {
+                            return Ok(Vec::new());
+                        }
+                        let standing: Vec<_> = snap
+                            .findings
+                            .iter()
+                            .filter(|f| {
+                                f.status == FindingStatus::Verified
+                                    && f.duplicate_of.is_none()
+                                    && matches!(f.severity, Severity::Blocker | Severity::Major)
+                                    && !known.contains(&f.id)
+                            })
+                            .cloned()
+                            .collect();
+                        let mut asked = Vec::new();
+                        for f in standing {
+                            let place = match f.line_start {
+                                Some(line) => format!("{}:{line}", f.file_path),
+                                None => f.file_path.clone(),
+                            };
+                            let q = self.question(
+                                None,
+                                QuestionDraft {
+                                    question: clip(
+                                        &format!(
+                                            "Still {} after the review rounds: {}. Fix more, or accept it as a known issue?",
+                                            json!(f.severity).as_str().unwrap_or("open"),
+                                            f.title
+                                        ),
+                                        500,
+                                    )
+                                    .to_string(),
+                                    context: clip(
+                                        &format!(
+                                            "{}\n{place}\nSkeptic: {}",
+                                            f.claim,
+                                            f.verifier_note.as_deref().unwrap_or_default()
+                                        ),
+                                        4000,
+                                    )
+                                    .to_string(),
+                                    options: vec![FIX_MORE.into(), ACCEPT.into()],
+                                },
+                            );
+                            asked.push((f.id.clone(), q.id.clone()));
+                            snap.questions.push(q);
+                        }
+                        if !asked.is_empty() && snap.run.status == RunStatus::Running {
+                            super::agents::wait_for_human(snap, &self.step.id, None);
+                        }
+                        checkpoint(out, &self.key(&key), &asked);
+                        Ok(asked)
+                    })
+                    .await?;
+                if !asked.is_empty() {
+                    self.service
+                        .notify_root(
+                            self.run,
+                            &format!(
+                                "❓ Thread Flow needs your decision on {} finding(s) still open after the review rounds: fix more, or accept as a known issue.",
+                                asked.len()
+                            ),
+                        )
+                        .await;
+                }
+                asked
+            }
+        };
+        if asked.is_empty() {
+            return Ok(Some(false));
+        }
+        let Some(snap) = Box::pin(self.when_runnable()).await? else {
+            return Ok(None);
+        };
+        let mut known = self.known_issues().await?;
+        let mut fix = false;
+        for (finding, question) in &asked {
+            let accepted = snap
+                .questions
+                .iter()
+                .find(|q| &q.id == question)
+                .is_none_or(|q| {
+                    q.status == QuestionStatus::Dismissed
+                        || q.answer
+                            .as_deref()
+                            .is_some_and(|a| a.to_lowercase().contains("accept"))
+                });
+            if !accepted {
+                fix = true;
+            } else if !known.contains(finding) {
+                known.push(finding.clone());
+            }
+        }
+        self.service
+            .store
+            .change(&self.run.id, |snap, out| {
+                if self.live(snap) {
+                    checkpoint(out, KNOWN_ISSUES, &known);
+                }
+                Ok(())
+            })
+            .await?;
+        Ok(Some(fix))
+    }
+
+    /// Findings the person accepted as known issues.
+    pub(super) async fn known_issues(&self) -> Result<Vec<Id>> {
+        Ok(self
+            .service
+            .store
+            .checkpoint(&self.run.id, KNOWN_ISSUES)
+            .await?
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default())
     }
 
     async fn split_fixes(&self, round: u32, unverified: bool) -> Result<Vec<Id>> {
@@ -578,6 +799,7 @@ impl Stage<'_> {
         if let Some(prior) = self.prior(&key).await? {
             return Ok(serde_json::from_value(prior)?);
         }
+        let known = self.known_issues().await?;
         self.service
             .store
             .change(&self.run.id, |snap, out| {
@@ -590,7 +812,7 @@ impl Stage<'_> {
                         || (unverified
                             && f.status == FindingStatus::Unverified
                             && matches!(f.severity, Severity::Blocker | Severity::Major));
-                    if !fixable || f.round > round {
+                    if !fixable || f.round > round || known.contains(&f.id) {
                         continue;
                     }
                     if let Some(owner) = fix_owner(&f.file_path) {
@@ -642,17 +864,20 @@ impl Stage<'_> {
             .await
     }
 
-    pub(super) async fn fix_batch(&self, tasks: Vec<ThreadFlowTask>) -> Result<bool> {
+    /// Build fix tasks; `review_later` leaves each for a per-task review.
+    pub(super) async fn fix_batch(
+        &self,
+        tasks: Vec<ThreadFlowTask>,
+        review_later: bool,
+    ) -> Result<bool> {
         let capacity = if self.repo.root.is_some() && self.run.config.max_worktrees > 1 {
             self.run.config.max_worktrees.min(self.parallel_agents())
         } else {
             1
         };
-        let results = stream::iter(
-            tasks
-                .into_iter()
-                .map(|task| async move { self.run_task(&task.id, true, false).await }),
-        )
+        let results = stream::iter(tasks.into_iter().map(|task| async move {
+            Box::pin(self.run_task(&task.id, true, review_later)).await
+        }))
         .buffer_unordered(capacity)
         .collect::<Vec<_>>()
         .await;

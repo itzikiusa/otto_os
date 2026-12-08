@@ -165,6 +165,34 @@ export interface FlowPullRequest {
   created_at: string;
 }
 
+/** `POST /thread-flows/{run_id}/pull-request`: preview with `dry_run`, else create. */
+export interface FlowPullRequestReq {
+  dry_run?: boolean;
+  title?: string;
+  description?: string;
+  target_branch?: string;
+  draft?: boolean;
+}
+
+/** What a run's pull request would hold; nothing is sent for it. */
+export interface FlowPullRequestPreview {
+  /** null when the folder's repository is not registered in Otto. */
+  repo_id: Id | null;
+  repository: string | null;
+  target_branch: string;
+  /** `flow/<slug>`, cut from the checkout's HEAD. */
+  branch: string;
+  commit_message: string;
+  title: string;
+  description: string;
+  draft: boolean;
+  files: string[];
+  /** `"<sha> <subject>"`: HEAD's commits the target lacks; they ride along. */
+  commits_ahead: string[];
+  /** Changed files that had uncommitted edits before the run: they refuse creation. */
+  blocked_files: string[];
+}
+
 export interface ThreadFlowStep {
   id: Id;
   run_id: Id;

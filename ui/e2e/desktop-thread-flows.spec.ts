@@ -56,6 +56,8 @@ interface Mock {
   starts: Record<string, any>[];
   answers: Record<string, any>[];
   snapshotGets: number;
+  /** Fields laid over the mocked run (a finished run, its report). */
+  runPatch: Record<string, unknown>;
   send(ev: Record<string, unknown>): void;
   workspaceId: string;
 }
@@ -67,14 +69,14 @@ async function setup(page: Page, fixture?: 'inbox' | 'replies'): Promise<Mock> {
   const sockets: { send(d: string): void }[] = [];
   const m: Mock = {
     presets: BUILTINS.map(([id, name, shortcut, icon]) => ({ id, workspace_id: null, name, description: `${name} flow`, category: 'feature', icon, shortcut, builtin: true, config: config(), created_at: TS, updated_at: TS })),
-    creates: [], updates: [], starts: [], answers: [], snapshotGets: 0, workspaceId,
+    creates: [], updates: [], starts: [], answers: [], snapshotGets: 0, runPatch: {}, workspaceId,
     send: (ev) => sockets.forEach((s) => s.send(JSON.stringify({ type: 'thread_flow_updated', workspace_id: workspaceId, run_id: 'run1', root_session_id: 'flow-root', ...ev }))),
   };
   await page.routeWebSocket('**/ws/events*', (socket) => { sockets.push(socket); });
   let started = Boolean(fixture);
   const session = { id: 'flow-root', workspace_id: workspaceId, provider: fixture === 'replies' ? 'codex' : 'claude', title: 'Ship the release notes', cwd: '/tmp/flows', status: 'idle', access_mode: 'approval-required', created_by: 'root', created_at: TS, last_active_at: TS, last_sequence: 1, parent_id: null, meta: fixture ? { flow_root: true, flow_preset: 'Ship it', run_id: 'run1' } : {}, model: null };
   const snapshot = () => ({
-    run: { id: 'run1', workspace_id: workspaceId, root_session_id: 'flow-root', preset_id: 'custom-1', preset_name: 'Ship it', title: 'Ship the release notes', prompt: 'build the release notes', cwd: '/tmp/flows', status: fixture === 'inbox' ? 'paused' : 'running', current_step_id: 's2', current_iteration: 0, config: config(), external_links: [], skills: [], instructions: '', metrics: { tokens_in: 1200, tokens_out: 300, tokens_cached: 800, tokens_saved_estimate: 500, lock_wait_secs: 12, heavy_lock_holder: null, heavy_lock_queue_depth: 0, resources: { free_disk_gb: 140, cpu_load_pct: 40, ram_used_pct: 60, warning: null, sampled_at: TS } }, summary_markdown: null, comparison: null, error_message: null, created_by: 'root', created_at: TS, updated_at: TS, finished_at: null },
+    run: { id: 'run1', workspace_id: workspaceId, root_session_id: 'flow-root', preset_id: 'custom-1', preset_name: 'Ship it', title: 'Ship the release notes', prompt: 'build the release notes', cwd: '/tmp/flows', status: fixture === 'inbox' ? 'paused' : 'running', current_step_id: 's2', current_iteration: 0, config: config(), external_links: [], skills: [], instructions: '', metrics: { tokens_in: 1200, tokens_out: 300, tokens_cached: 800, tokens_saved_estimate: 500, lock_wait_secs: 12, heavy_lock_holder: null, heavy_lock_queue_depth: 0, resources: { free_disk_gb: 140, cpu_load_pct: 40, ram_used_pct: 60, warning: null, sampled_at: TS } }, summary_markdown: null, comparison: null, error_message: null, created_by: 'root', created_at: TS, updated_at: TS, finished_at: null, goal: null, pull_requests: [], ...m.runPatch },
     steps: [
       { id: 's1', run_id: 'run1', step_key: 'plan', title: 'Plan & Architecture', step_order: 1, status: 'completed', delegated_to_ai: false, iteration: 0, budget_secs: 600, active_secs: 60, lock_wait_secs: 0, output_summary: null, started_at: TS, finished_at: TS },
       { id: 's2', run_id: 'run1', step_key: 'implement', title: 'Implement', step_order: 2, status: 'running', delegated_to_ai: false, iteration: 0, budget_secs: 900, active_secs: 30, lock_wait_secs: 12, output_summary: null, started_at: TS, finished_at: null },
@@ -492,6 +494,74 @@ test('Flow replies show Markdown with raw JSON and copy, and only qualified refe
   await expect(plain).toContainText(RAW_REPLY);
   await expect(plain.getByText('Raw JSON', { exact: true })).toHaveCount(0);
   await expect(plain.getByRole('heading', { name: 'Tasks' })).toHaveCount(0);
+});
+
+test('Summary: Create pull request previews the PR, refuses a file you had edited, then links the PR', async ({ page }) => {
+  const m = await setup(page, 'replies');
+  m.runPatch = { status: 'completed', current_step_id: null, finished_at: TS, goal: 'Release notes for 0.8', summary_markdown: '## Goal\nRelease notes for 0.8.\n\n## What changed\nThe changelog lists every merged PR.' };
+  const preview = {
+    repo_id: 'flow-repo', repository: 'flow-fixture', target_branch: 'main', branch: 'flow/ship-the-release-notes-a1b2c3',
+    commit_message: 'Ship the release notes', title: 'Ship the release notes', description: 'Release notes for 0.8\n\n## What changed\nThe changelog lists every merged PR.',
+    draft: false, files: ['docs/CHANGELOG.md', 'docs/release/0.8.md'], commits_ahead: ['3f2a9c1 Bump version to 0.8'], blocked_files: [] as string[],
+  };
+  const posts: Record<string, any>[] = [];
+  await page.route(/\/api\/v1\/thread-flows\/run1\/pull-request$/, (r) => {
+    const body = r.request().postDataJSON();
+    posts.push(body);
+    if (body.dry_run) {
+      // First a file you had edited, then an unregistered repository, then the real preview.
+      const n = posts.filter((p) => p.dry_run).length;
+      const body = n === 1 ? { ...preview, blocked_files: ['docs/CHANGELOG.md'] } : n === 2 ? { ...preview, repo_id: null, repository: null } : preview;
+      return r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
+    }
+    return r.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify({ repo_id: 'flow-repo', number: 42, url: 'https://github.com/otto-fixture/flow-fixture/pull/42', branch: preview.branch, title: body.title, created_at: TS }) });
+  });
+  await page.goto('/#/threads/flow-root');
+  await expect(page.getByTestId('thread-flow-banner')).toBeVisible({ timeout: 45_000 });
+  await page.getByTestId('thread-flow-banner').getByRole('button', { name: 'Monitor' }).click();
+  const monitor = page.getByTestId('thread-flow-monitor');
+  await expect(monitor.getByTestId('flow-monitor-status')).toHaveText('Completed');
+  await monitor.getByTestId('flow-tab-summary').click();
+  const action = monitor.getByTestId('flow-create-pr');
+  await expect(action).toBeVisible();
+  await shoot(page, 'flow-summary-pr-action');
+
+  // A file you had edited before the run refuses the PR, with the file named.
+  await action.click();
+  const sheet = page.getByTestId('flow-pr-sheet');
+  await expect(sheet.getByTestId('flow-pr-blocked')).toContainText('docs/CHANGELOG.md');
+  await expect(page.getByTestId('flow-pr-create')).toHaveCount(0);
+  await shoot(page, 'flow-pr-blocked');
+  await page.getByText('Close', { exact: true }).click();
+  await expect(sheet).toBeHidden();
+
+  // A repository Otto does not know: a plain line and the changed files.
+  await action.click();
+  await expect(sheet.getByTestId('flow-pr-unregistered')).toContainText('not registered in Otto');
+  await expect(sheet.getByTestId('flow-pr-files')).toContainText('docs/CHANGELOG.md');
+  await expect(page.getByTestId('flow-pr-create')).toHaveCount(0);
+  await shoot(page, 'flow-pr-unregistered');
+  await page.keyboard.press('Escape');
+  await expect(sheet).toBeHidden();
+
+  // The preview: destination, files, the commit that rides along; then create.
+  await action.click();
+  await expect(sheet.getByTestId('flow-pr-destination')).toContainText('flow/ship-the-release-notes-a1b2c3');
+  await expect(sheet.getByTestId('flow-pr-destination')).toContainText('flow-fixture');
+  await expect(sheet.getByTestId('flow-pr-files')).toContainText('docs/release/0.8.md');
+  await expect(sheet.getByTestId('flow-pr-ahead')).toContainText('Bump version to 0.8');
+  await shoot(page, 'flow-pr-preview');
+  await page.getByLabel('Title').fill('Release notes for 0.8');
+  await page.getByTestId('flow-pr-create').click();
+  await expect(sheet).toBeHidden();
+  expect(posts.at(-1)).toMatchObject({ dry_run: false, title: 'Release notes for 0.8', draft: false });
+  const link = monitor.getByTestId('flow-pr-link');
+  await expect(link).toContainText('#42 Release notes for 0.8');
+  await expect(link).toContainText('flow/ship-the-release-notes-a1b2c3');
+  await expect(action).toHaveCount(0);
+  await shoot(page, 'flow-summary-pr-linked');
+  await page.setViewportSize({ width: 390, height: 900 });
+  await expectNoHorizontalOverflow(page);
 });
 
 test('real daemon: 10 built-in presets, a custom preset + shortcut and a built-in override persist across reloads, reset and delete', async ({ page }) => {

@@ -5998,3 +5998,602 @@ async fn a_restart_mid_round_keeps_evidence_and_counts_the_round_once() {
         0
     );
 }
+
+/// The checks a verifier turn was asked about, with their kinds.
+fn verifier_rows(prompt: &str) -> Vec<(String, String)> {
+    let Some(at) = prompt.find("Checks: [") else {
+        return Vec::new();
+    };
+    let rows: Vec<Value> = serde_json::Deserializer::from_str(&prompt[at + 8..])
+        .into_iter()
+        .next()
+        .and_then(|row: serde_json::Result<Vec<Value>>| row.ok())
+        .unwrap_or_default();
+    rows.iter()
+        .map(|r| {
+            (
+                r["id"].as_str().unwrap_or_default().into(),
+                r["kind"].as_str().unwrap_or_default().into(),
+            )
+        })
+        .collect()
+}
+
+/// Blueprint, Build, Verify, Review, Fix loop and Summary on a fixture
+/// repository, under `executor`.
+async fn start_review_run(
+    executor: Arc<OutputExecutor>,
+    patch: Value,
+) -> (Arc<FlowsService>, Id, tempfile::TempDir) {
+    let (svc, _, fs) = setup(executor).await;
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let run = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            request(
+                &repo,
+                vec![
+                    step("tasks", StepKind::TaskList),
+                    step("implement", StepKind::Implement),
+                    step("verify", StepKind::VerifyGate),
+                    step("review", StepKind::FullReview),
+                    step("fix", StepKind::FixLoop),
+                    step("summary", StepKind::FinalSummary),
+                ],
+                patch,
+            ),
+        )
+        .await
+        .unwrap();
+    (svc, run.run.id, fs)
+}
+
+/// Lens reviewers report `finding` in round 1 only; skeptics confirm new
+/// claims and, after a fix, `after_fix` (`reverified` or `verified`).
+fn reviewer_reply(
+    turn: &FlowTurn,
+    n: usize,
+    finding: &Value,
+    after_fix: &str,
+) -> Option<AgentOutput> {
+    let reply = match turn.role {
+        AgentRole::LensReviewer if turn.label.contains("lens-1-") => json!({"findings":[finding]}),
+        AgentRole::LensReviewer => json!({"summary":"delta checked","findings":[]}),
+        AgentRole::Skeptic if turn.prompt.contains("Independently validate") => {
+            let rows: Vec<_> = extract_skeptic_findings(&turn.prompt)
+                .iter()
+                .map(|f| {
+                    let status = if f["status"] == "fixed" {
+                        after_fix
+                    } else {
+                        "verified"
+                    };
+                    json!({"id":f["id"],"status":status,"note":"a.txt:1 shows it"})
+                })
+                .collect();
+            json!({"verifications":rows})
+        }
+        AgentRole::TaskReviewer => json!({"approved":true,"summary":"looks right"}),
+        _ => return None,
+    };
+    Some(turn_output(turn, n, reply.to_string()))
+}
+
+#[tokio::test]
+async fn review_on_a_checklist_run_uses_the_chosen_lenses_and_rechecks_fixes() {
+    let checklist = json!([
+        {"title":"Tests pass","kind":"command","priority":"high","command":"cargo test"},
+        {"title":"a.txt keeps its header","kind":"inspect","priority":"low"},
+    ]);
+    let blueprint = plan(checklist, true, json!({"lenses":["security"]}));
+    let finding = json!({"lens":"security","severity":"major","title":"Unsafe write","file_path":"a.txt",
+        "line_start":1,"claim":"Writes without a check","evidence":"a.txt:1"});
+    // Per check kind: the verifications that fail.
+    let calls: Arc<Mutex<std::collections::HashMap<String, usize>>> = Arc::default();
+    let seen = calls.clone();
+    let executor = checklist_executor(
+        blueprint,
+        Arc::new(move |turn, n, _, _| {
+            let mut counts = seen.lock().unwrap();
+            let mut rows = Vec::new();
+            let mut ran = Vec::new();
+            for (id, kind) in verifier_rows(&turn.prompt) {
+                let count = {
+                    let c = counts.entry(kind.clone()).or_default();
+                    *c += 1;
+                    *c
+                };
+                if kind == "command" {
+                    // The review fix breaks the tests once (its 2nd verification).
+                    ran.push(observed("cargo test", i32::from(count == 2), "test output"));
+                    rows.push(json!({"id":id,"passed":true,"command":"cargo test"}));
+                } else {
+                    // The closing verification finds a regression once.
+                    rows.push(json!({"id":id,"passed":count != 3,"evidence":"a.txt:1 holds it"}));
+                }
+            }
+            verifier_output(turn, n, rows, ran)
+        }),
+    );
+    let reviewer = OutputExecutor::new({
+        let inner = executor.clone();
+        let finding = finding.clone();
+        move |turn, n| {
+            reviewer_reply(turn, n, &finding, "reverified")
+                .unwrap_or_else(|| (inner.script)(turn, n))
+        }
+    });
+    let (svc, id, _fs) = start_review_run(
+        reviewer.clone(),
+        json!({"review_fix_iterations":1,"require_build_gate_before_review":true,
+            "review_lenses":["correctness","security","usability"]}),
+    )
+    .await;
+    let done = until(&svc, &id, RunStatus::Completed).await;
+    let turns = reviewer.calls.lock().unwrap().clone();
+    // The plan's lenses replace the preset's, and no old build gate runs.
+    let lenses: Vec<_> = turns.iter().filter_map(|t| t.lens.clone()).collect();
+    assert_eq!(lenses, ["security", "security"]);
+    assert!(!turns.iter().any(|t| t.prompt.contains("BUILD & TEST GATE")));
+    // The broken command check is verified and fixed before the delta review.
+    let at = |pred: &dyn Fn(&FlowTurn) -> bool| turns.iter().position(pred).unwrap();
+    let review_fix = at(&|t| t.role == AgentRole::Fixer);
+    let check_fix = at(&|t| {
+        t.role == AgentRole::Fixer && t.prompt.contains("Make this check pass: Tests pass")
+    });
+    let delta = at(&|t| t.label.contains("lens-2-"));
+    assert!(
+        review_fix < check_fix && check_fix < delta,
+        "{review_fix} {check_fix} {delta}"
+    );
+    let command = &done.checks[0];
+    let rounds: Vec<_> = command.evidence.iter().map(|e| e.passed).collect();
+    assert_eq!(command.status, CheckStatus::Passed);
+    assert!(rounds.ends_with(&[false, true, true]), "{rounds:?}");
+    // The closing verification caught the inspect regression; its fix got a
+    // per-task review and the check passed again.
+    let inspect = &done.checks[1];
+    assert_eq!(inspect.status, CheckStatus::Passed);
+    assert_eq!(
+        inspect
+            .evidence
+            .iter()
+            .map(|e| e.passed)
+            .collect::<Vec<_>>(),
+        [true, false, true]
+    );
+    let closing_fix = done
+        .tasks
+        .iter()
+        .find(|t| {
+            t.description
+                .contains("Make this check pass: a.txt keeps its header")
+        })
+        .unwrap();
+    assert_eq!(closing_fix.status, TaskStatus::Done);
+    assert!(
+        turns
+            .iter()
+            .any(|t| t.role == AgentRole::TaskReviewer
+                && t.task_id.as_ref() == Some(&closing_fix.id))
+    );
+    assert!(
+        done.findings
+            .iter()
+            .any(|f| f.status == FindingStatus::Reverified)
+    );
+    assert!(done.questions.is_empty());
+}
+
+#[tokio::test]
+async fn a_blocker_left_after_the_rounds_asks_the_person_fix_more_or_accept() {
+    let finding = json!({"lens":"correctness","severity":"blocker","title":"Lost update",
+        "file_path":"a.txt","line_start":2,"claim":"Overwrites the value","evidence":"a.txt:2"});
+    let executor = OutputExecutor::new(move |turn, n| {
+        reviewer_reply(turn, n, &finding, "verified").unwrap_or_else(|| match turn.role {
+            AgentRole::Fixer => {
+                std::fs::write(turn.cwd.join("a.txt"), format!("fix {n}\n")).unwrap();
+                turn_output(turn, n, json!({"summary":"fixed"}).to_string())
+            }
+            _ => turn_output(turn, n, json!({"summary":"report"}).to_string()),
+        })
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let id = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            request(
+                &repo,
+                vec![
+                    step("review", StepKind::FullReview),
+                    step("fix", StepKind::FixLoop),
+                    step("summary", StepKind::FinalSummary),
+                ],
+                json!({"review_fix_iterations":1,"review_lenses":["correctness"]}),
+            ),
+        )
+        .await
+        .unwrap()
+        .run
+        .id;
+    let fixers = || {
+        executor
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| t.role == AgentRole::Fixer)
+            .count()
+    };
+    let answer = |snap: &FlowRunSnapshot, text: &str| {
+        let q = snap
+            .questions
+            .iter()
+            .find(|q| q.status == QuestionStatus::Open)
+            .unwrap()
+            .clone();
+        assert!(
+            q.blocking
+                && q.question.contains("Still blocker")
+                && q.question.contains("Lost update")
+        );
+        assert_eq!(q.options, ["Fix more", "Accept as known issue"]);
+        assert!(q.context.contains("a.txt:2"));
+        let svc = svc.clone();
+        let (id, text) = (id.clone(), text.to_string());
+        async move {
+            svc.answer(
+                &id,
+                &q.id,
+                "u",
+                AnswerFlowQuestionReq {
+                    answer: text,
+                    dismiss: false,
+                },
+            )
+            .await
+            .unwrap();
+        }
+    };
+    let asked = until(&svc, &id, RunStatus::WaitingInput).await;
+    assert_eq!((asked.questions.len(), fixers()), (1, 1));
+    answer(&asked, "Fix more").await;
+    // One more fix round, then the person is asked again.
+    let again = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let snap = svc.snapshot(&id).await.unwrap();
+            if snap.run.status == RunStatus::WaitingInput && snap.questions.len() == 2 {
+                return snap;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(fixers(), 2);
+    answer(&again, "Accept as known issue").await;
+    let done = until(&svc, &id, RunStatus::Completed).await;
+    assert_eq!(fixers(), 2);
+    let calls = executor.calls.lock().unwrap();
+    let summary = calls
+        .iter()
+        .find(|t| t.role == AgentRole::Summarizer)
+        .unwrap();
+    assert!(
+        summary.prompt.contains("\"known_issue\":true"),
+        "{}",
+        summary.prompt
+    );
+    assert!(summary.prompt.contains("Open risks"));
+    assert!(
+        done.findings
+            .iter()
+            .any(|f| f.status == FindingStatus::Verified)
+    );
+}
+
+#[tokio::test]
+async fn the_summary_compares_measured_metric_checks() {
+    let checklist = json!([{"title":"p95 under 40 ms","kind":"metric","command":"bench",
+        "metric":{"name":"p95","baseline":61,"target":40,"unit":"ms","direction":"lower"}}]);
+    let executor = checklist_executor(
+        plan(checklist, true, json!({})),
+        Arc::new(|turn, n, ids, _| {
+            let rows = vec![json!({"id":ids[0],"passed":true,"command":"bench"})];
+            verifier_output(
+                turn,
+                n,
+                rows,
+                vec![observed("bench", 0, "OTTO_METRIC p95=38")],
+            )
+        }),
+    );
+    let (svc, id, _fs) = start_checklist_run(executor.clone(), json!({})).await;
+    let done = until(&svc, &id, RunStatus::Completed).await;
+    let rows = done.run.comparison.unwrap();
+    assert_eq!(
+        json!(rows),
+        json!([{"metric":"p95","baseline":61.0,"after":38.0,"delta":-23.0,"improved":true,"unit":"ms"}])
+    );
+    let calls = executor.calls.lock().unwrap();
+    let summary = calls
+        .iter()
+        .find(|t| t.role == AgentRole::Summarizer)
+        .unwrap();
+    assert!(
+        summary.prompt.contains("p95 under 40 ms")
+            && summary.prompt.contains("Skipped or not relevant")
+    );
+}
+
+async fn git_out(path: &Path, args: &[&str]) -> String {
+    let out = otto_git_cmd::hardened_command()
+        .current_dir(path)
+        .args(args)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A finished run on a fixture repository with a bare `origin` and one
+/// local commit the remote lacks; its tasks update `files`.
+async fn finished_run_with_remote(
+    files: &[&str],
+) -> (Arc<FlowsService>, Id, tempfile::TempDir, PathBuf) {
+    let tasks: Vec<_> = files
+        .iter()
+        .map(|f| json!({"title":format!("Update {f}"),"description":format!("update {f}"),"owned_files":[f]}))
+        .collect();
+    let blueprint = json!({"summary":"blueprint","goal":"The files say done",
+        "checklist":[{"title":"Reads well","kind":"inspect"}],"tasks":tasks});
+    let executor = MockFlowExecutor::new(move |turn, _| {
+        if turn.role == AgentRole::Planner {
+            return blueprint.clone();
+        }
+        for f in ["a.txt", "user.txt"] {
+            if turn.role == AgentRole::Implementer && turn.prompt.contains(&format!("update {f}")) {
+                std::fs::write(turn.cwd.join(f), "done by the flow\n").unwrap();
+            }
+        }
+        json!({"summary":"## Goal\nThe files say done."})
+    });
+    let (svc, _, fs) = setup(executor).await;
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let remote = fs.path().join("remote.git");
+    git_out(
+        fs.path(),
+        &["init", "-q", "--bare", remote.to_str().unwrap()],
+    )
+    .await;
+    for args in [
+        vec!["config", "user.name", "Flow Test"],
+        vec!["config", "user.email", "flow@example.invalid"],
+        vec!["branch", "-M", "main"],
+        vec!["remote", "add", "origin", remote.to_str().unwrap()],
+        vec!["push", "-q", "origin", "main"],
+    ] {
+        git_out(&repo, &args).await;
+    }
+    std::fs::write(repo.join("c.txt"), "ahead\n").unwrap();
+    git_out(&repo, &["add", "c.txt"]).await;
+    git_out(
+        &repo,
+        &["commit", "-q", "-m", "Ahead of main", "--only", "c.txt"],
+    )
+    .await;
+    let id = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            request(
+                &repo,
+                vec![
+                    step("tasks", StepKind::TaskList),
+                    step("implement", StepKind::Implement),
+                    step("verify", StepKind::VerifyGate),
+                    step("summary", StepKind::FinalSummary),
+                ],
+                json!({}),
+            ),
+        )
+        .await
+        .unwrap()
+        .run
+        .id;
+    until(&svc, &id, RunStatus::Completed).await;
+    (svc, id, fs, repo)
+}
+
+/// Thread Flows routes whose forge pushes to the fixture's remote.
+struct PrCtx(
+    Arc<FlowsService>,
+    Arc<dyn otto_core::auth::RoleChecker>,
+    Mutex<Vec<otto_core::api::CreatePrReq>>,
+);
+
+#[async_trait]
+impl crate::FlowsCtx for PrCtx {
+    fn flows(&self) -> &Arc<FlowsService> {
+        &self.0
+    }
+    fn roles(&self) -> &Arc<dyn otto_core::auth::RoleChecker> {
+        &self.1
+    }
+    async fn flow_repo(
+        &self,
+        _: &otto_core::domain::User,
+        _: &Path,
+    ) -> Result<Option<crate::FlowRepo>> {
+        Ok(Some(crate::FlowRepo {
+            id: "repo-1".into(),
+            name: "fixture".into(),
+            default_branch: "main".into(),
+        }))
+    }
+    async fn open_flow_pr(
+        &self,
+        _: &otto_core::domain::User,
+        _: &Id,
+        checkout: &Path,
+        req: &otto_core::api::CreatePrReq,
+    ) -> Result<(u64, String)> {
+        git_out(checkout, &["push", "-q", "origin", &req.source_branch]).await;
+        self.2.lock().unwrap().push(req.clone());
+        Ok((7, "https://forge.invalid/pr/7".into()))
+    }
+}
+
+struct AnyRole;
+impl otto_core::auth::RoleChecker for AnyRole {
+    fn check<'a>(
+        &'a self,
+        _: &'a otto_core::domain::User,
+        _: &'a Id,
+        _: otto_core::domain::WorkspaceRole,
+    ) -> otto_core::auth::BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+async fn post_pr(ctx: Arc<PrCtx>, id: &str, body: Value) -> (axum::http::StatusCode, Value) {
+    use axum::body::{Body, to_bytes};
+    use tower::ServiceExt;
+    let user = otto_core::domain::User {
+        id: "u".into(),
+        username: "u".into(),
+        display_name: "U".into(),
+        is_root: false,
+        disabled: false,
+        created_at: Utc::now(),
+    };
+    let router = crate::api_router(ctx).layer(axum::Extension(otto_core::auth::AuthUser(user)));
+    let res = router
+        .oneshot(
+            axum::http::Request::post(format!("/thread-flows/{id}/pull-request"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = res.status();
+    let body = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+    (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn a_pull_request_carries_only_the_runs_changes_and_leaves_the_checkout_alone() {
+    let (svc, id, _fs, repo) = finished_run_with_remote(&["a.txt"]).await;
+    let ctx = Arc::new(PrCtx(svc.clone(), Arc::new(AnyRole), Mutex::default()));
+    let (head, branch, index) = (
+        git_out(&repo, &["rev-parse", "HEAD"]).await,
+        git_out(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]).await,
+        git_out(&repo, &["diff", "--cached", "--name-only"]).await,
+    );
+    let (status, preview) = post_pr(ctx.clone(), &id, json!({"dry_run":true})).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{preview}");
+    assert_eq!(preview["repository"], "fixture");
+    assert_eq!(preview["target_branch"], "main");
+    assert_eq!(preview["files"], json!(["a.txt"]));
+    assert_eq!(preview["blocked_files"], json!([]));
+    let ahead = preview["commits_ahead"].as_array().unwrap();
+    assert!(ahead.len() == 1 && ahead[0].as_str().unwrap().ends_with("Ahead of main"));
+    let pr_branch = preview["branch"].as_str().unwrap().to_string();
+    assert!(pr_branch.starts_with("flow/"), "{pr_branch}");
+    // Nothing was sent by the preview.
+    assert!(ctx.2.lock().unwrap().is_empty());
+    let (status, pr) = post_pr(ctx.clone(), &id, json!({"title":"Say done","draft":true})).await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{pr}");
+    assert_eq!(
+        (pr["number"].as_u64(), pr["branch"].as_str()),
+        (Some(7), Some(pr_branch.as_str()))
+    );
+    let sent = ctx.2.lock().unwrap()[0].clone();
+    assert_eq!(
+        (sent.title.as_str(), sent.target_branch.as_str(), sent.draft),
+        ("Say done", "main", Some(true))
+    );
+    assert!(
+        sent.description.contains("The files say done") && !sent.description.contains("Claude")
+    );
+    // The remote branch holds one commit on HEAD with only the run's file.
+    let remote = repo.parent().unwrap().join("remote.git");
+    let tip = format!("refs/heads/{pr_branch}");
+    assert_eq!(
+        git_out(&remote, &["rev-parse", &format!("{tip}^")]).await,
+        head
+    );
+    assert_eq!(
+        git_out(&remote, &["diff", "--name-only", &format!("{tip}^"), &tip]).await,
+        "a.txt"
+    );
+    assert_eq!(
+        git_out(&remote, &["show", &format!("{tip}:a.txt")]).await,
+        "done by the flow"
+    );
+    assert_eq!(
+        git_out(&remote, &["log", "-1", "--format=%s", &tip]).await,
+        "Say done"
+    );
+    // The person's checkout: same HEAD, branch and index; the run's change
+    // still uncommitted; the temporary worktree gone.
+    assert_eq!(git_out(&repo, &["rev-parse", "HEAD"]).await, head);
+    assert_eq!(
+        git_out(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]).await,
+        branch
+    );
+    assert_eq!(
+        git_out(&repo, &["diff", "--cached", "--name-only"]).await,
+        index
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+        "done by the flow\n"
+    );
+    assert_eq!(
+        git_out(&repo, &["worktree", "list"]).await.lines().count(),
+        1
+    );
+    let run = svc.snapshot(&id).await.unwrap().run;
+    assert_eq!(run.pull_requests.len(), 1);
+    assert_eq!(run.pull_requests[0].url, "https://forge.invalid/pr/7");
+    // One pull request per run.
+    let (status, _) = post_pr(ctx, &id, json!({})).await;
+    assert_eq!(status, axum::http::StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn a_file_dirty_before_the_run_blocks_its_pull_request() {
+    let (svc, id, _fs, _repo) = finished_run_with_remote(&["a.txt", "user.txt"]).await;
+    let ctx = Arc::new(PrCtx(svc.clone(), Arc::new(AnyRole), Mutex::default()));
+    let (_, preview) = post_pr(ctx.clone(), &id, json!({"dry_run":true})).await;
+    assert_eq!(preview["files"], json!(["a.txt", "user.txt"]));
+    assert_eq!(preview["blocked_files"], json!(["user.txt"]));
+    let (status, error) = post_pr(ctx.clone(), &id, json!({})).await;
+    assert_eq!(status, axum::http::StatusCode::CONFLICT);
+    assert!(
+        error["message"].as_str().unwrap().contains("user.txt"),
+        "{error}"
+    );
+    assert!(ctx.2.lock().unwrap().is_empty());
+    assert!(
+        svc.snapshot(&id)
+            .await
+            .unwrap()
+            .run
+            .pull_requests
+            .is_empty()
+    );
+}

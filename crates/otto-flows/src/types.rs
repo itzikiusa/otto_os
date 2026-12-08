@@ -503,6 +503,36 @@ pub struct FlowPullRequest {
     pub created_at: DateTime<Utc>,
 }
 
+/// `POST /thread-flows/{run_id}/pull-request`: preview with `dry_run`,
+/// else create.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct FlowPullRequestReq {
+    pub dry_run: bool,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub target_branch: Option<String>,
+    pub draft: Option<bool>,
+}
+
+/// What a run's pull request would hold. `repo_id` is unset when the
+/// folder's repository is not registered in Otto; `blocked_files` had the
+/// person's uncommitted edits when the run started and refuse creation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowPullRequestPreview {
+    pub repo_id: Option<Id>,
+    pub repository: Option<String>,
+    pub target_branch: String,
+    pub branch: String,
+    pub commit_message: String,
+    pub title: String,
+    pub description: String,
+    pub draft: bool,
+    pub files: Vec<String>,
+    pub commits_ahead: Vec<String>,
+    pub blocked_files: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThreadFlowStep {
     pub id: Id,

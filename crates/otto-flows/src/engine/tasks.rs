@@ -456,9 +456,9 @@ impl Stage<'_> {
         let concurrent = self.parallel_agents().min(worktrees.max(1));
         let results = stream::iter(tasks.into_iter().map(|task| async move {
             if review {
-                self.review_task(&task.id).await
+                Box::pin(self.review_task(&task.id)).await
             } else {
-                self.run_task(&task.id, false, reviews_later).await
+                Box::pin(self.run_task(&task.id, false, reviews_later)).await
             }
         }))
         .buffer_unordered(concurrent)

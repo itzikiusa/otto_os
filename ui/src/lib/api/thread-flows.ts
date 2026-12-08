@@ -9,6 +9,9 @@ import type {
   DeleteFlowPresetResp,
   FlowControlReq,
   FlowPreset,
+  FlowPullRequest,
+  FlowPullRequestPreview,
+  FlowPullRequestReq,
   FlowRunSnapshot,
   HeavyLockStatus,
   ReportFlowFindingReq,
@@ -71,6 +74,12 @@ export function addFlowCheck(id: string, req: AddFlowCheckReq): Promise<ThreadFl
 }
 export function updateFlowCheck(id: string, cid: string, req: UpdateFlowCheckReq): Promise<ThreadFlowCheck> {
   return api.patch(`${run(id)}/checks/${enc(cid)}`, req);
+}
+export function previewFlowPullRequest(id: string, req: FlowPullRequestReq = {}): Promise<FlowPullRequestPreview> {
+  return api.post(`${run(id)}/pull-request`, { ...req, dry_run: true });
+}
+export function createFlowPullRequest(id: string, req: FlowPullRequestReq): Promise<FlowPullRequest> {
+  return api.post(`${run(id)}/pull-request`, { ...req, dry_run: false });
 }
 export function reportFlowFinding(id: string, req: ReportFlowFindingReq): Promise<ThreadFlowFinding> {
   return api.post(`${run(id)}/findings`, req);

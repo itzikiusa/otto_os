@@ -1,0 +1,272 @@
+//! A finished run's pull request: the run's own changes, committed on a new
+//! branch cut from the checkout's HEAD in a temporary worktree. The
+//! person's checkout is never committed in or switched.
+
+use std::path::{Path, PathBuf};
+
+use chrono::Utc;
+use otto_core::{Error, Result, api::CreatePrReq, domain::User};
+
+use crate::api::FlowsCtx;
+use crate::engine::{FINAL_TREE, RepoCheckpoint, repo_paths};
+use crate::token_opt::{apply_patch, clip, git, remove_worktree, tree};
+use crate::types::*;
+
+struct Plan {
+    preview: FlowPullRequestPreview,
+    run: ThreadFlowRun,
+    root: PathBuf,
+    base: String,
+    end: String,
+}
+
+/// What a pull request of run `id` would hold, before anything is sent.
+pub(crate) async fn preview(
+    ctx: &dyn FlowsCtx,
+    user: &User,
+    id: &str,
+    req: &FlowPullRequestReq,
+) -> Result<FlowPullRequestPreview> {
+    Ok(plan(ctx, user, id, req).await?.preview)
+}
+
+async fn plan(ctx: &dyn FlowsCtx, user: &User, id: &str, req: &FlowPullRequestReq) -> Result<Plan> {
+    let store = &ctx.flows().store;
+    let snap = store.snapshot(id).await?;
+    let repo: Option<RepoCheckpoint> = store
+        .checkpoint(id, "repo")
+        .await?
+        .map(serde_json::from_value)
+        .transpose()?;
+    let Some(RepoCheckpoint {
+        root: Some(root),
+        baseline: Some(base),
+        clean_head,
+        ..
+    }) = repo
+    else {
+        return Err(Error::Conflict(
+            "this flow did not run in a Git repository".into(),
+        ));
+    };
+    let root = PathBuf::from(root);
+    let end = match store.checkpoint(id, FINAL_TREE).await? {
+        Some(end) => serde_json::from_value(end)?,
+        None => tree(&root).await?,
+    };
+    let rel = Path::new(&snap.run.cwd)
+        .strip_prefix(&root)
+        .map(|rel| rel.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let owned: Vec<String> = snap
+        .tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::Done)
+        .flat_map(|t| repo_paths(&rel, &t.owned_files))
+        .collect();
+    let files = changed(&root, &base, &end, &owned).await?;
+    // A changed file whose start already differed from HEAD mixes the
+    // person's uncommitted edits with the run's.
+    let blocked = match &clean_head {
+        Some(head) => changed(&root, head, &base, &files).await?,
+        None => Vec::new(),
+    };
+    let found = ctx.flow_repo(user, &root).await?;
+    let given = |v: &Option<String>| {
+        v.as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let target = given(&req.target_branch)
+        .or_else(|| found.as_ref().map(|r| r.default_branch.clone()))
+        .unwrap_or_else(|| "main".into());
+    let title = given(&req.title).unwrap_or_else(|| snap.run.title.clone());
+    let preview = FlowPullRequestPreview {
+        repo_id: found.as_ref().map(|r| r.id.clone()),
+        repository: found.map(|r| r.name),
+        commits_ahead: ahead(&root, &target).await,
+        target_branch: target,
+        branch: branch_name(&snap.run),
+        commit_message: title.clone(),
+        description: given(&req.description).unwrap_or_else(|| describe(&snap.run)),
+        title,
+        draft: req.draft.unwrap_or(false),
+        files,
+        blocked_files: blocked,
+    };
+    Ok(Plan {
+        preview,
+        run: snap.run,
+        root,
+        base,
+        end,
+    })
+}
+
+/// Open the pull request and record it on the run.
+pub(crate) async fn create(
+    ctx: &dyn FlowsCtx,
+    user: &User,
+    id: &str,
+    req: &FlowPullRequestReq,
+) -> Result<FlowPullRequest> {
+    let Plan {
+        preview: p,
+        run,
+        root,
+        base,
+        end,
+    } = plan(ctx, user, id, req).await?;
+    let refuse = |why: String| Err(Error::Conflict(why));
+    if run.status != RunStatus::Completed {
+        return refuse("only a finished flow can open a pull request".into());
+    }
+    if !run.pull_requests.is_empty() {
+        return refuse("this flow already has a pull request".into());
+    }
+    let Some(repo_id) = p.repo_id.clone() else {
+        return refuse("the folder's repository is not registered in Otto".into());
+    };
+    if p.files.is_empty() {
+        return refuse("the flow changed no files its tasks own".into());
+    }
+    if !p.blocked_files.is_empty() {
+        return refuse(format!(
+            "these files had uncommitted edits before the flow started; commit your own work first: {}",
+            clip(&p.blocked_files.join(", "), 1000)
+        ));
+    }
+    let path = ctx.flows().worktrees.join(id).join("pull-request");
+    let checkout = path
+        .to_str()
+        .ok_or_else(|| Error::Internal("worktree path is not UTF-8".into()))?;
+    if path.is_dir() {
+        let _ = remove_worktree(&root, &path).await;
+    }
+    tokio::fs::create_dir_all(path.parent().unwrap_or(&path))
+        .await
+        .map_err(|e| Error::Internal(e.to_string()))?;
+    git(
+        &root,
+        &[
+            "worktree", "add", "-q", "-B", &p.branch, "--", checkout, "HEAD",
+        ],
+    )
+    .await?;
+    let opened = async {
+        let mut diff = vec![
+            "diff",
+            "--binary",
+            "--full-index",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            &base,
+            &end,
+            "--",
+        ];
+        diff.extend(p.files.iter().map(String::as_str));
+        let patch = git(&root, &diff).await?;
+        apply_patch(&path, &["--index"], patch).await?;
+        git(
+            &path,
+            &["commit", "--no-verify", "-q", "-m", &p.commit_message],
+        )
+        .await?;
+        let pr = CreatePrReq {
+            title: p.title.clone(),
+            description: p.description.clone(),
+            source_branch: p.branch.clone(),
+            target_branch: p.target_branch.clone(),
+            draft: Some(p.draft),
+            reviewers: None,
+        };
+        ctx.open_flow_pr(user, &repo_id, &path, &pr).await
+    }
+    .await;
+    // The branch stays; only the temporary checkout goes.
+    if let Err(error) = remove_worktree(&root, &path).await {
+        tracing::warn!(%error, "removing the pull-request worktree");
+    }
+    let (number, url) = opened?;
+    let row = FlowPullRequest {
+        repo_id,
+        number,
+        url,
+        branch: p.branch,
+        title: p.title,
+        created_at: Utc::now(),
+    };
+    ctx.flows()
+        .store
+        .change(id, |snap, _| {
+            snap.run.pull_requests.push(row.clone());
+            Ok(())
+        })
+        .await?;
+    Ok(row)
+}
+
+/// Files that differ between trees `a` and `b` within `paths`.
+async fn changed(root: &Path, a: &str, b: &str, paths: &[String]) -> Result<Vec<String>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut args = vec!["diff", "--name-only", "-z", "--no-renames", a, b, "--"];
+    args.extend(paths.iter().map(String::as_str));
+    let out = git(root, &args).await?;
+    Ok(String::from_utf8_lossy(&out)
+        .split_terminator('\0')
+        .map(str::to_string)
+        .collect())
+}
+
+/// HEAD's commits the target branch lacks (they become part of the PR).
+async fn ahead(root: &Path, target: &str) -> Vec<String> {
+    for base in [
+        format!("refs/remotes/origin/{target}"),
+        format!("refs/heads/{target}"),
+    ] {
+        let range = format!("{base}..HEAD");
+        if let Ok(out) = git(root, &["log", "--format=%h %s", "-n", "50", &range, "--"]).await {
+            return String::from_utf8_lossy(&out)
+                .lines()
+                .map(str::to_string)
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+/// `flow/<title slug>-<run id tail>`.
+fn branch_name(run: &ThreadFlowRun) -> String {
+    let mut slug = String::new();
+    for c in run.title.chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c);
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+        if slug.len() >= 40 {
+            break;
+        }
+    }
+    let tail = &run.id[run.id.len().saturating_sub(6)..];
+    let slug = slug.trim_end_matches('-');
+    let slug = if slug.is_empty() { "run" } else { slug };
+    format!("flow/{slug}-{}", tail.to_lowercase())
+}
+
+/// The PR description drafted from the run: its goal and its final report.
+fn describe(run: &ThreadFlowRun) -> String {
+    let goal = run.goal.as_deref().unwrap_or(&run.prompt);
+    let report = run.summary_markdown.as_deref().unwrap_or_default();
+    format!(
+        "{}\n\n{}",
+        clip(goal.trim(), 2_000),
+        clip(report.trim(), 12_000)
+    )
+    .trim()
+    .to_string()
+}

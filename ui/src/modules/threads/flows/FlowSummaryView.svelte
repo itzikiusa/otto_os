@@ -1,15 +1,25 @@
 <script lang="ts">
-  // Flow Monitor › Summary & health: the final summary, the before/after
-  // comparison (performance flows), the token breakdown with what the digest /
+  // Flow Monitor › Summary & health: the final summary with its one main
+  // action, Create pull request (the PR link once it exists), the
+  // before/after comparison, the token breakdown with what the digest /
   // delta re-reviews / dedup saved, the heavy-lock state and machine health.
-  import type { FlowRunSnapshot } from '../../../lib/api/types';
+  import type { FlowPullRequest, FlowRunSnapshot } from '../../../lib/api/types';
+  import Icon from '../../../lib/components/Icon.svelte';
+  import { openExternal } from '../../../lib/external';
   import Markdown from '../../agents/conversation/Markdown.svelte'; // ui-guards: allow — shared chat markdown
   import FlowBadge from './FlowBadge.svelte';
+  import FlowPrSheet from './FlowPrSheet.svelte';
   import { TREND, comparisonTrend, compactNumber, durationLabel } from './flowModel';
   let { snap }: { snap: FlowRunSnapshot } = $props();
   const run = $derived(snap.run);
   const m = $derived(run.metrics ?? {});
   const res = $derived(m.resources ?? null);
+  // The PR this run opened: from the run, or the one just created here
+  // until the live update lands.
+  let created = $state.raw<FlowPullRequest | null>(null);
+  let sheet = $state(false);
+  const pr = $derived(run.pull_requests?.[0] ?? (created?.url ? created : null));
+  const canPr = $derived(run.status === 'completed' && !run.config.read_only && !pr);
   const trends = $derived((run.comparison ?? []).map((c) => ({ c, t: comparisonTrend(c) })));
   const trendLine = $derived((['improved', 'unchanged', 'regressed'] as const).map((t) => `${trends.filter((x) => x.t === t).length} ${t}`).join(' · '));
   // What the run spent vs what the shared digest, dedup and delta re-reviews saved.
@@ -39,9 +49,35 @@
   );
 </script>
 
+{#if sheet}
+  <FlowPrSheet
+    runId={run.id}
+    onclose={() => (sheet = false)}
+    oncreated={(row) => {
+      created = row;
+      sheet = false;
+    }}
+  />
+{/if}
+
 <div class="fsv" data-testid="flow-summary">
   <section>
-    <h4>Summary</h4>
+    <div class="fsv-head">
+      <h4>Summary</h4>
+      {#if canPr}
+        <button class="btn primary small" onclick={() => (sheet = true)} data-testid="flow-create-pr">
+          <Icon name="pr" size={13} /> Create pull request
+        </button>
+      {/if}
+    </div>
+    {#if pr}
+      <div class="fsv-pr" data-testid="flow-pr-link">
+        <button class="fsv-pr-link" onclick={() => void openExternal(pr.url)} title={pr.url}>
+          <Icon name="pr" size={13} /> <span>#{pr.number} {pr.title}</span> <Icon name="external" size={12} />
+        </button>
+        <p class="fsv-dim">The flow’s changes are still uncommitted in your checkout; <span class="mono">{pr.branch}</span> holds them.</p>
+      </div>
+    {/if}
     {#if run.summary_markdown}
       <Markdown md={run.summary_markdown} small emoji={false} />
     {:else}
@@ -115,6 +151,47 @@
     display: flex;
     flex-direction: column;
     gap: 14px;
+  }
+  .fsv-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-block-end: 6px;
+  }
+  .fsv-head h4 {
+    margin: 0;
+  }
+  .fsv-pr {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-block-end: 8px;
+    padding: 8px 10px;
+    border-radius: var(--radius-m);
+    background: var(--surface-2);
+  }
+  .fsv-pr-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    align-self: flex-start;
+    max-inline-size: 100%;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--accent-text);
+    font: inherit;
+    font-size: var(--fs-s);
+    cursor: pointer;
+  }
+  .fsv-pr-link span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .fsv-pr-link:hover span {
+    text-decoration: underline;
   }
   h4 {
     margin: 0 0 6px;

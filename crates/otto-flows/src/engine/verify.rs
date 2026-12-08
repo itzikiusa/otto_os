@@ -38,8 +38,9 @@ struct Verdict {
 
 impl Stage<'_> {
     /// Verify the checklist until every check passed or was decided by the
-    /// person. `None` when the run stopped.
-    pub(super) async fn verify_checks(&self) -> Result<Option<String>> {
+    /// person; `review` gives each fix task a per-task review. `None` when
+    /// the run stopped.
+    pub(super) async fn verify_checks(&self, review: bool) -> Result<Option<String>> {
         let mut round: u32 = match self.prior("verify-round").await? {
             Some(value) => serde_json::from_value(value)?,
             None => 1,
@@ -89,7 +90,7 @@ impl Stage<'_> {
                 continue;
             }
             if !fixable.is_empty() {
-                if !Box::pin(self.fix_checks(round, fixable)).await? {
+                if !Box::pin(self.fix_checks(round, fixable, review)).await? {
                     return Ok(None);
                 }
                 round = self
@@ -439,7 +440,12 @@ impl Stage<'_> {
     /// Turn failed checks into fix tasks grouped by the files of their linked
     /// tasks, build them, and send the checks back to verification. A fix
     /// round that changed nothing sends its checks to triage instead.
-    async fn fix_checks(&self, round: u32, fixable: Vec<ThreadFlowCheck>) -> Result<bool> {
+    async fn fix_checks(
+        &self,
+        round: u32,
+        fixable: Vec<ThreadFlowCheck>,
+        review: bool,
+    ) -> Result<bool> {
         let key = format!("check-fixes-{round}");
         let root = self.repo.root.as_deref().map(Path::new);
         let tasks: Vec<Id> = if let Some(prior) = self.prior(&key).await? {
@@ -523,7 +529,7 @@ impl Stage<'_> {
         if tasks.is_empty() {
             return Ok(false);
         }
-        let rows = self
+        let rows: Vec<_> = self
             .service
             .store
             .snapshot(&self.run.id)
@@ -532,7 +538,9 @@ impl Stage<'_> {
             .into_iter()
             .filter(|t| tasks.contains(&t.id))
             .collect();
-        if !Box::pin(self.fix_batch(rows)).await? {
+        if !Box::pin(self.fix_batch(rows.clone(), review)).await?
+            || (review && !Box::pin(self.task_batch(rows, true, false)).await?)
+        {
             return Ok(false);
         }
         let before = self.prior(&format!("{key}-tree")).await?;
@@ -629,7 +637,7 @@ impl Stage<'_> {
             if snap.checks.is_empty() {
                 return Ok(true);
             }
-            if Box::pin(self.verify_checks()).await?.is_none() {
+            if Box::pin(self.verify_checks(false)).await?.is_none() {
                 return Ok(false);
             }
             let titles = self

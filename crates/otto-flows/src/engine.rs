@@ -210,11 +210,11 @@ struct Receipt {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-struct RepoCheckpoint {
-    root: Option<String>,
-    baseline: Option<String>,
+pub(crate) struct RepoCheckpoint {
+    pub(crate) root: Option<String>,
+    pub(crate) baseline: Option<String>,
     #[serde(default)]
-    clean_head: Option<String>,
+    pub(crate) clean_head: Option<String>,
     #[serde(default)]
     head_ref: Option<String>,
 }
@@ -461,8 +461,8 @@ impl Stage<'_> {
                     self.mark("full-review-round", json!(round)).await?;
                     round
                 };
-                let steps = self.service.store.snapshot(&self.run.id).await?.steps;
-                if !self.review_round(round, self.need_gate(&steps)).await? {
+                let snap = self.service.store.snapshot(&self.run.id).await?;
+                if !self.review_round(round, self.need_gate(&snap)).await? {
                     return Ok(None);
                 }
                 let has_skeptic_step = self.run.config.steps.iter().skip(self.step.step_order + 1)
@@ -477,7 +477,7 @@ impl Stage<'_> {
                 let round = self.service.store.run(&self.run.id).await?.current_iteration.max(1);
                 Ok(self.verify(round, &format!("verify-{round}")).await?.then(|| format!("Review round {round} verified.")))
             }
-            FixLoop => self.fix_loop().await,
+            FixLoop => Box::pin(self.fix_loop()).await,
             FinalSummary => {
                 if !Box::pin(self.checklist_settled()).await? {
                     return Ok(None);
@@ -498,7 +498,7 @@ impl Stage<'_> {
             .checks
             .is_empty()
         {
-            return Box::pin(self.verify_checks()).await;
+            return Box::pin(self.verify_checks(false)).await;
         }
         match self.gate("gate").await? {
             review::GateOutcome::Passed => Ok(Some("Build/test gate passed.".into())),
@@ -731,25 +731,44 @@ impl Stage<'_> {
     }
 
     /// Reviews wait for a build gate unless the flow's gate step was skipped.
-    fn need_gate(&self, steps: &[ThreadFlowStep]) -> bool {
+    /// A run with a checklist reviews the tree Verify passed instead.
+    fn need_gate(&self, snap: &FlowRunSnapshot) -> bool {
         self.run.config.require_build_gate_before_review
-            && !self.skipped_before(steps, StepKind::VerifyGate)
+            && snap.checks.is_empty()
+            && !self.skipped_before(&snap.steps, StepKind::VerifyGate)
     }
 
     async fn final_summary(&self) -> Result<Option<String>> {
         let previous = self.prior_summaries().await?;
         let snap = self.service.store.snapshot(&self.run.id).await?;
+        let known = self.known_issues().await?;
         let findings = snap.findings.iter().filter(|f| f.duplicate_of.is_none()).map(|f| json!({
             "title": f.title, "status": f.status, "severity": f.severity, "note": f.verifier_note,
+            "known_issue": known.contains(&f.id),
         })).collect::<Vec<_>>();
+        let checks = snap
+            .checks
+            .iter()
+            .map(|c| {
+                json!({
+                    "title": c.title, "kind": c.kind, "priority": c.priority, "status": c.status,
+                    "attempts": c.attempts, "preexisting": c.preexisting, "decision": c.decision,
+                    "evidence": c.evidence.last().map(|e| &e.summary),
+                })
+            })
+            .collect::<Vec<_>>();
+        let measured = measured(&snap.checks);
         let perf = if self.run.config.capture_before_after {
             "Run the same baseline measurement commands in the same conditions when available, using the recorded process and evidence. Populate the top-level JSON `comparison` array with rows `{metric,baseline,after,delta,improved,unit}` (in addition to Markdown `summary`). Document where comparable measurements are unavailable."
         } else {
             ""
         };
         let prompt = format!(
-            "Write a final summary in Markdown, including what was verified, what remains, and any limits. {perf}\nPrior phases:\n{previous}\nFindings:\n{}",
+            "Write a final summary in Markdown, including what was verified, what remains, and any limits. Use these sections: Goal; What changed; Checklist (each check with its status, priority and evidence); Skipped or not relevant (each with who decided and why); Findings and what became of each (fixed, refuted, accepted as a known issue, open); Measurements (baseline against after, from the measured checks); Open risks (skipped checks, known issues, anything unverified). Report only what the records below show; leave out a section with nothing in it. {perf}\nGoal: {}\nPrior phases:\n{previous}\nChecklist:\n{}\nFindings:\n{}\nMeasured:\n{}",
+            snap.run.goal.as_deref().unwrap_or(&snap.run.prompt),
+            clip(&json!(checks).to_string(), 16_000),
             clip(&json!(findings).to_string(), 8000),
+            json!(measured),
         );
         let final_isolated = if self.run.config.capture_before_after
             && !self.run.config.read_only
@@ -780,13 +799,30 @@ impl Stage<'_> {
             return Ok(None);
         };
         let summary = receipt.report.summary;
+        // The pull request carries this tree: the run's work as it ended.
+        let end = match self.repo.root.as_deref() {
+            Some(root) if !self.run.config.read_only => Some(tree(Path::new(root)).await?),
+            _ => None,
+        };
+        // Measured checks come first; the agent's rows add what they lack.
+        let mut comparison = measured;
+        if self.run.config.capture_before_after {
+            for row in receipt.report.comparison {
+                if !comparison.iter().any(|c| c.metric == row.metric) {
+                    comparison.push(row);
+                }
+            }
+        }
         self.service
             .store
-            .change(&self.run.id, |snap, _| {
+            .change(&self.run.id, |snap, out| {
                 if self.live(snap) {
                     snap.run.summary_markdown = Some(summary.clone());
-                    if self.run.config.capture_before_after {
-                        snap.run.comparison = Some(receipt.report.comparison);
+                    if self.run.config.capture_before_after || !comparison.is_empty() {
+                        snap.run.comparison = Some(comparison);
+                    }
+                    if let Some(end) = end {
+                        checkpoint(out, FINAL_TREE, end);
                     }
                 }
                 Ok(())
@@ -832,6 +868,32 @@ impl Stage<'_> {
             answered_at: None,
         }
     }
+}
+
+/// The checkpoint of the tree a run ended on, which its pull request carries.
+pub(crate) const FINAL_TREE: &str = "final-tree";
+
+/// Before and after of every metric check that measured a value.
+fn measured(checks: &[ThreadFlowCheck]) -> Vec<ComparisonMetric> {
+    checks
+        .iter()
+        .filter_map(|c| {
+            let m = c.metric.as_ref()?;
+            let after = c.evidence.iter().rev().find_map(|e| e.value)?;
+            let number = |v: Option<f64>| v.map_or_else(MetricValue::default, MetricValue::Number);
+            Some(ComparisonMetric {
+                metric: m.name.clone(),
+                baseline: number(m.baseline),
+                after: MetricValue::Number(after),
+                delta: number(m.baseline.map(|b| after - b)),
+                improved: m.baseline.is_some_and(|b| match m.direction {
+                    MetricDirection::Lower => after < b,
+                    MetricDirection::Higher => after > b,
+                }),
+                unit: Some(m.unit.clone()).filter(|u| !u.is_empty()),
+            })
+        })
+        .collect()
 }
 
 /// Flow-folder paths (`rel` from the repository root) as repository paths.

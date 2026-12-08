@@ -57,7 +57,7 @@ fn checked(out: std::process::Output) -> Result<Vec<u8>> {
     }
 }
 
-async fn git(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
+pub(crate) async fn git(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
     checked(output(command(cwd).args(args)).await?)
 }
 
@@ -711,8 +711,16 @@ pub(crate) async fn apply_slice(
         ],
     )
     .await?;
+    apply_patch(cwd, &[], patch).await?;
+    Ok(end)
+}
+
+/// `git apply` `patch` in `cwd` (`args` such as `--index` added).
+pub(crate) async fn apply_patch(cwd: &Path, args: &[&str], patch: Vec<u8>) -> Result<()> {
     let mut child = command(cwd)
-        .args(["apply", "--binary", "--whitespace=nowarn", "-"])
+        .args(["apply", "--binary", "--whitespace=nowarn"])
+        .args(args)
+        .arg("-")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -737,7 +745,7 @@ pub(crate) async fn apply_slice(
         .await
         .map_err(|_| Error::Upstream("integrating flow slice timed out".into()))?;
     applied?;
-    Ok(end)
+    Ok(())
 }
 
 async fn matching_paths(cwd: &Path, a: &str, b: &str, paths: &[&str]) -> Result<bool> {
