@@ -1884,14 +1884,25 @@ async fn run_read(
     if types::sql_leaves_session_state(statement) {
         conn.close_on_drop();
     }
-    let out = exec_read_conn(
+    let out = match exec_read_conn(
         &mut conn,
         statement,
         max_rows,
         server_bounded,
         &mut types::ByteBudget::default(),
     )
-    .await?;
+    .await
+    {
+        Ok(out) => out,
+        Err(e) => {
+            // A failed run (most often the timeout itself) must not leave its
+            // cap on the pooled session for exports and catalog reads (C-097).
+            if timeout_ms.is_some() {
+                reset_timeout_in_background(conn);
+            }
+            return Err(e);
+        }
+    };
     if out.unread {
         // Rows left on the wire: discard the session (no RESET — it would
         // drain them first; a closed session takes its timeout with it). A

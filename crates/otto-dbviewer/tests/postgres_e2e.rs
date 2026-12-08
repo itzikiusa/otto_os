@@ -796,3 +796,30 @@ async fn postgres_schema_scope_keeps_public_on_the_path() {
         .await
         .expect("a public table resolves from a schema-scoped tab");
 }
+
+/// A run that fails on its tab timeout leaves no statement_timeout on the
+/// pooled session for the next export (C-097).
+#[tokio::test]
+#[ignore]
+async fn postgres_failed_timed_run_clears_its_timeout() {
+    if gated() {
+        return;
+    }
+    let d = PostgresDriver::default();
+    let timed = QueryRequest {
+        timeout_ms: Some(200),
+        ..query("SELECT pg_sleep(2)")
+    };
+    assert!(d.run(&cfg(), &timed).await.is_err());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    d.export_to_writer(
+        &cfg(),
+        "SELECT pg_sleep(0.6)",
+        None,
+        otto_dbviewer::export::ExportFormat::CsvWithNames,
+        None,
+        otto_dbviewer::export::ExportWriter::Direct(Box::new(std::io::sink())),
+    )
+    .await
+    .expect("the export runs without the earlier tab timeout");
+}
