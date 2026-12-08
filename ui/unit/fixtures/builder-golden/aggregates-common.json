@@ -1,0 +1,108 @@
+{
+  "model": {
+    "distinct": false,
+    "from": {
+      "alias": "orders",
+      "schema": null,
+      "table": "orders"
+    },
+    "joins": [],
+    "select": [
+      {
+        "kind": "column",
+        "id": "s1",
+        "ref": {
+          "alias": "orders",
+          "column": "region"
+        }
+      },
+      {
+        "kind": "aggregate",
+        "id": "s2",
+        "fn": "COUNT",
+        "ref": null,
+        "as": "n"
+      },
+      {
+        "kind": "aggregate",
+        "id": "s3",
+        "fn": "COUNT_DISTINCT",
+        "ref": {
+          "alias": "orders",
+          "column": "customer_id"
+        },
+        "as": "buyers"
+      },
+      {
+        "kind": "aggregate",
+        "id": "s4",
+        "fn": "SUM",
+        "ref": {
+          "alias": "orders",
+          "column": "total"
+        }
+      },
+      {
+        "kind": "aggregate",
+        "id": "s5",
+        "fn": "AVG",
+        "ref": {
+          "alias": "orders",
+          "column": "total"
+        }
+      },
+      {
+        "kind": "aggregate",
+        "id": "s6",
+        "fn": "MIN",
+        "ref": {
+          "alias": "orders",
+          "column": "created_at"
+        }
+      },
+      {
+        "kind": "aggregate",
+        "id": "s7",
+        "fn": "MAX",
+        "ref": {
+          "alias": "orders",
+          "column": "created_at"
+        }
+      }
+    ],
+    "where": {
+      "kind": "group",
+      "id": "g1",
+      "conj": "AND",
+      "items": []
+    },
+    "groupBy": [
+      {
+        "alias": "orders",
+        "column": "region"
+      }
+    ],
+    "having": {
+      "kind": "group",
+      "id": "g2",
+      "conj": "AND",
+      "items": []
+    },
+    "orderBy": [],
+    "limit": null,
+    "offset": null,
+    "types": {
+      "orders.id": "bigint",
+      "orders.status": "varchar(20)",
+      "orders.total": "decimal(10,2)",
+      "orders.region": "varchar(32)",
+      "orders.is_gift": "boolean",
+      "orders.created_at": "datetime",
+      "orders.customer_id": "int",
+      "orders.note": "text"
+    }
+  },
+  "mysql": "SELECT \n  `region`,\n  COUNT(*) AS `n`,\n  COUNT(DISTINCT `customer_id`) AS `buyers`,\n  SUM(`total`),\n  AVG(`total`),\n  MIN(`created_at`),\n  MAX(`created_at`)\nFROM `orders`\nGROUP BY `region`;",
+  "postgres": "SELECT \n  \"region\",\n  COUNT(*) AS \"n\",\n  COUNT(DISTINCT \"customer_id\") AS \"buyers\",\n  SUM(\"total\"),\n  AVG(\"total\"),\n  MIN(\"created_at\"),\n  MAX(\"created_at\")\nFROM \"orders\"\nGROUP BY \"region\";",
+  "clickhouse": "SELECT \n  `region`,\n  COUNT(*) AS `n`,\n  uniqExact(`customer_id`) AS `buyers`,\n  SUM(`total`),\n  AVG(`total`),\n  MIN(`created_at`),\n  MAX(`created_at`)\nFROM `orders`\nGROUP BY `region`;"
+}

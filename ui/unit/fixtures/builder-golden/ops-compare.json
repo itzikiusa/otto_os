@@ -1,0 +1,126 @@
+{
+  "model": {
+    "distinct": false,
+    "from": {
+      "alias": "orders",
+      "schema": null,
+      "table": "orders"
+    },
+    "joins": [],
+    "select": [],
+    "where": {
+      "kind": "group",
+      "id": "g1",
+      "conj": "AND",
+      "items": [
+        {
+          "kind": "cond",
+          "id": "c1",
+          "target": {
+            "ref": {
+              "alias": "orders",
+              "column": "total"
+            }
+          },
+          "op": "=",
+          "value": "10"
+        },
+        {
+          "kind": "cond",
+          "id": "c2",
+          "target": {
+            "ref": {
+              "alias": "orders",
+              "column": "total"
+            }
+          },
+          "op": "!=",
+          "value": "-2.5"
+        },
+        {
+          "kind": "cond",
+          "id": "c3",
+          "target": {
+            "ref": {
+              "alias": "orders",
+              "column": "total"
+            }
+          },
+          "op": "<",
+          "value": "1e3"
+        },
+        {
+          "kind": "cond",
+          "id": "c4",
+          "target": {
+            "ref": {
+              "alias": "orders",
+              "column": "total"
+            }
+          },
+          "op": "<=",
+          "value": ".5"
+        },
+        {
+          "kind": "cond",
+          "id": "c5",
+          "target": {
+            "ref": {
+              "alias": "orders",
+              "column": "status"
+            }
+          },
+          "op": ">",
+          "value": "a"
+        },
+        {
+          "kind": "cond",
+          "id": "c6",
+          "target": {
+            "ref": {
+              "alias": "orders",
+              "column": "status"
+            }
+          },
+          "op": ">=",
+          "value": "123"
+        },
+        {
+          "kind": "cond",
+          "id": "c7",
+          "target": {
+            "ref": {
+              "alias": "orders",
+              "column": "total"
+            }
+          },
+          "op": "=",
+          "value": "12abc"
+        }
+      ]
+    },
+    "groupBy": [],
+    "having": {
+      "kind": "group",
+      "id": "g2",
+      "conj": "AND",
+      "items": []
+    },
+    "orderBy": [],
+    "limit": null,
+    "offset": null,
+    "types": {
+      "orders.id": "bigint",
+      "orders.status": "varchar(20)",
+      "orders.total": "decimal(10,2)",
+      "orders.region": "varchar(32)",
+      "orders.is_gift": "boolean",
+      "orders.created_at": "datetime",
+      "orders.customer_id": "int",
+      "orders.note": "text"
+    }
+  },
+  "mysql": "SELECT *\nFROM `orders`\nWHERE `total` = 10\n  AND `total` <> -2.5\n  AND `total` < 1e3\n  AND `total` <= .5\n  AND `status` > 'a'\n  AND `status` >= '123'\n  AND `total` = '12abc';",
+  "postgres": "SELECT *\nFROM \"orders\"\nWHERE \"total\" = 10\n  AND \"total\" <> -2.5\n  AND \"total\" < 1e3\n  AND \"total\" <= .5\n  AND \"status\" > 'a'\n  AND \"status\" >= '123'\n  AND \"total\" = '12abc';",
+  "clickhouse": "SELECT *\nFROM `orders`\nWHERE `total` = 10\n  AND `total` <> -2.5\n  AND `total` < 1e3\n  AND `total` <= .5\n  AND `status` > 'a'\n  AND `status` >= '123'\n  AND `total` = '12abc';"
+}

@@ -481,3 +481,26 @@ test('findTable: MySQL falls back to the one case-insensitive match; Postgres an
   assert.equal(findTable(list, 'Orders', 'postgres'), undefined);
   assert.equal(findTable(list, 'Orders', 'clickhouse'), undefined);
 });
+
+test('round trip: what the property test found — aggregate NULLS emulation, STRING_AGG in ORDER BY, LIKE ending in a backslash, MySQL no-limit', () => {
+  const my = ordersQuery('mysql');
+  my.select = [{ kind: 'column', id: 'a', ref: col('region') }, { kind: 'aggregate', id: 'b', fn: 'MAX', ref: col('total') }];
+  my.groupBy = [col('region')];
+  my.orderBy = [{ id: 'o', target: { kind: 'select', id: 'b' }, dir: 'DESC', nulls: 'first' }];
+  my.where.items.push(cond({ target: { ref: col('status') }, op: 'CONTAINS', value: 'a\\' }));
+  my.limit = null;
+  my.offset = 5;
+  const pg = ordersQuery('postgres');
+  pg.select = [{ kind: 'aggregate', id: 'b', fn: 'STRING_AGG', ref: col('status') }];
+  pg.orderBy = [{ id: 'o', target: { kind: 'select', id: 'b' }, dir: 'ASC', nulls: 'default' }];
+  for (const q of [my, pg]) {
+    const sql = buildSelect(q);
+    const back = parseSelect(sql, q.dialect);
+    assert.ok(back.ok, `${q.dialect}: ${back.ok ? '' : back.error}\n${sql}`);
+    if (!back.ok) continue;
+    back.query.types = q.types;
+    assert.equal(buildSelect(back.query), sql, q.dialect);
+  }
+  const back = parseSelect(buildSelect(my), 'mysql');
+  assert.ok(back.ok && back.query.limit === null && (back.query.where.items[0] as Condition).op === 'CONTAINS');
+});

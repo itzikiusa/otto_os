@@ -469,7 +469,8 @@ type Tok =
   | { t: 'op'; v: string }
   | { t: 'eof'; v: '' };
 
-function tokenize(sql: string, dialect: Dialect): Tok[] {
+/** Comments are skipped, or kept as `--` op tokens when `keepComments` (openMode). */
+function tokenize(sql: string, dialect: Dialect, keepComments = false): Tok[] {
   const out: Tok[] = [];
   let i = 0;
   const n = sql.length;
@@ -481,13 +482,16 @@ function tokenize(sql: string, dialect: Dialect): Tok[] {
     }
     if (ch === '-' && sql[i + 1] === '-') {
       while (i < n && sql[i] !== '\n') i++;
+      if (keepComments) out.push({ t: 'op', v: '--' });
       continue;
     }
     if (ch === '/' && sql[i + 1] === '*') {
       const end = sql.indexOf('*/', i + 2);
       i = end < 0 ? n : end + 2;
+      if (keepComments) out.push({ t: 'op', v: '--' });
       continue;
     }
+    let closed = false;
     if (ch === "'") {
       let v = '';
       i++;
@@ -506,11 +510,13 @@ function tokenize(sql: string, dialect: Dialect): Tok[] {
             continue;
           }
           i++;
+          closed = true;
           break;
         }
         v += c;
         i++;
       }
+      if (!closed) throw new Error('unterminated string');
       out.push({ t: 'str', v });
       continue;
     }
@@ -531,11 +537,13 @@ function tokenize(sql: string, dialect: Dialect): Tok[] {
             continue;
           }
           i++;
+          closed = true;
           break;
         }
         v += c;
         i++;
       }
+      if (!closed) throw new Error('unterminated quoted name');
       out.push({ t: 'id', v, quoted: true });
       continue;
     }
@@ -655,6 +663,13 @@ function fold(t: Tok, dialect: Dialect): string {
   return t.t === 'id' && !t.quoted && dialect === 'postgres' ? t.v.toLowerCase() : t.v;
 }
 
+/** STRING_AGG(x::text, ', ') — accept the builder's own spelling after the column. */
+function stringAggTail(p: Parser, fn: AggFn): void {
+  if (fn !== 'STRING_AGG') return;
+  if (p.eatOp('::')) p.ident();
+  if (p.eatOp(',')) p.next();
+}
+
 function isAggStart(p: Parser): AggFn | null {
   const t = p.peek();
   if (t.t !== 'id' || t.quoted || !p.isOp('(', 1)) return null;
@@ -710,6 +725,9 @@ export function parseSelect(sql: string, dialect: Dialect): ParseResult {
       } else if (depth === 0 && p.isKw('from')) {
         rawItems.push({ start, end: p.i });
         break;
+      } else if (depth === 0 && t.t === 'id' && !t.quoted && /^(into|straight_join|high_priority|sql_\w+)$/i.test(t.v)) {
+        // SELECT … INTO and MySQL's select modifiers are not a select-list expression.
+        throw new Error(`“${t.v.toUpperCase()}” is beyond what the builder can edit`);
       }
       p.i++;
     }
@@ -797,11 +815,7 @@ export function parseSelect(sql: string, dialect: Dialect): ParseResult {
         }
         if (sub.eatOp('*')) ref = null;
         else ref = resolve(sub.dotted());
-        if (fn === 'STRING_AGG') {
-          // STRING_AGG(x::text, ', ') — accept the builder's own spelling.
-          if (sub.eatOp('::')) sub.ident();
-          if (sub.eatOp(',')) sub.next();
-        }
+        stringAggTail(sub, fn);
         if (sub.eatOp(')')) {
           const as = aliasOf();
           if (sub.peek().t === 'eof') {
@@ -863,6 +877,7 @@ export function parseSelect(sql: string, dialect: Dialect): ParseResult {
         let f: AggFn = fn;
         if (p.eatKw('distinct')) f = 'COUNT_DISTINCT';
         const ref = p.eatOp('*') ? { alias: q.from!.alias, column: '*' } : resolve(p.dotted());
+        stringAggTail(p, fn);
         p.expectOp(')');
         target = { ref, fn: f };
       } else {
@@ -931,7 +946,10 @@ export function parseSelect(sql: string, dialect: Dialect): ParseResult {
         return g;
       }
       if (p.isKw('not')) throw new Error('NOT (…) groups are not supported');
-      return predicate(allowAgg);
+      const c = predicate(allowAgg);
+      // The model reads an empty value as a half-typed row and leaves it out.
+      if (!condIsComplete(c)) throw new Error('a comparison with an empty value is beyond what the builder can edit');
+      return c;
     };
     if (p.eatKw('where')) q.where = asTopGroup(orExpr(false));
     if (p.isKw('group') && p.isKw('by', 1)) {
@@ -945,7 +963,9 @@ export function parseSelect(sql: string, dialect: Dialect): ParseResult {
       do {
         let target: OrderTarget;
         const fn = isAggStart(p);
-        if (p.peek().t === 'num') {
+        const from = p.i;
+        const ordinalTarget = p.peek().t === 'num';
+        if (ordinalTarget) {
           target = { kind: 'select', id: q.select[ordinal() - 1].id };
         } else if (fn) {
           const at = p.i;
@@ -953,6 +973,7 @@ export function parseSelect(sql: string, dialect: Dialect): ParseResult {
           let f: AggFn = fn;
           if (p.eatKw('distinct')) f = 'COUNT_DISTINCT';
           const ref = p.eatOp('*') ? null : resolve(p.dotted());
+          stringAggTail(p, fn);
           p.expectOp(')');
           const hit = q.select.find(
             (s) => s.kind === 'aggregate' && s.fn === f && (s.ref ? ref && refKey(s.ref) === refKey(ref) : !ref),
@@ -966,21 +987,26 @@ export function parseSelect(sql: string, dialect: Dialect): ParseResult {
           const parts = p.dotted();
           const byAlias = parts.length === 1 ? q.select.find((s) => s.as === parts[0]) : undefined;
           target = byAlias ? { kind: 'select', id: byAlias.id } : { kind: 'column', ref: resolve(parts) };
-          // MySQL's NULLS FIRST/LAST emulation (as emitted by buildSelect):
-          //   `x IS NULL DESC, x ASC` → x ASC NULLS FIRST.
-          if (p.isKw('is') && p.isKw('null', 1)) {
-            p.i += 2;
-            const first = p.eatKw('desc');
-            if (!first) p.eatKw('asc');
-            p.expectOp(',');
-            const again = p.dotted();
-            if (again.join('.') !== parts.join('.')) throw new Error('unsupported ORDER BY … IS NULL');
-            let dir2: 'ASC' | 'DESC' = 'ASC';
-            if (p.eatKw('desc')) dir2 = 'DESC';
-            else p.eatKw('asc');
-            q.orderBy.push({ id: nid('o'), target, dir: dir2, nulls: first ? 'first' : 'last' });
-            continue;
+        }
+        // MySQL's NULLS FIRST/LAST emulation (as emitted by buildSelect), for a
+        // column or an aggregate: `x IS NULL DESC, x ASC` → x ASC NULLS FIRST.
+        // (`2 IS NULL` is an expression, not the ordinal.)
+        if (!ordinalTarget && p.isKw('is') && p.isKw('null', 1)) {
+          const span = p.toks.slice(from, p.i);
+          p.i += 2;
+          const first = p.eatKw('desc');
+          if (!first) p.eatKw('asc');
+          p.expectOp(',');
+          const again = p.toks.slice(p.i, p.i + span.length);
+          if (again.length !== span.length || again.some((t, k) => t.t !== span[k].t || t.v !== span[k].v)) {
+            throw new Error('unsupported ORDER BY … IS NULL');
           }
+          p.i += span.length;
+          let dir2: 'ASC' | 'DESC' = 'ASC';
+          if (p.eatKw('desc')) dir2 = 'DESC';
+          else p.eatKw('asc');
+          q.orderBy.push({ id: nid('o'), target, dir: dir2, nulls: first ? 'first' : 'last' });
+          continue;
         }
         let dir: 'ASC' | 'DESC' = 'ASC';
         if (p.eatKw('desc')) dir = 'DESC';
@@ -1005,7 +1031,8 @@ export function parseSelect(sql: string, dialect: Dialect): ParseResult {
         q.offset = Number(a.v);
         q.limit = Number(b.v);
       } else {
-        q.limit = Number(a.v);
+        // MySQL's "no limit" (buildSelect's OFFSET-only idiom) is no limit.
+        q.limit = a.v === '18446744073709551615' ? null : Number(a.v);
         if (p.eatKw('offset')) {
           const o = p.next();
           if (o.t !== 'num') throw new Error('expected an OFFSET number');
@@ -1028,6 +1055,65 @@ export function parseSelect(sql: string, dialect: Dialect): ParseResult {
   return { ok: true, query: q };
 }
 
+// ── Opening a statement without rewriting it (visual-builder.md 2.6) ─────────
+
+export type OpenMode =
+  | { mode: 'editable'; query: BuilderQuery }
+  | { mode: 'read-only'; query: BuilderQuery; sql: string }
+  | { mode: 'text-only'; error: string };
+
+/** Keywords and the aggregate names the generator spells in upper case. */
+const KEYWORDS = new Set([
+  'select', 'distinct', 'from', 'where', 'group', 'by', 'having', 'order', 'limit', 'offset', 'join',
+  'inner', 'left', 'right', 'full', 'outer', 'cross', 'on', 'and', 'or', 'not', 'is', 'null', 'true',
+  'false', 'in', 'between', 'like', 'asc', 'desc', 'nulls', 'first', 'last', 'count', 'sum', 'avg',
+  'min', 'max', 'group_concat', 'string_agg',
+]);
+
+/** Token stream compared by openMode: ignores whitespace, keyword case, AS,
+ *  quotes the dialect does not need and a trailing semicolon — nothing else. */
+function normalTokens(toks: Tok[], dialect: Dialect): string[] {
+  const out: string[] = [];
+  for (const t of toks) {
+    if (t.t === 'eof') break;
+    if (t.t === 'id' && !t.quoted && t.v.toLowerCase() === 'as') continue;
+    if (t.t === 'id') {
+      const kw = !t.quoted && KEYWORDS.has(t.v.toLowerCase());
+      out.push(kw ? `k:${t.v.toLowerCase()}` : `i:${fold(t, dialect)}`);
+    } else out.push(`${t.t}:${t.v}`);
+  }
+  if (out[out.length - 1] === 'op:;') out.pop();
+  return out;
+}
+
+/**
+ * How the builder may open a statement: `editable` when generating it back
+ * gives the same tokens (the text is left alone until the person edits);
+ * `read-only` when it would rewrite something (`sql` is what it would
+ * write); `text-only` when it does not parse or has comments, which a
+ * regenerated statement cannot keep. `tableTypes` (table → column → type)
+ * types the values as the canvas does.
+ */
+export function openMode(sql: string, dialect: Dialect, tableTypes: Record<string, Record<string, string>> = {}): OpenMode {
+  let toks: Tok[];
+  try {
+    toks = tokenize(sql, dialect, true);
+  } catch (e) {
+    return { mode: 'text-only', error: loadErrorText(e) };
+  }
+  if (toks.some((t) => t.t === 'op' && t.v === '--')) return { mode: 'text-only', error: 'comments can’t be kept by the builder' };
+  const r = parseSelect(sql, dialect);
+  if (!r.ok) return { mode: 'text-only', error: r.error };
+  const q = r.query;
+  q.types = {};
+  for (const s of [q.from!, ...q.joins.map((j) => j.table)]) {
+    for (const [col, type] of Object.entries(tableTypes[s.table] ?? {})) q.types[`${s.alias}.${col}`] = type;
+  }
+  const g = buildSelect(q);
+  const same = normalTokens(tokenize(g, dialect), dialect).join('\u0000') === normalTokens(toks, dialect).join('\u0000');
+  return same ? { mode: 'editable', query: q } : { mode: 'read-only', query: q, sql: g };
+}
+
 /** Map a LIKE pattern back onto contains / starts / ends when it is one. */
 function likeToOp(pat: string, not: boolean): Pick<Condition, 'op' | 'value'> {
   const unesc = (s: string): string | null => {
@@ -1042,17 +1128,20 @@ function likeToOp(pat: string, not: boolean): Pick<Condition, 'op' | 'value'> {
     }
     return out;
   };
-  if (pat.length >= 2 && pat.startsWith('%') && pat.endsWith('%') && !pat.endsWith('\\%')) {
+  // A trailing % is a wildcard unless an odd run of backslashes escapes it.
+  const wildEnd = pat.endsWith('%') && (pat.slice(0, -1).match(/\\*$/)?.[0].length ?? 0) % 2 === 0;
+  // An empty inner text is no contains / starts / ends value (the model drops it).
+  if (pat.length >= 2 && pat.startsWith('%') && wildEnd) {
     const inner = unesc(pat.slice(1, -1));
-    if (inner !== null) return { op: not ? 'NOT_CONTAINS' : 'CONTAINS', value: inner };
+    if (inner) return { op: not ? 'NOT_CONTAINS' : 'CONTAINS', value: inner };
   }
-  if (!not && pat.endsWith('%') && !pat.endsWith('\\%')) {
+  if (!not && wildEnd) {
     const inner = unesc(pat.slice(0, -1));
-    if (inner !== null) return { op: 'STARTS_WITH', value: inner };
+    if (inner) return { op: 'STARTS_WITH', value: inner };
   }
   if (!not && pat.startsWith('%')) {
     const inner = unesc(pat.slice(1));
-    if (inner !== null) return { op: 'ENDS_WITH', value: inner };
+    if (inner) return { op: 'ENDS_WITH', value: inner };
   }
   return { op: not ? 'NOT_LIKE' : 'LIKE', value: pat };
 }

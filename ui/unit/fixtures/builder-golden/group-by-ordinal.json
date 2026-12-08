@@ -1,0 +1,72 @@
+{
+  "model": {
+    "distinct": false,
+    "from": {
+      "alias": "orders",
+      "schema": null,
+      "table": "orders"
+    },
+    "joins": [],
+    "select": [
+      {
+        "kind": "column",
+        "id": "s1",
+        "ref": {
+          "alias": "orders",
+          "column": "status"
+        }
+      },
+      {
+        "kind": "aggregate",
+        "id": "s2",
+        "fn": "COUNT",
+        "ref": null,
+        "as": "n"
+      }
+    ],
+    "where": {
+      "kind": "group",
+      "id": "g1",
+      "conj": "AND",
+      "items": []
+    },
+    "groupBy": [
+      {
+        "kind": "ordinal",
+        "n": 1
+      }
+    ],
+    "having": {
+      "kind": "group",
+      "id": "g2",
+      "conj": "AND",
+      "items": []
+    },
+    "orderBy": [
+      {
+        "id": "o1",
+        "target": {
+          "kind": "select",
+          "id": "s2"
+        },
+        "dir": "DESC",
+        "nulls": "default"
+      }
+    ],
+    "limit": null,
+    "offset": null,
+    "types": {
+      "orders.id": "bigint",
+      "orders.status": "varchar(20)",
+      "orders.total": "decimal(10,2)",
+      "orders.region": "varchar(32)",
+      "orders.is_gift": "boolean",
+      "orders.created_at": "datetime",
+      "orders.customer_id": "int",
+      "orders.note": "text"
+    }
+  },
+  "mysql": "SELECT `status`, COUNT(*) AS `n`\nFROM `orders`\nGROUP BY 1\nORDER BY `n` DESC;",
+  "postgres": "SELECT \"status\", COUNT(*) AS \"n\"\nFROM \"orders\"\nGROUP BY 1\nORDER BY \"n\" DESC;",
+  "clickhouse": "SELECT `status`, COUNT(*) AS `n`\nFROM `orders`\nGROUP BY 1\nORDER BY `n` DESC;"
+}

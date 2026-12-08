@@ -1,0 +1,121 @@
+{
+  "model": {
+    "distinct": false,
+    "from": {
+      "alias": "orders",
+      "schema": null,
+      "table": "orders"
+    },
+    "joins": [],
+    "select": [],
+    "where": {
+      "kind": "group",
+      "id": "g1",
+      "conj": "AND",
+      "items": [
+        {
+          "kind": "cond",
+          "id": "c14",
+          "target": {
+            "ref": {
+              "alias": "orders",
+              "column": "status"
+            }
+          },
+          "op": "IN",
+          "values": [
+            "paid",
+            "it's",
+            "a, b"
+          ]
+        },
+        {
+          "kind": "cond",
+          "id": "c15",
+          "target": {
+            "ref": {
+              "alias": "orders",
+              "column": "customer_id"
+            }
+          },
+          "op": "NOT_IN",
+          "values": [
+            "1",
+            "2"
+          ]
+        },
+        {
+          "kind": "cond",
+          "id": "c16",
+          "target": {
+            "ref": {
+              "alias": "orders",
+              "column": "total"
+            }
+          },
+          "op": "BETWEEN",
+          "value": "10",
+          "value2": "20"
+        },
+        {
+          "kind": "cond",
+          "id": "c17",
+          "target": {
+            "ref": {
+              "alias": "orders",
+              "column": "created_at"
+            }
+          },
+          "op": "NOT_BETWEEN",
+          "value": "2026-01-01",
+          "value2": "2026-02-01"
+        },
+        {
+          "kind": "cond",
+          "id": "c18",
+          "target": {
+            "ref": {
+              "alias": "orders",
+              "column": "note"
+            }
+          },
+          "op": "IS_NULL"
+        },
+        {
+          "kind": "cond",
+          "id": "c19",
+          "target": {
+            "ref": {
+              "alias": "orders",
+              "column": "region"
+            }
+          },
+          "op": "IS_NOT_NULL"
+        }
+      ]
+    },
+    "groupBy": [],
+    "having": {
+      "kind": "group",
+      "id": "g2",
+      "conj": "AND",
+      "items": []
+    },
+    "orderBy": [],
+    "limit": null,
+    "offset": null,
+    "types": {
+      "orders.id": "bigint",
+      "orders.status": "varchar(20)",
+      "orders.total": "decimal(10,2)",
+      "orders.region": "varchar(32)",
+      "orders.is_gift": "boolean",
+      "orders.created_at": "datetime",
+      "orders.customer_id": "int",
+      "orders.note": "text"
+    }
+  },
+  "mysql": "SELECT *\nFROM `orders`\nWHERE `status` IN ('paid', 'it''s', 'a, b')\n  AND `customer_id` NOT IN (1, 2)\n  AND `total` BETWEEN 10 AND 20\n  AND `created_at` NOT BETWEEN '2026-01-01' AND '2026-02-01'\n  AND `note` IS NULL\n  AND `region` IS NOT NULL;",
+  "postgres": "SELECT *\nFROM \"orders\"\nWHERE \"status\" IN ('paid', 'it''s', 'a, b')\n  AND \"customer_id\" NOT IN (1, 2)\n  AND \"total\" BETWEEN 10 AND 20\n  AND \"created_at\" NOT BETWEEN '2026-01-01' AND '2026-02-01'\n  AND \"note\" IS NULL\n  AND \"region\" IS NOT NULL;",
+  "clickhouse": "SELECT *\nFROM `orders`\nWHERE `status` IN ('paid', 'it''s', 'a, b')\n  AND `customer_id` NOT IN (1, 2)\n  AND `total` BETWEEN 10 AND 20\n  AND `created_at` NOT BETWEEN '2026-01-01' AND '2026-02-01'\n  AND `note` IS NULL\n  AND `region` IS NOT NULL;"
+}

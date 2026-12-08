@@ -1,0 +1,65 @@
+{
+  "model": {
+    "distinct": false,
+    "from": {
+      "alias": "orders",
+      "schema": null,
+      "table": "orders"
+    },
+    "joins": [],
+    "select": [
+      {
+        "kind": "column",
+        "id": "s1",
+        "ref": {
+          "alias": "orders",
+          "column": "region"
+        }
+      },
+      {
+        "kind": "aggregate",
+        "id": "s2",
+        "fn": "STRING_AGG",
+        "ref": {
+          "alias": "orders",
+          "column": "status"
+        },
+        "as": "statuses"
+      }
+    ],
+    "where": {
+      "kind": "group",
+      "id": "g1",
+      "conj": "AND",
+      "items": []
+    },
+    "groupBy": [
+      {
+        "alias": "orders",
+        "column": "region"
+      }
+    ],
+    "having": {
+      "kind": "group",
+      "id": "g2",
+      "conj": "AND",
+      "items": []
+    },
+    "orderBy": [],
+    "limit": null,
+    "offset": null,
+    "types": {
+      "orders.id": "bigint",
+      "orders.status": "varchar(20)",
+      "orders.total": "decimal(10,2)",
+      "orders.region": "varchar(32)",
+      "orders.is_gift": "boolean",
+      "orders.created_at": "datetime",
+      "orders.customer_id": "int",
+      "orders.note": "text"
+    }
+  },
+  "mysql": "unsupported: STRING_AGG is not offered on mysql",
+  "postgres": "SELECT \"region\", STRING_AGG(\"status\"::text, ', ') AS \"statuses\"\nFROM \"orders\"\nGROUP BY \"region\";",
+  "clickhouse": "unsupported: STRING_AGG is not offered on clickhouse"
+}
