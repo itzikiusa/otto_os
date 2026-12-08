@@ -430,7 +430,7 @@
           {#if fileTool.kind === 'history'}
             <LazyMount lazy={FileHistoryLazy} what="the file history" variant="panel" props={{ repoId, path: fileTool.path }} />
           {:else if fileTool.kind === 'blame'}
-            <LazyMount lazy={BlameLazy} what="the blame view" variant="panel" props={{ repoId, path: fileTool.path, rev: fileTool.rev }} />
+            <LazyMount lazy={BlameLazy} what="the blame view" variant="panel" props={{ repoId, path: fileTool.path, rev: fileTool.rev, line: fileTool.line }} />
           {:else}
             <LazyMount lazy={CompareLazy} what="the comparison" variant="panel" props={{ repoId, base: fileTool.base ?? '', rev: fileTool.rev ?? '' }} />
           {/if}

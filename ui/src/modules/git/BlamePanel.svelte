@@ -8,6 +8,7 @@
     rev?: string;
     onclose?: () => void;
     onfocuscommit?: (sha: string) => void;
+    line?: number;
   }
   let props: Props = $props();
 </script>

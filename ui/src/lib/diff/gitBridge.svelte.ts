@@ -11,6 +11,8 @@ export interface FileToolRequest {
   rev?: string;
   /** The left side of a compare (`base...rev`, G-162). */
   base?: string;
+  /** Blame: open at this line (where the person was reading). */
+  line?: number;
 }
 
 export interface FocusRequest {

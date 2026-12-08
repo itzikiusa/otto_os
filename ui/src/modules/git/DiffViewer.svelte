@@ -73,6 +73,7 @@
     type Row,
   } from '../../lib/diff/diff-model';
   import { findScroller } from '../../lib/diff/diff-virtual';
+  import { readingLine } from '../../lib/diff/blameAnchor';
   import { carryViewState, carryViewed, unchangedPaths } from '../../lib/diff/diff-viewstate';
   import { registerFindProvider } from '../../lib/findProviders';
   import { DeferredHighlighter } from '../../lib/diff/diff-highlight.svelte';
@@ -889,16 +890,8 @@
   function fileToolsMenu(e: MouseEvent, file: FileDiff): void {
     if (!repoId) return;
     ctxMenu.show(e, [
-      {
-        label: 'History',
-        icon: 'note',
-        action: () => gitBridge.openFileTool({ kind: 'history', repoId, path: file.path }),
-      },
-      {
-        label: 'Blame',
-        icon: 'note',
-        action: () => gitBridge.openFileTool({ kind: 'blame', repoId, path: file.path }),
-      },
+      { label: 'History', icon: 'note', action: () => gitBridge.openFileTool({ kind: 'history', repoId, path: file.path }) },
+      { label: 'Blame', icon: 'note', action: () => gitBridge.openFileTool({ kind: 'blame', repoId, path: file.path, line: readingLine(layout.rowAtIdx(layout.rowAt(view.top + 1)), file) }) },
     ]);
   }
 

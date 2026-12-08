@@ -56,3 +56,20 @@ test('G-322/G-329: file history reads HEAD, follows renames and pages with skip'
   assert.equal(url, '/repos/r%201/log?limit=200&skip=400&follow=true&path=src%2Fa%20b.ts');
   assert.ok(!url.includes('all=true'), 'not every branch');
 });
+
+test('G-327: "Blame before" lands on the line where the commit wrote it', () => {
+  const { blameBeforeLine } = loadSource(src('lib/diff/blameAnchor.ts'), {});
+  assert.equal(blameBeforeLine({ orig_line: 12, line_start: 900 }, 903), 15);
+  assert.equal(blameBeforeLine({ orig_line: 0, line_start: 900 }, 903), 903, 'no orig_line: as before');
+});
+
+test('G-326: blame opens at the line being read in the diff', () => {
+  const { readingLine, BLAME_WRAP_MAX } = loadSource(src('lib/diff/blameAnchor.ts'), {});
+  const line = (n: number | null) => ({ origin: 'add', content: '', old_line: null, new_line: n });
+  const file = { path: 'a.ts', hunks: [{ header: '@@', lines: [line(1490), line(1491)] }] };
+  assert.equal(readingLine({ kind: 'line', file, line: line(1500) }, file), 1500);
+  assert.equal(readingLine({ kind: 'split', file, sr: { left: null, right: line(1501) } }, file), 1501);
+  assert.equal(readingLine({ kind: 'line', file: { path: 'b.ts' }, line: line(7) }, file), 1490, 'another file on top: its first change');
+  assert.equal(readingLine(undefined, { path: 'a.ts', hunks: [] }), undefined);
+  assert.equal(BLAME_WRAP_MAX, 400, 'G-328: wrap only where TableWindow renders every row');
+});
