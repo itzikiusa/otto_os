@@ -32,7 +32,8 @@ export interface GraphSelectionHost {
   readonly firstParentChild: Map<string, string>;
   /** Is `sha` in the loaded history? */
   has(sha: string): boolean;
-  loadUntil(sha: string): Promise<boolean>;
+  /** null: the walk failed or was superseded (nothing known). */
+  loadUntil(sha: string): Promise<boolean | null>;
   chipsFor(c: CommitInfo): RefChip[];
   branchTipCommit(b: RefBranch): CommitInfo | null;
   scrollToCommit(sha: string): void;
@@ -159,6 +160,7 @@ export function createGraphSelection(h: GraphSelectionHost) {
    *  diff load for DIFF_DEFER_MS — used by controls whose double-click checks
    *  out, so that gesture's lead click costs nothing. */
   function selectCommit(commit: CommitInfo, opts: { deferDiff?: boolean; quiet?: boolean } = {}): void {
+    revealSeq++; // a direct pick supersedes a jump still paging history in
     if (selectedSha === commit.sha) {
       // clicking again deselects (a quietly marked row opens instead)
       if (quiet && !opts.quiet) quiet = false;
@@ -228,6 +230,7 @@ export function createGraphSelection(h: GraphSelectionHost) {
   }
 
   function clearSelection(): void {
+    revealSeq++;
     wipSelected = false;
     quiet = false;
     selectedSha = null;
@@ -286,6 +289,8 @@ export function createGraphSelection(h: GraphSelectionHost) {
   /** Ref whose commit we're currently paging history to reach (drives the row's
    *  busy state on very deep jumps). */
   let revealBusy = $state('');
+  /** The newest jump: an older one that finishes later must not move the graph. */
+  let revealSeq = 0;
 
   /** Jump the graph to `sha`: page history in until the commit is loaded, select
    *  it (opens the detail + lights its spine) and scroll it into view. This is
@@ -293,9 +298,15 @@ export function createGraphSelection(h: GraphSelectionHost) {
    *  sits, which a plain selection never did. */
   async function revealSha(sha: string, label: string, opts: { deferDiff?: boolean; quiet?: boolean } = {}): Promise<void> {
     if (!sha) return;
+    const mine = ++revealSeq;
     revealBusy = label;
     try {
       const found = await h.loadUntil(sha);
+      if (mine !== revealSeq) return;
+      if (found === null) {
+        toasts.error('Couldn’t load history', `${label} — the history read failed. Try again.`);
+        return;
+      }
       if (!found) {
         toasts.error('Not in this graph', `${label} points at a commit that isn’t reachable here.`);
         return;
@@ -308,7 +319,7 @@ export function createGraphSelection(h: GraphSelectionHost) {
       if (selectedSha !== c.sha) selectCommit(c, opts);
       h.scrollToCommit(sha);
     } finally {
-      revealBusy = '';
+      if (revealBusy === label) revealBusy = '';
     }
   }
 

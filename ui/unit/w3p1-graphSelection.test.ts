@@ -189,3 +189,25 @@ test('the viewport focuses that row once rendered, else the WIP row, else the sc
   await vp.focusRow('s4');
   assert.deepEqual(focused, ['[data-sha="s3"] .graph-select', '.wip-row', 'panel']);
 });
+
+test('G-069: a slow jump that finishes after a newer click does not move the graph back', async () => {
+  const { sel, host, log, commits } = selection();
+  let release!: (v: boolean) => void;
+  host.loadUntil = (sha: string) => { log.push(`loadUntil ${sha}`); return new Promise<boolean>((r) => { release = r; }); };
+  const jump = sel.revealSha('s40', 'old-tag');
+  sel.selectCommit(commits[2]);
+  release(true);
+  await jump;
+  assert.equal(sel.selectedSha, 's2');
+  assert.ok(!log.includes('scroll s40'), log.join(', '));
+});
+
+test('G-180: a history read that failed is not reported as "Not in this graph"', async () => {
+  const s2 = selection();
+  s2.host.loadUntil = async () => null as unknown as boolean;
+  await s2.sel.revealSha('s49x', 'topic');
+  assert.equal(s2.sel.selectedSha, null);
+  assert.equal(s2.toasts.length, 1);
+  assert.doesNotMatch(s2.toasts[0], /Not in this graph/);
+  assert.equal(s2.sel.revealBusy, '');
+});

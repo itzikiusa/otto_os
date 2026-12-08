@@ -273,15 +273,25 @@ export function createGraphData(h: GraphDataHost) {
     pendingPages = [];
   }
 
+  /** Why the last page added nothing: null = the end of history. */
+  let pageMiss: 'failed' | 'superseded' | null = null;
+
   async function loadPage(until?: string, limit = PAGE): Promise<boolean> {
     const gen = loadGen;
+    const at = skipCursor;
+    pageMiss = null;
     try {
       // Only a sha is a valid target (the daemon 400s anything else).
       const to = until && /^[0-9a-f]{4,64}$/i.test(until) ? `&until=${until}` : '';
       const pre = skipCursor === 0 && !to && limit === FIRST_PAGE ? takeFirstPage(h.repoId) : null;
       const page = await (pre?.page ?? api.get<CommitInfo[]>(`/repos/${h.repoId}/log?all=true&limit=${limit}&skip=${skipCursor}${to}`));
       if (pre?.moved) void sync.resyncRefs().catch(noteBackgroundRead);
-      if (gen !== loadGen) return false; // repo changed under us — drop it
+      // Repo changed, or a reload landed and moved the cursor: drop it (its
+      // offset no longer matches what is held — adding it skipped commits).
+      if (gen !== loadGen || at !== skipCursor) {
+        pageMiss = 'superseded';
+        return false;
+      }
       commitsError = null;
       skipCursor += page.length;
       if (page.length < limit) hasMore = false;
@@ -296,27 +306,35 @@ export function createGraphData(h: GraphDataHost) {
       // Leave `hasMore` alone: a transient failure shouldn't permanently declare
       // the end of history — the next scroll retries.
       if (gen === loadGen && commits.length === 0) commitsError = loadErrorText(e);
+      pageMiss = 'failed';
       return false;
     }
   }
 
   /** Page forward until `sha` is loaded (or history runs out). Used when a ref
-   *  the user clicked points at a commit older than everything loaded so far. */
-  async function loadUntil(sha: string): Promise<boolean> {
+   *  the user clicked points at a commit older than everything loaded so far.
+   *  null: the walk failed or kept being superseded by reloads — nothing is
+   *  known about the commit, so the caller must not call it unreachable. */
+  async function loadUntil(sha: string): Promise<boolean | null> {
     if (seenShas.has(sha)) return true;
     batching++;
+    let retries = 2;
     try {
       // Usually one round trip: the `until` walk ends AT the commit. The
-      // loop only repeats when it joined a scroll page already in flight.
+      // loop only repeats when it joined a scroll page already in flight,
+      // or a reload dropped the page (walk again from the new cursor).
       while (hasMore) {
-        if (!(await loadMore(sha))) break;
+        if (!(await loadMore(sha))) {
+          if (pageMiss === 'superseded' && retries-- > 0) continue;
+          break;
+        }
         if (seenShas.has(sha)) break;
       }
     } finally {
       batching--;
       if (batching === 0) flushPending();
     }
-    return seenShas.has(sha);
+    return seenShas.has(sha) || (pageMiss ? null : false);
   }
 
   /** Settles when the current repo's first load (or cache revalidation) is

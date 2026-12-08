@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { loadSource } from './sourceHarness.ts';
+import { deferred, loadSource } from './sourceHarness.ts';
 
 // architecture-1-09: the refs + history state left GraphView for
 // git/graph/graphData.svelte.ts. The splice-safety rules that
@@ -195,4 +195,78 @@ test('a re-sync that moved only remote refs (a fetch) reads the history alone, n
   // A plain reload (a user action) still reads them.
   await d.reloadGraph();
   assert.equal(sideReads(), 4);
+});
+
+// G-165 / G-180: a page and a reload in flight together.
+function racing() {
+  const calls: { url: string; d: ReturnType<typeof deferred<unknown>> }[] = [];
+  const src = loadSource(git('graph/graphData.svelte.ts'), {
+    svelte: { untrack: (fn: () => unknown) => fn() },
+    '../../../lib/api/client': { api: { get: (url: string) => {
+      if (!url.includes('/log?')) return Promise.resolve([]);
+      const d = deferred<unknown>();
+      calls.push({ url, d });
+      return d.promise;
+    } } },
+    '../../../lib/toast.svelte': { toasts: {} },
+    '../../../lib/toastError': { toastError() {} },
+    '../../../lib/stores/git.svelte': { git: { refsRev: {}, refs: async () => ({ refs: null, error: null }) } },
+    '../../../lib/api/gitOverview': { readOverview: () => Promise.reject(new Error('no overview in this fixture')) },
+    '../../../lib/diff/gitBridge.svelte': { gitBridge: { stashCount: {} } },
+    '../graph-cache': { graphCache: { get: () => null, set() {} } },
+    // The reload's page is δ new commits on top of what is held.
+    '../graph-splice': { spliceHistory: (held: unknown[], page: { sha: string }[]) => [...page.filter((c) => c.sha.startsWith('new')), ...held] },
+    '../ref-menus': loadSource(git('ref-menus.ts'), {}),
+    './graphSync.svelte': { createGraphSync: () => ({ flushPendingRefs() {}, adoptRefsRev() {}, flushResync() {}, pendingRefsFor: () => null }) },
+  });
+  const d = src.createGraphData({ repoId: 'r1', onstatus() {}, graphVisible: () => true });
+  const held = pad(1200, 'c');
+  d.applyGraph({ gen: 0, want: 1200, more: true, commits: list(...held), error: null, stashes: null, worktrees: null });
+  const flush = async () => { for (let i = 0; i < 6; i++) await new Promise<void>((r) => queueMicrotask(r)); };
+  return { d, calls, held, flush };
+}
+
+test('G-165: a page asked for during a reload is dropped, so the cursor stays on what is held', async () => {
+  const { d, calls, held, flush } = racing();
+  const reload = d.refreshAfter();
+  await flush();
+  const page = d.loadMore();
+  await flush();
+  const logs = calls.filter((c) => c.url.includes('/log?'));
+  assert.equal(logs.length, 2, logs.map((c) => c.url).join(' '));
+  // The reload lands first: 3 new commits on top (δ = 3)…
+  logs[0].d.resolve(list('new0', 'new1', 'new2', ...held.slice(0, 197)));
+  await reload;
+  assert.equal(d.commits.length, 1203);
+  // …then the scroll page that was cut at the OLD offset.
+  logs[1].d.resolve(list(...held.slice(1197), ...pad(997, 'old')));
+  assert.equal(await page, false);
+  void d.loadMore();
+  await flush();
+  const next = calls.filter((c) => c.url.includes('/log?'))[2];
+  assert.match(next.url, new RegExp(`skip=${d.commits.length}(&|$)`));
+});
+
+test('G-180: a walk to a commit says "unknown" (null) when the read fails, and retries a superseded page', async () => {
+  const { d, calls, held, flush } = racing();
+  const failed = d.loadUntil('fa12');
+  await flush();
+  calls.at(-1)!.d.reject(new Error('offline'));
+  assert.equal(await failed, null);
+  // A reload lands during the walk: the walk goes again from the new cursor.
+  const walk = d.loadUntil('fa12');
+  await flush();
+  const reload = d.refreshAfter();
+  await flush();
+  const logs = calls.filter((c) => c.url.includes('/log?'));
+  const [walkPage, reloadPage] = logs.slice(-2);
+  reloadPage.d.resolve(list('new0', ...held.slice(0, 199)));
+  await reload;
+  walkPage.d.resolve(list(...pad(10, 'x'), 'fa12'));
+  await flush();
+  const retry = calls.at(-1)!;
+  assert.match(retry.url, /until=fa12/);
+  assert.match(retry.url, /skip=1201/);
+  retry.d.resolve(list(...pad(10, 'x'), 'fa12'));
+  assert.equal(await walk, true);
 });
