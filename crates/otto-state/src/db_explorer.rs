@@ -56,6 +56,9 @@ pub struct HistoryEntry {
 /// change); only the list payload is a preview.
 pub const HISTORY_PREVIEW_CHARS: i64 = 16 * 1024;
 
+/// History rows kept per connection and user; older rows are deleted on insert.
+const HISTORY_KEEP: i64 = if cfg!(test) { 10 } else { 5000 };
+
 /// Credential literals that must not reach history: MySQL `IDENTIFIED [WITH
 /// plugin] BY '…'` and `SET PASSWORD [FOR u] = '…'`, Postgres `PASSWORD '…'`,
 /// Redis `AUTH …` and `CONFIG SET requirepass|masterauth …`. A plain
@@ -326,6 +329,19 @@ impl DbExplorerRepo {
         .execute(&self.pool)
         .await
         .map_err(dberr("add history"))?;
+        // Retention (C-092): keep the newest HISTORY_KEEP rows per connection
+        // and user (the 0154 index serves the scan).
+        sqlx::query(
+            "DELETE FROM db_query_history WHERE id IN (
+                SELECT id FROM db_query_history WHERE connection_id = ? AND user_id = ?
+                ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?)",
+        )
+        .bind(connection_id)
+        .bind(user_id)
+        .bind(HISTORY_KEEP)
+        .execute(&self.pool)
+        .await
+        .map_err(dberr("prune history"))?;
         Ok(())
     }
 
@@ -917,6 +933,33 @@ mod tests {
         ] {
             assert_eq!(redact_credentials(input), want, "{input}");
         }
+    }
+
+    /// C-092: history keeps the newest HISTORY_KEEP rows per connection and user.
+    #[tokio::test]
+    async fn history_keeps_the_newest_rows() {
+        let pool = mem_pool().await;
+        let repo = DbExplorerRepo::new(pool.clone());
+        let user = seed_user(&pool, "alice", false).await;
+        let ws_id = seed_workspace(&pool).await;
+        let conn_id = seed_connection(&pool, &ws_id, &user).await;
+        for i in 0..HISTORY_KEEP + 10 {
+            repo.add_history(
+                &conn_id,
+                &user,
+                &format!("SELECT {i}"),
+                true,
+                1,
+                1,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let all = repo.list_history(&conn_id, 100).await.unwrap();
+        assert_eq!(all.len() as i64, HISTORY_KEEP);
+        assert_eq!(all[0].statement, format!("SELECT {}", HISTORY_KEEP + 9));
     }
 
     /// `user_id` is stored in the row and visible via `list_history`.
