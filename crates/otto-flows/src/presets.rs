@@ -349,6 +349,12 @@ pub(crate) fn validate(config: &FlowPresetConfig) -> Result<()> {
             "review steps require at least one review lens".into(),
         ));
     }
+    if config.checks.len() > 100 {
+        return Err(Error::Invalid("a preset holds at most 100 checks".into()));
+    }
+    for check in &config.checks {
+        crate::service::check_fields(&check.row("", 0, 0), true)?;
+    }
     Ok(())
 }
 

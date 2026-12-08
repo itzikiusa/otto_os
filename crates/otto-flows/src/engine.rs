@@ -55,6 +55,12 @@ pub(crate) struct Report {
     pub(crate) stages: Option<StageChoices>,
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) triage: Vec<TriageDraft>,
+    /// The blueprint's links and relevance for the preset's checks.
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) preset_checks: Vec<PresetLink>,
+    /// The coverage turn: indexes of checks that would pass with the change reverted.
+    #[serde(deserialize_with = "crate::types::lenient_strings")]
+    pub(crate) revert: Vec<String>,
     /// A lens reviewer's 0–10 score of the change and its one-line reason.
     pub(crate) score: Option<Value>,
     #[serde(deserialize_with = "null_as_default")]
@@ -76,6 +82,22 @@ pub(crate) struct PlannedTask {
     pub(crate) checks: Vec<String>,
     /// A Moonshot bet: `{hypothesis, expected, cost, kill_if}`.
     pub(crate) bet: Option<Value>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) group: String,
+}
+
+/// A blueprint's word on one preset check: the tasks it concerns, or why it
+/// is not relevant to this run.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct PresetLink {
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) id: String,
+    #[serde(deserialize_with = "crate::types::lenient_strings")]
+    pub(crate) tasks: Vec<String>,
+    pub(crate) relevant: Option<bool>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) reason: String,
 }
 
 /// A blueprint check; words the engine does not know fall back to defaults.
@@ -97,6 +119,16 @@ pub(crate) struct CheckDraft {
     pub(crate) expect: String,
     pub(crate) skill: Option<String>,
     pub(crate) metric: Option<Value>,
+    /// The verification ladder's rung; defaults from `kind`.
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) method: String,
+    /// Why no tool can decide a `judgment` check.
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) why_judgment: String,
+    /// The coverage turn: 0-based task indexes, and the existing check this one replaces.
+    #[serde(deserialize_with = "crate::types::lenient_strings")]
+    pub(crate) tasks: Vec<String>,
+    pub(crate) replaces: Option<Value>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS thread_flow_checks (
     how TEXT NOT NULL DEFAULT '',
     expect TEXT NOT NULL DEFAULT '',
     metric_json TEXT,
+    method TEXT NOT NULL DEFAULT 'judgment',
     source TEXT NOT NULL DEFAULT 'plan',
     task_ids_json TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL,
@@ -34,3 +35,4 @@ ALTER TABLE thread_flow_runs ADD COLUMN review_scores_json TEXT NOT NULL DEFAULT
 
 ALTER TABLE thread_flow_tasks ADD COLUMN context TEXT NOT NULL DEFAULT '';
 ALTER TABLE thread_flow_tasks ADD COLUMN bet_json TEXT;
+ALTER TABLE thread_flow_tasks ADD COLUMN group_name TEXT NOT NULL DEFAULT '';

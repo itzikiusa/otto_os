@@ -1328,6 +1328,9 @@ async fn a_task_refuses_owned_files_the_caller_changed_after_dispatch() {
         if turn.role == AgentRole::Planner {
             return json!({"checklist":[{"title":"Tests pass"}],"tasks":[{"title":"Update A","owned_files":["a.txt"]}]});
         }
+        if turn.role == AgentRole::PlanReviewer {
+            return json!({"summary":"covered"});
+        }
         std::fs::write(turn.cwd.join("a.txt"), "worker change\n").unwrap();
         // The person edits the same file in their checkout meanwhile.
         let repo = turn.run.cwd.clone();
@@ -1382,6 +1385,7 @@ async fn an_unowned_path_failure_discards_the_skill_repair_receipt() {
             std::fs::write(turn.cwd.join("b.txt"), "outside ownership\n").unwrap();
             json!({"summary":"updated"})
         }
+        AgentRole::PlanReviewer => json!({"summary":"covered"}),
         role => panic!("unexpected role: {role:?}"),
     });
     let (svc, _, fs) = setup(executor.clone()).await;
@@ -1434,6 +1438,7 @@ async fn a_failed_fix_cannot_inherit_passing_skill_evidence_from_an_earlier_atte
         ]}),
         AgentRole::TaskReviewer => json!({"approved":false,"summary":"needs a fix"}),
         AgentRole::Fixer => json!({"summary":"claimed a fix without rerunning checks"}),
+        AgentRole::PlanReviewer => json!({"summary":"covered"}),
         role => panic!("unexpected role: {role:?}"),
     });
     let (svc, _, fs) = setup(executor.clone()).await;
@@ -1455,10 +1460,10 @@ async fn a_failed_fix_cannot_inherit_passing_skill_evidence_from_an_earlier_atte
     assert!(!crate::service::skills_passed(&failed.tasks[0], true));
     // One skill-check repair turn continues the fixer's thread before failing.
     let calls = executor.calls.lock().unwrap();
-    assert_eq!(calls.len(), 5);
-    assert_eq!(calls[4].role, AgentRole::Fixer);
-    assert_eq!(calls[4].thread.as_deref(), Some("worker-4"));
-    assert!(calls[4].prompt.contains("SKILL CHECK CORRECTION"));
+    assert_eq!(calls.len(), 6);
+    assert_eq!(calls[5].role, AgentRole::Fixer);
+    assert_eq!(calls[5].thread.as_deref(), Some("worker-5"));
+    assert!(calls[5].prompt.contains("SKILL CHECK CORRECTION"));
 }
 
 #[tokio::test]
@@ -1477,6 +1482,7 @@ async fn a_skill_check_repair_turn_rescues_a_task_in_the_same_thread() {
             std::fs::write(turn.cwd.join("a.txt"), "worker change\n").unwrap();
             json!({"summary":"implemented without evidence"})
         }
+        AgentRole::PlanReviewer => json!({"summary":"covered"}),
         role => panic!("unexpected role: {role:?}"),
     });
     let (svc, _, fs) = setup(executor.clone()).await;
@@ -1499,8 +1505,8 @@ async fn a_skill_check_repair_turn_rescues_a_task_in_the_same_thread() {
         "worker change\n"
     );
     let calls = executor.calls.lock().unwrap();
-    assert_eq!(calls.len(), 3);
-    assert_eq!(calls[2].thread.as_deref(), Some("worker-2"));
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[3].thread.as_deref(), Some("worker-3"));
 }
 
 #[tokio::test]
@@ -1510,10 +1516,11 @@ async fn interrupted_task_fix_is_retried_before_review() {
             json!({"checklist":[{"title":"Tests pass"}],"tasks":[{"title":"Update A","owned_files":["a.txt"]}]})
         }
         AgentRole::Implementer | AgentRole::Fixer => json!({"summary":"implemented"}),
-        AgentRole::TaskReviewer => json!({"approved": n != 3, "summary":"review"}),
+        AgentRole::TaskReviewer => json!({"approved": n != 4, "summary":"review"}),
+        AgentRole::PlanReviewer => json!({"summary":"covered"}),
         role => panic!("unexpected role: {role:?}"),
     });
-    Arc::get_mut(&mut executor).unwrap().hold_call = Some(4);
+    Arc::get_mut(&mut executor).unwrap().hold_call = Some(5);
     let (svc, mut events, fs) = setup(executor.clone()).await;
     let run = svc
         .start(
@@ -1536,7 +1543,7 @@ async fn interrupted_task_fix_is_retried_before_review() {
             if matches!(
                 events.recv().await.unwrap(),
                 Event::ThreadFlowUpdated { kind, payload, .. }
-                    if kind == "agent" && payload["session_id"] == "worker-4"
+                    if kind == "agent" && payload["session_id"] == "worker-5"
             ) {
                 break;
             }
@@ -1569,6 +1576,7 @@ async fn interrupted_task_fix_is_retried_before_review() {
             .collect::<Vec<_>>(),
         [
             AgentRole::Planner,
+            AgentRole::PlanReviewer,
             AgentRole::Implementer,
             AgentRole::TaskReviewer,
             AgentRole::Fixer,
@@ -1587,7 +1595,7 @@ async fn a_task_patch_cannot_enqueue_review_for_unintegrated_work() {
         ]}),
         _ => json!({"summary":"implemented"}),
     });
-    Arc::get_mut(&mut executor).unwrap().hold_call = Some(2);
+    Arc::get_mut(&mut executor).unwrap().hold_call = Some(3);
     let (svc, mut events, fs) = setup(executor).await;
     let mut task = None;
     let run = svc
@@ -1612,7 +1620,7 @@ async fn a_task_patch_cannot_enqueue_review_for_unintegrated_work() {
                 if kind == "task" && payload["seq"] == 2 {
                     task = payload["id"].as_str().map(str::to_string);
                 }
-                if kind == "agent" && payload["session_id"] == "worker-2" {
+                if kind == "agent" && payload["session_id"] == "worker-3" {
                     break;
                 }
             }
@@ -1960,7 +1968,9 @@ async fn integration_rejects_a_branch_switch_even_with_identical_source() {
             if turn.role == AgentRole::Planner {
                 return json!({"checklist":[{"title":"Tests pass"}],"tasks":[{"title":"Update A","owned_files":["a.txt"]}]});
             }
-            std::fs::write(turn.cwd.join("a.txt"), "worker change\n").unwrap();
+            if turn.role == AgentRole::Implementer {
+                std::fs::write(turn.cwd.join("a.txt"), "worker change\n").unwrap();
+            }
             json!({"summary":"updated"})
         }),
         hold_call: Some(1),
@@ -3022,6 +3032,8 @@ async fn self_healing_repairs_prose_overlaps_missing_approved_and_skeptic_omissi
                     assert!(turn.prompt.contains("FORMAT CORRECTION"));
                     json!({"summary": "Recovered JSON plan"}).to_string()
                 }
+            } else if turn.prompt.contains(IS_COVERAGE) {
+                json!({"summary": "covered"}).to_string()
             } else if turn.label.starts_with("tasks") {
                 let attempt = self.tl.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if attempt == 0 {
@@ -4593,6 +4605,7 @@ fn check_row(run_id: &str, seq: usize, kind: CheckKind) -> ThreadFlowCheck {
         how: "run it".into(),
         expect: "exit 0".into(),
         metric: None,
+        method: CheckMethod::Test,
         source: "plan".into(),
         task_ids: Vec::new(),
         status: CheckStatus::Pending,
@@ -4617,6 +4630,7 @@ fn add_req(title: &str, kind: CheckKind) -> AddFlowCheckReq {
         how: String::new(),
         expect: String::new(),
         metric: None,
+        method: None,
         task_ids: Vec::new(),
     }
 }
@@ -4649,6 +4663,7 @@ async fn checks_and_new_run_and_task_fields_round_trip_through_the_store() {
         best: Some(52.5),
     });
     check.task_ids = vec!["task-1".into()];
+    check.method = CheckMethod::Static;
     check.status = CheckStatus::NeedsDecision;
     check.attempts = 3;
     check.preexisting = true;
@@ -4719,6 +4734,7 @@ async fn checks_and_new_run_and_task_fields_round_trip_through_the_store() {
                     kept: Some(false),
                     note: "discarded".into(),
                 }),
+                group: "ledger".into(),
             };
             snap.tasks = vec![task.clone()];
             snap.checks.push(check);
@@ -4733,6 +4749,7 @@ async fn checks_and_new_run_and_task_fields_round_trip_through_the_store() {
     let task = snap.tasks.iter().find(|t| t.id == task_id).unwrap();
     assert_eq!(task.context, "read src/ledger.rs first");
     assert_eq!(task.bet.as_ref().unwrap().measured, Some(1.4));
+    assert_eq!(task.group, "ledger");
 }
 
 #[tokio::test]
@@ -5381,7 +5398,8 @@ async fn pause_after_planning_waits_for_the_person_then_resumes() {
     let question = &waiting.questions[0];
     assert_eq!(question.question, "Review the checklist, then continue");
     assert!(question.blocking);
-    assert_eq!(executor.calls.lock().unwrap().len(), 1);
+    // The blueprint and its coverage turn.
+    assert_eq!(executor.calls.lock().unwrap().len(), 2);
     svc.answer(
         id,
         &question.id,
@@ -5396,8 +5414,255 @@ async fn pause_after_planning_waits_for_the_person_then_resumes() {
     let done = until(&svc, id, RunStatus::Completed).await;
     assert_eq!(done.steps[0].status, StepStatus::Completed);
     assert_eq!(done.questions.len(), 1);
-    // The blueprint, then the check's verification before Summary.
-    assert_eq!(executor.calls.lock().unwrap().len(), 3);
+    // The blueprint and coverage, then the check's verification before Summary.
+    assert_eq!(executor.calls.lock().unwrap().len(), 4);
+}
+
+const IS_COVERAGE: &str = "CHECKLIST COVERAGE REVIEW";
+
+/// A blueprint of three checks, and a coverage turn that adds one, replaces
+/// the unfalsifiable one, flags one for a revert and offers one without its command.
+fn coverage_script(turn: &FlowTurn, _: usize) -> Value {
+    if turn.prompt.contains(IS_COVERAGE) {
+        json!({"summary":"two gaps","revert":["0"],"checklist":[
+            {"title":"Empty input is refused","kind":"command","command":"check","tasks":[0]},
+            {"title":"Lint passes","kind":"command","command":"check","method":"static","replaces":1},
+            {"title":"Has no command","kind":"command"},
+        ]})
+    } else if turn.role == AgentRole::Planner {
+        json!({"summary":"blueprint","checklist":[
+            {"title":"Tests pass","kind":"command","command":"check"},
+            {"title":"The code reads well","kind":"inspect"},
+            {"title":"Names are clear","kind":"inspect","detail":"Read the new names"},
+        ],"tasks":[{"title":"A","owned_files":["a.txt"],"group":"ledger","checks":[0]}]})
+    } else {
+        json!({"summary":"done"})
+    }
+}
+
+#[tokio::test]
+async fn the_coverage_turn_adds_replaces_and_flags_checks_once_across_a_restart() {
+    let before = Arc::new(MockFlowExecutor {
+        calls: Mutex::new(Vec::new()),
+        script: Box::new(coverage_script),
+        // The coverage turn never returns before the restart.
+        hold_call: Some(2),
+        auto_verify: true,
+    });
+    let (svc, _, fs) = setup(before.clone()).await;
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let req = request(
+        &repo,
+        vec![
+            step("tasks", StepKind::TaskList),
+            step("summary", StepKind::FinalSummary),
+        ],
+        json!({}),
+    );
+    let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while before.calls.lock().unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    {
+        let calls = before.calls.lock().unwrap();
+        assert!(
+            calls[0]
+                .prompt
+                .contains("quoting the requirement in the check's detail")
+        );
+        assert!(
+            calls[0]
+                .prompt
+                .contains("checks that share a command name the same command verbatim")
+        );
+        assert!(calls[0].prompt.contains("Walk the verification ladder"));
+        assert_eq!(calls[1].role, AgentRole::PlanReviewer);
+        assert!(
+            calls[1].prompt.contains(IS_COVERAGE)
+                && calls[1].prompt.contains("The code reads well")
+        );
+    }
+    let after = MockFlowExecutor::new(coverage_script);
+    let (events, _) = broadcast::channel(512);
+    let restarted = FlowsService::with_executor(
+        svc.store.pool.clone(),
+        events,
+        after.clone(),
+        fs.path().join("worktrees"),
+    );
+    restarted.initialize().await.unwrap();
+    let resume = ControlFlowReq {
+        action: ControlAction::Resume,
+        step_key: None,
+        reason: None,
+        adopt_reply: false,
+    };
+    restarted.control(&id, resume).await.unwrap();
+    let done = until(&restarted, &id, RunStatus::Completed).await;
+    {
+        // The blueprint was not asked again; the interrupted coverage turn ran once.
+        let calls = after.calls.lock().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|t| t.role == AgentRole::Planner)
+                .count(),
+            0
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|t| t.prompt.contains(IS_COVERAGE))
+                .count(),
+            1
+        );
+    }
+    let task = &done.tasks[0];
+    assert_eq!(task.group, "ledger");
+    let titles: Vec<_> = done.checks.iter().map(|c| c.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        [
+            "Tests pass",
+            "Lint passes",
+            "Names are clear",
+            "Empty input is refused"
+        ]
+    );
+    let (tests, lint, names, empty) = (
+        &done.checks[0],
+        &done.checks[1],
+        &done.checks[2],
+        &done.checks[3],
+    );
+    assert!(tests.how.contains("Revert check"), "{}", tests.how);
+    assert_eq!(tests.method, CheckMethod::Test);
+    assert_eq!(tests.task_ids, vec![task.id.clone()]);
+    assert_eq!(lint.method, CheckMethod::Static);
+    // A judgment check without its reason is kept, with a note.
+    assert_eq!(names.method, CheckMethod::Judgment);
+    assert_eq!(
+        names.detail,
+        "Read the new names\nWhy judgment: not stated by the plan"
+    );
+    assert_eq!(empty.task_ids, vec![task.id.clone()]);
+    // A second run of the same step replays the board, not the turns.
+    let board = done.steps[0].output_summary.as_deref().unwrap();
+    assert!(
+        board.starts_with("1 tasks and 4 checks recorded."),
+        "{board}"
+    );
+}
+
+/// The preset check ids a blueprint prompt lists.
+fn preset_ids(prompt: &str) -> Vec<String> {
+    let at = prompt.find("does not apply to this change: ").unwrap() + 31;
+    let rows: Vec<Value> = serde_json::Deserializer::from_str(&prompt[at..])
+        .into_iter()
+        .next()
+        .unwrap()
+        .unwrap();
+    rows.iter()
+        .map(|r| r["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn preset_checks_join_the_run_and_the_plan_links_or_sets_them_aside() {
+    let executor = MockFlowExecutor::new(|turn, _| match turn.role {
+        AgentRole::Planner => {
+            let ids = preset_ids(&turn.prompt);
+            json!({"summary":"blueprint","checklist":[{"title":"Tests pass","kind":"command","command":"check"}],
+            "tasks":[{"title":"A","owned_files":["a.txt"],"checks":[0]}],
+            "preset_checks":[
+                {"id":ids[0],"tasks":[0, 7],"relevant":true,"title":"Rewritten by the plan","command":"true"},
+                {"id":ids[1],"relevant":false,"reason":"The repository has no docs"},
+                {"id":"not-a-check","relevant":false},
+            ]})
+        }
+        _ => json!({"summary":"done"}),
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let req = request(
+        fs.path(),
+        vec![
+            step("tasks", StepKind::TaskList),
+            step("summary", StepKind::FinalSummary),
+        ],
+        json!({"pause_after_planning":true,"checks":[
+            {"title":"Lint passes","kind":"command","priority":"high","command":"check"},
+            {"title":"Docs mention it","kind":"inspect","priority":"low"},
+        ]}),
+    );
+    let started = svc.start("w".into(), "u".into(), req).await.unwrap();
+    // On the run from its start, whatever its steps.
+    assert_eq!(started.checks.len(), 2);
+    let id = &started.run.id;
+    let waiting = until(&svc, id, RunStatus::WaitingInput).await;
+    assert_eq!(waiting.checks.len(), 3);
+    let (lint, docs) = (&waiting.checks[0], &waiting.checks[1]);
+    assert_eq!(
+        (lint.source.as_str(), docs.source.as_str()),
+        ("preset", "preset")
+    );
+    assert_eq!(
+        (lint.method, docs.method),
+        (CheckMethod::Test, CheckMethod::Judgment)
+    );
+    // Linked, but not edited.
+    assert_eq!(lint.task_ids, vec![waiting.tasks[0].id.clone()]);
+    assert_eq!(
+        (lint.title.as_str(), lint.command.as_deref()),
+        ("Lint passes", Some("check"))
+    );
+    assert_eq!(lint.status, CheckStatus::Pending);
+    assert_eq!(docs.status, CheckStatus::NotRelevant);
+    let decision = docs.decision.as_ref().unwrap();
+    assert_eq!(decision.decision, CheckDecisionKind::NotRelevant);
+    assert_eq!(
+        (decision.note.as_str(), decision.by.as_str()),
+        ("The repository has no docs", "plan")
+    );
+    let reopen = UpdateFlowCheckReq {
+        status: Some(CheckStatus::Pending),
+        ..UpdateFlowCheckReq::default()
+    };
+    let reopened = svc.update_check(id, &docs.id, "u", reopen).await.unwrap();
+    assert_eq!(
+        (reopened.status, reopened.decision),
+        (CheckStatus::Pending, None)
+    );
+}
+
+#[test]
+fn preset_checks_are_validated_like_a_persons_check() {
+    let mut config = crate::presets::builtins()[0].config.clone();
+    let check = |kind: &str, command: Option<&str>| -> PresetCheck {
+        serde_json::from_value(
+            json!({"title":"Lint passes","kind":kind,"priority":"high","command":command}),
+        )
+        .unwrap()
+    };
+    config.checks = vec![
+        check("command", Some("cargo clippy")),
+        check("inspect", None),
+    ];
+    crate::presets::validate(&config).unwrap();
+    config.checks = vec![check("command", None)];
+    assert!(crate::presets::validate(&config).is_err());
+    config.checks = vec![check("api", Some("  "))];
+    assert!(crate::presets::validate(&config).is_err());
+    config.checks = vec![check("inspect", None); 101];
+    assert!(crate::presets::validate(&config).is_err());
+    let mut untitled = check("inspect", None);
+    untitled.title = " ".into();
+    config.checks = vec![untitled];
+    assert!(crate::presets::validate(&config).is_err());
 }
 
 // ---- Verify loop -------------------------------------------------------
@@ -6165,8 +6430,8 @@ async fn an_inspect_pass_needs_a_citation_from_a_thread_that_did_not_build() {
                     vec![json!({"id":ids[0],"passed":true,"evidence":"See a.txt:1 for the guard"})];
                 let mut out = verifier_output(turn, n, rows, Vec::new());
                 if builder_thread {
-                    // The thread that built task 1 (the second call).
-                    out.session_id = Some("worker-2".into());
+                    // The thread that built task 1 (the third call, after the coverage turn).
+                    out.session_id = Some("worker-3".into());
                 }
                 out
             }),
@@ -6310,11 +6575,11 @@ async fn a_result_for_a_check_edited_during_its_turn_is_dropped() {
             )
         }),
     );
-    // Blueprint, Build, then the first verifier turn is held.
-    *executor.hold.lock().unwrap() = Some(3);
+    // Blueprint, coverage, Build, then the first verifier turn is held.
+    *executor.hold.lock().unwrap() = Some(4);
     let (svc, id, _fs) = start_checklist_run(executor.clone(), json!({})).await;
     tokio::time::timeout(Duration::from_secs(10), async {
-        while executor.calls.lock().unwrap().len() < 3 {
+        while executor.calls.lock().unwrap().len() < 4 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -6363,17 +6628,17 @@ async fn a_restart_mid_round_keeps_evidence_and_counts_the_round_once() {
     });
     let blueprint = plan(checklist, true, json!({}));
     let before = checklist_executor(blueprint.clone(), script.clone());
-    // Blueprint, Build, round 1 (fails), the fix, then round 2 never returns.
-    *before.hold.lock().unwrap() = Some(5);
+    // Blueprint, coverage, Build, round 1 (fails), the fix, then round 2 never returns.
+    *before.hold.lock().unwrap() = Some(6);
     let (svc, id, fs) = start_checklist_run(before.clone(), json!({})).await;
     tokio::time::timeout(Duration::from_secs(10), async {
-        while before.calls.lock().unwrap().len() < 5 {
+        while before.calls.lock().unwrap().len() < 6 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
-    assert!(before.calls.lock().unwrap()[4].prompt.contains(IS_VERIFY));
+    assert!(before.calls.lock().unwrap()[5].prompt.contains(IS_VERIFY));
     // A new daemon on the same database and folders.
     let (events, _) = broadcast::channel(512);
     let after = checklist_executor(

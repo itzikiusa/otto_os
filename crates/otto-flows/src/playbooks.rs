@@ -3,6 +3,9 @@
 
 use crate::types::{PresetCategory, StepKind};
 
+/// What a Plan or Scan phase adds to its summary for the blueprint.
+pub(crate) const INVENTORY: &str = " In your summary, under the heading \"Verification inventory\", list which rungs of verification the repository already has and the exact command that runs each: type checker, linters and their custom rules, formatters, architecture or import-boundary checks, test kinds (unit, integration, end-to-end, snapshot, property, fuzz, contract, mutation), formal tools, runtime assertions, CI gates.";
+
 /// The method for one stage of a flow of `category`.
 pub(crate) fn playbook(category: PresetCategory, kind: StepKind) -> &'static str {
     use PresetCategory::*;
@@ -57,7 +60,7 @@ pub(crate) fn playbook(category: PresetCategory, kind: StepKind) -> &'static str
         }
         (TaskList, _) => {
             "Write tasks a worker can finish without guessing: each names the files it owns, the files to read first, and the part of the plan it implements. \
-             Write checks that prove the goal, each falsifiable and verified by evidence the daemon can observe. \
+             Write checks that prove the goal, each falsifiable and verified by evidence the daemon can observe, on the highest rung of the verification ladder the repository supports; agent judgment only for what no tool can decide. \
              Not acceptable: checks that would still pass if the work were broken, or commands the repository does not have."
         }
         (Implement, Performance) => {

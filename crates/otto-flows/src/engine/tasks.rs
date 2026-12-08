@@ -20,6 +20,27 @@ const MAX_TASK_FIXES: u32 = 2;
 /// The most checks a run holds (the store refuses more).
 const MAX_CHECKS: usize = 200;
 const PAUSE_QUESTION: &str = "Review the checklist, then continue";
+/// How the blueprint covers the change with checks.
+const COVERAGE: &str = "Derive the checks; do not pick a few. There is no target number: a small change has few checks and a twenty-task change has dozens. Write: \
+     at least one check for every requirement and constraint stated in the request, quoting the requirement in the check's detail; \
+     for every task, the behaviour it adds or changes in the normal case, each error path, and the edge cases of its inputs (empty, large, duplicate, concurrent, unauthorised, malformed, where they apply); \
+     regressions: the existing behaviour around every file the tasks touch that must not change, tied to the existing tests when they cover it and to a new command when they do not; \
+     the general set found in the repository: build, the test suites, lint, types, formatting, each as its own check; \
+     one check per rule of every selected skill that applies to the change; \
+     for a user-facing change, each state of the surface (loading, empty, failure, loaded), narrow width, and the visible check; \
+     for an API change, each response field and status, compatibility with existing clients, and the request-based check; \
+     for performance work, the metric, and guardrails for correctness and for the other paths that share the changed code. \
+     Keep each check one statement and cheap to run: many checks may share one command (a test suite run once verifies every check that names it), and checks that share a command name the same command verbatim.";
+/// The owner's verification ladder, strongest rung first.
+const LADDER: &str = "Walk the verification ladder from the top: for everything that must hold, write the check on the highest rung the repository supports or can cheaply gain in this change, and set method to that rung. \
+     shape: types that make illegal states unrepresentable, deep modules and clear boundaries, codemods that edit the syntax tree, deleting dead code and legacy APIs (usually tasks, not checks). \
+     static: type checking, custom lint rules, formatters, architecture, import-boundary and dependency rules, dead-code and unused-export detection. \
+     test: integration and end-to-end tests over unit tests, snapshot and golden tests, property-based tests and fuzzing, model-based, differential and contract tests, mutation testing. \
+     formal: model checking, proof assistants, SMT solvers, design by contract; only where the repository already uses them or the problem is a protocol or invariant examples cannot cover. \
+     runtime: assertions and invariants, deterministic simulation, record and replay, tracing. \
+     loop: CI gates, hermetic builds, fast test loops, evals. \
+     judgment: rules, skills, prompts and code review, only for what no tool above can decide; say why in why_judgment. \
+     A task may add the means of verification (a property test, a lint rule, a contract test) when the change warrants it. Use the verification inventory from the prior phases.";
 
 impl Stage<'_> {
     pub(super) async fn make_tasks(&self) -> Result<Option<String>> {
@@ -59,11 +80,24 @@ impl Stage<'_> {
         } else {
             ""
         };
+        let presets: Vec<_> = (snap.checks.iter())
+            .filter(|c| c.source == "preset")
+            .map(|c| json!({"id": c.id, "title": c.title, "kind": c.kind, "command": c.command}))
+            .collect();
+        let preset_rule = if presets.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "Preset checks: the run already has these standing checks; do not repeat them in checklist, and you cannot change or drop them. In preset_checks, link each to the tasks it concerns, or set relevant to false with the reason when it does not apply to this change: {}\n",
+                clip(&json!(presets).to_string(), 20_000)
+            )
+        };
         let base_prompt = format!(
             "PLANNING ONLY — DO NOT edit, create, or delete any files. Write the blueprint for this run: its goal, the tasks for downstream implementer agents, the verification checklist, and the stages the run needs. Return one JSON object: \
              {{summary, goal: one sentence stating the outcome, \
-             tasks: [{{title, description (what to do and how to test it), owned_files: [string], read_first: [files to read before editing], notes: the part of the plan this task implements (decisions, interfaces, pitfalls), checks: [0-based indexes into checklist that this task must make pass]}}], \
-             checklist: [{{title: what must be true, detail: how to judge it, kind: command|api|ui|metric|inspect|human, priority: high|medium|low, command: one command whose exit code is the verdict (no pipes or chaining), how: the procedure, expect: the expected fields or look, skill: the skill it comes from, metric: {{name, baseline, target, unit, direction: lower|higher}}}}], \
+             tasks: [{{title, description (what to do and how to test it), owned_files: [string], read_first: [files to read before editing], notes: the part of the plan this task implements (decisions, interfaces, pitfalls), checks: [0-based indexes into checklist that this task must make pass], group: the service the task belongs to, or its feature slice when the work is in one service}}], \
+             checklist: [{{title: what must be true, detail: how to judge it, kind: command|api|ui|metric|inspect|human, priority: high|medium|low, command: one command whose exit code is the verdict (no pipes or chaining), how: the procedure, expect: the expected fields or look, skill: the skill it comes from, metric: {{name, baseline, target, unit, direction: lower|higher}}, method: shape|static|test|formal|runtime|loop|judgment, why_judgment: for a judgment check, why no tool can decide it}}], \
+             preset_checks: [{{id, tasks: [0-based task indexes], relevant: bool, reason}}], \
              stages: {{build: {{run: bool, reason}}, task_review: {{run: bool, reason}}, review: {{run: bool, reason}}, lenses: [string]}}}}.\n\
              {path_rule} A file or subtree can be assigned to only one task. Scope prerequisite and shared work to the same owner. Only set tasks to [] if there is genuinely no work to implement.\n\
              Write the checklist (at most 200 checks) from these sources:\n\
@@ -74,7 +108,8 @@ impl Stage<'_> {
              5. For performance work, metric checks with the measured baseline, the target and the command that measures them; that command prints a final line OTTO_METRIC <name>=<number>.\n\
              Kinds: command (a command exits 0), api (a request returns the stated fields), ui (a behaviour shown by captured images or an HTML snapshot), metric (a measured number meets a target), inspect (an independent agent confirms it by reading the code and cites file and line), human (only the person can judge). Priority says how much a failing check is worth fixing; every check is still verified.\n\
              Apply one test to every check: would this check fail if the work were broken? Rewrite or drop any check that would not.\n\
-             {moonshot}Stages: build is false when nothing needs changing; task_review is true when the tasks are risky enough to deserve a review each; review is false only for trivial changes. Give a one-line reason for each stage you drop. lenses lists the review lenses that apply to this change, chosen from: {}.\n{previous}\nVerified findings: {}",
+             {COVERAGE}\n{LADDER}\n\
+             {preset_rule}{moonshot}Stages: build is false when nothing needs changing; task_review is true when the tasks are risky enough to deserve a review each; review is false only for trivial changes. Give a one-line reason for each stage you drop. lenses lists the review lenses that apply to this change, chosen from: {}.\n{previous}\nVerified findings: {}",
             self.run.config.review_lenses.join(", "),
             clip(&json!(findings).to_string(), 10000),
         );
@@ -112,12 +147,19 @@ impl Stage<'_> {
                 checklist,
                 goal,
                 stages,
+                preset_checks,
                 ..
             } = receipt.report;
             let problem = self.checklist_problem(&checklist);
             match valid_drafts(tasks, allow_empty_paths, allow_external_paths) {
                 Ok(tasks) if problem.is_none() || attempt == 1 => {
-                    blueprint = Some((tasks, checklist, goal, stages.unwrap_or_default()));
+                    blueprint = Some((
+                        tasks,
+                        checklist,
+                        goal,
+                        stages.unwrap_or_default(),
+                        preset_checks,
+                    ));
                     break;
                 }
                 outcome => {
@@ -132,13 +174,19 @@ impl Stage<'_> {
                         Err(err) => repair_error = Some(err.public_message()),
                         Ok(tasks) => {
                             repair_error = problem;
-                            first = Some((tasks, checklist, goal, stages.unwrap_or_default()));
+                            first = Some((
+                                tasks,
+                                checklist,
+                                goal,
+                                stages.unwrap_or_default(),
+                                preset_checks,
+                            ));
                         }
                     }
                 }
             }
         }
-        let (tasks, checklist, goal, stages) = blueprint.unwrap_or_default();
+        let (tasks, checklist, goal, stages, preset_links) = blueprint.unwrap_or_default();
         if self.run.config.explore_on_miss
             && !checklist.iter().any(|c| {
                 self.check(c.clone(), Vec::new(), 0)
@@ -153,6 +201,10 @@ impl Stage<'_> {
                 "the plan has no metric check with a measuring command and a numeric target, so there is nothing to explore toward".into(),
             ));
         }
+        let Some((checklist, extra_links)) = self.coverage(&tasks, checklist, &preset_rule).await?
+        else {
+            return Ok(None);
+        };
         let summary = self
             .service
             .store
@@ -163,10 +215,13 @@ impl Stage<'_> {
                 let now = Utc::now();
                 let task_count = tasks.len();
                 let mut links = vec![Vec::new(); checklist.len()];
+                let mut ids = Vec::new();
                 for planned in tasks {
                     let mut task = self.task(s.tasks.len() + 1, planned.task);
                     task.context = task_context(&planned.read_first, &planned.notes);
                     task.bet = planned.bet.as_ref().map(super::moonshot::bet_draft);
+                    task.group = planned.group.trim().to_string();
+                    ids.push(task.id.clone());
                     for index in planned.checks.iter().filter_map(|i| i.trim().parse::<usize>().ok()) {
                         // A link to a check that does not exist is dropped.
                         if let Some(link) = links.get_mut(index) {
@@ -174,6 +229,40 @@ impl Stage<'_> {
                         }
                     }
                     s.tasks.push(task);
+                }
+                // The coverage turn's links, by task index.
+                for (link, extra) in links.iter_mut().zip(extra_links) {
+                    for id in extra.iter().filter_map(|t| ids.get(*t)) {
+                        if !link.contains(id) {
+                            link.push(id.clone());
+                        }
+                    }
+                }
+                // The plan links a preset check and may find it not relevant;
+                // nothing else about it changes.
+                let mut not_relevant = 0;
+                for word in &preset_links {
+                    let Some(check) = (s.checks.iter_mut())
+                        .find(|c| c.id == word.id.trim() && c.source == "preset")
+                    else {
+                        continue;
+                    };
+                    check.task_ids = (word.tasks.iter())
+                        .filter_map(|t| ids.get(t.trim().parse::<usize>().ok()?).cloned())
+                        .collect();
+                    check.task_ids.dedup();
+                    if word.relevant == Some(false) && check.status == CheckStatus::Pending {
+                        let reason = word.reason.trim();
+                        check.status = CheckStatus::NotRelevant;
+                        check.decision = Some(CheckDecision {
+                            decision: CheckDecisionKind::NotRelevant,
+                            note: if reason.is_empty() { "The plan found it does not apply to this change." } else { reason }.into(),
+                            by: "plan".into(),
+                            at: now,
+                        });
+                        not_relevant += 1;
+                    }
+                    check.updated_at = now;
                 }
                 let (mut added, mut refused, mut dropped) = (0, 0, 0);
                 for (draft, task_ids) in checklist.into_iter().zip(links) {
@@ -208,7 +297,10 @@ impl Stage<'_> {
                         "\n{dropped} metric checks without a measuring command or a numeric target were dropped."
                     ));
                 }
-                if added == 0 {
+                if not_relevant > 0 {
+                    summary.push_str(&format!("\n{not_relevant} preset checks are not relevant to this change."));
+                }
+                if added == 0 && s.checks.is_empty() {
                     summary.push_str("\nThe plan returned no checks, so Verify runs the build gate.");
                 }
                 let dropped = self.choose_stages(s, &stages, now);
@@ -335,6 +427,21 @@ impl Stage<'_> {
             CheckKind::Command | CheckKind::Api if command.is_none() => CheckKind::Inspect,
             kind => kind,
         };
+        let method = serde_json::from_value(word(&draft.method))
+            .unwrap_or_else(|_| CheckMethod::for_kind(kind));
+        let mut detail = draft.detail;
+        if method == CheckMethod::Judgment {
+            // Kept with a note when the plan did not say why no tool decides it.
+            let why = draft.why_judgment.trim();
+            let why = if why.is_empty() {
+                "not stated by the plan"
+            } else {
+                why
+            };
+            detail = format!("{}\nWhy judgment: {why}", detail.trim())
+                .trim()
+                .to_string();
+        }
         let source = draft
             .skill
             .filter(|skill| self.run.skills.contains(skill))
@@ -345,8 +452,9 @@ impl Stage<'_> {
             run_id: self.run.id.clone(),
             seq,
             title: draft.title.trim().to_string(),
-            detail: draft.detail,
+            detail,
             kind,
+            method,
             priority,
             command,
             how: draft.how,
@@ -369,6 +477,87 @@ impl Stage<'_> {
             created_at: now,
             updated_at: now,
         })
+    }
+
+    /// One coverage turn on the accepted blueprint, by the plan reviewer's
+    /// assignment (else the planner's): missing checks are added, unfalsifiable
+    /// ones replaced, and checks a revert would not fail are flagged in `how`.
+    /// Returns the checklist and, per check, the task indexes the turn linked.
+    async fn coverage(
+        &self,
+        tasks: &[PlannedTask],
+        mut checklist: Vec<CheckDraft>,
+        presets: &str,
+    ) -> Result<Option<(Vec<CheckDraft>, Vec<Vec<usize>>)>> {
+        let roles = &self.run.config.roles;
+        let assignment = if roles.plan_reviewer == FlowRoleAssignment::default() {
+            roles.planner.clone()
+        } else {
+            roles.plan_reviewer.clone()
+        };
+        let rows: Vec<_> = (tasks.iter().enumerate())
+            .map(|(i, t)| json!({"index": i, "title": t.task.title, "description": t.task.description, "owned_files": t.task.owned_files, "checks": t.checks}))
+            .collect();
+        let checks: Vec<_> = (checklist.iter().enumerate())
+            .map(|(i, c)| json!({"index": i, "title": c.title, "detail": c.detail, "kind": c.kind, "priority": c.priority, "method": c.method, "command": c.command, "how": c.how}))
+            .collect();
+        let prompt = format!(
+            "PLANNING ONLY — DO NOT edit, create, or delete any files. CHECKLIST COVERAGE REVIEW: read the request, the blueprint's tasks and its checklist below, and return ONLY what is missing or unfalsifiable as one JSON object: \
+             {{summary, checklist: [{{title, detail, kind, priority, command, how, expect, skill, metric, method, why_judgment, tasks: [0-based task indexes it concerns], replaces: the index of the existing check it replaces}}], revert: [indexes of high-priority test checks whose test would still pass with the change reverted]}}.\n\
+             Add a check for each case the rules below call for that the checklist misses. Replace a check that would still pass if the work were broken, and a judgment check a tool could decide, with one that fails. Return an empty checklist when nothing is missing; never repeat a check that is there.\n\
+             {COVERAGE}\n{LADDER}\n{presets}Tasks: {}\nChecklist: {}",
+            clip(&json!(rows).to_string(), 20_000),
+            clip(&json!(checks).to_string(), 40_000),
+        );
+        let call = Call::new(AgentRole::PlanReviewer, "task-list-coverage", &prompt)
+            .assignment(assignment);
+        let Some(receipt) = self.call(call).await? else {
+            return Ok(None);
+        };
+        let index = |v: &str| v.trim().parse::<usize>().ok();
+        for i in receipt.report.revert.iter().filter_map(|v| index(v)) {
+            if let Some(c) = checklist.get_mut(i) {
+                c.how = format!(
+                    "{} Revert check: confirm it fails with the change reverted.",
+                    c.how.trim()
+                )
+                .trim()
+                .to_string();
+            }
+        }
+        let mut links = vec![Vec::new(); checklist.len()];
+        let mut replaced = std::collections::HashSet::new();
+        for mut draft in receipt.report.checklist {
+            // The command rule: no metric without its measure, no command check without its command.
+            let declared = draft.kind.trim().to_ascii_lowercase();
+            if !self.check(draft.clone(), Vec::new(), 0).is_some_and(|b| {
+                b.kind != CheckKind::Inspect || !matches!(declared.as_str(), "command" | "api")
+            }) {
+                continue;
+            }
+            let linked: Vec<usize> = (draft.tasks.iter())
+                .filter_map(|t| index(t))
+                .filter(|t| *t < tasks.len())
+                .collect();
+            let slot = (draft.replaces.take())
+                .and_then(|v| {
+                    v.as_u64()
+                        .map(|n| n as usize)
+                        .or_else(|| v.as_str().and_then(index))
+                })
+                .filter(|i| *i < links.len() && replaced.insert(*i));
+            match slot {
+                Some(i) => {
+                    checklist[i] = draft;
+                    links[i].extend(linked);
+                }
+                None => {
+                    checklist.push(draft);
+                    links.push(linked);
+                }
+            }
+        }
+        Ok(Some((checklist, links)))
     }
 
     /// Why the blueprint's checklist needs a repair turn, if it does.
@@ -455,6 +644,7 @@ impl Stage<'_> {
             updated_at: now,
             context: String::new(),
             bet: None,
+            group: String::new(),
         }
     }
 

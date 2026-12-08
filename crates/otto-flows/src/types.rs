@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use otto_core::Id;
+use otto_core::{Id, new_id};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -174,6 +174,30 @@ words!(CheckKind {
     Human
 });
 words!(CheckPriority { High, Medium, Low });
+// The verification ladder's rung a check stands on, strongest first.
+words!(CheckMethod {
+    Shape,
+    Static,
+    Test,
+    Formal,
+    Runtime,
+    Loop,
+    Judgment
+});
+
+fn judgment() -> CheckMethod {
+    CheckMethod::Judgment
+}
+
+impl CheckMethod {
+    /// The rung a check of `kind` stands on when none was given.
+    pub fn for_kind(kind: CheckKind) -> Self {
+        match kind {
+            CheckKind::Inspect | CheckKind::Human => Self::Judgment,
+            _ => Self::Test,
+        }
+    }
+}
 words!(CheckStatus {
     Pending,
     Passed,
@@ -296,6 +320,61 @@ pub struct FlowPresetConfig {
     pub keep_only_measured_wins: bool,
     pub min_gain_pct: f64,
     pub explore_rounds: u32,
+    /// Standing checks every run of the preset starts with (source `preset`).
+    pub checks: Vec<PresetCheck>,
+}
+
+/// A preset's standing check: the fields a person adds to a run by hand.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PresetCheck {
+    pub title: String,
+    #[serde(default)]
+    pub detail: String,
+    pub kind: CheckKind,
+    pub priority: CheckPriority,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub how: String,
+    #[serde(default)]
+    pub expect: String,
+    #[serde(default)]
+    pub metric: Option<CheckMetric>,
+    /// Defaults from `kind`.
+    #[serde(default)]
+    pub method: Option<CheckMethod>,
+}
+
+impl PresetCheck {
+    /// The check as a pending row of run `run_id`.
+    pub(crate) fn row(&self, run_id: &str, seq: usize, rounds_allowed: u32) -> ThreadFlowCheck {
+        let now = Utc::now();
+        ThreadFlowCheck {
+            id: new_id(),
+            run_id: run_id.into(),
+            seq,
+            title: self.title.trim().to_string(),
+            detail: self.detail.clone(),
+            kind: self.kind,
+            priority: self.priority,
+            command: self.command.clone().filter(|c| !c.trim().is_empty()),
+            how: self.how.clone(),
+            expect: self.expect.clone(),
+            metric: self.metric.clone(),
+            method: self.method.unwrap_or(CheckMethod::for_kind(self.kind)),
+            source: "preset".into(),
+            task_ids: Vec::new(),
+            status: CheckStatus::Pending,
+            attempts: 0,
+            rounds_allowed,
+            preexisting: false,
+            evidence: Vec::new(),
+            triage: None,
+            decision: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
 }
 
 impl Default for FlowPresetConfig {
@@ -339,6 +418,7 @@ impl Default for FlowPresetConfig {
             keep_only_measured_wins: false,
             min_gain_pct: 5.0,
             explore_rounds: 4,
+            checks: Vec::new(),
         }
     }
 }
@@ -594,6 +674,9 @@ pub struct ThreadFlowTask {
     #[serde(default, deserialize_with = "null_or_default")]
     pub context: String,
     pub bet: Option<TaskBet>,
+    /// The service the task belongs to, or its feature slice (a label).
+    #[serde(default, deserialize_with = "null_or_default")]
+    pub group: String,
 }
 
 /// A Moonshot bet: a task with a hypothesis and its measured outcome.
@@ -667,7 +750,10 @@ pub struct ThreadFlowCheck {
     pub how: String,
     pub expect: String,
     pub metric: Option<CheckMetric>,
-    /// `plan`, `skill:<name>`, `review` or `user`.
+    /// The verification ladder's rung.
+    #[serde(default = "judgment")]
+    pub method: CheckMethod,
+    /// `plan`, `skill:<name>`, `review`, `user` or `preset`.
     pub source: String,
     pub task_ids: Vec<Id>,
     pub status: CheckStatus,
@@ -859,6 +945,8 @@ pub struct AddFlowCheckReq {
     #[serde(default)]
     pub expect: String,
     pub metric: Option<CheckMetric>,
+    /// Defaults from `kind`.
+    pub method: Option<CheckMethod>,
     #[serde(default)]
     pub task_ids: Vec<Id>,
 }
@@ -875,6 +963,7 @@ pub struct UpdateFlowCheckReq {
     pub expect: Option<String>,
     #[serde(default, deserialize_with = "nullable")]
     pub metric: Option<Option<CheckMetric>>,
+    pub method: Option<CheckMethod>,
     pub task_ids: Option<Vec<Id>>,
     /// Only `not_relevant`, or `pending` to reopen.
     pub status: Option<CheckStatus>,

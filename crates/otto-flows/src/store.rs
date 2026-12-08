@@ -99,12 +99,12 @@ row!(ThreadFlowTask, "thread_flow_tasks", "seq, id";
     assigned_provider, assigned_model, assigned_session_id, worktree_path,
     required_skills_json: Json => required_skills, skill_checks_json: Json => skill_checks,
     review_notes, fix_attempts, tokens_used, created_at, updated_at, context,
-    bet_json: Json => bet,
+    bet_json: Json => bet, group_name: Scalar => group,
 );
 
 row!(ThreadFlowCheck, "thread_flow_checks", "seq, id";
     id, run_id, seq, title, detail, kind, priority, command, how, expect,
-    metric_json: Json => metric, source, task_ids_json: Json => task_ids, status, attempts,
+    metric_json: Json => metric, method, source, task_ids_json: Json => task_ids, status, attempts,
     rounds_allowed, preexisting: Bool, evidence_json: Json => evidence,
     triage_json: Json => triage, decision_json: Json => decision, created_at, updated_at,
 );
@@ -389,6 +389,8 @@ impl Store {
         let mut payloads = vec![("run", run_header(&snap.run))];
         put_rows(&mut tx, &snap.steps.iter().collect::<Vec<_>>()).await?;
         payloads.extend(snap.steps.iter().map(|step| ("step", json!(step))));
+        put_rows(&mut tx, &snap.checks.iter().collect::<Vec<_>>()).await?;
+        payloads.extend(snap.checks.iter().map(|check| ("check", json!(check))));
         record(&mut tx, &snap.run.id, &mut payloads).await?;
         tx.commit().await.map_err(db)?;
         self.publish(&snap.run, payloads);

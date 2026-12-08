@@ -393,6 +393,10 @@ impl FlowsService {
                 finished_at: (!step.enabled).then_some(now),
             })
             .collect();
+        // The preset's standing checks, for every run whatever its steps.
+        let checks = (run.config.checks.iter().enumerate())
+            .map(|(n, c)| c.row(&run.id, n + 1, run.config.verify_fix_rounds))
+            .collect();
         let snap = FlowRunSnapshot {
             run,
             steps,
@@ -400,7 +404,7 @@ impl FlowsService {
             findings: Vec::new(),
             questions: Vec::new(),
             agents: Vec::new(),
-            checks: Vec::new(),
+            checks,
         };
         if let Err(error) = self.store.insert(&snap).await {
             if created_root && let Some(id) = &snap.run.root_session_id {
@@ -1075,6 +1079,7 @@ impl FlowsService {
                     command: req.command,
                     how: req.how,
                     expect: req.expect,
+                    method: req.method.unwrap_or(CheckMethod::for_kind(req.kind)),
                     metric: req.metric,
                     source: "user".into(),
                     task_ids: req.task_ids,
@@ -1149,7 +1154,7 @@ impl FlowsService {
                 macro_rules! set {
                     ($($field:ident),+) => { $(if let Some(v) = req.$field { check.$field = v; })+ };
                 }
-                set!(title, detail, kind, priority, command, how, expect, metric, task_ids);
+                set!(title, detail, kind, priority, command, how, expect, metric, method, task_ids);
                 if edited {
                     reset(check);
                 }
@@ -1657,6 +1662,19 @@ fn resume_waiting(snap: &mut FlowRunSnapshot) -> bool {
 /// `commanded`: whether the command rule applies (a new check, or an edit
 /// of its kind or command).
 fn validate_check(snap: &FlowRunSnapshot, check: &ThreadFlowCheck, commanded: bool) -> Result<()> {
+    check_fields(check, commanded)?;
+    if check
+        .task_ids
+        .iter()
+        .any(|id| !snap.tasks.iter().any(|task| &task.id == id))
+    {
+        return Err(Error::Invalid("a linked task is outside this flow".into()));
+    }
+    Ok(())
+}
+
+/// The rules on a check's own fields (also a preset's standing checks).
+pub(crate) fn check_fields(check: &ThreadFlowCheck, commanded: bool) -> Result<()> {
     if check.title.trim().is_empty() {
         return Err(Error::Invalid("a check needs a title".into()));
     }
@@ -1673,13 +1691,6 @@ fn validate_check(snap: &FlowRunSnapshot, check: &ThreadFlowCheck, commanded: bo
         return Err(Error::Invalid(
             "a command, api or metric check needs the command that decides it".into(),
         ));
-    }
-    if check
-        .task_ids
-        .iter()
-        .any(|id| !snap.tasks.iter().any(|task| &task.id == id))
-    {
-        return Err(Error::Invalid("a linked task is outside this flow".into()));
     }
     Ok(())
 }
