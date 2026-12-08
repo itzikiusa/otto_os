@@ -513,6 +513,8 @@ pub struct FlowPullRequestReq {
     pub description: Option<String>,
     pub target_branch: Option<String>,
     pub draft: Option<bool>,
+    /// The HEAD the preview showed: creation is refused when it moved.
+    pub head: Option<String>,
 }
 
 /// What a run's pull request would hold. `repo_id` is unset when the
@@ -531,6 +533,11 @@ pub struct FlowPullRequestPreview {
     pub files: Vec<String>,
     pub commits_ahead: Vec<String>,
     pub blocked_files: Vec<String>,
+    /// The checkout's HEAD the branch is cut from.
+    pub head: String,
+    /// The target is neither on origin nor local, so what rides along is
+    /// unknown: creation is refused.
+    pub target_missing: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

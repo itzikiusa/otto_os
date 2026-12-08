@@ -80,10 +80,16 @@ async fn plan(ctx: &dyn FlowsCtx, user: &User, id: &str, req: &FlowPullRequestRe
         .or_else(|| found.as_ref().map(|r| r.default_branch.clone()))
         .unwrap_or_else(|| "main".into());
     let title = given(&req.title).unwrap_or_else(|| snap.run.title.clone());
+    let ahead = ahead(&root, &target).await;
+    let head = String::from_utf8_lossy(&git(&root, &["rev-parse", "HEAD"]).await?)
+        .trim()
+        .to_string();
     let preview = FlowPullRequestPreview {
         repo_id: found.as_ref().map(|r| r.id.clone()),
         repository: found.map(|r| r.name),
-        commits_ahead: ahead(&root, &target).await,
+        target_missing: ahead.is_none(),
+        commits_ahead: ahead.unwrap_or_default(),
+        head,
         target_branch: target,
         branch: branch_name(&snap.run),
         commit_message: title.clone(),
@@ -127,7 +133,16 @@ pub(crate) async fn create(
         return refuse("the folder's repository is not registered in Otto".into());
     };
     if p.files.is_empty() {
-        return refuse("the flow changed no files its tasks own".into());
+        return refuse("the flow wrote no files".into());
+    }
+    if p.target_missing {
+        return refuse(format!(
+            "the target branch {} is neither on origin nor local",
+            p.target_branch
+        ));
+    }
+    if req.head.as_deref().is_some_and(|head| head != p.head) {
+        return refuse("HEAD moved since the preview; review the pull request again".into());
     }
     if !p.blocked_files.is_empty() {
         return refuse(format!(
@@ -148,7 +163,7 @@ pub(crate) async fn create(
     git(
         &root,
         &[
-            "worktree", "add", "-q", "-B", &p.branch, "--", checkout, "HEAD",
+            "worktree", "add", "-q", "-B", &p.branch, "--", checkout, &p.head,
         ],
     )
     .await?;
@@ -225,21 +240,24 @@ async fn changed(root: &Path, a: &str, b: &str, paths: &[String]) -> Result<Vec<
         .collect())
 }
 
-/// HEAD's commits the target branch lacks (they become part of the PR).
-async fn ahead(root: &Path, target: &str) -> Vec<String> {
+/// HEAD's commits the target branch lacks (they become part of the PR);
+/// `None` when the target is neither on origin nor local.
+async fn ahead(root: &Path, target: &str) -> Option<Vec<String>> {
     for base in [
         format!("refs/remotes/origin/{target}"),
         format!("refs/heads/{target}"),
     ] {
         let range = format!("{base}..HEAD");
         if let Ok(out) = git(root, &["log", "--format=%h %s", "-n", "50", &range, "--"]).await {
-            return String::from_utf8_lossy(&out)
-                .lines()
-                .map(str::to_string)
-                .collect();
+            return Some(
+                String::from_utf8_lossy(&out)
+                    .lines()
+                    .map(str::to_string)
+                    .collect(),
+            );
         }
     }
-    Vec::new()
+    None
 }
 
 /// `flow/<title slug>-<run id tail>`.

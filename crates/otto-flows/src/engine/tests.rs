@@ -6867,6 +6867,34 @@ async fn a_retry_after_a_failed_pull_request_replaces_the_pushed_branch() {
     );
 }
 
+#[tokio::test]
+async fn a_pull_request_needs_the_previewed_head_and_a_known_target() {
+    let (svc, id, _fs, repo) = finished_run_with_remote(&["a.txt"]).await;
+    let ctx = Arc::new(PrCtx(
+        svc,
+        Arc::new(AnyRole),
+        Mutex::default(),
+        Default::default(),
+    ));
+    let nope = json!({"dry_run":true,"target_branch":"nope"});
+    let (_, missing) = post_pr(ctx.clone(), &id, nope).await;
+    assert_eq!(missing["target_missing"], json!(true));
+    let (status, _) = post_pr(ctx.clone(), &id, json!({"target_branch":"nope"})).await;
+    assert_eq!(status, axum::http::StatusCode::CONFLICT);
+    let (_, preview) = post_pr(ctx.clone(), &id, json!({"dry_run":true})).await;
+    assert_eq!(preview["target_missing"], json!(false));
+    std::fs::write(repo.join("d.txt"), "later\n").unwrap();
+    git_out(&repo, &["add", "d.txt"]).await;
+    git_out(&repo, &["commit", "-q", "-m", "Later", "--only", "d.txt"]).await;
+    let (status, error) = post_pr(ctx.clone(), &id, json!({"head":preview["head"]})).await;
+    assert_eq!(status, axum::http::StatusCode::CONFLICT);
+    assert!(
+        error["message"].as_str().unwrap().contains("HEAD moved"),
+        "{error}"
+    );
+    assert!(ctx.2.lock().unwrap().is_empty());
+}
+
 // ---- Moonshot ------------------------------------------------------------
 
 const IS_REPLAN: &str = "MOONSHOT REPLAN";

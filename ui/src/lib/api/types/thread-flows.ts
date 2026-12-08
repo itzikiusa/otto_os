@@ -172,6 +172,8 @@ export interface FlowPullRequestReq {
   description?: string;
   target_branch?: string;
   draft?: boolean;
+  /** The HEAD the preview showed; creation is refused (409) when it moved. */
+  head?: string;
 }
 
 /** What a run's pull request would hold; nothing is sent for it. */
@@ -191,6 +193,10 @@ export interface FlowPullRequestPreview {
   commits_ahead: string[];
   /** Changed files that had uncommitted edits before the run: they refuse creation. */
   blocked_files: string[];
+  /** The checkout's HEAD the branch is cut from. */
+  head: string;
+  /** The target is neither on origin nor local: creation is refused. */
+  target_missing: boolean;
 }
 
 export interface ThreadFlowStep {

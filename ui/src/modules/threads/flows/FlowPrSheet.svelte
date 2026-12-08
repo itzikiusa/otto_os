@@ -49,14 +49,14 @@
 
   const blocked = $derived(preview?.blocked_files ?? []);
   const registered = $derived(!!preview?.repo_id);
-  const canCreate = $derived(!!preview && registered && blocked.length === 0 && preview.files.length > 0 && title.trim() !== '' && !busy);
+  const canCreate = $derived(!!preview && registered && blocked.length === 0 && !preview.target_missing && preview.files.length > 0 && title.trim() !== '' && !busy);
   const dirty = $derived(!!preview && (title !== preview.title || description !== preview.description));
 
   async function create(): Promise<void> {
     if (!canCreate) return;
     busy = true;
     try {
-      oncreated(await createFlowPullRequest(runId, { title: title.trim(), description, draft }));
+      oncreated(await createFlowPullRequest(runId, { title: title.trim(), description, draft, head: preview?.head }));
     } catch (e) {
       toastError('Couldn’t open the pull request', e);
     } finally {
@@ -87,6 +87,12 @@
           </div>
         {/if}
 
+        {#if registered && preview.target_missing}
+          <p class="fpr-note" data-testid="flow-pr-target-missing">
+            <Icon name="warning" size={13} /> <span>Couldn’t find <span class="mono">{preview.target_branch}</span> on origin or locally, so the commits this pull request would carry are unknown. Fetch it first.</span>
+          </p>
+        {/if}
+
         {#if registered && blocked.length === 0}
           <div class="field">
             <label for="fpr-title">Title</label>
@@ -103,7 +109,7 @@
           {#if preview.files.length}
             <ul class="fpr-files" data-testid="flow-pr-files">{#each preview.files as f (f)}<li class="mono">{f}</li>{/each}</ul>
           {:else}
-            <p class="dim">The flow changed none of the files its tasks own.</p>
+            <p class="dim">The flow wrote no files.</p>
           {/if}
         </section>
 

@@ -511,6 +511,7 @@ test('Summary: Create pull request previews the PR, refuses a file you had edite
     repo_id: 'flow-repo', repository: 'flow-fixture', target_branch: 'main', branch: 'flow/ship-the-release-notes-a1b2c3',
     commit_message: 'Ship the release notes', title: 'Ship the release notes', description: 'Release notes for 0.8\n\n## What changed\nThe changelog lists every merged PR.',
     draft: false, files: ['docs/CHANGELOG.md', 'docs/release/0.8.md'], commits_ahead: ['3f2a9c1 Bump version to 0.8'], blocked_files: [] as string[],
+    head: '3f2a9c1e0b7d4a5c6f8e9d0a1b2c3d4e5f6a7b8c', target_missing: false,
   };
   const posts: Record<string, any>[] = [];
   await page.route(/\/api\/v1\/thread-flows\/run1\/pull-request$/, (r) => {
@@ -562,7 +563,7 @@ test('Summary: Create pull request previews the PR, refuses a file you had edite
   await page.getByLabel('Title').fill('Release notes for 0.8');
   await page.getByTestId('flow-pr-create').click();
   await expect(sheet).toBeHidden();
-  expect(posts.at(-1)).toMatchObject({ dry_run: false, title: 'Release notes for 0.8', draft: false });
+  expect(posts.at(-1)).toMatchObject({ dry_run: false, title: 'Release notes for 0.8', draft: false, head: preview.head });
   const link = monitor.getByTestId('flow-pr-link');
   await expect(link).toContainText('#42 Release notes for 0.8');
   await expect(link).toContainText('flow/ship-the-release-notes-a1b2c3');

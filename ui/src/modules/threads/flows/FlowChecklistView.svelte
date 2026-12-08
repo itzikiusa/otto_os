@@ -91,7 +91,7 @@
     return checkMeta(c.status).label;
   }
 
-  const isImage = (name: string): boolean => /.(png|jpe?g|gif|webp|svg)$/i.test(name);
+  const isImage = (name: string): boolean => /\.(png|jpe?g|gif|webp)$/i.test(name);
   /** An evidence image's `src`, fetched with the session's auth; revoked when the thumbnail goes. */
   function blobSrc(img: HTMLImageElement, path: string): { destroy(): void } {
     let url: string | null = null;
