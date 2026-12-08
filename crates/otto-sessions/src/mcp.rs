@@ -320,6 +320,13 @@ fn reconcile_json_launcher(
     cfg: &ManagedMcpConfig,
     forward_env: bool,
 ) -> Result<Vec<String>, String> {
+    // A launcher file the repository tracks (a team's committed `.mcp.json`)
+    // is theirs: Otto's machine-specific entries would dirty the checkout and
+    // ride along in the next commit (G-434). Left untouched.
+    if tracked_by_git(workspace_root, path) {
+        tracing::info!(path = %path.display(), "MCP launcher: tracked by git, left untouched");
+        return Ok(Vec::new());
+    }
     let lock = cwd_lock(workspace_root);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -410,6 +417,24 @@ fn reconcile_json_launcher(
     write_doc(path, &doc)?;
     exclude_launcher_artifacts(workspace_root);
     Ok(desired_names)
+}
+
+/// Whether `path` (under `workspace_root`) is in the index of the repository
+/// at `workspace_root`. False outside a repository or when git can't say.
+#[allow(clippy::disallowed_methods)] // runs on the launcher's blocking-pool thread
+fn tracked_by_git(workspace_root: &str, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(workspace_root) else {
+        return false;
+    };
+    otto_git_cmd::hardened_std_command()
+        .arg("-C")
+        .arg(workspace_root)
+        .args(["ls-files", "--error-unmatch", "--"])
+        .arg(rel)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 /// Everything `cfg` asks Otto to manage, as `(name, mcpServers entry)` in
@@ -1544,6 +1569,37 @@ mod tests {
     /// The full managed set lands in one reconcile: browser + otto + user
     /// entries, the marker records exactly those names, and the cwd-shared
     /// launcher stays identity-neutral (per-session env never hits the file).
+    /// G-434: a committed `.mcp.json` stays byte-for-byte and the checkout
+    /// stays clean.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // sync test: runs git to completion
+    fn a_tracked_mcp_json_is_left_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C", root])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        git(&["init", "-q"]);
+        let team = "{\"mcpServers\":{\"team\":{\"command\":\"x\"}}}\n";
+        std::fs::write(mcp_path(root), team).unwrap();
+        git(&["add", ".mcp.json"]);
+        git(&["commit", "-qm", "team mcp"]);
+        let cfg = ManagedMcpConfig {
+            browser: true,
+            user_servers: Some(vec![user("myserver")]),
+            otto_tools: Some(otto_tools()),
+        };
+        assert!(reconcile_managed_servers(root, &cfg).unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(mcp_path(root)).unwrap(), team);
+        assert_eq!(git(&["status", "--porcelain"]), "");
+    }
+
     #[test]
     fn reconcile_writes_managed_set_and_marker() {
         let dir = tempfile::tempdir().unwrap();
