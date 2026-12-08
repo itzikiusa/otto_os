@@ -78,5 +78,5 @@ export const shellRoutes: EventRoutes = {
   // A thread's agent asks its owner for a secret: the private card.
   secret_request_updated: (ev) => secretRequests.applyEvent(ev),
   // A watched repo changed on disk: the Git page re-reads its status.
-  repo_status_changed: (ev) => git.applyRepoChanged(ev.repo_id, ev.paths),
+  repo_status_changed: (ev) => git.applyRepoChanged(ev.repo_id, ev.paths, ev.refs),
 };

@@ -512,11 +512,17 @@ pub enum Event {
     /// [`REPO_CHANGED_MAX_PATHS`] paths, a dropped-events rescan, or a change
     /// inside `.git` (index / HEAD / branch refs alter every file's diff).
     /// Present and empty: only status-level state moved (e.g. remote refs).
+    ///
+    /// `refs`: the burst moved refs, HEAD, the stash reflog, remotes or
+    /// operation state, so branch / graph / stash lists need a re-read. Always
+    /// sent; an older daemon omits it (clients then guess from `paths`).
     RepoStatusChanged {
         workspace_id: Id,
         repo_id: Id,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         paths: Option<Vec<String>>,
+        #[serde(default)]
+        refs: bool,
     },
     /// A browser tab was created, navigated, or had its mode changed. The open
     /// Browser page re-fetches (or applies in place) the matching tab. `tab` is
@@ -957,6 +963,7 @@ mod tests {
                 workspace_id: "w".into(),
                 repo_id: "r".into(),
                 paths: Some(vec!["src/a.rs".into()]),
+                refs: false,
             },
             Event::McpApprovalChanged {
                 approval_id: None,
