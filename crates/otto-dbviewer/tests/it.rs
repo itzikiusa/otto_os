@@ -27,6 +27,8 @@ mod postgres_e2e;
 mod redis_e2e;
 #[path = "resource_access.rs"]
 mod resource_access;
+#[path = "tls_e2e.rs"]
+mod tls_e2e;
 
 /// Guard: every `tests/*.rs` file is linked above so no suite silently stops running.
 #[test]
