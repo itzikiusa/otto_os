@@ -13,7 +13,7 @@ function flow() {
     './review-reconcile': {},
     './delete-guard': {},
     '../../lib/stores/database.svelte': { database: {} },
-    './results-format': { cellStr: (v: unknown) => String(v), SET_NULL: '\u0000otto:set-null', SET_EMPTY: '\u0000otto:set-empty' },
+    './results-format': { cellStr: (v: unknown) => String(v), looksLikeSql: () => false, isComplex: (v: unknown) => typeof v === 'object' && v !== null, SET_NULL: '\u0000otto:set-null', SET_EMPTY: '\u0000otto:set-empty' },
     './edit-types': { adapterFor: () => ({}) },
     './edit-sql': { scopeDatabase: (n: string | null) => n }, './edit-mongo': {}, '../../lib/jsonTree/expansion-plan': {},
     './insert-flow.svelte': { InsertFlow: class { target = null; form = null; } },
@@ -57,4 +57,18 @@ test('with no edit open the pending map is returned as is', () => {
   const f = flow();
   f.parkValue(0, 1, 'x');
   assert.equal(f.parkDraft().get(0)?.cells.get(1), 'x');
+});
+
+// C-258: an <input> drops line breaks, so a multi-line value is edited in the
+// cell viewer's textarea and the saved draft keeps them.
+test('a multi-line value opens the viewer editor, not the one-line input', () => {
+  const f = flow();
+  f.liveRows = [[1, 'a\nb']];
+  f.beginEdit(0, 1);
+  assert.equal(f.editing, null);
+  assert.equal(f.viewerEditing, true);
+  assert.equal(f.viewerDraft, 'a\nb');
+  f.viewerDraft = 'a\nc';
+  f.saveViewerEdit();
+  assert.equal(f.pending.get(0)?.cells.get(1), 'a\nc');
 });

@@ -354,11 +354,15 @@ export class EditFlow {
     const parked = this.pendingValue(rowIdx, colIdx);
     const draft = parked === SET_NULL || parked === SET_EMPTY ? '' : parked;
     const v = this.liveRows[rowIdx]?.[colIdx];
-    this.editing = {
-      rowIdx,
-      colIdx,
-      value: draft ?? (v === null || v === undefined ? '' : cellStr(v)),
-    };
+    const value = draft ?? (v === null || v === undefined ? '' : cellStr(v));
+    // A one-line <input> strips line breaks: edit multi-line text in the viewer.
+    if (/[\r\n]/.test(value)) {
+      this.openCell(v, rowIdx, colIdx);
+      this.startViewerEdit();
+      this.viewerDraft = value;
+      return;
+    }
+    this.editing = { rowIdx, colIdx, value };
   }
   cancelEdit(): void { this.editing = null; }
 
