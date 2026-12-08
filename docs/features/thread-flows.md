@@ -1,9 +1,11 @@
 # Thread Flows
 
-Thread Flows run a preset sequence of planning, implementation and review
-inside Threads. The daemon persists the run and its board, and opens worker
-threads for the agent turns. Use the Flow Monitor to follow the work, answer
-clarifications and inspect the evidence.
+A Thread Flow works toward one goal inside Threads. It plans the work, writes a
+checklist of what must be true when it is done, builds, and then proves each
+check with evidence before it moves on. A check that keeps failing comes back
+to you with what it would take to fix. At the end you get a report and, for a
+change to a repository, a pull request. The daemon keeps the run and opens
+worker threads for the agent turns; the Flow Monitor shows all of it.
 
 ## Start a flow
 
@@ -14,7 +16,8 @@ clarifications and inspect the evidence.
    a shortcut such as `/feat Add an audit column` in the composer.
 3. Describe the work and its acceptance criteria. The quick settings let you
    add skills and evidence links and adjust parallelism, worktree count,
-   review rounds and question delegation. Send the prompt or choose
+   review rounds and question delegation. Turn on **Pause after planning** to
+   look over the checklist before any code changes. Send the prompt or choose
    **Launch flow**.
 
 You need workspace Editor access and Agents Edit to start or control a run.
@@ -23,20 +26,175 @@ For regular non-root accounts, use a project workspace. The REST API can also
 attach a run to a Threads runtime thread owned by the caller in that workspace.
 [Threads setup](./threads.md) · [Structured agent runtime](./threads-structured-runtime.md)
 
+## How a flow runs
+
+Every built-in flow goes through the same stages:
+
+**Understand → Blueprint → Build → Verify → Review → Summary**
+
+| Stage | What happens |
+|---|---|
+| Understand | A plan, a measured baseline, a reproduction, a scope or an audit, depending on the preset. Scans read and run commands without changing your files. Feature, bug-fix and refactor flows also challenge the plan here. |
+| Blueprint | The plan becomes the goal, the tasks, the checklist and the stages this run needs. |
+| Build | Tasks run in parallel worktrees and are merged into your folder by the files each task owns. |
+| Verify | Every open check is verified with evidence. Failing checks go back to agents to fix, a few rounds at most, then to you. |
+| Review | Reviewers look at the change through the lenses that fit it, a second agent confirms each finding, and fixers fix the confirmed ones. Then the checklist is verified again. |
+| Summary | The final report, and the offer to open a pull request. |
+
+The blueprint can drop stages a run does not need, for example Review for a
+one-line docs change, and says why. The flow bar and the Agents tab list only
+the stages that run; the dropped ones sit behind **N not needed** with their
+reasons. A read-only preset never builds, Verify runs whenever a check is
+open, and Summary always runs. A looping stage shows its round, such as
+**Verify · round 2**.
+
+With **Pause after planning** on, the run stops after the blueprint and asks
+you to review the checklist. Edit, add or drop checks, then answer
+**Continue** in Questions.
+
 ## Built-in presets
 
-| Preset | Shortcut | What it runs |
+| Preset | Shortcut | How it understands the work |
 |---|---|---|
-| Feature Implementation | `/feat` | Plan and challenge the design, create scoped tasks, implement and review them, then run the build gate and verified fix rounds. |
-| Performance Optimization | `/perf` | Capture a baseline, implement and review changes, and report comparable before-and-after measurements when available. |
-| Read-only PR Review | `/review` | Establish review scope, run checks in a disposable Git checkout, and verify findings across review lenses. |
-| Test Coverage | `/tests` | Find coverage gaps, implement tests, run the gate, and review assertions and reliability. |
-| Bug Hunt & Fix | `/bugfix` | Investigate and review the diagnosis, implement a fix with regression coverage, and validate it. |
-| Refactor & Migration | `/refactor` | Plan the change, split work by ownership, and check behavior through build, review and fix rounds. |
-| Security Audit | `/security` | Review source and configuration defensively, verify findings, apply scoped hardening and review the result. |
-| Review & Fix Loop | `/fixloop` | Run the build gate, verify findings, fix them by file ownership and review each delta. |
-| Architecture Docs | `/docs` | Inspect source and contracts, draft documentation by slice and review it against the implementation. |
-| Release Readiness | `/release` | Audit the release scope, run build, lint and tests, verify fixes and summarize readiness. |
+| Feature Implementation | `/feat` | Plans the design and has it challenged before the blueprint. |
+| Performance Optimization | `/perf` | Measures a baseline first; the checklist carries measured targets. |
+| Read-only PR Review | `/review` | Establishes the review scope. Never changes files: it reports. |
+| Test Coverage | `/tests` | Finds coverage gaps and weak assertions. |
+| Bug Hunt & Fix | `/bugfix` | Reproduces the bug, finds the root cause and has the diagnosis challenged. |
+| Refactor & Migration | `/refactor` | Plans the change and its blast radius, and has the plan challenged. |
+| Security Audit | `/security` | Reviews source and configuration defensively; a second agent confirms each finding before it becomes a task. |
+| Review & Fix Loop | `/fixloop` | Establishes the scope of the working copy, then reviews and fixes it. |
+| Architecture Docs | `/docs` | Inspects the source, entry points and contracts the docs should describe. |
+| Release Readiness | `/release` | Audits the release diff, changelog and rollout assumptions. |
+| Moonshot | `/moonshot` | For a target ordinary tuning will not reach. See [Moonshot](#moonshot). |
+
+After Understand, each runs the same Blueprint, Build, Verify, Review and
+Summary stages.
+
+## The checklist
+
+The **Checklist** tab is first in the Flow Monitor and opens by default while
+a run with checks is going. It shows the goal, a count such as
+"7 of 9 passed · 1 failing · 1 needs you", and the checks in groups: **Needs
+you**, **Failing**, **Pending**, **Passed**, and a folded **Skipped or not
+relevant**. Each group is ordered high, medium, then low priority.
+
+The blueprint writes the checks from your acceptance criteria, from what any
+change must keep doing (the repository builds, its tests and linters pass),
+from what each selected skill requires, and, when the change has something
+you can see or call, from at least one visible check. Each check says how it
+is judged:
+
+| Kind | Passes when |
+|---|---|
+| Command | The command runs and exits 0. |
+| API | A request, run as a command, returns the expected fields. |
+| UI | The verifier captures at least one screenshot this round, using what your repository can already run (Playwright, its own end-to-end tests). When nothing can capture it, the check is yours to judge instead. |
+| Metric | A measuring command reports a number that meets the target. Otto reads the number from the command's own output; an agent's stated figure never counts. |
+| Code reading | An agent that did not write the change confirms it in the code and cites file and line. |
+| You judge | Only you can decide. These sit under **Needs you** from the start, with what to look at. |
+
+Priority never makes Otto skip a check. It tells you how much a failing check
+is worth when you decide what to do with it.
+
+While the run is not finished you can change the checklist at any time:
+
+- **Add check** adds one of your own.
+- **Edit…** in a row's **⋯** menu changes it. Changing what a check verifies
+  sends it back to pending.
+- **Mark not relevant** drops it from this run; **Reopen** checks it again.
+
+The next verification round picks up your changes.
+
+### Evidence
+
+Open a row to see its evidence, newest round first: the command, its exit
+code and the end of its output; the measured value against the baseline and
+target; screenshots as thumbnails that open large; and a link to the
+verifier's thread. The last three rounds are kept on the check. Files are kept
+with the run and removed when the run is deleted.
+
+### When a check keeps failing
+
+A failing check goes back to the agents as a fix task with its evidence. Each
+check gets **Verify fix rounds** tries (three by default, set in the preset's
+Advanced settings). When the rounds run out, or a round changes nothing, Otto
+writes down why the check still fails, what fixing it would take, the effort
+and the risk, and the run waits for you. Each stuck check offers:
+
+- **Fix it**: the agents get another set of rounds.
+- **Skip** (in **⋯**): accept it as unmet. The summary lists it as an open risk.
+- **Not relevant** (in **⋯**): out of scope for this change.
+
+A check that already failed before the flow changed anything is marked as
+such and comes to you instead of to a fixer, unless a task was meant to fix it.
+
+For a check you judge, choose **Passed**, or in **⋯** **Fails…** with a note
+(the note becomes the evidence for a fix round), **Skip** or **Not relevant**.
+Unanswered checks of this kind never stop the run midway; it waits for them
+once, before the summary.
+
+The run continues once no check needs a decision and no blocking question is
+open. The flow bar's alert counts checks that need you together with open
+questions, and opens the checklist first.
+
+Review findings that are still open after the review rounds come to you as a
+question: **Fix more** or **Accept as known issue**.
+
+## Summary and pull request
+
+The Summary tab shows the report: the goal, what changed, every check with
+its status and evidence, the checks skipped or marked not relevant and who
+decided, the findings and what became of them, measured before-and-after
+numbers, and open risks. Below it are token use, the heavy-lock state and
+machine health.
+
+When the run changed files in a Git repository registered in Otto, the
+Summary's main action is **Create pull request**. Before anything is sent it
+shows the repository and target branch, the new `flow/…` branch, the commit
+message, the title and description (drafted from the report, editable), and
+the files. Otto builds the commit in a separate worktree from your current
+commit: your checkout is never committed in or switched, and the flow's
+changes stay uncommitted in it. Two cases are shown first:
+
+- A changed file already had uncommitted edits of yours when the run started.
+  The pull request is refused with those files listed; commit your own work
+  first, or open the pull request by hand.
+- Your branch has commits the target branch lacks. They are listed as part of
+  the pull request.
+
+When the folder's repository is not registered in Otto, the sheet says so and
+lists the changed files. Once created, the Summary links the pull request.
+One pull request per run.
+
+## Moonshot
+
+Moonshot (`/moonshot`) chases a measured target that ordinary tuning will
+not reach, such as "make this endpoint 100x faster".
+
+- **Understand** changes nothing. It finds where the time or memory goes,
+  says what would have to be true to reach the target, and names the command
+  that measures it. When the repository has no way to measure, writing one is
+  the first task, on its own, and it ships with the change. The baseline is
+  measured with it before anything else is tried.
+- **Blueprint** turns the target into a metric check, adds guardrail checks
+  (tests stay green, the API keeps its contract), and proposes ranked bets:
+  each a task with a hypothesis, an expected gain, a cost and a point at which
+  to give up.
+- **Build** tries the top bets in parallel and measures each one. A bet that
+  does not beat the best result so far by the minimum gain (5% by default) is
+  discarded, its numbers kept. Winners are combined best first and measured
+  again together; nothing reaches your folder unmeasured.
+- **Verify** measures the combined result. On a miss, the planner sees every
+  bet with its numbers and proposes the next ones, for up to four rounds.
+- When the rounds run out, or two rounds in a row gain too little, the run
+  stops on the target check with how far it got, the bets tried and the next
+  ones with their costs. You choose to keep going, keep what was won, or drop
+  the target.
+
+The summary lists every bet with its measured result, whether it was kept and
+why, and the overall gain. Guardrail checks fail and get fixed like any other
+check.
 
 ## Custom presets and shortcuts
 
@@ -44,8 +202,13 @@ In **All presets & shortcuts…**, select **New** or **Duplicate** to make a
 workspace preset. Configure the steps, roles, skills, standing instructions and
 limits, then **Save** and **Use**. Editing a built-in creates a workspace
 override. **Reset built-in** removes that override, so the workspace inherits
-the shared version again. Global preset edits require root access through the
+the shared version again; an override saved before this pipeline keeps its old
+steps until you reset it. Global preset edits require root access through the
 API. Existing runs keep their saved configuration.
+
+Every task-list step returns a blueprint, so custom presets get a checklist
+too. A run without checks, such as one started before checklists existed,
+uses the older build gate at its verify step.
 
 Use a slash command such as `/docs` or a key chord such as `alt+shift+d`. A
 shortcut selects the preset in the new-thread composer. Add a prompt to launch
@@ -55,27 +218,29 @@ shortcuts.
 
 ## Follow the run
 
-The flow bar shows the current phase, task and question counts, token usage,
-lock wait and machine health. Choose **Open Flow Monitor** for the board.
+The flow bar shows the stages, checks passed, task and question counts, token
+usage, lock wait and machine health. Choose **Monitor** for the Flow Monitor.
 
 | Tab | What to inspect or do |
 |---|---|
-| Tasks | Check each slice's status, owned paths, assigned agent, skill and evaluation evidence, and review notes. Open linked worker threads to see the underlying work. |
-| Questions | Answer or dismiss an open clarification. Dispatch resumes when all blocking questions settle. If enabled, the conductor tries to resolve eligible questions from project evidence and hands undecided questions back to you. |
-| Findings | Track reviewers and inspect claims, source locations, verifier evidence, duplicates and fix dispositions. |
-| Summary | Read the final Markdown report, performance comparisons when available, token estimates, and disk, CPU and RAM readings. |
+| Checklist | The goal and every check with its evidence. Decide on stuck checks, answer checks you judge, add or edit checks. |
+| Tasks | Each slice's status, owned paths, assigned agent, skill evidence and review notes. Open linked worker threads to see the work. |
+| Agents | The stages that run, with their rounds, and every agent the flow started. |
+| Questions | Answer or dismiss an open clarification. Work resumes when every blocking question is settled. If enabled, the conductor answers eligible questions from project evidence and hands the rest to you. |
+| Findings | Reviewers, and each finding's claim, location, verifier evidence, duplicates and fix. |
+| Summary | The report, the pull request, measured comparisons, token estimates, and disk, CPU and RAM readings. |
 
-Use **Pause** to stop active workers while retaining pending work and their
+Use **Pause** to stop active workers while keeping pending work and their
 checkouts. **Resume** continues from saved checkpoints. **Skip step** is
-available for skippable phases. **Cancel** stops the run and queues cleanup of
-its scratch worktrees. Changes already integrated into the caller's checkout
-remain there. After a daemon restart, previously active runs pause, and
-waiting runs retain their questions.
+available for skippable stages. **Cancel** stops the run and queues cleanup of
+its scratch worktrees. Changes already merged into your folder stay there.
+After a daemon restart, previously active runs pause, and waiting runs keep
+their questions and decisions; a verify round in progress is not counted twice.
 
 Git write tasks use separate worktrees, even with a worktree limit of one.
-Integration checks the original branch and HEAD, file ownership, and overlap
-with working-copy changes while preserving the caller's index. Non-Git work
-runs serially in the selected directory. Delta re-review requires Git.
+Merging back checks the original branch and HEAD, file ownership, and overlap
+with working-copy changes while preserving your index. Non-Git work runs
+serially in the selected directory. Delta re-review requires Git.
 
 ## Models, token use and command budgets
 
@@ -84,19 +249,24 @@ pinned. For an unset model with a provider catalog, Otto skips recognizable
 lower-tier options when selecting the default. A provider without a catalog
 uses its configured default.
 
-The engine reduces repeated context through a shared repository digest capped
-at 8 KiB, smaller task briefs, deduplication before skeptic review and fresh
-threads with bounded change and caller context for delta reviews. The token
-savings shown in the monitor are estimates. An optional token cap counts input
+Each stage gets a written method for its preset's kind of work, and workers
+get the whole request, the part of the plan about their task, the files to
+read first and their linked checks. A shared repository digest, deduplication
+before skeptic review and fresh threads for delta reviews keep repeated
+context down. The planner, plan reviewer, verifier and skeptic default to high
+effort when the preset leaves effort unset. The verifier never reuses the
+thread that built the change. The token savings shown in the monitor are
+estimates. An optional token cap counts input
 plus output, with cached input counted once. Otto permits one unsettled turn
 at a time under a token cap, warns in daemon logs near 80%, and stops
 dispatching at the cap. The last turn can exceed it.
 
-With **Queue heavy builds & tests** enabled, build gates, coverage
-implementation turns and performance summary turns share a daemon-wide FIFO
-heavy lock. The API can also lease it for an active flow agent. Lock wait is
-reported separately and extends the wall-clock time available for a turn
-without spending its active-time budget. Each step sets an active-time
+With **Queue heavy builds & tests** enabled, build gates, check
+verification that runs commands, coverage implementation turns and
+performance summary turns share a daemon-wide FIFO heavy lock. The API can
+also lease it for an active flow agent. Lock wait is reported separately
+and extends the wall-clock time available for a turn without spending its
+active-time budget. Each step sets an active-time
 allowance for its workers. A step with a zero budget in the API inherits the
 preset default. Parallel workers contribute to the same step's allowance.
 
@@ -110,17 +280,24 @@ activity and still consumes its active-time allowance.
 ## REST, WebSocket and MCP
 
 - **REST** provides preset CRUD, workspace run listing and start, snapshots,
-  pause/resume/cancel/skip, question answers, task updates, finding reports and
-  transitions, and heavy-lock acquire, release and status.
+  pause/resume/cancel/skip, question answers, task updates, checks (add with
+  `POST /thread-flows/{run_id}/checks`; edit, mark not relevant, reopen or
+  decide with `PATCH /thread-flows/{run_id}/checks/{cid}`), evidence files
+  (`GET /thread-flows/{run_id}/checks/{cid}/evidence/{round}/{name}`), the
+  pull request (`POST /thread-flows/{run_id}/pull-request`, previewed with
+  `dry_run`), finding reports and transitions, and heavy-lock acquire,
+  release and status. Snapshots carry the run's `checks`.
   [Thread Flows REST contract](../contracts/api.md#thread-flows)
 - **WebSocket** publishes `thread_flow_updated` on `/ws/events` after the row and
-  its audit event commit. Match `run_id` or `root_session_id` and refresh the
-  REST snapshot after reconnect or resync.
+  its audit event commit; kind `check` carries the full check row. Match
+  `run_id` or `root_session_id` and refresh the REST snapshot after reconnect
+  or resync.
   [Thread Flow event contract](../contracts/ws.md#thread-flow-updates)
 - **Outward MCP** reads with `otto.list_thread_flow_presets`,
-  `otto.list_thread_flows` and `otto.get_thread_flow`. The governed write tools
-  are `otto.start_thread_flow`, `otto.control_thread_flow`,
-  `otto.answer_flow_question`, `otto.update_flow_task` and
+  `otto.list_thread_flows` and `otto.get_thread_flow` (checks included). The
+  governed write tools are `otto.start_thread_flow`, `otto.control_thread_flow`,
+  `otto.answer_flow_question`, `otto.update_flow_task`,
+  `otto.update_flow_check` (add, edit or decide on a check) and
   `otto.report_flow_finding`. Workspace-pinned tokens supply the workspace
   constraint on run-ID calls.
   [Thread Flows REST and MCP contract](../contracts/api.md#thread-flows) · [MCP Control Plane](./mcp-control-plane.md)
@@ -130,8 +307,11 @@ activity and still consumes its active-time allowance.
 | Symptom | What to check |
 |---|---|
 | A preset or launch is unavailable | Check the workspace, Agents grant, selected folder and installed provider. A model catalog with no eligible default needs an explicit model. |
-| Waiting for input | Open **Questions** and resolve the blocking items. A manually paused flow also needs **Resume**. |
+| Waiting for input | Open **Checklist** for checks that need a decision, then **Questions** for blocking items. A manually paused flow also needs **Resume**. |
+| The checklist is empty | The plan has not produced one yet, or the run started before checklists existed. A blueprint without checks gets one repair turn; after that the run uses the older build gate and says so in the stage summary. |
+| A metric check fails with "No measurement" | Its command exited 0 but printed no `OTTO_METRIC <name>=<number>` line, or the value was not a number. Fix the measuring command (Edit… in the row) and reopen the check. |
+| A UI check has no screenshot | The verifier captures with what the repository can run. Name the command in the check's **How**, or turn it into a check you judge. |
 | Waiting for a build or test | Check the heavy-lock holder and queue. Waiting time is tracked separately from active time. |
 | Paused for resources | Free space on the workspace or scratch volume, or lower memory use. Resume when the warning clears. |
-| A Git task could not integrate | Inspect the error and owned paths. The caller's branch, HEAD, or overlapping files may have changed. Git-based runs need an initial commit. |
-| A gate failed or a comparison is empty | Inspect the worker thread and summary. Gates require successful observed command evidence for the checks the worker reports. Repositories with several build paths should name the required commands in their preset instructions. Comparisons depend on available baseline and follow-up measurements. |
+| A Git task could not merge | Inspect the error and owned paths. Your branch, HEAD, or overlapping files may have changed. Git-based runs need an initial commit. |
+| Create pull request is refused | A changed file had your own uncommitted edits when the run started, the repository is not registered in Otto, or the run already has a pull request. The sheet names the reason. |

@@ -1,7 +1,7 @@
 import { test, expect, type Page, type Route } from '@playwright/test';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import type { ThreadFlowAgent, ThreadFlowFinding } from '../src/lib/api/types';
+import type { FlowCheckKind, FlowCheckStatus, ThreadFlowAgent, ThreadFlowCheck, ThreadFlowFinding } from '../src/lib/api/types';
 import { apiCtx, seedWorkspace } from './seed';
 import { expectFullyInViewport, expectNoHorizontalOverflow, showThreadList } from './helpers';
 
@@ -15,7 +15,7 @@ import { expectFullyInViewport, expectNoHorizontalOverflow, showThreadList } fro
 //   3. Launching a flow on a phone lands on the conversation (not hijacked by
 //      a full-screen inspector sheet), keeps the flow banner collapsed by
 //      default, keeps the composer visible and on-top even with the virtual
-//      keyboard up, and makes the Flow Monitor sheet (all five tabs) reachable
+//      keyboard up, and makes the Flow Monitor sheet (all six tabs) reachable
 //      with zero horizontal overflow.
 
 test.use({ serviceWorkers: 'block' });
@@ -23,16 +23,20 @@ test.use({ serviceWorkers: 'block' });
 const PHONES = /^(iphone-portrait|iphone-se|iphone-landscape|android-phone)$/;
 const TS = '2026-12-04T09:00:00Z';
 const role = { provider: null, model: null, effort: null };
+// Performance Optimization's pipeline: Understand → Blueprint → Build → Verify → Review → Summary.
+const STEPS: [string, string, string][] = [
+  ['perf_scan', 'Baseline & Scope Scan', 'scan'],
+  ['task_list', 'Blueprint', 'task_list'],
+  ['implement', 'Build', 'implement'],
+  ['verify', 'Verify', 'verify_gate'],
+  ['review', 'Review', 'fix_loop'],
+  ['final_summary', 'Summary', 'final_summary'],
+];
 
 function flowConfig() {
   return {
-    steps: [
-      { key: 'baseline', title: 'Baseline & Scope Scan', kind: 'plan', enabled: true, skippable: false, delegate_to_ai: false, multi_model: false, budget_secs: 600, description: 'Measure' },
-      { key: 'task_list', title: 'Task List', kind: 'task_list', enabled: true, skippable: false, delegate_to_ai: false, multi_model: false, budget_secs: 600, description: 'Tasks' },
-      { key: 'implement', title: 'Implement', kind: 'implement', enabled: true, skippable: false, delegate_to_ai: false, multi_model: false, budget_secs: 900, description: 'Build' },
-      { key: 'verify_gate', title: 'Build Gate', kind: 'verify_gate', enabled: true, skippable: false, delegate_to_ai: false, multi_model: false, budget_secs: 0, description: 'Verify' },
-    ],
-    roles: Object.fromEntries(['planner', 'plan_reviewer', 'implementer', 'task_reviewer', 'lens_reviewer', 'skeptic', 'fixer', 'summarizer'].map((r) => [r, role])),
+    steps: STEPS.map(([key, title, kind]) => ({ key, title, kind, enabled: true, skippable: kind !== 'final_summary', delegate_to_ai: false, multi_model: kind === 'scan', budget_secs: 0, description: title })),
+    roles: Object.fromEntries(['planner', 'plan_reviewer', 'implementer', 'task_reviewer', 'lens_reviewer', 'skeptic', 'verifier', 'fixer', 'summarizer'].map((r) => [r, role])),
     extra_planners: [],
     review_lenses: ['correctness', 'performance'],
     max_parallel_agents: 2,
@@ -53,6 +57,19 @@ function flowConfig() {
     capture_before_after: true,
     skills: [],
     instructions: '',
+    verify_fix_rounds: 3,
+    pause_after_planning: false,
+    explore_on_miss: false,
+    keep_only_measured_wins: false,
+    min_gain_pct: 5,
+    explore_rounds: 4,
+  };
+}
+
+function check(id: string, seq: number, title: string, kind: FlowCheckKind, status: FlowCheckStatus): ThreadFlowCheck {
+  return {
+    id, run_id: 'run-mob-1', seq, title, detail: '', kind, priority: 'high', command: null, how: '', expect: '', metric: null, source: 'plan',
+    task_ids: ['t1'], status, attempts: 1, rounds_allowed: 3, preexisting: false, evidence: [], triage: null, decision: null, created_at: TS, updated_at: TS,
   };
 }
 
@@ -218,13 +235,17 @@ async function setupMobileFlows(page: Page): Promise<Fixture> {
       created_at: TS,
       updated_at: TS,
       finished_at: null,
+      goal: 'p99 of the wallet API at or under 200 ms',
+      pull_requests: [],
     },
-    steps: [
-      { id: 's1', run_id: 'run-mob-1', step_key: 'baseline', title: 'Baseline & Scope Scan', step_order: 1, status: 'completed', delegated_to_ai: false, iteration: 0, budget_secs: 600, active_secs: 45, lock_wait_secs: 0, output_summary: 'Captured p99 metrics', started_at: TS, finished_at: TS },
-      { id: 's2', run_id: 'run-mob-1', step_key: 'task_list', title: 'Task List', step_order: 2, status: 'completed', delegated_to_ai: false, iteration: 0, budget_secs: 600, active_secs: 20, lock_wait_secs: 0, output_summary: '2 tasks planned', started_at: TS, finished_at: TS },
-      { id: 's3', run_id: 'run-mob-1', step_key: 'implement', title: 'Implement', step_order: 3, status: 'completed', delegated_to_ai: false, iteration: 0, budget_secs: 900, active_secs: 90, lock_wait_secs: 0, output_summary: 'Applied fixes', started_at: TS, finished_at: TS },
-      { id: 's4', run_id: 'run-mob-1', step_key: 'verify_gate', title: 'Build Gate', step_order: 4, status: runStatus === 'failed' ? 'failed' : 'running', delegated_to_ai: false, iteration: 0, budget_secs: 0, active_secs: 15, lock_wait_secs: 0, output_summary: null, started_at: TS, finished_at: null },
-    ],
+    // Understand, Blueprint and Build done; Verify is where the run stopped.
+    steps: STEPS.map(([key, title], i) => ({
+      id: `s${i + 1}`, run_id: 'run-mob-1', step_key: key, title, step_order: i + 1,
+      status: i < 3 ? 'completed' : i === 3 ? (runStatus === 'failed' ? 'failed' : 'running') : 'pending',
+      delegated_to_ai: false, iteration: i === 3 ? 1 : 0, budget_secs: 0, active_secs: i <= 3 ? 30 : 0, lock_wait_secs: 0,
+      output_summary: ['Captured p99 metrics', '1 task, 2 checks', 'Applied fixes'][i] ?? null,
+      started_at: i <= 3 ? TS : null, finished_at: i < 3 ? TS : null,
+    })),
     tasks: [
       { id: 't1', run_id: 'run-mob-1', seq: 1, title: 'Pool HTTP transport connections in wallet client', description: 'Avoid per-call TLS handshakes', owned_files: ['internal/http/client.go'], status: 'done', assigned_provider: 'claude', assigned_model: 'opus', assigned_session_id: 'flow-perf-child', worktree_path: null, required_skills: [], skill_checks: [], review_notes: null, fix_attempts: 0, tokens_used: 4200, created_at: TS, updated_at: TS },
     ],
@@ -249,6 +270,10 @@ async function setupMobileFlows(page: Page): Promise<Fixture> {
         tokens_in: 4000, tokens_out: 1200, tokens_cached: 2000, last_heartbeat_at: TS, started_at: TS, finished_at: TS,
       },
     ] satisfies ThreadFlowAgent[],
+    checks: [
+      check('c1', 1, 'p99 of GET /wallet/balance at or under 200 ms', 'metric', 'needs_decision'),
+      check('c2', 2, 'go test ./... passes', 'command', 'passed'),
+    ] satisfies ThreadFlowCheck[],
   });
 
   const json = (r: Route, body: unknown, status = 200) =>
@@ -430,6 +455,7 @@ test('phone: active & failed Flow thread keeps composer visible (incl. keyboard 
   const panel = mon.getByRole('tabpanel');
 
   const tabs = [
+    ['checklist', 'p99 of GET /wallet/balance at or under 200 ms'],
     ['tasks', 'Pool HTTP transport connections in wallet client'],
     ['questions', 'Should we include staging clusters or production only?'],
     ['review', 'Unbounded slice allocation in hot parser loop'],
