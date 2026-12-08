@@ -313,8 +313,8 @@
   }
   /** Ask before a close throws away un-applied cell edits or unsaved saved-query changes. */
   async function okToDiscard(closing: QueryTab[]): Promise<boolean> {
-    const prompt = discardConfirmPrompt(unappliedEdits(closing), closing.filter(isSavedDirty).map((t) => t.name));
-    return prompt ? confirmer.ask(prompt.body, { title: prompt.title, confirmLabel: 'Discard', danger: true }) : true;
+    const prompt = discardConfirmPrompt(unappliedEdits(closing), closing.filter(isSavedDirty).map((t) => t.name), closing.filter((t) => t.running).length);
+    return prompt ? confirmer.ask(prompt.body, { title: prompt.title, confirmLabel: prompt.confirmLabel ?? 'Discard', danger: true }) : true;
   }
   async function closeTabAt(i: number): Promise<void> {
     const t = database.tabs[i];

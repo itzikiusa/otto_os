@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { buildAllHistoryPath } from '../src/modules/database/history-all.ts';
 import { buildCloseConnPrompt } from '../src/modules/database/conn-close-prompt.ts';
+import { discardConfirmPrompt } from '../src/modules/database/queryTabClose.ts';
 import { reconcileReviewDrafts } from '../src/modules/database/review-reconcile.ts';
 import { partitionSelectedForDelete } from '../src/modules/database/delete-guard-pure.ts';
 import {
@@ -43,6 +44,21 @@ test('buildCloseConnPrompt returns null for clean tabs and lists dirty parked/li
   assert.match(prompt.title, /prod-db/);
   assert.match(prompt.body, /Users \(2 edits\)/);
   assert.match(prompt.body, /Orders/);
+});
+
+test('closing a connection or tab with a query still running asks first (C-088)', () => {
+  const p = buildCloseConnPrompt('prod-db', [{ name: 'Q1', edits: 0, dirtySaved: false, running: true }]);
+  assert.ok(p, 'a running query alone is reason to ask');
+  assert.match(p.body, /still running — closing stops it/);
+  assert.equal(p.confirmLabel, 'Close & stop');
+  const both = buildCloseConnPrompt('prod-db', [
+    { name: 'Users', edits: 1, dirtySaved: false, running: true },
+    { name: 'Q2', edits: 0, dirtySaved: false, running: true },
+  ]);
+  assert.match(both!.body, /Users \(1 edit\).*2 queries are still running/);
+  assert.equal(discardConfirmPrompt(0, [], 0), null);
+  assert.match(discardConfirmPrompt(0, [], 1)!.title, /Stop the running query/);
+  assert.match(discardConfirmPrompt(2, [], 1)!.body, /will be lost\. A query is still running/);
 });
 
 test('reconcileReviewDrafts keeps drafts whose generated statements were modified or removed', () => {

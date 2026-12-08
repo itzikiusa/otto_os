@@ -1,16 +1,26 @@
 // Pure tab-close discard confirmation copy for QueryEditor: guards both
 // un-applied result-grid edits and unsaved edits to linked saved queries.
 import { plural } from '../../lib/plural.ts';
+import { runningNote } from './conn-close-prompt.ts';
 
 export interface DiscardPrompt {
   title: string;
   body: string;
+  confirmLabel?: string;
+}
+
+/** {@link discardPrompt}, also asking when `running` closing tabs still run a query. */
+export function discardConfirmPrompt(unappliedEdits: number, dirtySavedNames: readonly string[], running = 0): DiscardPrompt | null {
+  const base = discardPrompt(unappliedEdits, dirtySavedNames);
+  if (!running) return base;
+  if (base) return { ...base, body: `${base.body} ${runningNote(running)}` };
+  return { title: running === 1 ? 'Stop the running query?' : `Stop ${running} running queries?`, body: runningNote(running), confirmLabel: 'Close & stop' };
 }
 
 /** Build the confirmation dialog copy when closing query tabs would discard
  *  un-applied grid edits or unsaved edits to linked saved queries, or null
  *  when nothing would be lost. */
-export function discardConfirmPrompt(
+function discardPrompt(
   unappliedEdits: number,
   dirtySavedNames: readonly string[],
 ): DiscardPrompt | null {
