@@ -619,6 +619,17 @@ pub(crate) fn repo_lock(id: &Id) -> Arc<tokio::sync::Mutex<()>> {
     REPO_LOCKS.handle(id.as_str())
 }
 
+/// Run a multi-step write (stash → operate → restore) in its own task so a
+/// dropped request cannot stop it half-way with the work parked in a stash;
+/// the guards moved into `f` are held until it ends (G-029).
+async fn run_to_end<T: Send + 'static>(
+    f: impl std::future::Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    tokio::spawn(f)
+        .await
+        .map_err(|e| Error::Internal(e.to_string()))?
+}
+
 /// Per-repo locks for the NETWORK legs (push, tag push, fetch, pull), kept
 /// apart from [`repo_lock`] so a push — up to the 180 s remote budget — no
 /// longer queues stage/commit/discard behind it. A push writes only
@@ -2678,9 +2689,9 @@ async fn repo_pull(
     // Pull writes the worktree AND the tracking refs: both locks, in the
     // fixed `repo_lock` → `remote_lock` order.
     let lock = repo_lock(&id);
-    let _g = lock.lock().await;
+    let _g = lock.lock_owned().await;
     let rlock = remote_lock(&id);
-    let _rg = rlock.lock().await;
+    let _rg = rlock.lock_owned().await;
     let (repo, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     let token = optional_token(&s, &user, &repo).await?;
     // Pull, then return the FRESH status so the UI's branch chip clears its
@@ -2699,15 +2710,16 @@ async fn repo_pull(
         None => git.pull_mode_default().await,
     };
     let before = crate::worktree_changes::before(&git).await;
-    let note = if body.auto_stash {
-        let (_, note) = git.pull_autostash_mode(token, mode).await?;
-        note
-    } else {
-        git.pull_outcome_mode(token, mode).await?;
-        None
-    };
-    drop(_rg);
-    drop(_g);
+    let (g, auto_stash) = (git.clone(), body.auto_stash);
+    let note = run_to_end(async move {
+        let _locks = (_g, _rg);
+        if auto_stash {
+            Ok(g.pull_autostash_mode(token, mode).await?.1)
+        } else {
+            g.pull_outcome_mode(token, mode).await.map(|_| None)
+        }
+    })
+    .await?;
     let bg_s = Arc::clone(&s);
     let bg_git = git.clone();
     tokio::spawn(async move {
@@ -2837,15 +2849,19 @@ async fn repo_checkout(
         return Err(Error::Invalid("branch must not be empty".into()).into());
     }
     let lock = repo_lock(&id);
-    let _g = lock.lock().await;
+    let _g = lock.lock_owned().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     let before = crate::worktree_changes::before(&git).await;
-    if req.auto_stash {
-        git.checkout_autostash(branch, req.create).await?;
-    } else {
-        git.checkout(branch, req.create).await?;
-    }
-    drop(_g);
+    let (g, branch) = (git.clone(), branch.to_string());
+    run_to_end(async move {
+        let _g = _g;
+        if req.auto_stash {
+            g.checkout_autostash(&branch, req.create).await.map(drop)
+        } else {
+            g.checkout(&branch, req.create).await
+        }
+    })
+    .await?;
     let bg_s = Arc::clone(&s);
     let bg_git = git.clone();
     tokio::spawn(async move {
@@ -3377,11 +3393,15 @@ async fn repo_merge(
     Json(req): Json<MergeBranchReq>,
 ) -> ApiResult<Json<MergeResult>> {
     let lock = repo_lock(&id);
-    let _g = lock.lock().await;
+    let _g = lock.lock_owned().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     Ok(Json(
-        git.merge_branch(&req.source, &req.target, req.strategy, req.auto_stash)
-            .await?,
+        run_to_end(async move {
+            let _g = _g;
+            git.merge_branch(&req.source, &req.target, req.strategy, req.auto_stash)
+                .await
+        })
+        .await?,
     ))
 }
 
