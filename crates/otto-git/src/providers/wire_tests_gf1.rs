@@ -259,3 +259,26 @@ async fn gitlab_inline_comment_on_a_moved_head_is_a_conflict() {
         .unwrap_err();
     assert!(matches!(err, otto_core::Error::Conflict(_)), "{err}");
 }
+
+/// G-389: a requested GitLab reviewer who has not answered is listed (not
+/// approved); one who approved is listed once.
+#[tokio::test]
+async fn gitlab_lists_requested_reviewers_who_have_not_answered() {
+    let server = MockServer::start().await;
+    let mr = "/api/v4/projects/gf1-rev%2Fapp/merge_requests/5";
+    ok_json(
+        &server,
+        "GET",
+        mr,
+        json!({ "iid": 5, "state": "opened", "sha": "abc1234",
+                "reviewers": [{ "id": 2, "name": "Bea" }, { "id": 3, "name": "Cy" }] }),
+    )
+    .await;
+    ok_json(&server, "GET", &format!("{mr}/approvals"), json!({ "approved_by": [{ "user": { "id": 3, "name": "Cy" } }] })).await;
+    ok_json(&server, "GET", &format!("{mr}/discussions"), json!([])).await;
+    let gl = super::gitlab::Gitlab::new("tok".into(), Some(server.uri()));
+    let d = gl.get_pr(&rr("gf1-rev"), 5).await.unwrap();
+    let rows: Vec<(&str, bool)> = d.reviewers.iter().map(|r| (r.name.as_str(), r.approved)).collect();
+    assert_eq!(rows, [("Cy", true), ("Bea", false)]);
+    assert_eq!(d.approved_by, ["Cy"]);
+}

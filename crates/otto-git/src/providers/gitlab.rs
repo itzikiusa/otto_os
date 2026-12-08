@@ -316,6 +316,38 @@ fn summary_from(v: &Value) -> PrSummary {
     }
 }
 
+/// Approvers (the approvals read is best effort: unreadable → none; GitLab
+/// has no per-approver timestamp) plus the MR's requested `reviewers[]` who
+/// have not approved yet, so "who is this waiting on" has an answer.
+fn reviewers_from(mr: &Value, approvals: Option<&Value>, me: Option<&Me>) -> (Vec<String>, Vec<PrReviewer>) {
+    let approvers: Vec<&Value> = approvals
+        .map_or(&[][..], |ap| varr(ap, &["approved_by"]))
+        .iter()
+        .filter_map(|e| e.get("user"))
+        .filter(|u| !vstr(u, &["name"]).is_empty())
+        .collect();
+    let row = |u: &Value, approved: bool| PrReviewer {
+        name: vstr(u, &["name"]),
+        approved,
+        changes_requested: false,
+        avatar_url: vstr_opt(u, &["avatar_url"]),
+        reviewed_at: None,
+        is_me: identity::is_me(me, &user_keys(u)),
+    };
+    let same = |a: &Value, b: &Value| {
+        let id = vu64(a, &["id"]);
+        (id > 0 && id == vu64(b, &["id"])) || vstr(a, &["name"]) == vstr(b, &["name"])
+    };
+    let mut reviewers: Vec<PrReviewer> = approvers.iter().map(|u| row(u, true)).collect();
+    reviewers.extend(
+        varr(mr, &["reviewers"])
+            .iter()
+            .filter(|u| !vstr(u, &["name"]).is_empty() && !approvers.iter().any(|a| same(a, u)))
+            .map(|u| row(u, false)),
+    );
+    (approvers.iter().map(|u| vstr(u, &["name"])).collect(), reviewers)
+}
+
 /// [`summary_from`] with `is_mine` and `asks_me` (a listed reviewer: the
 /// list carries no approvals) set from the stable ids.
 fn summary_for(v: &Value, me: Option<&Me>) -> PrSummary {
@@ -636,34 +668,7 @@ impl super::GitProvider for Gitlab {
         self.fill_reactions(r, number, &mut comments, &note_ids, me)
             .await;
 
-        // Approvals (best effort — endpoint exists on CE and SaaS).
-        // GitLab exposes no per-approver timestamp, so reviewed_at is None and
-        // anyone in approved_by is, by definition, an approver.
-        let (approved_by, reviewers): (Vec<String>, Vec<PrReviewer>) = match approvals {
-            Ok(ap) => {
-                let approved_by = varr(&ap, &["approved_by"])
-                    .iter()
-                    .map(|e| vstr(e, &["user", "name"]))
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                let reviewers = varr(&ap, &["approved_by"])
-                    .iter()
-                    .filter(|e| !vstr(e, &["user", "name"]).is_empty())
-                    .map(|e| PrReviewer {
-                        name: vstr(e, &["user", "name"]),
-                        approved: true,
-                        changes_requested: false,
-                        avatar_url: vstr_opt(e, &["user", "avatar_url"]),
-                        reviewed_at: None,
-                        is_me: e
-                            .get("user")
-                            .is_some_and(|u| identity::is_me(me, &user_keys(u))),
-                    })
-                    .collect();
-                (approved_by, reviewers)
-            }
-            Err(_) => (Vec::new(), Vec::new()),
-        };
+        let (approved_by, reviewers) = reviewers_from(&mr, approvals.as_ref().ok(), me);
 
         let mergeable = match vstr(&mr, &["merge_status"]).as_str() {
             "can_be_merged" => Some(true),
@@ -702,31 +707,7 @@ impl super::GitProvider for Gitlab {
         );
         let mr = mr?;
         let me = me.as_ref();
-        let (approved_by, reviewers): (Vec<String>, Vec<PrReviewer>) = match approvals {
-            Ok(ap) => {
-                let approved_by = varr(&ap, &["approved_by"])
-                    .iter()
-                    .map(|e| vstr(e, &["user", "name"]))
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                let reviewers = varr(&ap, &["approved_by"])
-                    .iter()
-                    .filter(|e| !vstr(e, &["user", "name"]).is_empty())
-                    .map(|e| PrReviewer {
-                        name: vstr(e, &["user", "name"]),
-                        approved: true,
-                        changes_requested: false,
-                        avatar_url: vstr_opt(e, &["user", "avatar_url"]),
-                        reviewed_at: None,
-                        is_me: e
-                            .get("user")
-                            .is_some_and(|u| identity::is_me(me, &user_keys(u))),
-                    })
-                    .collect();
-                (approved_by, reviewers)
-            }
-            Err(_) => (Vec::new(), Vec::new()),
-        };
+        let (approved_by, reviewers) = reviewers_from(&mr, approvals.as_ref().ok(), me);
         let mergeable = match vstr(&mr, &["merge_status"]).as_str() {
             "can_be_merged" => Some(true),
             "cannot_be_merged" => Some(false),
