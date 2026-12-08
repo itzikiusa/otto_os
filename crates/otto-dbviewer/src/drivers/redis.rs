@@ -277,10 +277,11 @@ impl Driver for RedisDriver {
                 let mut bare: Vec<String> = Vec::new();
                 for key in &scan.keys {
                     match key.split_once(':') {
-                        Some((prefix, _)) => {
+                        // A non-UTF-8 key (shown quoted) has no namespace pattern.
+                        Some((prefix, _)) if !key.starts_with('"') => {
                             *namespaces.entry(prefix.to_string()).or_insert(0) += 1;
                         }
-                        None => bare.push(key.clone()),
+                        _ => bare.push(key.clone()),
                     }
                 }
 
@@ -460,9 +461,10 @@ impl Driver for RedisDriver {
 
         // Trip 1 (DB-08): TYPE + TTL + OBJECT ENCODING pipelined. Trip 2: the
         // type-dependent length + preview, also pipelined where possible.
-        let (ty, ttl, encoding) = key_header(&mut conn, &key).await;
+        let raw = key_bytes(&key);
+        let (ty, ttl, encoding) = key_header(&mut conn, &raw).await;
         conn.ensure_alive()?;
-        let (length, preview) = length_and_preview(&mut conn, &key, &ty).await;
+        let (length, preview) = length_and_preview(&mut conn, &raw, &ty).await;
         conn.ensure_alive()?;
 
         let mut detail = ObjectDetail::new(key, NodeKind::Key);
@@ -857,9 +859,9 @@ async fn scan_keys(
         }
         cmd.arg("COUNT").arg(count);
 
-        let (next, batch): (u64, Vec<String>) =
+        let (next, batch): (u64, Vec<Vec<u8>>) =
             cmd.query_async(conn).await.map_err(types::upstream)?;
-        keys.extend(batch);
+        keys.extend(batch.into_iter().map(key_text));
         cursor = next;
 
         if keys.len() >= key_cap {
@@ -901,6 +903,31 @@ async fn build_key_nodes(
         nodes.push(truncation_hint(db, "More keys — refine the prefix"));
     }
     Ok(nodes)
+}
+
+/// A key as the tree shows it: verbatim when UTF-8, else the console's quoted
+/// `\xHH` form, which [`key_bytes`] (and the console) parse back to the bytes.
+fn key_text(raw: Vec<u8>) -> String {
+    String::from_utf8(raw).unwrap_or_else(|e| {
+        let mut s = String::from("\"");
+        for &b in e.as_bytes() {
+            match b {
+                b'"' | b'\\' => s.extend(['\\', b as char]),
+                0x20..=0x7e => s.push(b as char),
+                _ => s.push_str(&format!("\\x{b:02x}")),
+            }
+        }
+        s.push('"');
+        s
+    })
+}
+
+/// The bytes a tree key addresses: the inverse of [`key_text`].
+fn key_bytes(key: &str) -> Vec<u8> {
+    match try_split_args(key).as_deref() {
+        Ok([one]) if key.starts_with('"') && std::str::from_utf8(one).is_err() => one.clone(),
+        _ => key.as_bytes().to_vec(),
+    }
 }
 
 /// A passive (non-clickable, non-expandable) hint row appended to a truncated
@@ -1000,7 +1027,7 @@ async fn types_of(conn: &mut BoundedConnection, keys: &[String]) -> Vec<String> 
     for chunk in keys.chunks(KEY_LIST_CAP) {
         let mut pipe = redis::pipe();
         for key in chunk {
-            pipe.cmd("TYPE").arg(key);
+            pipe.cmd("TYPE").arg(key_bytes(key));
         }
         match pipe.query_async::<Vec<String>>(conn).await {
             Ok(mut types) if types.len() == chunk.len() => out.append(&mut types),
@@ -1013,7 +1040,7 @@ async fn types_of(conn: &mut BoundedConnection, keys: &[String]) -> Vec<String> 
 /// `TYPE`, `TTL` and `OBJECT ENCODING` for one key in a single pipelined
 /// round trip. Each reply is decoded independently, so one failing command
 /// (e.g. `OBJECT` disabled by ACL) degrades only its own field.
-async fn key_header(conn: &mut BoundedConnection, key: &str) -> (String, i64, Option<String>) {
+async fn key_header(conn: &mut BoundedConnection, key: &[u8]) -> (String, i64, Option<String>) {
     let mut pipe = redis::pipe();
     // Per-command errors come back in place (as `ServerError` values).
     pipe.ignore_errors();
@@ -1068,7 +1095,7 @@ fn decode_key_header(replies: Vec<RedisValue>) -> (String, i64, Option<String>) 
 /// previews are cursor scans, so they run after the length.
 async fn length_and_preview(
     conn: &mut BoundedConnection,
-    key: &str,
+    key: &[u8],
     ty: &str,
 ) -> (Option<i64>, JsonValue) {
     let len_cmd = match ty {
@@ -1122,7 +1149,7 @@ async fn length_and_preview(
 }
 
 /// `TYPE key` → "string"/"hash"/... ("none" when missing).
-async fn type_of(conn: &mut BoundedConnection, key: &str) -> String {
+async fn type_of(conn: &mut BoundedConnection, key: &[u8]) -> String {
     redis::cmd("TYPE")
         .arg(key)
         .query_async::<String>(conn)
@@ -1131,7 +1158,7 @@ async fn type_of(conn: &mut BoundedConnection, key: &str) -> String {
 }
 
 /// Length of the value sized appropriately for its type.
-async fn length_of(conn: &mut BoundedConnection, key: &str, ty: &str) -> Option<i64> {
+async fn length_of(conn: &mut BoundedConnection, key: &[u8], ty: &str) -> Option<i64> {
     let cmd = match ty {
         "string" => "STRLEN",
         "hash" => "HLEN",
@@ -1149,7 +1176,7 @@ async fn length_of(conn: &mut BoundedConnection, key: &str, ty: &str) -> Option<
 /// value can be hundreds of MB), `HSCAN`/`SSCAN` instead of `HGETALL`/`SMEMBERS`
 /// (a hash/set can hold millions of members), and range commands with an
 /// explicit stop for list/zset/stream.
-async fn preview_of(conn: &mut BoundedConnection, key: &str, ty: &str) -> JsonValue {
+async fn preview_of(conn: &mut BoundedConnection, key: &[u8], ty: &str) -> JsonValue {
     match ty {
         "string" => redis::cmd("GETRANGE")
             .arg(key)
@@ -1210,7 +1237,7 @@ async fn preview_of(conn: &mut BoundedConnection, key: &str, ty: &str) -> JsonVa
 /// collection the way `HGETALL`/`SMEMBERS` did.
 async fn scan_preview(
     conn: &mut BoundedConnection,
-    key: &str,
+    key: &[u8],
     cmd: &str,
     pairs: bool,
 ) -> JsonValue {
@@ -2591,6 +2618,26 @@ mod tests {
         let bounded = bounded_reply_to_result(attributed, 1);
         assert_eq!(bounded.rows, vec![vec![JsonValue::String("x".into())]]);
         assert!(bounded.truncated);
+    }
+
+    #[test]
+    fn key_ids_keep_slashes_and_non_utf8_bytes() {
+        // A key or namespace with `/` parses back whole from its node id.
+        for key in ["a/b:c", "cache:https://example.com/a"] {
+            let id = format!("kdb:0/key:{key}");
+            let path = NodePath::parse(&id);
+            assert_eq!(path.get("key"), Some(key));
+            assert_eq!(path.get("kdb"), Some("0"));
+            assert_eq!(path.to_id(), id);
+        }
+        assert_eq!(NodePath::parse("kdb:2/ns:http://x").get("ns"), Some("http://x"));
+        // A non-UTF-8 key is shown in the console's quoted form and addresses its exact bytes.
+        let raw = b"\xac\xed\x00\x05t\"q\\:x".to_vec();
+        let shown = key_text(raw.clone());
+        assert_eq!(shown, r#""\xac\xed\x00\x05t\"q\\:x""#);
+        assert_eq!(key_bytes(&shown), raw);
+        assert_eq!(key_text(b"plain".to_vec()), "plain");
+        assert_eq!(key_bytes("\"quoted\""), b"\"quoted\"");
     }
 
     #[test]
