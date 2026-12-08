@@ -49,3 +49,24 @@ async fn complete_merge_without_a_merge_commits_nothing() {
     assert!(matches!(err, Error::Conflict(_)), "{err:?}");
     assert_eq!(sh(&dir, &["rev-parse", "HEAD"]), head);
 }
+
+/// G-011: a registered root that lost its `.git` must fail, not act on the
+/// enclosing repository.
+#[tokio::test]
+async fn a_root_without_git_never_acts_on_the_enclosing_repo() {
+    let (_tmp, outer) = repo();
+    let inner = outer.join("inner");
+    std::fs::create_dir(&inner).unwrap();
+    std::fs::write(inner.join("f.txt"), "tracked\n").unwrap();
+    sh(&outer, &["add", "."]);
+    sh(&outer, &["commit", "-qm", "inner file"]);
+    std::fs::write(inner.join("f.txt"), "edited by the person\n").unwrap();
+    let git = LocalGit::new(&inner).at_root();
+    let err = git.status().await.unwrap_err();
+    assert!(matches!(err, Error::NotFound(_)), "{err:?}");
+    assert!(git.discard(&["f.txt".to_string()]).await.is_err());
+    assert_eq!(
+        std::fs::read_to_string(inner.join("f.txt")).unwrap(),
+        "edited by the person\n"
+    );
+}

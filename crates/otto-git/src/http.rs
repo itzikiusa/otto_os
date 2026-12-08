@@ -390,7 +390,7 @@ pub(crate) async fn repo_ctx(
     // hook files from inside its sandbox, and ottod runs git unconfined — so
     // its commit/merge/checkout skips in-work-tree hooks like any
     // daemon-internal call.
-    let git = LocalGit::new(&repo.path);
+    let git = LocalGit::new(&repo.path).at_root();
     // The credential class is the one the server's feature guard publishes for
     // every request (`otto_core::auth::RequestCredential`); with no request
     // scope (daemon-internal callers, a spawned task) it is not a person.

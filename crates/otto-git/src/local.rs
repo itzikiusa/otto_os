@@ -926,6 +926,9 @@ pub struct LocalGit {
     /// there can edit; daemon-initiated commits / merges / pushes (workflows,
     /// Run with Otto, swarm, scheduled tasks) run with hooks off in that case.
     pub(crate) person_initiated: bool,
+    /// `repo_path` is a registered work-tree root ([`Self::at_root`]): git
+    /// must not walk up into an enclosing repository when it lost its `.git`.
+    at_root: bool,
 }
 
 impl LocalGit {
@@ -935,7 +938,16 @@ impl LocalGit {
             git_bin: PathBuf::from("git"),
             budget_override: None,
             person_initiated: false,
+            at_root: false,
         }
+    }
+
+    /// Pin this handle to `repo_path` as the work-tree root (the git routes'
+    /// registered repos): a folder that stopped being a repository then fails
+    /// instead of status / discard / commit acting on the parent repository.
+    pub fn at_root(mut self) -> Self {
+        self.at_root = true;
+        self
     }
 
     /// Mark this handle as acting on a person's request (see
@@ -999,6 +1011,9 @@ impl LocalGit {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(parent) = self.repo_path.parent().filter(|_| self.at_root) {
+            cmd.env("GIT_CEILING_DIRECTORIES", parent);
+        }
         test_hermetic(cmd.as_std_mut());
         cmd
     }

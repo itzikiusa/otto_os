@@ -189,6 +189,11 @@ pub(crate) fn upstream_err(stderr: &str, stdout: &str, code: Option<i32>) -> Err
     // ("Please commit your changes…") on a different line from the "error:" it
     // leads with.
     let full = meaningful.join("\n");
+    if full.contains("not a git repository") {
+        return Error::NotFound(format!(
+            "not a Git repository any more — the folder has no .git (moved or deleted?): {pick}"
+        ));
+    }
     if local_refusal(&full) {
         return Error::Conflict(pick.to_string());
     }

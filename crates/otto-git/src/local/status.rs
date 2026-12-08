@@ -32,9 +32,10 @@ impl LocalGit {
 
     async fn status_with_cap(&self, cap: usize) -> Result<RepoStatusResp> {
         let key = format!(
-            "{}\0{}\0{cap}",
+            "{}\0{}\0{cap}\0{}",
             self.git_bin.display(),
-            self.path().display()
+            self.path().display(),
+            self.at_root
         );
         let git = self.clone();
         let shared = status_flights()
