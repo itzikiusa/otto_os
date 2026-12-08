@@ -4,6 +4,7 @@
 // detail), so node tests import it.
 import type { DbColumnDef } from '../../lib/api/types';
 import { columnKind } from './grid-format.ts';
+import { isAuto, isGenerated } from './insert-form.ts';
 
 /** The members of a MySQL `enum('a','b''c')` / `set(…)` type, or null. */
 export function enumValues(dataType: string | null | undefined): string[] | null {
@@ -39,4 +40,10 @@ export function draftError(value: string, typeHint: string | null | undefined, d
  *  NULL (which the column would refuse at apply time). */
 export function emptyIsText(typeHint: string | null | undefined, def?: DbColumnDef): boolean {
   return def?.nullable === false && columnKind(typeHint || def.data_type) === 'text';
+}
+
+/** Columns the engine fills (auto-increment, serial, generated): a duplicated
+ *  row leaves them out so it gets its own (C-293). */
+export function engineOwned(schema: readonly DbColumnDef[]): Set<string> {
+  return new Set(schema.filter((c) => isAuto(c) || isGenerated(c)).map((c) => c.name));
 }

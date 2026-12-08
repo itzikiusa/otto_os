@@ -273,15 +273,16 @@ export const sqlAdapter: EditAdapter = {
       .join('\n');
   },
 
-  /** Build an INSERT cloning a row. With a single (likely auto-increment) PK we
-   * omit it so identity regenerates; with a composite key we include every
-   * column so the user can adjust the key in the review SQL. */
+  /** Build an INSERT cloning a row. The engine-filled columns (`ctx.owned`:
+   * auto-increment, generated) are left out so they regenerate; without the
+   * schema a single PK is assumed to be one. Everything else — a composite or
+   * natural key included — is copied for the user to adjust in the review SQL. */
   buildDuplicate(rowIdx, ctx) {
-    const omitPk = ctx.target.pkCols.length === 1;
+    const omit = ctx.owned ?? new Set(ctx.target.pkCols.length === 1 ? ctx.target.pkCols : []);
     const cols: string[] = [];
     const vals: string[] = [];
     ctx.columns.forEach((c, i) => {
-      if (omitPk && ctx.target.pkCols.includes(c.name)) return; // single PK → regenerate
+      if (omit.has(c.name)) return; // the engine fills it
       cols.push(ctx.qid(c.name));
       vals.push(valueLiteral(ctx.engine, ctx.liveRows[rowIdx][i], c.type_hint));
     });

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { draftError, emptyIsText, enumValues } from '../src/modules/database/edit-check.ts';
+import { draftError, emptyIsText, engineOwned, enumValues } from '../src/modules/database/edit-check.ts';
 
 test('enum / set members: quotes doubled or escaped, commas inside members', () => {
   assert.deepEqual(enumValues("enum('a','b''c')"), ['a', "b'c"]);
@@ -31,4 +31,14 @@ test('emptyIsText: only NOT NULL text columns', () => {
   assert.equal(emptyIsText('VARCHAR', { name: 'v', data_type: 'varchar(9)', nullable: true }), false);
   assert.equal(emptyIsText('INT', { name: 'v', data_type: 'int', nullable: false }), false);
   assert.equal(emptyIsText('VARCHAR', undefined), false);
+});
+
+test('engineOwned: auto-increment, serial and generated columns', () => {
+  const cols = [
+    { name: 'id', data_type: 'int', nullable: false, extra: 'auto_increment' },
+    { name: 'pid', data_type: 'integer', nullable: false, default: "nextval('t_pid_seq'::regclass)" },
+    { name: 'full', data_type: 'varchar(9)', nullable: true, extra: 'STORED GENERATED' },
+    { name: 'code', data_type: 'varchar(9)', nullable: false },
+  ];
+  assert.deepEqual([...engineOwned(cols)], ['id', 'pid', 'full']);
 });

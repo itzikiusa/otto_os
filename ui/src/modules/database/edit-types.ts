@@ -71,6 +71,8 @@ export interface EditCtx {
   target: EditTarget;
   /** Identifier quoter for the active engine (double quotes on Postgres). */
   qid: (s: string) => string;
+  /** Engine-filled columns (auto-increment, generated) when the schema is known — Duplicate row omits them. */
+  owned?: ReadonlySet<string>;
 }
 
 export interface EditAdapter {

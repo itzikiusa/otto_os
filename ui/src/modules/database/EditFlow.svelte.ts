@@ -28,7 +28,7 @@ import { mongoCollectionForEdit, mongoStatementId } from './edit-mongo';
 import { InsertFlow } from './insert-flow.svelte';
 import { applyPatchAtPath, flattenPaths, valueKind } from '../../lib/jsonTree/expansion-plan';
 import { cellDraftTyped, typedRaw, typedToJs } from './edit-typed';
-import { draftError, emptyIsText, enumValues } from './edit-check';
+import { draftError, emptyIsText, engineOwned, enumValues } from './edit-check';
 import { toastError } from '../../lib/toastError';
 import { affectedCheck, batchFailure, completedRows, reviewBatchSql, unmatchedReport, type BatchFailure } from './review-batch';
 import { reconcileReviewDrafts, type ReviewTargetInfo } from './review-reconcile';
@@ -707,7 +707,7 @@ export class EditFlow {
     if (!this.result || !this.editTable || this.editPkCols.length === 0) return;
     const ctx = this.editCtx();
     if (!ctx) return;
-    const built = adapterFor(this.engine).buildDuplicate(rowIdx, ctx);
+    const built = adapterFor(this.engine).buildDuplicate(rowIdx, this.editSchema.length ? { ...ctx, owned: engineOwned(this.editSchema) } : ctx);
     if (built) this.openReview(built.title, built.sql);
   }
 
