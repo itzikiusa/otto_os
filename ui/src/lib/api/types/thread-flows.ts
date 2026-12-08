@@ -358,6 +358,7 @@ export interface FlowCheckEvidence {
   /** At most 2 KiB. */
   output_tail: string;
   value: number | null;
+  /** Names in the evidence store; round 0 (a task's own verification) names them `folder/name`. */
   files: string[];
   session_id: Id | null;
   at: string;

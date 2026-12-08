@@ -6373,7 +6373,9 @@ async fn a_ui_check_passes_only_on_a_copied_image() {
     let waiting = until(&svc, &id, RunStatus::WaitingInput).await;
     let [good, bad, many] = [0, 1, 2].map(|i| waiting.checks[i].clone());
     assert_eq!(good.status, CheckStatus::Passed);
-    assert_eq!(good.evidence[0].files, ["shot.png"]);
+    // The task's own verification (round 0) keeps its files in a folder of its own.
+    assert!(good.evidence[0].files[0].ends_with("/shot.png"));
+    assert_eq!(good.evidence.last().unwrap().files, ["shot.png"]);
     assert_eq!(good.evidence[0].kind, EvidenceKind::Image);
     let (bytes, kind) = svc
         .evidence_file(&id, &good.id, 1, "shot.png")
@@ -6436,7 +6438,9 @@ async fn a_ui_check_passes_on_an_html_snapshot_alone() {
     let waiting = until(&svc, &id, RunStatus::WaitingInput).await;
     let [good, big, outside] = [0, 1, 2].map(|i| waiting.checks[i].clone());
     assert_eq!(good.status, CheckStatus::Passed);
-    assert_eq!(good.evidence[0].files, ["page.html"]);
+    assert_eq!(good.evidence.last().unwrap().files, ["page.html"]);
+    let own = good.evidence[0].files[0].clone();
+    assert!(own.ends_with("/page.html"), "{own}");
     for refused in [&big, &outside] {
         assert_eq!(refused.status, CheckStatus::NeedsDecision);
         assert!(refused.evidence[0].files.is_empty());
@@ -6455,8 +6459,8 @@ async fn a_ui_check_passes_on_an_html_snapshot_alone() {
         disabled: false,
         created_at: Utc::now(),
     };
-    let res = crate::api_router(ctx)
-        .layer(axum::Extension(otto_core::auth::AuthUser(user)))
+    let res = crate::api_router(ctx.clone())
+        .layer(axum::Extension(otto_core::auth::AuthUser(user.clone())))
         .oneshot(
             axum::http::Request::get(format!(
                 "/thread-flows/{id}/checks/{}/evidence/1/page.html",
@@ -6477,6 +6481,21 @@ async fn a_ui_check_passes_on_an_html_snapshot_alone() {
     assert_eq!(header("x-content-type-options"), "nosniff");
     let body = to_bytes(res.into_body(), 1024).await.unwrap();
     assert_eq!(&body[..], b"<p>toggle</p>");
+    // A task verification's file is served by its encoded `folder/name`.
+    let res = crate::api_router(ctx)
+        .layer(axum::Extension(otto_core::auth::AuthUser(user)))
+        .oneshot(
+            axum::http::Request::get(format!(
+                "/thread-flows/{id}/checks/{}/evidence/0/{}",
+                good.id,
+                own.replace('/', "%2F")
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), axum::http::StatusCode::OK);
 }
 
 /// A check the regression pass reopens gets fresh fix rounds: it failed
@@ -6553,7 +6572,7 @@ async fn a_run_without_git_removes_the_evidence_folder_from_the_flow_folder() {
     let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
     let done = until(&svc, &id, RunStatus::Completed).await;
     assert_eq!(done.checks[0].status, CheckStatus::Passed);
-    assert_eq!(done.checks[0].evidence[0].files, ["shot.png"]);
+    assert_eq!(done.checks[0].evidence.last().unwrap().files, ["shot.png"]);
     assert!(!folder.join(".otto-flow-evidence").exists());
 }
 
@@ -6804,6 +6823,37 @@ async fn a_tasks_own_failing_check_goes_back_to_its_thread_then_integrates() {
     // Both turns' work was integrated once, after the checks passed.
     let text = std::fs::read_to_string(fs.path().join("repo/a.txt")).unwrap();
     assert_eq!(text.matches("work").count(), 2, "{text}");
+}
+
+#[tokio::test]
+async fn each_task_verification_keeps_its_own_evidence_files() {
+    let checklist = json!([{"title":"Settings shows the toggle","kind":"ui"}]);
+    // The same file name each time: failed, then passed on the task's copy,
+    // then passed again in Verify.
+    let executor = checklist_executor(
+        plan(checklist, true, json!({})),
+        Arc::new(|turn, n, ids, count| {
+            let dir = turn.cwd.join(".otto-flow-evidence").join(&ids[0]);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("shot.png"), format!("shot {count}")).unwrap();
+            let rows = vec![json!({"id":ids[0],"passed":count > 1,"files":["shot.png"]})];
+            verifier_output(turn, n, rows, Vec::new())
+        }),
+    );
+    let (svc, id, _fs) = start_checklist_run(executor, json!({})).await;
+    let done = until(&svc, &id, RunStatus::Completed).await;
+    let check = &done.checks[0];
+    assert_eq!(rounds(check), [(0, false), (0, true), (1, true)]);
+    for (e, want) in check.evidence.iter().zip(["shot 1", "shot 2", "shot 3"]) {
+        let name = &e.files[0];
+        let (bytes, _) = svc
+            .evidence_file(&id, &check.id, e.round, name)
+            .await
+            .unwrap();
+        assert_eq!(bytes, want.as_bytes(), "{name}");
+    }
+    assert_ne!(check.evidence[0].files, check.evidence[1].files);
+    assert_eq!(check.evidence[2].files, ["shot.png"]);
 }
 
 #[tokio::test]

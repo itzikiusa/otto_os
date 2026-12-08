@@ -286,9 +286,13 @@ impl Stage<'_> {
                 } else {
                     check.attempts + 1
                 };
+                // A task's own verification runs more than once at round 0:
+                // each run keeps its files in a folder of its own.
+                let sub = (scope.round == 0).then(|| folder_of(&scope.tag));
                 let files = match reply {
                     Some(reply) if !reply.files.is_empty() => {
-                        self.copy_evidence(&folder, &check.id, attempt, &reply.files, started)
+                        let sub = sub.as_deref();
+                        self.copy_evidence(&folder, &check.id, attempt, sub, &reply.files, started)
                             .await
                     }
                     _ => Vec::new(),
@@ -608,11 +612,13 @@ impl Stage<'_> {
     /// Copy the named evidence files of one check into the evidence store:
     /// regular files directly in the check's evidence folder, written in this
     /// round, of an accepted type, at most 5 MB each (HTML 2 MB) and ten per round.
+    /// With `sub` they go to that folder of the round and are named `sub/name`.
     async fn copy_evidence(
         &self,
         folder: &Path,
         check: &str,
         round: u32,
+        sub: Option<&str>,
         names: &[String],
         since: DateTime<Utc>,
     ) -> Vec<String> {
@@ -626,7 +632,10 @@ impl Stage<'_> {
         if !source.starts_with(&base) {
             return Vec::new();
         }
-        let target = self.service.evidence_dir(&self.run.id, check, round);
+        let mut target = self.service.evidence_dir(&self.run.id, check, round);
+        if let Some(sub) = sub {
+            target.push(sub);
+        }
         let _ = tokio::fs::remove_dir_all(&target).await;
         let prefix = format!("{EVIDENCE_DIR}/{check}/");
         let mut copied = Vec::new();
@@ -660,7 +669,10 @@ impl Stage<'_> {
                 copied.push(name.to_string());
             }
         }
-        copied
+        match sub {
+            Some(sub) => copied.iter().map(|name| format!("{sub}/{name}")).collect(),
+            None => copied,
+        }
     }
 
     /// Ask why each stuck check still fails, then hand them to the person.
@@ -1020,6 +1032,16 @@ fn batches(checks: &[ThreadFlowCheck]) -> Vec<Vec<ThreadFlowCheck>> {
         }
     }
     out
+}
+
+/// A short folder name for one verification's evidence (its checkpoint tag).
+fn folder_of(tag: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(tag)
+        .iter()
+        .take(4)
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// A short key for these checks as they are now: an edit gives a new one.

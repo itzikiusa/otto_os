@@ -583,6 +583,8 @@ test('monitorAlerts + default tab: a stuck check and an unanswered human check n
 
 test('evidencePath encodes every part', () => {
   assert.equal(model.evidencePath({ run_id: 'r 1', id: 'c/1' }, 2, 'shot a.png'), '/thread-flows/r%201/checks/c%2F1/evidence/2/shot%20a.png');
+  // A task verification's `folder/name` stays one segment.
+  assert.equal(model.evidencePath({ run_id: 'r', id: 'c' }, 0, '6fbe88f6/shot.png'), '/thread-flows/r/checks/c/evidence/0/6fbe88f6%2Fshot.png');
 });
 
 test('evidenceView: images are thumbnails, HTML pages render sandboxed, the rest open as files', () => {

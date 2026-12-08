@@ -302,23 +302,24 @@
                     {#each ev.files as f (f)}
                       {@const path = evidencePath(c, ev.round, f)}
                       {@const view = evidenceView(f)}
+                      {@const label = f.slice(f.lastIndexOf('/') + 1)}
                       {#if view === 'image'}
-                        <button type="button" class="fcl-thumb" title="Open {f}" onclick={(e) => { const img = e.currentTarget.querySelector('img'); if (img?.src) lightbox = { src: img.src, alt: f }; }}>
-                          <img alt={f} use:blobSrc={path} />
+                        <button type="button" class="fcl-thumb" title="Open {label}" onclick={(e) => { const img = e.currentTarget.querySelector('img'); if (img?.src) lightbox = { src: img.src, alt: label }; }}>
+                          <img alt={label} use:blobSrc={path} />
                         </button>
                       {:else if view === 'html'}
                         {#await authedText(path)}
-                          <div class="fcl-page"><Skeleton rows={1} height={240} label={f} /></div>
+                          <div class="fcl-page"><Skeleton rows={1} height={240} label={label} /></div>
                         {:then text}
                           <div class="fcl-page" data-testid="flow-evidence-html">
-                            <div class="fcl-page-frame"><HtmlFrame {path} content={text} name={f} controls={false} /></div>
-                            <button type="button" class="btn small ghost" onclick={() => (page = { path, name: f, text })}><Icon name="maximize" size={12} />Open large</button>
+                            <div class="fcl-page-frame"><HtmlFrame {path} content={text} name={label} controls={false} /></div>
+                            <button type="button" class="btn small ghost" onclick={() => (page = { path, name: label, text })}><Icon name="maximize" size={12} />Open large</button>
                           </div>
                         {:catch}
-                          <p class="fcl-dim">Couldn’t load {f}.</p>
+                          <p class="fcl-dim">Couldn’t load {label}.</p>
                         {/await}
                       {:else}
-                        <button type="button" class="btn small ghost" onclick={() => void openFile(path)}><Icon name="file" size={12} />{f}</button>
+                        <button type="button" class="btn small ghost" onclick={() => void openFile(path)}><Icon name="file" size={12} />{label}</button>
                       {/if}
                     {/each}
                   </div>
