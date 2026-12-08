@@ -603,6 +603,8 @@ async fn import_reconciliation_create_update_skip_preserves_secret_and_reports_i
     assert_eq!(result["skipped"], serde_json::json!(["skipped"]));
     assert_eq!(result["failed"].as_array().unwrap().len(), 1);
     let updated = ctx.svc.get(&saved.id).await.unwrap();
+    // C-466: Update refreshes the endpoint; the profile keeps its own name.
+    assert_eq!(updated.name, "original");
     assert_eq!(
         updated.params,
         serde_json::json!({"host":"after", "advanced":"keep"})

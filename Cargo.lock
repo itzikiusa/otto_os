@@ -4322,9 +4322,12 @@ dependencies = [
 name = "otto-connections"
 version = "0.7.0"
 dependencies = [
+ "aes",
  "axum",
+ "cbc",
  "chrono",
  "futures-util",
+ "hex",
  "http-body-util",
  "otto-core",
  "otto-keychain",

@@ -7,6 +7,7 @@ import type {
   ConnectionKind,
   ConnectionSection,
   Environment,
+  ImportCreateItem,
   ImportCreateResult,
   ParsedConnection,
 } from '../../lib/api/types';
@@ -18,6 +19,8 @@ export type ImportRowAction = 'create' | 'update' | 'skip';
 export interface ImportRowOutcome {
   status: 'created' | 'updated' | 'skipped' | 'failed';
   error?: string;
+  /** The saved profile, for created and updated rows. */
+  conn?: Connection;
 }
 
 export interface SavedConnectionIndex {
@@ -75,6 +78,7 @@ export function summarizeParams(kind: ConnectionKind | null, raw: Record<string,
 
 /** The environment an imported row starts with: Production when its name or endpoint reads as prod, else Dev. */
 export function defaultImportEnvironment(c: ParsedConnection): Environment {
+  if (c.environment) return c.environment;
   const p = (c.params ?? {}) as Record<string, unknown>;
   return PROD_NAME_RE.test(`${c.name} ${String(p.host ?? '')} ${String(p.conn_string ?? '')}`) ? 'prod' : 'dev';
 }
@@ -168,12 +172,79 @@ export function computeSelectionSummary(
   };
 }
 
-/** Map a batch `ImportCreateResult` back onto the submitted preview row indices. */
+/** True when a row will arrive without a password it needs (none in the source, or the person chose not to save it). */
+export function stillNeedsPassword(c: ParsedConnection, savePasswords: boolean): boolean {
+  return c.needs_password || (!!c.saved_password && !savePasswords);
+}
+
+/** The create/update item for one preview row. An update keeps the target's
+ *  name (so pointing a row at "orders-prod" never renames it); a saved
+ *  password travels only on create, and only when the person keeps it. */
+export function buildImportItem(
+  c: ParsedConnection & { kind: ConnectionKind },
+  action: 'create' | 'update',
+  o: { target?: Connection; environment: Environment; savePassword: boolean; sectionId?: string },
+): ImportCreateItem {
+  const item: ImportCreateItem = { name: c.name, kind: c.kind, params: c.params, action };
+  if (action === 'update' && o.target) {
+    item.name = o.target.name;
+    item.target_id = o.target.id;
+  } else {
+    item.environment = o.environment;
+    if (c.read_only != null) item.read_only = c.read_only;
+    if (o.savePassword && c.saved_password) item.saved_password = c.saved_password;
+  }
+  if (o.sectionId) item.section_id = o.sectionId;
+  return item;
+}
+
+/** Walk a source folder path ("Prod/EU") down from `rootId` through the saved
+ *  sections: the deepest section that exists and the names still to create. */
+export function resolveFolder(
+  sections: readonly ConnectionSection[],
+  rootId: string | null,
+  path: string,
+): { id: string | null; missing: string[] } {
+  const names = path.split('/').map((s) => s.trim()).filter(Boolean);
+  let id = rootId;
+  for (let i = 0; i < names.length; i++) {
+    const hit = sections.find((s) => (s.parent_id ?? null) === id && s.name === names[i]);
+    if (!hit) return { id, missing: names.slice(i) };
+    id = hit.id;
+  }
+  return { id, missing: [] };
+}
+
+/** Section ids for source folder paths under `rootId`, creating the missing
+ *  sections in order through `create`. Empty paths are ignored. */
+export async function folderSections(
+  paths: Iterable<string>,
+  sections: readonly ConnectionSection[],
+  rootId: string | null,
+  create: (name: string, parentId: string | null) => Promise<ConnectionSection>,
+): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  const known = [...sections];
+  for (const path of new Set(paths)) {
+    let { id, missing } = resolveFolder(known, rootId, path);
+    for (const name of missing) {
+      const sec = await create(name, id);
+      known.push(sec);
+      id = sec.id;
+    }
+    if (id && path) out.set(path, id);
+  }
+  return out;
+}
+
+/** Map a batch `ImportCreateResult` back onto the submitted preview row indices.
+ *  Updates match their target id (an update keeps the target's name). */
 export function reconcileImportResults(
   rows: readonly ParsedConnection[],
   submittedIndices: readonly number[],
   actions: readonly ImportRowAction[],
   res: ImportCreateResult,
+  targets: readonly string[] = [],
 ): Map<number, ImportRowOutcome> {
   const outcomes = new Map<number, ImportRowOutcome>();
   const createdPool = [...res.created];
@@ -203,13 +274,18 @@ export function reconcileImportResults(
       continue;
     }
     if (act === 'update') {
-      if (takeConn(updatedPool, row)) {
-        outcomes.set(rowIdx, { status: 'updated' });
+      const byId = updatedPool.findIndex((c) => c.id === targets[rowIdx]);
+      const conn = byId >= 0 ? updatedPool.splice(byId, 1)[0] : takeConn(updatedPool, row);
+      if (conn) {
+        outcomes.set(rowIdx, { status: 'updated', conn });
         continue;
       }
-    } else if (takeConn(createdPool, row)) {
-      outcomes.set(rowIdx, { status: 'created' });
-      continue;
+    } else {
+      const conn = takeConn(createdPool, row);
+      if (conn) {
+        outcomes.set(rowIdx, { status: 'created', conn });
+        continue;
+      }
     }
     const fail = takeFailure(row.name);
     if (fail) {
