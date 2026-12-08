@@ -4857,6 +4857,14 @@ impl LocalGit {
                 // None = a staged squash (or nothing): require actual staged
                 // changes so this can't produce a confusing git error.
                 if self.op_in_progress().await.is_none() {
+                    // Staged changes alone are not a squash: the merge was
+                    // finished elsewhere and these are the next commit's.
+                    if !self.squash_pending().await {
+                        return Err(Error::Conflict(
+                            "no merge in progress — it was already finished; nothing to conclude"
+                                .into(),
+                        ));
+                    }
                     let (staged_empty, ..) =
                         self.run_raw(&["diff", "--cached", "--quiet"], &[]).await?;
                     if staged_empty {
@@ -5156,6 +5164,10 @@ mod tests;
 #[cfg(test)]
 #[path = "local/sweep_ignored_tests.rs"]
 mod sweep_ignored_tests;
+
+#[cfg(test)]
+#[path = "local/engine_safety_tests.rs"]
+mod engine_safety_tests;
 
 /// Merged marks, the up-to-date merge guard and the launcher-file sweep.
 /// Kept beside the code (not in `local/tests.rs`) so each fix carries the

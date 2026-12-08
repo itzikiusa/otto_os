@@ -1,0 +1,51 @@
+//! Git engine safety fixes (batch GE1): each test fails without its fix.
+//! Real throwaway repositories under the system temp dir.
+
+use super::*;
+
+fn sh(dir: &Path, args: &[&str]) -> String {
+    let mut cmd = std::process::Command::new("git");
+    test_hermetic(&mut cmd);
+    let out = cmd
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(args)
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn repo() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(tmp.path()).unwrap().join("repo");
+    std::fs::create_dir(&dir).unwrap();
+    sh(&dir, &["init", "-q", "-b", "main"]);
+    sh(&dir, &["config", "user.email", "otto@test.local"]);
+    sh(&dir, &["config", "user.name", "Otto Test"]);
+    sh(&dir, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+    sh(&dir, &["add", "."]);
+    sh(&dir, &["commit", "-qm", "init"]);
+    (tmp, dir)
+}
+
+/// G-062: "Complete merge" with no merge (and no squash) pending must not
+/// commit whatever happens to be staged.
+#[tokio::test]
+async fn complete_merge_without_a_merge_commits_nothing() {
+    let (_tmp, dir) = repo();
+    std::fs::write(dir.join("next.txt"), "next commit\n").unwrap();
+    sh(&dir, &["add", "next.txt"]);
+    let head = sh(&dir, &["rev-parse", "HEAD"]);
+    let err = LocalGit::new(&dir)
+        .merge_commit(Some("Merge x".into()))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+    assert_eq!(sh(&dir, &["rev-parse", "HEAD"]), head);
+}
