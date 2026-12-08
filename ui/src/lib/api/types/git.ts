@@ -613,6 +613,8 @@ export interface BranchDeleteResult {
   error: string | null;
   /** Refused as not fully merged — retry with `force` after consent. */
   needs_force: boolean;
+  /** The deleted local branch's tip (recreate it there to undo). Absent otherwise. */
+  tip?: string;
 }
 
 export interface BranchDeleteResp {

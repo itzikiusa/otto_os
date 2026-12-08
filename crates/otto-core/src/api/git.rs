@@ -327,6 +327,9 @@ pub struct BranchDeleteResult {
     /// retry with `force` after the user agrees to drop those commits.
     #[serde(default)]
     pub needs_force: bool,
+    /// The deleted local branch's tip: recreating it there undoes the delete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tip: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -125,9 +125,19 @@
     }
   }
 
+  /** G-006: recreate the deleted local branches at the tips the daemon reported. */
+  async function restore(rs: BranchDeleteResult[]): Promise<void> {
+    let status: RepoStatusResp | null = null;
+    for (const r of rs) status = await api.post<RepoStatusResp>(`/repos/${repoId}/branch`, { name: r.name, start_point: r.tip, checkout: false });
+    if (status) ondone(status);
+    toasts.success(`Restored ${plural(rs.length, 'local branch', 'local branches')}`);
+  }
+
   function report(rs: BranchDeleteResult[]): void {
     const s = summarizeDelete(rs);
-    if (s.failed.length === 0) toasts.success(`Deleted ${plural(s.okCount, 'branch', 'branches')}`);
+    const back = rs.filter((r) => r.local_deleted && r.tip);
+    const action = back.length > 0 ? { label: rs.some((r) => r.remote_deleted) ? 'Restore local' : 'Undo', run: () => restore(back) } : undefined;
+    if (s.failed.length === 0) toasts.push('success', `Deleted ${plural(s.okCount, 'branch', 'branches')}`, undefined, 8000, { action });
     else if (s.okCount > 0) toasts.warn(`Deleted ${s.okCount} of ${rs.length}`, `${plural(s.failed.length, 'branch', 'branches')} failed — see the list`);
     else toasts.error('No branches deleted', `${plural(s.failed.length, 'branch', 'branches')} failed — see the list`);
   }
