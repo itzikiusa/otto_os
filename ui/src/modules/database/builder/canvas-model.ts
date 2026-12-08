@@ -1,5 +1,5 @@
 // Bridges the builder's JOIN canvas (cards + drawn edges) and its clause
-// model (sql-builder.ts). Pure; type-only imports, so node:test can load it.
+// model (model.ts). Pure; type-only imports, so node:test can load it.
 
 import type {
   BuilderQuery,
@@ -11,7 +11,7 @@ import type {
   JoinType,
   OrderItem,
   SelectItem,
-} from './sql-builder';
+} from './model';
 
 /** A table card on the canvas. `db` is the schema/database qualifier ('' =
  *  the connection's implicit one); `columns` come from its object detail. */
