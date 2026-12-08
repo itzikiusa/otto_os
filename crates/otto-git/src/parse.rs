@@ -112,13 +112,16 @@ fn parse_status_entry(line: &str) -> Option<FileChange> {
         }
         'u' => {
             // u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>
-            let path = line.splitn(11, ' ').nth(10)?;
+            let mut it = line.splitn(11, ' ');
+            let xy = it.nth(1)?;
+            let path = it.nth(8)?;
             Some(FileChange {
                 path: path.to_string(),
                 orig_path: None,
                 kind: "conflicted".into(),
                 staged: false,
                 unstaged: true,
+                xy: Some(xy.to_string()),
             })
         }
         '?' => {
@@ -129,6 +132,7 @@ fn parse_status_entry(line: &str) -> Option<FileChange> {
                 kind: "untracked".into(),
                 staged: false,
                 unstaged: true,
+                xy: None,
             })
         }
         _ => None, // '!' ignored entries, headers
@@ -177,6 +181,7 @@ fn change_from_xy(xy: &str, path: String, orig_path: Option<String>) -> FileChan
         kind: kind.into(),
         staged: x != '.',
         unstaged: y != '.',
+        xy: Some(xy.to_string()),
     }
 }
 
@@ -2301,6 +2306,21 @@ submodule.other.url=https://example.com/other.git
         assert!(d.files.iter().all(|f| f.hunks_omitted == Some(true)));
         assert_eq!((d.total_added, d.total_deleted), (Some(4), Some(3)));
         assert!(parse_raw_numstat(b"").files.is_empty());
+    }
+
+    #[test]
+    fn status_keeps_both_letters_and_the_conflict_kind() {
+        let row = |l: &str| parse_status_entry(l).unwrap();
+        let u = row("u DU N... 100644 100644 000000 100644 a b c conf.txt");
+        assert_eq!((u.path.as_str(), u.xy.as_deref()), ("conf.txt", Some("DU")));
+        let am = row("1 AM N... 000000 100644 100644 0 a new file.rs");
+        assert_eq!(
+            (am.path.as_str(), am.xy.as_deref()),
+            ("new file.rs", Some("AM"))
+        );
+        let t = row("1 .T N... 100644 100644 120000 a a link");
+        assert_eq!((t.kind.as_str(), t.xy.as_deref()), ("modified", Some(".T")));
+        assert_eq!(row("? x").xy, None);
     }
 
     #[test]

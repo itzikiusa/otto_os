@@ -115,6 +115,11 @@ pub struct FileChange {
     pub kind: String,
     pub staged: bool,
     pub unstaged: bool,
+    /// Git's two status letters, index then worktree (`git status
+    /// --porcelain=v2`: "AM", ".T" for a type change, "UD" deleted by them…).
+    /// Absent for untracked files and older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xy: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

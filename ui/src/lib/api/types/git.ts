@@ -352,7 +352,7 @@ export interface FileChange {
   orig_path: string | null;
   kind: 'modified' | 'added' | 'deleted' | 'renamed' | 'untracked' | 'conflicted';
   staged: boolean;
-  unstaged: boolean;
+  unstaged: boolean; xy?: string; // git's index+worktree letters: "AM", ".T", "UD" (absent: untracked, older daemons)
 }
 
 /** Multi-step git operation a worktree can be in the middle of. */

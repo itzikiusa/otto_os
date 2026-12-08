@@ -31,7 +31,7 @@
   import { wipRowNav } from './wip/wipRowNav';
   import { wipLineCounts } from './wip/wipLineCounts.svelte';
   import {
-    AUTO_COLLAPSE_FILES, KIND_WORD, bucketChanges, buildTree, listRows, splitCommitMessage, splitPath, treeRows, wipCountInputs,
+    AUTO_COLLAPSE_FILES, KIND_WORD, bucketChanges, conflictWord, buildTree, listRows, splitCommitMessage, splitPath, treeRows, wipCountInputs,
     type LineCounts, type Row, type TFolder, type WipSection as Section,
   } from './wip/wipTree';
   import { openWipFileMenu, openWipFolderMenu } from './wip/wipMenus';
@@ -872,7 +872,7 @@
               <span class="wp-ckind" title={KIND_WORD.conflicted} aria-hidden="true">!</span>
               <button class="wp-cname" onclick={() => onresolve?.()} title="Resolve {c.path} in the conflict resolver">
                 <span class="wp-cfile" dir="ltr">{parts.name}</span>
-                {#if parts.dir}<span class="wp-cdir" dir="ltr">{parts.dir}</span>{/if}
+                {#if parts.dir}<span class="wp-cdir" dir="ltr">{parts.dir}</span>{/if}{#if conflictWord(c.xy)}<span class="wp-cdir">{conflictWord(c.xy)}</span>{/if}
               </button>
               <button class="btn small ghost" title="Keep your version (ours)" onclick={() => void takeSide(c.path, 'ours')}>Ours</button>
               <button class="btn small ghost" title="Keep their version (theirs)" onclick={() => void takeSide(c.path, 'theirs')}>Theirs</button>
