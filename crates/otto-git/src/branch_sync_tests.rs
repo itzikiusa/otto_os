@@ -295,3 +295,49 @@ async fn pr_head_ref_uses_origin_branch_when_it_is_the_head_else_the_pull_ref() 
     let r = git.pr_head_ref(7, None, None, None).await.unwrap();
     assert_eq!(head_of(&fx.work, &r), fork);
 }
+
+#[tokio::test]
+async fn fast_forward_branch_moves_only_a_behind_branch_checked_out_nowhere() {
+    let fx = fixture();
+    push_from_other(&fx, "y", "y1.txt");
+    sh(&fx.work, &["fetch", "-q", "origin"]);
+    sh(&fx.work, &["branch", "--track", "y", "origin/y"]);
+    let tip = push_from_other(&fx, "y", "y2.txt");
+    sh(&fx.work, &["fetch", "-q", "origin"]);
+    let git = LocalGit::new(&fx.work);
+
+    // Behind, checked out nowhere: moved to the upstream tip.
+    git.fast_forward_branch("y").await.unwrap();
+    assert_eq!(head_of(&fx.work, "refs/heads/y"), tip);
+
+    // Diverged: refused with the reason, local commit kept.
+    sh(&fx.work, &["checkout", "-q", "y"]);
+    let mine = commit(&fx.work, "local.txt", "local only");
+    sh(&fx.work, &["checkout", "-q", "main"]);
+    push_from_other(&fx, "y", "y3.txt");
+    sh(&fx.work, &["fetch", "-q", "origin"]);
+    let err = git.fast_forward_branch("y").await.unwrap_err().to_string();
+    assert!(err.contains("commits its upstream lacks"), "{err}");
+    assert_eq!(head_of(&fx.work, "refs/heads/y"), mine);
+
+    // Behind but checked out in another worktree: refused, not moved.
+    push_from_other(&fx, "z", "z1.txt");
+    sh(&fx.work, &["fetch", "-q", "origin"]);
+    sh(&fx.work, &["branch", "--track", "z", "origin/z"]);
+    let wt = fx.work.parent().unwrap().join("wt-z");
+    sh(
+        &fx.work,
+        &["worktree", "add", "-q", wt.to_str().unwrap(), "z"],
+    );
+    let z_old = head_of(&fx.work, "refs/heads/z");
+    push_from_other(&fx, "z", "z2.txt");
+    sh(&fx.work, &["fetch", "-q", "origin"]);
+    let err = git.fast_forward_branch("z").await.unwrap_err().to_string();
+    assert!(err.contains("checked out in"), "{err}");
+    assert_eq!(head_of(&fx.work, "refs/heads/z"), z_old);
+
+    // The current branch is checked out too: pull is its update.
+    push_from_other(&fx, "main", "m.txt");
+    sh(&fx.work, &["fetch", "-q", "origin"]);
+    assert!(git.fast_forward_branch("main").await.is_err());
+}

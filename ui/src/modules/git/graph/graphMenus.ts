@@ -42,6 +42,7 @@ export function createGraphMenus(h: GraphMenusHost, a: GraphActions) {
     createTagAt,
     createBranchFrom,
     renameBranch,
+    fastForward,
     deleteLocalBranch,
     deleteRemoteBranch,
     pushTag,
@@ -283,6 +284,11 @@ export function createGraphMenus(h: GraphMenusHost, a: GraphActions) {
           icon: 'merge',
           action: () => void rebaseOnto(b.name),
         });
+      }
+      // Behind and nothing of its own: catch it up without switching to it.
+      if (!isCurrent && !wtElsewhere && b.upstream && b.behind > 0 && b.ahead === 0) {
+        const up = b.upstream;
+        items.push({ label: `Fast-forward to ${up}`, icon: 'arrowDown', action: () => void fastForward(b.name, up) });
       }
       items.push({ separator: true });
       items.push({

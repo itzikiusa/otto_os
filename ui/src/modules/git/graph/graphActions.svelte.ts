@@ -176,6 +176,12 @@ export function createGraphActions(h: GraphActionsHost) {
     );
   }
 
+  /** Move a branch you are not on up to its upstream (G-193); the daemon
+   *  refuses (with the reason) anything that is not a clean fast-forward. */
+  async function fastForward(name: string, upstream: string): Promise<void> {
+    await mutate('/branch/fast-forward', { name }, 'Branch fast-forwarded', `${name} → ${upstream}`);
+  }
+
   /** `remote` names WHICH remote the `alsoRemote` half deletes on; it is sent
    *  as `remote_name` on both the safe and the forced request (the daemon
    *  otherwise defaults to origin). */
@@ -574,6 +580,7 @@ export function createGraphActions(h: GraphActionsHost) {
     createTagAt,
     createBranchFrom,
     renameBranch,
+    fastForward,
     deleteLocalBranch,
     deleteRemoteBranch,
     pushTag,

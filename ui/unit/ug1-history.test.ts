@@ -129,3 +129,39 @@ test('G-335: a walk to an abbreviated sha finds its commit, and the jump selects
   assert.equal(d.heldSha('abcdef0'), full);
   assert.equal(d.heldSha('abcdef9'), null);
 });
+
+function branchMenuItems(b: Record<string, unknown>, worktreeBranch?: string) {
+  const menus: { label?: string; action?: () => void }[][] = [];
+  const calls: unknown[][] = [];
+  const mod = loadSource(git('graph/graphMenus.ts'), {
+    '../../../lib/contextmenu.svelte': { ctxMenu: { show: (_e: unknown, items: { label?: string }[]) => menus.push(items) } },
+    '../../../lib/stores/ui.svelte': { ui: {} },
+    '../refTracking': loadSource(git('refTracking.ts'), {}),
+    '../../../lib/diff/gitBridge.svelte': { gitBridge: {} },
+  });
+  const wt = new Map(worktreeBranch ? [[worktreeBranch, { path: '/wt', branch: worktreeBranch }]] : []);
+  const host = {
+    repoId: 'r1', onmergerequest: undefined, refs: null, selectedCommit: null,
+    worktreeByBranch: wt, worktreeBranches: new Set(wt.keys()),
+    refKnowledge: { remoteNames: new Set(), localNames: new Set(['main', b.name]), currentBranch: 'main' },
+    baseBranch: 'main', canOpenPr: false, openCreatePr() {}, chipsFor: () => [], setCleanupBase: async () => {},
+  };
+  const actions = new Proxy({}, { get: (_t, name) => (...args: unknown[]) => calls.push([name, ...args]) });
+  mod.createGraphMenus(host, actions).branchMenu({}, { is_current: false, remote: false, ...b });
+  return { items: menus[0], calls };
+}
+
+test('G-193: a behind, unshared branch offers "Fast-forward to <upstream>"; diverged, current or held ones do not', () => {
+  const { items, calls } = branchMenuItems({ name: 'feat', upstream: 'origin/feat', behind: 3, ahead: 0 });
+  const ff = items.find((i) => i.label === 'Fast-forward to origin/feat');
+  assert.ok(ff, items.map((i) => i.label).join(' | '));
+  ff!.action!();
+  assert.equal(JSON.stringify(calls), JSON.stringify([['fastForward', 'feat', 'origin/feat']]));
+  const none = (b: Record<string, unknown>, wt?: string) =>
+    !branchMenuItems(b, wt).items.some((i) => i.label?.startsWith('Fast-forward'));
+  assert.ok(none({ name: 'feat', upstream: 'origin/feat', behind: 3, ahead: 1 }));
+  assert.ok(none({ name: 'feat', upstream: 'origin/feat', behind: 0, ahead: 0 }));
+  assert.ok(none({ name: 'feat', upstream: null, behind: 3, ahead: 0 }));
+  assert.ok(none({ name: 'main', upstream: 'origin/main', behind: 3, ahead: 0 }));
+  assert.ok(none({ name: 'feat', upstream: 'origin/feat', behind: 3, ahead: 0 }, 'feat'));
+});
