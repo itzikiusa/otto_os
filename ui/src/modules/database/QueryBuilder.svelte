@@ -28,8 +28,15 @@
   import { loadErrorText } from '../../lib/loadError';
   import Modal from '../../lib/components/Modal.svelte';
   import JoinForm from './builder/JoinForm.svelte';
+  import ClausePanel from './builder/ClausePanel.svelte';
+  import BuilderListForm from './builder/BuilderListForm.svelte';
+  import { viewport } from '../../lib/stores/viewport.svelte';
+  import CondGroupEditor from './builder/CondGroupEditor.svelte';
+  import { addCond, addRaw } from './builder/clause-ui';
   import OpenNotice from './builder/OpenNotice.svelte';
   import { canvasGeometry, cardH, freeSlot, CARD_W, ROW_H } from './builder/canvas-geometry';
+  import { fitTransform } from '../../lib/canvas/pointerZoom';
+  import { panDelta } from '../../lib/canvas/panKeys';
   import { highlightSql } from './builder/sql-highlight';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { toasts } from '../../lib/toast.svelte';
@@ -302,10 +309,25 @@
     ({ tables, edges, clauses, db: selectedDb } = JSON.parse(json) as BuilderDoc);
   }
   let rootEl = $state<HTMLDivElement | null>(null);
+  /** ⌘= ⌘− ⌘0 anywhere in the builder outside text; F on the canvas fits. */
+  function zoomKey(e: KeyboardEvent): boolean {
+    if (isTextEntry(e.target as Element) || e.altKey) return false;
+    const mod = e.metaKey || e.ctrlKey;
+    const act = mod && (e.key === '=' || e.key === '+') ? () => zoomBy(1.25)
+      : mod && e.key === '-' ? () => zoomBy(1 / 1.25)
+      : mod && e.key === '0' ? () => void setZoom(1)
+      : !mod && !e.shiftKey && (e.key === 'f' || e.key === 'F') && e.target === canvasEl ? () => void fit()
+      : null;
+    if (!act) return false;
+    e.preventDefault();
+    act();
+    return true;
+  }
   $effect(() => {
     const el = rootEl;
     const onHost = (e: Event): void => stepHistory((e as CustomEvent<'undo' | 'redo'>).detail);
     const onKey = (e: KeyboardEvent): void => {
+      if (zoomKey(e)) return;
       const action = historyKeyAction(e);
       if (!action || isTextEntry(e.target as Element)) return;
       e.preventDefault();
@@ -394,8 +416,9 @@
     const alias = uniqueAlias(t.label, taken);
     const uid = nid('tbl');
     const first = tables.length === 0;
-    const slot = freeSlot(tables.map((c) => ({ x: c.x, y: c.y, h: cardH(c) })), { x: canvasEl?.scrollLeft ?? 0, y: canvasEl?.scrollTop ?? 0 });
+    const slot = freeSlot(tables.map((c) => ({ x: c.x, y: c.y, h: cardH(c) })), { x: (canvasEl?.scrollLeft ?? 0) / zoom, y: (canvasEl?.scrollTop ?? 0) / zoom });
     tables = [...tables, cardFrom(null, { uid, db: dbName(selectedDb), table: t.label, alias, path: t.path, ...slot })];
+    revealSlot(slot);
     importError = null;
     const detail = await database.fetchObject(t.path);
     tables = tables.map((c) => (c.uid === uid ? cardFrom(detail, c) : c));
@@ -412,6 +435,14 @@
     }
   }
   const aliasOf = (uid: string): string => tables.find((t) => t.uid === uid)?.alias ?? '';
+  /** Cards drawn in full up to here; past it, off-view cards are culled (2.8). */
+  const CULL_AFTER = 20;
+  /** A card's rows: all, or with "Show selected only" the selected and joined ones (2.8). */
+  function shownCols(t: CardTable): { name: string; type: string }[] {
+    if (!t.selectedOnly || !t.columns) return t.columns ?? [];
+    const joined = new Set(edges.flatMap((e) => [e.fromUid === t.uid ? e.fromCol : '', e.toUid === t.uid ? e.toCol : '']));
+    return t.columns.filter((c) => joined.has(c.name) || isSelected(t.alias, c.name));
+  }
   /** The card ⋯ menu: FROM table, related tables, CROSS join, join condition, remove. */
   async function cardMenu(e: MouseEvent, t: CardTable, ti: number): Promise<void> {
     const el = e.currentTarget as HTMLElement;
@@ -422,6 +453,8 @@
       { separator: true },
       { label: 'Join condition…', disabled: ti === 0 || unreached.some((u) => u.uid === t.uid), action: () => openOnEditor(t.uid) },
       { label: 'Cross join (no condition)', disabled: ti === 0, checked: t.joinType === 'CROSS', action: () => (tables = tables.map((x) => (x.uid === t.uid ? { ...x, joinType: x.joinType === 'CROSS' ? undefined : 'CROSS' } : x))) },
+      { separator: true },
+      { label: 'Show selected only', checked: !!t.selectedOnly, action: () => (tables = tables.map((x) => (x.uid === t.uid ? { ...x, selectedOnly: !x.selectedOnly || undefined } : x))) },
       { separator: true },
       { label: 'Remove table', icon: 'trash', action: () => removeTable(t.uid) },
     ]);
@@ -494,180 +527,11 @@
       (t.columns ?? []).map((c) => ({ key: `${t.alias}.${c.name}`, alias: t.alias, column: c.name, type: c.type })),
     ),
   );
-  const typeByKey = $derived(new Map(colOptions.map((o) => [o.key, o.type])));
-  const kindOf = (r: ColRef): ReturnType<typeof valueKind> => valueKind(typeByKey.get(refKey(r)));
-  const firstRef = (): ColRef | null => (colOptions[0] ? { alias: colOptions[0].alias, column: colOptions[0].column } : null);
-
-  // ── SELECT list ─────────────────────────────────────────────────────────────
-  function addColumnItem(): void {
-    const r = firstRef();
-    if (r) clauses.select = [...clauses.select, { kind: 'column', id: nid('s'), ref: r }];
-  }
-  function addAggregate(): void {
-    clauses.select = [...clauses.select, { kind: 'aggregate', id: nid('s'), fn: 'COUNT', ref: null, as: 'count' }];
-    autoGroup();
-  }
-  function addExpression(): void {
-    clauses.select = [...clauses.select, { kind: 'expr', id: nid('s'), sql: '', as: '' }];
-  }
-  function moveSelect(i: number, d: number): void {
-    const j = i + d;
-    if (j < 0 || j >= clauses.select.length) return;
-    const next = clauses.select.slice();
-    [next[i], next[j]] = [next[j], next[i]];
-    clauses.select = next;
-  }
-  function removeSelect(id: string): void {
-    clauses.select = clauses.select.filter((s) => s.id !== id);
-    clauses.orderBy = clauses.orderBy.filter((o) => !(o.target.kind === 'select' && o.target.id === id));
-  }
-  function setAggFn(it: Extract<SelectItem, { kind: 'aggregate' }>, fn: AggFn): void {
-    const wasDefault = !it.as || it.as === defaultAggAlias(it.fn, it.ref);
-    it.fn = fn;
-    if (fn !== 'COUNT' && !it.ref) {
-      const r = colOptions.find((o) => valueKind(o.type) === 'number') ?? colOptions[0];
-      if (r) it.ref = { alias: r.alias, column: r.column };
-    }
-    if (wasDefault) it.as = defaultAggAlias(fn, it.ref);
-  }
-  function setAggArg(it: Extract<SelectItem, { kind: 'aggregate' }>, key: string): void {
-    const wasDefault = !it.as || it.as === defaultAggAlias(it.fn, it.ref);
-    it.ref = key === '*' ? null : parseKey(key);
-    if (wasDefault) it.as = defaultAggAlias(it.fn, it.ref);
-  }
-  /** First aggregate on a query with plain columns and no GROUP BY yet: group
-   *  by those columns (the SQL would be rejected otherwise). Visible, editable. */
-  function autoGroup(): void {
-    if (clauses.groupBy.length) return;
-    const q = toQuery(dialect ?? 'mysql', tables, edges, clauses);
-    clauses.groupBy = suggestGroupBy(q);
-  }
-
-  // ── Conditions (WHERE / HAVING) ─────────────────────────────────────────────
-  function newCond(having: boolean): Condition | null {
-    const r = firstRef();
-    if (!r) return null;
-    if (having) return { kind: 'cond', id: nid('c'), target: { ref: { ...r, column: '*' }, fn: 'COUNT' }, op: '>', value: '' };
-    return { kind: 'cond', id: nid('c'), target: { ref: r }, op: opsFor(kindOf(r))[0], value: '' };
-  }
-  function addCond(g: CondGroup, having: boolean): void {
-    const c = newCond(having);
-    if (c) g.items.push(c);
-  }
-  /** A verbatim predicate (`created_at > now() - interval 7 day`, #157). */
-  function addRaw(g: CondGroup): void {
-    g.items.push({ kind: 'raw', id: nid('r'), sql: '' });
-  }
-  /** Compare with another column instead of a value (and back). */
-  function toggleRight(c: Condition): void {
-    if (c.right) delete c.right;
-    else {
-      const r = firstRef();
-      if (r) c.right = r;
-    }
-  }
-  function setOp(c: Condition, op: Op): void {
-    c.op = op;
-    if (!CMP.has(op)) delete c.right;
-  }
-  function addGroup(g: CondGroup, having: boolean): void {
-    const inner = emptyGroup(g.conj === 'AND' ? 'OR' : 'AND');
-    const c = newCond(having);
-    if (c) inner.items.push(c);
-    g.items.push(inner);
-  }
-  function removeAt(g: CondGroup, i: number): void {
-    g.items.splice(i, 1);
-  }
-  /** Removing a row destroys its focused Remove button (keyed lists), so focus
-   *  would fall to <body> mid-builder (WCAG 2.4.3). After the removal, focus
-   *  the Remove on the row now at that index, else the previous row's, else
-   *  the list's Add button. Buttons of one list share `data-qb-remove={key}`;
-   *  its Add button carries `data-qb-add={key}`. */
-  async function removeRow(e: MouseEvent, remove: () => void): Promise<void> {
-    const btn = e.currentTarget as HTMLElement;
-    const key = CSS.escape(btn.dataset.qbRemove ?? '');
-    const root: ParentNode = btn.closest('.builder') ?? document;
-    const removers = () => [...root.querySelectorAll<HTMLElement>(`[data-qb-remove="${key}"]`)];
-    const idx = removers().indexOf(btn);
-    remove();
-    await tick();
-    const rows = removers();
-    const next = rows[Math.min(Math.max(idx, 0), rows.length - 1)] ?? root.querySelector<HTMLElement>(`[data-qb-add="${key}"]`);
-    next?.focus();
-  }
-  /** Row name for a condition's Remove button ("Remove condition on users.id"). */
-  function condName(c: Condition): string {
-    const col = c.target.ref.column === '*' ? 'rows' : refKey(c.target.ref);
-    return c.target.fn ? `${c.target.fn}(${col})` : col;
-  }
-  function condKind(c: Condition): ReturnType<typeof valueKind> {
-    if (c.target.fn && c.target.fn !== 'MIN' && c.target.fn !== 'MAX') return 'number';
-    return kindOf(c.target.ref);
-  }
-  function setCondCol(c: Condition, key: string): void {
-    c.target = { ...c.target, ref: key === '*' ? { alias: c.target.ref.alias, column: '*' } : parseKey(key) };
-    const allowed = opsFor(condKind(c));
-    if (!allowed.includes(c.op)) c.op = allowed[0];
-  }
-  /** HAVING aggregate change: only COUNT takes `*`; others need a column. */
-  function setHavingFn(c: Condition, fn: AggFn): void {
-    let ref = c.target.ref;
-    if (fn !== 'COUNT' && ref.column === '*') {
-      const r = colOptions.find((o) => valueKind(o.type) === 'number') ?? colOptions[0];
-      if (r) ref = { alias: r.alias, column: r.column };
-    }
-    c.target = { ref, fn };
-  }
-  function setListText(c: Condition, text: string): void {
-    c.value = text;
-    c.values = splitList(text);
-  }
-  const placeholderFor = (k: ReturnType<typeof valueKind>): string =>
-    k === 'number' ? '0' : k === 'time' ? '2026-01-01' : k === 'bool' ? 'true' : 'value';
-  function countConds(g: CondGroup): number {
-    return g.items.reduce((n, it) => n + (it.kind === 'group' ? countConds(it) : 1), 0);
-  }
-
-  // ── GROUP BY / ORDER BY ─────────────────────────────────────────────────────
-  function addGroupBy(key: string): void {
-    if (!key || clauses.groupBy.some((r) => refKey(r) === key)) return;
-    clauses.groupBy = [...clauses.groupBy, parseKey(key)];
-  }
-  function removeGroupBy(i: number): void {
-    clauses.groupBy = clauses.groupBy.filter((_, j) => j !== i);
-  }
-  function orderKey(o: OrderItem): string {
-    return o.target.kind === 'select' ? `sel:${o.target.id}` : `col:${refKey(o.target.ref)}`;
-  }
-  function setOrderTarget(o: OrderItem, key: string): void {
-    o.target = key.startsWith('sel:') ? { kind: 'select', id: key.slice(4) } : { kind: 'column', ref: parseKey(key.slice(4)) };
-  }
-  function addOrder(): void {
-    const agg = clauses.select.find((s) => s.kind === 'aggregate');
-    const r = firstRef();
-    const target: OrderItem['target'] | null = agg ? { kind: 'select', id: agg.id } : r ? { kind: 'column', ref: r } : null;
-    if (target) clauses.orderBy = [...clauses.orderBy, { id: nid('o'), target, dir: agg ? 'DESC' : 'ASC', nulls: 'default' }];
-  }
-  function moveOrder(i: number, d: number): void {
-    const j = i + d;
-    if (j < 0 || j >= clauses.orderBy.length) return;
-    const next = clauses.orderBy.slice();
-    [next[i], next[j]] = [next[j], next[i]];
-    clauses.orderBy = next;
-  }
-  function selectLabel(s: SelectItem): string {
-    if (s.as?.trim()) return s.as.trim();
-    if (s.kind === 'column') return refKey(s.ref);
-    if (s.kind === 'aggregate') return `${s.fn}(${s.ref ? refKey(s.ref) : '*'})`;
-    return s.sql.trim() || 'expression';
-  }
-
   // ── Edges (drawing joins) ───────────────────────────────────────────────────
   function canvasPoint(ev: { clientX: number; clientY: number }): { x: number; y: number } {
     const rect = canvasEl?.getBoundingClientRect();
     if (!rect || !canvasEl) return { x: 0, y: 0 };
-    return { x: ev.clientX - rect.left + canvasEl.scrollLeft, y: ev.clientY - rect.top + canvasEl.scrollTop };
+    return { x: (ev.clientX - rect.left + canvasEl.scrollLeft) / zoom, y: (ev.clientY - rect.top + canvasEl.scrollTop) / zoom };
   }
   function startDrag(ev: PointerEvent, uid: string): void {
     if (ev.button !== 0) return;
@@ -735,7 +599,7 @@
     pending = null;
     pendingPt = null;
   }
-  const geo = canvasGeometry(cardX, cardY, bodyHeight, bodyScroll);
+  const geo = canvasGeometry(cardX, cardY, bodyHeight, bodyScroll, shownCols);
   const contentSize = $derived(geo.contentSize(tables));
   const edgePaths = $derived(geo.edgePaths(tables, edges));
   const pendingPath = $derived.by(() => {
@@ -768,8 +632,206 @@
       })),
       { separator: true },
       { label: 'Edit condition…', action: () => openOnEditor((reach.get(edge.fromUid) ?? 0) > (reach.get(edge.toUid) ?? 0) ? edge.fromUid : edge.toUid) },
-      { label: 'Remove join', icon: 'trash', action: () => (edges = edges.filter((x) => x.id !== id)) },
+      { label: 'Remove join', icon: 'trash', action: () => removeEdge(id) },
     ]);
+  }
+  function removeEdge(id: string): void {
+    edges = edges.filter((x) => x.id !== id);
+    announce('Join removed');
+  }
+  /** The toolbar's ⋯: the rest of the FK suggestions, Copy SQL, Clear. */
+  function barMenu(e: MouseEvent): void {
+    ctxMenu.showAt(e.currentTarget as HTMLElement, [
+      ...suggestions.slice(1).map((s) => ({ label: `Join on ${s.label}`, icon: 'merge', action: () => void applySuggestion(s) })),
+      ...(suggestions.length > 1 ? [{ separator: true }] : []),
+      { label: 'Copy SQL', icon: 'copy', disabled: !sql, action: () => void copySql() },
+      { label: 'Clear the builder', icon: 'trash', disabled: !tables.length, action: clearCanvas },
+    ], { align: 'end' });
+  }
+
+  // ── Zoom / pan / fit (visual-builder.md 2.3) ──────────────────────────────
+  // The canvas stays a native scroll container; its content is scaled, so
+  // card drag, drag-to-join and the edge badges keep one coordinate space
+  // (canvasPoint divides by the zoom).
+  const ZOOM_MIN = 0.25;
+  const ZOOM_MAX = 2;
+  let zoom = $state(1);
+  async function setZoom(z: number, at?: { x: number; y: number }): Promise<void> {
+    const el = canvasEl;
+    const next = Math.round(Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, z)) * 100) / 100;
+    if (!el || next === zoom) return;
+    const r = el.getBoundingClientRect();
+    const cx = at ? at.x - r.left : el.clientWidth / 2;
+    const cy = at ? at.y - r.top : el.clientHeight / 2;
+    const px = (el.scrollLeft + cx) / zoom;
+    const py = (el.scrollTop + cy) / zoom;
+    zoom = next;
+    await tick();
+    el.scrollLeft = px * next - cx;
+    el.scrollTop = py * next - cy;
+  }
+  const zoomBy = (f: number): void => void setZoom(zoom * f);
+  /** Scroll a new card's slot into view (else, past 20 cards, it is culled unseen). */
+  function revealSlot(p: { x: number; y: number }): void {
+    const el = canvasEl;
+    if (!el) return;
+    const x = p.x * zoom;
+    const y = p.y * zoom;
+    if (x < el.scrollLeft || x + CARD_W * zoom > el.scrollLeft + el.clientWidth) el.scrollLeft = x - 24;
+    if (y < el.scrollTop || y + 120 * zoom > el.scrollTop + el.clientHeight) el.scrollTop = y - 24;
+  }
+  /** Every card in view, never above 100 % (fitTransform, shared with the diagram canvases). */
+  async function fit(): Promise<void> {
+    const el = canvasEl;
+    if (!el || !tables.length) return;
+    const minX = Math.min(...tables.map(cardX));
+    const minY = Math.min(...tables.map(cardY));
+    const w = Math.max(...tables.map((t) => cardX(t) + CARD_W)) - minX + 48;
+    const h = Math.max(...tables.map((t) => cardY(t) + cardH(t))) - minY + 48;
+    zoom = Math.round(Math.max(ZOOM_MIN, Math.min(1, fitTransform(el.clientWidth, el.clientHeight, w, h).scale)) * 100) / 100;
+    await tick();
+    el.scrollLeft = (minX - 24) * zoom;
+    el.scrollTop = (minY - 24) * zoom;
+  }
+  // Fit once on open, when every card's columns are in (a restored doc or a parsed statement).
+  let fitted = false;
+  $effect(() => {
+    if (fitted || !ready || importing || !canvasEl || tables.some((t) => !t.columns)) return;
+    fitted = true; // an empty canvas counts: adding the first card must not re-zoom
+    if (!tables.length) return;
+    untrack(() => void fit());
+  });
+  /** Canvas keys, and ⌘/pinch-wheel zoom (non-passive, so it can stop the page zoom). */
+  function canvasKeys(el: HTMLElement): () => void {
+    el.tabIndex = 0; // one tab stop (set here: a static tabindex on role=application trips the a11y lint)
+    el.addEventListener('keydown', onCanvasKey);
+    el.addEventListener('wheel', onCanvasWheel, { passive: false });
+    return () => {
+      el.removeEventListener('keydown', onCanvasKey);
+      el.removeEventListener('wheel', onCanvasWheel);
+    };
+  }
+  function onCanvasWheel(e: WheelEvent): void {
+    if (!e.ctrlKey && !e.metaKey) return; // a plain wheel scrolls; pinch arrives as ctrl+wheel
+    e.preventDefault();
+    void setZoom(zoom * Math.exp(-e.deltaY * 0.01), { x: e.clientX, y: e.clientY });
+  }
+  /** Past 20 cards, cards outside the view (plus a margin) are not drawn. */
+  let viewBox = $state({ x: 0, y: 0, w: 0, h: 0 });
+  $effect(() => {
+    const el = canvasEl;
+    if (!el) return;
+    let raf = 0;
+    const read = (): void => {
+      raf = 0;
+      viewBox = { x: el.scrollLeft, y: el.scrollTop, w: el.clientWidth, h: el.clientHeight };
+    };
+    const schedule = (): void => { if (!raf) raf = requestAnimationFrame(read); };
+    read();
+    el.addEventListener('scroll', schedule, { passive: true });
+    const ro = new ResizeObserver(schedule);
+    ro.observe(el);
+    return () => { if (raf) cancelAnimationFrame(raf); el.removeEventListener('scroll', schedule); ro.disconnect(); };
+  });
+  const culled = $derived.by(() => {
+    if (tables.length <= CULL_AFTER) return new Set<string>();
+    const v = viewBox;
+    const m = 200;
+    const out = (t: CardTable): boolean =>
+      cardX(t) * zoom > v.x + v.w + m || (cardX(t) + CARD_W) * zoom < v.x - m || cardY(t) * zoom > v.y + v.h + m || (cardY(t) + cardH(t)) * zoom < v.y - m;
+    return new Set(tables.filter((t) => t.uid !== dragUid && out(t)).map((t) => t.uid));
+  });
+
+  // ── Keyboard on the canvas (visual-builder.md 2.9) ────────────────────────
+  // The canvas is one tab stop; `kb` is the card (col null) or column the
+  // arrows reached, exposed through aria-activedescendant.
+  let kb = $state<{ uid: string; col: string | null } | null>(null);
+  /** A keyboard join in progress: its first column. */
+  let kbJoin = $state<{ uid: string; col: string } | null>(null);
+  const kbId = $derived.by(() => {
+    const t = kb && tables.find((x) => x.uid === kb!.uid);
+    if (!t || !kb) return undefined;
+    if (kb.col === null) return `qb-card-${t.uid}`;
+    const i = shownCols(t).findIndex((c) => c.name === kb!.col);
+    return i < 0 ? undefined : `qb-col-${t.uid}-${i}`;
+  });
+  const canvasSummary = $derived(
+    `${tables.length} ${tables.length === 1 ? 'table' : 'tables'}, ${edges.length} ${edges.length === 1 ? 'join' : 'joins'}, ${clauses.select.filter((s) => s.kind === 'column').length} columns selected`,
+  );
+  function describeKb(): string {
+    const t = kb && tables.find((x) => x.uid === kb!.uid);
+    if (!t || !kb) return '';
+    if (kb.col === null) return `Table ${t.table}${t.alias !== t.table ? ` as ${t.alias}` : ''}, ${t.columns?.length ?? 0} columns`;
+    const c = t.columns?.find((x) => x.name === kb!.col);
+    return `${t.alias}.${kb.col}, ${c?.type ?? ''}, ${isSelected(t.alias, kb.col) ? 'selected' : 'not selected'}`;
+  }
+  function moveKb(dx: number, dy: number): void {
+    if (!tables.length) return;
+    const ti = Math.max(0, tables.findIndex((t) => t.uid === kb?.uid));
+    if (!kb || dx) {
+      const t = tables[kb ? (ti + dx + tables.length) % tables.length : 0];
+      // A join in progress lands on a column of the next card.
+      kb = { uid: t.uid, col: kbJoin ? (shownCols(t)[0]?.name ?? null) : null };
+    } else {
+      const cols = shownCols(tables[ti]);
+      const ci = kb.col === null ? -1 : cols.findIndex((c) => c.name === kb!.col);
+      const next = ci + dy;
+      kb = { uid: kb.uid, col: next < 0 ? null : (cols[Math.min(next, cols.length - 1)]?.name ?? null) };
+    }
+    void tick().then(() => {
+      if (kbId) document.getElementById(kbId)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    });
+    announce(describeKb());
+  }
+  function onCanvasKey(e: KeyboardEvent): void {
+    if (e.target !== canvasEl) return; // keys inside a card's own inputs stay theirs
+    const t = kb ? tables.find((x) => x.uid === kb!.uid) : undefined;
+    const arrows: Record<string, [number, number]> = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+    if (arrows[e.key] && !e.altKey && !e.metaKey && !e.ctrlKey) {
+      e.preventDefault();
+      if (!tables.length) {
+        const d = panDelta(e);
+        if (d) canvasEl?.scrollBy(d.dx, d.dy);
+        return;
+      }
+      moveKb(...arrows[e.key]);
+    } else if (e.key === 'Escape' && kbJoin) {
+      e.preventDefault();
+      kbJoin = null;
+      announce('Join canceled');
+    } else if (!t || !kb) {
+      return;
+    } else if (e.key === ' ' && kb.col) {
+      e.preventDefault();
+      toggleCol(t.alias, kb.col);
+      announce(describeKb());
+    } else if (e.key === 'Enter' && kb.col) {
+      e.preventDefault();
+      if (!kbJoin) {
+        kbJoin = { uid: t.uid, col: kb.col };
+        announce(`Join ${t.alias}.${kb.col} to… Pick a column of another table with the arrows, Enter to join, Escape to cancel.`);
+      } else if (kbJoin.uid !== t.uid) {
+        pending = { fromUid: kbJoin.uid, fromCol: kbJoin.col, side: 'r' };
+        commitConnect(t.uid, kb.col);
+        pending = null;
+        announce(`Inner join ${aliasOf(kbJoin.uid)}.${kbJoin.col} = ${t.alias}.${kb.col}. The join badge sets the type.`);
+        kbJoin = null;
+      }
+    } else if (e.key === 'Delete' || e.key === 'Backspace') {
+      e.preventDefault();
+      const ti = tables.indexOf(t);
+      removeTable(t.uid);
+      announce(`Removed ${t.alias}`);
+      const next = tables[Math.min(ti, tables.length - 1)];
+      kb = next ? { uid: next.uid, col: null } : null;
+    } else if (e.key === 'F2') {
+      e.preventDefault();
+      document.querySelector<HTMLInputElement>(`#qb-card-${CSS.escape(t.uid)} .alias-input`)?.select();
+    } else if ((e.key === 'F10' && e.shiftKey) || e.key === 'ContextMenu') {
+      e.preventDefault();
+      const btn = document.querySelector<HTMLElement>(`#qb-card-${CSS.escape(t.uid)} [aria-haspopup="menu"]`);
+      if (btn) void cardMenu({ currentTarget: btn } as unknown as MouseEvent, t, tables.indexOf(t));
+    }
   }
 
   // ── The ON condition of one joined card: its drawn pairs (operator) plus
@@ -800,7 +862,6 @@
   const sql = $derived(query ? buildSelect(query) : '');
   const issues = $derived(query ? validate(query) : []);
 
-  const sqlTokens = $derived(highlightSql(sql));
   async function copySql(): Promise<void> {
     try {
       await copyTextOrThrow(sql);
@@ -917,26 +978,61 @@
   <div class="builder" data-undo-host tabindex="-1" bind:this={rootEl} role="region" aria-label="Visual query builder">
     <div class="main" bind:this={mainEl}>
       <OpenNotice {dialect} {textOnly} {rewrite} oneditsql={onsql} onsource={() => void useAsSource()} oneditvisually={() => { rewrite = null; baseline = null; }} />
+      {#if viewport.isPhone}
+        <BuilderListForm {tables} {edges} {joinTypes} {suggestions} {isSelected} ontoggle={toggleCol}
+          onjointype={(id, t) => (edges = setJoinType(edges, id, t))} onremove={removeTable}
+          onsuggest={(i) => void applySuggestion(suggestions[i])} onaddjoin={() => (joinOpen = true)} onaddtable={() => (paletteOpen = true)} />
+      {:else}
+      <!-- ── Toolbar row: every canvas control sits here, never over the cards ── -->
+      <div class="qb-bar" inert={!!rewrite} role="toolbar" aria-label="Canvas" data-testid="qb-bar">
+        <button class="btn small" aria-pressed={paletteOpen} onclick={() => (paletteOpen = !paletteOpen)} title="Add tables to the canvas (⌥⌘B)" data-testid="qb-tables-toggle">
+          <Icon name="plus" size={12} />Table
+        </button>
+        {#if tables.length > 1}
+          <button class="btn small" onclick={() => (joinOpen = true)} title="Join two columns without dragging">
+            <Icon name="merge" size={12} />Add join…
+          </button>
+        {/if}
+        {#if suggestions[0]}
+          {@const s = suggestions[0]}
+          <button class="fk-chip" onclick={() => applySuggestion(s)} title="Join on this foreign key{suggestions.length > 1 ? ` (${suggestions.length - 1} more under ⋯)` : ''}">
+            <Icon name="merge" size={12} />{s.label}
+          </button>
+        {/if}
+        {#if unreached.length}
+          <span class="cb-warn" title="Not joined — left out of the SQL"><Icon name="warning" size={12} />Not joined: {unreached.map((t) => t.alias).join(', ')}</span>
+        {/if}
+        <span class="grow"></span>
+        <div class="zoom" role="group" aria-label="Zoom">
+          <button class="icon-btn" onclick={() => zoomBy(1 / 1.25)} aria-label="Zoom out" title="Zoom out (⌘−)"><Icon name="minus" size={12} /></button>
+          <button class="zoom-pct mono" onclick={() => void setZoom(1)} aria-label="Zoom {Math.round(zoom * 100)} percent — reset to 100%" title="Actual size (⌘0)">{Math.round(zoom * 100)}%</button>
+          <button class="icon-btn" onclick={() => zoomBy(1.25)} aria-label="Zoom in" title="Zoom in (⌘=)"><Icon name="plus" size={12} /></button>
+          <button class="icon-btn" onclick={() => void fit()} disabled={!tables.length} aria-label="Fit every card in view" title="Fit (F)"><Icon name="maximize" size={12} /></button>
+        </div>
+        <button class="icon-btn" onclick={barMenu} aria-haspopup="menu" aria-label="More builder actions" title="More"><Icon name="more" size={14} /></button>
+      </div>
       <!-- ── Canvas ──────────────────────────────────────────────────────── -->
       <div class="canvas" style={canvasH ? `flex: 0 0 ${canvasH}px` : ''} inert={!!rewrite}>
-        <button class="btn small qb-tables-toggle" aria-pressed={paletteOpen} onclick={() => (paletteOpen = !paletteOpen)} title="Add tables to the canvas (⌥⌘B)" data-testid="qb-tables-toggle">
-          <Icon name="grid" size={12} /> Tables
-        </button>
+        <!-- One tab stop (visual-builder.md 2.9): the canvas keeps focus and
+             points at the card or column the arrows reached. -->
         <div
           class="canvas-scroll"
           class:dragging={dragUid !== null || pending !== null}
           role="application"
-          aria-label="Join canvas — drag from one column’s dot to another table’s column to join"
+          aria-label="Join canvas — {canvasSummary}. Arrows move between tables and columns, Space ticks, Enter joins, Delete removes, F2 renames, Shift+F10 opens the menu."
           bind:this={canvasEl}
           onpointermove={onCanvasMove}
           onpointerup={onCanvasUp}
           onpointercancel={onCanvasUp}
+          {@attach canvasKeys}
+          {@attach (el) => (kbId ? el.setAttribute('aria-activedescendant', kbId) : el.removeAttribute('aria-activedescendant'))}
         >
           <!-- The join canvas is a coordinate space, not reading-order layout:
                cards, edges (SVG x) and the left/right column handles are all
                placed in physical px, so it stays LTR under an RTL locale.
                Its text is SQL identifiers, which read LTR anyway. -->
-          <div class="content" dir="ltr" style="width:{contentSize.w}px; height:{contentSize.h}px">
+          <div class="zoom-sizer" style="width:{contentSize.w * zoom}px; height:{contentSize.h * zoom}px">
+          <div class="content" dir="ltr" style="width:{contentSize.w}px; height:{contentSize.h}px; transform: scale({zoom})">
             <svg class="edges" width={contentSize.w} height={contentSize.h} aria-hidden="true">
               <defs>
                 <marker id="qb-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
@@ -956,6 +1052,7 @@
                 onclick={(e) => edgeMenu(e, p.id)}
                 onfocus={() => (editEdge = p.id)}
                 onblur={() => (editEdge = null)}
+                onkeydown={(e) => { if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); removeEdge(p.id); } }}
                 aria-label="{p.type} join {p.label} — change type or remove"
                 title="{p.label} — click to change the join type or remove it"
               >{p.type === 'FULL' ? 'FULL' : p.type}</button>
@@ -963,7 +1060,8 @@
 
             {#each tables as t, ti (t.uid)}
               {@const nSel = clauses.select.filter((s) => s.kind === 'column' && s.ref.alias === t.alias).length}
-              <div class="node" class:base={ti === 0} style="left:{cardX(t)}px; top:{cardY(t)}px; width:{CARD_W}px">
+              {#if !culled.has(t.uid)}
+              <div class="node" id="qb-card-{t.uid}" role="group" aria-label="{t.table}{t.alias !== t.table ? ` ${t.alias}` : ''}" class:base={ti === 0} class:kb={kb?.uid === t.uid && kb.col === null} class:join-src={kbJoin?.uid === t.uid} style="left:{cardX(t)}px; top:{cardY(t)}px; width:{CARD_W}px">
                 <!-- Pointer-only move handle (the canvas lays cards out on its own;
                      moving is cosmetic), so the head stays presentational. -->
                 <div class="node-head" role="presentation" onpointerdown={(e) => startDrag(e, t.uid)}>
@@ -998,10 +1096,10 @@
                   {#if !t.columns}
                     <div class="node-loading"><Skeleton rows={3} height={16} label="columns" /></div>
                   {:else}
-                    {#each t.columns as c (c.name)}
+                    {#each shownCols(t) as c, ci (c.name)}
                       {@const pk = t.pk.includes(c.name)}
                       {@const fk = t.fks.some((f) => f.columns.includes(c.name))}
-                      <div class="col-row" data-uid={t.uid} data-col={c.name} style="height:{ROW_H}px">
+                      <div class="col-row" id="qb-col-{t.uid}-{ci}" class:kb={kb?.uid === t.uid && kb.col === c.name} class:join-src={kbJoin?.uid === t.uid && kbJoin.col === c.name} data-uid={t.uid} data-col={c.name} style="height:{ROW_H}px">
                         <!-- Drag-to-join dots are a pointer shortcut; the keyboard path is
                              the "Add join" designer and the FK suggestions. -->
                         <span class="handle l" role="presentation" data-uid={t.uid} data-col={c.name} onpointerdown={(e) => startConnect(e, t.uid, c.name, 'l')}></span>
@@ -1021,28 +1119,15 @@
                   {/if}
                 </div>
               </div>
+              {/if}
             {/each}
+          </div>
           </div>
         </div>
 
         {#if tables.length === 0}
           <div class="canvas-hint">
-            <EmptyState icon="layers" title="Build a query visually" body="Pick a table under Tables. Add more and drag between columns (or use Add join…) to join. The SQL tab follows every change." />
-          </div>
-        {/if}
-        {#if tables.length > 1}
-          <div class="canvas-bar">
-            <button class="btn small" onclick={() => (joinOpen = true)} title="Join two columns without dragging">
-              <Icon name="merge" size={12} />Add join…
-            </button>
-            {#if unreached.length}
-              <span class="cb-warn"><Icon name="warning" size={12} />Not joined — left out of the SQL: {unreached.map((t) => t.alias).join(', ')}</span>
-            {/if}
-            {#each suggestions as s (s.label)}
-              <button class="fk-chip" onclick={() => applySuggestion(s)} title="Join on this foreign key">
-                <Icon name="merge" size={12} />{s.label}
-              </button>
-            {/each}
+            <EmptyState icon="layers" title="Build a query visually" body="Add a table with + Table. Add more and drag between columns (or use Add join…) to join. The SQL tab follows every change." />
           </div>
         {/if}
       </div>
@@ -1060,211 +1145,18 @@
       >
         <span class="grip"></span>
       </div>
+      {/if}
 
-      <!-- ── Designer: clauses + SQL ─────────────────────────────────────── -->
       <div class="designer" inert={!!rewrite}>
-        <div class="clauses" class:disabled={tables.length === 0}>
-          {#if importError}
-            <div class="notice err">
-              <Icon name="warning" size={12} />
-              <span>{importError}</span>
-              <button class="icon-btn" onclick={() => (importError = null)} aria-label="Dismiss" title="Dismiss"><Icon name="x" size={12} /></button>
-            </div>
-          {/if}
-          {#if importing}<div class="notice">Opening the statement…</div>{/if}
-
-          <!-- Columns -->
-          <section class="sec" aria-labelledby="qb-cols">
-            <header class="sec-head">
-              <h3 id="qb-cols" class="section-title">Columns</h3>
-              <span class="sec-count">{clauses.select.length || 'all (*)'}</span>
-              <label class="distinct"><input type="checkbox" bind:checked={clauses.distinct} /> Distinct</label>
-              <span class="grow"></span>
-              <button class="btn small ghost" data-qb-add="select" onclick={addColumnItem} disabled={!colOptions.length}><Icon name="plus" size={12} />Column</button>
-              <button class="btn small ghost" onclick={addAggregate} disabled={!colOptions.length}><Icon name="sigma" size={12} />Aggregate</button>
-              <button class="btn small ghost" onclick={addExpression} disabled={!colOptions.length}><Icon name="function" size={12} />Expression</button>
-            </header>
-            {#if clauses.select.length === 0}
-              <p class="sec-hint">Every column (<code>*</code>). Tick columns on the cards, or add columns and aggregates here.</p>
-            {/if}
-            {#each clauses.select as it, i (it.id)}
-              <div class="qb-row sel-row">
-                <span class="ord">{i + 1}</span>
-                {#if it.kind === 'column'}
-                  <select class="input grow-2" value={refKey(it.ref)} onchange={(e) => (it.ref = parseKey(e.currentTarget.value))} aria-label="Column">
-                    {#each colOptions as o (o.key)}<option value={o.key}>{o.key}</option>{/each}
-                  </select>
-                {:else if it.kind === 'aggregate'}
-                  <select class="input fn" value={it.fn} onchange={(e) => setAggFn(it, e.currentTarget.value as AggFn)} aria-label="Aggregate">
-                    {#each aggs as a (a.fn)}<option value={a.fn}>{a.label}</option>{/each}
-                  </select>
-                  <select class="input grow-2" value={it.ref ? refKey(it.ref) : '*'} onchange={(e) => setAggArg(it, e.currentTarget.value)} aria-label="Aggregate of">
-                    {#if it.fn === 'COUNT'}<option value="*">* (rows)</option>{/if}
-                    {#each colOptions as o (o.key)}<option value={o.key}>{o.key}</option>{/each}
-                  </select>
-                {:else}
-                  <input dir="ltr" class="input mono grow-2" bind:value={it.sql} placeholder={dialect === 'postgres' ? "CASE WHEN total > 100 THEN 'big' END" : "IF(total > 100, 'big', 'small')"} aria-label="SQL expression" spellcheck="false" />
-                {/if}
-                <span class="as">AS</span>
-                <input dir="ltr" class="input mono alias" bind:value={it.as} placeholder={it.kind === 'column' ? it.ref.column : 'alias'} aria-label="Output name" spellcheck="false" />
-                <button class="icon-btn" onclick={() => moveSelect(i, -1)} disabled={i === 0} aria-label="Move up" title="Move up"><Icon name="chevronUp" size={12} /></button>
-                <button class="icon-btn" onclick={() => moveSelect(i, 1)} disabled={i === clauses.select.length - 1} aria-label="Move down" title="Move down"><Icon name="chevronDown" size={12} /></button>
-                <button class="icon-btn" data-qb-remove="select" onclick={(e) => void removeRow(e, () => removeSelect(it.id))} aria-label="Remove column {i + 1}: {selectLabel(it)}" title="Remove"><Icon name="x" size={12} /></button>
-              </div>
-            {/each}
-          </section>
-
-          <!-- WHERE -->
-          <section class="sec" aria-labelledby="qb-where">
-            <header class="sec-head">
-              <h3 id="qb-where" class="section-title">Filters</h3>
-              <span class="sec-count">{countConds(clauses.where) || ''}</span>
-              <span class="grow"></span>
-              <button class="btn small ghost" data-qb-add="cond-{clauses.where.id}" onclick={() => addCond(clauses.where, false)} disabled={!colOptions.length}><Icon name="plus" size={12} />Condition</button>
-              <button class="btn small ghost" onclick={() => addGroup(clauses.where, false)} disabled={!colOptions.length}><Icon name="plus" size={12} />Group</button>
-              <button class="btn small ghost" onclick={() => addRaw(clauses.where)} disabled={!colOptions.length} title="A condition written in SQL, kept as typed"><Icon name="function" size={12} />Expression</button>
-            </header>
-            {#if clauses.where.items.length === 0}
-              <p class="sec-hint">No filters — every row.</p>
-            {:else}
-              {@render groupEditor(clauses.where, 0, false)}
-            {/if}
-          </section>
-
-          <!-- GROUP BY -->
-          <section class="sec" aria-labelledby="qb-group">
-            <header class="sec-head">
-              <h3 id="qb-group" class="section-title">Group by</h3>
-              <span class="grow"></span>
-              <select
-                class="input add-select"
-                value=""
-                onchange={(e) => {
-                  addGroupBy(e.currentTarget.value);
-                  e.currentTarget.value = '';
-                }}
-                aria-label="Add a GROUP BY column"
-                disabled={!colOptions.length}
-              >
-                <option value="">+ Column…</option>
-                {#each colOptions as o (o.key)}<option value={o.key}>{o.key}</option>{/each}
-              </select>
-            </header>
-            {#if clauses.groupBy.length === 0}
-              <p class="sec-hint">No grouping. Adding an aggregate groups by the other selected columns.</p>
-            {:else}
-              <div class="chips">
-                {#each clauses.groupBy as r, i (refKey(r))}
-                  <span class="chip mono">{refKey(r)}<button class="chip-x" onclick={() => removeGroupBy(i)} aria-label="Remove {refKey(r)} from GROUP BY" title="Remove"><Icon name="x" size={12} /></button></span>
-                {/each}
-              </div>
-            {/if}
-          </section>
-
-          <!-- HAVING -->
-          <section class="sec" aria-labelledby="qb-having">
-            <header class="sec-head">
-              <h3 id="qb-having" class="section-title">Having</h3>
-              <span class="sec-count">{countConds(clauses.having) || ''}</span>
-              <span class="grow"></span>
-              <button class="btn small ghost" data-qb-add="cond-{clauses.having.id}" onclick={() => addCond(clauses.having, true)} disabled={!colOptions.length}><Icon name="plus" size={12} />Condition</button>
-              <button class="btn small ghost" onclick={() => addRaw(clauses.having)} disabled={!colOptions.length} title="A condition written in SQL, kept as typed"><Icon name="function" size={12} />Expression</button>
-            </header>
-            {#if clauses.having.items.length === 0}
-              <p class="sec-hint">Filter the groups, e.g. COUNT(*) &gt; 10.</p>
-            {:else}
-              {@render groupEditor(clauses.having, 0, true)}
-            {/if}
-          </section>
-
-          <!-- ORDER BY -->
-          <section class="sec" aria-labelledby="qb-order">
-            <header class="sec-head">
-              <h3 id="qb-order" class="section-title">Sort</h3>
-              <span class="grow"></span>
-              <button class="btn small ghost" data-qb-add="sort" onclick={addOrder} disabled={!colOptions.length}><Icon name="plus" size={12} />Sort</button>
-            </header>
-            {#if clauses.orderBy.length === 0}
-              <p class="sec-hint">Unsorted — the engine picks the order.</p>
-            {/if}
-            {#each clauses.orderBy as o, i (o.id)}
-              <div class="qb-row">
-                <span class="ord">{i + 1}</span>
-                <select class="input grow-2" value={orderKey(o)} onchange={(e) => setOrderTarget(o, e.currentTarget.value)} aria-label="Sort by">
-                  {#if clauses.select.length}
-                    <optgroup label="Output columns">
-                      {#each clauses.select as s (s.id)}<option value="sel:{s.id}">{selectLabel(s)}</option>{/each}
-                    </optgroup>
-                  {/if}
-                  <optgroup label="Table columns">
-                    {#each colOptions as c (c.key)}<option value="col:{c.key}">{c.key}</option>{/each}
-                  </optgroup>
-                </select>
-                <div class="segmented dir" role="group" aria-label="Direction">
-                  <button class:active={o.dir === 'ASC'} aria-pressed={o.dir === 'ASC'} onclick={() => (o.dir = 'ASC')}>Asc</button>
-                  <button class:active={o.dir === 'DESC'} aria-pressed={o.dir === 'DESC'} onclick={() => (o.dir = 'DESC')}>Desc</button>
-                </div>
-                <select class="input nulls" bind:value={o.nulls} aria-label="NULLs position" title={dialect === 'mysql' ? 'MySQL has no NULLS FIRST/LAST — emulated with an IS NULL sort key' : 'NULLS FIRST / LAST'}>
-                  <option value="default">NULLs: default</option>
-                  <option value="first">NULLs first</option>
-                  <option value="last">NULLs last</option>
-                </select>
-                <button class="icon-btn" onclick={() => moveOrder(i, -1)} disabled={i === 0} aria-label="Move up" title="Move up"><Icon name="chevronUp" size={12} /></button>
-                <button class="icon-btn" onclick={() => moveOrder(i, 1)} disabled={i === clauses.orderBy.length - 1} aria-label="Move down" title="Move down"><Icon name="chevronDown" size={12} /></button>
-                <button class="icon-btn" data-qb-remove="sort" onclick={(e) => void removeRow(e, () => (clauses.orderBy = clauses.orderBy.filter((x) => x.id !== o.id)))} aria-label="Remove sort {i + 1}" title="Remove"><Icon name="x" size={12} /></button>
-              </div>
-            {/each}
-          </section>
-
-          <!-- LIMIT / OFFSET -->
-          <section class="sec limits" aria-label="Limit and offset">
-            <label class="lim"><span class="section-title">Limit</span>
-              <input
-                class="input mono"
-                type="number"
-                min="0"
-                value={clauses.limit ?? ''}
-                placeholder="none"
-                oninput={(e) => (clauses.limit = e.currentTarget.value === '' ? null : Math.max(0, Number(e.currentTarget.value)))}
-              />
-            </label>
-            <label class="lim"><span class="section-title">Offset</span>
-              <input
-                class="input mono"
-                type="number"
-                min="0"
-                value={clauses.offset ?? ''}
-                placeholder="0"
-                oninput={(e) => (clauses.offset = e.currentTarget.value === '' ? null : Math.max(0, Number(e.currentTarget.value)))}
-              />
-            </label>
-          </section>
-        </div>
-
-        <!-- SQL preview -->
-        <div class="sql-pane" aria-label="Generated SQL">
-          <header class="sql-head">
-            <span class="section-title">SQL</span>
-            <span class="sql-dialect mono">{dialect}</span>
-            <span class="grow"></span>
-            <button class="icon-btn" onclick={copySql} disabled={!sql} aria-label="Copy SQL" title="Copy SQL"><Icon name="copy" size={12} /></button>
-          </header>
-          {#if issues.length}
-            <ul class="issues">
-              {#each issues as is, ii (ii)}
-                <li class:err={is.level === 'error'}>
-                  <Icon name="warning" size={12} />
-                  <span>{is.message}</span>
-                  {#if is.fix?.kind === 'group-by'}
-                    {@const refs = is.fix.refs}
-                    <button class="btn small ghost" onclick={() => (clauses.groupBy = mergeGroupBy(clauses.groupBy, refs))}>Group by {refs.length === 1 ? 'it' : 'them'}</button>
-                  {/if}
-                </li>
-              {/each}
-            </ul>
-          {/if}
-          <pre class="sql mono" data-testid="qb-sql">{#if sql}{#each sqlTokens as tok, ti (ti)}<span class={tok.c}>{tok.t}</span>{/each}{:else}<span class="sql-empty">Add a table to start.</span>{/if}</pre>
-        </div>
+        {#if importError}
+          <div class="notice err">
+            <Icon name="warning" size={12} />
+            <span>{importError}</span>
+            <button class="icon-btn" onclick={() => (importError = null)} aria-label="Dismiss" title="Dismiss"><Icon name="x" size={12} /></button>
+          </div>
+        {/if}
+        {#if importing}<div class="notice">Opening the statement…</div>{/if}
+        <ClausePanel {tables} {edges} bind:clauses cols={colOptions} {aggs} {dialect} {sql} {issues} oncopy={() => void copySql()} />
       </div>
     </div>
     <DetailPane
@@ -1278,13 +1170,6 @@
       minContent={360}
       testid="qb-palette"
     >
-      {#snippet action()}
-        {#if tables.length}
-          <button class="icon-btn" onclick={clearCanvas} aria-label="Clear the builder" title="Clear the builder">
-            <Icon name="trash" size={14} />
-          </button>
-        {/if}
-      {/snippet}
       <div class="palette" inert={!!rewrite}>
         {#if databases.length > 1 || (databases[0]?.name ?? '') !== ''}
           <button type="button" class="btn small ghost db-select" aria-haspopup="menu" aria-label="Database: {dbLabel}" title="Pick the database" onclick={pickDb}>{dbLabel}<Icon name="chevronDown" size={12} /></button>
@@ -1346,11 +1231,11 @@
         <header class="sec-head">
           <span class="section-title">{onPairs.length ? 'And also' : 'On'}</span>
           <span class="grow"></span>
-          <button class="btn small ghost" data-qb-add="cond-{og.id}" onclick={() => addCond(og, false)} disabled={!colOptions.length}><Icon name="plus" size={12} />Condition</button>
+          <button class="btn small ghost" data-qb-add="cond-{og.id}" onclick={() => addCond(og, colOptions, false)} disabled={!colOptions.length}><Icon name="plus" size={12} />Condition</button>
           <button class="btn small ghost" onclick={() => addRaw(og)}><Icon name="function" size={12} />Expression</button>
         </header>
         {#if og.items.length}
-          {@render groupEditor(og, 0, false)}
+          <CondGroupEditor g={og} cols={colOptions} {aggs} {dialect} />
         {:else if !onPairs.length}
           <p class="sec-hint">No condition — this joins as CROSS JOIN.</p>
         {/if}
@@ -1362,83 +1247,6 @@
   {/if}
 {/if}
 
-{#snippet groupEditor(g: CondGroup, depth: number, having: boolean)}
-  <div class="cgroup" class:nested={depth > 0}>
-    {#if g.items.length > 0 || depth > 0}
-      <div class="cg-head">
-        <button class="btn small ghost not" class:active={g.not} aria-pressed={!!g.not} onclick={() => (g.not = !g.not)} title="NOT: match rows where this is false">NOT</button>
-        {#if g.items.length > 1 || depth > 0}
-          <div class="segmented conj" role="group" aria-label="Combine conditions with">
-            <button class:active={g.conj === 'AND'} aria-pressed={g.conj === 'AND'} onclick={() => (g.conj = 'AND')} title="All must match">AND</button>
-            <button class:active={g.conj === 'OR'} aria-pressed={g.conj === 'OR'} onclick={() => (g.conj = 'OR')} title="Any may match">OR</button>
-          </div>
-          <span class="cg-hint">{g.conj === 'AND' ? 'all of' : 'any of'}</span>
-        {/if}
-        {#if depth > 0}
-          <span class="grow"></span>
-          <button class="btn small ghost" data-qb-add="cond-{g.id}" onclick={() => addCond(g, having)}><Icon name="plus" size={12} />Condition</button>
-        {/if}
-      </div>
-    {/if}
-    {#each g.items as it, i (it.id)}
-      {#if it.kind === 'group'}
-        <div class="cg-item">
-          {@render groupEditor(it, depth + 1, having)}
-          <button class="icon-btn cg-x" data-qb-remove="cond-{g.id}" onclick={(e) => void removeRow(e, () => removeAt(g, i))} aria-label="Remove condition group {i + 1}" title="Remove group"><Icon name="x" size={12} /></button>
-        </div>
-      {:else if it.kind === 'raw'}
-        <div class="qb-row cond">
-          <input dir="ltr" class="input mono val" bind:value={it.sql} placeholder={dialect === 'postgres' ? "created_at > now() - interval '7 days'" : 'created_at > now() - INTERVAL 7 DAY'} aria-label="SQL condition" title="Kept exactly as typed" spellcheck="false" />
-          <button class="icon-btn" data-qb-remove="cond-{g.id}" onclick={(e) => void removeRow(e, () => removeAt(g, i))} aria-label="Remove expression {i + 1}" title="Remove condition"><Icon name="x" size={12} /></button>
-        </div>
-      {:else}
-        {@const k = condKind(it)}
-        {@const ar = OPS[it.op].arity}
-        <div class="qb-row cond">
-          {#if having}
-            <select class="input fn" value={it.target.fn ?? 'COUNT'} onchange={(e) => setHavingFn(it, e.currentTarget.value as AggFn)} aria-label="Aggregate">
-              {#each aggs as a (a.fn)}<option value={a.fn}>{a.label}</option>{/each}
-            </select>
-          {/if}
-          <select class="input col" value={it.target.ref.column === '*' ? '*' : refKey(it.target.ref)} onchange={(e) => setCondCol(it, e.currentTarget.value)} aria-label="Column">
-            {#if having && (it.target.fn ?? 'COUNT') === 'COUNT'}<option value="*">* (rows)</option>{/if}
-            {#each colOptions as o (o.key)}<option value={o.key}>{o.key}</option>{/each}
-          </select>
-          <select class="input op" value={it.op} onchange={(e) => setOp(it, e.currentTarget.value as Op)} aria-label="Operator">
-            {#each opsFor(k) as op (op)}<option value={op}>{OPS[op].label}</option>{/each}
-          </select>
-          {#if CMP.has(it.op) && !having}
-            <button class="icon-btn" aria-pressed={!!it.right} onclick={() => toggleRight(it)} aria-label={it.right ? 'Compare to a value' : 'Compare to a field'} title={it.right ? 'Compare to a value' : 'Compare to another field'}><Icon name="swap" size={12} /></button>
-          {/if}
-          {#if it.right}
-            <select class="input col" value={refKey(it.right)} onchange={(e) => (it.right = parseKey(e.currentTarget.value))} aria-label="Right-hand field">
-              {#each colOptions as o (o.key)}<option value={o.key}>{o.key}</option>{/each}
-            </select>
-          {:else if ar === 1}
-            <input dir="ltr" class="input mono val" bind:value={it.value} placeholder={placeholderFor(k)} aria-label="Value" spellcheck="false" />
-          {:else if ar === 2}
-            <input dir="ltr" class="input mono val half" bind:value={it.value} placeholder={placeholderFor(k)} aria-label="From" spellcheck="false" />
-            <span class="as">and</span>
-            <input dir="ltr" class="input mono val half" bind:value={it.value2} placeholder={placeholderFor(k)} aria-label="To" spellcheck="false" />
-          {:else if ar === 'list'}
-            <input dir="ltr"
-              class="input mono val"
-              value={it.value ?? (it.values ?? []).join(', ')}
-              oninput={(e) => setListText(it, e.currentTarget.value)}
-              placeholder="a, b, 'c, d'"
-              aria-label="Values, comma-separated"
-              title="Comma-separated; quote an item that contains a comma"
-              spellcheck="false"
-            />
-          {:else}
-            <span class="val none"></span>
-          {/if}
-          <button class="icon-btn" data-qb-remove="cond-{g.id}" onclick={(e) => void removeRow(e, () => removeAt(g, i))} aria-label="Remove condition on {condName(it)}" title="Remove condition"><Icon name="x" size={12} /></button>
-        </div>
-      {/if}
-    {/each}
-  </div>
-{/snippet}
 
 <style>
   /* The canvas / designer column, then the table palette (a Detail pane). */
@@ -1448,17 +1256,43 @@
     overflow: hidden;
     min-height: 0;
   }
-  .qb-tables-toggle {
-    position: absolute;
-    inset-block-start: 8px;
-    inset-inline-end: 8px;
-    z-index: 3;
+  /* The toolbar row: one line, every canvas control (the cards are never covered). */
+  .qb-bar {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 36px;
+    padding: 0 8px;
+    border-bottom: 1px solid var(--border);
+    overflow: hidden;
+    white-space: nowrap;
+  }
+  .qb-bar .cb-warn {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .zoom {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+  }
+  .zoom-pct {
+    min-width: 44px;
+    height: 24px;
+    border: none;
+    border-radius: var(--radius-s);
+    background: transparent;
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    cursor: pointer;
+  }
+  .zoom-pct:hover {
+    background: var(--hover);
+    color: var(--text);
   }
 
-  .cg-head .not.active {
-    color: var(--accent-text);
-    border-color: var(--accent);
-  }
   .on-form {
     display: flex;
     flex-direction: column;
@@ -1560,9 +1394,10 @@
     /* The designer stacks against the builder's own width (see below). */
     container-type: inline-size;
   }
+  /* The canvas takes what the clause panel leaves (or its persisted height). */
   .canvas {
     position: relative;
-    flex: 0 0 38%;
+    flex: 1 1 0;
     min-height: 140px;
     overflow: hidden;
   }
@@ -1575,12 +1410,27 @@
     background-color: var(--bg);
     touch-action: none;
   }
+  .canvas-scroll:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: -2px;
+  }
   .canvas-scroll.dragging {
     user-select: none;
     cursor: grabbing;
   }
   .content {
     position: relative;
+    transform-origin: 0 0;
+  }
+  /* The roving keyboard focus (aria-activedescendant) and a keyboard join's first column. */
+  .node.kb,
+  .col-row.kb {
+    outline: 2px solid var(--accent-text);
+    outline-offset: -2px;
+  }
+  .col-row.join-src,
+  .node.join-src {
+    background: var(--accent-soft);
   }
   .edges {
     position: absolute;
@@ -1786,20 +1636,6 @@
     max-width: 360px;
     pointer-events: none;
   }
-  .canvas-bar {
-    position: absolute;
-    inset-inline: 10px;
-    bottom: 10px;
-    z-index: 4;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-    padding: 6px 8px;
-    border-radius: var(--radius-m);
-    background: var(--surface);
-    border: 1px solid var(--border);
-  }
   .cb-warn {
     display: inline-flex;
     align-items: center;
@@ -1846,22 +1682,15 @@
     background: var(--border-strong);
   }
 
-  /* ── Designer ── */
+  /* ── Designer: one tab row, then the active part ── */
   .designer {
-    flex: 1;
+    flex: 0 0 clamp(150px, 34%, 320px);
     min-height: 0;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(280px, 38%);
+    display: flex;
+    flex-direction: column;
   }
-  .clauses {
-    min-height: 0;
-    overflow-y: auto;
-    scrollbar-gutter: stable;
-    padding: 8px 14px 16px;
-  }
-  .clauses.disabled {
-    opacity: var(--disabled-opacity);
-    pointer-events: none;
+  .canvas[style] ~ .designer {
+    flex: 1 1 0;
   }
   .notice {
     display: flex;
@@ -1885,13 +1714,6 @@
   .notice span {
     flex: 1;
   }
-  .sec {
-    padding: 8px 0 10px;
-    border-bottom: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
-  }
-  .sec:last-child {
-    border-bottom: none;
-  }
   .sec-head {
     display: flex;
     align-items: center;
@@ -1900,28 +1722,10 @@
     margin-bottom: 4px;
     flex-wrap: wrap;
   }
-  .sec-head h3 {
-    margin: 0;
-  }
-  .sec-count {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
-  .distinct {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-    margin-inline-start: 6px;
-  }
   .sec-hint {
     margin: 2px 0 0;
     font-size: var(--fs-s);
     color: var(--text-dim);
-  }
-  .sec-hint code {
-    font-family: var(--font-mono);
   }
   .qb-row {
     display: flex;
@@ -1935,220 +1739,11 @@
     min-width: 0;
     font-size: var(--fs-s);
   }
-  .ord {
-    width: 16px;
-    flex-shrink: 0;
-    text-align: end;
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    font-variant-numeric: tabular-nums;
-  }
-  .grow-2 {
-    flex: 2 1 140px;
-  }
-  .fn {
-    flex: 0 0 132px;
-  }
-  .alias {
-    flex: 1 1 90px;
-    max-width: 160px;
-  }
-  .as {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    font-weight: 600;
-    flex-shrink: 0;
-  }
-  .col {
-    flex: 2 1 130px;
-  }
   .op {
     flex: 0 0 132px;
   }
-  .val {
-    flex: 2 1 110px;
-  }
-  .val.half {
-    flex: 1 1 70px;
-  }
-  .val.none {
-    flex: 2 1 110px;
-  }
-  .nulls {
-    flex: 0 0 128px;
-  }
-  .dir {
-    flex-shrink: 0;
-  }
-  .add-select {
-    height: 24px;
-    width: auto;
-    font-size: var(--fs-s);
-  }
-  .chips {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin-top: 4px;
-  }
-  .chip-x {
-    display: inline-grid;
-    place-items: center;
-    width: 16px;
-    height: 16px;
-    border: none;
-    border-radius: 999px;
-    background: transparent;
-    color: var(--text-dim);
-    cursor: pointer;
-  }
-  .chip-x:hover {
-    background: var(--danger-soft);
-    color: var(--danger);
-  }
-  .limits {
-    display: flex;
-    gap: 16px;
-  }
-  .lim {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-  }
-  .lim .input {
-    width: 96px;
-    height: 26px;
-  }
-  /* Condition groups: an inset rule per nesting level. */
-  .cgroup {
-    display: flex;
-    flex-direction: column;
-  }
-  .cgroup.nested {
-    padding-block: 4px 6px; padding-inline: 10px 0;
-    border-inline-start: 2px solid var(--border-strong);
-    flex: 1;
-    min-width: 0;
-  }
-  .cg-head {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-top: 4px;
-  }
-  .cg-hint {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
-  .conj > button {
-    height: 20px;
-    padding: 0 8px;
-    font-size: var(--fs-xs);
-    font-weight: 600;
-  }
-  .cg-item {
-    display: flex;
-    align-items: flex-start;
-    gap: 6px;
-    margin-top: 6px;
-  }
-  .cg-x {
-    margin-top: 4px;
-  }
 
-  /* ── SQL pane ── */
-  .sql-pane {
-    display: flex;
-    flex-direction: column;
-    min-height: 0;
-    min-width: 0;
-    border-inline-start: 1px solid var(--border);
-    background: var(--surface);
-  }
-  .sql-head {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    height: 34px;
-    padding-block: 0; padding-inline: 14px 10px;
-    border-bottom: 1px solid var(--border);
-    flex-shrink: 0;
-  }
-  .sql-dialect {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
-  .issues {
-    list-style: none;
-    margin: 0;
-    padding: 6px 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    border-bottom: 1px solid var(--border);
-    flex-shrink: 0;
-  }
-  .issues li {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    font-size: var(--fs-s);
-    color: var(--text);
-  }
-  .issues li :global(svg) {
-    color: var(--warning);
-    flex-shrink: 0;
-  }
-  .issues li.err :global(svg) {
-    color: var(--danger);
-  }
-  .issues li span {
-    flex: 1;
-  }
-  .sql {
-    flex: 1;
-    min-height: 0;
-    margin: 0;
-    padding: 12px 14px;
-    overflow: auto;
-    font-size: var(--fs-s);
-    line-height: 1.6;
-    white-space: pre-wrap;
-    word-break: break-word;
-    user-select: text;
-    color: var(--text);
-    background: var(--surface-2);
-  }
-  .sql :global(.kw) {
-    color: var(--accent-text);
-    font-weight: 600;
-  }
-  .sql :global(.str) {
-    color: var(--success);
-  }
-  .sql :global(.num) {
-    color: var(--info);
-  }
-  .sql :global(.id) {
-    color: var(--text);
-  }
-  .sql-empty {
-    color: var(--text-dim);
-    font-family: var(--font-ui);
-  }
   .grow {
     flex: 1;
-  }
-  /* A narrow designer (small window, docked pane) stacks the SQL under the
-     clauses instead of squeezing both. */
-  @container (max-width: 760px) {
-    .designer {
-      grid-template-columns: minmax(0, 1fr);
-      grid-template-rows: minmax(0, 1fr) minmax(0, 40%);
-    }
-    .sql-pane {
-      border-inline-start: none;
-      border-top: 1px solid var(--border);
-    }
   }
 </style>
