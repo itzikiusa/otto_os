@@ -123,6 +123,19 @@ pub(crate) fn push_err(stderr: &str, stdout: &str, code: Option<i32>) -> Error {
             ));
         }
     }
+    // `--recurse-submodules=check` (G-103): git lists the paths under this line.
+    if let Some((_, rest)) = stderr.split_once("not be found on any remote:") {
+        let paths: Vec<&str> = rest
+            .lines()
+            .map(str::trim)
+            .skip_while(|l| l.is_empty())
+            .take_while(|l| !l.is_empty())
+            .collect();
+        return Error::Conflict(format!(
+            "push refused: submodule {} points at a commit that is not on its remote — push the submodule first, then push again",
+            paths.join(", ")
+        ));
+    }
     upstream_err(stderr, stdout, code)
 }
 

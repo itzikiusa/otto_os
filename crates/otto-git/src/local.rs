@@ -3414,7 +3414,8 @@ impl LocalGit {
             // A plain push is what the confirm and the safety check described:
             // this one branch — no matching branches, tags or submodules.
             self.refuse_multi_ref_push().await?;
-            args.extend_from_slice(&["--no-follow-tags", "--recurse-submodules=no"]);
+            // `check`: a submodule commit not on its remote refuses the push (G-103).
+            args.extend_from_slice(&["--no-follow-tags", "--recurse-submodules=check"]);
         }
         // `branch: Some(b)` pushes THAT branch explicitly regardless of what's
         // checked out; `None` is a plain `git push` of the current branch to
@@ -3442,7 +3443,7 @@ impl LocalGit {
             if !has_upstream && self.branch_exists(b).await {
                 args.push("--set-upstream");
             }
-            args.extend_from_slice(&["origin", full]);
+            args.extend_from_slice(&["--recurse-submodules=check", "origin", full]);
         }
         let (ok, stdout, stderr, code) =
             self.run_raw_class(&args, &envs, SpawnClass::Remote).await?;
