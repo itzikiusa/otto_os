@@ -243,14 +243,18 @@ async fn run_gate_caps_parallel_runs_at_two() {
         return;
     }
     assert_eq!(max_parallel_runs(), 2);
+    // The gate is process-wide: under `cargo test` other tests' runs hold and
+    // queue on it too, so wait for each slot rather than expect it free now.
     let gate = otto_workflows::run_queue::run_gate();
-    let a = gate.try_acquire().expect("first run starts");
-    let b = gate.try_acquire().expect("second run starts");
+    let slot = || tokio::time::timeout(std::time::Duration::from_secs(30), gate.acquire());
+    let a = slot().await.expect("first run starts").unwrap();
+    let b = slot().await.expect("second run starts").unwrap();
     assert!(gate.try_acquire().is_err(), "third run must queue");
     drop(a);
-    let c = gate
-        .try_acquire()
-        .expect("a slot frees when a run finishes");
+    let c = slot()
+        .await
+        .expect("a slot frees when a run finishes")
+        .unwrap();
     drop(b);
     drop(c);
 }

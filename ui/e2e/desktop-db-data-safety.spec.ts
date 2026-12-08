@@ -153,7 +153,8 @@ test('a binary cell is read-only and its viewer shows hex bytes', async ({ page 
   await binCell.dblclick();
   await expect(grid.locator('td.editing')).toHaveCount(0);
 
-  const viewer = page.getByRole('dialog', { name: 'Cell value' });
+  // The viewer is titled with the column and row it shows.
+  const viewer = page.getByRole('dialog', { name: 'notes · Row #1' });
   if (!(await viewer.isVisible())) {
     await binCell.click({ button: 'right' });
     await page.getByRole('menuitem', { name: 'Expand value', exact: true }).click();
