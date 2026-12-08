@@ -1749,9 +1749,9 @@ Saved queries/dashboards/widgets are workspace-scoped (list/create under
 
 | Method & path | Auth | Request | Response |
 |---|---|---|---|
-| GET /workspaces/{wid}/db/saved-queries | ws viewer | — | `SavedQuery[]` |
-| POST /workspaces/{wid}/db/saved-queries | ws editor | `NewSavedQueryReq {name, statement, connection_id?}` | SavedQuery |
-| PATCH /db/saved-queries/{qid} | ws editor **+ owner/ws-Admin/root** | UpdateSavedQueryReq `{name?, statement?}` | updated `SavedQuery` |
+| GET /workspaces/{wid}/db/saved-queries | ws viewer | — | `SavedQuery[]` — each carries `builder` (the visual builder's canvas, opaque JSON, or null for a text query) |
+| POST /workspaces/{wid}/db/saved-queries | ws editor | `NewSavedQueryReq {name, statement, connection_id?, builder?}` | SavedQuery |
+| PATCH /db/saved-queries/{qid} | ws editor **+ owner/ws-Admin/root** | UpdateSavedQueryReq `{name?, statement?, builder?}` (absent/null = keep) | updated `SavedQuery` |
 | DELETE /db/saved-queries/{qid} | ws editor **+ owner/ws-Admin/root** | — | 204 |
 | GET /workspaces/{wid}/db/dashboards | ws viewer | — | `Dashboard[]` |
 | POST /workspaces/{wid}/db/dashboards | ws editor | CreateDashboardReq | Dashboard |

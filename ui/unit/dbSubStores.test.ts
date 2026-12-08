@@ -85,6 +85,34 @@ test('saved queries: a save made before a workspace switch does not land in the 
   assert.deepEqual(persisted, [], 'the tab is not re-bound to a query of another workspace');
 });
 
+test('saved queries: the canvas is saved with the tab and restored on open; a stale one is not (C-489)', async () => {
+  const bodies: Record<string, unknown>[] = [];
+  const { DbSavedQueriesStore } = loadSource(new URL('../src/lib/stores/database/savedQueries.svelte.ts', import.meta.url), {
+    ...common,
+    '../../api/client': { api: { post: async (_u: string, b: Record<string, unknown>) => { bodies.push(b); return { id: 'q1', name: 'Mine', statement: 'SELECT 1' }; } } },
+  });
+  const doc = { v: 1, sql: 'SELECT 1', tables: [{ x: 40 }] };
+  let tab: Record<string, unknown> = { id: 7, name: 'Query', statement: 'SELECT 1', builder: doc };
+  const s = new DbSavedQueriesStore({
+    wsBase: () => '/workspaces/w1/db', accessEpoch: () => 0, selectedConnId: () => 'c1',
+    tabs: () => [], activeTab: () => tab, locateTab: () => null,
+    persistTabsNow: () => {}, persistTabs: () => {}, focusQueryTab: () => {},
+    newTab: (statement: string) => { tab = { id: 8, statement }; },
+  });
+  await s.saveQuery('Mine', 'SELECT 1');
+  assert.equal(bodies[0].builder, doc);
+  tab = { id: 7, statement: 'SELECT 2', builder: doc };
+  await s.saveQuery('Edited', 'SELECT 2');
+  assert.equal(bodies[1].builder, null, 'a doc that no longer matches is not saved');
+
+  s.openSavedQuery({ id: 'q1', name: 'Mine', statement: 'SELECT 1', builder: doc });
+  assert.equal(tab.mode, 'visual');
+  assert.equal(tab.builder, doc);
+  s.openSavedQuery({ id: 'q2', name: 'Text', statement: 'SELECT 3', builder: doc });
+  assert.equal(tab.mode, undefined, 'the statement wins over a stale doc');
+  assert.equal(tab.builder, undefined);
+});
+
 test('assist: inserting the agent’s SQL asks before replacing the editor text, and keeps it on No', async () => {
   const answers = [false, true];
   const asked: string[] = [];

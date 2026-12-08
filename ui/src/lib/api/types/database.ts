@@ -575,6 +575,9 @@ export interface DbSavedQuery {
   statement: string;
   created_by: string;
   created_at: string;
+  /** The visual builder's canvas (opaque; builder/canvas-model.ts BuilderDoc).
+   *  Absent from older daemons; ignored when its `sql` differs from `statement`. */
+  builder?: { v: 1; sql: string } | null;
 }
 
 export interface DbHistoryEntry {

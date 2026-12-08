@@ -245,6 +245,9 @@ struct NewSavedQueryReq {
     connection_id: Option<Id>,
     name: String,
     statement: String,
+    /// The visual builder's canvas, stored as opaque JSON (C-489).
+    #[serde(default)]
+    builder: Option<Value>,
 }
 
 /// Partial update for a saved query: rename, re-statement, or both. Absent fields
@@ -255,6 +258,8 @@ struct UpdateSavedQueryReq {
     name: Option<String>,
     #[serde(default)]
     statement: Option<String>,
+    #[serde(default)]
+    builder: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2233,6 +2238,7 @@ async fn create_saved(
             name: req.name,
             statement: req.statement,
             created_by: user.id,
+            builder: req.builder,
         })
         .await?;
     Ok(Json(saved).into_response())
@@ -2257,7 +2263,12 @@ async fn update_saved(
     require_owner_or_ws_admin(&ctx, &user, &saved.created_by, &saved.workspace_id).await?;
     let updated = ctx
         .db()
-        .update_saved(&qid, req.name.as_deref(), req.statement.as_deref())
+        .update_saved(
+            &qid,
+            req.name.as_deref(),
+            req.statement.as_deref(),
+            req.builder.as_ref(),
+        )
         .await?;
     Ok(Json(updated).into_response())
 }

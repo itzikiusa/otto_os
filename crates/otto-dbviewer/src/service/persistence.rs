@@ -49,8 +49,9 @@ impl DbViewerService {
         id: &Id,
         name: Option<&str>,
         statement: Option<&str>,
+        builder: Option<&serde_json::Value>,
     ) -> Result<SavedQuery> {
-        self.repo.update_saved(id, name, statement).await
+        self.repo.update_saved(id, name, statement, builder).await
     }
 
     pub async fn delete_saved(&self, id: &Id) -> Result<()> {

@@ -32,6 +32,10 @@ export interface SavedQueriesHost {
   newTab(statement: string): void;
 }
 
+/** The canvas a tab's statement came from, or null (a stale doc is not saved). */
+const builderOf = (t: QueryTab | null, statement: string): QueryTab['builder'] =>
+  t?.builder?.sql === statement ? t.builder : null;
+
 export class DbSavedQueriesStore {
   private readonly host: SavedQueriesHost;
   constructor(host: SavedQueriesHost) {
@@ -79,6 +83,7 @@ export class DbSavedQueriesStore {
         connection_id: this.host.selectedConnId(),
         name,
         statement,
+        builder: builderOf(tab, statement),
       });
       if (accessEpoch !== this.host.accessEpoch() || base !== this.host.wsBase()) return saved;
       this.savedQueries = [saved, ...this.savedQueries.filter((q) => q.id !== saved.id)];
@@ -102,7 +107,7 @@ export class DbSavedQueriesStore {
    *  own the success toast; this only surfaces errors. */
   async updateSavedQuery(
     id: Id,
-    patch: { name?: string; statement?: string },
+    patch: { name?: string; statement?: string; builder?: QueryTab['builder'] },
   ): Promise<DbSavedQuery | null> {
     try {
       const updated = await api.patch<DbSavedQuery>(`/db/saved-queries/${id}`, patch);
@@ -143,6 +148,7 @@ export class DbSavedQueriesStore {
       const updated = await this.updateSavedQuery(existing, {
         name: name.trim() || undefined,
         statement: t.statement,
+        builder: builderOf(t, t.statement),
       });
       if (updated) {
         t.name = updated.name;
@@ -178,6 +184,9 @@ export class DbSavedQueriesStore {
     if (t) {
       t.name = q.name;
       t.savedQueryId = q.id;
+      // A saved visual query reopens on its canvas; the statement wins when
+      // the doc no longer matches it (visual-builder.md 2.10).
+      if (q.builder?.sql === q.statement) Object.assign(t, { mode: 'visual', builder: q.builder });
     }
     this.host.persistTabs();
   }
