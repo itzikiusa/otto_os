@@ -505,31 +505,13 @@ export interface RemoteOpReq {
   url?: string;
 }
 
-/** One commit's full record (`GET /repos/{id}/commits/{sha}`, G-159). */
-export interface CommitDetail {
-  sha: string;
-  subject: string;
-  /** The message after the subject line ("" when there is none). */
-  body: string;
-  author_name: string;
-  author_email: string;
-  author_date: string;
-  committer_name: string;
-  committer_email: string;
-  committer_date: string;
-  parents: string[];
-}
-
 export interface RefBranch {
   name: string;
   is_current: boolean;
   upstream: string | null;
-  /** The configured upstream was deleted on the remote (ahead/behind 0 does
-   *  not mean in sync). Absent when false and on older daemons. */
-  upstream_gone?: boolean;
+  upstream_gone?: boolean; // upstream deleted on the remote: 0/0 is not "in sync" (absent when false)
   remote: boolean;
-  /** Commits relative to this local branch's upstream; zero without a live
-   *  upstream and for remote refs. Optional for older daemon responses. */
+  /** Commits vs this local branch's upstream; 0 without a live upstream, for remote refs, older daemons. */
   ahead?: number;
   behind?: number;
   /** True when this branch's tip is already contained in the repo's cleanup base

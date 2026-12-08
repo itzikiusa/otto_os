@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::{FixedOffset, TimeZone};
 use git2::{BranchType, ObjectType, Oid, Repository, Sort, TreeWalkMode, TreeWalkResult};
-use otto_core::api::{CommitInfo, RefBranch, RefTag, RefsResp, StashInfo, WorktreeInfo};
+use otto_core::api::{CommitInfo, OpStep, RefBranch, RefTag, RefsResp, StashInfo, WorktreeInfo};
 use otto_core::{Error, Result};
 
 use crate::local::{is_full_oid, off_runtime, LocalGit, ResolvedBase};
@@ -315,6 +315,77 @@ pub(crate) async fn op_in_progress_fs(root: PathBuf) -> Option<&'static str> {
             }
         }
         None
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Where a paused rebase is (G-253): commit commands done / total from the
+/// todo files (`rebase-merge`), or `next` / `last` (`rebase-apply`), the
+/// stopped commit and why it stopped. `None` when no rebase is underway.
+pub(crate) async fn rebase_step(root: PathBuf, conflicted: bool) -> Option<OpStep> {
+    off_runtime(usize::MAX, move || {
+        let gd = git_dir_fs(&root)?;
+        let dir = ["rebase-merge", "rebase-apply"]
+            .map(|d| gd.join(d))
+            .into_iter()
+            .find(|d| d.is_dir())?;
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).ok();
+        let commits = |text: Option<String>| {
+            let is_commit = |l: &&str| {
+                matches!(
+                    l.split_whitespace().next(),
+                    Some(
+                        "pick"
+                            | "p"
+                            | "reword"
+                            | "r"
+                            | "edit"
+                            | "e"
+                            | "squash"
+                            | "s"
+                            | "fixup"
+                            | "f"
+                    )
+                )
+            };
+            text.map_or(0, |t| t.lines().filter(is_commit).count() as u32)
+        };
+        let (index, total) = match read("done") {
+            Some(done) => {
+                let index = commits(Some(done));
+                (index, index + commits(read("git-rebase-todo")))
+            }
+            None => (
+                read("next")?.trim().parse().ok()?,
+                read("last")?.trim().parse().ok()?,
+            ),
+        };
+        let sha = read("stopped-sha")
+            .or_else(|| read("original-commit"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let subject = sha.as_deref().and_then(|s| {
+            let repo = Repository::open(&root).ok()?;
+            let c = repo.revparse_single(s).ok()?.peel_to_commit().ok()?;
+            c.summary_bytes()
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+        });
+        let reason = if conflicted {
+            "conflict"
+        } else if dir.join("amend").exists() {
+            "edit"
+        } else {
+            "stop"
+        };
+        Some(OpStep {
+            index,
+            total,
+            sha,
+            subject,
+            reason: reason.to_string(),
+        })
     })
     .await
     .ok()
@@ -1958,6 +2029,49 @@ mod tests {
             .output()
             .expect("spawn git");
         assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    #[tokio::test]
+    async fn a_paused_rebase_says_which_commit_it_stopped_at() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("repo");
+        git(tmp.path(), &["init", "-q", "-b", "main", "repo"]);
+        std::fs::write(dir.join("f"), "base\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-qm", "base"]);
+        git(&dir, &["switch", "-qc", "feat"]);
+        for i in 1..=5 {
+            if i == 3 {
+                std::fs::write(dir.join("f"), "feat\n").unwrap();
+            } else {
+                std::fs::write(dir.join(format!("c{i}")), "x").unwrap();
+            }
+            git(&dir, &["add", "-A"]);
+            git(&dir, &["commit", "-qm", &format!("c{i}")]);
+        }
+        git(&dir, &["switch", "-q", "main"]);
+        std::fs::write(dir.join("f"), "main\n").unwrap();
+        git(&dir, &["commit", "-qam", "main moves"]);
+        git(&dir, &["switch", "-q", "feat"]);
+        let out = std::process::Command::new("git")
+            .current_dir(&dir)
+            .args(["-c", "user.email=o@t.l", "-c", "user.name=O"])
+            .args(["-c", "commit.gpgsign=false", "rebase", "main"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "the rebase stops at c3");
+
+        let st = crate::local::LocalGit::new(&dir)
+            .merge_status()
+            .await
+            .unwrap();
+        let step = st.step.expect("a rebase step");
+        assert_eq!((step.index, step.total), (3, 5));
+        assert_eq!(step.subject.as_deref(), Some("c3"));
+        assert_eq!(step.reason, "conflict");
+        assert!(super::rebase_step(tmp.path().to_path_buf(), false)
+            .await
+            .is_none());
     }
 
     #[tokio::test]

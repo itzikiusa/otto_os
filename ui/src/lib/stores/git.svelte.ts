@@ -485,8 +485,7 @@ class GitStore {
   /** Repo-relative paths covered by the latest `liveRev` bump (`null` = unknown). */
   liveChanged: Record<string, string[] | null> = $state({});
   private livePending = new Map<string, TouchedPaths>();
-  /** Did a pending burst move refs (daemon's `refs` flag; absent from an older daemon)? */
-  private liveRefs = new Map<string, boolean>();
+  private liveRefs = new Set<string>(); // repos whose pending burst moved refs (G-072)
   private liveInFlight = new Set<string>();
   private liveDirty = new Set<string>();
   private liveSubs = new Map<string, number>();
@@ -506,10 +505,8 @@ class GitStore {
 
   /** A watched repo changed on disk: re-read its local status if we show it. */
   applyRepoChanged(repoId: string, paths?: string[] | null, refs?: boolean): void {
-    const shown = this.openRepoIds.includes(repoId) || this.primary?.id === repoId || (this.liveSubs.get(repoId) ?? 0) > 0;
-    if (!shown) return;
-    this.livePending.set(repoId, mergeTouched(this.livePending.get(repoId), paths));
-    if (refs != null) this.liveRefs.set(repoId, refs || this.liveRefs.get(repoId) === true);
+    if (!(this.openRepoIds.includes(repoId) || this.primary?.id === repoId || (this.liveSubs.get(repoId) ?? 0) > 0)) return;
+    this.livePending.set(repoId, mergeTouched(this.livePending.get(repoId), paths)); if (refs ?? !paths?.length) this.liveRefs.add(repoId);
     if (typeof document !== 'undefined' && document.hidden) {
       this.liveDirty.add(repoId);
       if (!this.liveHiddenWait) {
@@ -534,14 +531,11 @@ class GitStore {
     const had = this.livePending.has(repoId);
     const taken = had ? this.livePending.get(repoId) : new Set<string>();
     this.livePending.delete(repoId);
-    const refs = this.liveRefs.get(repoId);
-    this.liveRefs.delete(repoId);
     try {
       // Remote-ref-only change right after our own fetch already has fresh status.
       const skipGet = had && taken != null && taken.size === 0 && this.freshFetchStatus(repoId) != null;
       if (!skipGet) await this.refreshStatus(repoId);
-      // Refs moved: the daemon says so; an older daemon's event is guessed from its paths.
-      if (had && !skipGet && (refs ?? (taken == null || taken.size === 0))) this.bumpRefs(repoId);
+      if (this.liveRefs.delete(repoId) && had && !skipGet) this.bumpRefs(repoId);
       this.liveChanged = { ...this.liveChanged, [repoId]: taken == null ? null : [...taken] };
       this.liveRev = { ...this.liveRev, [repoId]: (this.liveRev[repoId] ?? 0) + 1 };
     } finally {

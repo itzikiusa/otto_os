@@ -682,6 +682,24 @@ pub struct MergeConflictStatus {
     pub ours: Option<String>,
     #[serde(default)]
     pub conflicted_files: Vec<String>,
+    /// Where a paused rebase is (G-253); absent for other operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<OpStep>,
+}
+
+/// A paused rebase's position: commit `index` of `total` (commit commands
+/// only; `exec` / `break` lines are not counted) and why it stopped.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OpStep {
+    pub index: u32,
+    pub total: u32,
+    /// The commit being replayed, when git recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// "conflict" | "edit" (a planned `edit` stop) | "stop" (break, exec, …).
+    pub reason: String,
 }
 
 /// One segment of a conflicted file: either shared context or a conflict region

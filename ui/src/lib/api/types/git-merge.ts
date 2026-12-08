@@ -59,6 +59,18 @@ export interface MergeConflictStatus {
   /** Ours side when it isn't the checked-out branch (what a rebase replays onto). */
   ours?: string | null;
   conflicted_files: string[];
+  /** Where a paused rebase is (G-253); absent for other operations and older daemons. */
+  step?: OpStep;
+}
+
+/** A paused rebase's position: commit `index` of `total` and why it stopped. */
+export interface OpStep {
+  index: number;
+  total: number;
+  sha?: string;
+  subject?: string;
+  /** 'conflict' | 'edit' (a planned edit stop) | 'stop' (break, exec, …). */
+  reason: string;
 }
 
 /** One segment of a conflicted file. */

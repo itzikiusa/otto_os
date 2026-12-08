@@ -11,7 +11,7 @@ function fixture(fail = false) {
     urls.push(url);
     return fail ? Promise.reject(new Error('down')) : Promise.resolve({ subject: 'S', body: 'B1\n\nB2' });
   } };
-  const mod = loadSource(new URL('../src/lib/api/git.ts', import.meta.url), { './client': { api }, '../plural': { plural: String } });
+  const mod = loadSource(new URL('../src/lib/api/git.ts', import.meta.url), { './client': { api }, '../plural': { plural: String } }) as typeof import('../src/lib/api/git.ts');
   return { ...mod, urls };
 }
 
