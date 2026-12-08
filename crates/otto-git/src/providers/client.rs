@@ -1,5 +1,5 @@
-//! Shared HTTP layer for provider clients: one reqwest client with a 20s
-//! timeout, a single retry on a rate limit / 5xx (reads only — a write that
+//! Shared HTTP layer for provider clients: one reqwest client with a 10 s
+//! connect and 20 s per-read idle timeout, a single retry on a rate limit / 5xx (reads only — a write that
 //! drew a 5xx may already have landed), and uniform error mapping
 //! into `Error::Upstream` carrying the HTTP status plus the provider's
 //! message field when parseable.
@@ -623,15 +623,23 @@ pub struct Http {
     provider: &'static str,
 }
 
+/// A connect timeout plus a per-read idle timeout (`idle`), never a total
+/// deadline: a 6 MiB PR diff over a slow tunnel takes longer than 20 s yet
+/// never stalls, and a total clock failed it on every attempt.
+fn client_builder(idle: Duration) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(idle)
+        .user_agent("otto-ade/0.1")
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(16)
+}
+
 fn shared_default_client() -> reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            reqwest::Client::builder()
-                .timeout(Duration::from_secs(20))
-                .user_agent("otto-ade/0.1")
-                .pool_idle_timeout(Duration::from_secs(90))
-                .pool_max_idle_per_host(16)
+            client_builder(Duration::from_secs(20))
                 .build()
                 .expect("reqwest client")
         })
@@ -642,12 +650,8 @@ fn shared_same_origin_client() -> reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            reqwest::Client::builder()
-                .timeout(Duration::from_secs(20))
-                .user_agent("otto-ade/0.1")
+            client_builder(Duration::from_secs(20))
                 .redirect(same_origin_redirect_policy())
-                .pool_idle_timeout(Duration::from_secs(90))
-                .pool_max_idle_per_host(16)
                 .build()
                 .expect("reqwest client")
         })
@@ -1175,10 +1179,18 @@ fn provider_status_err(
         extract_message(body)
     );
     match status.as_u16() {
-        401 | 403 => Error::Forbidden(format!(
+        401 => Error::Forbidden(format!(
             "{msg} — the {provider} credential was rejected; check the git account's token/scopes"
         )),
-        404 => Error::NotFound(msg),
+        // Also branch protection, SSO enforcement, a secondary rate limit:
+        // the forge's own sentence is the answer, not "rotate the token".
+        403 => Error::Forbidden(format!(
+            "{msg} ({provider} refused this for the account in use)"
+        )),
+        // GitHub and GitLab answer 404 for a private repo the token can't see.
+        404 => Error::NotFound(format!(
+            "{msg} — or this account's token cannot see the repository"
+        )),
         405 | 409 | 422 => Error::Conflict(msg),
         _ => Error::Upstream(msg),
     }
@@ -1283,6 +1295,61 @@ mod tests {
         sweep_map, x_next_page_url, CachedGet, Generations, Http, CACHE_MAX_BODY, CACHE_MAX_BYTES,
         CACHE_MAX_ENTRIES, GENERATIONS_MAX, SHORT_TTL,
     };
+
+    /// A raw HTTP server: sends the headers, then `chunks` 1 KiB pieces
+    /// `gap` apart (after an initial `stall`).
+    async fn slow_server(chunks: usize, gap: std::time::Duration, stall: std::time::Duration) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf).await;
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", chunks * 1024);
+            let _ = s.write_all(head.as_bytes()).await;
+            tokio::time::sleep(stall).await;
+            for _ in 0..chunks {
+                let _ = s.write_all(&[b'x'; 1024]).await;
+                tokio::time::sleep(gap).await;
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    /// G-384: a body that keeps flowing outlives the idle timeout; one that
+    /// stalls past it still fails.
+    #[tokio::test]
+    async fn the_clock_is_per_read_not_for_the_whole_body() {
+        use std::time::Duration;
+        let client = super::client_builder(Duration::from_millis(600)).build().unwrap();
+        let url = slow_server(8, Duration::from_millis(200), Duration::ZERO).await;
+        let body = client.get(url).send().await.unwrap().bytes().await.unwrap();
+        assert_eq!(body.len(), 8 * 1024, "1.6 s of steady flow, 0.6 s idle clock");
+        let url = slow_server(1, Duration::ZERO, Duration::from_millis(1500)).await;
+        let stalled = client.get(url).send().await.unwrap().bytes().await;
+        assert!(stalled.is_err(), "a 1.5 s stall must fail");
+    }
+
+    /// G-383: only a 401 sends the person to the token; a 403 keeps the
+    /// forge's own reason first; a 404 hints at a repo the token can't see.
+    #[test]
+    fn status_errors_are_explained_by_cause() {
+        let err = |code: u16| {
+            super::provider_status_err(
+                "github",
+                reqwest::StatusCode::from_u16(code).unwrap(),
+                &reqwest::header::HeaderMap::new(),
+                r#"{"message": "nope"}"#,
+            )
+            .to_string()
+        };
+        assert!(err(401).contains("credential was rejected"), "{}", err(401));
+        let forbidden = err(403);
+        assert!(!forbidden.contains("credential was rejected"), "{forbidden}");
+        assert!(forbidden.contains("github 403: nope (github refused this"), "{forbidden}");
+        assert!(err(404).contains("token cannot see the repository"), "{}", err(404));
+    }
 
     /// The scope map is bounded, yet no scope's generation ever goes back to
     /// a value a pre-write read could still hold (that read would then store
