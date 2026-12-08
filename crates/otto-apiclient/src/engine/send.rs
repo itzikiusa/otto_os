@@ -160,7 +160,15 @@ pub async fn prepare_request_with(
     // rules still refuse cloud metadata and the daemon's own listener. A
     // tunnelled request still never reaches the BASTION's cloud metadata.
     match otto_netguard::Guard::for_fetch(proxy.is_some(), allow_local) {
-        otto_netguard::Guard::Strict => otto_netguard::check_url(&url).await?,
+        // Refused: say whether allowing private addresses would reach it.
+        otto_netguard::Guard::Strict => {
+            if let Err(e) = otto_netguard::check_url(&url).await {
+                return Err(match otto_netguard::precheck_url_allow_local(&url) {
+                    Ok(()) => classify_send_failure(std::slice::from_ref(&e)).unwrap_or(e),
+                    Err(always) => always,
+                });
+            }
+        }
         // No DNS while preparing: the allow-local client's resolver vets the
         // addresses it dials; literals and the daemon's port are checked here.
         otto_netguard::Guard::AllowLocal => otto_netguard::precheck_url_allow_local(&url)?,
@@ -782,7 +790,7 @@ pub(crate) fn classify_send_failure(chain: &[String]) -> Option<String> {
     }
     if let Some(guard) = find(&["ssrf guard", "blocked address"]) {
         return Some(format!(
-            "blocked by the private-address guard: {guard} — allow private addresses for this workspace to reach it"
+            "blocked by the private-address guard: {guard} — to reach it, a workspace admin turns on \"Allow private addresses\" (any request's Settings tab, under Workspace)"
         ));
     }
     if let Some(cert) = find(&["certificate", "unknownissuer", "notvalidforname"]) {
