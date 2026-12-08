@@ -4016,6 +4016,8 @@ mod tests {
 }
 
 #[cfg(test)]
+mod http_handler_tests;
+#[cfg(test)]
 mod lifecycle_tests;
 #[cfg(test)]
 mod native_owner_tests;
