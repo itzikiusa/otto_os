@@ -784,7 +784,10 @@ async fn search_objects(
 /// An agent's object detail lands in a transcript, so its real data (the
 /// Mongo sample document, the Redis value preview in `extra`) is masked as
 /// agent query rows are; a person sees it raw.
-fn mask_for_agent(mut detail: crate::types::ObjectDetail, agent: bool) -> crate::types::ObjectDetail {
+fn mask_for_agent(
+    mut detail: crate::types::ObjectDetail,
+    agent: bool,
+) -> crate::types::ObjectDetail {
     if agent {
         detail.extra = otto_core::redact::redact_data_json(&detail.extra).value;
     }
@@ -1114,6 +1117,37 @@ struct McpQueryReq {
     node: Option<String>,
 }
 
+/// JSON budget of one agent query response, well under the MCP bridge's
+/// 1 MiB body cap (crates/ottod/src/mcp_tools.rs `MAX_BODY_BYTES`), which
+/// otherwise rejects a wide result outright.
+const MCP_RESULT_BYTES: usize = 256 * 1024;
+
+/// Drop the rows past [`MCP_RESULT_BYTES`] (shared by every result set),
+/// flagged `truncated_reason: bytes` with what to do about it.
+fn fit_agent_budget(res: &mut crate::types::QueryResult) {
+    fn cut(set: &mut crate::types::QueryResult, budget: &mut crate::types::ByteBudget) {
+        let total = set.rows.len();
+        let keep = set
+            .rows
+            .iter()
+            .take_while(|row| budget.charge_row(serde_json::to_string(row).map_or(0, |s| s.len())))
+            .count();
+        if keep < total {
+            set.rows.truncate(keep);
+            set.truncated = true;
+            set.truncated_reason = Some(crate::types::TruncatedReason::Bytes);
+            set.message.get_or_insert_with(|| {
+                format!("Showing {keep} of {total} rows (response size limit): select fewer columns or add LIMIT.")
+            });
+        }
+    }
+    let mut budget = crate::types::ByteBudget::new(MCP_RESULT_BYTES);
+    cut(res, &mut budget);
+    for set in &mut res.more_results {
+        cut(set, &mut budget);
+    }
+}
+
 /// Read-only DB query for an agent over MCP (used by `ottod mcp-tools`). Gated at
 /// `Viewer` (read-only; global connections: root only). Writes/DDL are refused by
 /// [`DbViewerService::run_read_only`] **before** any driver call, independent of
@@ -1156,7 +1190,8 @@ async fn mcp_query(
         ..Default::default()
     };
     match ctx.db().run_read_only(&id, &user.id, &qreq).await {
-        Ok(res) => {
+        Ok(mut res) => {
+            fit_agent_budget(&mut res);
             let (row_count, duration_ms, columns, rows_preview) = query_result_preview(&res);
             ctx.on_mcp_activity(
                 auth_ctx,
@@ -2851,5 +2886,26 @@ mod tests {
         assert_eq!(agent.extra["sample"]["plan"], "pro");
         let person = super::mask_for_agent(detail, false);
         assert_eq!(person.extra["sample"]["password"], "x");
+    }
+
+    /// A wide agent result is cut to the budget instead of failing at the
+    /// bridge; a narrow one is untouched (C-609).
+    #[test]
+    fn agent_results_fit_the_byte_budget() {
+        use crate::types::{QueryResult, TruncatedReason};
+        let mut wide = QueryResult::empty();
+        wide.rows = vec![vec![serde_json::json!("x".repeat(10 * 1024))]; 200];
+        super::fit_agent_budget(&mut wide);
+        assert!(wide.rows.len() < 200 && !wide.rows.is_empty());
+        assert!(wide.truncated);
+        assert_eq!(wide.truncated_reason, Some(TruncatedReason::Bytes));
+        assert!(serde_json::to_vec(&wide).unwrap().len() < 1024 * 1024);
+        assert!(wide.message.unwrap().contains("add LIMIT"));
+        let mut narrow = QueryResult::empty();
+        narrow.rows = vec![vec![serde_json::json!(1)]; 200];
+        narrow.truncated = true;
+        super::fit_agent_budget(&mut narrow);
+        assert_eq!(narrow.rows.len(), 200);
+        assert_eq!(narrow.truncated_reason, None);
     }
 }
