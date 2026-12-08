@@ -547,6 +547,10 @@ pub fn router() -> Router<Arc<dyn GitCtx>> {
     Router::new()
         .route("/repos/{id}/blame", get(repo_blame))
         .route("/repos/{id}/commits/{sha}", get(repo_commit_detail))
+        .route(
+            "/repos/{id}/file/raw",
+            get(crate::http::file_routes::repo_file_raw),
+        )
 }
 
 /// The validated `until` target: 4–64 hex chars (a sha or a prefix), lower-

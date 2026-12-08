@@ -170,7 +170,6 @@ pub fn router(ctx: Arc<dyn GitCtx>) -> Router {
         .route("/repos/{id}/status", get(repo_status))
         .route("/repos/{id}/overview", get(repo_overview_http))
         .route("/repos/{id}/file", get(file_routes::repo_file))
-        .route("/repos/{id}/file/raw", get(file_routes::repo_file_raw))
         .route("/repos/{id}/branches", get(repo_branches))
         .route("/repos/{id}/refs", get(repo_refs))
         .route(
@@ -285,7 +284,7 @@ pub fn router(ctx: Arc<dyn GitCtx>) -> Router {
 /// Every non-GET under `/repos/{id}/…` (stage, commit, checkout, stash, PR
 /// merge, …) invalidates that repo's status memo once it has run, so the
 /// status read right after a mutation never comes from before it — without
-/// waiting for the watcher's event.
+/// waiting for the watcher's event. Detached, so a dropped request still bumps.
 async fn invalidate_status_after_write(
     req: axum::extract::Request,
     next: axum::middleware::Next,
@@ -303,19 +302,13 @@ async fn invalidate_status_after_write(
     let Some(id) = write.then(|| repo_id_of(path)).flatten() else {
         return next.run(req).await;
     };
-    // Detached (G-050): a client that drops the request must not skip the
-    // bump while its (already detached) git write still lands.
     let run = tokio::spawn(async move {
         let resp = next.run(req).await;
-        if worktree_only {
-            crate::status_cache::bump_worktree(&id);
-        } else {
-            crate::status_cache::bump(&id);
-        }
+        crate::status_cache::bump_after_write(&id, worktree_only);
         resp
     });
     run.await
-        .unwrap_or_else(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 /// The `{id}` of a `…/repos/{id}/…` request path.
@@ -4028,7 +4021,7 @@ async fn pr_commits(
 // ---------------------------------------------------------------------------
 
 #[path = "http_file.rs"]
-mod file_routes;
+pub(crate) mod file_routes;
 pub use file_routes::RepoFileResp;
 
 #[path = "http_gitops.rs"]
