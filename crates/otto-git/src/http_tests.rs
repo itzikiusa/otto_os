@@ -1278,6 +1278,287 @@ async fn checkout_handler_honours_auto_stash() {
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
 
+/// G-029: a request dropped between "stash" and "restore" (a slow
+/// post-checkout hook) still ends with the user's change back in the tree.
+#[tokio::test]
+async fn dropped_auto_stash_checkout_still_restores_the_work() {
+    let (_pool, ctx, user, ws) = fixture().await;
+    let dir = init_git_repo().await;
+    let sh = |args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .status()
+            .expect("spawn git")
+            .success();
+        assert!(ok, "git {args:?} failed");
+    };
+    sh(&["config", "user.email", "otto@test.local"]);
+    sh(&["config", "user.name", "Otto Test"]);
+    sh(&["config", "commit.gpgsign", "false"]);
+    std::fs::write(dir.join("a.txt"), "shared\n").unwrap();
+    sh(&["add", "-A"]);
+    sh(&["commit", "-q", "-m", "init"]);
+    sh(&["branch", "develop"]);
+    let hook = dir.join(".git/hooks/post-checkout");
+    std::fs::write(&hook, "#!/bin/sh\nsleep 1\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(dir.join("a.txt"), "work in progress\n").unwrap();
+    let repo = ctx
+        .store
+        .create_repo(NewRepo {
+            workspace_id: ws.clone(),
+            name: "drop".into(),
+            path: dir.to_string_lossy().into_owned(),
+            remote_url: None,
+            provider: None,
+            git_account_id: None,
+        })
+        .await
+        .unwrap();
+
+    let call = repo_checkout(
+        State(dyn_ctx(&ctx)),
+        Extension(auth(&user, false)),
+        Path(repo.id.clone()),
+        Json(CheckoutReq {
+            branch: "develop".into(),
+            create: false,
+            auto_stash: true,
+        }),
+    );
+    let dropped = tokio::time::timeout(std::time::Duration::from_millis(500), call).await;
+    assert!(dropped.is_err(), "the request must be dropped mid-way");
+    let mut restored = false;
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if std::fs::read_to_string(dir.join("a.txt")).unwrap() == "work in progress\n" {
+            restored = true;
+            break;
+        }
+    }
+    assert!(restored, "the stashed change is back in the tree");
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+/// G-020: cherry-pick and revert refuse a HEAD that moved since the person
+/// looked (409, nothing changed) and run when it did not.
+#[tokio::test]
+async fn cherry_pick_and_revert_refuse_a_moved_head() {
+    let (_pool, ctx, user, ws) = fixture().await;
+    let dir = init_git_repo().await;
+    let sh = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("spawn git");
+        assert!(out.status.success(), "git {args:?} failed");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    sh(&["config", "user.email", "otto@test.local"]);
+    sh(&["config", "user.name", "Otto Test"]);
+    sh(&["config", "commit.gpgsign", "false"]);
+    std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+    sh(&["add", "-A"]);
+    sh(&["commit", "-q", "-m", "init"]);
+    std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+    sh(&["add", "-A"]);
+    sh(&["commit", "-q", "-m", "second"]);
+    let target = sh(&["rev-parse", "HEAD"]);
+    let repo = ctx
+        .store
+        .create_repo(NewRepo {
+            workspace_id: ws.clone(),
+            name: "moved-head".into(),
+            path: dir.to_string_lossy().into_owned(),
+            remote_url: None,
+            provider: None,
+            git_account_id: None,
+        })
+        .await
+        .unwrap();
+    let revert = |head: &str| {
+        repo_revert(
+            State(dyn_ctx(&ctx)),
+            Extension(auth(&user, false)),
+            Path(repo.id.clone()),
+            Json(RevertReq {
+                sha: target.clone(),
+                expected_head: Some(head.to_string()),
+            }),
+        )
+    };
+    let stale = sh(&["rev-parse", "HEAD~1"]);
+    let err = format!("{:?}", revert(&stale).await.unwrap_err());
+    assert!(err.contains("HEAD moved"), "{err}");
+    assert_eq!(sh(&["rev-parse", "HEAD"]), target, "nothing changed");
+    let _ = revert(&target).await.unwrap();
+    assert_ne!(sh(&["rev-parse", "HEAD"]), target);
+    let err = repo_cherry_pick(
+        State(dyn_ctx(&ctx)),
+        Extension(auth(&user, false)),
+        Path(repo.id.clone()),
+        Json(CherryPickReq {
+            sha: target.clone(),
+            expected_head: Some(target.clone()),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:?}").contains("HEAD moved"));
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+/// G-007: a commit whose staged changes hold a potential secret is a 409
+/// naming path:line (never the value); "Commit anyway" commits.
+#[tokio::test]
+async fn commit_route_refuses_a_staged_secret_until_allowed() {
+    let (_pool, ctx, user, ws) = fixture().await;
+    let dir = init_git_repo().await;
+    let sh = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("spawn git");
+        assert!(out.status.success(), "git {args:?} failed");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    sh(&["config", "user.email", "otto@test.local"]);
+    sh(&["config", "user.name", "Otto Test"]);
+    sh(&["config", "commit.gpgsign", "false"]);
+    sh(&["config", "diff.mnemonicPrefix", "true"]);
+    std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+    sh(&["add", "-A"]);
+    sh(&["commit", "-q", "-m", "init"]);
+    let key = format!("AKIA{}", "Z".repeat(16));
+    std::fs::write(
+        dir.join("aws.env.txt"),
+        format!("x\naws_access_key_id = {key}\n"),
+    )
+    .unwrap();
+    sh(&["add", "-A"]);
+    let repo = ctx
+        .store
+        .create_repo(NewRepo {
+            workspace_id: ws.clone(),
+            name: "secret-commit".into(),
+            path: dir.to_string_lossy().into_owned(),
+            remote_url: None,
+            provider: None,
+            git_account_id: None,
+        })
+        .await
+        .unwrap();
+    let commit = |allow: bool| {
+        repo_commit(
+            State(dyn_ctx(&ctx)),
+            Extension(auth(&user, false)),
+            Path(repo.id.clone()),
+            Json(CommitReq {
+                message: "add config".into(),
+                amend: false,
+                sign: None,
+                allow_secrets: allow,
+            }),
+        )
+    };
+    let msg = format!("{:?}", commit(false).await.unwrap_err());
+    assert!(
+        msg.contains("commit refused") && msg.contains("aws.env.txt:2"),
+        "{msg}"
+    );
+    assert!(!msg.contains(&key));
+    assert_eq!(
+        sh(&["rev-list", "--count", "HEAD"]),
+        "1",
+        "nothing committed"
+    );
+    let _ = commit(true).await.unwrap();
+    assert_eq!(sh(&["rev-list", "--count", "HEAD"]), "2");
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+/// G-009: the push route refuses a potential secret in the outgoing commits
+/// unless the person acknowledged the safety check; nothing reaches the remote.
+#[tokio::test]
+async fn push_route_refuses_a_secret_without_the_acknowledgement() {
+    let (_pool, ctx, user, ws) = fixture().await;
+    let dir = init_git_repo().await;
+    let remote = dir.with_extension("remote.git");
+    let sh = |cwd: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .expect("spawn git");
+        assert!(out.status.success(), "git {args:?} failed");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    sh(&dir, &["config", "user.email", "otto@test.local"]);
+    sh(&dir, &["config", "user.name", "Otto Test"]);
+    sh(&dir, &["config", "commit.gpgsign", "false"]);
+    sh(&dir, &["checkout", "-q", "-b", "main"]);
+    std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+    sh(&dir, &["add", "-A"]);
+    sh(&dir, &["commit", "-q", "-m", "init"]);
+    sh(
+        dir.parent().unwrap(),
+        &["init", "-q", "--bare", remote.to_str().unwrap()],
+    );
+    sh(&dir, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    sh(&dir, &["push", "-q", "-u", "origin", "main"]);
+    let before = sh(&remote, &["rev-parse", "main"]);
+    let tok = format!("ghp_{}", "Q".repeat(36));
+    std::fs::write(dir.join("cfg.txt"), format!("token={tok}\n")).unwrap();
+    sh(&dir, &["add", "-A"]);
+    sh(&dir, &["commit", "-q", "-m", "leak"]);
+    let repo = ctx
+        .store
+        .create_repo(NewRepo {
+            workspace_id: ws.clone(),
+            name: "secret-push".into(),
+            path: dir.to_string_lossy().into_owned(),
+            remote_url: None,
+            provider: None,
+            git_account_id: None,
+        })
+        .await
+        .unwrap();
+    let push = |ack: bool| {
+        repo_push(
+            State(dyn_ctx(&ctx)),
+            Extension(auth(&user, false)),
+            Path(repo.id.clone()),
+            Some(Json(PushReq {
+                preflight_ack: ack,
+                ..Default::default()
+            })),
+        )
+    };
+    let err = push(false).await.unwrap_err();
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("push refused") && msg.contains("cfg.txt:1"),
+        "{msg}"
+    );
+    assert!(!msg.contains(&tok));
+    assert_eq!(
+        sh(&remote, &["rev-parse", "main"]),
+        before,
+        "nothing was pushed"
+    );
+    let _ = push(true).await.unwrap();
+    assert_eq!(
+        sh(&remote, &["rev-parse", "main"]),
+        sh(&dir, &["rev-parse", "HEAD"])
+    );
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    let _ = tokio::fs::remove_dir_all(&remote).await;
+}
+
 /// R1: a push holds only the network-leg lock. A stage issued while a
 /// push is stuck on a slow remote (a `pre-receive` hook that sleeps)
 /// returns at once instead of queueing for the whole round-trip; the

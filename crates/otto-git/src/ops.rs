@@ -29,6 +29,10 @@ pub enum PullMode {
     Merge,
     Rebase,
     FfOnly,
+    /// `pull.rebase=merges`: a rebase that keeps local merge commits. Read
+    /// from config only, and reported to the UI as `rebase` (G-211).
+    #[serde(rename = "rebase", skip_deserializing)]
+    RebaseMerges,
 }
 
 impl PullMode {
@@ -39,6 +43,7 @@ impl PullMode {
             Self::Merge => "--no-rebase",
             Self::Rebase => "--rebase",
             Self::FfOnly => "--ff-only",
+            Self::RebaseMerges => "--rebase=merges",
         }
     }
 }
@@ -57,6 +62,12 @@ fn is_rebase_value(v: &str) -> bool {
 pub struct RebasePreview {
     pub commits: u64,
     pub onto_sha: String,
+    /// Files the replay is predicted to conflict in (a merge-tree dry run of
+    /// HEAD and `onto`), empty when clean or unknown (G-256).
+    pub conflicted_files: Vec<String>,
+    /// Set when the prediction could not run: "couldn't check", not "clean".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<String>,
 }
 
 /// One `git remote`, with any `user:password@` userinfo stripped from the URLs.
@@ -75,14 +86,32 @@ pub enum RemoteOp {
     Remove,
 }
 
+/// `<git dir>/otto-autostash`: `<stash sha>\n<branch it came from>` (G-257).
+const PARKED_AUTOSTASH: &str = "otto-autostash";
+pub(crate) const PARKED_NOTE: &str = "The operation stopped with conflicts. Your uncommitted \
+     changes are stashed and come back when you resolve and commit, or abort.";
+
 /// The repo's commit-signing configuration, so the WIP composer can pre-set its
 /// toggle instead of guessing.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct CommitConfig {
     pub gpgsign: bool,
     /// `openpgp` | `ssh` | `x509`, or None when unset/unrecognised.
     pub format: Option<String>,
     pub signing_key: Option<String>,
+    /// Who commits here (`user.name` / `user.email`, any scope); None = unset (G-140).
+    pub user_name: Option<String>,
+    pub user_email: Option<String>,
+    /// `commit.template`'s text without `#` hints (≤ 64 KiB); the composer
+    /// starts from it when empty (G-143).
+    pub template: Option<String>,
+}
+
+/// `PUT /repos/{id}/commit-config`: this repository's commit identity.
+#[derive(Debug, Deserialize)]
+pub struct IdentityReq {
+    pub user_name: String,
+    pub user_email: String,
 }
 
 impl LocalGit {
@@ -99,6 +128,8 @@ impl LocalGit {
             )));
         }
         Self::guard_ref(onto)?;
+        let tip = self.rev_parse("HEAD").await?;
+        self.keep_tips("rebase", &[("HEAD", &tip)]).await?;
         let mut args = vec!["rebase"];
         if auto_stash {
             args.push("--autostash");
@@ -122,9 +153,15 @@ impl LocalGit {
             .await?
             .trim()
             .to_string();
+        let (conflicted_files, unknown) = match self.merge_preview("HEAD", &onto_sha, None).await {
+            Ok(p) => (p.conflicted_files, p.unknown),
+            Err(e) => (Vec::new(), Some(e.to_string())),
+        };
         Ok(RebasePreview {
             commits: count.trim().parse().unwrap_or(0),
             onto_sha,
+            conflicted_files,
+            unknown,
         })
     }
 
@@ -136,8 +173,7 @@ impl LocalGit {
     /// Git's own precedence: `branch.<current>.rebase` over `pull.rebase`, then
     /// `pull.ff`. A rebase value is any git boolean-true spelling (`yes`, `on`,
     /// `1` — they used to read as Merge) or `merges`/`interactive`. NOTE:
-    /// [`PullMode::Rebase`] pulls with a plain `--rebase`, so `merges` still
-    /// linearises merge commits.
+    /// `merges` is [`PullMode::RebaseMerges`], which keeps local merge commits.
     pub async fn pull_mode_default(&self) -> PullMode {
         // The three keys in ONE config read, beside the branch lookup (it was
         // four spawns in a row). `--get-regexp` prints `key value`; the
@@ -171,7 +207,12 @@ impl LocalGit {
         };
         let rebase = branch_rebase.or_else(|| get("pull.rebase"));
         if rebase.as_deref().is_some_and(is_rebase_value) {
-            return PullMode::Rebase;
+            let merges = matches!(rebase.as_deref().map(str::trim), Some("merges" | "m"));
+            return if merges {
+                PullMode::RebaseMerges
+            } else {
+                PullMode::Rebase
+            };
         }
         if get("pull.ff").as_deref() == Some("only") {
             return PullMode::FfOnly;
@@ -188,6 +229,12 @@ impl LocalGit {
         token: Option<TransportCredential>,
         mode: PullMode,
     ) -> Result<PullOutcome> {
+        if matches!(mode, PullMode::Rebase | PullMode::RebaseMerges) {
+            // A rebasing pull rewrites local commits: Recovery can undo it (G-213).
+            if let Ok(tip) = self.rev_parse("HEAD").await {
+                self.keep_tips("pull-rebase", &[("HEAD", &tip)]).await?;
+            }
+        }
         let (ok, stdout, stderr, code) = self.run_remote_raw(&["pull", mode.flag()], token).await?;
         let mut output = crate::local::strip_noise(&stdout);
         let err = crate::local::strip_noise(&stderr);
@@ -247,14 +294,11 @@ impl LocalGit {
                 let note = self.pop_after_merge(&sha).await;
                 Ok((out, note))
             }
-            Ok(out) => Ok((
-                out,
-                Some(
-                    "The pull stopped with conflicts. Your uncommitted changes stay stashed — \
-                     resolve the conflicts and commit, then restore them from `git stash list`."
-                        .into(),
-                ),
-            )),
+            Ok(out) => {
+                let origin = self.head_label().await.unwrap_or_default();
+                self.park_autostash(&sha, &origin).await;
+                Ok((out, Some(PARKED_NOTE.into())))
+            }
             Err(e) => {
                 // The refused pull never touched the tree — restore it (by
                 // SHA), or say where the changes are if that fails.
@@ -262,6 +306,34 @@ impl LocalGit {
                 Err(self.restore_autostash(e, &sha, &origin).await)
             }
         }
+    }
+
+    /// Remember an auto-stash parked because its pull or merge stopped on
+    /// conflicts, so merge/commit or merge/abort brings it back (G-257).
+    pub(crate) async fn park_autostash(&self, sha: &str, origin: &str) {
+        if let Some(gd) = self.git_dir().await {
+            let _ = tokio::fs::write(gd.join(PARKED_AUTOSTASH), format!("{sha}\n{origin}")).await;
+        }
+    }
+
+    /// Restore a parked auto-stash once the stopped operation ended: after an
+    /// abort, back on the branch it was taken from. A conflicting or failed
+    /// restore keeps the stash and says so.
+    pub(crate) async fn restore_parked(&self, abort: bool) -> Option<String> {
+        let path = self.git_dir().await?.join(PARKED_AUTOSTASH);
+        let text = tokio::fs::read_to_string(&path).await.ok()?;
+        let _ = tokio::fs::remove_file(&path).await;
+        let (sha, origin) = text.split_once('\n')?;
+        if abort && self.head_label().await.as_deref() != Some(origin) {
+            if let Err(e) = self.checkout(origin, false).await {
+                return Some(format!(
+                    "couldn't switch back to {origin} ({e}) — your uncommitted changes stay in \
+                     `git stash list` (stash {})",
+                    &sha[..sha.len().min(12)]
+                ));
+            }
+        }
+        self.pop_after_merge(sha).await
     }
 
     /// `git remote -v` → one entry per remote, userinfo stripped.
@@ -331,6 +403,10 @@ impl LocalGit {
             Some(false) => args.push("--no-gpg-sign"),
             None => {}
         }
+        if amend {
+            let tip = self.rev_parse("HEAD").await?;
+            self.keep_tips("amend", &[("HEAD", &tip)]).await?;
+        }
         let (ok, out, err, code) = self.run_raw_retry_lock(&args).await?;
         if !ok {
             return Err(crate::local::upstream_err(&err, &out, code));
@@ -343,6 +419,21 @@ impl LocalGit {
     /// `user.signingkey`), read in ONE `git2` open.
     pub async fn commit_config(&self) -> CommitConfig {
         crate::plumbing::commit_config(self.path().to_path_buf()).await
+    }
+
+    /// Write `user.name` / `user.email` to this repository's own config.
+    pub async fn set_identity(&self, name: &str, email: &str) -> Result<()> {
+        for (key, value) in [("user.name", name), ("user.email", email)] {
+            let value = value.trim();
+            if value.is_empty() || value.starts_with('-') || value.contains(['\n', '\r', '<', '>'])
+            {
+                return Err(Error::Invalid(format!(
+                    "{key} must be one line without < or >"
+                )));
+            }
+            self.run(&["config", "--local", key, value]).await?;
+        }
+        Ok(())
     }
 }
 
@@ -492,6 +583,18 @@ async fn repo_commit_config(
     Ok(Json(git.commit_config().await))
 }
 
+/// Set `user.name` / `user.email` in this repository's own config (G-140).
+async fn repo_set_identity(
+    State(s): State<Arc<dyn GitCtx>>,
+    Extension(user): Extension<AuthUser>,
+    Path(id): Path<Id>,
+    Json(req): Json<IdentityReq>,
+) -> ApiResult<Json<CommitConfig>> {
+    let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
+    git.set_identity(&req.user_name, &req.user_email).await?;
+    Ok(Json(git.commit_config().await))
+}
+
 /// Routes owned by this module (merged into `crate::http::router`).
 pub fn router() -> Router<Arc<dyn GitCtx>> {
     Router::new()
@@ -502,7 +605,10 @@ pub fn router() -> Router<Arc<dyn GitCtx>> {
             "/repos/{id}/remotes",
             get(repo_remotes).post(repo_remote_op),
         )
-        .route("/repos/{id}/commit-config", get(repo_commit_config))
+        .route(
+            "/repos/{id}/commit-config",
+            get(repo_commit_config).put(repo_set_identity),
+        )
 }
 
 impl LocalGit {
@@ -724,16 +830,83 @@ mod tests {
         assert_eq!(git.pull_mode_default().await, PullMode::FfOnly);
 
         // Every git boolean-true spelling means rebase, not merge.
-        for v in ["yes", "on", "1", "merges"] {
+        for v in ["yes", "on", "1"] {
             sh_git(&dir, &["config", "pull.rebase", v]);
             assert_eq!(git.pull_mode_default().await, PullMode::Rebase, "{v}");
         }
+        sh_git(&dir, &["config", "pull.rebase", "merges"]);
+        assert_eq!(git.pull_mode_default().await, PullMode::RebaseMerges);
+        sh_git(&dir, &["config", "pull.rebase", "true"]);
         // The current branch's own setting outranks pull.rebase.
         sh_git(&dir, &["config", "branch.main.rebase", "false"]);
         assert_eq!(git.pull_mode_default().await, PullMode::FfOnly);
         sh_git(&dir, &["config", "pull.rebase", "false"]);
         sh_git(&dir, &["config", "branch.main.rebase", "true"]);
         assert_eq!(git.pull_mode_default().await, PullMode::Rebase);
+    }
+
+    /// G-211: with `pull.rebase=merges` a pull keeps the local merge commit
+    /// (a plain `--rebase` flattened it), and the UI still reads "rebase".
+    #[tokio::test]
+    async fn pull_rebase_merges_keeps_local_merge_commits() {
+        let (_tmp, dir, seed) = clone_with_origin();
+        write(&seed, "up.txt", "upstream\n");
+        sh_git(&seed, &["add", "."]);
+        sh_git(&seed, &["commit", "-m", "upstream work"]);
+        sh_git(&seed, &["push", "origin", "main"]);
+        sh_git(&dir, &["checkout", "-q", "-b", "side"]);
+        write(&dir, "side.txt", "side\n");
+        sh_git(&dir, &["add", "."]);
+        sh_git(&dir, &["commit", "-m", "side"]);
+        sh_git(&dir, &["checkout", "-q", "main"]);
+        write(&dir, "main.txt", "main\n");
+        sh_git(&dir, &["add", "."]);
+        sh_git(&dir, &["commit", "-m", "main"]);
+        sh_git(
+            &dir,
+            &["merge", "--no-ff", "-q", "-m", "merge side", "side"],
+        );
+        sh_git(&dir, &["config", "pull.rebase", "merges"]);
+        let git = LocalGit::new(&dir);
+        let mode = git.pull_mode_default().await;
+        assert_eq!(serde_json::to_value(mode).unwrap(), "rebase");
+        git.pull_outcome_mode(None, mode).await.unwrap();
+        let merges = git
+            .run(&["rev-list", "--merges", "--count", "origin/main..HEAD"])
+            .await
+            .unwrap();
+        assert_eq!(merges.trim(), "1", "the local merge commit survives");
+        assert!(dir.join("up.txt").exists());
+    }
+
+    /// G-213: a rebasing pull keeps the old tip, and resetting to it undoes
+    /// the pull exactly (HEAD and tree).
+    #[tokio::test]
+    async fn rebasing_pull_can_be_undone_from_the_kept_tip() {
+        let (_tmp, dir, seed) = clone_with_origin();
+        write(&seed, "up.txt", "upstream\n");
+        sh_git(&seed, &["add", "."]);
+        sh_git(&seed, &["commit", "-m", "upstream work"]);
+        sh_git(&seed, &["push", "origin", "main"]);
+        write(&dir, "mine.txt", "mine\n");
+        sh_git(&dir, &["add", "."]);
+        sh_git(&dir, &["commit", "-m", "local work"]);
+        let git = LocalGit::new(&dir);
+        let before = git.rev_parse("HEAD").await.unwrap();
+        git.pull_outcome_mode(None, PullMode::Rebase).await.unwrap();
+        assert_ne!(git.rev_parse("HEAD").await.unwrap(), before);
+        let kept = git
+            .run(&[
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/otto/recovery/pull-rebase/",
+            ])
+            .await
+            .unwrap();
+        assert_eq!(kept.trim(), before);
+        git.reset_to(kept.trim(), "hard", None, None).await.unwrap();
+        assert_eq!(git.rev_parse("HEAD").await.unwrap(), before);
+        assert!(!dir.join("up.txt").exists() && dir.join("mine.txt").exists());
     }
 
     /// `--ff-only` on a DIVERGED branch is the caller's choice of mode failing,
@@ -913,6 +1086,114 @@ mod tests {
                 .is_err(),
             "sign:None must not silently disable signing"
         );
+    }
+
+    /// G-257: work auto-stashed for a merge that stopped on conflicts comes
+    /// back after merge/commit, and after merge/abort.
+    #[tokio::test]
+    async fn parked_autostash_returns_after_commit_and_after_abort() {
+        for abort in [false, true] {
+            let (_tmp, dir) = repo();
+            write(&dir, "notes.txt", "base\n");
+            sh_git(&dir, &["add", "notes.txt"]);
+            sh_git(&dir, &["commit", "-qm", "notes"]);
+            sh_git(&dir, &["checkout", "-q", "-b", "feat"]);
+            write(&dir, "a.txt", "feat\n");
+            sh_git(&dir, &["commit", "-qam", "feat"]);
+            sh_git(&dir, &["checkout", "-q", "-"]);
+            write(&dir, "a.txt", "main\n");
+            sh_git(&dir, &["commit", "-qam", "main"]);
+            write(&dir, "notes.txt", "my work\n");
+            let git = LocalGit::new(&dir);
+            let target = git.current_branch().await.unwrap();
+            let r = git
+                .merge_branch("feat", &target, LocalMergeStrategy::MergeCommit, true)
+                .await
+                .unwrap();
+            assert_eq!(r.status, "conflicts");
+            let parked = std::fs::read_to_string(dir.join("notes.txt")).unwrap();
+            assert_eq!(parked, "base\n", "parked while conflicted");
+            if abort {
+                git.merge_abort().await.unwrap();
+            } else {
+                write(&dir, "a.txt", "both\n");
+                sh_git(&dir, &["add", "a.txt"]);
+                let done = git.merge_commit(None).await.unwrap();
+                assert!(done.note.is_some_and(|n| n.contains("restored")));
+            }
+            assert_eq!(
+                std::fs::read_to_string(dir.join("notes.txt")).unwrap(),
+                "my work\n",
+                "abort={abort}"
+            );
+        }
+    }
+
+    /// G-256: the rebase preview predicts the conflict the rebase then hits,
+    /// and a clean replay predicts none.
+    #[tokio::test]
+    async fn rebase_preview_predicts_conflicts() {
+        let (_tmp, dir) = repo();
+        sh_git(&dir, &["checkout", "-q", "-b", "feat"]);
+        write(&dir, "a.txt", "feat\n");
+        sh_git(&dir, &["commit", "-qam", "feat"]);
+        sh_git(&dir, &["checkout", "-q", "-b", "clean", "HEAD~1"]);
+        write(&dir, "c.txt", "c\n");
+        sh_git(&dir, &["add", "."]);
+        sh_git(&dir, &["commit", "-qm", "clean"]);
+        sh_git(&dir, &["checkout", "-q", "-b", "other", "HEAD~1"]);
+        write(&dir, "a.txt", "other\n");
+        sh_git(&dir, &["commit", "-qam", "other"]);
+        let git = LocalGit::new(&dir);
+        let clean = git.rebase_preview("clean").await.unwrap();
+        assert!(clean.conflicted_files.is_empty() && clean.unknown.is_none());
+        let p = git.rebase_preview("feat").await.unwrap();
+        assert_eq!(p.conflicted_files, vec!["a.txt".to_string()]);
+        git.rebase("feat", false).await.unwrap();
+        assert_eq!(
+            git.op_in_progress().await,
+            Some("rebase"),
+            "it did conflict"
+        );
+    }
+
+    /// G-143: commit-config carries commit.template's text without its hints.
+    #[tokio::test]
+    async fn commit_config_reads_the_commit_template() {
+        let (_tmp, dir) = repo();
+        let git = LocalGit::new(&dir);
+        assert_eq!(git.commit_config().await.template, None);
+        write(
+            &dir,
+            ".gitmessage",
+            "feat: \n\n# Why this change?\nRefs: \n",
+        );
+        sh_git(&dir, &["config", "commit.template", ".gitmessage"]);
+        assert_eq!(
+            git.commit_config().await.template.as_deref(),
+            Some("feat: \n\nRefs:")
+        );
+    }
+
+    /// G-140: commit-config says who commits, and set_identity writes it to
+    /// this repository only.
+    #[tokio::test]
+    async fn commit_identity_reads_and_sets_per_repository() {
+        let (_tmp, dir) = repo();
+        let git = LocalGit::new(&dir);
+        sh_git(&dir, &["config", "--local", "--unset", "user.name"]);
+        sh_git(&dir, &["config", "--local", "--unset", "user.email"]);
+        git.set_identity("Grace Hopper", "grace@example.invalid")
+            .await
+            .unwrap();
+        let cfg = git.commit_config().await;
+        assert_eq!(cfg.user_name.as_deref(), Some("Grace Hopper"));
+        assert_eq!(cfg.user_email.as_deref(), Some("grace@example.invalid"));
+        let local = git.run(&["config", "--local", "user.email"]).await.unwrap();
+        assert_eq!(local.trim(), "grace@example.invalid");
+        for bad in ["", "-x", "a\nb", "Eve <e@x>"] {
+            assert!(git.set_identity(bad, "e@x").await.is_err(), "{bad:?}");
+        }
     }
 
     /// `commit-config` reports what the repo asks for, and unset keys are None

@@ -391,6 +391,25 @@ async fn create_adds_a_new_branch_worktree_beside_the_repo_and_refuses_reuse() {
     assert!(!matches!(err, Error::Conflict(_)), "{err:?}");
 }
 
+/// G-293: a worktree add that fails half-way (here a required smudge filter
+/// that fails) leaves no branch or folder, so the retry succeeds.
+#[tokio::test]
+async fn a_failed_worktree_create_cleans_up_so_the_retry_succeeds() {
+    let (_tmp, repo) = fixture();
+    commit(&repo, ".gitattributes", "*.txt filter=bad\n", "attrs");
+    sh(&repo, &["config", "filter.bad.smudge", "false"]);
+    sh(&repo, &["config", "filter.bad.required", "true"]);
+    let git = LocalGit::new(&repo);
+    git.worktree_create("feat/retry", None).await.unwrap_err();
+    assert!(!git.branch_exists("feat/retry").await);
+    assert!(!repo.parent().unwrap().join("repo-feat-retry").exists());
+
+    sh(&repo, &["config", "--unset", "filter.bad.required"]);
+    sh(&repo, &["config", "filter.bad.smudge", "cat"]);
+    let w = git.worktree_create("feat/retry", None).await.unwrap();
+    assert_eq!(w.branch.as_deref(), Some("feat/retry"));
+}
+
 #[tokio::test]
 async fn a_new_worktree_gets_what_worktreeinclude_names_and_nothing_else() {
     let (_tmp, repo) = fixture();

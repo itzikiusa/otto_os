@@ -168,7 +168,10 @@ pub(crate) fn env_secs(key: &str, default: u64) -> u64 {
 fn budget_for(class: SpawnClass, verb: &str) -> std::time::Duration {
     let secs = match class {
         SpawnClass::Remote => remote_budget_secs(),
-        SpawnClass::LocalWrite if HOOK_VERBS.contains(&verb) => hook_budget_secs(),
+        // `worktree add` checks out a whole tree: a large repo passes 30 s (G-293).
+        SpawnClass::LocalWrite if HOOK_VERBS.contains(&verb) || verb == "worktree" => {
+            hook_budget_secs()
+        }
         SpawnClass::LocalRead | SpawnClass::LocalWrite => local_budget_secs(),
     };
     std::time::Duration::from_secs(secs)
@@ -2939,6 +2942,7 @@ impl LocalGit {
         let commit = self
             .run_read(&["rev-parse", "--verify", "--end-of-options", &spec])
             .await?;
+        self.keep_tips("reset", &[("HEAD", &old)]).await?;
         let backup = if mode == "hard" {
             self.stash_save_unique("otto: reset recovery backup")
                 .await?
@@ -3412,7 +3416,8 @@ impl LocalGit {
             // A plain push is what the confirm and the safety check described:
             // this one branch — no matching branches, tags or submodules.
             self.refuse_multi_ref_push().await?;
-            args.extend_from_slice(&["--no-follow-tags", "--recurse-submodules=no"]);
+            // `check`: a submodule commit not on its remote refuses the push (G-103).
+            args.extend_from_slice(&["--no-follow-tags", "--recurse-submodules=check"]);
         }
         // `branch: Some(b)` pushes THAT branch explicitly regardless of what's
         // checked out; `None` is a plain `git push` of the current branch to
@@ -3440,7 +3445,7 @@ impl LocalGit {
             if !has_upstream && self.branch_exists(b).await {
                 args.push("--set-upstream");
             }
-            args.extend_from_slice(&["origin", full]);
+            args.extend_from_slice(&["--recurse-submodules=check", "origin", full]);
         }
         let (ok, stdout, stderr, code) =
             self.run_raw_class(&args, &envs, SpawnClass::Remote).await?;
@@ -3844,6 +3849,9 @@ impl LocalGit {
     /// Delete a local branch. `force=true` → `-D` (drops unmerged work), else
     /// `-d` (refuses to delete an unmerged branch).
     pub async fn delete_branch(&self, name: &str, force: bool) -> Result<()> {
+        if let Ok(tip) = self.rev_parse(&format!("refs/heads/{name}")).await {
+            self.keep_tips("branch-delete", &[(name, &tip)]).await?;
+        }
         self.run(&[
             "branch",
             if force { "-D" } else { "-d" },
@@ -3866,6 +3874,22 @@ impl LocalGit {
             "--end-of-options",
         ];
         args.extend(names.iter().map(String::as_str));
+        let heads = self
+            .run_read(&[
+                "for-each-ref",
+                "--format=%(refname:short) %(objectname)",
+                "refs/heads/",
+            ])
+            .await
+            .unwrap_or_default();
+        let tips: Vec<(&str, &str)> = heads
+            .lines()
+            .filter_map(|l| l.rsplit_once(' '))
+            .filter(|(n, _)| names.iter().any(|x| x == n))
+            .collect();
+        if let Err(e) = self.keep_tips("branch-delete", &tips).await {
+            return names.iter().map(|_| Err(e.clone())).collect();
+        }
         let c = [("LC_ALL".to_string(), "C".to_string())];
         let deleted = match self.run_raw(&args, &c).await {
             Ok((_, out, ..)) => out,
@@ -4030,6 +4054,9 @@ impl LocalGit {
 
     /// Delete a local tag (`git tag -d <name>`).
     pub async fn delete_tag(&self, name: &str) -> Result<()> {
+        if let Ok(tip) = self.rev_parse(&format!("refs/tags/{name}")).await {
+            self.keep_tips("tag-delete", &[(name, &tip)]).await?;
+        }
         self.run(&["tag", "-d", "--end-of-options", name]).await?;
         Ok(())
     }
@@ -4490,6 +4517,11 @@ impl LocalGit {
             .merge_branch_inner(source, target, strategy, Some(&sha))
             .await
         {
+            Ok(mut r) if r.status == "conflicts" => {
+                self.park_autostash(&sha, &origin).await;
+                r.note = Some(crate::ops::PARKED_NOTE.into());
+                Ok(r)
+            }
             Ok(r) => Ok(r),
             Err(e) => Err(self.restore_autostash(e, &sha, &origin).await),
         }
@@ -5081,12 +5113,13 @@ impl LocalGit {
             });
         }
         let commit = self.run(&["rev-parse", "HEAD"]).await?.trim().to_string();
+        let note = self.restore_parked(false).await;
         Ok(MergeResult {
             status: "merged".into(),
             commit: Some(commit),
             conflicted_files: Vec::new(),
             repo_status: self.status().await?,
-            note: None,
+            note,
         })
     }
 
@@ -5136,6 +5169,7 @@ impl LocalGit {
                 }
             }
         }
+        self.restore_parked(true).await;
         self.status().await
     }
 

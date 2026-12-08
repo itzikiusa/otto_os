@@ -129,7 +129,7 @@ export function createGraphMenus(h: GraphMenusHost, a: GraphActions) {
         icon: 'branch',
         action: () => void checkout(c.sha, false),
       },
-      { label: 'Cherry-pick commit', icon: 'note', action: () => void cherryPick(c) },
+      { label: 'Cherry-pick commit', icon: 'note', action: () => void cherryPick(c, h.refs?.local.find((b) => b.is_current)?.sha) },
       { label: 'Bisect: known good revision…', icon: 'check', action: () => gitBridge.selectBisect(h.repoId, 'good', c.sha) },
       { label: 'Bisect: known bad revision…', icon: 'info', action: () => gitBridge.selectBisect(h.repoId, 'bad', c.sha) },
       { label: 'Plan interactive rebase onto this commit…', icon: 'merge', action: () => gitBridge.openRecovery(h.repoId, 'rebase', c.sha) },
@@ -158,7 +158,7 @@ export function createGraphMenus(h: GraphMenusHost, a: GraphActions) {
     items.push(...gitFlowItems(c.sha));
     items.push(
       { separator: true },
-      { label: 'Revert commit…', icon: 'refresh', action: () => void revertCommit(c) },
+      { label: 'Revert commit…', icon: 'refresh', action: () => void revertCommit(c, h.refs?.local.find((b) => b.is_current)?.sha) },
       {
         label: `Reset ${currentBranch ?? 'HEAD'} to this commit…`,
         icon: 'undo',

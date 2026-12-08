@@ -10,6 +10,8 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { ctxMenu } from '../../../lib/contextmenu.svelte';
+  import { askIdentity } from '../../../lib/gitCommit';
+  import { api } from '../../../lib/api/client';
 
   interface Props {
     subject: string;
@@ -35,6 +37,8 @@
     /** Where "Commit and push" pushes ("origin/feat/x"); null → no push. */
     pushTo: string | null;
     signCfg: CommitConfig | null;
+    /** The repository (⋯ → commit identity, G-140). */
+    repoId: string;
     /** The "couldn't read signing settings" note + its Retry (panel-owned). */
     signError?: Snippet;
     onkey: (e: KeyboardEvent) => void;
@@ -47,8 +51,21 @@
   let {
     subject = $bindable(), body = $bindable(), amend = $bindable(), signOn = $bindable(),
     amendSubject, amendPublished, drafting, draftElapsed, draftable, draftedAt, draftPreview, draftError, committing, canCommit,
-    commitHint, stagedCount, totalCount, pushTo, signCfg, signError, onkey, ondraft, onstopdraft, oncommit, onoptions,
+    commitHint, stagedCount, totalCount, pushTo, signCfg, signError, repoId, onkey, ondraft, onstopdraft, oncommit, onoptions,
   }: Props = $props();
+  /** An identity saved from ⋯ here, newer than the panel's `signCfg`. */
+  let identity = $state<CommitConfig | null>(null);
+  const who = $derived(identity ?? signCfg);
+  // G-143: an empty composer starts from the repository's commit.template.
+  $effect(() => {
+    const id = repoId;
+    api.get<CommitConfig>(`/repos/${id}/commit-config`).then((c) => {
+      if (id !== repoId || !c.template || subject || body) return;
+      const [first, ...rest] = c.template.split('\n');
+      subject = first;
+      body = rest.join('\n').trim();
+    }).catch(() => {});
+  });
 
   /** git's 50/72 convention: a quiet count from 50, warning past 72. */
   const len = $derived(subject.trim().length);
@@ -79,6 +96,10 @@
         checked: signOn,
         title: signCfg?.signing_key ? `Sign with ${signCfg.format ?? 'gpg'} key ${signCfg.signing_key}` : undefined,
         action: () => (signOn = !signOn),
+      },
+      {
+        label: who?.user_email ? `Committing as ${who.user_name ?? ''} <${who.user_email}>…` : 'Set commit identity…',
+        action: () => void askIdentity(repoId, who).then((c) => { if (c) identity = c; }).catch(() => {}),
       },
     ], { align: 'end' });
   }

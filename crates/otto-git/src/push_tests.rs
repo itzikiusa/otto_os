@@ -309,3 +309,68 @@ async fn plain_push_sends_only_the_checked_out_branch() {
     assert_eq!(git(&bare, &["rev-parse", "refs/heads/other"]), remote_other);
     assert_eq!(git(&bare, &["tag", "-l"]), "");
 }
+
+/// G-103: a push whose submodule commit is not on the submodule's remote is a
+/// typed 409 naming the path, and nothing is sent.
+#[tokio::test]
+async fn push_refuses_an_unpublished_submodule_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    git(d, &["init", "-q", "--bare", "-b", "main", "sub.git"]);
+    git(d, &["init", "-q", "--bare", "-b", "main", "super.git"]);
+    git(
+        d,
+        &["clone", "-q", d.join("sub.git").to_str().unwrap(), "sub"],
+    );
+    git(
+        d,
+        &["clone", "-q", d.join("super.git").to_str().unwrap(), "work"],
+    );
+    for repo in ["sub", "work"] {
+        for (k, v) in [
+            ("user.name", "F"),
+            ("user.email", "f@example.test"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&d.join(repo), &["config", k, v]);
+        }
+    }
+    let sub = d.join("sub");
+    git(&sub, &["commit", "--allow-empty", "-qm", "sub base"]);
+    git(&sub, &["push", "-q", "origin", "main"]);
+    let work = d.join("work");
+    git(
+        &work,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            d.join("sub.git").to_str().unwrap(),
+            "libs/sub",
+        ],
+    );
+    git(&work, &["commit", "-qm", "add sub"]);
+    git(&work, &["push", "-q", "-u", "origin", "main"]);
+    let inner = work.join("libs/sub");
+    for (k, v) in [
+        ("user.name", "F"),
+        ("user.email", "f@example.test"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git(&inner, &["config", k, v]);
+    }
+    git(&inner, &["commit", "--allow-empty", "-qm", "unpublished"]);
+    git(&work, &["commit", "-qam", "bump sub"]);
+    let before = git(&d.join("super.git"), &["rev-parse", "main"]);
+    let err = LocalGit::new(&work)
+        .push_with(None, None, false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Conflict(m) if m.contains("submodule libs/sub")),
+        "{err:?}"
+    );
+    assert_eq!(git(&d.join("super.git"), &["rev-parse", "main"]), before);
+}

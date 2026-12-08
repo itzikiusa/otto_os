@@ -344,6 +344,7 @@ export interface PushReq {
   force_with_lease?: boolean;
   /** Required for force: source/destination captured before the original push. */
   expected_target?: PushTarget;
+  /** Safety check seen (Push anyway on findings); absent → a potential secret is a 409. */ preflight_ack?: boolean;
 }
 
 /** Local-only snapshot from `GET /repos/{id}/push-target`; URLs stay secret. */
@@ -378,6 +379,7 @@ export interface RebaseReq {
 export interface RebasePreview {
   commits: number;
   onto_sha: string;
+  /** Predicted conflicts (G-256); `unknown` = couldn't check. Absent from older daemons. */ conflicted_files?: string[]; unknown?: string;
 }
 
 export interface BranchInfo {
@@ -722,6 +724,7 @@ export interface CommitConfig {
   gpgsign: boolean;
   format: 'openpgp' | 'ssh' | 'x509' | null;
   signing_key: string | null;
+  /** Who commits here (G-140); commit.template text (G-143); null when unset. */ user_name?: string | null; user_email?: string | null; template?: string | null;
 }
 
 export interface CommitReq {
@@ -729,6 +732,7 @@ export interface CommitReq {
   amend: boolean;
   /** `true` → `-S`, `false` → `--no-gpg-sign`, absent → repo config. */
   sign?: boolean | null;
+  /** "Commit anyway" past a potential secret in the staged changes (else 409). */ allow_secrets?: boolean;
 }
 
 export interface CheckoutReq {
