@@ -20,6 +20,7 @@
   import { onDestroy } from 'svelte';
   import { invalidateFocusPrs } from './focusPrHelpers';
   import { isComposerSubmitKey } from './gitUiHelpers';
+  import { runPushPreflight } from './pushPreflight';
 
   interface Props {
     repoId: string;
@@ -290,8 +291,10 @@
         // Through the store: the fresh ahead/behind and a graph re-sync land
         // with the push (a raw POST left both stale until the next poll). Not
         // `runPush` — its rejected-push "Pull" acts on the CHECKED-OUT branch,
-        // which may not be this PR's source.
-        await git.push(repoId, { branch: pushedSource });
+        // which may not be this PR's source. The same safety check as the
+        // toolbar push runs first; its confirm is the daemon's ack (G-008).
+        if (!(await runPushPreflight(repoId, { branch: pushedSource })).ok) return;
+        await git.push(repoId, { branch: pushedSource, preflight_ack: true });
       } catch (e) {
         // "Everything up-to-date" surfaces as a normal push; a real failure
         // (e.g. auth) should stop us before trying to open the PR.
