@@ -270,9 +270,46 @@ mod github {
             .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "Not Found"})))
             .mount(&server)
             .await;
-        assert_eq!(gh.list_checks(&rr(), 7).await.unwrap().len(), 1);
+        let rows = gh.list_checks(&rr(), 7).await.unwrap();
+        assert_eq!(rows[1].name, "commit statuses (not read)");
         let ci = gh.fetch_ci_status(&rr(), 7).await;
-        assert_eq!((ci.state.as_str(), ci.total), ("pending", 1));
+        assert_eq!((ci.state.as_str(), ci.total), ("pending", 2));
+    }
+
+    /// A token without "Checks: read" gets 403 on check-runs; one green legacy
+    /// status used to make the rollup "success" while Actions jobs were red.
+    #[tokio::test]
+    async fn ci_with_unreadable_check_runs_is_pending_not_green() {
+        let server = MockServer::start().await;
+        let gh = Github::with_base("tok".into(), server.uri());
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/app/commits/deadbeef/check-runs"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({"message": "Resource not accessible"})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/app/commits/deadbeef/status"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"statuses": [
+                {"context": "deploy", "state": "success"}
+            ]})))
+            .mount(&server)
+            .await;
+        let ci = gh.fetch_ci_status_for_sha(&rr(), "deadbeef").await;
+        assert_eq!((ci.state.as_str(), ci.total, ci.passed), ("pending", 2, 1));
+    }
+
+    /// Both CI reads fail: "unknown", never "none" (no CI) — a row must not
+    /// look calm when nothing is known.
+    #[tokio::test]
+    async fn ci_read_failure_is_unknown_not_none() {
+        let server = MockServer::start().await;
+        let gh = Github::with_base("tok".into(), server.uri());
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/repos/acme/app/commits/deadbeef/(check-runs|status)$"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(json!({"message": "boom"})))
+            .mount(&server)
+            .await;
+        assert_eq!(gh.fetch_ci_status_for_sha(&rr(), "deadbeef").await.state, "unknown");
     }
 
     /// A matrix build past 100 check-runs: the failing run sits on page 2.

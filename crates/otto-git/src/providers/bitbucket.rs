@@ -469,7 +469,7 @@ impl Bitbucket {
     /// Fetch Bitbucket Cloud commit build statuses for the source-branch HEAD
     /// commit of PR `number`. Aggregates all statuses into a [`CiStatus`].
     /// `GET /2.0/repositories/{workspace}/{repo_slug}/pullrequests/{id}/statuses`
-    /// Falls back to `CiStatus::none()` on any error. Follows `next`: a status
+    /// A failed read is `CiStatus::unknown()`. Follows `next`: a status
     /// past the first page used to be dropped, so a failing build there read
     /// as green.
     pub async fn fetch_ci_status(&self, r: &RemoteRef, number: u64) -> CiStatus {
@@ -488,7 +488,7 @@ impl Bitbucket {
         );
         let items = match self.paginate_values_with(&path, cached).await {
             Ok(v) => v,
-            Err(_) => return CiStatus::none(),
+            Err(_) => return CiStatus::unknown(),
         };
         if items.is_empty() {
             return CiStatus::none();

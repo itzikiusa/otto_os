@@ -154,7 +154,7 @@
       checks?.ci.state === 'failure' ? 'CI failing' : null,
       mergeable === false ? 'Not mergeable' : null,
       blockers > 0 ? plural(blockers, 'blocker finding') : null,
-      checksError || readinessError ? 'Unable to verify CI / readiness' : null,
+      checksError || readinessError || checks?.ci.state === 'unknown' ? 'Unable to verify CI / readiness' : null,
       // The forge's own merge checks + open tasks (CI ones are the row above).
       ...mergeCheckReasons(pr),
     ].filter((r): r is string => r !== null),

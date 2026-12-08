@@ -229,7 +229,7 @@ impl Gitlab {
 
     /// Fetch the MR pipeline (latest) for `number` and map it to [`CiStatus`].
     /// GitLab exposes `GET /projects/:id/merge_requests/:iid/pipelines`.
-    /// Falls back to `CiStatus::none()` on any error.
+    /// A failed read is `CiStatus::unknown()`.
     pub async fn fetch_ci_status(&self, r: &RemoteRef, number: u64) -> CiStatus {
         let path = Self::mr_path(r, &format!("/{number}/pipelines?per_page=5"));
         let v = match self
@@ -238,7 +238,7 @@ impl Gitlab {
             .await
         {
             Ok(v) => v,
-            Err(_) => return CiStatus::none(),
+            Err(_) => return CiStatus::unknown(),
         };
         let pipelines = varr(&v, &[]);
         // Take the most-recent pipeline (list is newest-first).

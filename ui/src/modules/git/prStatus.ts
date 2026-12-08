@@ -39,6 +39,8 @@ export function prStatusLine(pr: PrDetail, checks: PrChecksResp | null, mine: 'a
   if (pr.draft) return review('Draft', 'calm');
   const pending = checks?.checks.filter((c) => c.state === 'pending').length ?? 0;
   if (pending > 0) return review(`${pending} of ${total} checks running`, 'calm', 'Checks running');
+  // The forge could not be read: never calm, never "Ready to merge".
+  if (checks?.ci.state === 'unknown') return review('Checks couldn’t be read', 'warning', 'Checks unknown');
   // A forge rule that is not CI (CI is the line above) — "At least 2 approvals".
   const rule = (pr.merge_checks ?? []).find((c) => !c.passed && !isCiCheck(c));
   if (rule) return review(`Merge blocked · ${rule.label}`, 'warning', rule.label);
@@ -70,6 +72,7 @@ export function prRowWord(pr: PrSummary): { word: string; tone: PrTone } {
   if (pr.asks_me) return { word: 'Review requested', tone: 'warning' };
   // The header's order and words (prStatusLine): running checks before an approval, which reads "Ready to merge".
   if (ci === 'pending') return { word: 'Checks running', tone: 'calm' };
+  if (ci === 'unknown') return { word: 'Checks unknown', tone: 'warning' };
   if (pr.review?.status === 'approved') return { word: 'Ready to merge', tone: 'success' };
   if (pr.review?.status === 'waiting') return { word: 'Waiting for review', tone: 'calm' };
   return { word: 'Open', tone: 'calm' };

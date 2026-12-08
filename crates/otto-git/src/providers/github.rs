@@ -387,13 +387,13 @@ impl Github {
     }
 
     /// Fetch GitHub check-run status for the HEAD commit of `number` and
-    /// aggregate it into a [`CiStatus`]. Returns `CiStatus::none()` on any
+    /// aggregate it into a [`CiStatus`]. Returns `CiStatus::unknown()` on a
     /// provider error so a CI probe never fails the whole PR fetch.
     pub async fn fetch_ci_status(&self, r: &RemoteRef, number: u64) -> CiStatus {
         // First get the head sha from the PR.
         let pr = match self.pr_raw(r, number).await {
             Ok(v) => v,
-            Err(_) => return CiStatus::none(),
+            Err(_) => return CiStatus::unknown(),
         };
         self.fetch_ci_status_for_sha(r, &vstr(&pr, &["head", "sha"]))
             .await
@@ -414,10 +414,18 @@ impl Github {
             self.status_rows(r, sha, true),
         );
         if runs.is_err() && statuses.is_err() {
-            return CiStatus::none();
+            return CiStatus::unknown();
         }
+        // One source refused (a token without "Checks: read" 403s check-runs):
+        // the other alone must never read green.
+        let unread = match (&runs, &statuses) {
+            (Err(_), _) => Some(unread_row("check runs")),
+            (_, Err(_)) => Some(unread_row("commit statuses")),
+            _ => None,
+        };
         let mut rows = runs.unwrap_or_default();
         rows.extend(statuses.unwrap_or_default());
+        rows.extend(unread);
         ci_from_checks(&rows)
     }
 }
@@ -500,6 +508,17 @@ pub(crate) fn checks_from_check_run_pages(pages: &[Value]) -> Vec<PrCheck> {
         });
     }
     rows
+}
+
+/// A pending row standing in for a CI source the token could not read.
+fn unread_row(what: &str) -> PrCheck {
+    PrCheck {
+        name: format!("{what} (not read)"),
+        state: "pending".into(),
+        url: None,
+        started_at: None,
+        completed_at: None,
+    }
 }
 
 /// Fold per-check rows ([`checks_from_check_runs`] + [`checks_from_statuses`])
@@ -1633,7 +1652,7 @@ impl super::GitProvider for Github {
         match statuses {
             Ok(v) => rows.extend(v),
             Err(e) if rows.is_empty() => return Err(e),
-            Err(_) => {}
+            Err(_) => rows.push(unread_row("commit statuses")),
         }
         Ok(rows)
     }
