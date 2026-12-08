@@ -101,18 +101,30 @@ impl Drop for ZeroizedSecret {
 /// Returns true when a driver error indicates an authentication/password
 /// failure (so a cached Keychain secret can be evicted and retried once with a
 /// fresh secret read).
+///
+/// A driver's tagged trailer decides when present (MySQL `ERRNO: 1045`,
+/// Postgres `SQLSTATE: 28000`/`28P01`), so "Duplicate entry '1045'" or MySQL
+/// 1227 "Access denied; you need SUPER" never re-runs a statement.
 pub(super) fn is_auth_failure(message: &str) -> bool {
+    use crate::errors::tag_value;
+    if let Some(errno) = tag_value(message, "ERRNO") {
+        return errno == "1045";
+    }
+    if let Some(state) = tag_value(message, "SQLSTATE") {
+        return matches!(state, "28000" | "28P01");
+    }
     let lower = message.to_ascii_lowercase();
-    lower.contains("authentication failed")
-        || lower.contains("access denied")
-        || lower.contains("password authentication")
-        || lower.contains("invalid password")
-        || lower.contains("wrongpass")
-        || lower.contains("noauth")
-        || lower.contains("28p01")
-        || lower.contains("28000")
-        || lower.contains("1045")
-        || lower.contains("unauthorized")
+    [
+        "authentication failed",
+        "access denied for user",
+        "password authentication",
+        "invalid password",
+        "wrongpass",
+        "noauth",
+        "unauthorized",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
 }
 
 impl DbViewerService {
@@ -431,6 +443,24 @@ impl<V: Clone> TtlCache<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auth_failure_reads_tags_not_digits_in_the_text() {
+        for (msg, want) in [
+            ("Duplicate entry '1045' for key 'PRIMARY'\nERRNO: 1062\nSQLSTATE: 23000", false),
+            ("Duplicate entry '1045' for key 'PRIMARY'", false),
+            ("Access denied; you need (at least one of) the SUPER privilege(s) for this operation\nERRNO: 1227\nSQLSTATE: 42000", false),
+            ("Access denied; you need (at least one of) the SUPER privilege(s)", false),
+            ("value 28000 out of range\nSQLSTATE: 22003", false),
+            ("Access denied for user 'u'@'h' (using password: YES)\nERRNO: 1045\nSQLSTATE: 28000", true),
+            ("ERRNO: 1045", true),
+            ("password authentication failed for user \"u\"\nSQLSTATE: 28P01", true),
+            ("Code: 516. DB::Exception: u: Authentication failed", true),
+            ("WRONGPASS invalid username-password pair", true),
+        ] {
+            assert_eq!(is_auth_failure(msg), want, "{msg}");
+        }
+    }
 
     #[test]
     fn ttl_cache_stores_arc_and_clones_outside_mutex() {
