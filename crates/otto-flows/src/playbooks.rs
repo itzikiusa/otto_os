@@ -80,7 +80,9 @@ pub(crate) fn playbook(category: PresetCategory, kind: StepKind) -> &'static str
         }
         (TaskReview, _) => {
             "Review the task's change against its description and linked checks: read the diff and the code it calls, and confirm the reported commands prove what they claim. \
-             Reject with concrete fixes when a requirement is unmet or untested. Not acceptable: approving work you did not read."
+             Reject with concrete fixes when a requirement is unmet or untested. \
+             Files git ignores, such as screenshots and build output, do not outlive the attempt, and Verify reruns every check: never reject because such an artifact is missing. \
+             Not acceptable: approving work you did not read."
         }
         (VerifyGate, _) => {
             "Verify, do not trust: run each check yourself in this worktree, one command per check so its exit code is the verdict, and report the command verbatim with its output. \
