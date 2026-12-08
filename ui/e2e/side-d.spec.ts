@@ -303,8 +303,7 @@ for (const s of ['light', 'dark'] as const) {
         await page.getByTitle('Add orders to the canvas', { exact: true }).click();
         await shot(page, `database-desktop-builder-${s}`);
         // Diagram: the table picker likewise.
-        await page.getByTestId('page-header').getByRole('button', { name: 'More actions' }).click();
-        await page.getByRole('menu').getByText('Diagram', { exact: true }).click();
+        await page.getByTestId('page-header').getByRole('tab', { name: 'Diagram', exact: true }).click();
         await expect(page.getByTestId('erd-picker')).toBeVisible({ timeout: 15_000 });
         await shot(page, `database-desktop-diagram-${s}`);
         await page.getByTestId('erd-picker-close').click();
