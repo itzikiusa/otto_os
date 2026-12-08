@@ -1202,8 +1202,20 @@ fn provider_status_err(
 fn extract_message(body: &str) -> String {
     let parsed: Option<Value> = serde_json::from_str(body).ok();
     if let Some(v) = parsed {
+        // GitHub's 422 says "Validation Failed" and puts the reason in
+        // `errors` (objects with a `message`, or plain strings).
+        let detail = v
+            .get("errors")
+            .and_then(Value::as_array)
+            .and_then(|e| e.first())
+            .and_then(|f| f.get("message").or(f.is_string().then_some(f)))
+            .map(value_to_msg);
         if let Some(m) = v.get("message") {
-            return value_to_msg(m);
+            let m = value_to_msg(m);
+            return match detail {
+                Some(d) if !d.is_empty() && d != m => format!("{m}: {d}"),
+                _ => m,
+            };
         }
         if let Some(e) = v.get("error") {
             if let Some(m) = e.get("message") {
@@ -1211,12 +1223,8 @@ fn extract_message(body: &str) -> String {
             }
             return value_to_msg(e);
         }
-        if let Some(errs) = v.get("errors").and_then(Value::as_array) {
-            if let Some(first) = errs.first() {
-                if let Some(m) = first.get("message") {
-                    return value_to_msg(m);
-                }
-            }
+        if let Some(d) = detail {
+            return d;
         }
     }
     let trimmed = body.trim();
@@ -1230,6 +1238,16 @@ fn extract_message(body: &str) -> String {
 fn value_to_msg(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
+        // GitLab: `{"message": {"base": ["…"], "title": ["is too long"]}}`.
+        Value::Object(o) => o
+            .iter()
+            .map(|(k, v)| match k.as_str() {
+                "base" => value_to_msg(v),
+                _ => format!("{k} {}", value_to_msg(v)),
+            })
+            .collect::<Vec<_>>()
+            .join("; "),
+        Value::Array(a) => a.iter().map(value_to_msg).collect::<Vec<_>>().join("; "),
         other => other.to_string().chars().take(200).collect(),
     }
 }
@@ -1821,5 +1839,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(truncated.len(), 1024);
+    }
+
+    #[test]
+    fn extract_message_keeps_github_validation_detail() {
+        let obj = r#"{"message":"Validation Failed","errors":[{"resource":"PullRequest","code":"custom","message":"A pull request already exists for acme:feat."}]}"#;
+        assert_eq!(
+            super::extract_message(obj),
+            "Validation Failed: A pull request already exists for acme:feat."
+        );
+        let s = r#"{"message":"Unprocessable Entity","errors":["Can not approve your own pull request"]}"#;
+        assert_eq!(
+            super::extract_message(s),
+            "Unprocessable Entity: Can not approve your own pull request"
+        );
+        assert_eq!(super::extract_message(r#"{"message":"Not Found"}"#), "Not Found");
+    }
+
+    #[test]
+    fn extract_message_flattens_gitlab_object_message() {
+        let body = r#"{"message":{"base":["Another open merge request already exists for this source branch: !7"],"title":["is too long"]}}"#;
+        assert_eq!(
+            super::extract_message(body),
+            "Another open merge request already exists for this source branch: !7; title is too long"
+        );
     }
 }
