@@ -692,3 +692,50 @@ async fn postgres_streaming_export_does_not_truncate_2_mib_cells() {
         vec![0xab; 2_097_152],
     );
 }
+
+/// Every type reads as the server prints it (C-028) — 'infinity' timestamps
+/// no longer panic the decoder (C-024) — and timestamptz follows the session
+/// zone; bytea stays base64, numbers and booleans keep their JSON type.
+#[tokio::test]
+#[ignore]
+async fn postgres_types_render_as_the_server_prints_them() {
+    if gated() {
+        return;
+    }
+    let d = PostgresDriver::default();
+    let res = d
+        .run(
+            &cfg(),
+            &query(
+                "SELECT 'infinity'::timestamptz, '-infinity'::timestamp, 'infinity'::date, \
+                 16384::oid, 'pg_class'::regclass, int4range(1,5), ARRAY[1.5,2.25]::numeric[], \
+                 '12:00+02'::timetz, point(1,2), decode('abcd','hex'), 7::int8, true",
+            ),
+        )
+        .await
+        .expect("run");
+    assert_eq!(
+        res.rows[0],
+        vec![
+            json!("infinity"),
+            json!("-infinity"),
+            json!("infinity"),
+            json!("16384"),
+            json!("pg_class"),
+            json!("[1,5)"),
+            json!("{1.5,2.25}"),
+            json!("12:00:00+02"),
+            json!("(1,2)"),
+            json!("q80="),
+            json!(7),
+            json!(true),
+        ]
+    );
+    let mut ny = cfg();
+    ny.params = json!({ "timezone": "America/New_York" });
+    let res = d
+        .run(&ny, &query("SELECT '2024-01-15 12:00:00+00'::timestamptz"))
+        .await
+        .expect("run");
+    assert_eq!(res.rows[0][0], json!("2024-01-15 07:00:00-05"));
+}

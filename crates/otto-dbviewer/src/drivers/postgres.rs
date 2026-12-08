@@ -1042,7 +1042,7 @@ impl Driver for PostgresDriver {
             .await
             .map_err(types::upstream)?;
 
-        let mut rows = sqlx::query(sqlx::AssertSqlSafe(statement)).fetch(&mut *conn);
+        let mut rows = sqlx::raw_sql(sqlx::AssertSqlSafe(statement)).fetch(&mut *conn);
         let mut sink = ExportSink::for_writer(w, format);
         let mut header_written = false;
         let mut decoders: Vec<PgCell> = Vec::new();
@@ -2001,9 +2001,9 @@ struct ReadOut {
 ///   the probe row was the last, only CommandComplete/ReadyForQuery remain — so
 ///   the pooled session survives the default "open table" view and every page
 ///   (DB2-01; it used to be closed, and the next Run reconnected).
-/// - Ad-hoc SQL runs as an unnamed statement (`persistent(false)`): it no
-///   longer fills the per-session statement cache and evicts the tree /
-///   completion statements that ARE reused (DB2-02).
+/// - Ad-hoc SQL runs over the simple-query protocol (`raw_sql`): no prepared
+///   statement fills the per-session cache (DB2-02), and every cell arrives as
+///   the server's own text, in the session time zone (C-028, see [`pg_cell`]).
 /// - Each column's decoder is picked once from its type ([`PgCell`]).
 /// - The budget is charged per row from the RAW wire sizes
 ///   ([`raw_row_json_len`]), before decoding.
@@ -2019,9 +2019,7 @@ async fn exec_read_conn(
 ) -> Result<ReadOut> {
     use futures_util::TryStreamExt as _;
 
-    let mut stream = sqlx::query(sqlx::AssertSqlSafe(statement))
-        .persistent(false)
-        .fetch(&mut *conn);
+    let mut stream = sqlx::raw_sql(sqlx::AssertSqlSafe(statement)).fetch(&mut *conn);
     let mut columns: Vec<Column> = Vec::new();
     let mut decoders: std::sync::Arc<[PgCell]> = std::sync::Arc::from(Vec::new());
     let mut chunk: Vec<PgRow> = Vec::with_capacity(DECODE_CHUNK);
@@ -2210,6 +2208,7 @@ enum PgCell {
     Date,
     Time,
     Uuid,
+    Bytea,
     Cascade,
 }
 
@@ -2230,6 +2229,7 @@ fn pg_cell_decoder(type_name: &str) -> PgCell {
         "DATE" => PgCell::Date,
         "TIME" => PgCell::Time,
         "UUID" => PgCell::Uuid,
+        "BYTEA" => PgCell::Bytea,
         _ => PgCell::Cascade,
     }
 }
@@ -2253,6 +2253,21 @@ fn pg_cell(
     fn text<T: ToString>(v: Option<T>) -> Value {
         v.map(|t| Value::String(t.to_string()))
             .unwrap_or(Value::Null)
+    }
+    // Simple-query rows carry the server's own text (C-028): numbers, booleans
+    // and json keep their JSON type, bytea stays base64, and every other type
+    // (timestamptz in the session zone, 'infinity', oid, ranges, arrays…) reads
+    // exactly as Postgres prints it.
+    if let Ok(raw) = row.try_get_raw(idx) {
+        use PgCell::*;
+        if raw.format() == sqlx::postgres::PgValueFormat::Text
+            && !matches!(
+                dec,
+                Int2 | Int4 | Int8 | Bool | Float4 | Float8 | Json | Bytea
+            )
+        {
+            return raw_cell_fallback(Ok(raw), limit, cells_truncated);
+        }
     }
     let hit = match dec {
         PgCell::Int2 => row
@@ -2300,6 +2315,13 @@ fn pg_cell(
         PgCell::Date => row.try_get::<Option<NaiveDate>, _>(idx).map(text).ok(),
         PgCell::Time => row.try_get::<Option<NaiveTime>, _>(idx).map(text).ok(),
         PgCell::Uuid => row.try_get::<Option<Uuid>, _>(idx).map(text).ok(),
+        PgCell::Bytea => row
+            .try_get::<Option<Vec<u8>>, _>(idx)
+            .map(|v| {
+                v.map(|b| types::cap_bytes_b64_limited(&b, limit, cells_truncated))
+                    .unwrap_or(Value::Null)
+            })
+            .ok(),
         PgCell::Cascade => None,
     };
     hit.unwrap_or_else(|| pg_value_to_json(row, idx, limit, cells_truncated))
@@ -2918,10 +2940,10 @@ mod tests {
             ("DATE", PgCell::Date),
             ("TIME", PgCell::Time),
             ("UUID", PgCell::Uuid),
-            // Arrays, intervals, money, inet, bytea, enums… keep the cascade.
+            ("BYTEA", PgCell::Bytea),
+            // Arrays, intervals, money, inet, enums… keep the cascade.
             ("INT4[]", PgCell::Cascade),
             ("INTERVAL", PgCell::Cascade),
-            ("BYTEA", PgCell::Cascade),
             ("mood", PgCell::Cascade),
         ] {
             assert_eq!(pg_cell_decoder(name), want, "{name}");
