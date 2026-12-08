@@ -401,3 +401,61 @@ async fn a_moonshot_is_refused_over_several_repositories() {
         "{error:?}"
     );
 }
+
+#[tokio::test]
+async fn an_unlinked_failing_check_is_fixed_in_the_repository_it_cds_into() {
+    let executor = Arc::new(MockFlowExecutor {
+        calls: Mutex::new(Vec::new()),
+        hold_call: None,
+        auto_verify: false,
+        script: Box::new(|turn, _| {
+            if turn.prompt.contains("VERIFY THESE CHECKS") {
+                let checks: Vec<_> = verifier_ids(&turn.prompt)
+                    .into_iter()
+                    .map(|id| json!({"id": id, "passed": true, "evidence": "ran it"}))
+                    .collect();
+                return json!({"summary": "verified", "checks": checks});
+            }
+            match turn.role {
+                AgentRole::Planner => json!({"tasks":[
+                    {"title":"A","description":"update service a","owned_files":["svc-a/a.txt"]}],
+                    "checklist":[{"title":"B tests","kind":"command","command":"cd svc-b && make test"}]}),
+                AgentRole::Implementer => {
+                    std::fs::write(turn.cwd.join("svc-a/a.txt"), "worker change\n").unwrap();
+                    json!({"summary":"built"})
+                }
+                _ => json!({"summary":"done"}),
+            }
+        }),
+    });
+    let (svc, _, fs) = setup(executor).await;
+    let folder = two_services(fs.path()).await;
+    let req = request(
+        &folder,
+        vec![
+            step("list", StepKind::TaskList),
+            step("implement", StepKind::Implement),
+            step("verify", StepKind::VerifyGate),
+            step("summary", StepKind::FinalSummary),
+        ],
+        json!({}),
+    );
+    let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
+    // The command never ran, so the check fails and gets its fix tasks.
+    let fixes = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let snap = svc.snapshot(&id).await.unwrap();
+            let fixes: Vec<_> = (snap.tasks.iter())
+                .filter(|t| t.title.starts_with("Fix failing checks"))
+                .map(|t| t.owned_files.clone())
+                .collect();
+            if !fixes.is_empty() {
+                return fixes;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("fix tasks");
+    assert_eq!(fixes, [vec!["svc-b".to_string()]]);
+}

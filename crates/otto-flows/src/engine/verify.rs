@@ -11,7 +11,7 @@ use serde_json::json;
 
 use super::agents::{Call, wait_for_human};
 use super::moonshot;
-use super::review::{command_matches_any_evidence_in, fix_title};
+use super::review::{command_folder, command_matches_any_evidence_in, fix_title};
 use super::tasks::{MAX_TASK_FIXES, REVERT_CHECK};
 use super::{GateCheck, Stage, TaskDraft, at};
 use crate::executor::ObservedCommand;
@@ -817,8 +817,14 @@ impl Stage<'_> {
                         let linked: Vec<_> = (snap.tasks.iter())
                             .filter(|t| c.task_ids.contains(&t.id))
                             .collect();
-                        let owners =
-                            self.fix_owners(linked.iter().map(|t| t.owned_files.as_slice()));
+                        // The repository the command `cd`s into is one too:
+                        // an unlinked check is not handed to every repository.
+                        let folder: Vec<String> =
+                            c.command.as_deref().and_then(command_folder).into_iter().collect();
+                        let owners = self.fix_owners(
+                            (linked.iter().map(|t| t.owned_files.as_slice()))
+                                .chain([folder.as_slice()]),
+                        );
                         for owner in owners {
                             let mut files: Vec<String> = (linked.iter())
                                 .flat_map(|t| t.owned_files.iter())

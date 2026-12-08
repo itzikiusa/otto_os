@@ -1161,6 +1161,12 @@ pub(crate) fn command_matches_any_evidence_in(
     })
 }
 
+/// The folder a command's leading `cd` names, as a path in the flow folder.
+pub(super) fn command_folder(command: &str) -> Option<String> {
+    let first = attested_commands(command).into_iter().next()?;
+    resolve_cd(first, None)?.cd
+}
+
 /// Resolve a leading `cd` to the folder it names so `cd ui`, `cd ./ui/` and
 /// `cd <checkout>/ui` compare equal (`None` = the agent's own folder). With a
 /// known checkout (canonical `(cwd, root)`) the canonical target may be any
