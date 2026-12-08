@@ -58,9 +58,8 @@
   // predicts conflicts we BLOCK the merge and tell the user to resolve first.
   let preview = $state<MergePreview | null>(null);
   let previewLoading = $state(true);
-  /** The dry-run request itself failed (bumping `previewTry` retries it). */
+  /** The dry-run request itself failed. */
   let previewFailed = $state(false);
-  let previewTry = $state(0);
 
   $effect(() => {
     const id = repoId;
@@ -76,7 +75,6 @@
 
   $effect(() => {
     const id = repoId;
-    void previewTry;
     previewLoading = true;
     void git
       .mergePreview(id, source, target)
@@ -232,9 +230,6 @@
       <div class="warn">
         <Icon name="warning" size={14} />
         <span>{unchecked}</span>
-        {#if previewFailed}
-          <button class="btn small ghost" onclick={() => previewTry++}>Retry</button>
-        {/if}
       </div>
     {/if}
 
