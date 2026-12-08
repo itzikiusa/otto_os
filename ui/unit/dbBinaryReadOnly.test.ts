@@ -18,7 +18,7 @@ function flow() {
     './results-format': { cellStr: (v: unknown) => String(v), SET_NULL: '\u0000otto:set-null', SET_EMPTY: '\u0000otto:set-empty' },
     './edit-types': { adapterFor: () => ({}) },
     './edit-sql': { scopeDatabase: (n: string | null) => n }, './edit-mongo': {}, '../../lib/jsonTree/expansion-plan': {},
-    './insert-flow.svelte': { InsertFlow: class { target = null; form = null; } },
+    './edit-typed': {}, './insert-flow.svelte': { InsertFlow: class { target = null; form = null; } },
     '../../lib/toastError': { toastError() {} }, '../../lib/plural': plural,
   });
   const f = new EditFlow();
