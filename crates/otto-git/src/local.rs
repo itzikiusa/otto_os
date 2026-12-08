@@ -136,6 +136,10 @@ pub(crate) enum SpawnClass {
     Remote,
 }
 
+/// Bumped when a write/remote git exits: a status read keyed on it never
+/// joins a walk that started before the write (G-060).
+pub(crate) static WRITE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Seconds a local spawn may run before it is signalled. `OTTO_GIT_TIMEOUT_SECS`
 /// overrides it; `0`/unparsable → the default (a budget is never disabled).
 fn local_budget_secs() -> u64 {
@@ -143,11 +147,12 @@ fn local_budget_secs() -> u64 {
     *V.get_or_init(|| env_secs("OTTO_GIT_TIMEOUT_SECS", 30))
 }
 
-/// Same for remote spawns (`OTTO_GIT_REMOTE_TIMEOUT_SECS`, default 180 s) —
-/// a fetch over a slow VPN legitimately takes minutes.
+/// Same for remote spawns (`OTTO_GIT_REMOTE_TIMEOUT_SECS`, default 900 s) —
+/// only a backstop now: a dead HTTP transfer ends at [`stall_secs`], so a
+/// slow but live fetch over a VPN may take its minutes (G-031).
 fn remote_budget_secs() -> u64 {
     static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *V.get_or_init(|| env_secs("OTTO_GIT_REMOTE_TIMEOUT_SECS", 180))
+    *V.get_or_init(|| env_secs("OTTO_GIT_REMOTE_TIMEOUT_SECS", 900))
 }
 
 pub(crate) fn env_secs(key: &str, default: u64) -> u64 {
@@ -158,9 +163,10 @@ pub(crate) fn env_secs(key: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-fn budget_for(class: SpawnClass) -> std::time::Duration {
+fn budget_for(class: SpawnClass, verb: &str) -> std::time::Duration {
     let secs = match class {
         SpawnClass::Remote => remote_budget_secs(),
+        SpawnClass::LocalWrite if HOOK_VERBS.contains(&verb) => hook_budget_secs(),
         SpawnClass::LocalRead | SpawnClass::LocalWrite => local_budget_secs(),
     };
     std::time::Duration::from_secs(secs)
@@ -926,6 +932,9 @@ pub struct LocalGit {
     /// there can edit; daemon-initiated commits / merges / pushes (workflows,
     /// Run with Otto, swarm, scheduled tasks) run with hooks off in that case.
     pub(crate) person_initiated: bool,
+    /// `repo_path` is a registered work-tree root ([`Self::at_root`]): git
+    /// must not walk up into an enclosing repository when it lost its `.git`.
+    at_root: bool,
 }
 
 impl LocalGit {
@@ -935,6 +944,7 @@ impl LocalGit {
             git_bin: PathBuf::from("git"),
             budget_override: None,
             person_initiated: false,
+            at_root: false,
         }
     }
 
@@ -996,9 +1006,14 @@ impl LocalGit {
             // (`local_refusal`, "CONFLICT", "has no upstream branch", …) matches
             // git's English wording, which a non-English LANG silently breaks.
             .env("LC_ALL", "C")
+            .env("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
+            .env("GIT_HTTP_LOW_SPEED_TIME", stall_secs().to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(parent) = self.repo_path.parent().filter(|_| self.at_root) {
+            cmd.env("GIT_CEILING_DIRECTORIES", parent);
+        }
         test_hermetic(cmd.as_std_mut());
         cmd
     }
@@ -1119,7 +1134,7 @@ impl LocalGit {
             // record WHAT failed here so the daemon log is diagnosable.
             tracing::warn!(
                 repo = %self.repo_path.display(),
-                args = ?args,
+                verb = verb_of(args),
                 code = out.status.code(),
                 "git failed: {err}"
             );
@@ -1233,7 +1248,7 @@ impl LocalGit {
             );
             tracing::warn!(
                 repo = %self.repo_path.display(),
-                args = ?c.args,
+                verb = verb_of(&c.argv()),
                 code = out.status.code(),
                 "git failed: {err}"
             );
@@ -1251,7 +1266,7 @@ impl LocalGit {
             let err = upstream_err(&stderr, &String::from_utf8_lossy(&stdout), code);
             tracing::warn!(
                 repo = %self.repo_path.display(),
-                args = ?c.args,
+                verb = verb_of(&c.argv()),
                 code = code,
                 "git failed: {err}"
             );
@@ -1276,7 +1291,7 @@ impl LocalGit {
             let err = upstream_err(&stderr, &String::from_utf8_lossy(&stdout), code);
             tracing::warn!(
                 repo = %self.repo_path.display(),
-                args = ?c.args,
+                verb = verb_of(&c.argv()),
                 code = code,
                 "git failed: {err}"
             );
@@ -1302,7 +1317,7 @@ impl LocalGit {
             let err = upstream_err(&stderr, &String::from_utf8_lossy(&stdout), code);
             tracing::warn!(
                 repo = %self.repo_path.display(),
-                args = ?c.args,
+                verb = verb_of(&c.argv()),
                 code = code,
                 "git failed: {err}"
             );
@@ -1400,7 +1415,12 @@ impl LocalGit {
         // The spawned git's pid, for the timeout's group kill (0 = not yet).
         let pid_cell = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
         let pid_seen = pid_cell.clone();
+        let serialize = class == SpawnClass::LocalWrite || verb == "pull";
         let collect = async move {
+            let _write = match serialize {
+                true => Some(engine_safety::WRITE_LOCKS.lock(&repo).await),
+                false => None,
+            };
             let in_worktree = match probe {
                 Some(p) => p.await,
                 None => false,
@@ -1459,6 +1479,9 @@ impl LocalGit {
             let stderr = se.map_err(SpawnErr::Io)?;
             fed.map_err(SpawnErr::Io)?;
             let mut status = child.wait().await.map_err(SpawnErr::Io)?;
+            if class != SpawnClass::LocalRead {
+                WRITE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             if cut != Cut::None && kill_pid.is_some() {
                 use std::os::unix::process::ExitStatusExt;
                 status = std::process::ExitStatus::from_raw(0);
@@ -1478,38 +1501,53 @@ impl LocalGit {
                 SpawnErr::Io(e) => io_err(e),
             })
         };
-        let budget = self.budget_override.unwrap_or_else(|| budget_for(class));
+        let budget = self
+            .budget_override
+            .unwrap_or_else(|| budget_for(class, verb));
         let secs = budget.as_secs();
+        // `None` = the budget ran out.
         let waited = match class {
-            SpawnClass::LocalRead => tokio::time::timeout(budget, collect).await.map(lift),
+            SpawnClass::LocalRead => tokio::time::timeout(budget, collect).await.ok().map(lift),
             SpawnClass::LocalWrite | SpawnClass::Remote => {
                 // Detached: dropping the request future stops the WAIT, not
                 // the probe + git (a commit already started must finish).
-                let jh = tokio::spawn(collect);
-                tokio::time::timeout(budget, async move {
-                    match jh.await {
-                        Ok(r) => lift(r),
-                        Err(e) => Err(Error::Internal(format!("git task: {e}"))),
+                // The budget and the group kill live IN the task, so a git
+                // whose caller is gone still stops at its deadline (G-027);
+                // `collect` is not dropped first — that SIGKILLs git before
+                // the SIGTERM that lets it remove `index.lock`.
+                let pid_task = pid_seen.clone();
+                let me = self.clone();
+                let started = std::time::SystemTime::now();
+                let jh = tokio::spawn(async move {
+                    tokio::pin!(collect);
+                    tokio::select! {
+                        r = &mut collect => Some(lift(r)),
+                        () = tokio::time::sleep(budget) => {
+                            let pid = pid_task.load(std::sync::atomic::Ordering::SeqCst);
+                            if pid > 0 {
+                                kill_group(pid).await;
+                                me.remove_own_index_lock(started).await;
+                            }
+                            None
+                        }
                     }
-                })
-                .await
+                });
+                match jh.await {
+                    Ok(r) => r,
+                    Err(e) => Some(Err(Error::Internal(format!("git task: {e}")))),
+                }
             }
         };
         match waited {
-            Ok(r) => r,
-            Err(_) => {
+            Some(r) => r,
+            None => {
                 let pid = pid_seen.load(std::sync::atomic::Ordering::SeqCst);
-                if pid > 0 {
-                    // For LocalRead, dropping `collect` already SIGKILLed the
-                    // child via `kill_on_drop(true)` — immediately SIGKILL any
-                    // remaining process-group descendants instead of sleeping 2s.
-                    if matches!(class, SpawnClass::LocalRead) {
-                        // SAFETY: signalling a process group created by `process_group(0)`.
-                        unsafe {
-                            libc::kill(-pid, libc::SIGKILL);
-                        }
-                    } else {
-                        kill_group(pid).await;
+                // A read's `collect` was dropped, which SIGKILLed the child via
+                // `kill_on_drop(true)`: SIGKILL its group's descendants now.
+                if pid > 0 && class == SpawnClass::LocalRead {
+                    // SAFETY: signalling a process group created by `process_group(0)`.
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
                     }
                 }
                 Err(Error::Upstream(format!(
@@ -2834,10 +2872,18 @@ impl LocalGit {
                 .verify_commit_ref(&format!("refs/remotes/{remote}"))
                 .await
             {
-                self.run(&["checkout", "-b", branch, "--track", &remote])
-                    .await?;
+                self.run(&[
+                    "checkout",
+                    "--no-overwrite-ignore",
+                    "-b",
+                    branch,
+                    "--track",
+                    &remote,
+                ])
+                .await?;
             } else {
-                self.run(&["checkout", "-b", branch]).await?;
+                self.run(&["checkout", "--no-overwrite-ignore", "-b", branch])
+                    .await?;
             }
         } else {
             // The trailing `--` makes `branch` a REVISION, never a path: a bare
@@ -2846,8 +2892,16 @@ impl LocalGit {
             // docs" in the UI, the user's uncommitted edits gone. With `--` git
             // refuses ("invalid reference: docs"). Tags/SHAs still detach and
             // an origin-only name still DWIM-creates its tracking branch.
-            self.run(&["checkout", "--end-of-options", branch, "--"])
-                .await?;
+            // `--no-overwrite-ignore` everywhere here: an ignored `.env` that
+            // the target tracks is refused, never silently replaced.
+            self.run(&[
+                "checkout",
+                "--no-overwrite-ignore",
+                "--end-of-options",
+                branch,
+                "--",
+            ])
+            .await?;
         }
         Ok(())
     }
@@ -3262,14 +3316,19 @@ impl LocalGit {
         // — secret env) and `.env*` are never swept in. Each exclude opens with
         // a class (`[.]env` = `.env`): an exclude naming an IGNORED path literally
         // fails `add` ("paths are ignored", exit 1), and the reaper kept the tree.
+        // `.env*` at any depth (a monorepo package's `apps/api/.env`): with
+        // `glob` magic only `**/` crosses `/`, and it also matches the root.
         let excludes: Vec<String> = otto_core::paths::LAUNCHER_ARTIFACTS
             .iter()
-            .chain(&[".env", ".env.*"])
             .map(|p| format!(":(exclude,glob)[{}]{}", &p[..1], &p[1..]))
             .collect();
         let mut args = vec!["add", "-A", "--", "."];
         args.extend(excludes.iter().map(String::as_str));
-        args.push(":(exclude,glob)**/.DS_Store");
+        args.extend([
+            ":(exclude,glob)**/[.]env",
+            ":(exclude,glob)**/[.]env.*",
+            ":(exclude,glob)**/.DS_Store",
+        ]);
         self.run(&args).await?;
         let staged = self.run(&["diff", "--cached", "--name-only"]).await?;
         if staged.trim().is_empty() {
@@ -3347,6 +3406,12 @@ impl LocalGit {
         };
         let mut args = vec!["push"];
         args.extend_from_slice(force);
+        if branch.is_none() {
+            // A plain push is what the confirm and the safety check described:
+            // this one branch — no matching branches, tags or submodules.
+            self.refuse_multi_ref_push().await?;
+            args.extend_from_slice(&["--no-follow-tags", "--recurse-submodules=no"]);
+        }
         // `branch: Some(b)` pushes THAT branch explicitly regardless of what's
         // checked out; `None` is a plain `git push` of the current branch to
         // its configured upstream. The explicit form names `refs/heads/b` (a
@@ -3742,7 +3807,14 @@ impl LocalGit {
                 .await
         {
             let args: &[&str] = if checkout {
-                &["checkout", "-b", name, "--track", &remote]
+                &[
+                    "checkout",
+                    "--no-overwrite-ignore",
+                    "-b",
+                    name,
+                    "--track",
+                    &remote,
+                ]
             } else {
                 &["branch", "--track", "--end-of-options", name, &remote]
             };
@@ -3750,7 +3822,13 @@ impl LocalGit {
             return Ok(());
         }
         let mut args: Vec<&str> = if checkout {
-            vec!["checkout", "-b", name, "--end-of-options"]
+            vec![
+                "checkout",
+                "--no-overwrite-ignore",
+                "-b",
+                name,
+                "--end-of-options",
+            ]
         } else {
             vec!["branch", "--end-of-options", name]
         };
@@ -3996,7 +4074,7 @@ impl LocalGit {
             let e = upstream_err(&err, &out, code);
             tracing::warn!(
                 repo = %self.repo_path.display(),
-                args = ?args,
+                verb = verb_of(args),
                 code = code,
                 "git failed: {e}"
             );
@@ -4298,6 +4376,7 @@ impl LocalGit {
                 conflicts: false,
                 conflicted_files: Vec::new(),
                 up_to_date: true,
+                unknown: None,
             });
         }
         // `--no-messages -z`: without them the "Auto-merging x" / "CONFLICT
@@ -4312,7 +4391,7 @@ impl LocalGit {
         ];
         args.extend(base_arg.as_deref());
         args.extend([target, source]);
-        let (ok, stdout, _stderr, code) = self
+        let (ok, stdout, stderr, code) = self
             .run_raw_class(&args, &[], SpawnClass::LocalRead)
             .await?;
         if ok {
@@ -4320,16 +4399,19 @@ impl LocalGit {
                 conflicts: false,
                 conflicted_files: Vec::new(),
                 up_to_date: false,
+                unknown: None,
             });
         }
         // `merge-tree` exits exactly 1 for "conflicts". Any other non-zero code is
-        // a usage/ref error (e.g. an older git) — don't block; let the real merge
-        // surface it.
+        // a usage/ref error (an older git, unrelated histories): "couldn't
+        // tell", never a green "no conflicts". The real merge stays possible.
         if code != Some(1) {
+            let why = stderr.lines().map(str::trim).find(|l| !l.is_empty());
             return Ok(MergePreview {
                 conflicts: false,
                 conflicted_files: Vec::new(),
                 up_to_date: false,
+                unknown: Some(why.unwrap_or("git merge-tree failed").to_string()),
             });
         }
         // Output: the tree OID record, then one record per conflicted file.
@@ -4343,6 +4425,7 @@ impl LocalGit {
             conflicts: true,
             conflicted_files,
             up_to_date: false,
+            unknown: None,
         })
     }
 
@@ -4474,6 +4557,7 @@ impl LocalGit {
                 ]
             }
         };
+        self.refuse_ignored_in_the_way(source).await?;
         let envs = vec![("GIT_TERMINAL_PROMPT".to_string(), "0".to_string())];
         let (success, stdout, stderr, code) = self.run_raw(&args, &envs).await?;
         let combined = format!("{stdout}\n{stderr}");
@@ -4724,8 +4808,21 @@ impl LocalGit {
 
     /// Explicit whole-file actions preserve binary bytes and represent deletion
     /// as removal, never as an empty replacement file.
-    pub async fn resolve_take_side(&self, path: &str, side: &str) -> Result<()> {
+    ///
+    /// G-262: `expected_fingerprint` (from `GET /conflict`) refuses a file
+    /// rewritten since the view loaded, and "keep" refuses a file that still
+    /// holds `<<<<<<<` / `>>>>>>>` lines unless `allow_markers` (a file that
+    /// documents markers).
+    pub async fn resolve_take_side(
+        &self,
+        path: &str,
+        side: &str,
+        expected_fingerprint: Option<&str>,
+        allow_markers: bool,
+    ) -> Result<()> {
         let (ours, theirs) = self.conflict_sides(path).await?;
+        self.refuse_stale_or_marked(path, side, expected_fingerprint, allow_markers)
+            .await?;
         let delete = match side {
             "ours" => !ours,
             "theirs" => !theirs,
@@ -4909,6 +5006,14 @@ impl LocalGit {
                 // None = a staged squash (or nothing): require actual staged
                 // changes so this can't produce a confusing git error.
                 if self.op_in_progress().await.is_none() {
+                    // Staged changes alone are not a squash: the merge was
+                    // finished elsewhere and these are the next commit's.
+                    if !self.squash_pending().await {
+                        return Err(Error::Conflict(
+                            "no merge in progress — it was already finished; nothing to conclude"
+                                .into(),
+                        ));
+                    }
                     let (staged_empty, ..) =
                         self.run_raw(&["diff", "--cached", "--quiet"], &[]).await?;
                     if staged_empty {
@@ -5209,6 +5314,15 @@ mod tests;
 #[path = "local/sweep_ignored_tests.rs"]
 mod sweep_ignored_tests;
 
+#[path = "local/engine_safety.rs"]
+mod engine_safety;
+use engine_safety::hook_budget_secs;
+pub(crate) use engine_safety::stall_secs;
+
+#[cfg(test)]
+#[path = "local/engine_safety_tests.rs"]
+mod engine_safety_tests;
+
 /// Merged marks, the up-to-date merge guard and the launcher-file sweep.
 /// Kept beside the code (not in `local/tests.rs`) so each fix carries the
 /// test that fails without it.
@@ -5395,6 +5509,11 @@ mod merge_and_marks_tests {
         std::fs::write(dir.join(".agents/mcp_config.json"), "{\"secret\":1}").unwrap();
         std::fs::write(dir.join(".grok/config.toml"), "secret = 1").unwrap();
         std::fs::write(dir.join(".mcp.json"), "{}").unwrap();
+        // G-012: `.env*` at the root AND nested in a package.
+        std::fs::create_dir_all(dir.join("pkg")).unwrap();
+        for f in [".env", ".env.local", "pkg/.env", "pkg/.env.local"] {
+            std::fs::write(dir.join(f), "TOKEN=secret").unwrap();
+        }
         let git = LocalGit::new(&dir);
         assert!(git.commit_all_if_dirty("noop").await.unwrap().is_none());
         std::fs::write(dir.join("work.txt"), "w").unwrap();

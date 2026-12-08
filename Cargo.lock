@@ -4548,6 +4548,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "tracing-subscriber",
  "urlencoding",
  "wiremock",
 ]

@@ -45,6 +45,9 @@ export interface MergePreview {
   conflicts: boolean;
   conflicted_files: string[];
   up_to_date: boolean;
+  /** Set when the dry-run could not tell (git's reason): `conflicts: false`
+   *  is then "unknown", not "merges cleanly". Absent from older daemons. */
+  unknown?: string;
 }
 
 /** `GET /repos/{id}/merge/status` */
@@ -84,6 +87,10 @@ export interface ResolveConflictReq {
   path: string;
   content: string;
   side?: 'ours' | 'theirs' | 'keep' | 'delete';
+  /** `worktree_fingerprint` from `GET /conflict`: refuses (409) a file rewritten since. */
+  expected_fingerprint?: string;
+  /** `side:"keep"` of a file that still holds `<<<<<<<`/`>>>>>>>` lines on purpose. */
+  allow_markers?: boolean;
 }
 
 /** `GET /repos/{id}/head/remotes` — remote-tracking refs containing HEAD. */

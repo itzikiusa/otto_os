@@ -189,8 +189,28 @@ pub(crate) fn upstream_err(stderr: &str, stdout: &str, code: Option<i32>) -> Err
     // ("Please commit your changes…") on a different line from the "error:" it
     // leads with.
     let full = meaningful.join("\n");
+    if full.contains("not a git repository") {
+        return Error::NotFound(format!(
+            "not a Git repository any more — the folder has no .git (moved or deleted?): {pick}"
+        ));
+    }
     if local_refusal(&full) {
+        // git lists the files after "…would be overwritten by checkout:".
+        let files: Vec<&str> = stderr
+            .lines()
+            .filter_map(|l| l.strip_prefix('\t'))
+            .take(10)
+            .collect();
+        if pick.ends_with(':') && !files.is_empty() {
+            return Error::Conflict(format!("{pick} {}", files.join(", ")));
+        }
         return Error::Conflict(pick.to_string());
+    }
+    if full.contains("Operation too slow") {
+        return Error::Upstream(format!(
+            "connection stalled: the remote sent nothing for {}s (network or VPN down?)",
+            super::stall_secs()
+        ));
     }
     let hint = auth_hint(&full.to_ascii_lowercase())
         .map(|h| format!(" — {h}"))

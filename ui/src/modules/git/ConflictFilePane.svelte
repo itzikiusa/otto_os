@@ -271,16 +271,25 @@
     return out.length === 0 ? '' : out.join('\n') + (file.trailing_newline ? '\n' : '');
   }
 
-  async function takeSide(side: 'ours' | 'theirs' | 'keep' | 'delete'): Promise<void> {
+  async function takeSide(side: 'ours' | 'theirs' | 'keep' | 'delete', allowMarkers = false): Promise<void> {
     if (!file || saving) return;
     const deleting = side === 'delete' || (side === 'ours' && !file.ours_present) || (side === 'theirs' && !file.theirs_present);
     if (deleting && !await confirmer.ask(`Resolve ${path} by deleting it?`, { title: 'Resolve as deleted', confirmLabel: 'Delete', danger: true })) return;
     saving = true;
+    let markersLeft = false;
     try {
-      await api.post(`/repos/${repoId}/conflict/resolve`, { path, side });
+      const expected_fingerprint = (file as LoadedConflictFile).worktree_fingerprint;
+      await api.post(`/repos/${repoId}/conflict/resolve`, { path, side, expected_fingerprint, allow_markers: allowMarkers || undefined });
       onresolved(path);
-    } catch (e) { toastError('Couldn’t resolve the file', e); }
-    finally { saving = false; }
+    } catch (e) {
+      // G-262: the daemon refuses a stale file and leftover conflict markers.
+      markersLeft = /conflict markers/.test(loadErrorText(e));
+      if (/changed on disk/.test(loadErrorText(e))) staleOnDisk = true;
+      if (!markersLeft) toastError('Couldn’t resolve the file', e);
+    } finally { saving = false; }
+    if (markersLeft && await confirmer.ask(`${path} still holds conflict markers (<<<<<<< or >>>>>>> lines). Mark it resolved anyway?`, { title: 'Conflict markers left', confirmLabel: 'Mark resolved anyway' })) {
+      await takeSide(side, true);
+    }
   }
 
   async function reloadFromDisk(skipConfirm = false): Promise<void> {

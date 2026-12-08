@@ -90,7 +90,9 @@ async fn binary_and_marker_free_conflicts_preserve_exact_bytes() {
         if side == "keep" {
             std::fs::write(dir.join("blob"), b"manual resolution").unwrap();
         }
-        git.resolve_take_side("blob", side).await.unwrap();
+        git.resolve_take_side("blob", side, None, false)
+            .await
+            .unwrap();
         if side == "delete" {
             assert!(!dir.join("blob").exists());
         } else {
@@ -103,7 +105,9 @@ async fn binary_and_marker_free_conflicts_preserve_exact_bytes() {
         }
         assert!(git.conflicted_paths().await.unwrap().is_empty());
         assert!(
-            git.resolve_take_side("blob", "delete").await.is_err(),
+            git.resolve_take_side("blob", "delete", None, false)
+                .await
+                .is_err(),
             "stale action cannot delete a resolved file"
         );
     }
@@ -197,7 +201,7 @@ async fn resolve_deleted_side_removes_file_and_index_conflict() {
     write(&dir, "deleted.txt", "changed\n");
     sh_git(&dir, &["commit", "-am", "test: modify"]);
     let _ = git.run(&["merge", "remove"]).await;
-    git.resolve_take_side("deleted.txt", "theirs")
+    git.resolve_take_side("deleted.txt", "theirs", None, false)
         .await
         .unwrap();
     assert!(!dir.join("deleted.txt").exists());
@@ -3040,6 +3044,92 @@ async fn spawn_timeout_escalates_to_sigkill() {
     let pids = shim_pids(&dir.join("shim-pid"));
     assert_eq!(pids.len(), 1, "shim recorded its pid");
     wait_dead(&pids, std::time::Duration::from_secs(5)).await;
+}
+
+/// G-026: a write whose request was dropped still holds the work tree: the
+/// next write waits for it instead of dying on `index.lock`.
+#[tokio::test]
+async fn next_write_waits_for_a_dropped_requests_git() {
+    let (_tmp, dir) = fixture_n_commits(1);
+    let hook = dir.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nsleep 2\nexit 0\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write(&dir, "late.txt", "committed under a dropped request\n");
+    sh_git(&dir, &["add", "late.txt"]);
+    write(&dir, "next.txt", "staged by the next click\n");
+    let git = LocalGit::new(&dir).person_initiated();
+    let dropped = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        git.commit("feat: slow hook", false),
+    );
+    assert!(dropped.await.is_err(), "the request is dropped mid-hook");
+    git.stage(&["next.txt".to_string()]).await.unwrap();
+    // Read with plain git (no Otto lock): the stage ran only after the commit.
+    let log = std::process::Command::new("git")
+        .current_dir(&dir)
+        .args(["log", "-1", "--format=%s"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&log.stdout).trim(),
+        "feat: slow hook"
+    );
+}
+
+/// G-028: a write Otto had to SIGKILL leaves no `index.lock` behind — the
+/// next stage just works.
+#[tokio::test]
+async fn a_killed_write_leaves_no_index_lock() {
+    let (tmp, dir) = fixture_n_commits(1);
+    write(&dir, "x.txt", "x\n");
+    let sh = shim(
+        tmp.path(),
+        "stubborn-add",
+        "if [ \"$1\" = add ] && [ ! -f done ]; then touch done; trap '' TERM; touch .git/index.lock; sleep 30; fi\nexec git \"$@\"",
+    );
+    let git = LocalGit::new(&dir)
+        .with_git_bin(&sh)
+        .with_budget(SHIM_BUDGET);
+    let err = git.run(&["add", "x.txt"]).await.unwrap_err();
+    assert!(
+        matches!(&err, Error::Upstream(m) if m.contains("timed out")),
+        "{err:?}"
+    );
+    git.stage(&["x.txt".to_string()]).await.unwrap();
+    assert!(!dir.join(".git/index.lock").exists());
+}
+
+/// G-027: a detached write whose caller is gone still has a deadline — the
+/// budget and the group kill belong to the task, not to the dropped waiter.
+#[tokio::test]
+async fn detached_write_is_killed_at_its_budget_after_the_caller_left() {
+    let (tmp, dir) = fixture_n_commits(1);
+    let sh = shim(
+        tmp.path(),
+        "hung-write",
+        "sleep 30 &\necho $! > shim-pids\necho $$ >> shim-pids\nwait",
+    );
+    let git = LocalGit::new(&dir)
+        .with_git_bin(&sh)
+        .with_budget(SHIM_BUDGET);
+    let caller = tokio::time::timeout(
+        std::time::Duration::from_millis(400),
+        git.run(&["commit", "-m", "x"]),
+    );
+    assert!(caller.await.is_err(), "the caller gives up first");
+    // Under a loaded test run the shim may record its pids only now.
+    for _ in 0..50 {
+        let n = std::fs::read_to_string(dir.join("shim-pids")).map_or(0, |s| s.lines().count());
+        if n == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let pids = shim_pids(&dir.join("shim-pids"));
+    assert_eq!(pids.len(), 2);
+    wait_dead(&pids, SHIM_BUDGET + std::time::Duration::from_secs(4)).await;
 }
 
 /// The reason `LocalWrite` is detached: the UI aborts in-flight requests, and

@@ -391,7 +391,7 @@ pub(crate) async fn repo_ctx(
     // hook files from inside its sandbox, and ottod runs git unconfined — so
     // its commit/merge/checkout skips in-work-tree hooks like any
     // daemon-internal call.
-    let git = LocalGit::new(&repo.path);
+    let git = LocalGit::new(&repo.path).at_root();
     // The credential class is the one the server's feature guard publishes for
     // every request (`otto_core::auth::RequestCredential`); with no request
     // scope (daemon-internal callers, a spawned task) it is not a person.
@@ -716,7 +716,7 @@ pub(crate) async fn status_after_release(
     guard: tokio::sync::MutexGuard<'_, ()>,
 ) -> ApiResult<Json<RepoStatusResp>> {
     drop(guard);
-    Ok(Json(git.status().await?))
+    Ok(Json(git.status_after_write().await))
 }
 
 // ---------------------------------------------------------------------------
@@ -2554,8 +2554,11 @@ async fn repo_discard(
     let lock = repo_lock(&id);
     let _g = lock.lock().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
+    let backup = git.discard_backup(&req.paths).await?;
     git.discard_with(&req.paths, req.keep_staged).await?;
-    status_after_release(&git, _g).await
+    let mut st = status_after_release(&git, _g).await?;
+    st.0.backup_stash = backup;
+    Ok(st)
 }
 
 async fn repo_commit(
@@ -2712,7 +2715,7 @@ async fn repo_pull(
         bg_s.worktree_files_changed(changed);
     });
     Ok(Json(serde_json::json!({
-        "status": git.status().await?,
+        "status": git.status_after_write().await,
         "note": note,
     })))
 }
@@ -2849,7 +2852,7 @@ async fn repo_checkout(
         let changed = crate::worktree_changes::changed_since(&bg_git, before).await;
         bg_s.worktree_files_changed(changed);
     });
-    Ok(Json(git.status().await?))
+    Ok(Json(git.status_after_write().await))
 }
 
 // ---------------------------------------------------------------------------
@@ -3360,7 +3363,7 @@ async fn repo_stash(
         let changed = crate::worktree_changes::changed_since(&bg_git, before).await;
         bg_s.worktree_files_changed(changed);
     });
-    Ok(Json(git.status().await?))
+    Ok(Json(git.status_after_write().await))
 }
 
 // ---------------------------------------------------------------------------
@@ -3445,6 +3448,9 @@ struct ResolveConflictBody {
     inner: ResolveConflictReq,
     #[serde(default)]
     expected_fingerprint: Option<String>,
+    /// "keep" a file that still holds conflict markers on purpose.
+    #[serde(default)]
+    allow_markers: bool,
 }
 
 async fn repo_conflict(
@@ -3476,8 +3482,9 @@ async fn repo_conflict_resolve(
     let lock = repo_lock(&id);
     let _g = lock.lock().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
+    let (fp, m) = (req.expected_fingerprint.as_deref(), req.allow_markers);
     match req.inner.side.as_deref() {
-        Some(side) => git.resolve_take_side(&req.inner.path, side).await?,
+        Some(side) => git.resolve_take_side(&req.inner.path, side, fp, m).await?,
         None => {
             git.write_resolution_checked(
                 &req.inner.path,

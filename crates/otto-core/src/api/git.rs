@@ -117,7 +117,7 @@ pub struct FileChange {
     pub unstaged: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RepoStatusResp {
     pub branch: String,
     pub upstream: Option<String>,
@@ -140,6 +140,15 @@ pub struct RepoStatusResp {
     /// rows (tracked/staged/conflicted rows are never capped).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub untracked_truncated: bool,
+    /// Set on a WRITE's answer when the write succeeded but the status read
+    /// after it failed: the other fields are empty, not the repo's state —
+    /// keep the last status and re-read it. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_error: Option<String>,
+    /// On a discard's answer: the stash sha holding what was discarded
+    /// (`POST /stash {op:"apply", sha}` undoes it). Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_stash: Option<String>,
 }
 
 /// `POST /repos/{id}/reset` (G-163): the status after the reset plus what
@@ -342,6 +351,9 @@ pub struct BranchDeleteResult {
     /// retry with `force` after the user agrees to drop those commits.
     #[serde(default)]
     pub needs_force: bool,
+    /// The deleted local branch's tip: recreating it there undoes the delete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tip: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -618,6 +630,10 @@ pub struct MergePreview {
     /// True if the merge would be a no-op (source already in target).
     #[serde(default)]
     pub up_to_date: bool,
+    /// Set when the dry-run could not tell (git's reason): `conflicts: false`
+    /// then means "unknown", never "merges cleanly". Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<String>,
 }
 
 /// Outcome of a local merge or merge-completion. Conflicts are a NORMAL 200

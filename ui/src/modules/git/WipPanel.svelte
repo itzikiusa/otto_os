@@ -419,10 +419,10 @@
     const them = paths.length === 1 ? 'it' : 'them';
     const ok = await confirmer.ask(
       section === 'untracked'
-        ? `Delete ${label}? Untracked files aren’t in git yet, so deleting ${them} cannot be undone.`
+        ? `Delete ${label}? A backup is kept in Stashes.`
         : keepStaged
-          ? `Discard unstaged changes to ${label}? This reverts ${them} to the staged version (or the last commit) — staged changes are kept — and cannot be undone.`
-          : `Discard changes to ${label}? This reverts ${them} to the last commit (new files are deleted) and cannot be undone.`,
+          ? `Discard unstaged changes to ${label}? This reverts ${them} to the staged version (or the last commit) — staged changes are kept. A backup is kept in Stashes.`
+          : `Discard changes to ${label}? This reverts ${them} to the last commit (new files are deleted). A backup is kept in Stashes.`,
       {
         title: section === 'untracked' ? 'Delete untracked files' : keepStaged ? 'Discard unstaged changes' : 'Discard changes',
         confirmLabel: section === 'untracked' ? 'Delete' : 'Discard',
@@ -452,7 +452,7 @@
           `${left.length} file${left.length === 1 ? ' still has' : 's still have'} changes: ${left.slice(0, 3).join(', ')}${left.length > 3 ? '…' : ''}`,
         );
       } else {
-        toasts.info(`Discarded ${plural(paths.length, 'file')}`);
+        toasts.push('info', `Discarded ${plural(paths.length, 'file')}`, undefined, 8000, { action: s.backup_stash ? { label: 'Undo', run: () => api.post<RepoStatusResp>(`/repos/${repoId}/stash`, { op: 'apply', sha: s.backup_stash }).then(onstatus, (e) => void toastError('Couldn’t undo the discard', e)) } : undefined });
       }
     } catch (e) {
       toastError('Couldn’t discard the changes', e);
