@@ -348,7 +348,18 @@ impl otto_flows::FlowsCtx for ServerCtx {
             ));
         }
         let (ctx, actor) = (self.clone_arc(), &user.id);
-        Ok(run_planned(ctx, wid, actor, flow_run, collection, automation, automation_id, requests, base_url).await?)
+        Ok(run_planned(
+            ctx,
+            wid,
+            actor,
+            flow_run,
+            collection,
+            automation,
+            automation_id,
+            requests,
+            base_url,
+        )
+        .await?)
     }
 }
 

@@ -5,9 +5,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use otto_core::api::{
-    ApiAutomationRun, ApiPlannedRequest, ApiRunResult, StartApiAutomationRunReq,
-};
+use otto_core::api::{ApiAutomationRun, ApiPlannedRequest, ApiRunResult, StartApiAutomationRunReq};
 use otto_core::domain::ApiAutomation;
 use otto_core::new_id;
 use otto_state::api_runs::ApiRunsRepo;
@@ -385,8 +383,10 @@ pub async fn run_planned(
             Some(existing) => api.update_request(&existing.id, row).await?,
             None => api.create_request(row).await?,
         };
-        steps.push(json!({"request_id": request.id, "assertions": planned.assertions,
-            "extract": planned.extract}));
+        steps.push(
+            json!({"request_id": request.id, "assertions": planned.assertions,
+            "extract": planned.extract}),
+        );
     }
     let steps = Value::Array(steps);
     let known = match automation_id {
@@ -394,7 +394,10 @@ pub async fn run_planned(
         None => None,
     };
     let automation = match known {
-        Some(existing) => api.update_automation(&existing.id, None, Some(&steps)).await?,
+        Some(existing) => {
+            api.update_automation(&existing.id, None, Some(&steps))
+                .await?
+        }
         None => {
             api.create_automation(NewApiAutomation {
                 workspace_id: wid.clone(),
@@ -413,7 +416,10 @@ pub async fn run_planned(
         });
     }
     let mut vars = serde_json::Map::new();
-    vars.insert("base_url".into(), Value::from(base_url.trim_end_matches('/')));
+    vars.insert(
+        "base_url".into(),
+        Value::from(base_url.trim_end_matches('/')),
+    );
     let (run, task) = start_run(
         ctx,
         automation,
@@ -546,7 +552,11 @@ mod tests {
         }
     }
 
-    async fn run(ctx: &Arc<dyn ApiClientCtx>, base_url: &str, requests: &[ApiPlannedRequest]) -> ApiAutomationRun {
+    async fn run(
+        ctx: &Arc<dyn ApiClientCtx>,
+        base_url: &str,
+        requests: &[ApiPlannedRequest],
+    ) -> ApiAutomationRun {
         run_known(ctx, None, base_url, requests).await
     }
 
@@ -557,9 +567,19 @@ mod tests {
         requests: &[ApiPlannedRequest],
     ) -> ApiAutomationRun {
         let (wid, actor, flow) = ("w".to_string(), "u".to_string(), "flow-1".to_string());
-        run_planned(ctx.clone(), &wid, &actor, &flow, "Flow · Health", "1. Health", known, requests, base_url)
-            .await
-            .unwrap()
+        run_planned(
+            ctx.clone(),
+            &wid,
+            &actor,
+            &flow,
+            "Flow · Health",
+            "1. Health",
+            known,
+            requests,
+            base_url,
+        )
+        .await
+        .unwrap()
     }
 
     #[tokio::test]
@@ -595,7 +615,10 @@ mod tests {
             .await
             .unwrap();
         task.await;
-        let person = ApiRunsRepo(repo.pool().clone()).get(&wid, &person.id).await.unwrap();
+        let person = ApiRunsRepo(repo.pool().clone())
+            .get(&wid, &person.id)
+            .await
+            .unwrap();
         assert_eq!(person.status, "failed");
         assert!(person.report.steps[0].response_excerpt.is_none());
         assert!(person.report.steps[0].error.is_some());
@@ -612,12 +635,19 @@ mod tests {
                 let _ = socket.read(&mut buf).await;
                 tokio::time::sleep(std::time::Duration::from_millis(400)).await;
                 let body = r#"{"ok":true,"id":7}"#;
-                let reply = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
                 let _ = socket.write_all(reply.as_bytes()).await;
             }
         });
         let requests = [planned("health", "{{base_url}}/health")];
-        let dropped = tokio::time::timeout(std::time::Duration::from_millis(100), run(&ctx, &base, &requests)).await;
+        let dropped = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            run(&ctx, &base, &requests),
+        )
+        .await;
         assert!(dropped.is_err(), "the caller gave up first");
         let runs = ApiRunsRepo(ctx.repo().pool().clone());
         let id = runs.list("w", None, None).await.unwrap()[0].id.clone();
@@ -659,10 +689,26 @@ mod tests {
             }
         });
         let run = run(&ctx, &base, &[planned("health", "{{base_url}}/health")]).await;
-        assert_eq!(run.report.steps[0].status, Some(302), "{:?}", run.report.steps);
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "no second hop");
-        let person = crate::engine::client::cookie_jar(&crate::engine::client::jar_scope(&"w".into(), &"u".into()));
-        assert_eq!(person.lock().unwrap().iter_any().count(), 0, "the person's jar is untouched");
+        assert_eq!(
+            run.report.steps[0].status,
+            Some(302),
+            "{:?}",
+            run.report.steps
+        );
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no second hop"
+        );
+        let person = crate::engine::client::cookie_jar(&crate::engine::client::jar_scope(
+            &"w".into(),
+            &"u".into(),
+        ));
+        assert_eq!(
+            person.lock().unwrap().iter_any().count(),
+            0,
+            "the person's jar is untouched"
+        );
     }
 
     #[tokio::test]
@@ -681,18 +727,32 @@ mod tests {
         let requests = [planned("health", "{{base_url}}/health")];
         let first = run(&ctx, &base, &requests).await;
         let other = run(&ctx, &base, &requests).await;
-        assert_eq!(repo.get_automation(&mine.id).await.unwrap().steps, json!([]));
+        assert_eq!(
+            repo.get_automation(&mine.id).await.unwrap().steps,
+            json!([])
+        );
         assert_ne!(first.automation_id, mine.id);
-        assert_ne!(first.automation_id, other.automation_id, "each check keeps its own");
+        assert_ne!(
+            first.automation_id, other.automation_id,
+            "each check keeps its own"
+        );
     }
 
     #[tokio::test]
     async fn the_daemon_port_and_metadata_stay_blocked_for_a_flow_check() {
         let ctx = ctx().await;
-        let own = run(&ctx, "http://127.0.0.1:7700", &[planned("own", "{{base_url}}/api/v1/health")]).await;
+        let own = run(
+            &ctx,
+            "http://127.0.0.1:7700",
+            &[planned("own", "{{base_url}}/api/v1/health")],
+        )
+        .await;
         let error = own.report.steps[0].error.clone().unwrap_or_default();
         assert!(error.contains("Otto's own daemon"), "{error}");
-        let metadata = [planned("metadata", "http://169.254.169.254/latest/meta-data")];
+        let metadata = [planned(
+            "metadata",
+            "http://169.254.169.254/latest/meta-data",
+        )];
         let metadata = run(&ctx, "http://127.0.0.1:1", &metadata).await;
         assert_eq!(metadata.status, "failed");
         let error = metadata.report.steps[0].error.clone().unwrap_or_default();

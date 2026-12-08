@@ -39,9 +39,9 @@ async fn an_api_check_needs_api_client_edit() {
         .await
         .unwrap();
     let ctx = ServerCtx::for_tests(&pool, dir.path().join("data")).await;
-    let requests = vec![serde_json::from_value(json!({"name":"health","url":"{{base_url}}/health",
-        "assertions":[{"kind":"status","op":"eq","value":200}]}))
-    .unwrap()];
+    let health = json!({"name": "health", "url": "{{base_url}}/health",
+        "assertions": [{"kind": "status", "op": "eq", "value": 200}]});
+    let requests = vec![serde_json::from_value(health).unwrap()];
     let ws = "ws".to_string();
     let refused = FlowsCtx::run_api_check(
         &ctx,

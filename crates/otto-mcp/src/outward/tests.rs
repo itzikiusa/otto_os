@@ -3358,7 +3358,10 @@ fn thread_flow_tools_have_governed_routes_and_encoded_ids() {
     .unwrap();
     assert_eq!(api.method, Method::Post);
     assert_eq!(api.path, "/api/v1/thread-flows/checks/c%2F1/api-run");
-    assert_eq!(api.body.unwrap(), json!({"base_url":"http://127.0.0.1:8080"}));
+    assert_eq!(
+        api.body.unwrap(),
+        json!({"base_url":"http://127.0.0.1:8080"})
+    );
     assert!(!super::catalog::tool_is_mutating("run_flow_api_check"));
     let new = route_for(
         "report_flow_finding",

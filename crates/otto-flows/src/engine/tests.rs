@@ -1460,7 +1460,10 @@ async fn a_separate_task_review_step_sees_the_files_the_build_changed() {
         .find(|t| t.role == AgentRole::TaskReviewer)
         .unwrap();
     let at = review.prompt.find("(git diff --stat):").unwrap();
-    let end = review.prompt.find("Existing checks and implementation report").unwrap();
+    let end = review
+        .prompt
+        .find("Existing checks and implementation report")
+        .unwrap();
     let stat = &review.prompt[at..end];
     assert!(stat.contains("a.txt"), "{stat}");
 }
@@ -6892,7 +6895,11 @@ async fn a_skip_during_the_tasks_own_fix_turn_holds() {
     })
     .await
     .unwrap();
-    assert!(executor.calls.lock().unwrap()[4].prompt.contains(IS_OWN_FIX));
+    assert!(
+        executor.calls.lock().unwrap()[4]
+            .prompt
+            .contains(IS_OWN_FIX)
+    );
     svc.update_task(
         &id,
         &task,
@@ -6908,7 +6915,10 @@ async fn a_skip_during_the_tasks_own_fix_turn_holds() {
     let done = until(&svc, &id, RunStatus::Completed).await;
     assert_eq!(done.tasks[0].status, TaskStatus::Skipped);
     let text = std::fs::read_to_string(fs.path().join("repo/a.txt")).unwrap();
-    assert!(!text.contains("work"), "the skipped work was integrated: {text}");
+    assert!(
+        !text.contains("work"),
+        "the skipped work was integrated: {text}"
+    );
 }
 
 #[tokio::test]
@@ -6919,17 +6929,28 @@ async fn a_retry_after_an_unowned_write_verifies_the_new_attempt() {
     let script = inner.clone();
     let executor = OutputExecutor::new(move |turn, n| {
         // The first own-check fix also edits a file the task does not own.
-        if turn.prompt.contains(IS_OWN_FIX) && !strayed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        if turn.prompt.contains(IS_OWN_FIX)
+            && !strayed.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
             std::fs::write(turn.cwd.join("c.txt"), "stray\n").unwrap();
         }
         (script.script)(turn, n)
     });
     let (svc, id, _fs) = start_checklist_run(executor.clone(), json!({})).await;
     let failed = until(&svc, &id, RunStatus::Failed).await;
-    assert!(failed.run.error_message.unwrap_or_default().contains("unowned path"));
+    assert!(
+        failed
+            .run
+            .error_message
+            .unwrap_or_default()
+            .contains("unowned path")
+    );
     let verifies = || {
         let calls = executor.calls.lock().unwrap();
-        calls.iter().filter(|t| t.prompt.contains(IS_VERIFY)).count()
+        calls
+            .iter()
+            .filter(|t| t.prompt.contains(IS_VERIFY))
+            .count()
     };
     let before = verifies();
     svc.control(
@@ -7078,7 +7099,10 @@ async fn a_flagged_test_the_task_added_is_not_run_with_the_change_reverted() {
     let executor = checklist_executor(
         plan(checklist, true, json!({})),
         Arc::new(|turn, n, ids, count| {
-            let rows = ids.iter().map(|id| json!({"id":id,"passed":true})).collect();
+            let rows = ids
+                .iter()
+                .map(|id| json!({"id":id,"passed":true}))
+                .collect();
             let exit = i32::from(count == 2);
             let ran = observed("pytest tests/test_new.py", exit, "out");
             verifier_output(turn, n, rows, vec![ran])
@@ -8600,7 +8624,10 @@ async fn an_unverified_blocker_left_open_is_asked_about() {
         .unwrap();
     let asked = until(&svc, &run.run.id, RunStatus::WaitingInput).await;
     assert!(
-        asked.questions.iter().any(|q| q.question.contains("Wrong total")),
+        asked
+            .questions
+            .iter()
+            .any(|q| q.question.contains("Wrong total")),
         "{:?}",
         asked.questions
     );
@@ -9075,8 +9102,16 @@ async fn the_api_check_tool_serves_only_the_runs_own_workers_on_loopback() {
         "{remote:?}"
     );
     // Only on the port the daemon chose for the check's verifier turn.
-    let unassigned = call(Some("own-worker"), check.id.clone(), "http://127.0.0.1:8080").await;
-    assert!(matches!(unassigned, Err(Error::Conflict(_))), "{unassigned:?}");
+    let unassigned = call(
+        Some("own-worker"),
+        check.id.clone(),
+        "http://127.0.0.1:8080",
+    )
+    .await;
+    assert!(
+        matches!(unassigned, Err(Error::Conflict(_))),
+        "{unassigned:?}"
+    );
     let port_key = crate::api_checks::api_port_key(&check.id);
     svc.store
         .change(&id, |_, out| {
@@ -9085,7 +9120,12 @@ async fn the_api_check_tool_serves_only_the_runs_own_workers_on_loopback() {
         })
         .await
         .unwrap();
-    let elsewhere = call(Some("own-worker"), check.id.clone(), "http://127.0.0.1:3000").await;
+    let elsewhere = call(
+        Some("own-worker"),
+        check.id.clone(),
+        "http://127.0.0.1:3000",
+    )
+    .await;
     assert!(
         matches!(elsewhere, Err(Error::Invalid(ref m)) if m.contains("port 8080")),
         "{elsewhere:?}"
@@ -9102,9 +9142,13 @@ async fn the_api_check_tool_serves_only_the_runs_own_workers_on_loopback() {
     let key = crate::api_checks::api_run_key(&check.id);
     assert!(svc.store.checkpoint(&id, &key).await.unwrap().is_some());
     // Again: the check's own automation by id, in a collection of this run.
-    call(Some("own-worker"), check.id.clone(), "http://127.0.0.1:8080")
-        .await
-        .unwrap();
+    call(
+        Some("own-worker"),
+        check.id.clone(),
+        "http://127.0.0.1:8080",
+    )
+    .await
+    .unwrap();
     let calls = ctx.2.lock().unwrap().clone();
     assert!(calls[0].0.ends_with(&id[id.len() - 6..]), "{calls:?}");
     assert_eq!(calls[0].1, None);

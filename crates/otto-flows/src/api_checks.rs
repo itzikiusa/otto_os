@@ -40,8 +40,7 @@ pub(crate) fn is_loopback(base_url: &str) -> bool {
         Some(v6) => v6.split(']').next().map(|h| format!("[{h}]")),
         None => authority.split(':').next().map(str::to_string),
     };
-    !authority.contains('@')
-        && matches!(host.as_deref(), Some("127.0.0.1" | "localhost" | "[::1]"))
+    !authority.contains('@') && matches!(host.as_deref(), Some("127.0.0.1" | "localhost" | "[::1]"))
 }
 
 impl FlowsService {
@@ -56,7 +55,9 @@ impl FlowsService {
         base_url: &str,
     ) -> Result<ApiCheckRun> {
         let refused = || {
-            Error::Forbidden("only a worker thread of the check's own flow runs its API check".into())
+            Error::Forbidden(
+                "only a worker thread of the check's own flow runs its API check".into(),
+            )
         };
         let session = session.ok_or_else(refused)?;
         let run_id = self.store.run_for_check(cid).await?;

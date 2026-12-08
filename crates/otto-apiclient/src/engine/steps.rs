@@ -103,9 +103,11 @@ pub async fn run_step(
         .and_then(Value::as_str)
         .unwrap_or("http");
     if transport != "http" {
-        return not_sent(request_id, request.name, format!(
-                "'{transport}' requests are not runnable in automations (HTTP only)"
-            ));
+        return not_sent(
+            request_id,
+            request.name,
+            format!("'{transport}' requests are not runnable in automations (HTTP only)"),
+        );
     }
 
     let mut exec = request_to_execute(&request);

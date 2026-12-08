@@ -302,7 +302,8 @@ impl Stage<'_> {
             // An api check's service listens on a port the daemon chose free
             // for this turn, and the tool runs only against it: never a
             // person's dev server or an earlier round's service.
-            let apis: Vec<&ThreadFlowCheck> = batch.iter().filter(|c| !c.requests.is_empty()).collect();
+            let apis: Vec<&ThreadFlowCheck> =
+                batch.iter().filter(|c| !c.requests.is_empty()).collect();
             let port = if apis.is_empty() {
                 None
             } else {
@@ -854,8 +855,12 @@ impl Stage<'_> {
                             .collect();
                         // The repository the command `cd`s into is one too:
                         // an unlinked check is not handed to every repository.
-                        let folder: Vec<String> =
-                            c.command.as_deref().and_then(command_folder).into_iter().collect();
+                        let folder: Vec<String> = c
+                            .command
+                            .as_deref()
+                            .and_then(command_folder)
+                            .into_iter()
+                            .collect();
                         let owners = self.fix_owners(
                             (linked.iter().map(|t| t.owned_files.as_slice()))
                                 .chain([folder.as_slice()]),

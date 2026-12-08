@@ -29,7 +29,9 @@ pub async fn start(
     Json(options): Json<StartApiAutomationRunReq>,
 ) -> ApiResult<Json<ApiAutomationRun>> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Editor).await?;
-    let automation = ApiClientRepo::new(ctx.pool.clone()).get_automation(&id).await?;
+    let automation = ApiClientRepo::new(ctx.pool.clone())
+        .get_automation(&id)
+        .await?;
     if automation.workspace_id != wid {
         return Err(ApiError(Error::NotFound("automation".into())));
     }
