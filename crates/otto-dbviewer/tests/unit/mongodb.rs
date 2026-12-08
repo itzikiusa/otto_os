@@ -211,9 +211,15 @@ fn mongosh_prelude_json_escapes_the_uri() {
 #[test]
 fn mongosh_error_text_scrubs_the_connection_uri() {
     let uri = "mongodb://u:p\"x@h:1/db";
-    let frame = format!("> 1 | {}let x = ;\nraw {uri}", mongosh_script_prelude(uri, None));
+    let frame = format!(
+        "> 1 | {}let x = ;\nraw {uri}",
+        mongosh_script_prelude(uri, None)
+    );
     let scrubbed = scrub_uri(&frame, uri);
-    assert!(!scrubbed.contains("p\\\"x") && !scrubbed.contains("mongodb://"), "{scrubbed}");
+    assert!(
+        !scrubbed.contains("p\\\"x") && !scrubbed.contains("mongodb://"),
+        "{scrubbed}"
+    );
     assert_eq!(scrubbed.matches("<connection uri>").count(), 2);
 }
 

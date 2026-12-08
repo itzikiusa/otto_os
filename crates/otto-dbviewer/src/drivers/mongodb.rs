@@ -18,7 +18,7 @@ use mongodb::bson::{
     Document, Regex as BsonRegex, Timestamp as BsonTimestamp, Uuid as BsonUuid,
 };
 use mongodb::options::{ClientOptions, Compressor, Credential, ServerAddress, Socks5Proxy};
-use mongodb::{Client, Collection};
+use mongodb::{action::Action, Client, Collection};
 use otto_core::Result;
 use serde_json::{json, Map, Value};
 
@@ -509,13 +509,12 @@ impl Driver for MongoDriver {
         self.run_tracked(cfg, req, &CancelToken::new()).await
     }
 
-    /// Tracked run: when the request carries a `query_id`, stamp every read
-    /// (find/aggregate/count/distinct) with `comment: "otto:<execution_id>"` and publish that
-    /// tag through `token`, so a concurrent [`Driver::cancel`] can find the op in
-    /// `$currentOp` and `killOp` it. Writes, index ops and `mongosh` scripts run
-    /// untagged: the write option types carry no `comment`, a script is a
-    /// separate process (its `timeout_ms` bound is client-side), and none of
-    /// them is a long-running read the Stop button targets.
+    /// Tracked run: stamp every read, write and createIndex with
+    /// `comment: "otto:<execution_id>"` and publish that tag through `token`, so a
+    /// concurrent [`Driver::cancel`] can find the op in `$currentOp` and `killOp`
+    /// it — Stop on a mistaken updateMany must stop the server. `mongosh` scripts
+    /// run untagged: a script is a separate process (its `timeout_ms` bound is
+    /// client-side).
     async fn run_tracked(
         &self,
         cfg: &ResolvedConfig,
@@ -1213,9 +1212,13 @@ impl MongoDriver {
                     .ok_or_else(|| types::invalid("update requires an update document"))?;
                 let res = write_with_timeout(max_time_ms, async {
                     if matches!(parsed.op, MongoOp::UpdateOne) {
-                        coll.update_one(filter, update).await
+                        coll.update_one(filter, update)
+                            .optional(comment_bson.clone(), |a, c| a.comment(c))
+                            .await
                     } else {
-                        coll.update_many(filter, update).await
+                        coll.update_many(filter, update)
+                            .optional(comment_bson.clone(), |a, c| a.comment(c))
+                            .await
                     }
                 })
                 .await?;
@@ -1234,7 +1237,9 @@ impl MongoDriver {
                     .update
                     .ok_or_else(|| types::invalid("replaceOne requires a replacement document"))?;
                 let res = write_with_timeout(max_time_ms, async {
-                    coll.replace_one(filter, replacement).await
+                    coll.replace_one(filter, replacement)
+                        .optional(comment_bson.clone(), |a, c| a.comment(c))
+                        .await
                 })
                 .await?;
                 Ok(write_result(
@@ -1253,13 +1258,19 @@ impl MongoDriver {
                 }
                 let n = if matches!(parsed.op, MongoOp::InsertOne) {
                     write_with_timeout(max_time_ms, async {
-                        coll.insert_one(docs.into_iter().next().unwrap()).await
+                        coll.insert_one(docs.into_iter().next().unwrap())
+                            .optional(comment_bson.clone(), |a, c| a.comment(c))
+                            .await
                     })
                     .await?;
                     1
                 } else {
-                    write_with_timeout(max_time_ms, async { coll.insert_many(&docs).await })
-                        .await?;
+                    write_with_timeout(max_time_ms, async {
+                        coll.insert_many(&docs)
+                            .optional(comment_bson.clone(), |a, c| a.comment(c))
+                            .await
+                    })
+                    .await?;
                     docs.len() as u64
                 };
                 Ok(write_result(n, format!("inserted {n}"), started))
@@ -1268,9 +1279,13 @@ impl MongoDriver {
                 let filter = parsed.filter.unwrap_or_default();
                 let res = write_with_timeout(max_time_ms, async {
                     if matches!(parsed.op, MongoOp::DeleteOne) {
-                        coll.delete_one(filter).await
+                        coll.delete_one(filter)
+                            .optional(comment_bson.clone(), |a, c| a.comment(c))
+                            .await
                     } else {
-                        coll.delete_many(filter).await
+                        coll.delete_many(filter)
+                            .optional(comment_bson.clone(), |a, c| a.comment(c))
+                            .await
                     }
                 })
                 .await?;
@@ -1291,11 +1306,11 @@ impl MongoDriver {
                         spec.insert(k, v);
                     }
                 }
-                write_with_timeout(max_time_ms, async {
-                    db.run_command(doc! { "createIndexes": &parsed.collection, "indexes": [spec] })
-                        .await
-                })
-                .await?;
+                let mut command = doc! { "createIndexes": &parsed.collection, "indexes": [spec] };
+                if let Some(c) = comment_bson {
+                    command.insert("comment", c);
+                }
+                write_with_timeout(max_time_ms, async { db.run_command(command).await }).await?;
                 Ok(write_result(1, format!("created index {name}"), started))
             }
             MongoOp::DropIndex => {
@@ -4047,56 +4062,62 @@ mod sql_e2e {
         let (_c, client) = start_container("otto-mongo-cancel-e2e", CANCEL_PORT).await;
         seed(&client).await;
         let d = std::sync::Arc::new(MongoDriver::default());
-        let token = CancelToken::new();
-        let req = QueryRequest {
-            statement: r#"db.players.find({"$where": "sleep(5000) || true"})"#.into(),
-            query_id: Some("e2e-cancel".into()),
-            max_rows: Some(10),
-            ..Default::default()
-        };
-        let started = Instant::now();
-        let run = {
-            let (d, token) = (std::sync::Arc::clone(&d), token.clone());
-            tokio::spawn(async move { d.run_tracked(&cfg_on(CANCEL_PORT), &req, &token).await })
-        };
-        // The tag is published before the find is issued…
-        let handle = loop {
-            if let Some(h) = token.handle() {
-                break h;
+        // Stop must reach a mass write too, not only a read.
+        for statement in [
+            r#"db.players.find({"$where": "sleep(5000) || true"})"#,
+            r#"db.players.updateMany({"$where": "sleep(5000) || true"}, {"$set": {"x": 1}})"#,
+        ] {
+            let token = CancelToken::new();
+            let req = QueryRequest {
+                statement: statement.into(),
+                query_id: Some("e2e-cancel".into()),
+                max_rows: Some(10),
+                ..Default::default()
+            };
+            let started = Instant::now();
+            let run = {
+                let (d, token) = (std::sync::Arc::clone(&d), token.clone());
+                tokio::spawn(async move { d.run_tracked(&cfg_on(CANCEL_PORT), &req, &token).await })
+            };
+            // The tag is published before the find is issued…
+            let handle = loop {
+                if let Some(h) = token.handle() {
+                    break h;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            let QueryHandle::MongoComment(tag) = &handle else {
+                panic!("expected a MongoComment handle, got {handle:?}")
+            };
+            assert!(tag.starts_with("otto:"));
+            assert_ne!(tag, "otto:e2e-cancel");
+            // …and the op is visible in `$currentOp` under it once the server
+            // starts evaluating the `$where`.
+            let admin = client.database("admin");
+            let mut seen = Vec::new();
+            for _ in 0..100 {
+                seen = current_ops(&admin, current_op_pipeline(tag)).await.unwrap();
+                if !seen.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        };
-        let QueryHandle::MongoComment(tag) = &handle else {
-            panic!("expected a MongoComment handle, got {handle:?}")
-        };
-        assert!(tag.starts_with("otto:"));
-        assert_ne!(tag, "otto:e2e-cancel");
-        // …and the op is visible in `$currentOp` under it once the server
-        // starts evaluating the `$where`.
-        let admin = client.database("admin");
-        let mut seen = Vec::new();
-        for _ in 0..100 {
-            seen = current_ops(&admin, current_op_pipeline(tag)).await.unwrap();
-            if !seen.is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(!seen.is_empty(), "tagged op never appeared in $currentOp");
+            assert!(!seen.is_empty(), "tagged op never appeared in $currentOp");
 
-        d.cancel(&cfg_on(CANCEL_PORT), &handle).await.unwrap();
-        let outcome = run.await.unwrap();
-        assert!(
-            outcome.is_err(),
-            "a killed find must surface the interruption, got {outcome:?}"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "cancel took {:?} — the sleep ran to completion",
-            started.elapsed()
-        );
-        // Cancelling an already-finished op is a successful no-op.
-        d.cancel(&cfg_on(CANCEL_PORT), &handle).await.unwrap();
+            d.cancel(&cfg_on(CANCEL_PORT), &handle).await.unwrap();
+            let outcome = run.await.unwrap();
+            assert!(
+                outcome.is_err(),
+                "a killed find must surface the interruption, got {outcome:?}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "cancel took {:?} — the sleep ran to completion",
+                started.elapsed()
+            );
+            // Cancelling an already-finished op is a successful no-op.
+            d.cancel(&cfg_on(CANCEL_PORT), &handle).await.unwrap();
+        }
     }
 
     /// Keyset walk over 2,500 documents at 1,000 rows/page: `next_cursor` on the
