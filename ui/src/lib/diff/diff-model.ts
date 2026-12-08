@@ -341,3 +341,17 @@ export function findTextOf(r: Row): string {
       return '';
   }
 }
+
+/** One file's diff as a unified patch (`git apply` input) — the file ⋯
+ *  "Copy as patch". Lines come as the diff sent them (no "\ No newline at
+ *  end of file" marker: the wire does not carry it). */
+export function filePatch(f: FileDiff): string {
+  const from = f.status === 'added' ? '/dev/null' : `a/${f.old_path ?? f.path}`;
+  const to = f.status === 'deleted' ? '/dev/null' : `b/${f.path}`;
+  const head = [`diff --git a/${f.old_path ?? f.path} b/${f.path}`];
+  if (f.status === 'added' || f.status === 'deleted') head.push(`${f.status === 'added' ? 'new' : 'deleted'} file mode 100644`);
+  if (f.old_path && f.old_path !== f.path) head.push(`rename from ${f.old_path}`, `rename to ${f.path}`);
+  head.push(`--- ${from}`, `+++ ${to}`);
+  const sign = (l: DiffLine) => (l.origin === 'add' ? '+' : l.origin === 'del' ? '-' : ' ');
+  return [...head, ...f.hunks.flatMap((h) => [h.header, ...h.lines.map((l) => sign(l) + l.content)])].join('\n') + '\n';
+}

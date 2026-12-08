@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 // Batch UD1 — diff, blame and stash views.
 
@@ -86,4 +90,23 @@ test('G-547: ⌥S picks the hunk being read — the one around the top row, or t
   assert.equal(hunkRowNear(l, 0).hi, 0, 'file header: its first hunk');
   assert.equal(hunkRowNear(l, 6).other, true);
   assert.equal(hunkRowNear({ rowAtIdx: () => undefined, findNextHunk: () => -1 }, 0), null);
+});
+
+test('G-120: "Copy as patch" text applies with git apply --check', () => {
+  const { filePatch } = loadSource(src('lib/diff/diff-model.ts'), {});
+  const dir = mkdtempSync(join(tmpdir(), 'otto-ud1-patch-'));
+  try {
+    const git = (...a: string[]) => execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8' });
+    git('init', '-q');
+    writeFileSync(join(dir, 'a.txt'), 'one\ntwo\nthree\n');
+    git('add', '.');
+    git('-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base');
+    const L = (origin: string, content: string) => ({ origin, content, old_line: null, new_line: null });
+    const file = { path: 'a.txt', old_path: null, status: 'modified', hunks: [{ header: '@@ -1,3 +1,3 @@', lines: [L('context', 'one'), L('del', 'two'), L('add', 'TWO'), L('context', 'three')] }] };
+    const added = { path: 'b.txt', old_path: null, status: 'added', hunks: [{ header: '@@ -0,0 +1 @@', lines: [L('add', 'new')] }] };
+    writeFileSync(join(dir, 'p.patch'), filePatch(file) + filePatch(added));
+    git('apply', '--check', 'p.patch');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

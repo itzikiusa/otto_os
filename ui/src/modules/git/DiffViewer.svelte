@@ -69,6 +69,7 @@
     needsHunks,
     isGenerated,
     prefetchable,
+    filePatch,
     type ComposerAt,
     type Row,
   } from '../../lib/diff/diff-model';
@@ -892,6 +893,7 @@
     ctxMenu.show(e, [
       { label: 'History', icon: 'note', action: () => gitBridge.openFileTool({ kind: 'history', repoId, path: file.path }) },
       { label: 'Blame', icon: 'note', action: () => gitBridge.openFileTool({ kind: 'blame', repoId, path: file.path, line: readingLine(layout.rowAtIdx(layout.rowAt(view.top + 1)), file) }) },
+      { label: 'Copy as patch', icon: 'copy', disabled: !(vs.loaded.get(file.path) ?? file).hunks.length, action: () => void copyWithToast(filePatch(vs.loaded.get(file.path) ?? file), 'Patch') },
     ]);
   }
 
