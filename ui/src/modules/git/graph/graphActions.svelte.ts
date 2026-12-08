@@ -93,7 +93,7 @@ export function createGraphActions(h: GraphActionsHost) {
 
   /** G-164: look before the leap — a pick predicted to conflict asks first
    *  (a clean one, or one the prediction can't judge, runs as before). */
-  async function cherryPick(c: CommitInfo): Promise<void> {
+  async function cherryPick(c: CommitInfo, head?: string | null): Promise<void> {
     const p = await api
       .post<MergePreview>(`/repos/${h.repoId}/merge/preview`, { source: c.sha, target: 'HEAD', base: `${c.sha}^` })
       .catch(() => null);
@@ -106,16 +106,16 @@ export function createGraphActions(h: GraphActionsHost) {
       );
       if (!ok) return;
     }
-    await mutate('/cherry-pick', { sha: c.sha }, 'Cherry-picked', c.short_sha);
+    await mutate('/cherry-pick', { sha: c.sha, expected_head: head ?? undefined }, 'Cherry-picked', c.short_sha);
   }
 
-  async function revertCommit(c: CommitInfo): Promise<void> {
+  async function revertCommit(c: CommitInfo, head?: string | null): Promise<void> {
     const ok = await confirmer.ask(
       `Revert commit ${c.short_sha} — “${c.subject}”? This creates a new commit undoing its changes.`,
       { title: 'Revert commit', confirmLabel: 'Revert', danger: false },
     );
     if (!ok) return;
-    await mutate('/revert', { sha: c.sha }, 'Reverted', c.short_sha);
+    await mutate('/revert', { sha: c.sha, expected_head: head ?? undefined }, 'Reverted', c.short_sha);
   }
 
   /** Ask for a name and run `submit`; a refusal (bad or taken name) re-opens

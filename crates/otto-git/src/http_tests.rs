@@ -1342,6 +1342,75 @@ async fn dropped_auto_stash_checkout_still_restores_the_work() {
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
 
+/// G-020: cherry-pick and revert refuse a HEAD that moved since the person
+/// looked (409, nothing changed) and run when it did not.
+#[tokio::test]
+async fn cherry_pick_and_revert_refuse_a_moved_head() {
+    let (_pool, ctx, user, ws) = fixture().await;
+    let dir = init_git_repo().await;
+    let sh = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("spawn git");
+        assert!(out.status.success(), "git {args:?} failed");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    sh(&["config", "user.email", "otto@test.local"]);
+    sh(&["config", "user.name", "Otto Test"]);
+    sh(&["config", "commit.gpgsign", "false"]);
+    std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+    sh(&["add", "-A"]);
+    sh(&["commit", "-q", "-m", "init"]);
+    std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+    sh(&["add", "-A"]);
+    sh(&["commit", "-q", "-m", "second"]);
+    let target = sh(&["rev-parse", "HEAD"]);
+    let repo = ctx
+        .store
+        .create_repo(NewRepo {
+            workspace_id: ws.clone(),
+            name: "moved-head".into(),
+            path: dir.to_string_lossy().into_owned(),
+            remote_url: None,
+            provider: None,
+            git_account_id: None,
+        })
+        .await
+        .unwrap();
+    let revert = |head: &str| {
+        repo_revert(
+            State(dyn_ctx(&ctx)),
+            Extension(auth(&user, false)),
+            Path(repo.id.clone()),
+            Json(RevertReq {
+                sha: target.clone(),
+                expected_head: Some(head.to_string()),
+            }),
+        )
+    };
+    let stale = sh(&["rev-parse", "HEAD~1"]);
+    let err = format!("{:?}", revert(&stale).await.unwrap_err());
+    assert!(err.contains("HEAD moved"), "{err}");
+    assert_eq!(sh(&["rev-parse", "HEAD"]), target, "nothing changed");
+    let _ = revert(&target).await.unwrap();
+    assert_ne!(sh(&["rev-parse", "HEAD"]), target);
+    let err = repo_cherry_pick(
+        State(dyn_ctx(&ctx)),
+        Extension(auth(&user, false)),
+        Path(repo.id.clone()),
+        Json(CherryPickReq {
+            sha: target.clone(),
+            expected_head: Some(target.clone()),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:?}").contains("HEAD moved"));
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
 /// G-007: a commit whose staged changes hold a potential secret is a 409
 /// naming path:line (never the value); "Commit anyway" commits.
 #[tokio::test]

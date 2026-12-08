@@ -2890,6 +2890,19 @@ async fn repo_checkout(
 #[derive(Deserialize)]
 struct CherryPickReq {
     sha: String,
+    /// The HEAD the person looked at; a HEAD that moved since is a 409 (G-020).
+    #[serde(default)]
+    expected_head: Option<String>,
+}
+
+/// "Changed since you looked" (G-020): `expected` is the HEAD the person saw.
+async fn refuse_moved_head(git: &LocalGit, expected: Option<&str>) -> Result<()> {
+    match expected {
+        Some(e) if git.rev_parse("HEAD").await? != e.trim() => Err(Error::Conflict(
+            "HEAD moved since you looked: refresh and try again".into(),
+        )),
+        _ => Ok(()),
+    }
 }
 
 async fn repo_cherry_pick(
@@ -2904,6 +2917,7 @@ async fn repo_cherry_pick(
     let lock = repo_lock(&id);
     let _g = lock.lock().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
+    refuse_moved_head(&git, req.expected_head.as_deref()).await?;
     git.cherry_pick(req.sha.trim()).await?;
     status_after_release(&git, _g).await
 }
@@ -2911,6 +2925,9 @@ async fn repo_cherry_pick(
 #[derive(Deserialize)]
 struct RevertReq {
     sha: String,
+    /// As [`CherryPickReq::expected_head`].
+    #[serde(default)]
+    expected_head: Option<String>,
 }
 
 async fn repo_revert(
@@ -2925,6 +2942,7 @@ async fn repo_revert(
     let lock = repo_lock(&id);
     let _g = lock.lock().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
+    refuse_moved_head(&git, req.expected_head.as_deref()).await?;
     git.revert(req.sha.trim()).await?;
     status_after_release(&git, _g).await
 }
