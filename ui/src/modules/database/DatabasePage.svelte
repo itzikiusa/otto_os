@@ -58,7 +58,6 @@
   import type { BrokerCluster, Connection } from '../../lib/api/types';
 
   // Secondary views and SSH/Kafka/SFTP panes load on first open (common views prefetch on idle).
-  const QueryBuilderLazy = lazyComponent(() => import('./QueryBuilder.svelte'));
   const StructureLazy = lazyComponent(() => import('./StructureView.svelte'));
   const DiagramLazy = lazyComponent(() => import('./DiagramView.svelte'));
   const DashboardsLazy = lazyComponent(() => import('./Dashboards.svelte'));
@@ -80,7 +79,6 @@
   $effect(() =>
     whenIdle(() => {
       StructureLazy.prefetch();
-      QueryBuilderLazy.prefetch();
       DashboardsLazy.prefetch();
       DiagramLazy.prefetch();
     }, 4000),
@@ -137,7 +135,6 @@
   // ── The header's one ⋯ (grouped): view, query, connection, sidebar ───────
   const VIEWS: { id: DbMainTab; label: string; show: () => boolean }[] = [
     { id: 'query', label: 'Query', show: () => true },
-    { id: 'builder', label: 'Builder', show: () => database.supportsBuilder },
     { id: 'structure', label: 'Structure', show: () => true },
     { id: 'diagram', label: 'Diagram', show: () => database.capabilities?.engine !== 'redis' },
     { id: 'dashboards', label: 'Dashboards', show: () => true },
@@ -580,6 +577,9 @@
   {#snippet actions()}
     {#if database.selectedConn && database.activePane === null}
       {#if database.mainTab === 'query' && editorBar.cur}
+        {#if database.supportsBuilder}<div class="segmented" role="group" aria-label="Edit the query as"><!-- one statement, two editors of it (visual-builder.md 2.1) -->
+          <button class:active={database.tab.mode !== 'visual'} aria-pressed={database.tab.mode !== 'visual'} onclick={() => database.setTabMode('sql')}>SQL</button><button class:active={database.tab.mode === 'visual'} aria-pressed={database.tab.mode === 'visual'} onclick={() => database.setTabMode('visual')} title="Build the query on a canvas of tables and joins">Visual</button>
+        </div>{/if}
         {#if editorBar.cur.running}
           <button class="btn small qe-stop" data-keep onclick={() => editorBar.cur?.stop()} title="Stop the running query (Esc)"><Icon name="stop" size={12} /> Stop</button>
         {:else}
@@ -737,8 +737,6 @@
 {#snippet activeMainView()}
   {#if database.mainTab === 'query'}
     <QueryEditor />
-  {:else if database.mainTab === 'builder'}
-    <LazyMount lazy={QueryBuilderLazy} what="the query builder" />
   {:else if database.mainTab === 'structure'}
     <LazyMount lazy={StructureLazy} what="the structure view" />
   {:else if database.mainTab === 'diagram'}

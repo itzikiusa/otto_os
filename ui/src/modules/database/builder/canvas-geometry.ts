@@ -12,6 +12,26 @@ export const BODY_MAX_H = 264; // matches .node-body max-height (≈12 columns, 
 
 type Side = 'l' | 'r';
 
+/** A card's drawn height (a card still loading its columns counts as full). */
+export const cardH = (t: Pick<CardTable, 'columns'>): number => HEADER_H + Math.min(BODY_MAX_H, (t.columns?.length ?? 99) * ROW_H + BODY_PAD * 2);
+
+/** Where a new card goes: the first slot (four columns, rows 40 px apart, from
+ *  `origin` — the scrolled view) whose full-height box keeps a gap to every
+ *  placed card, using their real heights (#167). */
+export function freeSlot(placed: { x: number; y: number; h: number }[], origin = { x: 0, y: 0 }): { x: number; y: number } {
+  const GAP = 16;
+  const h = HEADER_H + BODY_MAX_H;
+  const hits = (x: number, y: number): boolean =>
+    placed.some((p) => x < p.x + CARD_W + GAP && p.x < x + CARD_W + GAP && y < p.y + p.h + GAP && p.y < y + h + GAP);
+  for (let row = 0; ; row++) {
+    for (let c = 0; c < 4; c++) {
+      const x = origin.x + 24 + c * (CARD_W + 56);
+      const y = origin.y + 20 + row * 40;
+      if (!hits(x, y)) return { x, y };
+    }
+  }
+}
+
 export function bezier(x1: number, y1: number, s1: Side, x2: number, y2: number, s2: Side): string {
   const k = Math.max(40, Math.abs(x2 - x1) / 2);
   const c1x = s1 === 'r' ? x1 + k : x1 - k;

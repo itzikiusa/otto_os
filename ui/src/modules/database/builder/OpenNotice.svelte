@@ -14,10 +14,9 @@
     rewrite: { before: string; after: string } | null;
     oneditsql: () => void;
     onsource: () => void;
-    ondismiss: () => void;
     oneditvisually: () => void;
   }
-  let { dialect, textOnly, rewrite, oneditsql, onsource, ondismiss, oneditvisually }: Props = $props();
+  let { dialect, textOnly, rewrite, oneditsql, onsource, oneditvisually }: Props = $props();
   let showDiff = $state(false);
   /** Token runs that differ, for "2 changes". */
   const changes = $derived.by(() => {
@@ -33,7 +32,6 @@
     <span class="grow">The builder can’t draw this query: {textOnly.why}. It stays as SQL.</span>
     <button class="btn small" onclick={oneditsql}>Edit as SQL</button>
     {#if isSingleQuery(textOnly.sql, dialect)}<button class="btn small" onclick={onsource} title="Wrap it unchanged as a source table q, to filter, group or sort around it">Use as a source</button>{/if}
-    <button class="icon-btn" onclick={ondismiss} aria-label="Dismiss" title="Dismiss"><Icon name="x" size={12} /></button>
   </div>
 {:else if rewrite}
   <div class="note" data-testid="qb-read-only">
