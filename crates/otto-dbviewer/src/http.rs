@@ -331,6 +331,7 @@ pub fn api_router(ctx: Arc<dyn DbViewerCtx>) -> Router {
         .route("/connections/{id}/db/search-objects", post(search_objects))
         .route("/connections/{id}/db/object", post(object_detail))
         .route("/connections/{id}/db/schema-graph", post(schema_graph))
+        .route("/connections/{id}/db/schema-context", get(schema_context))
         .route("/connections/{id}/db/query", post(run_query))
         .route("/connections/{id}/db/query-plan", post(query_plan))
         .route("/connections/{id}/db/mcp-query", post(mcp_query))
@@ -917,6 +918,28 @@ async fn schema_graph(
             .await?,
     )
     .into_response())
+}
+
+#[derive(Deserialize)]
+struct SchemaContextQuery {
+    node: Option<String>,
+}
+
+/// One-call markdown schema of a database — tables, columns, keys, foreign
+/// keys — for agents (C-612). Gated at `Viewer` like the graph above.
+async fn schema_context(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(id): Path<Id>,
+    Query(q): Query<SchemaContextQuery>,
+) -> ApiResult<Response> {
+    let conn = ctx.db().get_connection(&id).await?;
+    check_conn_role(&ctx, &user, &conn, WorkspaceRole::Viewer).await?;
+    let markdown = ctx
+        .db()
+        .schema_context(&id, &user.id, q.node.as_deref())
+        .await?;
+    Ok(Json(serde_json::json!({ "markdown": markdown })).into_response())
 }
 
 async fn run_query(
