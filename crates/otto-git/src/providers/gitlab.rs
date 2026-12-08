@@ -319,7 +319,11 @@ fn summary_from(v: &Value) -> PrSummary {
 /// Approvers (the approvals read is best effort: unreadable → none; GitLab
 /// has no per-approver timestamp) plus the MR's requested `reviewers[]` who
 /// have not approved yet, so "who is this waiting on" has an answer.
-fn reviewers_from(mr: &Value, approvals: Option<&Value>, me: Option<&Me>) -> (Vec<String>, Vec<PrReviewer>) {
+fn reviewers_from(
+    mr: &Value,
+    approvals: Option<&Value>,
+    me: Option<&Me>,
+) -> (Vec<String>, Vec<PrReviewer>) {
     let approvers: Vec<&Value> = approvals
         .map_or(&[][..], |ap| varr(ap, &["approved_by"]))
         .iter()
@@ -345,7 +349,10 @@ fn reviewers_from(mr: &Value, approvals: Option<&Value>, me: Option<&Me>) -> (Ve
             .filter(|u| !vstr(u, &["name"]).is_empty() && !approvers.iter().any(|a| same(a, u)))
             .map(|u| row(u, false)),
     );
-    (approvers.iter().map(|u| vstr(u, &["name"])).collect(), reviewers)
+    (
+        approvers.iter().map(|u| vstr(u, &["name"])).collect(),
+        reviewers,
+    )
 }
 
 /// [`summary_from`] with `is_mine` and `asks_me` (a listed reviewer: the
@@ -881,7 +888,10 @@ impl super::GitProvider for Gitlab {
             // The author pushed while the reviewer typed: line 40 of the diff
             // they read is not line 40 of today's — refuse, never mis-anchor.
             if let Some(sha) = c.commit_id.as_deref().filter(|s| !s.trim().is_empty()) {
-                super::check_head(mr.pointer("/diff_refs/head_sha").and_then(Value::as_str), sha)?;
+                super::check_head(
+                    mr.pointer("/diff_refs/head_sha").and_then(Value::as_str),
+                    sha,
+                )?;
             }
             let v = self
                 .http
@@ -1314,7 +1324,12 @@ impl Gitlab {
     /// The newest pipeline of the MR's HEAD commit (its `sha`). The newest
     /// pipeline overall may be the previous head's (`[skip ci]`, a `rules:`
     /// miss, the seconds before GitLab creates one): green for unbuilt code.
-    async fn head_pipeline(&self, r: &RemoteRef, number: u64, cached: bool) -> Result<Option<Value>> {
+    async fn head_pipeline(
+        &self,
+        r: &RemoteRef,
+        number: u64,
+        cached: bool,
+    ) -> Result<Option<Value>> {
         let get = |tail: String| {
             let rb = self.req(reqwest::Method::GET, &Self::mr_path(r, &tail));
             async move {

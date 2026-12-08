@@ -290,14 +290,19 @@ mod github {
         let gh = Github::with_base("tok".into(), server.uri());
         Mock::given(method("GET"))
             .and(path("/repos/acme/app/commits/deadbeef/check-runs"))
-            .respond_with(ResponseTemplate::new(403).set_body_json(json!({"message": "Resource not accessible"})))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .set_body_json(json!({"message": "Resource not accessible"})),
+            )
             .mount(&server)
             .await;
         Mock::given(method("GET"))
             .and(path("/repos/acme/app/commits/deadbeef/status"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"statuses": [
-                {"context": "deploy", "state": "success"}
-            ]})))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"statuses": [
+                    {"context": "deploy", "state": "success"}
+                ]})),
+            )
             .mount(&server)
             .await;
         let ci = gh.fetch_ci_status_for_sha(&rr(), "deadbeef").await;
@@ -311,11 +316,16 @@ mod github {
         let server = MockServer::start().await;
         let gh = Github::with_base("tok".into(), server.uri());
         Mock::given(method("GET"))
-            .and(path_regex(r"^/repos/acme/app/commits/deadbeef/(check-runs|status)$"))
+            .and(path_regex(
+                r"^/repos/acme/app/commits/deadbeef/(check-runs|status)$",
+            ))
             .respond_with(ResponseTemplate::new(500).set_body_json(json!({"message": "boom"})))
             .mount(&server)
             .await;
-        assert_eq!(gh.fetch_ci_status_for_sha(&rr(), "deadbeef").await.state, "unknown");
+        assert_eq!(
+            gh.fetch_ci_status_for_sha(&rr(), "deadbeef").await.state,
+            "unknown"
+        );
     }
 
     /// A matrix build past 100 check-runs: the failing run sits on page 2.

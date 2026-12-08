@@ -13,13 +13,13 @@ pub mod identity;
 #[cfg(test)]
 mod wire_tests;
 #[cfg(test)]
+mod wire_tests_gf1;
+#[cfg(test)]
 mod wire_tests_review;
 #[cfg(test)]
 mod wire_tests_round2;
 #[cfg(test)]
 mod wire_tests_wave2;
-#[cfg(test)]
-mod wire_tests_gf1;
 
 use std::sync::Arc;
 

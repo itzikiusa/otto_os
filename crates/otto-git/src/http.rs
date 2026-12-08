@@ -976,10 +976,7 @@ async fn delete_account(
 /// Map a `verify_token` outcome to the wire response. Auth/provider failures
 /// come back `ok: false` + error text under HTTP 200 so the form renders them
 /// inline instead of tripping generic error toasts.
-fn test_resp(
-    kind: GitProviderKind,
-    r: Result<crate::providers::TokenCheck>,
-) -> GitAccountTestResp {
+fn test_resp(kind: GitProviderKind, r: Result<crate::providers::TokenCheck>) -> GitAccountTestResp {
     match r {
         Ok(t) => GitAccountTestResp {
             ok: true,
@@ -1011,7 +1008,10 @@ async fn test_account(
     authorize_owner(&account, &user.0)?;
     let token = account_token(&s, &account).await?;
     let provider = make_provider(&account, token);
-    Ok(Json(test_resp(account.provider, provider.verify_token().await)))
+    Ok(Json(test_resp(
+        account.provider,
+        provider.verify_token().await,
+    )))
 }
 
 /// `POST /git/accounts/test` — verify a not-yet-saved account form. The draft
@@ -1046,7 +1046,10 @@ async fn test_account_draft(
         created_at: chrono::Utc::now(),
     };
     let provider = make_provider(&account, token.to_string());
-    Ok(Json(test_resp(provider_kind, provider.verify_token().await)))
+    Ok(Json(test_resp(
+        provider_kind,
+        provider.verify_token().await,
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -3943,7 +3946,11 @@ async fn pr_approve(
 ) -> ApiResult<StatusCode> {
     let (repo, _) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     let (provider, remote) = provider_ctx(&s, &user, &repo).await?;
-    let pin = q.expected_head_sha.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let pin = q
+        .expected_head_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     provider.approve_pinned(&remote, number, pin).await?;
     Ok(StatusCode::NO_CONTENT)
 }

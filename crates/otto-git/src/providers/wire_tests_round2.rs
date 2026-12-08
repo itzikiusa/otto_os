@@ -52,8 +52,20 @@ async fn github_review_requested_comes_from_one_search() {
         .mount(&server)
         .await;
     // A team request: the row names no person, still asks you.
-    ok_json(&server, "GET", "/repos/acme/app/pulls/1", gh_pr(1, json!([{ "login": "me", "id": 7 }]))).await;
-    ok_json(&server, "GET", "/repos/acme/app/pulls/4", gh_pr(4, json!([]))).await;
+    ok_json(
+        &server,
+        "GET",
+        "/repos/acme/app/pulls/1",
+        gh_pr(1, json!([{ "login": "me", "id": 7 }])),
+    )
+    .await;
+    ok_json(
+        &server,
+        "GET",
+        "/repos/acme/app/pulls/4",
+        gh_pr(4, json!([])),
+    )
+    .await;
     Mock::given(method("GET"))
         .and(path("/repos/acme/app/pulls"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))

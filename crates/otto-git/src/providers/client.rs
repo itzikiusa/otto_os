@@ -1298,7 +1298,11 @@ mod tests {
 
     /// A raw HTTP server: sends the headers, then `chunks` 1 KiB pieces
     /// `gap` apart (after an initial `stall`).
-    async fn slow_server(chunks: usize, gap: std::time::Duration, stall: std::time::Duration) -> String {
+    async fn slow_server(
+        chunks: usize,
+        gap: std::time::Duration,
+        stall: std::time::Duration,
+    ) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
@@ -1306,7 +1310,10 @@ mod tests {
             let (mut s, _) = l.accept().await.unwrap();
             let mut buf = [0u8; 4096];
             let _ = s.read(&mut buf).await;
-            let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", chunks * 1024);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n",
+                chunks * 1024
+            );
             let _ = s.write_all(head.as_bytes()).await;
             tokio::time::sleep(stall).await;
             for _ in 0..chunks {
@@ -1322,10 +1329,16 @@ mod tests {
     #[tokio::test]
     async fn the_clock_is_per_read_not_for_the_whole_body() {
         use std::time::Duration;
-        let client = super::client_builder(Duration::from_millis(600)).build().unwrap();
+        let client = super::client_builder(Duration::from_millis(600))
+            .build()
+            .unwrap();
         let url = slow_server(8, Duration::from_millis(200), Duration::ZERO).await;
         let body = client.get(url).send().await.unwrap().bytes().await.unwrap();
-        assert_eq!(body.len(), 8 * 1024, "1.6 s of steady flow, 0.6 s idle clock");
+        assert_eq!(
+            body.len(),
+            8 * 1024,
+            "1.6 s of steady flow, 0.6 s idle clock"
+        );
         let url = slow_server(1, Duration::ZERO, Duration::from_millis(1500)).await;
         let stalled = client.get(url).send().await.unwrap().bytes().await;
         assert!(stalled.is_err(), "a 1.5 s stall must fail");
@@ -1346,9 +1359,19 @@ mod tests {
         };
         assert!(err(401).contains("credential was rejected"), "{}", err(401));
         let forbidden = err(403);
-        assert!(!forbidden.contains("credential was rejected"), "{forbidden}");
-        assert!(forbidden.contains("github 403: nope (github refused this"), "{forbidden}");
-        assert!(err(404).contains("token cannot see the repository"), "{}", err(404));
+        assert!(
+            !forbidden.contains("credential was rejected"),
+            "{forbidden}"
+        );
+        assert!(
+            forbidden.contains("github 403: nope (github refused this"),
+            "{forbidden}"
+        );
+        assert!(
+            err(404).contains("token cannot see the repository"),
+            "{}",
+            err(404)
+        );
     }
 
     /// The scope map is bounded, yet no scope's generation ever goes back to

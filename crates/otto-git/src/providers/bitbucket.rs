@@ -254,7 +254,10 @@ impl Bitbucket {
         };
         let pr_path = Self::pr_path(r, &format!("/{number}"));
         let pr = self.send_json(reqwest::Method::GET, &pr_path, None).await?;
-        super::check_head(vstr_opt(&pr, &["source", "commit", "hash"]).as_deref(), want)
+        super::check_head(
+            vstr_opt(&pr, &["source", "commit", "hash"]).as_deref(),
+            want,
+        )
     }
 
     async fn send(

@@ -86,9 +86,14 @@ async fn github_keeps_a_source_branch_another_open_pr_is_based_on() {
         .mount(&server)
         .await;
     let gh = super::github::Github::with_base("tok".into(), server.uri());
-    gh.merge(&rr("gf1-stack"), 7, otto_core::api::MergeStrategy::Merge, true)
-        .await
-        .unwrap();
+    gh.merge(
+        &rr("gf1-stack"),
+        7,
+        otto_core::api::MergeStrategy::Merge,
+        true,
+    )
+    .await
+    .unwrap();
 }
 
 /// G-366: the newest pipeline is the previous head's (the new head started
@@ -96,7 +101,13 @@ async fn github_keeps_a_source_branch_another_open_pr_is_based_on() {
 #[tokio::test]
 async fn gitlab_ci_ignores_a_pipeline_of_an_older_head() {
     let server = MockServer::start().await;
-    ok_json(&server, "GET", "/api/v4/projects/gf1-head%2Fapp/merge_requests/5", json!({ "iid": 5, "sha": "bbb2222" })).await;
+    ok_json(
+        &server,
+        "GET",
+        "/api/v4/projects/gf1-head%2Fapp/merge_requests/5",
+        json!({ "iid": 5, "sha": "bbb2222" }),
+    )
+    .await;
     ok_json(
         &server,
         "GET",
@@ -121,7 +132,13 @@ async fn gitlab_ci_ignores_a_pipeline_of_an_older_head() {
 #[tokio::test]
 async fn gitlab_checks_read_every_job_page_and_bridges() {
     let server = MockServer::start().await;
-    ok_json(&server, "GET", "/api/v4/projects/gf1-jobs%2Fapp/merge_requests/5", json!({ "iid": 5, "sha": "ccc3333" })).await;
+    ok_json(
+        &server,
+        "GET",
+        "/api/v4/projects/gf1-jobs%2Fapp/merge_requests/5",
+        json!({ "iid": 5, "sha": "ccc3333" }),
+    )
+    .await;
     ok_json(
         &server,
         "GET",
@@ -133,7 +150,10 @@ async fn gitlab_checks_read_every_job_page_and_bridges() {
     Mock::given(method("GET"))
         .and(path(jobs))
         .and(query_param("page", "2"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{ "name": "e2e", "status": "failed" }])))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{ "name": "e2e", "status": "failed" }])),
+        )
         .with_priority(1)
         .mount(&server)
         .await;
@@ -141,7 +161,14 @@ async fn gitlab_checks_read_every_job_page_and_bridges() {
         .and(path(jobs))
         .respond_with(
             ResponseTemplate::new(200)
-                .insert_header("link", format!(r#"<{}{jobs}?per_page=100&page=2>; rel="next""#, server.uri()).as_str())
+                .insert_header(
+                    "link",
+                    format!(
+                        r#"<{}{jobs}?per_page=100&page=2>; rel="next""#,
+                        server.uri()
+                    )
+                    .as_str(),
+                )
                 .set_body_json(json!([{ "name": "build", "status": "success" }])),
         )
         .with_priority(2)
@@ -156,8 +183,18 @@ async fn gitlab_checks_read_every_job_page_and_bridges() {
     .await;
     let gl = super::gitlab::Gitlab::new("tok".into(), Some(server.uri()));
     let rows = gl.list_checks(&rr("gf1-jobs"), 5).await.unwrap();
-    let got: Vec<(&str, &str)> = rows.iter().map(|c| (c.name.as_str(), c.state.as_str())).collect();
-    assert_eq!(got, [("build", "success"), ("e2e", "failure"), ("deploy-child", "failure")]);
+    let got: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|c| (c.name.as_str(), c.state.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("build", "success"),
+            ("e2e", "failure"),
+            ("deploy-child", "failure")
+        ]
+    );
 }
 
 /// G-385: a write Bitbucket refuses with 403 (a branch restriction) is not
@@ -176,17 +213,30 @@ async fn bitbucket_403_on_a_write_keeps_its_reason_and_is_sent_once() {
         .await;
     Mock::given(method("POST"))
         .and(path(merge))
-        .respond_with(ResponseTemplate::new(401).set_body_json(json!({ "error": { "message": "bad auth" } })))
+        .respond_with(
+            ResponseTemplate::new(401).set_body_json(json!({ "error": { "message": "bad auth" } })),
+        )
         .mount(&server)
         .await;
     let bb = super::bitbucket::Bitbucket::with_base("u".into(), "tok".into(), server.uri());
     let err = bb
-        .merge(&rr("gf1-403"), 9, otto_core::api::MergeStrategy::Merge, false)
+        .merge(
+            &rr("gf1-403"),
+            9,
+            otto_core::api::MergeStrategy::Merge,
+            false,
+        )
         .await
         .unwrap_err()
         .to_string();
     assert!(err.contains("branch restriction"), "{err}");
-    let posts = server.received_requests().await.unwrap().iter().filter(|r| r.method.as_str() == "POST").count();
+    let posts = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.method.as_str() == "POST")
+        .count();
     assert_eq!(posts, 1);
 }
 
@@ -221,18 +271,27 @@ async fn a_file_comment_keeps_its_file_on_github_and_gitlab() {
         .mount(&server)
         .await;
     let gh = super::github::Github::with_base("tok".into(), server.uri());
-    let c = gh.comment(&rr("gf1-file"), 7, &file_comment(None, Some("abc1234"))).await.unwrap();
+    let c = gh
+        .comment(&rr("gf1-file"), 7, &file_comment(None, Some("abc1234")))
+        .await
+        .unwrap();
     assert_eq!(c.path.as_deref(), Some("secrets.env"));
 
     Mock::given(method("POST"))
-        .and(path("/api/v4/projects/gf1-file%2Fapp/merge_requests/5/notes"))
-        .and(body_json(json!({ "body": "`secrets.env`\n\nshould not be committed" })))
+        .and(path(
+            "/api/v4/projects/gf1-file%2Fapp/merge_requests/5/notes",
+        ))
+        .and(body_json(
+            json!({ "body": "`secrets.env`\n\nshould not be committed" }),
+        ))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": 2, "body": "x" })))
         .expect(1)
         .mount(&server)
         .await;
     let gl = super::gitlab::Gitlab::new("tok".into(), Some(server.uri()));
-    gl.comment(&rr("gf1-file"), 5, &file_comment(None, None)).await.unwrap();
+    gl.comment(&rr("gf1-file"), 5, &file_comment(None, None))
+        .await
+        .unwrap();
 }
 
 /// G-387: GitLab anchored a line comment to whatever the MR head is now; a
@@ -254,7 +313,11 @@ async fn gitlab_inline_comment_on_a_moved_head_is_a_conflict() {
         .await;
     let gl = super::gitlab::Gitlab::new("tok".into(), Some(server.uri()));
     let err = gl
-        .comment(&rr("gf1-moved"), 5, &file_comment(Some(40), Some("oldhead1234")))
+        .comment(
+            &rr("gf1-moved"),
+            5,
+            &file_comment(Some(40), Some("oldhead1234")),
+        )
         .await
         .unwrap_err();
     assert!(matches!(err, otto_core::Error::Conflict(_)), "{err}");
@@ -274,11 +337,21 @@ async fn gitlab_lists_requested_reviewers_who_have_not_answered() {
                 "reviewers": [{ "id": 2, "name": "Bea" }, { "id": 3, "name": "Cy" }] }),
     )
     .await;
-    ok_json(&server, "GET", &format!("{mr}/approvals"), json!({ "approved_by": [{ "user": { "id": 3, "name": "Cy" } }] })).await;
+    ok_json(
+        &server,
+        "GET",
+        &format!("{mr}/approvals"),
+        json!({ "approved_by": [{ "user": { "id": 3, "name": "Cy" } }] }),
+    )
+    .await;
     ok_json(&server, "GET", &format!("{mr}/discussions"), json!([])).await;
     let gl = super::gitlab::Gitlab::new("tok".into(), Some(server.uri()));
     let d = gl.get_pr(&rr("gf1-rev"), 5).await.unwrap();
-    let rows: Vec<(&str, bool)> = d.reviewers.iter().map(|r| (r.name.as_str(), r.approved)).collect();
+    let rows: Vec<(&str, bool)> = d
+        .reviewers
+        .iter()
+        .map(|r| (r.name.as_str(), r.approved))
+        .collect();
     assert_eq!(rows, [("Cy", true), ("Bea", false)]);
     assert_eq!(d.approved_by, ["Cy"]);
 }
@@ -291,23 +364,35 @@ async fn approvals_are_pinned_to_the_read_head() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/repos/gf1-pin/app/pulls/7/reviews"))
-        .and(body_json(json!({ "event": "APPROVE", "commit_id": "abc1234" })))
+        .and(body_json(
+            json!({ "event": "APPROVE", "commit_id": "abc1234" }),
+        ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": 1 })))
         .expect(1)
         .mount(&server)
         .await;
     let gh = super::github::Github::with_base("tok".into(), server.uri());
-    gh.approve_pinned(&rr("gf1-pin"), 7, Some("abc1234")).await.unwrap();
+    gh.approve_pinned(&rr("gf1-pin"), 7, Some("abc1234"))
+        .await
+        .unwrap();
 
     Mock::given(method("POST"))
-        .and(path("/api/v4/projects/gf1-pin%2Fapp/merge_requests/5/approve"))
+        .and(path(
+            "/api/v4/projects/gf1-pin%2Fapp/merge_requests/5/approve",
+        ))
         .and(body_json(json!({ "sha": "abc1234" })))
-        .respond_with(ResponseTemplate::new(409).set_body_json(json!({ "message": "SHA does not match HEAD of source branch: def5678" })))
+        .respond_with(ResponseTemplate::new(409).set_body_json(
+            json!({ "message": "SHA does not match HEAD of source branch: def5678" }),
+        ))
         .expect(1)
         .mount(&server)
         .await;
     let gl = super::gitlab::Gitlab::new("tok".into(), Some(server.uri()));
-    let err = gl.approve_pinned(&rr("gf1-pin"), 5, Some("abc1234")).await.unwrap_err().to_string();
+    let err = gl
+        .approve_pinned(&rr("gf1-pin"), 5, Some("abc1234"))
+        .await
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("PR changed"), "{err}");
 
     ok_json(
@@ -324,7 +409,10 @@ async fn approvals_are_pinned_to_the_read_head() {
         .mount(&server)
         .await;
     let bb = super::bitbucket::Bitbucket::with_base("u".into(), "tok".into(), server.uri());
-    let err = bb.approve_pinned(&rr("gf1-pin"), 9, Some("abc1234")).await.unwrap_err();
+    let err = bb
+        .approve_pinned(&rr("gf1-pin"), 9, Some("abc1234"))
+        .await
+        .unwrap_err();
     assert!(matches!(err, otto_core::Error::Conflict(_)), "{err}");
 }
 
@@ -340,23 +428,42 @@ async fn repo_picker_reaches_private_repos_and_subgroups() {
         .mount(&server)
         .await;
     ok_json(&server, "GET", "/user", json!({ "login": "Octo" })).await;
-    ok_json(&server, "GET", "/user/repos", json!([{ "full_name": "octo/secret", "name": "secret", "private": true }])).await;
+    ok_json(
+        &server,
+        "GET",
+        "/user/repos",
+        json!([{ "full_name": "octo/secret", "name": "secret", "private": true }]),
+    )
+    .await;
     let gh = super::github::Github::with_base("tok".into(), server.uri());
     let repos = gh.list_repos("octo", None).await.unwrap();
-    assert_eq!((repos[0].full_name.as_str(), repos[0].private), ("octo/secret", true));
+    assert_eq!(
+        (repos[0].full_name.as_str(), repos[0].private),
+        ("octo/secret", true)
+    );
 
     Mock::given(method("GET"))
         .and(path("/api/v4/groups/acme/projects"))
         .and(query_param("include_subgroups", "true"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{ "path_with_namespace": "acme/team/app", "name": "app" }])))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{ "path_with_namespace": "acme/team/app", "name": "app" }])),
+        )
         .mount(&server)
         .await;
     let gl = super::gitlab::Gitlab::new("tok".into(), Some(server.uri()));
-    assert_eq!(gl.list_repos("acme", None).await.unwrap()[0].full_name, "acme/team/app");
+    assert_eq!(
+        gl.list_repos("acme", None).await.unwrap()[0].full_name,
+        "acme/team/app"
+    );
 
     Mock::given(method("GET"))
         .and(path("/api/v4/groups/busy/projects"))
-        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "120").set_body_json(json!({ "message": "slow down" })))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "120")
+                .set_body_json(json!({ "message": "slow down" })),
+        )
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -375,14 +482,30 @@ async fn token_test_reports_scopes_and_a_missing_write_scope() {
     use otto_core::domain::GitProviderKind;
     let server = MockServer::start().await;
     ok_json(&server, "GET", "/api/v4/user", json!({ "username": "dev" })).await;
-    ok_json(&server, "GET", "/api/v4/personal_access_tokens/self", json!({ "scopes": ["read_api"] })).await;
+    ok_json(
+        &server,
+        "GET",
+        "/api/v4/personal_access_tokens/self",
+        json!({ "scopes": ["read_api"] }),
+    )
+    .await;
     let gl = super::gitlab::Gitlab::new("tok".into(), Some(server.uri()));
     let t = gl.verify_token().await.unwrap();
-    assert_eq!((t.login.as_str(), t.scopes.clone()), ("dev", vec!["read_api".to_string()]));
+    assert_eq!(
+        (t.login.as_str(), t.scopes.clone()),
+        ("dev", vec!["read_api".to_string()])
+    );
     let w = super::write_scope_warning(GitProviderKind::Gitlab, &t.scopes).unwrap();
     assert!(w.contains("`api`"), "{w}");
     assert!(super::write_scope_warning(GitProviderKind::Gitlab, &["api".into()]).is_none());
     assert!(super::write_scope_warning(GitProviderKind::Github, &["public_repo".into()]).is_some());
-    assert!(super::write_scope_warning(GitProviderKind::Github, &["repo".into(), "read:org".into()]).is_none());
-    assert!(super::write_scope_warning(GitProviderKind::Github, &[]).is_none(), "fine-grained: unknown");
+    assert!(super::write_scope_warning(
+        GitProviderKind::Github,
+        &["repo".into(), "read:org".into()]
+    )
+    .is_none());
+    assert!(
+        super::write_scope_warning(GitProviderKind::Github, &[]).is_none(),
+        "fine-grained: unknown"
+    );
 }
