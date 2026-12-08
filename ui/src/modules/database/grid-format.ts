@@ -24,6 +24,19 @@ const BOOL_RE = /^(?:nullable\()?\s*(?:bool(?:ean)?|bit\(1\)|tinyint\(1\))/i;
 const TIME_RE = /^(?:nullable\()?\s*(?:date(?:time\d*)?|timestamp(?:tz)?|time(?:tz)?|interval|year)\b/i;
 const JSON_RE = /^(?:nullable\()?\s*(?:jsonb?|object|array|map|tuple)\b/i;
 
+/** A batch result set's switcher label (C-215): its leading comment, else the
+ *  first table it reads (`FROM` / `JOIN` / `INTO` / `UPDATE` / `db.<coll>`),
+ *  else "Result N"; long labels are cut in the middle at 24 chars. `preview`
+ *  is the server's one-line statement preview (newlines collapsed). */
+export function resultSetLabel(preview: string | null | undefined, i: number): string {
+  const s = (preview ?? '').trim();
+  const comment = /^--\s*(.+?)(?:\s+(?=(?:select|with|insert|update|delete|replace|set|show|explain|create|alter|drop|call|values|db\.)\b)|$)/i.exec(s)?.[1]
+    ?? /^\/\*\s*(.+?)\s*\*\//.exec(s)?.[1];
+  const table = /^db\.([\w$-]+)\./.exec(s)?.[1] ?? /\b(?:from|join|into|update)\s+([`"[]?[\w$.`"\]]+)/i.exec(s)?.[1]?.replace(/[`"[\]]/g, '');
+  const label = comment || table || `Result ${i + 1}`;
+  return label.length > 24 ? `${label.slice(0, 11)}…${label.slice(-12)}` : label;
+}
+
 /** The image type a binary cell's leading bytes announce (PNG, JPEG, GIF,
  *  WebP), else null — the cell viewer previews those. */
 export function imageMime(b: Uint8Array): string | null {

@@ -63,3 +63,17 @@ test('search highlight splits a cell around every case-insensitive hit', () => {
   assert.deepEqual(highlightParts('abc', 'zz'), [{ t: 'abc', hit: false }]);
   assert.deepEqual(highlightParts('', 'a'), [{ t: '', hit: false }]);
 });
+
+// C-215: result sets are named after their leading comment or first table.
+test('resultSetLabel: comment, then first table, then Result N', async () => {
+  const { resultSetLabel } = await import('../src/modules/database/grid-format.ts');
+  assert.equal(resultSetLabel('-- active users SELECT * FROM users WHERE active', 0), 'active users');
+  assert.equal(resultSetLabel('/* top spenders */ SELECT 1', 0), 'top spenders');
+  assert.equal(resultSetLabel('SELECT o.id FROM orders o JOIN users u ON u.id = o.uid', 0), 'orders');
+  assert.equal(resultSetLabel('SELECT * FROM `shop`.`orders`', 0), 'shop.orders');
+  assert.equal(resultSetLabel('UPDATE accounts SET a = 1', 2), 'accounts');
+  assert.equal(resultSetLabel('db.events.find({})', 0), 'events');
+  assert.equal(resultSetLabel('SET x=1', 1), 'Result 2');
+  assert.equal(resultSetLabel(null, 4), 'Result 5');
+  assert.equal(resultSetLabel('SELECT * FROM a_very_long_table_name_for_reports', 0), 'a_very_long…_for_reports');
+});

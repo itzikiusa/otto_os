@@ -59,7 +59,7 @@
   import { qid, valueLiteral } from './edit-sql';
   import { ALT_BATCH, altBatchSize, cellStr, copyWithToast, isComplex } from './results-format';
   import { newExpansionState } from '../../lib/jsonTree/expansion-plan';
-  import { cellMatchesFilter } from './grid-format';
+  import { cellMatchesFilter, resultSetLabel } from './grid-format';
   import { tsvLine } from './grid-range';
   import { exactIntTie } from './sort-keys';
   import SortChip from './SortChip.svelte';
@@ -1579,7 +1579,7 @@
         onclick={() => (resultIdx = i)}
       >
         {#if rs.errored}<span class="rg-seg-dot" aria-hidden="true"></span>{/if}
-        Result {i + 1}
+        {resultSetLabel(rs.statement, i)}
         <span class="rg-seg-meta">
           ({rs.errored ? 'err' : rs.columns.length > 0 ? rs.stats.row_count.toLocaleString() : rs.rows_affected != null ? `${rs.rows_affected.toLocaleString()} aff` : 'ok'})
         </span>
