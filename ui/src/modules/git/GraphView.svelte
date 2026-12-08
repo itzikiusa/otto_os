@@ -242,14 +242,13 @@
     return Number.isNaN(d.getTime()) ? '' : d.toLocaleString();
   }
 
-  // A file's history / blame (a diff header's ⋯ › History / Blame, through
-  // `gitBridge`) takes the Detail pane's slot while it is open; a request
-  // for another repo never renders here.
+  // A file's history / blame or a compare (through `gitBridge`) takes the Detail pane while open.
   const FileHistoryLazy = lazyComponent(() => import('./FileHistoryPanel.svelte'));
   const BlameLazy = lazyComponent(() => import('./BlamePanel.svelte'));
+  const CompareLazy = lazyComponent(() => import('./graph/ComparePane.svelte'));
   const fileTool = $derived(gitBridge.fileTool?.repoId === repoId ? gitBridge.fileTool : null);
   const detailTitle = $derived(
-    fileTool ? (fileTool.kind === 'history' ? 'File history' : 'Blame') : sel.wipSelected ? 'Changes' : 'Commit detail',
+    fileTool ? { history: 'File history', blame: 'Blame', compare: 'Compare' }[fileTool.kind] : sel.wipSelected ? 'Changes' : 'Commit detail',
   );
   function closeDetail(): void {
     if (fileTool) gitBridge.closeFileTool();
@@ -330,9 +329,8 @@
         </div>
       {/if}
       <div class="graph-list">
-        <!-- Column header — orients the three zones (which column holds refs,
-             which holds the graph) so the ref gutter isn't read as part of the
-             commit text. Sticky so it survives scrolling a long history. -->
+        <!-- Sticky column header: orients the zones so the ref gutter isn't
+             read as part of the commit text. -->
         <div class="graph-head" aria-hidden="true">
           <span class="gh-branch" title="Branch / tag">BRANCH / TAG</span>
           <!-- The label is hidden (not clipped to "GRA") when a 1-lane gutter is
@@ -431,8 +429,10 @@
         <div class="file-tool" tabindex="-1" {@attach toolFocus}>
           {#if fileTool.kind === 'history'}
             <LazyMount lazy={FileHistoryLazy} what="the file history" variant="panel" props={{ repoId, path: fileTool.path }} />
-          {:else}
+          {:else if fileTool.kind === 'blame'}
             <LazyMount lazy={BlameLazy} what="the blame view" variant="panel" props={{ repoId, path: fileTool.path, rev: fileTool.rev }} />
+          {:else}
+            <LazyMount lazy={CompareLazy} what="the comparison" variant="panel" props={{ repoId, base: fileTool.base ?? '', rev: fileTool.rev ?? '' }} />
           {/if}
         </div>
       {/if}

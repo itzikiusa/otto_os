@@ -137,7 +137,7 @@ function branchMenuItems(b: Record<string, unknown>, worktreeBranch?: string) {
     '../../../lib/contextmenu.svelte': { ctxMenu: { show: (_e: unknown, items: { label?: string }[]) => menus.push(items) } },
     '../../../lib/stores/ui.svelte': { ui: {} },
     '../refTracking': loadSource(git('refTracking.ts'), {}),
-    '../../../lib/diff/gitBridge.svelte': { gitBridge: {} },
+    '../../../lib/diff/gitBridge.svelte': { gitBridge: { openFileTool: (r: unknown) => calls.push(['openFileTool', r]) } },
   });
   const wt = new Map(worktreeBranch ? [[worktreeBranch, { path: '/wt', branch: worktreeBranch }]] : []);
   const host = {
@@ -237,4 +237,11 @@ test('G-191: "Recent" lists local branches newest tip first, flat; untimed ones 
   const { loose, folders } = recentBranches([b('feat/a', 100), b('main', 300), b('zeta'), b('alpha'), b('feat/b', 200)]);
   assert.deepEqual(loose.map((l: { label: string }) => l.label), ['main', 'feat/b', 'feat/a', 'alpha', 'zeta']);
   assert.equal(folders.length, 0);
+});
+
+test('G-162: a branch menu offers "Compare with <current>", opening base...branch in the Detail pane', () => {
+  const { items, calls } = branchMenuItems({ name: 'feat', upstream: null });
+  items.find((i) => i.label === 'Compare with main')!.action!();
+  assert.equal(JSON.stringify(calls), JSON.stringify([['openFileTool', { kind: 'compare', repoId: 'r1', path: '', base: 'main', rev: 'feat' }]]));
+  assert.ok(!branchMenuItems({ name: 'main', upstream: null }).items.some((i) => i.label?.startsWith('Compare')));
 });

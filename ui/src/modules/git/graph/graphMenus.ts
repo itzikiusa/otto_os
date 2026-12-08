@@ -291,6 +291,9 @@ export function createGraphMenus(h: GraphMenusHost, a: GraphActions) {
           action: () => void rebaseOnto(b.name),
         });
       }
+      if (!isCurrent && currentBranch) {
+        items.push({ label: `Compare with ${currentBranch}`, icon: 'swap', action: () => gitBridge.openFileTool({ kind: 'compare', repoId: h.repoId, path: '', base: currentBranch, rev: b.name }) });
+      }
       // Behind and nothing of its own: catch it up without switching to it.
       if (!isCurrent && !wtElsewhere && b.upstream && (b.behind ?? 0) > 0 && !b.ahead) {
         const up = b.upstream;
