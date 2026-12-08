@@ -1907,7 +1907,7 @@
           is written until you review &amp; run.
         </span>
         <span class="pending-spacer"></span>
-        <button class="btn small ghost" onclick={() => flow.discardPending()}>Discard</button>
+        <button class="btn small ghost" title="Discard every pending change (⌘Z in the grid brings them back)" onclick={() => flow.discardPending()}>Discard</button>
         <button class="btn small primary" onclick={() => flow.reviewPending()}>Review &amp; apply</button>
       </div>
     {/if}

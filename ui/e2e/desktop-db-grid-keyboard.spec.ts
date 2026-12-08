@@ -120,7 +120,7 @@ test('rerunning the same result columns preserves the grid scroll position', asy
   await expect.poll(() => grid.evaluate((el, before) => Math.abs(el.scrollTop - before), settledScrollTop)).toBeLessThanOrEqual(2);
 });
 
-async function openRows(page: import('@playwright/test').Page, n: number, columns = [{ name: 'id', type_hint: 'BIGINT' }, { name: 'status', type_hint: 'VARCHAR(20)' }], row = (i: number): unknown[] => [i + 1, `s${i + 1}`]) {
+async function openRows(page: import('@playwright/test').Page, n: number, statement = 'SELECT 1', columns = [{ name: 'id', type_hint: 'BIGINT' }, { name: 'status', type_hint: 'VARCHAR(20)' }], row = (i: number): unknown[] => [i + 1, `s${i + 1}`]) {
   const { ctx, base } = await apiCtx();
   const workspaceId = await seedWorkspace(ctx, base);
   const name = `grid-${n}-${Date.now()}`;
@@ -136,7 +136,7 @@ async function openRows(page: import('@playwright/test').Page, n: number, column
   const editor = page.locator('.qe-edit .cm-content');
   await editor.click();
   await page.keyboard.press('ControlOrMeta+A');
-  await page.keyboard.insertText('SELECT 1');
+  await page.keyboard.insertText(statement);
   await page.locator('.btn.small.primary', { hasText: 'Run' }).first().click();
   await expect(page.locator('.grid tbody .cell').first()).toBeVisible();
 }
@@ -151,4 +151,24 @@ test('⌘End and ⌘Home jump to the last and first cell of a long result', asyn
   await expect(page.locator('.grid tbody .cell', { hasText: /^5000$/ })).toBeInViewport();
   await page.keyboard.press('ControlOrMeta+ArrowUp');
   await expect(page.locator('.grid tbody td.kbd-focus')).toHaveText('s1');
+});
+
+// C-270 / C-271: a 3x2 spreadsheet paste parks 6 drafts in one undo step.
+test('pasting TSV parks one draft per cell and ⌘Z takes the whole paste back', async ({ page, context }, info) => {
+  test.skip(info.project.name !== 'desktop-browser', 'desktop-browser only');
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await openRows(page, 5, 'SELECT id, status, notes FROM shop.orders', [{ name: 'id', type_hint: 'BIGINT' }, { name: 'status', type_hint: 'VARCHAR(20)' }, { name: 'notes', type_hint: 'TEXT' }], (i) => [i + 1, 'new', `n${i}`]);
+  await expect(page.locator('.grid tbody .cell.editable').first()).toBeVisible();
+  await page.locator('.grid tbody .cell', { hasText: /^new$/ }).first().click();
+  await page.evaluate(() => navigator.clipboard.writeText('a\tb\nc\td\n"e\nf"\t'));
+  await page.keyboard.press('ControlOrMeta+V');
+  const pending = page.getByTestId('pending-edits-bar');
+  await expect(pending).toContainText('6 pending changes on 3 rows');
+  await expect(page.locator('.grid .cell.dirty')).toHaveCount(6);
+  await page.keyboard.press('ControlOrMeta+Z');
+  await expect(pending).toHaveCount(0);
+  await page.keyboard.press('ControlOrMeta+Shift+Z');
+  await pending.getByRole('button', { name: /Review & apply/ }).click();
+  const review = page.locator('.review-modal .review-sql');
+  await expect(review).toHaveValue(/status[\s\S]*'e\nf'[\s\S]*notes[\s\S]*NULL/);
 });

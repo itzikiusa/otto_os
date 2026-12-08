@@ -19,12 +19,16 @@
   import Icon from '../../lib/components/Icon.svelte';
   import type { QueryResult } from '../../lib/api/types';
   import type { EditFlow } from './EditFlow.svelte';
-  import { CELL_MAX, cellDisplay, cellStr, clip, copyWithToast, isComplex, previewJson } from './results-format';
+  import { CELL_MAX, cellDisplay, cellStr, clip, copyWithToast, isComplex, previewJson, SET_EMPTY } from './results-format';
   import { registerFindProvider } from '../../lib/findProviders';
   import { autoWidthCh, columnKind, columnZone, edgeAt, MIN_CH, moveColumn, rowNumberWidthCh, visibleOrder, withHidden, type ColumnKind } from './grid-format';
   import { buildCell, editorCell, hpadCell, sameSig, widthStyle } from './grid-cells';
   import { cellRange, navTarget, nextCell, paintFocus, paintRange, rangeTsv, type GridPos } from './grid-range';
   import { layoutOf, layoutState, readLayout, writeLayout } from './grid-layout';
+  import { catchPaste, parseTsv, pasteNote, planPaste, type PastePlan } from './grid-paste';
+  import { toasts } from '../../lib/toast.svelte';
+  import { toastError } from '../../lib/toastError';
+  import { plural } from '../../lib/plural';
 
   interface Props {
     result: QueryResult;
@@ -810,6 +814,7 @@
     };
     const to = navTarget(e.key, e.metaKey || e.ctrlKey, cur, !focusCell, nRows, nCols, page);
     if (to) return setFocus(to.r, to.c);
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') return void (flow.undoRedo(e.shiftKey ? 1 : -1) && e.preventDefault()); // C-271: drafts
     if (!focusCell) return;
     const entry = viewRows[focusCell.r];
     if (!entry) return;
@@ -829,6 +834,7 @@
       caretAtEnd = true;
       return;
     }
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'v' && flow.editable && scrollEl) return catchPaste(scrollEl, pasteText);
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'c' && range) {
       e.preventDefault();
       const n = (range.r1 - range.r0 + 1) * (range.c1 - range.c0 + 1);
@@ -848,6 +854,21 @@
       return;
     }
     if (e.key === 'Escape') [anchor, focusCell] = anchor ? [null, focusCell] : [null, null];
+  }
+  /** C-270: park pasted TSV from the range's corner (or the cursor) as drafts, one undo step. */
+  function pasteText(text: string): void {
+    const at = range ? { r: range.r0, c: range.c0 } : focusCell;
+    let plan: PastePlan;
+    try {
+      plan = planPaste(parseTsv(text), at!, range, viewRows.length, cols.length, (p) => editableCols[cols[p.c]] && !isComplex(viewRows[p.r].row[cols[p.c]]));
+    } catch (err) { return void toastError('Couldn’t paste', err); }
+    flow.batchEdits(() => {
+      for (const x of plan.cells) {
+        flow.editing = { rowIdx: viewRows[x.r].idx, colIdx: cols[x.c], value: x.value === null ? '' : x.value || SET_EMPTY };
+        flow.commitEdit();
+      }
+    });
+    toasts.info(`Pasted ${plural(plan.cells.length, 'cell')}`, pasteNote(plan) ?? 'Nothing is written until you review & apply.');
   }
   function gridFrame(el: HTMLDivElement, p: { mini: boolean; active: string | undefined }) {
     const sync = (v: { mini: boolean; active: string | undefined }) => {
