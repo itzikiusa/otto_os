@@ -973,24 +973,21 @@ async fn delete_account(
 // Connection test (Test button on the git-account form)
 // ---------------------------------------------------------------------------
 
-/// Map a `verify_token` outcome to the wire response. Auth/provider failures
-/// come back `ok: false` + error text under HTTP 200 so the form renders them
-/// inline instead of tripping generic error toasts.
-fn test_resp(kind: GitProviderKind, r: Result<crate::providers::TokenCheck>) -> GitAccountTestResp {
+/// A `verify_token` outcome as the wire response: failures come back `ok: false`
+/// + error text under HTTP 200, so the form renders them inline (no toast).
+fn test_resp(r: Result<crate::providers::TokenCheck>) -> GitAccountTestResp {
     match r {
         Ok(t) => GitAccountTestResp {
             ok: true,
             login: Some(t.login),
-            warning: crate::providers::write_scope_warning(kind, &t.scopes),
             scopes: t.scopes,
             error: None,
+            warning: t.warning,
         },
         Err(e) => GitAccountTestResp {
             ok: false,
-            login: None,
-            scopes: Vec::new(),
             error: Some(e.to_string()),
-            warning: None,
+            ..Default::default()
         },
     }
 }
@@ -1008,10 +1005,7 @@ async fn test_account(
     authorize_owner(&account, &user.0)?;
     let token = account_token(&s, &account).await?;
     let provider = make_provider(&account, token);
-    Ok(Json(test_resp(
-        account.provider,
-        provider.verify_token().await,
-    )))
+    Ok(Json(test_resp(provider.verify_token().await)))
 }
 
 /// `POST /git/accounts/test` — verify a not-yet-saved account form. The draft
@@ -1046,10 +1040,7 @@ async fn test_account_draft(
         created_at: chrono::Utc::now(),
     };
     let provider = make_provider(&account, token.to_string());
-    Ok(Json(test_resp(
-        provider_kind,
-        provider.verify_token().await,
-    )))
+    Ok(Json(test_resp(provider.verify_token().await)))
 }
 
 // ---------------------------------------------------------------------------
@@ -3932,26 +3923,15 @@ async fn pr_resolve_thread(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `?expected_head_sha=`: the head the reviewer read (see `approve_pinned`).
-#[derive(Deserialize)]
-struct ApproveQuery {
-    expected_head_sha: Option<String>,
-}
-
 async fn pr_approve(
     State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((id, number)): Path<(Id, u64)>,
-    Query(q): Query<ApproveQuery>,
+    Query(pin): Query<otto_core::api::ApprovePrQuery>,
 ) -> ApiResult<StatusCode> {
     let (repo, _) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     let (provider, remote) = provider_ctx(&s, &user, &repo).await?;
-    let pin = q
-        .expected_head_sha
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    provider.approve_pinned(&remote, number, pin).await?;
+    provider.approve_pinned(&remote, number, pin.head()).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -47,7 +47,7 @@
   import PrAvatar from './PrAvatar.svelte';
   import PrHeadPill from './PrHeadPill.svelte';
   import { headMoved, headMovedLabel, newCommitCount } from './pr-head-follow';
-  import { pickLabel, pickTarget, rememberReviewedHead, reviewedHead, sinceReviewItems, sinceReviewPick } from './pr-since-review';
+  import { pickLabel, pickTarget, pinQuery, rememberReviewedHead, reviewedHead, sinceReviewItems, sinceReviewPick } from './pr-since-review';
   import { withComment } from './pr-comments';
   import { handleEditKeydown, isCompactPrHeaderTab, prCloseLabels, type PrTabId } from './gitUiHelpers';
   import { createPrAiOverlay } from './prAiOverlay.svelte';
@@ -495,9 +495,7 @@
     busy = kind;
     try {
       invalidatePr(repoId, number);
-      // Approve the head the diff was read at: a push since is a 409 (GitHub records it on that commit).
-      const head = approve ? diffHead || pr?.head_sha || '' : '';
-      await api.post(`/repos/${repoId}/prs/${number}/${kind}${head ? `?expected_head_sha=${encodeURIComponent(head)}` : ''}`);
+      await api.post(`/repos/${repoId}/prs/${number}/${kind}${approve ? pinQuery(diffHead || pr?.head_sha) : ''}`);
       if (approve) { rememberReviewedHead(repoId, number, diffHead || pr?.head_sha || ''); reviewReconciler.note(repoId, number, 'approved'); }
       if (disposed) return;
       toasts.success(`PR ${approve ? 'approved' : closeCopy.toastDone}`, `#${number}`);

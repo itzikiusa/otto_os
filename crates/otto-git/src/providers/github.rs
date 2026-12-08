@@ -1470,7 +1470,7 @@ impl super::GitProvider for Github {
     /// on a head the author pushed since.
     async fn approve_pinned(&self, r: &RemoteRef, number: u64, pin: Option<&str>) -> Result<()> {
         let mut body = json!({ "event": "APPROVE" });
-        if let Some(sha) = pin {
+        if let Some(sha) = pin.map(str::trim).filter(|s| !s.is_empty()) {
             body["commit_id"] = json!(sha);
         }
         self.http
@@ -1612,6 +1612,10 @@ impl super::GitProvider for Github {
             .map_err(|e| otto_core::Error::Upstream(format!("github: bad json: {e}")))?;
         Ok(super::TokenCheck {
             login: vstr(&v, &["login"]),
+            warning: super::write_scope_warning(
+                otto_core::domain::GitProviderKind::Github,
+                &scopes,
+            ),
             scopes,
         })
     }

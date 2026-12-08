@@ -495,7 +495,7 @@ async fn token_test_reports_scopes_and_a_missing_write_scope() {
         (t.login.as_str(), t.scopes.clone()),
         ("dev", vec!["read_api".to_string()])
     );
-    let w = super::write_scope_warning(GitProviderKind::Gitlab, &t.scopes).unwrap();
+    let w = t.warning.unwrap();
     assert!(w.contains("`api`"), "{w}");
     assert!(super::write_scope_warning(GitProviderKind::Gitlab, &["api".into()]).is_none());
     assert!(super::write_scope_warning(GitProviderKind::Github, &["public_repo".into()]).is_some());

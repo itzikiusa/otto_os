@@ -1519,6 +1519,7 @@ impl super::GitProvider for Bitbucket {
         Ok(super::TokenCheck {
             login: token_owner(&v),
             scopes,
+            warning: None,
         })
     }
 

@@ -89,15 +89,13 @@ export interface Collaborator {
   display_name: string;
 }
 
-/** `POST /git/accounts/{id}/test` / `POST /git/accounts/test` result. Auth
- *  failures come back ok:false + error (HTTP 200) for inline rendering. */
+/** `POST /git/accounts/{id}/test` / `POST /git/accounts/test` result. Auth failures come back ok:false + error (HTTP 200) for inline rendering. */
 export interface GitAccountTestResp {
   ok: boolean;
   login?: string | null;
   scopes?: string[];
   error?: string | null;
-  /** Connected, but the scopes cannot write (no `repo` / `api`). */
-  warning?: string | null;
+  warning?: string | null; // connected, but the scopes cannot write (no `repo` / `api`)
 }
 
 // ---------------------------------------------------------------------------

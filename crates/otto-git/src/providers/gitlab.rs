@@ -1027,7 +1027,7 @@ impl super::GitProvider for Gitlab {
             reqwest::Method::POST,
             &Self::mr_path(r, &format!("/{number}/approve")),
         );
-        let rb = match pin {
+        let rb = match pin.map(str::trim).filter(|s| !s.is_empty()) {
             Some(sha) => rb.json(&json!({ "sha": sha })),
             None => rb,
         };
@@ -1214,6 +1214,10 @@ impl super::GitProvider for Gitlab {
         );
         Ok(super::TokenCheck {
             login: vstr(&v?, &["username"]),
+            warning: super::write_scope_warning(
+                otto_core::domain::GitProviderKind::Gitlab,
+                &scopes,
+            ),
             scopes,
         })
     }

@@ -84,12 +84,14 @@ pub struct PrCheck {
 pub struct TokenCheck {
     pub login: String,
     pub scopes: Vec<String>,
+    /// See [`write_scope_warning`].
+    pub warning: Option<String>,
 }
 
 /// "Test connection" passed a token that can read but not write, and the
 /// first comment or approval then failed: name the missing write scope.
 /// Empty `scopes` (fine-grained / OAuth tokens) says nothing either way.
-pub fn write_scope_warning(kind: GitProviderKind, scopes: &[String]) -> Option<String> {
+pub(crate) fn write_scope_warning(kind: GitProviderKind, scopes: &[String]) -> Option<String> {
     let has = |s: &str| scopes.iter().any(|x| x == s);
     match kind {
         GitProviderKind::Github if !scopes.is_empty() && !has("repo") => Some(
@@ -319,7 +321,7 @@ pub trait GitProvider: Send + Sync {
         number: u64,
         expected_head_sha: Option<&str>,
     ) -> Result<()> {
-        if let Some(want) = expected_head_sha {
+        if let Some(want) = expected_head_sha.map(str::trim).filter(|s| !s.is_empty()) {
             let pr = self.get_pr(r, number).await?;
             check_head(pr.summary.head_sha.as_deref(), want)?;
         }

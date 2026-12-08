@@ -248,8 +248,7 @@
     failure: 'CI failing',
     failed: 'CI failing',
     failing: 'CI failing',
-    pending: 'CI running',
-    unknown: 'CI unknown',
+    pending: 'CI running', unknown: 'CI unknown',
   };
 
   const forgeLabel: Record<string, string> = {
