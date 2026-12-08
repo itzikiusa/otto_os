@@ -1129,3 +1129,33 @@ async fn http_stop_kill_never_carries_readonly() {
         "{target}"
     );
 }
+
+/// C-402: a 200 reply whose body ends in a server exception is a failed
+/// export, not a file of data with an error line at the end.
+#[tokio::test]
+async fn http_export_ending_in_a_server_exception_fails() {
+    let (addr, _seen) = fake_ch(|_, _, sock| async move {
+        reply(
+            sock,
+            "200 OK",
+            "id,name\n1,a\n2,b\nCode: 241. DB::Exception: Memory limit (total) exceeded. (MEMORY_LIMIT_EXCEEDED)\n",
+        )
+        .await
+    })
+    .await;
+    let mut cfg = base_cfg(addr.port());
+    cfg.host = addr.ip().to_string();
+    cfg.params = json!({"transport": "http"});
+    let err = ClickhouseDriver::default()
+        .export_to_writer(
+            &cfg,
+            "SELECT id, name FROM t",
+            None,
+            crate::export::ExportFormat::CsvWithNames,
+            None,
+            crate::export::ExportWriter::Direct(Box::new(std::io::sink())),
+        )
+        .await
+        .expect_err("a truncated export must fail");
+    assert!(err.to_string().contains("Code: 241"), "{err}");
+}

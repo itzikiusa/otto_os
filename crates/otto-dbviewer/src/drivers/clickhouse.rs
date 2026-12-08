@@ -3634,13 +3634,23 @@ impl ClickhouseDriver {
         let mut sink = ExportSink::new(w, ExportFormat::Ndjson);
         let mut body = BodyDecoder::for_response(&resp)?;
         let mut stream = resp.bytes_stream();
+        // The status went out before the query ended: a mid-stream failure is
+        // `Code: N. DB::Exception…` text at the end of the body, never data
+        // (C-402). The last 4 KiB are kept to look for it.
+        const TAIL: usize = 4096;
+        let mut tail: Vec<u8> = Vec::new();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(req_err)?;
             body.decode_to(&chunk, |bytes| {
                 sink.write_raw(bytes).map_err(types::upstream)?;
+                tail.extend_from_slice(&bytes[bytes.len().saturating_sub(TAIL)..]);
+                tail.drain(..tail.len().saturating_sub(TAIL));
                 Ok(true)
             })?;
             sink.pace().await.map_err(types::upstream)?;
+        }
+        if let Some(e) = crate::errors::ch_trailing_exception(&String::from_utf8_lossy(&tail)) {
+            return Err(otto_core::Error::Upstream(e));
         }
         sink.finish_paced()
             .await
