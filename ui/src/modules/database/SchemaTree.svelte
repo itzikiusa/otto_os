@@ -17,7 +17,6 @@
   import { api } from '../../lib/api/client';
   import type { DbNodeKind, ObjectHit, SchemaNode } from '../../lib/api/types';
   import { copyWithToast } from '../../lib/clipboard';
-  import { confirmer } from '../../lib/confirm.svelte';
   import { quoteIdent } from '../../lib/database/sql-dialect';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
@@ -76,6 +75,8 @@
       );
     }
     if (database.capabilities?.sql === true) items.push({ label: database.selectedConn?.kind === 'postgres' ? 'New schema…' : 'New database…', action: () => void database.objects.databaseDdl(null) }, { separator: true });
+    const at = database.selectedObjectPath;
+    items.push({ label: 'Collapse all', action: () => (database.expanded = new Set()) }, { label: 'Locate open object', disabled: !at, action: () => at && void locate(at) }, { separator: true });
     items.push({
       label: 'Show row counts',
       checked: database.showCounts,
@@ -136,7 +137,15 @@
   // error for `public`/`db0` never bleeds onto another connection's schema.
   let failedNodes = $state<Set<string>>(new Set());
   let lazyCounts = $state<Record<string, string>>({});
-  $effect(() => { void database.selectedConnId; failedNodes = new Set(); lazyCounts = {}; });
+  let pins = $state<SchemaNode[]>([]);
+  $effect(() => { void database.selectedConnId; failedNodes = new Set(); lazyCounts = {}; pins = database.tree.loadPins(); });
+  /** Open the path to the object shown in Structure, then focus its row. */
+  async function locate(path: string): Promise<void> {
+    if (!(await database.tree.reveal(path))) return;
+    await tick();
+    const i = flat.findIndex((r) => r.t === 'node' && r.node.id === path);
+    if (i >= 0) void focusFlatNode(i);
+  }
   $effect(() => { if (!database.showCounts) lazyCounts = {}; });
   async function expandNode(node: SchemaNode): Promise<void> {
     const wasOpen = database.isExpanded(node.id);
@@ -199,27 +208,6 @@
     }
     const target = quotedSqlTarget(node);
     void database.openInNewTab(`SELECT COUNT(*) AS row_count FROM ${target};`, { run: true, name: `COUNT ${node.label}` });
-  }
-
-  function redisKeyQuoted(key: string): string {
-    return /\s|["']/.test(key) ? JSON.stringify(key) : key;
-  }
-
-  async function redisSetTtl(node: SchemaNode): Promise<void> {
-    const secs = await confirmer.promptText(`Expiration in seconds for “${node.label}”`, {
-      title: 'Prepare EXPIRE command',
-      confirmLabel: 'Open in editor',
-      placeholder: '3600',
-    });
-    if (!secs) return;
-    const n = Number(secs.trim());
-    if (!Number.isInteger(n) || n <= 0) return;
-    void database.openInNewTab(`EXPIRE ${redisKeyQuoted(node.label)} ${n}`, { run: false, name: `EXPIRE ${node.label}` });
-  }
-
-  function redisDeleteKey(node: SchemaNode): void {
-    // Guarded: opens in editor without auto-running so user reviews (and prod confirms).
-    void database.openInNewTab(`DEL ${redisKeyQuoted(node.label)}`, { run: false, name: `DEL ${node.label}` });
   }
 
   function redisTypeTone(detail: string | undefined): string {
@@ -520,19 +508,20 @@
       items.push({
         label: 'Check TTL',
         icon: 'clock',
-        action: () => void database.openInNewTab(`TTL ${redisKeyQuoted(node.label)}`, { run: true, name: `TTL ${node.label}` }),
+        action: () => void database.openInNewTab(`TTL ${database.objects.redisArg(node.label)}`, { run: true, name: `TTL ${node.label}` }),
       });
       items.push({
         label: 'Set TTL…',
         icon: 'clock',
-        action: () => void redisSetTtl(node),
+        action: () => void database.objects.redisSetTtl(node),
       });
       items.push({ separator: true });
       items.push({
         label: 'Delete key…',
         icon: 'trash',
         danger: true,
-        action: () => redisDeleteKey(node),
+        // Opens in the editor without running, so the user reviews it (and prod confirms).
+        action: () => void database.openInNewTab(`DEL ${database.objects.redisArg(node.label)}`, { name: `DEL ${node.label}` }),
       });
       items.push({ separator: true });
     }
@@ -563,6 +552,7 @@
         items.push({ label: 'Duplicate…', icon: 'copy', action: () => void database.objects.duplicateTable(node) });
       }
       items.push({ label: 'Rename…', icon: 'edit', action: () => void database.objects.renameObject(node) });
+      items.push({ label: pins.some((p) => p.id === node.id) ? 'Unpin' : 'Pin to top', icon: 'pin', action: () => (pins = database.tree.togglePin(node)) });
       items.push({ separator: true });
     }
 
@@ -717,6 +707,9 @@
       </button>
       </div>
     </div>
+  {/if}
+  {#if pins.length && hits === null && database.schemaRoot.length > 0}
+    <div role="group" aria-label="Pinned tables">{#each pins as p (p.id)}<button class="hit" onclick={() => onClick(p)} oncontextmenu={(e) => { e.preventDefault(); showMenu(e, p); }}><Icon name="pin" size={12} /><span class="hit-name">{p.label}</span><span class="hit-schema">{schemaOf(p)}</span></button>{/each}</div>
   {/if}
   {#if database.schemaLoading || database.activeConnStatus?.phase === 'connecting'}
     <div class="tree-loading">

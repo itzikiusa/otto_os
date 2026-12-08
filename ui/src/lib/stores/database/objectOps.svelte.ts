@@ -440,6 +440,19 @@ export class DbObjectOpsStore {
     if (name) await this.openInNewTab(sql(name), { name: `${tab} ${name}` });
   }
 
+  /** A Redis key as a command argument (quoted when it has spaces or quotes). */
+  redisArg(key: string): string {
+    return /\s|["']/.test(key) ? JSON.stringify(key) : key;
+  }
+
+  /** Tree "Set TTL…": prompt for seconds, then prepare EXPIRE (NOT run). */
+  async redisSetTtl(node: SchemaNode): Promise<void> {
+    const secs = Number(
+      (await confirmer.promptText(`Expiration in seconds for “${node.label}”`, { title: 'Prepare EXPIRE command', confirmLabel: 'Open in editor', placeholder: '3600' }))?.trim(),
+    );
+    if (Number.isInteger(secs) && secs > 0) await this.openInNewTab(`EXPIRE ${this.redisArg(node.label)} ${secs}`, { name: `EXPIRE ${node.label}` });
+  }
+
   /** Tree "Rename…": the engine's rename for a table or view. */
   async renameObject(node: SchemaNode): Promise<void> {
     const r = this.tableRefFromNode(node);

@@ -301,3 +301,36 @@ test('a late children answer superseded by a newer load of the same node is drop
   assert.deepEqual(host.childrenCache.get(ks.id).map((n: Node) => n.label), ['user:42']);
   assert.equal(host.loadingNodes.has(ks.id), false);
 });
+
+test('pinned tables: per connection, sorted by name, kept across a reload (C-330)', () => {
+  const { host } = setupTree();
+  const t = (n: string): Node => ({ id: `db:a/table:${n}`, label: n, kind: 'table' });
+  assert.equal(host.tree.loadPins().length, 0);
+  host.tree.togglePin(t('orders'));
+  assert.equal(host.tree.togglePin(t('accounts')).map((p: Node) => p.label).join(), ['accounts', 'orders'].join());
+  const reloaded = new host.tree.constructor(host); // a fresh store reads the saved list
+  assert.equal(reloaded.loadPins().map((p: Node) => p.label).join(), ['accounts', 'orders'].join());
+  host.selectedConnId = 'c2';
+  assert.equal(host.tree.loadPins().length, 0, 'another connection has its own pins');
+  host.selectedConnId = 'c1';
+  assert.equal(host.tree.togglePin(t('orders')).map((p: Node) => p.label).join(), ['accounts'].join(), 'toggling again unpins');
+});
+
+test('reveal opens the database and folder down to a table (C-335 Locate)', async () => {
+  const { host, posts } = setupTree();
+  const dbA: Node = { id: 'db:a', label: 'a', kind: 'database', has_children: true };
+  const views: Node = { id: 'db:a/folder:views', label: 'Views', kind: 'folder', has_children: true };
+  const tables: Node = { id: 'db:a/folder:tables', label: 'Tables', kind: 'folder', has_children: true };
+  host.schemaRoot = [{ id: 'db:b', label: 'b', kind: 'database', has_children: true }, dbA];
+  const found = host.tree.reveal('db:a/table:orders');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(posts[0].body.path, 'db:a', 'only the owning database loads');
+  posts[0].d.resolve([views, tables]);
+  await new Promise((r) => setImmediate(r));
+  posts[1].d.resolve([]);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(posts[2].body.path, tables.id);
+  posts[2].d.resolve([{ id: 'db:a/table:orders', label: 'orders', kind: 'table' }]);
+  assert.equal(await found, true);
+  assert.deepEqual([...host.expanded].sort(), ['db:a', 'db:a/folder:tables']);
+});

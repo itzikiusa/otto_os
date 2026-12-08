@@ -342,6 +342,51 @@ export class DbSchemaTreeStore {
     this.objectSearchErrorQuery = '';
   }
 
+  // ── Pinned tables: per connection, saved in localStorage, shown above the tree ──
+
+  private pinKey(): string | null {
+    return this.db.selectedConnId ? `otto_db_pins:${this.db.selectedConnId}` : null;
+  }
+  /** The selected connection's pinned objects, by name. */
+  loadPins(): SchemaNode[] {
+    const key = this.pinKey();
+    try {
+      return key ? (JSON.parse(localStorage.getItem(key) ?? '[]') as SchemaNode[]) : [];
+    } catch {
+      return [];
+    }
+  }
+  /** Pin or unpin `node`; returns the new list. */
+  togglePin(node: SchemaNode): SchemaNode[] {
+    const cur = this.loadPins();
+    const next = cur.some((p) => p.id === node.id)
+      ? cur.filter((p) => p.id !== node.id)
+      : [...cur, { id: node.id, label: node.label, kind: node.kind, has_children: node.has_children }].sort((a, b) => a.label.localeCompare(b.label));
+    const key = this.pinKey();
+    try {
+      if (key) localStorage.setItem(key, JSON.stringify(next));
+    } catch {
+      /* preference only — losing it must not break the tree */
+    }
+    return next;
+  }
+
+  /** Open the branches down to `path` (loading them, folders included); true
+   *  when it is in the tree. */
+  async reveal(path: string, level: SchemaNode[] = this.db.schemaRoot): Promise<boolean> {
+    const id = this.db.selectedConnId;
+    if (!id) return false;
+    if (level.some((n) => n.id === path)) return true;
+    for (const n of level.filter((k) => k.has_children && (path.startsWith(`${k.id}/`) || k.kind === 'folder'))) {
+      if (!this.db.childrenCache.has(n.id)) await this.loadChildren(id, n.id);
+      if (await this.reveal(path, this.db.childrenCache.get(n.id) ?? [])) {
+        this.db.expanded = new Set(this.db.expanded).add(n.id);
+        return true;
+      }
+    }
+    return false;
+  }
+
   objectSearchSeq = 0;
   private objectSearchAbort: AbortController | null = null;
   /** The latest children request per node: an older answer that lands after a
