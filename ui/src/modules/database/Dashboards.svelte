@@ -11,6 +11,7 @@
   import { ws } from '../../lib/stores/workspace.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import type { DbViz, DbWidget } from '../../lib/api/types';
+  import { isDbKind } from '../../lib/stores/database/model';
 
   const canEdit = $derived(ws.myRole !== 'viewer');
   const dashboard = $derived(database.selectedDashboard);
@@ -56,6 +57,7 @@
   let wX = $state('');
   let wY = $state('');
   let saving = $state(false);
+  let wConn = $state(''); // a NEW widget's connection: the focused one, or the user's pick
 
   function openAdd(): void {
     // Seed from the active query tab so "save this result as a widget" is one step.
@@ -65,6 +67,7 @@
     wX = t.result?.columns[0]?.name ?? '';
     wY = t.result?.columns[1]?.name ?? '';
     wViz = 'table';
+    wConn = database.selectedConnId ?? '';
     editing = null;
     adding = true;
   }
@@ -100,9 +103,7 @@
     if (w) return database.dash.widgetColumns[w.id] ?? [];
     return [...new Set((database.tab.result?.columns ?? []).map((c) => c.name))];
   });
-  // The connection a NEW widget binds to — the focused Explorer connection.
-  const addConnName = $derived(database.selectedConn?.name ?? null);
-  const addBlocked = $derived(!editing && !database.selectedConnId);
+  const addBlocked = $derived(!editing && !wConn);
 
   async function saveWidget(): Promise<void> {
     if (!dashboard || addBlocked || !wTitle.trim() || !wStatement.trim()) return;
@@ -137,6 +138,7 @@
         viz: wViz,
         mapping,
         dashboard_id: dashboard.id,
+        connection_id: wConn,
       });
       if (w) adding = false;
     } finally {
@@ -240,12 +242,14 @@
       <p class="conn-note" title={editing.connection_id}>
         Runs on connection <strong>{editingConnName}</strong> (set at creation).
       </p>
-    {:else if addConnName}
-      <p class="conn-note" title={database.selectedConnId ?? ''}>
-        Runs on <strong>{addConnName}</strong> — the connection focused in Database Explorer. It can’t be changed later.
-      </p>
     {:else}
-      <p class="conn-note">No connection selected. Open one in Database Explorer first; the widget runs on it.</p>
+      <div class="field">
+        <label for="w-conn">Connection</label>
+        <select id="w-conn" class="input" bind:value={wConn}>
+          {#if !wConn}<option value="">Choose a connection…</option>{/if}
+          {#each database.connections.filter((c) => isDbKind(c.kind)) as c (c.id)}<option value={c.id}>{c.name}</option>{/each}
+        </select>
+      </div>
     {/if}
     <div class="field">
       <label for="w-stmt">Statement</label>
@@ -295,7 +299,7 @@
       <button
         class="btn primary"
         disabled={saving || addBlocked || !wTitle.trim() || !wStatement.trim()}
-        title={addBlocked ? 'Select a connection in Database Explorer first' : undefined}
+        title={addBlocked ? 'Choose a connection first' : undefined}
         onclick={saveWidget}
       >
         {saving ? 'Saving…' : editing ? 'Save' : 'Add widget'}
