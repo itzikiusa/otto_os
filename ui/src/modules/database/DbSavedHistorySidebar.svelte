@@ -7,6 +7,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import HistoryAll from './HistoryAll.svelte';
   import { stmtPreview } from '../../lib/database/sql-util';
+  import { savedQueryGroups } from '../../lib/stores/database/statement';
   import { database } from '../../lib/stores/database.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
@@ -53,6 +54,11 @@
       lowered(h, h.error ? `${h.statement}\n${h.error}` : h.statement).includes(s),
     );
   });
+
+  // "reports/daily" files a query under a collapsible "reports" group; a filter shows every match.
+  const savedGroups = $derived(savedQueryGroups(filteredSaved));
+  let collapsed = $state<Record<string, boolean>>({});
+  const isOpen = (folder: string): boolean => !folder || !!dbSidebarState.savedSearch.trim() || !collapsed[folder];
 
   function startRename(q: DbSavedQuery): void {
     renamingId = q.id;
@@ -123,8 +129,20 @@
       onaction={() => (dbSidebarState.savedSearch = '')}
     />
   {:else}
-    {#each filteredSaved as q (q.id)}
-      <div class="side-row saved-row" role="presentation" oncontextmenu={(e) => { e.preventDefault(); savedMenu(e, q); }}>
+    {#each savedGroups as g (g.folder)}
+     {#if g.folder}
+      <div class="side-row">
+        <button class="side-row-main saved-folder" data-side-row aria-expanded={isOpen(g.folder)} onclick={() => (collapsed[g.folder] = isOpen(g.folder))}>
+          <Icon name={isOpen(g.folder) ? 'chevronDown' : 'chevronRight'} size={12} />
+          <Icon name="folder" size={14} />
+          <span class="side-row-title ellipsis" dir="auto">{g.folder}</span>
+          <span class="side-row-trailing hist-meta">{g.items.length}</span>
+        </button>
+      </div>
+     {/if}
+     {#if isOpen(g.folder)}
+     {#each g.items as { q, leaf } (q.id)}
+      <div class="side-row saved-row" class:in-folder={!!g.folder} role="presentation" oncontextmenu={(e) => { e.preventDefault(); savedMenu(e, q); }}>
         {#if renamingId === q.id}
           <input
             dir="auto"
@@ -141,7 +159,7 @@
         {:else}
           <button class="side-row-main saved-open" data-side-row onclick={() => database.openSavedQuery(q)} title={stmtPreview(q.statement, 1000)} use:rowMenu>
             <Icon name="file" size={14} />
-            <span class="side-row-title ellipsis" dir="auto">{q.name}</span>
+            <span class="side-row-title ellipsis" dir="auto">{leaf}</span>
           </button>
           <button
             class="icon-btn side-row-more row-del"
@@ -154,6 +172,8 @@
           </button>
         {/if}
       </div>
+     {/each}
+     {/if}
     {/each}
   {/if}
 {:else}
@@ -251,6 +271,9 @@
   .rename-input:focus-visible {
     outline: 2px solid var(--accent-text);
     outline-offset: 1px;
+  }
+  .in-folder {
+    padding-inline-start: 16px;
   }
   .load-more {
     width: 100%;

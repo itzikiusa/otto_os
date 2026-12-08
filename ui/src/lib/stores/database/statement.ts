@@ -154,6 +154,22 @@ export function extractWhereBody(sql: string): string | null {
 }
 
 
+/** Saved queries grouped by the folder part of a "folder/name" name (C-139):
+ *  unfiled names first, then folders A→Z, each keeping the list's order. */
+export function savedQueryGroups<T extends { name: string }>(qs: readonly T[]): { folder: string; items: { q: T; leaf: string }[] }[] {
+  const groups = new Map<string, { q: T; leaf: string }[]>();
+  for (const q of qs) {
+    const i = q.name.lastIndexOf('/');
+    const folder = i > 0 ? q.name.slice(0, i).trim() : '';
+    const leaf = (i > 0 && q.name.slice(i + 1).trim()) || q.name;
+    if (!groups.has(folder)) groups.set(folder, []);
+    groups.get(folder)!.push({ q, leaf });
+  }
+  return [...groups]
+    .sort(([a], [b]) => (a === '' ? -1 : b === '' ? 1 : a.localeCompare(b)))
+    .map(([folder, items]) => ({ folder, items }));
+}
+
 /** A short, human label for a query tab: the user's name, else the table
  *  after FROM/INTO/UPDATE/JOIN (with a non-SELECT verb), else a Mongo
  *  `db.<collection>`, else a leading keyword, else "Query N". */
