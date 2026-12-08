@@ -1068,7 +1068,11 @@ fn ls_date_iso(mon: &str, day: &str, year_or_time: &str, today: (i64, u32, u32))
     if let Some((h, min)) = year_or_time.split_once(':') {
         let (h, min): (u32, u32) = (h.parse().ok()?, min.parse().ok()?);
         let (ty, tm, td) = today;
-        let y = if m * 32 + d > tm * 32 + td + 1 { ty - 1 } else { ty };
+        let y = if m * 32 + d > tm * 32 + td + 1 {
+            ty - 1
+        } else {
+            ty
+        };
         Some(format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}"))
     } else {
         let y: i64 = year_or_time.parse().ok()?;
@@ -1198,17 +1202,33 @@ drwxr-xr-x    3 me   staff    96 Jun 20 12:00 src
         let old = e.iter().find(|x| x.name == "old.txt").unwrap();
         assert_eq!(old.mtime.as_deref(), Some("Jun 20 2025"));
         assert_eq!(old.modified.as_deref(), Some("2025-06-20"));
-        assert!(recent.modified.as_deref().unwrap().ends_with("-06-20T12:00"));
+        assert!(recent
+            .modified
+            .as_deref()
+            .unwrap()
+            .ends_with("-06-20T12:00"));
     }
 
     /// The no-year form is this year unless that would be in the future.
     #[test]
     fn ls_dates_become_sortable_iso() {
         let jan_5 = (2026, 1, 5);
-        assert_eq!(ls_date_iso("Jan", "02", "09:00", jan_5).as_deref(), Some("2026-01-02T09:00"));
-        assert_eq!(ls_date_iso("Dec", "30", "23:15", jan_5).as_deref(), Some("2025-12-30T23:15"));
-        assert_eq!(ls_date_iso("Jan", "6", "08:00", jan_5).as_deref(), Some("2026-01-06T08:00"));
-        assert_eq!(ls_date_iso("Dec", "30", "2025", jan_5).as_deref(), Some("2025-12-30"));
+        assert_eq!(
+            ls_date_iso("Jan", "02", "09:00", jan_5).as_deref(),
+            Some("2026-01-02T09:00")
+        );
+        assert_eq!(
+            ls_date_iso("Dec", "30", "23:15", jan_5).as_deref(),
+            Some("2025-12-30T23:15")
+        );
+        assert_eq!(
+            ls_date_iso("Jan", "6", "08:00", jan_5).as_deref(),
+            Some("2026-01-06T08:00")
+        );
+        assert_eq!(
+            ls_date_iso("Dec", "30", "2025", jan_5).as_deref(),
+            Some("2025-12-30")
+        );
         assert_eq!(ls_date_iso("Juin", "30", "2025", jan_5), None);
         let (y, m, d) = today();
         assert!(y >= 2026 && (1..=12).contains(&m) && (1..=31).contains(&d));
@@ -1509,7 +1529,8 @@ mod file_size_tests {
     /// temporary `.<16 chars>` suffix: the master socket must still bind.
     #[test]
     fn control_socket_path_fits_sun_path_with_a_long_tmpdir() {
-        let tmp = std::path::Path::new("/var/folders/6p/t4qb4qmd2jj3gvd85w0shhmc0000gn/T/xxxxxxxxxxx");
+        let tmp =
+            std::path::Path::new("/var/folders/6p/t4qb4qmd2jj3gvd85w0shhmc0000gn/T/xxxxxxxxxxx");
         assert_eq!(tmp.as_os_str().len(), 60);
         let ctl = ctl_dir_in(tmp).join("ctl.sock");
         assert!(ctl.as_os_str().len() + 17 <= 103, "{}", ctl.display());

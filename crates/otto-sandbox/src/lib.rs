@@ -557,7 +557,8 @@ impl SandboxPolicy {
         // tunnel pool `$TMPDIR/omux-<pid>/<hash>-<n>.s`)
         // too: a mux client rides the master's logged-in connection with no
         // credential of its own. One `remote unix-socket` per filter.
-        let socket_dir = "/(otto-(rth|ptyh)-[0-9a-f]+|oi-[0-9]+-[0-9]+|otto-sftp-[^/]+|omux-[0-9]+)";
+        let socket_dir =
+            "/(otto-(rth|ptyh)-[0-9a-f]+|oi-[0-9]+-[0-9]+|otto-sftp-[^/]+|omux-[0-9]+)";
         let mut sockets = vec![format!(
             r#"(remote unix-socket (path-regex #"{socket_dir}/[^/]+$"))"#
         )];
@@ -1672,8 +1673,9 @@ mod tests {
                 sbpl[sockets..].contains(&format!("(remote unix-socket (subpath \"{data}/{d}\"))"))
             );
         }
-        assert!(sbpl[sockets..]
-            .contains(r#"/(otto-(rth|ptyh)-[0-9a-f]+|oi-[0-9]+-[0-9]+|otto-sftp-[^/]+|omux-[0-9]+)/[^/]+$"#));
+        assert!(sbpl[sockets..].contains(
+            r#"/(otto-(rth|ptyh)-[0-9a-f]+|oi-[0-9]+-[0-9]+|otto-sftp-[^/]+|omux-[0-9]+)/[^/]+$"#
+        ));
     }
 
     /// Design-assist turns edit `<data>/design/<artifact>/work/**` in place:

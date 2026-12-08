@@ -800,7 +800,11 @@ mod tests {
         assert!(args.iter().any(|a| a == "ServerAliveCountMax=2"));
         assert!(args.iter().any(|a| a == "IdentitiesOnly=yes"));
         #[cfg(target_os = "macos")]
-        for opt in ["IgnoreUnknown=UseKeychain", "UseKeychain=yes", "AddKeysToAgent=yes"] {
+        for opt in [
+            "IgnoreUnknown=UseKeychain",
+            "UseKeychain=yes",
+            "AddKeysToAgent=yes",
+        ] {
             assert!(args.iter().any(|a| a == opt), "{opt}");
         }
         assert_no_multiplexing(&args);
@@ -1053,7 +1057,10 @@ mod tests {
     #[test]
     fn sweep_removes_only_dead_daemons_mux_dirs() {
         let base = std::env::temp_dir().join(format!("omux-sweep-test-{}", std::process::id()));
-        let mut live = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let mut live = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
         let dead = base.join("omux-999999");
         let alive = base.join(format!("omux-{}", live.id()));
         let other = base.join("omux-test-1");

@@ -565,7 +565,8 @@ impl ConnectionsService {
             let secret_ref = secret_ref_for(&conn.id);
             // A profile without the password it was created with is worse
             // than none: a retry would leave a password-less twin behind.
-            if let Err(e) = otto_core::secrets::put_async(&self.secrets, &secret_ref, &secret).await {
+            if let Err(e) = otto_core::secrets::put_async(&self.secrets, &secret_ref, &secret).await
+            {
                 if let Err(error) = self.repo.delete(&conn.id).await {
                     tracing::warn!(connection = %conn.id, %error, "failed to roll back a connection whose secret was not stored");
                 }
@@ -1311,10 +1312,8 @@ mod tests {
         assert!(!out.contains("p/w"), "{out}");
         assert_eq!(out, "ERROR mysql://h:3306/db refused");
         assert_eq!(
-            redact_secrets("psql: error: failed
-HINT:  -p  s3cret --password=x"),
-            "psql: error: failed
-HINT:  -p  <redacted> --password=<redacted>"
+            redact_secrets("psql: error: failed\nHINT:  -p  s3cret --password=x"),
+            "psql: error: failed\nHINT:  -p  <redacted> --password=<redacted>"
         );
     }
 

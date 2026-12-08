@@ -151,7 +151,11 @@ pub(crate) fn sweep_dead_mux_dirs(parent: &Path) {
         if alive {
             continue;
         }
-        for sock in std::fs::read_dir(entry.path()).into_iter().flatten().flatten() {
+        for sock in std::fs::read_dir(entry.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
             let _ = std::process::Command::new("ssh")
                 .arg("-o")
                 .arg(format!("ControlPath={}", sock.path().display()))

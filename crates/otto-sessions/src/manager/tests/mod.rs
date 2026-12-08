@@ -4633,7 +4633,12 @@ async fn confined_profiles_cannot_reach_otto_ssh_control_sockets_live() {
         let sftp = tmp.join(format!("otto-sftp-{}", new_id()));
         let other = tmp.join(format!("otto-sockprobe-{}", new_id()));
         let omux = tmp.join(format!("omux-{}{}", std::process::id(), nanos));
-        for (d, s) in [(&oi, "c.s"), (&sftp, "ctl.sock"), (&other, "c.s"), (&omux, "x.s")] {
+        for (d, s) in [
+            (&oi, "c.s"),
+            (&sftp, "ctl.sock"),
+            (&other, "c.s"),
+            (&omux, "x.s"),
+        ] {
             std::fs::create_dir_all(d).unwrap();
             let l = std::os::unix::net::UnixListener::bind(d.join(s)).unwrap();
             std::thread::spawn(move || l.incoming().for_each(drop));
@@ -4732,7 +4737,10 @@ async fn confined_profiles_cannot_reach_otto_ssh_control_sockets_live() {
     }
     let confined = "oi=no sftp=no other=ok omux=no mv=no link=no sym=no";
     let want: Vec<(String, String)> = [
-        ("unconfined", "oi=ok sftp=ok other=ok omux=ok mv=ok link=ok sym=ok"),
+        (
+            "unconfined",
+            "oi=ok sftp=ok other=ok omux=ok mv=ok link=ok sym=ok",
+        ),
         ("read_only=false", confined),
         ("read_only=true", confined),
         ("task", confined),

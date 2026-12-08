@@ -353,7 +353,10 @@ fn build_command_with_ssh_config(
                     cwd: None,
                     env: vec![],
                 };
-                return Ok((maybe_wrap_ssh_tunnel(p, spec, "mongodb", user_ssh_cfg)?, false));
+                return Ok((
+                    maybe_wrap_ssh_tunnel(p, spec, "mongodb", user_ssh_cfg)?,
+                    false,
+                ));
             }
             let warn_argv = template.contains("{secret}") || matches!(inline, Ok(Some(_)));
             let conn_string = if template.contains("{secret}") {
