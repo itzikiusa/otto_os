@@ -1071,6 +1071,34 @@ fn shell_constructors_decode_to_their_bson_types() {
     assert_eq!(f.get("at"), Some(&Bson::DateTime(at)));
 }
 
+/// Completion offers exactly what the native parser runs.
+#[test]
+fn every_completed_method_parses_natively() {
+    for (method, _) in MONGO_METHODS {
+        let args = match *method {
+            "updateOne" | "updateMany" => "{}, {$set: {a: 1}}",
+            "replaceOne" => "{}, {a: 1}",
+            "insertOne" | "createIndex" => "{a: 1}",
+            "insertMany" => "[{a: 1}]",
+            "aggregate" => "[]",
+            "deleteOne" | "deleteMany" => "{a: 1}",
+            "dropIndex" | "distinct" => "'a'",
+            _ => "",
+        };
+        let statement = format!("db.c.{method}({args})");
+        assert!(parse_command(&statement).is_ok(), "{statement}");
+    }
+    for (method, _) in crate::complete::mongo::MONGO_CURSOR_METHODS {
+        let args = match *method {
+            "sort" | "projection" => "{a: 1}",
+            "limit" | "skip" | "maxTimeMS" => "5",
+            _ => "",
+        };
+        let statement = format!("db.c.find({{}}).{method}({args})");
+        assert!(parse_command(&statement).is_ok(), "{statement}");
+    }
+}
+
 #[test]
 fn native_explain_carries_its_verbosity() {
     let parsed = parse_command(r#"db.c.find({}).explain("executionStats")"#).unwrap();

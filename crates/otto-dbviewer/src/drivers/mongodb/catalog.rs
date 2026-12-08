@@ -96,14 +96,28 @@ pub(super) const MONGO_SQL_FUNCTIONS: &[(&str, &str)] = &[
 ];
 
 /// Collection operations supported by the runner's `db.<coll>.<op>(…)` shorthand.
+/// Every method the native parser accepts (`shorthand.rs`); a parity test keeps them in step.
 pub(super) const MONGO_METHODS: &[(&str, &str)] = &[
     ("find", "read documents matching a filter"),
+    ("findOne", "read the first document matching a filter"),
     ("aggregate", "run an aggregation pipeline"),
     ("countDocuments", "count documents matching a filter"),
+    ("count", "count documents (legacy)"),
+    ("estimatedDocumentCount", "count from collection metadata"),
     (
         "distinct",
         "unique field values, optionally matching a filter",
     ),
+    ("updateOne", "update the first matching document"),
+    ("updateMany", "update every matching document"),
+    ("replaceOne", "replace the first matching document"),
+    ("insertOne", "insert one document"),
+    ("insertMany", "insert an array of documents"),
+    ("deleteOne", "delete the first matching document"),
+    ("deleteMany", "delete every matching document"),
+    ("createIndex", "create an index from a key spec"),
+    ("dropIndex", "drop an index by name"),
+    ("getIndexes", "list the collection's indexes"),
 ];
 
 pub(super) const MONGO_OPERATORS: &[(&str, &str)] = &[

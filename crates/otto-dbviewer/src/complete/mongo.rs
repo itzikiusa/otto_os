@@ -26,6 +26,8 @@ pub enum MongoExpect {
     Collection,
     /// `db.coll.<cursor>` — a collection method (find/aggregate/…).
     Method,
+    /// `db.coll.find({}).<cursor>` — a cursor method chained after a call.
+    CursorMethod,
     /// Inside `find({ <cursor> })` / a pipeline stage object at a key position.
     Field { path_prefix: String },
     /// A value position or anything unrecognised — operators + the safe fallback.
@@ -61,8 +63,21 @@ pub fn analyze(prefix: &str) -> MongoCtx {
         };
     }
 
-    // Outside any bracket: collection vs method by the trailing `db.…` shape.
+    // Outside any bracket: a `.` right after a call's `)` chains a cursor method;
+    // otherwise collection vs method by the trailing `db.…` shape.
     if stack.is_empty() {
+        let tail = trailing_path(prefix);
+        if tail.starts_with('.')
+            && !tail[1..].contains('.')
+            && prefix[..prefix.len() - tail.len()]
+                .trim_end()
+                .ends_with(')')
+        {
+            return MongoCtx {
+                expect: MongoExpect::CursorMethod,
+                collection,
+            };
+        }
         if let Some(exp) = trailing_db_shape(prefix) {
             return MongoCtx {
                 collection: collection.clone(),
@@ -198,6 +213,20 @@ fn find_collection(s: &str) -> Option<String> {
 
 // --- assembly ---------------------------------------------------------------
 
+/// Cursor methods the native parser accepts after `find(…)` (`aggregate(…)`
+/// takes explain/toArray/pretty/maxTimeMS) — the chain `shorthand.rs` enforces.
+pub const MONGO_CURSOR_METHODS: &[(&str, &str)] = &[
+    ("sort", "order the results"),
+    ("limit", "cap the result count"),
+    ("skip", "skip N results"),
+    ("projection", "choose the returned fields"),
+    ("count", "count the matching documents"),
+    ("maxTimeMS", "server time budget in ms"),
+    ("explain", "return the query plan"),
+    ("toArray", "return the results as an array"),
+    ("pretty", "format the output"),
+];
+
 /// Build the ranked completion list for a Mongo cursor context. `fields` is the
 /// in-context collection's sampled+indexed field paths (already index-first);
 /// `None` when not in a field position.
@@ -212,6 +241,7 @@ pub fn assemble(
     match &ctx.expect {
         MongoExpect::Collection => push_collections(&mut items, collections),
         MongoExpect::Method => push_methods(&mut items, methods),
+        MongoExpect::CursorMethod => push_methods(&mut items, MONGO_CURSOR_METHODS),
         MongoExpect::Field { .. } => {
             if let Some(fields) = fields {
                 push_fields(&mut items, fields, /* quote_dotted */ true);
@@ -370,6 +400,31 @@ mod tests {
         assert_eq!(c.collection.as_deref(), Some("customers"));
         let c = analyze("db.customers.fin");
         assert_eq!(c.expect, MongoExpect::Method);
+    }
+
+    #[test]
+    fn cursor_method_context_after_a_call() {
+        for prefix in [
+            "db.users.find({}).",
+            "db.users.find({a: 1}).so",
+            "db.u.aggregate([]) .",
+        ] {
+            let c = analyze(prefix);
+            assert_eq!(c.expect, MongoExpect::CursorMethod, "{prefix}");
+            assert_eq!(
+                c.collection.as_deref(),
+                Some(prefix.split('.').nth(1).unwrap())
+            );
+        }
+        let items = assemble(
+            &analyze("db.users.find({})."),
+            &["users".into()],
+            None,
+            &[],
+            &[],
+        );
+        assert!(items.iter().any(|i| i.label == "sort"));
+        assert!(!items.iter().any(|i| i.label == "users"));
     }
 
     #[test]
