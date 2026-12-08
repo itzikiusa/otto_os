@@ -922,6 +922,21 @@ async fn mysql_timeout_covers_lowercase_commands_and_batches() {
             started.elapsed() < std::time::Duration::from_secs(5),
             "{sql}"
         );
+        // The statement must be killed on the server, not only dropped by the
+        // client: a closed session also answers the SELECT 7 below (C-720).
+        let probe = query(
+            "SELECT COUNT(*) FROM information_schema.processlist \
+             WHERE info LIKE '%SLEEP(10)%' AND id <> CONNECTION_ID()",
+        );
+        let mut left = json!(null);
+        for _ in 0..20 {
+            left = driver.run(&cfg(), &probe).await.unwrap().rows[0][0].clone();
+            if left == json!(0) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(left, json!(0), "{sql} still runs on the server");
         assert_eq!(
             driver.run(&cfg(), &query("SELECT 7")).await.unwrap().rows[0][0],
             json!(7)
