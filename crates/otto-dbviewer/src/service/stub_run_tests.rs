@@ -16,6 +16,7 @@ use serde_json::json;
 struct Stub {
     engine: Engine,
     ran: std::sync::Mutex<Vec<String>>,
+    sql_mode: &'static str,
 }
 
 fn rows(data: Vec<Vec<Value>>) -> QueryResult {
@@ -112,6 +113,22 @@ impl Driver for Stub {
                 ..QueryResult::empty()
             });
         }
+        if s.contains("@@SESSION.sql_mode") {
+            return Ok(rows(vec![vec![json!(self.sql_mode)]]));
+        }
+        // Table `g`: `total` is generated, Postgres `id` is GENERATED ALWAYS.
+        if s.contains("to_regclass('\"g\"')") {
+            return Ok(rows(vec![
+                vec![json!("id"), json!(false), json!(true)],
+                vec![json!("total"), json!(true), json!(false)],
+            ]));
+        }
+        if s.contains("table_name = 'g'") {
+            return Ok(rows(vec![
+                vec![json!("id"), json!(0), json!(0)],
+                vec![json!("total"), json!(1), json!(0)],
+            ]));
+        }
         if s.contains("information_schema.columns") {
             return Ok(rows(vec![vec![json!("id")]]));
         }
@@ -155,10 +172,19 @@ fn csv(n: usize, special: Option<(usize, &str)>) -> Vec<u8> {
 }
 
 async fn setup(engine: Engine, kind: ConnectionKind) -> (Fx, Arc<Stub>, Id) {
+    setup_mode(engine, kind, "").await
+}
+
+async fn setup_mode(
+    engine: Engine,
+    kind: ConnectionKind,
+    sql_mode: &'static str,
+) -> (Fx, Arc<Stub>, Id) {
     let mut fx = fixture().await;
     let stub = Arc::new(Stub {
         engine,
         ran: std::sync::Mutex::new(Vec::new()),
+        sql_mode,
     });
     fx.svc.registry.set_for_test(engine, stub.clone());
     let conn = fx.conn("db", kind, Environment::Dev).await;
@@ -182,6 +208,8 @@ async fn failed_batch_names_the_failing_file_row() {
             None,
             500,
             false,
+            &Default::default(),
+            None,
             None,
         )
         .await
@@ -221,6 +249,8 @@ async fn clickhouse_import_counts_rows_without_an_affected_count() {
             None,
             2,
             false,
+            &Default::default(),
+            None,
             None,
         )
         .await
@@ -249,6 +279,8 @@ async fn postgres_import_moves_serial_sequences_past_imported_ids() {
             None,
             500,
             false,
+            &Default::default(),
+            None,
             None,
         )
         .await
@@ -272,6 +304,7 @@ async fn postgres_import_moves_serial_sequences_past_imported_ids() {
 async fn canceled_upload_keeps_its_count_in_history() {
     let (fx, stub, conn) = setup(Engine::Mysql, ConnectionKind::Mysql).await;
     let token = tokio_util::sync::CancellationToken::new();
+    let opts = crate::import::ImportOptions::default();
     let body = futures_util::stream::iter([Ok::<_, std::io::Error>(bytes::Bytes::from(csv(
         1000,
         Some((501, "slow")),
@@ -284,6 +317,8 @@ async fn canceled_upload_keeps_its_count_in_history() {
         None,
         500,
         false,
+        &opts,
+        None,
         body,
         Some(token.clone()),
     );
@@ -307,6 +342,193 @@ async fn canceled_upload_keeps_its_count_in_history() {
         .as_deref()
         .unwrap_or("")
         .contains("canceled"));
+}
+
+/// Import `body` as CSV into `table` with `opts`, reporting progress.
+async fn import_with(
+    fx: &Fx,
+    conn: &Id,
+    engine: Engine,
+    body: &[u8],
+    table: &str,
+    opts: crate::import::ImportOptions,
+) -> (Result<ImportCounts>, Vec<(u64, u64)>) {
+    let seen = std::sync::Mutex::new(Vec::new());
+    let report = |c: &ImportCounts| seen.lock().unwrap().push((c.rows, c.batches));
+    let res = fx
+        .svc
+        .import_bytes(
+            conn,
+            &fx.user,
+            engine,
+            body.to_vec(),
+            ImportFormat::Csv,
+            table,
+            None,
+            2,
+            false,
+            &opts,
+            Some(&report),
+            None,
+        )
+        .await;
+    (res, seen.into_inner().unwrap())
+}
+
+fn inserts(stub: &Stub) -> Vec<String> {
+    stub.ran
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.starts_with("INSERT"))
+        .cloned()
+        .collect()
+}
+
+/// C-404: under NO_BACKSLASH_ESCAPES a backslash is written once.
+#[tokio::test]
+async fn mysql_import_follows_no_backslash_escapes() {
+    for (mode, expect) in [
+        ("STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES", "'a\\b'"),
+        ("STRICT_TRANS_TABLES", "'a\\\\b'"),
+    ] {
+        let (fx, stub, conn) = setup_mode(Engine::Mysql, ConnectionKind::Mysql, mode).await;
+        let (res, _) = import_with(
+            &fx,
+            &conn,
+            Engine::Mysql,
+            b"id,v\n1,a\\b\n",
+            "t",
+            Default::default(),
+        )
+        .await;
+        res.unwrap();
+        let ins = inserts(&stub);
+        assert!(
+            ins[0].ends_with(&format!("VALUES ('1', {expect})")),
+            "{mode}: {ins:?}"
+        );
+    }
+}
+
+/// C-414: progress after each batch, with the running totals.
+#[tokio::test]
+async fn import_reports_progress_per_batch() {
+    let (fx, _stub, conn) = setup(Engine::Mysql, ConnectionKind::Mysql).await;
+    let (res, seen) = import_with(
+        &fx,
+        &conn,
+        Engine::Mysql,
+        &csv(3, None),
+        "t",
+        Default::default(),
+    )
+    .await;
+    assert_eq!(res.unwrap().rows, 3);
+    assert_eq!(seen, vec![(2, 1), (3, 2)]);
+}
+
+/// C-412 + C-416: a mapping renames and skips file columns; Skip writes the
+/// engine's no-op on duplicate keys, and is refused where it cannot apply.
+#[tokio::test]
+async fn import_maps_columns_and_skips_existing_rows() {
+    let (fx, stub, conn) = setup(Engine::Mysql, ConnectionKind::Mysql).await;
+    let opts = crate::import::ImportOptions {
+        columns: Some(vec![Some("id".into()), None, Some("name".into())]),
+        on_conflict: crate::import::OnConflict::Skip,
+    };
+    let (res, _) = import_with(
+        &fx,
+        &conn,
+        Engine::Mysql,
+        b"ID,junk,Full\n1,x,Ada\n",
+        "t",
+        opts,
+    )
+    .await;
+    res.unwrap();
+    assert_eq!(
+        inserts(&stub),
+        vec!["INSERT INTO `t` (`id`, `name`) VALUES ('1', 'Ada') ON DUPLICATE KEY UPDATE `id` = `id`"]
+    );
+    let (fx, _stub, conn) = setup(Engine::Clickhouse, ConnectionKind::Clickhouse).await;
+    let opts = crate::import::ImportOptions {
+        on_conflict: crate::import::OnConflict::Skip,
+        ..Default::default()
+    };
+    let (res, _) = import_with(&fx, &conn, Engine::Clickhouse, &csv(1, None), "t", opts).await;
+    assert!(res
+        .unwrap_err()
+        .to_string()
+        .contains("MySQL and PostgreSQL only"));
+}
+
+/// C-428: generated columns are left out and named; a GENERATED ALWAYS
+/// identity column gets OVERRIDING SYSTEM VALUE on Postgres.
+#[tokio::test]
+async fn import_leaves_out_generated_columns() {
+    let (fx, stub, conn) = setup(Engine::Postgres, ConnectionKind::Postgres).await;
+    let (res, _) = import_with(
+        &fx,
+        &conn,
+        Engine::Postgres,
+        b"id,total,v\n1,9,a\n",
+        "g",
+        Default::default(),
+    )
+    .await;
+    assert_eq!(res.unwrap().skipped_columns, vec!["total"]);
+    assert_eq!(
+        inserts(&stub),
+        vec!["INSERT INTO \"g\" (\"id\", \"v\") OVERRIDING SYSTEM VALUE VALUES ('1', 'a')"]
+    );
+    let history = fx.svc.list_history(&conn, 10).await.unwrap();
+    assert!(
+        history[0]
+            .statement
+            .contains("skipped generated column(s) total"),
+        "{}",
+        history[0].statement
+    );
+    let (fx, stub, conn) = setup(Engine::Mysql, ConnectionKind::Mysql).await;
+    let (res, _) = import_with(
+        &fx,
+        &conn,
+        Engine::Mysql,
+        b"id,total\n1,9\n",
+        "g",
+        Default::default(),
+    )
+    .await;
+    res.unwrap();
+    assert_eq!(inserts(&stub), vec!["INSERT INTO `g` (`id`) VALUES ('1')"]);
+}
+
+/// C-405: the preview parses the file's start and lists the target columns.
+#[tokio::test]
+async fn import_preview_reads_rows_and_target_columns() {
+    let (fx, stub, conn) = setup(Engine::Postgres, ConnectionKind::Postgres).await;
+    let p = fx
+        .svc
+        .import_preview(
+            &conn,
+            &fx.user,
+            ImportFormat::Csv,
+            "g",
+            None,
+            b"id;v\n1;a\n",
+        )
+        .await
+        .unwrap();
+    assert_eq!(p.columns, vec!["id;v"]);
+    assert_eq!(p.rows, vec![vec![json!("1;a")]]);
+    let names: Vec<_> = p
+        .target_columns
+        .iter()
+        .map(|c| (c.name.as_str(), c.generated))
+        .collect();
+    assert_eq!(names, vec![("id", false), ("total", true)]);
+    assert!(inserts(&stub).is_empty(), "a preview writes nothing");
 }
 
 /// C-207: a widget refresh writes no history row.

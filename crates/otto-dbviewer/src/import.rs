@@ -65,6 +65,109 @@ pub struct ParsedTable {
     pub rows: Vec<Vec<Value>>,
 }
 
+impl ParsedTable {
+    /// Keep the columns whose `keep` flag is set, in every row too.
+    fn retain_columns(&mut self, keep: &[bool]) {
+        let mut flags = keep.iter();
+        self.columns.retain(|_| *flags.next().unwrap_or(&true));
+        for row in &mut self.rows {
+            let mut flags = keep.iter();
+            row.retain(|_| *flags.next().unwrap_or(&true));
+        }
+    }
+
+    /// Rename the file's columns to table columns: `targets[i]` is the target
+    /// of file column `i`, `None` leaves that column out of the import.
+    pub fn apply_mapping(&mut self, targets: &[Option<String>]) -> Result<()> {
+        if targets.len() != self.columns.len() {
+            return Err(Error::Invalid(format!(
+                "the column mapping has {} entries but the file has {} column(s)",
+                targets.len(),
+                self.columns.len()
+            )));
+        }
+        let mut seen = HashSet::new();
+        for t in targets.iter().flatten() {
+            if !seen.insert(t.to_lowercase()) {
+                return Err(Error::Invalid(format!(
+                    "two file columns are mapped to the column {t}"
+                )));
+            }
+        }
+        if seen.is_empty() {
+            return Err(Error::Invalid(
+                "the column mapping leaves no column to import".into(),
+            ));
+        }
+        let keep: Vec<bool> = targets.iter().map(Option::is_some).collect();
+        self.retain_columns(&keep);
+        self.columns = targets.iter().flatten().cloned().collect();
+        Ok(())
+    }
+
+    /// Leave out the columns the table computes itself (generated columns);
+    /// answers the names left out.
+    pub fn drop_generated(&mut self, target: &[TargetColumn]) -> Vec<String> {
+        let generated = |c: &String| {
+            target
+                .iter()
+                .any(|t| t.generated && t.name.eq_ignore_ascii_case(c))
+        };
+        let keep: Vec<bool> = self.columns.iter().map(|c| !generated(c)).collect();
+        let dropped = self
+            .columns
+            .iter()
+            .filter(|c| generated(c))
+            .cloned()
+            .collect();
+        self.retain_columns(&keep);
+        dropped
+    }
+}
+
+/// One column of the import's target table, as far as the import cares.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct TargetColumn {
+    pub name: String,
+    /// Computed by the table (generated / MATERIALIZED / ALIAS): never inserted.
+    pub generated: bool,
+    /// Postgres `GENERATED ALWAYS AS IDENTITY`: inserting it needs
+    /// `OVERRIDING SYSTEM VALUE`.
+    #[serde(skip)]
+    pub identity_always: bool,
+}
+
+/// What an import does with a row whose key already exists.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnConflict {
+    /// The batch fails (the engine's duplicate-key error).
+    #[default]
+    Fail,
+    /// The row is left as it is: `ON CONFLICT DO NOTHING` (PostgreSQL),
+    /// `ON DUPLICATE KEY UPDATE c = c` (MySQL).
+    Skip,
+}
+
+/// The import's choices beyond the file itself (all optional on the wire).
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct ImportOptions {
+    /// Target column per file column, in file order; `null` skips it. Absent:
+    /// the header names the columns.
+    #[serde(default)]
+    pub columns: Option<Vec<Option<String>>>,
+    #[serde(default)]
+    pub on_conflict: OnConflict,
+}
+
+/// How each `INSERT` batch is written beyond its rows.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InsertMode {
+    pub on_conflict: OnConflict,
+    /// Postgres: a GENERATED ALWAYS identity column is in the column list.
+    pub overriding_system_value: bool,
+}
+
 /// Parse `bytes` in `format` into a [`ParsedTable`].
 ///
 /// - CSV/TSV: first line = header; remaining lines = rows of **string** cells
@@ -154,7 +257,14 @@ impl<'de> serde::Deserialize<'de> for ExactRecord {
                     let v: Value = serde_json::from_str(text).map_err(serde::de::Error::custom)?;
                     let rounded = matches!(&v, Value::Number(n) if n.is_f64())
                         && significant_digits(text) > 15;
-                    out.insert(k, if rounded { Value::String(text.to_string()) } else { v });
+                    out.insert(
+                        k,
+                        if rounded {
+                            Value::String(text.to_string())
+                        } else {
+                            v
+                        },
+                    );
                 }
                 Ok(ExactRecord(out))
             }
@@ -169,6 +279,26 @@ fn significant_digits(number: &str) -> usize {
     let mantissa = number.split(['e', 'E']).next().unwrap_or("");
     let digits = mantissa.bytes().filter(u8::is_ascii_digit);
     digits.skip_while(|&b| b == b'0').count()
+}
+
+/// Bytes of a file's start the import preview reads.
+pub const PREVIEW_MAX_BYTES: usize = 64 * 1024;
+
+/// The first `limit` rows of a file's leading bytes, for the import dialog's
+/// preview. A slice of exactly [`PREVIEW_MAX_BYTES`] was cut from a longer
+/// file, so a line-based format drops its last, partial line.
+pub fn preview_rows(format: ImportFormat, bytes: &[u8], limit: usize) -> Result<ParsedTable> {
+    let line_based = matches!(
+        format,
+        ImportFormat::Csv | ImportFormat::Tsv | ImportFormat::Ndjson
+    );
+    let bytes = match bytes.iter().rposition(|&b| b == b'\n') {
+        Some(nl) if line_based && bytes.len() >= PREVIEW_MAX_BYTES => &bytes[..nl],
+        _ => bytes,
+    };
+    let mut table = parse_rows(format, bytes)?;
+    table.rows.truncate(limit);
+    Ok(table)
 }
 
 /// Build a `ParsedTable` from a list of JSON objects, unioning keys in first-seen
@@ -493,6 +623,9 @@ pub enum SqlFlavor {
     /// `"name"` idents (standard doubling); `\` is literal everywhere
     /// (standard-conforming strings).
     Postgres,
+    /// MySQL whose sql_mode holds `NO_BACKSLASH_ESCAPES`: `\` is literal in
+    /// string literals, so it is not doubled (doubling would store it twice).
+    MysqlNoBackslashEscapes,
 }
 
 impl SqlFlavor {
@@ -501,7 +634,9 @@ impl SqlFlavor {
     /// so an unescaped trailing `\` would swallow the closing backtick).
     pub(crate) fn ident(self, name: &str) -> String {
         match self {
-            SqlFlavor::Mysql => format!("`{}`", name.replace('`', "``")),
+            SqlFlavor::Mysql | SqlFlavor::MysqlNoBackslashEscapes => {
+                format!("`{}`", name.replace('`', "``"))
+            }
             SqlFlavor::Clickhouse => {
                 format!("`{}`", name.replace('\\', "\\\\").replace('`', "``"))
             }
@@ -533,7 +668,7 @@ pub fn build_insert_statements(
         return Vec::new();
     }
     rows.chunks(batch_size.max(1))
-        .map(|chunk| build_insert_batch(table, columns, chunk, flavor))
+        .map(|chunk| build_insert_batch(table, columns, chunk, flavor, InsertMode::default()))
         .collect()
 }
 
@@ -545,6 +680,7 @@ pub fn build_insert_batch(
     columns: &[String],
     chunk: &[Vec<Value>],
     flavor: SqlFlavor,
+    mode: InsertMode,
 ) -> String {
     let est = 64 + columns.len() * 16 + chunk.len() * columns.len() * 16;
     let mut sql = String::with_capacity(est);
@@ -557,7 +693,11 @@ pub fn build_insert_batch(
         }
         sql.push_str(&flavor.ident(c));
     }
-    sql.push_str(") VALUES ");
+    sql.push(')');
+    if mode.overriding_system_value && flavor == SqlFlavor::Postgres {
+        sql.push_str(" OVERRIDING SYSTEM VALUE");
+    }
+    sql.push_str(" VALUES ");
     for (r_idx, row) in chunk.iter().enumerate() {
         if r_idx > 0 {
             sql.push_str(", ");
@@ -570,6 +710,18 @@ pub fn build_insert_batch(
             append_sql_literal(&mut sql, row.get(i).unwrap_or(&Value::Null), flavor);
         }
         sql.push(')');
+    }
+    if mode.on_conflict == OnConflict::Skip {
+        match flavor {
+            SqlFlavor::Postgres => sql.push_str(" ON CONFLICT DO NOTHING"),
+            SqlFlavor::Mysql | SqlFlavor::MysqlNoBackslashEscapes => {
+                // A no-op update skips only duplicate keys; INSERT IGNORE would
+                // also turn bad values into warnings.
+                let first = flavor.ident(&columns[0]);
+                sql.push_str(&format!(" ON DUPLICATE KEY UPDATE {first} = {first}"));
+            }
+            SqlFlavor::Clickhouse => {}
+        }
     }
     sql
 }
@@ -767,7 +919,10 @@ mod tests {
         // Digit strings a number would change stay text (C-399).
         assert_eq!(coerce_scalar(&json!("007")), json!("007"));
         assert_eq!(coerce_scalar(&json!("-007")), json!("-007"));
-        assert_eq!(coerce_scalar(&json!("+972501234567")), json!("+972501234567"));
+        assert_eq!(
+            coerce_scalar(&json!("+972501234567")),
+            json!("+972501234567")
+        );
         assert_eq!(
             coerce_scalar(&json!("12345678901234567890")),
             json!("12345678901234567890")
@@ -785,7 +940,10 @@ mod tests {
     #[test]
     fn csv_unquoted_empty_is_null_and_quoted_empty_is_text() {
         let p = parse_rows(ImportFormat::Csv, b"a,b\n1,\n2,\"\"\n").unwrap();
-        assert_eq!(p.rows, vec![vec![json!("1"), json!(null)], vec![json!("2"), json!("")]]);
+        assert_eq!(
+            p.rows,
+            vec![vec![json!("1"), json!(null)], vec![json!("2"), json!("")]]
+        );
         let p = parse_rows(ImportFormat::Csv, b"a,b\n,x").unwrap();
         assert_eq!(p.rows, vec![vec![json!(null), json!("x")]]);
     }
@@ -793,7 +951,10 @@ mod tests {
     #[test]
     fn one_column_file_keeps_blank_values_as_null() {
         let p = parse_rows(ImportFormat::Csv, b"v\n1\n\n3").unwrap();
-        assert_eq!(p.rows, vec![vec![json!("1")], vec![json!(null)], vec![json!("3")]]);
+        assert_eq!(
+            p.rows,
+            vec![vec![json!("1")], vec![json!(null)], vec![json!("3")]]
+        );
         // A wider file still skips a blank line, and "" is a value.
         let p = parse_rows(ImportFormat::Csv, b"a,b\n1,2\n\n3,4\n").unwrap();
         assert_eq!(p.rows.len(), 2);
@@ -806,7 +967,10 @@ mod tests {
         let p = parse_rows(ImportFormat::Csv, b"id,name\n1,12\" monitor\n2,ok").unwrap();
         assert_eq!(
             p.rows,
-            vec![vec![json!("1"), json!("12\" monitor")], vec![json!("2"), json!("ok")]]
+            vec![
+                vec![json!("1"), json!("12\" monitor")],
+                vec![json!("2"), json!("ok")]
+            ]
         );
     }
 
@@ -828,16 +992,132 @@ mod tests {
     fn json_numbers_keep_their_digits() {
         let body = br#"[{"n":123456789012345678901234567890.123456789,"i":12345678901234567890123,"f":2.5,"k":7}]"#;
         let p = parse_rows(ImportFormat::Json, body).unwrap();
-        let stmt = build_insert_batch("t", &p.columns, &p.rows, SqlFlavor::Postgres);
-        assert!(stmt.contains("123456789012345678901234567890.123456789"), "{stmt}");
+        let stmt = build_insert_batch(
+            "t",
+            &p.columns,
+            &p.rows,
+            SqlFlavor::Postgres,
+            InsertMode::default(),
+        );
+        assert!(
+            stmt.contains("123456789012345678901234567890.123456789"),
+            "{stmt}"
+        );
         assert!(stmt.contains("12345678901234567890123"), "{stmt}");
         assert_eq!(p.rows[0][2], json!(2.5));
         assert_eq!(p.rows[0][3], json!(7));
         let p = parse_rows(ImportFormat::Ndjson, b"{\"n\":0.12345678901234567890}\n").unwrap();
         assert_eq!(p.rows[0][0], json!("0.12345678901234567890"));
         // Not objects: still refused with the same message.
-        assert!(parse_rows(ImportFormat::Json, b"[1]").unwrap_err().to_string().contains("JSON object"));
-        assert!(parse_rows(ImportFormat::Json, b"{}").unwrap_err().to_string().contains("array of objects"));
+        assert!(parse_rows(ImportFormat::Json, b"[1]")
+            .unwrap_err()
+            .to_string()
+            .contains("JSON object"));
+        assert!(parse_rows(ImportFormat::Json, b"{}")
+            .unwrap_err()
+            .to_string()
+            .contains("array of objects"));
+    }
+
+    #[test]
+    fn mysql_without_backslash_escapes_keeps_backslashes_single() {
+        let v = json!("C:\\dir\\");
+        assert_eq!(
+            sql_string_literal(&v, SqlFlavor::MysqlNoBackslashEscapes),
+            "'C:\\dir\\'"
+        );
+        assert_eq!(
+            sql_string_literal(&json!("O'B"), SqlFlavor::MysqlNoBackslashEscapes),
+            "'O''B'"
+        );
+        assert_eq!(SqlFlavor::MysqlNoBackslashEscapes.ident("a`b"), "`a``b`");
+    }
+
+    #[test]
+    fn insert_mode_skips_existing_rows_and_overrides_identity() {
+        let cols = vec!["id".to_string(), "v".to_string()];
+        let rows = vec![vec![json!(1), json!("a")]];
+        let skip = InsertMode {
+            on_conflict: OnConflict::Skip,
+            overriding_system_value: false,
+        };
+        assert_eq!(
+            build_insert_batch("t", &cols, &rows, SqlFlavor::Postgres, skip),
+            "INSERT INTO \"t\" (\"id\", \"v\") VALUES (1, 'a') ON CONFLICT DO NOTHING"
+        );
+        assert_eq!(
+            build_insert_batch("t", &cols, &rows, SqlFlavor::Mysql, skip),
+            "INSERT INTO `t` (`id`, `v`) VALUES (1, 'a') ON DUPLICATE KEY UPDATE `id` = `id`"
+        );
+        let ovr = InsertMode {
+            on_conflict: OnConflict::Fail,
+            overriding_system_value: true,
+        };
+        assert_eq!(
+            build_insert_batch("t", &cols, &rows, SqlFlavor::Postgres, ovr),
+            "INSERT INTO \"t\" (\"id\", \"v\") OVERRIDING SYSTEM VALUE VALUES (1, 'a')"
+        );
+        // MySQL has no such clause; the default stays a plain INSERT.
+        assert!(
+            !build_insert_batch("t", &cols, &rows, SqlFlavor::Mysql, ovr).contains("OVERRIDING")
+        );
+    }
+
+    #[test]
+    fn mapping_renames_and_skips_file_columns() {
+        let mut p = parse_rows(ImportFormat::Csv, b"ID,Full Name,junk\n1,Ada,x\n").unwrap();
+        p.apply_mapping(&[Some("id".into()), Some("name".into()), None])
+            .unwrap();
+        assert_eq!(p.columns, vec!["id", "name"]);
+        assert_eq!(p.rows, vec![vec![json!("1"), json!("Ada")]]);
+        let stmt = build_insert_batch(
+            "t",
+            &p.columns,
+            &p.rows,
+            SqlFlavor::Mysql,
+            InsertMode::default(),
+        );
+        assert_eq!(stmt, "INSERT INTO `t` (`id`, `name`) VALUES ('1', 'Ada')");
+        let mut p = parse_rows(ImportFormat::Csv, b"a,b\n1,2\n").unwrap();
+        assert!(p.clone().apply_mapping(&[Some("x".into())]).is_err());
+        assert!(p
+            .clone()
+            .apply_mapping(&[Some("x".into()), Some("X".into())])
+            .is_err());
+        assert!(p.apply_mapping(&[None, None]).is_err());
+    }
+
+    #[test]
+    fn generated_target_columns_are_left_out() {
+        let mut p = parse_rows(ImportFormat::Csv, b"id,total,v\n1,9,a\n").unwrap();
+        let target = |name: &str, generated| TargetColumn {
+            name: name.into(),
+            generated,
+            identity_always: false,
+        };
+        let dropped = p.drop_generated(&[
+            target("id", false),
+            target("TOTAL", true),
+            target("v", false),
+        ]);
+        assert_eq!(dropped, vec!["total"]);
+        assert_eq!(p.columns, vec!["id", "v"]);
+        assert_eq!(p.rows, vec![vec![json!("1"), json!("a")]]);
+    }
+
+    #[test]
+    fn preview_reads_the_first_rows_and_drops_a_cut_line() {
+        let p = preview_rows(ImportFormat::Csv, b"a;b\n1;2\n3;4\n", 1).unwrap();
+        assert_eq!(p.columns, vec!["a;b"]);
+        assert_eq!(p.rows, vec![vec![json!("1;2")]]);
+        let mut cut = b"id,v\n".to_vec();
+        while cut.len() < PREVIEW_MAX_BYTES {
+            cut.extend_from_slice(b"1,abc\n");
+        }
+        cut.truncate(PREVIEW_MAX_BYTES - 2);
+        cut.extend_from_slice(b"7,");
+        let p = preview_rows(ImportFormat::Csv, &cut, 100_000).unwrap();
+        assert!(p.rows.iter().all(|r| r == &vec![json!("1"), json!("abc")]));
     }
 
     #[test]
