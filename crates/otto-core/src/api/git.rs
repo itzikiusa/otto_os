@@ -117,7 +117,7 @@ pub struct FileChange {
     pub unstaged: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RepoStatusResp {
     pub branch: String,
     pub upstream: Option<String>,
@@ -140,6 +140,11 @@ pub struct RepoStatusResp {
     /// rows (tracked/staged/conflicted rows are never capped).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub untracked_truncated: bool,
+    /// Set on a WRITE's answer when the write succeeded but the status read
+    /// after it failed: the other fields are empty, not the repo's state —
+    /// keep the last status and re-read it. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -428,6 +428,7 @@ class GitStore {
 
   /** Write a repo's status only when it changed; returns whether it changed. */
   setStatus(repoId: string, s: RepoStatusResp): boolean {
+    if (s.status_error) return void this.refreshStatus(repoId, { force: true }), false; // G-035: the write landed; keep what is shown, re-read
     const prev = this.statusById[repoId];
     if (prev && statusEq(prev, s)) return false;
     if (!s.changes.some((c) => c.staged || c.kind !== 'untracked')) wipEnded(repoId);
@@ -738,9 +739,8 @@ class GitStore {
     if (opts.sign !== undefined) body.sign = opts.sign;
     const r = await api.post<{ sha: string }>(`/repos/${repoId}/commit`, body);
     wipEnded(repoId);
-    const status = await gitApi.status(repoId);
-    this.setStatus(repoId, status);
-    this.bumpRefs(repoId);
+    const status = await gitApi.status(repoId).catch((e: unknown) => ({ ...this.statusById[repoId], status_error: String(e) }) as RepoStatusResp); // G-035: it landed
+    this.setStatus(repoId, status); this.bumpRefs(repoId);
     return { sha: r.sha, status };
   }
 

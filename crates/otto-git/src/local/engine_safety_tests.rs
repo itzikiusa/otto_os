@@ -196,3 +196,22 @@ async fn status_after_a_write_never_joins_an_older_walk() {
     assert!(row.staged, "{row:?}");
     early.await.unwrap().unwrap();
 }
+
+/// G-035: a write whose trailing status read fails answers with
+/// `status_error` instead of an error (the write already happened).
+#[tokio::test]
+async fn a_failed_status_after_a_write_is_not_an_error() {
+    let (tmp, dir) = repo();
+    let shim = tmp.path().join("status-fails");
+    std::fs::write(
+        &shim,
+        "#!/bin/sh\nif [ \"$1\" = status ]; then echo 'fatal: status timed out' >&2; exit 128; fi\nexec git \"$@\"\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let st = crate::http::status_after_write(&LocalGit::new(&dir).with_git_bin(&shim)).await;
+    assert!(st.status_error.as_deref().is_some_and(|e| e.contains("timed out")), "{st:?}");
+    let ok = crate::http::status_after_write(&LocalGit::new(&dir)).await;
+    assert_eq!((ok.status_error, ok.branch.as_str()), (None, "main"));
+}

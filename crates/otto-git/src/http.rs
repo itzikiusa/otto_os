@@ -715,7 +715,17 @@ pub(crate) async fn status_after_release(
     guard: tokio::sync::MutexGuard<'_, ()>,
 ) -> ApiResult<Json<RepoStatusResp>> {
     drop(guard);
-    Ok(Json(git.status().await?))
+    Ok(Json(status_after_write(git).await))
+}
+
+/// The status a write that SUCCEEDED answers with. A failed read (a cold
+/// walk past its budget right after a checkout) must not turn the write into
+/// "Couldn't …" — the retry would then fail for another reason (G-035).
+pub(crate) async fn status_after_write(git: &LocalGit) -> RepoStatusResp {
+    git.status().await.unwrap_or_else(|e| RepoStatusResp {
+        status_error: Some(e.to_string()),
+        ..RepoStatusResp::default()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2708,7 +2718,7 @@ async fn repo_pull(
         bg_s.worktree_files_changed(changed);
     });
     Ok(Json(serde_json::json!({
-        "status": git.status().await?,
+        "status": status_after_write(&git).await,
         "note": note,
     })))
 }
@@ -2845,7 +2855,7 @@ async fn repo_checkout(
         let changed = crate::worktree_changes::changed_since(&bg_git, before).await;
         bg_s.worktree_files_changed(changed);
     });
-    Ok(Json(git.status().await?))
+    Ok(Json(status_after_write(&git).await))
 }
 
 // ---------------------------------------------------------------------------
@@ -3356,7 +3366,7 @@ async fn repo_stash(
         let changed = crate::worktree_changes::changed_since(&bg_git, before).await;
         bg_s.worktree_files_changed(changed);
     });
-    Ok(Json(git.status().await?))
+    Ok(Json(status_after_write(&git).await))
 }
 
 // ---------------------------------------------------------------------------

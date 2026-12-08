@@ -373,6 +373,9 @@ export interface RepoStatusResp {
   /** True when `changes` carries only the first 5,000 untracked rows (tracked,
    *  staged and conflicted rows are never capped). Absent/false otherwise. */
   untracked_truncated?: boolean;
+  /** On a write's answer only: the write succeeded but the status read after
+   *  it failed — the other fields are empty, keep the last status and re-read. */
+  status_error?: string;
 }
 
 /** `POST /repos/{id}/pull` response: the fresh status plus an optional human
