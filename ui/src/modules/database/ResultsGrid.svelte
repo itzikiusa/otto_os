@@ -65,6 +65,7 @@
   import { serverSortSql } from './server-sort';
   import { carryOrDrop, carryScope, parkOpenEditors, restorePending } from './pending-carry';
   import { hiddenCols } from './hidden-cols.svelte';
+  import { tableLayoutKey } from './grid-layout';
   import { binaryFilterOff } from '../../lib/database/binary-cells';
   import {
     colCellAt,
@@ -395,6 +396,11 @@
 
   // Engine behind this result (drives dialect for inline edits).
   const engine = $derived(hosted ? (database.capabilities?.engine ?? null) : null);
+  // A plain table view keeps its column layout per table (grid-layout.ts);
+  // anything else per tab. `hiddenNow` names only columns this result has.
+  const layoutKey = $derived(hosted ? tableLayoutKey(connectionId, statement, engine, ranNode) : null);
+  const hideScope = $derived(layoutKey ?? tabKey);
+  const hiddenNow = $derived(hosted ? hiddenCols.of(hideScope, colKey).filter((n) => colKey.split('\u0001').includes(n)) : []);
 
   // "Expand JSON" mode pretty-prints complex grid cells inline (GridView grows
   // its rows to a fixed taller height so the virtualization math stays exact).
@@ -1118,8 +1124,8 @@
             { label: 'Reset column layout', icon: 'undo' as const, disabled: !layout.hasCustomLayout, action: layout.resetLayout },
           ]
         : []),
-      ...(hosted && tabKey ? [{ separator: true as const }, { label: 'Hide column', icon: 'eyeOff' as const, disabled: hiddenCols.of(tabKey, colKey).length >= (result?.columns.length ?? 0) - 1, action: () => hiddenCols.hide(tabKey, colKey, col, (result?.columns ?? []).map((c) => c.name)) }] : []),
-      ...(hosted && hiddenCols.of(tabKey, colKey).length ? [{ label: `Show all columns (${hiddenCols.of(tabKey, colKey).length} hidden)`, icon: 'eye' as const, action: () => hiddenCols.showAll(tabKey, colKey) }] : []),
+      ...(hosted && tabKey ? [{ separator: true as const }, { label: 'Hide column', icon: 'eyeOff' as const, disabled: hiddenNow.length >= (result?.columns.length ?? 0) - 1, action: () => hiddenCols.hide(hideScope, colKey, col, (result?.columns ?? []).map((c) => c.name)) }] : []),
+      ...(hiddenNow.length ? [{ label: `Show all columns (${hiddenNow.length} hidden)`, icon: 'eye' as const, action: () => hiddenCols.showAll(hideScope, colKey) }] : []),
     ]);
   }
 
@@ -1864,7 +1870,7 @@
           {searchLc}
           {sortCol}
           {sortDir}
-          resetToken={colKey} hidden={hosted ? hiddenCols.of(tabKey, colKey) : []}
+          resetToken={colKey} hidden={hiddenNow} {layoutKey}
           filterRow={filterRow && !mini}
           colFilters={colFiltersInput}
           oncolfilter={setColFilter}

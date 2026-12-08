@@ -17,13 +17,14 @@
   import { onDestroy, tick, untrack } from 'svelte';
   import type { Attachment } from 'svelte/attachments';
   import Icon from '../../lib/components/Icon.svelte';
-  import { bsonScalar } from '../../lib/jsonTree/bson';
   import type { QueryResult } from '../../lib/api/types';
   import type { EditFlow } from './EditFlow.svelte';
   import { CELL_MAX, cellDisplay, cellStr, clip, copyWithToast, isComplex, previewJson } from './results-format';
   import { registerFindProvider } from '../../lib/findProviders';
-  import { columnKind, columnZone, moveColumn, rowNumberWidthCh, visibleOrder, withHidden, type ColumnKind } from './grid-format';
-  import { buildCell, widthStyle } from './grid-cells';
+  import { autoWidthCh, columnKind, columnZone, edgeAt, MIN_CH, moveColumn, rowNumberWidthCh, visibleOrder, withHidden, type ColumnKind } from './grid-format';
+  import { buildCell, hpadCell, sameSig, widthStyle } from './grid-cells';
+  import { cellRange, nextCell, paintFocus, paintRange, rangeTsv, type GridPos } from './grid-range';
+  import { layoutOf, layoutState, readLayout, writeLayout } from './grid-layout';
 
   interface Props {
     result: QueryResult;
@@ -64,6 +65,7 @@
     ) => void;
     oncyclesort: (ci: number) => void;
     hidden?: string[]; // column names hidden in this tab (header menu → Hide column; hidden-cols.svelte.ts)
+    layoutKey?: string | null; // a table view's key: order / pins / widths persist per table (grid-layout.ts)
   }
   let {
     result,
@@ -87,6 +89,7 @@
     onheadermenu,
     oncyclesort,
     hidden = [],
+    layoutKey = null,
   }: Props = $props();
 
   // ── Windowed virtualization (main grid only) ─────────────────────────────────
@@ -157,14 +160,25 @@
   // Preserve column widths / order / scroll when the new result has the SAME
   // columns (a re-run of the same query), so the grid doesn't jump; reset them
   // only when the shape actually changes — `resetToken` is that signature.
+  // A table view restores the layout saved for its table.
   $effect(() => {
     void resetToken;
+    const saved = layoutKey ? readLayout(layoutKey) : null;
     scrollTop = 0;
     if (scrollEl) scrollEl.scrollTop = 0;
-    colWidths = {};
-    pinnedCols = [];
     dragCol = null;
-    order = untrack(() => result.columns.map((_c, i) => i));
+    ({ order, pinned: pinnedCols, widths: colWidths } = layoutState(saved, untrack(() => result.columns.map((c) => c.name))));
+  });
+  // …and saves it after a change (debounced: a drag-resize changes it per move).
+  $effect(() => {
+    const k = layoutKey;
+    const names = result.columns.map((c) => c.name);
+    const layout = layoutOf(names, order, pinnedCols, colWidths);
+    if (!k || order.length !== names.length) return;
+    const t = setTimeout(() => {
+      if (untrack(hasCustomLayout) || readLayout(k)) writeLayout(k, layout);
+    }, 300);
+    return () => clearTimeout(t);
   });
 
   // ── Column order + pinned columns ──────────────────────────────────────────
@@ -337,17 +351,6 @@
       live = false;
     };
   });
-  /** First display position whose right edge is past `x` (binary search). */
-  function colAt(x: number): number {
-    let lo = 0;
-    let hi = colEdges.length - 1;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      if (colEdges[mid] < x) lo = mid + 1;
-      else hi = mid;
-    }
-    return lo;
-  }
   /** [colStart, colEnd) — the UNPINNED display positions the body renders
    *  (positions `0 .. pinCount - 1` are pinned and always mounted). */
   const colWindow = $derived.by<[number, number]>(() => {
@@ -356,8 +359,8 @@
     if (!hvirt || colEdges.length !== n || n === 0) return [pc, n];
     const pinEdge = pc > 0 ? (colEdges[pc - 1] ?? rnPx) : rnPx;
     const visStart = Math.max(pinEdge, inlineScroll + (pinEdge - rnPx));
-    const first = colAt(visStart);
-    const last = colAt(inlineScroll + Math.max(viewportW, 1));
+    const first = edgeAt(colEdges, visStart);
+    const last = edgeAt(colEdges, inlineScroll + Math.max(viewportW, 1));
     const start = Math.max(pc, Math.floor((first - COL_OVERSCAN) / COL_CHUNK) * COL_CHUNK);
     const end = Math.min(n, Math.max(start, Math.ceil((last + 1 + COL_OVERSCAN) / COL_CHUNK) * COL_CHUNK));
     return [start, end];
@@ -410,45 +413,12 @@
     }),
   );
 
-  // ── Column widths ────────────────────────────────────────────────────────────
-  // Auto-size each column from header (name OR type — they sit on two lines) +
-  // cell content (sampling up to 200 rows), clamped to [MIN, MAX]. NULLs
-  // contribute their 4-char label at most so they never widen a column.
-  const MIN_CH = 6;
-  const MAX_CH = 48;
-  const WIDTH_SAMPLE = 200;
-
+  // ── Column widths (auto widths: grid-format.ts `autoWidthCh`) ─────────────────
   /** Drag-overridden widths, keyed by column index (handles duplicate names cleanly). */
   let colWidths = $state<Record<number, number>>({});
 
-  function autoWidthCh(colIndex: number): number {
-    if (!result) return MIN_CH;
-    const col = result.columns[colIndex];
-    // Name + sort indicator on line one; the type hint on line two (mini grids
-    // show both on one line). PK badge room is reserved for EVERY column so the
-    // badge landing after the editability probe can't reflow the header.
-    let max = mini
-      ? col.name.length + (col.type_hint ? col.type_hint.length + 2 : 0)
-      : Math.max(col.name.length + 5, (col.type_hint ?? '').length + 1);
-    const n = Math.min(liveRows.length, WIDTH_SAMPLE);
-    for (let r = 0; r < n; r++) {
-      const v = liveRows[r][colIndex];
-      if (v === null || v === undefined) continue; // NULL must not widen
-      // Never serialize a complex value just to MEASURE it — a Mongo document can
-      // be ~90KB and the result is clamped to MAX_CH regardless. Sentinels measure
-      // by their rendered form; scalars measure exactly.
-      const b = bsonScalar(v);
-      const len = b !== null ? b.length : isComplex(v) ? MAX_CH : String(v).length;
-      if (len > max) max = len;
-      if (max >= MAX_CH) break; // already clamped — nothing longer can change it
-    }
-    // +4 ch: the cell's 20px of horizontal padding (~3ch at 12px mono) plus a
-    // little air, so a value that fits isn't ellipsized by its own padding.
-    return Math.max(MIN_CH, Math.min(MAX_CH, max + 4));
-  }
-
   const autoWidths = $derived.by<number[]>(() =>
-    result ? result.columns.map((_c, i) => autoWidthCh(i)) : [],
+    result ? result.columns.map((c, i) => autoWidthCh(c, liveRows, i, mini)) : [],
   );
 
   function widthFor(colIndex: number): number {
@@ -503,11 +473,27 @@
 
   // Autofocus + select the inline editor input on open. Svelte actions can't be
   // async, so defer the focus/select to a microtask after mount.
+  /** Type-to-edit seeds the editor with the key: keep the caret after it. */
+  let caretAtEnd = false;
   function focusEditor(node: HTMLInputElement): void {
+    const end = caretAtEnd;
+    caretAtEnd = false;
     void tick().then(() => {
       node.focus();
-      node.select();
+      if (end) node.setSelectionRange(node.value.length, node.value.length);
+      else node.select();
     });
+  }
+  /** Tab / Shift+Tab from an open editor: edit the next / previous editable
+   *  cell in display order, wrapping to the next / previous row. */
+  function editNextCell(rowIdx: number, ci: number, step: 1 | -1): void {
+    const ok = (p: GridPos) => flow.isEditableCell(cols[p.c]) && !isComplex(viewRows[p.r].row[cols[p.c]]);
+    const next = nextCell({ r: rowPos(rowIdx), c: cols.indexOf(ci) }, step, viewRows.length, cols.length, ok);
+    if (!next) return;
+    [anchor, focusCell] = [null, next];
+    ensureRowVisible(next.r);
+    ensureColVisible(next.c);
+    flow.beginEdit(viewRows[next.r].idx, cols[next.c]);
   }
 
   // ── Keyboard grid navigation ─────────────────────────────────────────────────
@@ -517,6 +503,10 @@
   // a complex / read-only cell), ⌘/Ctrl+C copies the cell, and ContextMenu /
   // Shift+F10 opens the row menu anchored to the cell.
   let focusCell = $state<{ r: number; c: number } | null>(null);
+  // Range selection: the far corner from the cursor (Shift+arrows / Shift+click / drag).
+  let anchor = $state<GridPos | null>(null);
+  const range = $derived(cellRange(anchor, focusCell));
+  let rangeFrom: GridPos | null = null;
 
   // ── Delegated cell events ───────────────────────────────────────────────
   // One click / dblclick / contextmenu listener on <tbody> instead of three
@@ -556,8 +546,22 @@
       flow.openCell(cellValue(h), h.idx, h.ci);
       return;
     }
+    anchor = e.shiftKey ? (anchor ?? focusCell) : null;
     focusCell = { r: h.vpos, c: h.pos };
-    if (h.kind === 'j') flow.openCell(cellValue(h), h.idx, h.ci);
+    if (h.kind === 'j' && !anchor) flow.openCell(cellValue(h), h.idx, h.ci);
+  }
+  function onBodyMouseDown(e: MouseEvent): void {
+    const h = e.button === 0 ? cellHit(e) : null;
+    if (e.shiftKey && h) e.preventDefault(); // Shift+click extends the range, not a text selection
+    rangeFrom = h && !e.shiftKey ? { r: h.vpos, c: h.pos } : null;
+  }
+  function onBodyMouseOver(e: MouseEvent): void {
+    if (!rangeFrom || e.buttons !== 1) return void (rangeFrom = null);
+    const h = cellHit(e);
+    if (!h || (h.vpos === focusCell?.r && h.pos === focusCell?.c)) return;
+    window.getSelection()?.removeAllRanges();
+    anchor = rangeFrom;
+    focusCell = { r: h.vpos, c: h.pos };
   }
   function onBodyDblClick(e: MouseEvent): void {
     const h = cellHit(e);
@@ -587,6 +591,7 @@
   $effect(() => {
     void result;
     focusCell = null;
+    anchor = null;
   });
   // Report the row and column under the cursor (drives row-detail & footer stats).
   $effect(() => {
@@ -718,22 +723,6 @@
     HTMLTableRowElement,
     { sig: unknown[]; cells: Map<number, HTMLTableCellElement>; pads: HTMLTableCellElement[]; pending: boolean }
   >();
-  function sameSig(a: unknown[], b: unknown[]): boolean {
-    if (a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
-    return true;
-  }
-
-  /** A spacer cell standing for `span` columns outside the column window. */
-  function hpadCell(span: number): HTMLTableCellElement {
-    const td = document.createElement('td');
-    td.className = 'hpad';
-    td.colSpan = span;
-    td.setAttribute('aria-hidden', 'true');
-    td.dataset.findSkip = '';
-    return td;
-  }
-
   /** The open inline editor (the old `bind:value` + `use:focusEditor` input). */
   function editorCell(ci: number, pos: number): HTMLTableCellElement {
     const td = document.createElement('td');
@@ -746,8 +735,16 @@
     input.addEventListener('input', () => {
       if (flow.editing) flow.editing.value = input.value;
     });
-    input.addEventListener('keydown', (e) => flow.onEditKeydown(e));
-    input.addEventListener('blur', () => flow.commitEdit());
+    const mine = flow.editing;
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Tab' && mine) {
+        e.preventDefault();
+        flow.commitEdit();
+        editNextCell(mine.rowIdx, ci, e.shiftKey ? -1 : 1);
+      } else flow.onEditKeydown(e);
+    });
+    // Only this cell's edit: after Tab the next cell's editor is already open.
+    input.addEventListener('blur', () => { if (flow.editing?.rowIdx === mine?.rowIdx && flow.editing?.colIdx === ci) flow.commitEdit(); });
     td.append(input);
     focusEditor(input);
     return td;
@@ -778,33 +775,19 @@
 
   // Move the keyboard ring. Rows built later pick it up in `rowCells`; the
   // window is read so a rebuilt row/column re-applies the ring + the aria bits.
+  // The range is painted the same way (`aria-selected` names its cells).
   $effect(() => {
     const r = focusIdx;
     const c = focusCell?.c;
     const el = scrollEl;
-    void windowRows;
+    const g = range;
+    const vpos = new Map(windowRows.map((w, i) => [w.idx, startIdx + i]));
     void colStart;
     void colEnd;
     if (!el) return;
-    for (const td of el.querySelectorAll('tbody td.kbd-focus')) {
-      td.classList.remove('kbd-focus');
-      if (td.id === activeCellDomId) {
-        td.removeAttribute('id');
-        td.removeAttribute('aria-label');
-      }
-    }
-    activeCellId = undefined;
-    if (r === null || c === undefined) return;
-    const td = el.querySelector<HTMLTableCellElement>(`tbody td[data-r="${r}"][data-p="${c}"]`);
-    if (!td) return;
-    td.classList.add('kbd-focus');
-    if (mini) return;
-    const name = result.columns[cols[c]]?.name ?? '';
-    const value = (td.textContent ?? '').trim().slice(0, 200);
-    td.id = activeCellDomId;
-    td.setAttribute('aria-colindex', String(c + 2)); // column 1 is the row number
-    td.setAttribute('aria-label', name ? `${name}: ${value || 'empty'}` : value);
-    activeCellId = activeCellDomId;
+    paintRange(el, g, vpos);
+    const name = c === undefined ? '' : (result.columns[cols[c]]?.name ?? '');
+    activeCellId = paintFocus(el, r, c, mini ? null : name, activeCellDomId);
   });
 
   function ensureRowVisible(r: number): void {
@@ -843,6 +826,7 @@
     const cur = focusCell ?? { r: 0, c: 0 };
     const page = Math.max(1, Math.floor((viewportH - HEAD_H) / ROW_H) - 1);
     const setFocus = (r: number, c: number): void => {
+      anchor = e.shiftKey ? (anchor ?? cur) : null;
       focusCell = {
         r: Math.max(0, Math.min(nRows - 1, r)),
         c: Math.max(0, Math.min(nCols - 1, c)),
@@ -866,10 +850,24 @@
     if (!entry) return;
     const ci = cols[focusCell.c];
     const v = entry.row[ci];
-    if (e.key === 'Enter') {
+    if (e.key === 'Enter' || e.key === 'F2') {
       e.preventDefault();
       if (flow.isEditableCell(ci) && !isComplex(v)) flow.beginEdit(entry.idx, ci);
       else flow.openCell(v, entry.idx, ci);
+      return;
+    }
+    // Type-to-edit: a printable key opens the editor holding that key.
+    if (e.key.length === 1 && !e.metaKey && !e.ctrlKey && !e.altKey && !e.isComposing && flow.isEditableCell(ci) && !isComplex(v)) {
+      e.preventDefault();
+      anchor = null;
+      flow.beginEdit(entry.idx, ci, e.key);
+      caretAtEnd = true;
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'c' && range) {
+      e.preventDefault();
+      const n = (range.r1 - range.r0 + 1) * (range.c1 - range.c0 + 1);
+      void copyWithToast(rangeTsv(range, (r) => viewRows[r]?.row, cols, cellStr), ['Copied', `${n} cells copied as TSV`]);
       return;
     }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'c') {
@@ -884,7 +882,7 @@
       openFocusMenu();
       return;
     }
-    if (e.key === 'Escape') focusCell = null;
+    if (e.key === 'Escape') [anchor, focusCell] = anchor ? [null, focusCell] : [null, null];
   }
   function gridFrame(el: HTMLDivElement, p: { mini: boolean; active: string | undefined }) {
     const sync = (v: { mini: boolean; active: string | undefined }) => {
@@ -895,8 +893,9 @@
     return { update: sync, destroy() { el.removeEventListener('keydown', onGridKeydown); } };
   }
   function gridBody(el: HTMLTableSectionElement) {
-    el.addEventListener('click', onBodyClick); el.addEventListener('dblclick', onBodyDblClick); el.addEventListener('contextmenu', onBodyContextMenu);
-    return { destroy() { el.removeEventListener('click', onBodyClick); el.removeEventListener('dblclick', onBodyDblClick); el.removeEventListener('contextmenu', onBodyContextMenu); } };
+    const on: [string, (e: MouseEvent) => void][] = [['click', onBodyClick], ['dblclick', onBodyDblClick], ['contextmenu', onBodyContextMenu], ['mousedown', onBodyMouseDown], ['mouseover', onBodyMouseOver]];
+    for (const [t, f] of on) el.addEventListener(t, f as EventListener);
+    return { destroy() { for (const [t, f] of on) el.removeEventListener(t, f as EventListener); } };
   }
 </script>
 <div class="grid-scroll" class:mini data-grid-frame={mini ? undefined : ''} bind:this={scrollEl} onscroll={onScroll} use:gridFrame={{ mini, active: activeCellId }} role={mini ? undefined : 'group'} aria-label={mini ? undefined : 'Results grid — arrow keys move, Enter edits or expands, ⌘C copies the cell, Shift+F10 opens the row menu'}>
@@ -1447,7 +1446,8 @@
     cursor: pointer;
     accent-color: var(--accent);
   }
-  .grid tbody tr.selected :global(td) {
+  .grid tbody tr.selected :global(td),
+  .grid tbody :global(td.in-range) {
     background: var(--accent-soft);
   }
   .grid tbody tr.selected:not(.spacer):hover :global(td) {
