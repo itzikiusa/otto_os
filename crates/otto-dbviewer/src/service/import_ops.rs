@@ -63,6 +63,8 @@ impl DbViewerService {
         node: Option<&str>,
         batch_size: usize,
         confirm_write: bool,
+        opts: &crate::import::ImportOptions,
+        progress: Option<&ImportProgress<'_>>,
         cancel: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<ImportCounts> {
         self.require_local_path_access(conn_id, user_id).await?;
@@ -77,6 +79,7 @@ impl DbViewerService {
                 .clickhouse_stream_target(conn_id, user_id, &statement, node, confirm_write)
                 .await?
             {
+                streamed_options(opts)?;
                 let file = tokio::fs::File::open(local_path)
                     .await
                     .map_err(|e| Error::Invalid(format!("read import file: {e}")))?;
@@ -123,6 +126,8 @@ impl DbViewerService {
             node,
             batch_size,
             confirm_write,
+            opts,
+            progress,
             cancel,
         )
         .await
@@ -138,6 +143,8 @@ impl DbViewerService {
         node: Option<&str>,
         batch_size: usize,
         confirm_write: bool,
+        opts: &crate::import::ImportOptions,
+        progress: Option<&ImportProgress<'_>>,
         body: B,
         cancel: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<ImportCounts>
@@ -153,6 +160,7 @@ impl DbViewerService {
                 .clickhouse_stream_target(conn_id, user_id, &statement, node, confirm_write)
                 .await?
             {
+                streamed_options(opts)?;
                 let body = reqwest::Body::wrap_stream(body);
                 return self
                     .clickhouse_stream_import(
@@ -195,9 +203,127 @@ impl DbViewerService {
             node,
             batch_size,
             confirm_write,
+            opts,
+            progress,
             cancel,
         )
         .await
+    }
+
+    /// The import dialog's preview: the first rows of the file's leading bytes
+    /// as the import would read them, and the target table's columns (empty
+    /// when they could not be read, or for MongoDB).
+    pub async fn import_preview(
+        &self,
+        conn_id: &Id,
+        user_id: &Id,
+        format: crate::import::ImportFormat,
+        table: &str,
+        node: Option<&str>,
+        bytes: &[u8],
+    ) -> Result<ImportPreview> {
+        let (engine, canonical) = self.prepare_import(conn_id, user_id, node).await?;
+        let parsed = crate::import::preview_rows(format, bytes, 20)?;
+        let target_columns = self
+            .target_columns(conn_id, user_id, engine, table, canonical.as_deref())
+            .await;
+        Ok(ImportPreview {
+            columns: parsed.columns,
+            rows: parsed.rows,
+            target_columns,
+        })
+    }
+
+    /// The target table's columns, best effort (empty when the catalog query
+    /// fails, e.g. a Postgres before 12 or an unknown table).
+    async fn target_columns(
+        &self,
+        conn_id: &Id,
+        user_id: &Id,
+        engine: Engine,
+        table: &str,
+        node: Option<&str>,
+    ) -> Vec<crate::import::TargetColumn> {
+        use crate::import::{sql_string_literal, SqlFlavor};
+        let name = Value::String(table.to_string());
+        let statement = match engine {
+            Engine::Mysql => format!(
+                "SELECT column_name, (extra LIKE '%VIRTUAL GENERATED' OR extra LIKE '%STORED GENERATED' \
+                 OR extra LIKE '%PERSISTENT GENERATED'), FALSE FROM information_schema.columns \
+                 WHERE table_schema = DATABASE() AND table_name = {} ORDER BY ordinal_position",
+                sql_string_literal(&name, self.mysql_flavor(conn_id, user_id, node).await)
+            ),
+            // to_regclass resolves the name on the search path, as the INSERT does.
+            Engine::Postgres => format!(
+                "SELECT attname::text, attgenerated <> '', attidentity = 'a' FROM pg_attribute \
+                 WHERE attrelid = to_regclass({}) AND attnum > 0 AND NOT attisdropped ORDER BY attnum",
+                sql_string_literal(&Value::String(SqlFlavor::Postgres.ident(table)), SqlFlavor::Postgres)
+            ),
+            Engine::Clickhouse => format!(
+                "SELECT name, default_kind IN ('MATERIALIZED', 'ALIAS'), 0 FROM system.columns \
+                 WHERE database = currentDatabase() AND table = {} ORDER BY position",
+                sql_string_literal(&name, SqlFlavor::Clickhouse)
+            ),
+            _ => return Vec::new(),
+        };
+        let req = QueryRequest {
+            statement,
+            node: node.map(str::to_owned),
+            ..QueryRequest::default()
+        };
+        let Ok(res) = self.run_with(conn_id, user_id, &req, true, false).await else {
+            return Vec::new();
+        };
+        let flag = |v: Option<&Value>| match v {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::Number(n)) => n.as_i64() == Some(1),
+            Some(Value::String(s)) => s == "1" || s == "t" || s == "true",
+            _ => false,
+        };
+        res.rows
+            .iter()
+            .filter_map(|r| {
+                Some(crate::import::TargetColumn {
+                    name: r.first()?.as_str()?.to_string(),
+                    generated: flag(r.get(1)),
+                    identity_always: flag(r.get(2)),
+                })
+            })
+            .collect()
+    }
+
+    /// MySQL's literal style: under sql_mode NO_BACKSLASH_ESCAPES a backslash is
+    /// literal, so the import must not double it. Default when unreadable.
+    async fn mysql_flavor(
+        &self,
+        conn_id: &Id,
+        user_id: &Id,
+        node: Option<&str>,
+    ) -> crate::import::SqlFlavor {
+        let req = QueryRequest {
+            statement: "SELECT @@SESSION.sql_mode".into(),
+            node: node.map(str::to_owned),
+            ..QueryRequest::default()
+        };
+        let no_backslash = self
+            .run_with(conn_id, user_id, &req, true, false)
+            .await
+            .ok()
+            .and_then(|r| {
+                Some(
+                    r.rows
+                        .first()?
+                        .first()?
+                        .as_str()?
+                        .contains("NO_BACKSLASH_ESCAPES"),
+                )
+            })
+            .unwrap_or(false);
+        if no_backslash {
+            crate::import::SqlFlavor::MysqlNoBackslashEscapes
+        } else {
+            crate::import::SqlFlavor::Mysql
+        }
     }
 
     /// Move each serial / identity sequence among the imported `columns` past
@@ -271,6 +397,7 @@ impl DbViewerService {
         columns: &[String],
         chunk: &[Vec<Value>],
         flavor: crate::import::SqlFlavor,
+        mode: crate::import::InsertMode,
         cancel: Option<&tokio_util::sync::CancellationToken>,
     ) -> Option<(usize, String)> {
         let run = |statement: String| {
@@ -283,7 +410,10 @@ impl DbViewerService {
                     .await
             }
         };
-        if matches!(flavor, crate::import::SqlFlavor::Mysql) {
+        if matches!(
+            flavor,
+            crate::import::SqlFlavor::Mysql | crate::import::SqlFlavor::MysqlNoBackslashEscapes
+        ) {
             let status = run(format!(
                 "SHOW TABLE STATUS LIKE '{}'",
                 table.replace('\\', "\\\\").replace('\'', "''")
@@ -312,6 +442,7 @@ impl DbViewerService {
                 columns,
                 &chunk[i..=i],
                 flavor,
+                mode,
             ));
             sql.push_str(";\n");
         }
@@ -389,7 +520,11 @@ impl DbViewerService {
                 Some("import"),
             )
             .await;
-        result.map(|rows| ImportCounts { rows, batches: 1 })
+        result.map(|rows| ImportCounts {
+            rows,
+            batches: 1,
+            ..ImportCounts::default()
+        })
     }
 
     /// The parse + batched-insert import shared by the path and upload entry
@@ -406,10 +541,19 @@ impl DbViewerService {
         node: Option<&str>,
         batch_size: usize,
         confirm_write: bool,
+        opts: &crate::import::ImportOptions,
+        progress: Option<&ImportProgress<'_>>,
         cancel: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<ImportCounts> {
         if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
             return Err(Error::Conflict("import was canceled".into()));
+        }
+        if opts.on_conflict == crate::import::OnConflict::Skip
+            && !matches!(engine, Engine::Mysql | Engine::Postgres)
+        {
+            return Err(Error::Invalid(
+                "skipping existing rows is available for MySQL and PostgreSQL only".into(),
+            ));
         }
         // Parsing up to IMPORT_MAX_BYTES of CSV/JSON is up to a second of CPU:
         // run it on the blocking pool, and let the raw bytes go with it.
@@ -417,6 +561,9 @@ impl DbViewerService {
             tokio::task::spawn_blocking(move || crate::import::parse_rows(format, &bytes))
                 .await
                 .map_err(|e| Error::Internal(format!("import parse task failed: {e}")))??;
+        if let Some(targets) = &opts.columns {
+            parsed.apply_mapping(targets)?;
+        }
 
         match engine {
             // SQL engines import as batched INSERTs through the guarded `run`
@@ -426,14 +573,38 @@ impl DbViewerService {
                 let flavor = match engine {
                     Engine::Postgres => crate::import::SqlFlavor::Postgres,
                     Engine::Clickhouse => crate::import::SqlFlavor::Clickhouse,
-                    _ => crate::import::SqlFlavor::Mysql,
+                    _ => self.mysql_flavor(conn_id, user_id, node).await,
+                };
+                // Columns the table computes itself are left out; a Postgres
+                // GENERATED ALWAYS identity column needs OVERRIDING SYSTEM VALUE.
+                let target = self
+                    .target_columns(conn_id, user_id, engine, table, node)
+                    .await;
+                let skipped = parsed.drop_generated(&target);
+                if parsed.columns.is_empty() && !skipped.is_empty() {
+                    return Err(Error::Invalid(format!(
+                        "every file column is generated on {table}; nothing to import"
+                    )));
+                }
+                let mode = crate::import::InsertMode {
+                    on_conflict: opts.on_conflict,
+                    overriding_system_value: target.iter().any(|t| {
+                        t.identity_always
+                            && parsed
+                                .columns
+                                .iter()
+                                .any(|c| t.name.eq_ignore_ascii_case(c))
+                    }),
                 };
                 // One batch statement at a time (never the whole file's SQL at
                 // once), each through the guarded run path — but recorded as
                 // ONE summary history row for the import, not a full INSERT
                 // text per batch.
                 let started = Instant::now();
-                let mut counts = ImportCounts::default();
+                let mut counts = ImportCounts {
+                    skipped_columns: skipped,
+                    ..ImportCounts::default()
+                };
                 let mut failure: Option<Error> = None;
                 let batch_sz = batch_size.max(1);
                 if !parsed.columns.is_empty() {
@@ -451,6 +622,7 @@ impl DbViewerService {
                                 &parsed.columns,
                                 &rows[start..end],
                                 flavor,
+                                mode,
                             ),
                             node: node.map(str::to_owned),
                             confirm_write,
@@ -464,6 +636,9 @@ impl DbViewerService {
                                 // ClickHouse reports no affected count for a write.
                                 counts.rows += res.rows_affected.unwrap_or((end - start) as u64);
                                 counts.batches += 1;
+                                if let Some(report) = progress {
+                                    report(&counts);
+                                }
                             }
                             Err(Error::Upstream(msg))
                                 if matches!(engine, Engine::Mysql | Engine::Postgres) =>
@@ -477,6 +652,7 @@ impl DbViewerService {
                                         &parsed.columns,
                                         &rows[start..end],
                                         flavor,
+                                        mode,
                                         cancel.as_ref(),
                                     )
                                     .await;
@@ -511,13 +687,19 @@ impl DbViewerService {
                 // never ran, so (like a guarded single statement) it isn't
                 // recorded.
                 let mut note = String::new();
+                if !counts.skipped_columns.is_empty() {
+                    note = format!(
+                        "; skipped generated column(s) {}",
+                        counts.skipped_columns.join(", ")
+                    );
+                }
                 if failure.is_none() && counts.rows > 0 && matches!(engine, Engine::Postgres) {
                     let probe = QueryRequest {
                         node: node.map(str::to_owned),
                         confirm_write,
                         ..QueryRequest::default()
                     };
-                    note = self
+                    note += &self
                         .advance_pg_sequences(conn_id, user_id, &probe, table, &parsed.columns)
                         .await;
                 }
@@ -596,9 +778,33 @@ impl DbViewerService {
                 Ok(ImportCounts {
                     rows: inserted,
                     batches,
+                    ..ImportCounts::default()
                 })
             }
             Engine::Redis => unreachable!("redis rejected above"),
         }
     }
+}
+
+/// Called after each committed batch with the running totals.
+pub type ImportProgress<'a> = dyn Fn(&ImportCounts) + Send + Sync + 'a;
+
+/// ClickHouse parses a streamed file itself, matching the header's names to
+/// the table's columns and keeping no unique keys: a mapping or a skip choice
+/// cannot apply there, so it is refused rather than ignored.
+fn streamed_options(opts: &crate::import::ImportOptions) -> Result<()> {
+    if opts.columns.is_some() || opts.on_conflict == crate::import::OnConflict::Skip {
+        return Err(Error::Invalid(
+            "ClickHouse reads the file's header names itself; column mapping and skipping existing rows are not available for it".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The import preview's answer (see `DbViewerService::import_preview`).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ImportPreview {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Value>>,
+    pub target_columns: Vec<crate::import::TargetColumn>,
 }

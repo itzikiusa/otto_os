@@ -1575,7 +1575,7 @@ labels shown in the dialog:
 |---|---|---|
 | `csv` (default) | CSV | comma-separated, **no header**, RFC-4180 quoting |
 | `csv_with_names` | CSV (with header) | CSV with a header row |
-| `tsv` | TSV | tab-separated, no header (tabs/newlines → spaces) |
+| `tsv` | TSV | tab-separated, no header (tab, newline, CR and `\` written as the TabSeparated escapes `\t` `\n` `\r` `\\`; import reads them back) |
 | `tsv_with_names` | TSV (with header) | TSV with a header row |
 | `json` | JSON (array) | one JSON array of row objects |
 | `ndjson` | NDJSON | one JSON object per line |
@@ -1616,7 +1616,12 @@ result.
 - **Formats.** `csv` / `tsv` take the **first row as the header** (column names);
   `ndjson` (one JSON object per line) and `json` (an array of objects) carry keys
   per record — columns are the **union of keys** in first-seen order, and a
-  missing key becomes `NULL`.
+  missing key becomes `NULL`. In CSV/TSV an **unquoted empty cell is `NULL`**
+  (what the export writes for NULL) and a quoted `""` is an empty string; a
+  leading UTF-8 BOM is ignored; TSV reads the `\t` `\n` `\r` `\\` escapes.
+  JSON numbers too long for a double keep their digits (sent as text, which the
+  engine converts to the column's numeric type). For MongoDB, digit strings a
+  number would change (`007`, `+972…`, 20-digit ids) stay text.
 - **Batched INSERTs.** Rows are parsed and inserted as
   `INSERT INTO <table> (cols) VALUES (…),(…)` of `batch_size` rows each, with
   engine-aware quoting (identifiers and string literals escape `'` **and `\`**
@@ -1633,6 +1638,16 @@ result.
   then retries with `confirm_write`. The dialog streams an `application/x-ndjson`
   line and ends with **"Imported N rows in B batches"** (then re-runs the active
   query / refreshes the table's structure) or the error.
+- **Preview and mapping.** For a file from your computer the dialog reads its
+  first 64 KiB (`POST …/db/import-preview`) and lists each file column with its
+  first values, so a wrong format shows at once. On MySQL/PostgreSQL (and native
+  ClickHouse) each column has a table-column select, pre-matched by name
+  (case-insensitive), with **Skip**; generated columns cannot be chosen and are
+  left out of the import anyway (named in the result). MySQL/PostgreSQL also
+  offer **Existing rows: skip** (`ON CONFLICT DO NOTHING` / a no-op
+  `ON DUPLICATE KEY UPDATE`). The dialog shows the rows written after each batch.
+- **Guard before upload.** A Prod connection asks for its typed name before the
+  file is sent (one upload); a Read-only connection disables Import and says why.
 - **Role gate.** Workspace **Editor** (global connections: `Database:Edit`), the same as
   running a query / exporting.
 - **v1 scope: SQL engines only** (MySQL/ClickHouse). Mongo `insertMany` and Redis

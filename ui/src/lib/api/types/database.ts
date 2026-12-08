@@ -391,16 +391,43 @@ export interface ImportReq {
   batch_size?: number;
   /** Typed-confirmation acknowledgement for a Prod connection (Read-only refuses regardless). */
   confirm_write?: boolean;
+  /** Target column per file column, in file order; `null` skips that column.
+   *  Absent: the header names the columns. Not for ClickHouse over HTTP. */
+  columns?: (string | null)[];
+  /** `skip`: leave rows whose key exists (MySQL/PostgreSQL only). Default `fail`. */
+  on_conflict?: ImportOnConflict;
 }
 
-/** One streamed NDJSON line from `POST …/db/import`. The final line carries
- *  `done` (with `rows`/`batches`) or `error` (text starting `write_blocked:`
- *  means a guarded connection needs the typed confirmation). */
+export type ImportOnConflict = 'fail' | 'skip';
+
+/** One streamed NDJSON line from `POST …/db/import` (and `…/import-upload?stream=true`).
+ *  Lines with only `rows`/`batches` are progress after each committed batch;
+ *  the final line carries `done` (with `rows`/`batches`) or `error` (text
+ *  starting `write_blocked:` means a guarded connection needs the typed
+ *  confirmation). */
 export interface ImportResult {
   done?: boolean;
   rows?: number;
   batches?: number;
+  /** File columns left out because the table generates them. */
+  skipped_columns?: string[];
   error?: string;
+}
+
+/** A target table column as the import preview reports it. */
+export interface ImportTargetColumn {
+  name: string;
+  /** Computed by the table (generated / MATERIALIZED / ALIAS): never imported. */
+  generated: boolean;
+}
+
+/** `POST /connections/{id}/db/import-preview?format=&table=&node?=` (body: the
+ *  file's first 64 KiB) — the first 20 rows as the import reads them, and the
+ *  table's columns (empty when unknown, and for MongoDB). Writes nothing. */
+export interface ImportPreview {
+  columns: string[];
+  rows: unknown[][];
+  target_columns: ImportTargetColumn[];
 }
 
 /**

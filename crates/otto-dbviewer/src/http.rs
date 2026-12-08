@@ -346,6 +346,7 @@ pub fn api_router(ctx: Arc<dyn DbViewerCtx>) -> Router {
             "/connections/{id}/db/import-upload",
             post(import_upload).layer(axum::extract::DefaultBodyLimit::disable()),
         )
+        .route("/connections/{id}/db/import-preview", post(import_preview))
         .route("/connections/{id}/db/nl-to-sql", post(nl_to_sql))
         .route("/connections/{id}/db/history", get(history))
         .route("/connections/{id}/db/history/{entry}", get(history_entry))
@@ -1607,6 +1608,9 @@ struct ImportReq {
     /// Typed-confirmation acknowledgement for a guarded (Prod/read-only) connection.
     #[serde(default)]
     confirm_write: bool,
+    /// Column mapping and duplicate-key choice (optional).
+    #[serde(flatten)]
+    opts: crate::import::ImportOptions,
 }
 
 /// Cancels a [`tokio_util::sync::CancellationToken`] when dropped so aborting
@@ -1652,10 +1656,11 @@ async fn import_query(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     // An agent credential's `confirm_write` is not a person's (S6-304).
-    let (table, format, confirm) = (
+    let (table, format, confirm, opts) = (
         req.table.clone(),
         req.format,
         crate::service::person_confirmed(req.confirm_write),
+        req.opts,
     );
 
     // Wire cooperative cancellation from the HTTP response body stream to the
@@ -1668,7 +1673,8 @@ async fn import_query(
     // Carry the request credential into the task: the export / import
     // re-checks `confirm_write` there (S6-304).
     tokio::spawn(otto_core::auth::carry_request_credential(async move {
-        let line = match db
+        let report = import_progress(tx.clone());
+        let result = db
             .import_from_path(
                 &conn_id,
                 &uid,
@@ -1678,27 +1684,56 @@ async fn import_query(
                 node.as_deref(),
                 batch_size,
                 confirm,
+                &opts,
+                Some(&report),
                 Some(cancel_task),
             )
-            .await
-        {
-            Ok(c) => serde_json::json!({ "done": true, "rows": c.rows, "batches": c.batches }),
-            Err(e) => serde_json::json!({ "error": e.to_string() }),
-        };
-        let _ = tx.send(Ok(ndjson_line(&line))).await;
+            .await;
+        let _ = tx.send(Ok(ndjson_line(&import_line(result)))).await;
     }));
+    Ok(ndjson_import_response(rx, cancel_guard))
+}
 
-    let stream = futures_util::stream::unfold((rx, cancel_guard), |(mut rx, guard)| async move {
+type ImportTx = tokio::sync::mpsc::Sender<Result<axum::body::Bytes, std::convert::Infallible>>;
+
+/// A `{rows, batches}` line after each committed batch (dropped, never
+/// waited for, when the client reads slower than the import writes).
+fn import_progress(tx: ImportTx) -> impl Fn(&crate::service::ImportCounts) + Send + Sync {
+    move |c| {
+        let _ = tx.try_send(Ok(ndjson_line(
+            &serde_json::json!({ "rows": c.rows, "batches": c.batches }),
+        )));
+    }
+}
+
+/// The import's final line: `{done, rows, batches, skipped_columns?}` or `{error}`.
+fn import_line(result: otto_core::Result<crate::service::ImportCounts>) -> serde_json::Value {
+    match result {
+        Ok(c) => {
+            let mut v = serde_json::to_value(&c).unwrap_or_default();
+            v["done"] = true.into();
+            v
+        }
+        Err(e) => serde_json::json!({ "error": e.to_string() }),
+    }
+}
+
+/// Stream an import's NDJSON lines; dropping the response cancels the import.
+fn ndjson_import_response(
+    rx: tokio::sync::mpsc::Receiver<Result<axum::body::Bytes, std::convert::Infallible>>,
+    guard: CancelOnDrop,
+) -> Response {
+    let stream = futures_util::stream::unfold((rx, guard), |(mut rx, guard)| async move {
         rx.recv().await.map(|i| (i, (rx, guard)))
     });
-    Ok((
+    (
         [
             (header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
         ],
         axum::body::Body::from_stream(stream),
     )
-        .into_response())
+        .into_response()
 }
 
 /// Query string of `POST …/db/import-upload` (the body is the file itself).
@@ -1715,6 +1750,15 @@ struct ImportUploadQuery {
     batch_size: Option<usize>,
     #[serde(default)]
     confirm_write: bool,
+    /// JSON array: the target column per file column (`null` skips one).
+    #[serde(default)]
+    columns: Option<String>,
+    #[serde(default)]
+    on_conflict: crate::import::OnConflict,
+    /// Answer an NDJSON stream (progress lines, then the final line) instead of
+    /// one JSON object.
+    #[serde(default)]
+    stream: bool,
 }
 
 /// Import a file uploaded from the caller's computer (the browser's "From my
@@ -1729,12 +1773,23 @@ async fn import_upload(
     Path(id): Path<Id>,
     axum::extract::Query(q): axum::extract::Query<ImportUploadQuery>,
     body: axum::body::Body,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Response> {
     let conn = ctx.db().get_connection(&id).await?;
     check_conn_role(&ctx, &user, &conn, WorkspaceRole::Editor).await?;
     if q.table.trim().is_empty() {
         return Err(ApiErr(Error::Invalid("table is required".into())));
     }
+    let opts = crate::import::ImportOptions {
+        columns: match q.columns.as_deref() {
+            Some(json) => Some(serde_json::from_str(json).map_err(|e| {
+                Error::Invalid(format!(
+                    "columns must be a JSON array of names or nulls: {e}"
+                ))
+            })?),
+            None => None,
+        },
+        on_conflict: q.on_conflict,
+    };
     let node = q
         .node
         .as_deref()
@@ -1749,24 +1804,67 @@ async fn import_upload(
     let db = ctx.db().clone();
     // An agent credential's `confirm_write` is not a person's (S6-304).
     let confirm = crate::service::person_confirmed(q.confirm_write);
-    let counts = tokio::spawn(otto_core::auth::carry_request_credential(async move {
-        db.import_upload(
-            &id,
-            &user.id,
-            q.format,
-            q.table.trim(),
-            node.as_deref(),
-            q.batch_size.unwrap_or(500).clamp(1, 5000),
-            confirm,
-            stream,
-            Some(task_cancel),
-        )
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let streamed = q.stream;
+    let task = tokio::spawn(otto_core::auth::carry_request_credential(async move {
+        let report = import_progress(tx.clone());
+        let result = db
+            .import_upload(
+                &id,
+                &user.id,
+                q.format,
+                q.table.trim(),
+                node.as_deref(),
+                q.batch_size.unwrap_or(500).clamp(1, 5000),
+                confirm,
+                &opts,
+                streamed.then_some(&report as &crate::service::ImportProgress<'_>),
+                stream,
+                Some(task_cancel),
+            )
+            .await;
+        if streamed {
+            let _ = tx.send(Ok(ndjson_line(&import_line(result)))).await;
+            return Ok(Default::default());
+        }
+        result
+    }));
+    if streamed {
+        return Ok(ndjson_import_response(rx, _cancel_on_drop));
+    }
+    let counts = task
         .await
-    }))
-    .await
-    .map_err(|e| Error::Internal(format!("import task failed: {e}")))??;
+        .map_err(|e| Error::Internal(format!("import task failed: {e}")))??;
+    Ok(Json(import_line(Ok(counts))).into_response())
+}
+
+/// Query string of `POST …/db/import-preview` (the body is the file's start).
+#[derive(Debug, Deserialize)]
+struct ImportPreviewQuery {
+    format: crate::import::ImportFormat,
+    table: String,
+    #[serde(default)]
+    node: Option<String>,
+}
+
+/// The import dialog's preview: the first 20 rows of the uploaded leading
+/// bytes (at most 64 KiB) as the import reads them, and the target table's
+/// columns. Writes nothing; gated like the import.
+async fn import_preview(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(id): Path<Id>,
+    axum::extract::Query(q): axum::extract::Query<ImportPreviewQuery>,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<crate::service::ImportPreview>> {
+    let conn = ctx.db().get_connection(&id).await?;
+    check_conn_role(&ctx, &user, &conn, WorkspaceRole::Editor).await?;
+    let node = q.node.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let bytes = &body[..body.len().min(crate::import::PREVIEW_MAX_BYTES)];
     Ok(Json(
-        serde_json::json!({ "done": true, "rows": counts.rows, "batches": counts.batches }),
+        ctx.db()
+            .import_preview(&id, &user.id, q.format, q.table.trim(), node, bytes)
+            .await?,
     ))
 }
 

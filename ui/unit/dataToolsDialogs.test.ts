@@ -25,7 +25,7 @@ function component(path: string, state: Record<string, any>) {
         || (d.initializer.kind === ts.SyntaxKind.NullKeyword && !Object.hasOwn(state, d.name.getText(file)))),
     );
   }).map(node => node.getText(file)).join('\n');
-  const context: Record<string, any> = { exports: {}, plural, pluralNoun, toastError: (message: string, cause: unknown) => { state.toasts?.error(message, cause); }, Error, DOMException, AbortController, onDestroy: (callback: () => void) => lifecycle.push(callback), destroy: () => { for (const callback of lifecycle) callback(); }, ws: { currentId: 'workspace-A' }, lsGet: () => null, lsSet: () => {}, LS_FORMAT: 'fmt', LS_DIR: 'dir', $state: { snapshot: (v: unknown) => structuredClone(v) }, ...state };
+  const context: Record<string, any> = { exports: {}, plural, pluralNoun, toastError: (message: string, cause: unknown) => { state.toasts?.error(message, cause); }, Error, DOMException, AbortController, onDestroy: (callback: () => void) => lifecycle.push(callback), destroy: () => { for (const callback of lifecycle) callback(); }, ws: { currentId: 'workspace-A' }, lsGet: () => null, lsSet: () => {}, LS_FORMAT: 'fmt', LS_DIR: 'dir', mappingProblem: null, canMap: false, preview: null, keyedEngine: false, onConflict: 'fail', $state: { snapshot: (v: unknown) => structuredClone(v) }, ...state };
   runInNewContext(ts.transpileModule(functions, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText, context);
   return context;
 }
@@ -224,7 +224,9 @@ test('request-save sheet does not continue its second mutation after changing wo
 function guardedImport() {
   const first = deferred<void>(), approval = deferred<string | null>(), prompted = deferred<void>();
   const requests: { url: string; body: any }[] = [], prompts: string[] = [];
-  const database = { selectedConnId: 'A', selectedConn: { id: 'A', name: 'Production A', environment: 'prod' }, selectedObjectPath: null,
+  // A guard the client cannot foresee (the connection row says dev): the
+  // server's write_blocked answer starts the typed confirmation and the retry.
+  const database = { selectedConnId: 'A', selectedConn: { id: 'A', name: 'Production A', environment: 'dev' }, selectedObjectPath: null,
     importDialogOpen: true, tab: { statement: '' } };
   const c = component('../src/modules/database/ImportDialog.svelte', { source: 'host', file: null,
     database, importing: false, importAbort: null, progress: null, targetNode: null,
@@ -363,8 +365,9 @@ test('database dialogs + page reach storage only through the guarded helpers (S1
   }
 });
 
-test('an uploaded file goes to import-upload as the raw body, and a guarded connection retries only after typed confirmation', async () => {
+test('an uploaded file streams to import-upload as the raw body, and production asks for the typed name before the one upload (C-425)', async () => {
   const uploads: { url: string; body: unknown; confirm: string | null }[] = [];
+  const order: string[] = [];
   const upload = { name: 'rows.parquet', type: '' };
   const database = {
     selectedConnId: 'A', importDialogOpen: true, importTable: 'events', selectedObjectPath: null,
@@ -374,22 +377,64 @@ test('an uploaded file goes to import-upload as the raw body, and a guarded conn
     source: 'upload', file: upload,
     database, importing: false, importAbort: null, progress: null, targetNode: null,
     filePath: '', table: 'events', batchSize: '500', format: 'parquet', canImport: true,
+    mappingProblem: null, canMap: false, preview: null, keyedEngine: false, onConflict: 'fail',
     URLSearchParams,
     toasts: { success() {}, info() {}, error(message: string) { assert.fail(message); } },
-    confirmer: { promptText: async () => 'prod-ch' },
-    postNdjsonStream: async () => assert.fail('the host-path stream must not run for an upload'),
-    postFile: async (url: string, body: unknown) => {
+    confirmer: { promptText: async () => { order.push('confirm'); return 'prod-ch'; } },
+    postFile: async () => assert.fail('the import itself streams'),
+    postNdjsonStream: async (url: string, body: unknown, onLine: (v: unknown) => void) => {
+      order.push('upload');
       const confirm = new URL(url, 'http://x').searchParams.get('confirm_write');
       uploads.push({ url, body, confirm });
-      return uploads.length === 1 ? Promise.reject(new Error('write_blocked: production connection')) : { done: true, rows: 1000, batches: 1 };
+      onLine({ rows: 500, batches: 1 });
+      onLine({ done: true, rows: 1000, batches: 2 });
     },
   });
   await context.runImport();
-  assert.equal(uploads.length, 2);
+  assert.deepEqual(order, ['confirm', 'upload'], 'one upload, after the typed name');
   assert.ok(uploads[0].url.startsWith('/connections/A/db/import-upload?'));
   assert.match(uploads[0].url, /format=parquet/);
+  assert.match(uploads[0].url, /stream=true/);
   assert.equal(uploads[0].body, upload, 'the File itself is the request body');
-  assert.equal(uploads[0].confirm, 'false');
-  assert.equal(uploads[1].confirm, 'true');
+  assert.equal(uploads[0].confirm, 'true');
   assert.equal(database.importDialogOpen, false);
+});
+
+test('a Read-only connection cannot start an import, so nothing is uploaded (C-425)', async () => {
+  let calls = 0;
+  const database = { selectedConnId: 'A', importTable: 'events', selectedConn: { name: 'ro', environment: 'dev', read_only: true } };
+  const context = component('../src/modules/database/ImportDialog.svelte', {
+    source: 'upload', file: { name: 'a.csv', type: '' }, canWrite: true, auth: { isRoot: true },
+    database, importing: false, importAbort: null, progress: null, targetNode: null,
+    filePath: '', table: 'events', batchSize: '500', format: 'csv',
+    postNdjsonStream: async () => { calls++; }, postFile: async () => { calls++; },
+  });
+  assert.equal(context.importAllowed(), false);
+  database.selectedConn.read_only = false;
+  assert.equal(context.importAllowed(), true);
+  database.selectedConn.read_only = true;
+  context.canImport = context.importAllowed();
+  await context.runImport();
+  assert.equal(calls, 0);
+});
+
+test('the mapping and the skip choice go with the upload; an unchanged mapping is not sent (C-412, C-416)', async () => {
+  const urls: string[] = [];
+  const base = {
+    source: 'upload', file: { name: 'p.csv', type: 'text/csv' }, importing: false, importAbort: null, progress: null, targetNode: null,
+    filePath: '', table: 'people', batchSize: '500', format: 'csv', canImport: true, keyedEngine: true, canMap: true, mappingProblem: null,
+    URLSearchParams, mappingParam: (cols: string[], m: (string | null)[]) => (m.some((x, i) => x !== cols[i]) ? m : undefined),
+    toasts: { success() {}, info() {}, error(message: string) { assert.fail(message); } },
+    postNdjsonStream: async (url: string, _b: unknown, onLine: (v: unknown) => void) => { urls.push(url); onLine({ done: true, rows: 1, batches: 1 }); },
+  };
+  const db = () => ({ selectedConnId: 'A', importDialogOpen: true, importTable: 'people', selectedObjectPath: null, selectedConn: { name: 'dev', environment: 'dev' } });
+  await component('../src/modules/database/ImportDialog.svelte', { ...base, database: db(), onConflict: 'skip',
+    preview: { columns: ['ID', 'junk'], rows: [], target_columns: [] }, mapping: ['id', null] }).runImport();
+  await component('../src/modules/database/ImportDialog.svelte', { ...base, database: db(), onConflict: 'fail',
+    preview: { columns: ['id'], rows: [], target_columns: [] }, mapping: ['id'] }).runImport();
+  const q = urls.map((u) => new URL(u, 'http://x').searchParams);
+  assert.equal(q[0].get('columns'), '["id",null]');
+  assert.equal(q[0].get('on_conflict'), 'skip');
+  assert.equal(q[1].get('columns'), null);
+  assert.equal(q[1].get('on_conflict'), null);
 });

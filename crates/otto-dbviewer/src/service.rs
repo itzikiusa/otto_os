@@ -567,12 +567,16 @@ fn cancel_handle_for(
 
 use crate::export::race_import_cancel;
 pub use crate::export::SharedQueryStatus;
+pub use import_ops::{ImportPreview, ImportProgress};
 
 /// What an import produced — returned to the HTTP handler for its final line.
-#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct ImportCounts {
     pub rows: u64,
     pub batches: u64,
+    /// File columns left out because the table generates them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped_columns: Vec<String>,
 }
 
 /// A driver + endpoint resolved for one operation. The `_tunnel` clone, when
