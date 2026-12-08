@@ -7710,6 +7710,7 @@ gives every user implicit membership.
 | PATCH | `/thread-flows/{run_id}/tasks/{tid}` | `{status?, review_notes?, skill_checks?}`. Returns the task. |
 | POST | `/thread-flows/{run_id}/checks` | `AddFlowCheckReq`. Returns `201` and the check (source `user`). |
 | PATCH | `/thread-flows/{run_id}/checks/{cid}` | `UpdateFlowCheckReq`. Returns the check. |
+| POST | `/thread-flows/checks/{cid}/api-run` | Agents Edit. `{base_url}`. Runs an `api` check's `requests` through the API client and returns `ApiCheckRun`. Only a worker session of the run that owns the check may call it (403 otherwise, and for a person's token). `base_url` must be `http(s)://127.0.0.1`, `localhost` or `[::1]` with any port (400 otherwise); 400 for a check without requests. |
 | POST | `/thread-flows/{run_id}/pull-request` | Agents Edit. `FlowPullRequestReq` `{dry_run, title?, description?, target_branch?, draft?, head?}`. With `dry_run: true` returns `FlowPullRequestPreview` `{repo_id, repository, target_branch, branch, commit_message, title, description, draft, files, commits_ahead, blocked_files, head, target_missing}` and sends nothing: `repo_id`/`repository` are null when the folder's Git root is not a repository registered in Otto that the caller can edit; `branch` is `flow/<slug>`; `files` are the files the run's integrations wrote into the checkout that differ between the run's starting tree and the tree recorded when it ended (never other edits in the checkout); `commits_ahead` (`"<sha> <subject>"`, at most 50) are HEAD's commits the target lacks, which the PR includes; `blocked_files` are changed files that mix the person's edits with the run's: they already had uncommitted edits when the run started, or their end differs from what the run last wrote there (edited after the run wrote it, or a later task built on the person's edit); `head` is the checkout's HEAD the branch is cut from; `target_missing` is true when the target is neither on origin nor local (`commits_ahead` is then empty and unknown). Title defaults to the run title, description to the goal and final report, target to the repository's default branch. Without `dry_run` it creates the branch from HEAD in a temporary worktree, commits only those files (no hooks, no AI attribution), pushes it (with a lease when an earlier attempt already pushed that flow-owned branch), opens the PR and returns `201` with the `FlowPullRequest` recorded on the run (`thread_flow_updated` kind `run`). The person's checkout is never committed in or switched; the run's changes stay uncommitted there. `409` when `head` is given and HEAD moved since, the target is missing, the run has no recorded end tree (finished before this build, or without its Summary) or its tasks landed before the files they wrote were recorded, is not completed, already has a PR, wrote no files, has `blocked_files`, or its repository is not registered. |
 | GET | `/thread-flows/{run_id}/checks/{cid}/evidence/{round}/{name}` | Agents View. One evidence file the verifier produced for that check and round (a name listed in that round's `CheckEvidence.files`): PNG, JPEG, GIF, WebP, JSON or text at most 5 MB, or HTML (`.html`/`.htm`, `text/html`) at most 2 MB, served with its content type, `nosniff` and `Content-Security-Policy: sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:` for every file, so a file opened directly never runs script or reaches the daemon's origin. A `ui` check passes on an image or an HTML snapshot. `404` for any other name. Files are kept with the run. |
 | POST | `/thread-flows/{run_id}/findings` | `ReportFlowFindingReq`. Returns the finding with fingerprint and dedup disposition. |
@@ -7859,7 +7860,7 @@ finding in the run through `duplicate_of`. A previously refuted report can be
 reopened as a new finding in a later round when the claim or evidence changes.
 A check (`ThreadFlowCheck`) is one falsifiable statement about the result:
 `{id, run_id, seq, title, detail, kind, priority, command, how, expect, metric,
-method, source, task_ids, status, attempts, rounds_allowed, preexisting, evidence,
+requests, method, source, task_ids, status, attempts, rounds_allowed, preexisting, evidence,
 triage, decision, created_at, updated_at}`. `kind` is `command`, `api`, `ui`,
 `metric`, `inspect` or `human`; `priority` is `high`, `medium` or `low` and
 never makes the engine skip a check. `metric` is null or `{name, baseline,
@@ -7871,15 +7872,28 @@ verification ladder's rung: `shape`, `static`, `test`, `formal`, `runtime`,
 `rounds_allowed` starts at `verify_fix_rounds`. `preexisting` marks a check
 that failed on the untouched baseline. `evidence` keeps the last three rounds
 of `{round, kind, passed, summary, command, exit_code, output_tail, value,
-files, session_id, at}` (kind `command`, `http`, `image`, `metric` or
-`note`). `triage` is null or `{why, to_fix, effort: "small" | "medium" |
+files, session_id, at, api?}` (kind `command`, `http`, `image`, `metric` or
+`note`). `requests` (default `[]`) are an `api` check's planned requests
+`{name, method (default GET), url, headers?, body?, assertions?: [{kind:
+status | json_path | duration_ms, path?, op: eq | ne | contains | lt | gt,
+value}], extract?: [{path, var}]}`, at most 20, with URLs on `{{base_url}}`;
+an `api` check with requests needs no `command`. Such a check passes only
+on the daemon's own run of them from this round: the verifier calls
+`otto.run_flow_api_check`, the daemon saves the requests as one automation
+in the collection `Flow · <run title>` and runs it as a normal automation
+run (`ApiAutomationRun`, history marked with `flow_run_id`), with loopback
+allowed for that run only (the daemon's own port and metadata addresses stay
+blocked). The evidence's `api` is `ApiCheckRun` `{automation_id, run_id,
+passed, steps: [{name, method, url, status, duration_ms, ok, assertions,
+response_excerpt (≤ 2 KiB), error}], session_id, at}`. `ApiRunStepResult`
+gains an optional `response_excerpt`, set only for flow check runs. `triage` is null or `{why, to_fix, effort: "small" | "medium" |
 "large", risk}`; `decision` is null or `{decision, note, by, at}`.
 
 Adding a check takes `{title, detail?, kind, priority, command?, how?, expect?,
-metric?, method?, task_ids?}`; a `metric` check needs `metric`, and `task_ids` must
+metric?, requests?, method?, task_ids?}`; a `metric` check needs `metric`, and `task_ids` must
 be tasks of the run. The update takes any of those fields plus `status?`,
 `decision?` and `note?`. Changing `title`, `detail`, `kind`, `command`,
-`how`, `expect` or `metric` resets the check to `pending` and clears its
+`how`, `expect`, `metric` or `requests` resets the check to `pending` and clears its
 triage and decision; `priority`, `method` and `task_ids` do not. `status` accepts only
 `not_relevant`, or `pending` to reopen (400 otherwise). `decision` is
 accepted on a `needs_decision` check or on a `human` check that is
@@ -7905,6 +7919,9 @@ The outward MCP read tools are `otto.list_thread_flow_presets`,
 `otto.start_thread_flow`, `otto.control_thread_flow`,
 `otto.answer_flow_question`, `otto.update_flow_task`,
 `otto.update_flow_check`, and `otto.report_flow_finding`.
+`otto.run_flow_api_check` `{check_id, base_url}` is the flow verifier's
+tool for the api-run route above: in the control-plane catalog, enabled by
+default, not approval-gated, with the caller checked by the route.
 `otto.update_flow_check` adds a check without `check_id` and updates one with
 it. `otto.report_flow_finding` uses the finding status route when
 `finding_id` is supplied. Run-ID tools accept `workspace_id` as a constraint.

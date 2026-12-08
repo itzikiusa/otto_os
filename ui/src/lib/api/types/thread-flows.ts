@@ -92,8 +92,49 @@ export interface FlowPresetCheck {
   how?: string;
   expect?: string;
   metric?: FlowCheckMetric | null;
+  /** An `api` check's requests; with them it needs no command. */
+  requests?: FlowCheckRequest[];
   /** Defaults from `kind`. */
   method?: FlowCheckMethod | null;
+}
+
+/** A request an `api` check plans, in the API client's automation step shape; `url` may use `{{base_url}}`. */
+export interface FlowCheckRequest {
+  name: string;
+  /** Default `GET`. */
+  method?: string;
+  url: string;
+  headers?: Record<string, string>;
+  /** A string is sent raw; any other JSON value as JSON. */
+  body?: unknown;
+  assertions?: { kind: 'status' | 'json_path' | 'duration_ms'; path?: string; op?: 'eq' | 'ne' | 'contains' | 'lt' | 'gt'; value?: unknown }[];
+  /** Save a response value (`path`: JSON path, `status` or `header:<name>`) into `{{var}}` for later requests. */
+  extract?: { path: string; var: string }[];
+}
+
+/** The daemon's own API client run of an `api` check's requests. */
+export interface FlowApiCheckRun {
+  automation_id: Id;
+  run_id: Id;
+  /** Every step ran and passed every assertion. */
+  passed: boolean;
+  steps: FlowApiCheckStep[];
+  /** The worker thread that asked for the run. */
+  session_id: Id;
+  at: string;
+}
+
+export interface FlowApiCheckStep {
+  name: string;
+  method: string;
+  url: string;
+  status: number | null;
+  duration_ms: number;
+  ok: boolean;
+  assertions: { desc: string; passed: boolean; actual?: unknown }[];
+  /** First 2 KiB of the response body. */
+  response_excerpt: string | null;
+  error: string | null;
 }
 
 /** The verification ladder's rung, strongest first. */
@@ -312,6 +353,8 @@ export interface FlowCheckEvidence {
   files: string[];
   session_id: Id | null;
   at: string;
+  /** An `api` check with requests: the daemon's run (absent otherwise). */
+  api?: FlowApiCheckRun;
 }
 
 export interface FlowCheckTriage {
@@ -341,6 +384,8 @@ export interface ThreadFlowCheck {
   how: string;
   expect: string;
   metric: FlowCheckMetric | null;
+  /** An `api` check's requests, run by the daemon through the API client. */
+  requests: FlowCheckRequest[];
   /** The verification ladder's rung (defaults from `kind` when a request leaves it out). */
   method: FlowCheckMethod;
   /** `plan`, `skill:<name>`, `review`, `user` or `preset` (a preset's standing check; a plan's not-relevant mark has `decision.by` `plan`). */
@@ -489,6 +534,7 @@ export interface AddFlowCheckReq {
   how?: string;
   expect?: string;
   metric?: FlowCheckMetric | null;
+  requests?: FlowCheckRequest[];
   /** Defaults from `kind`. */
   method?: FlowCheckMethod;
   task_ids?: Id[];

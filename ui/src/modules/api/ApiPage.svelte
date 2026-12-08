@@ -254,7 +254,7 @@
   $effect(() => {
     const [mod, id] = router.parts;
     if (mod !== 'api') return;
-    if (!id) {
+    if (!id || id === 'automation') {
       routePending = null;
       return;
     }
@@ -274,6 +274,15 @@
         .then((ok) => (ok ? apiClient.openRequest(id) : false))
         .finally(() => (routePending = null));
     });
+  });
+  // `#/api/automation/<automationId>` opens that automation (a Thread Flow
+  // api check links its run here).
+  let routedAutomation: string | null = null;
+  $effect(() => {
+    const [mod, sub, id] = router.parts;
+    if (mod !== 'api' || sub !== 'automation' || !id || id === routedAutomation) return;
+    routedAutomation = id;
+    untrack(() => void showAutomations().then(() => openAutomation(id)));
   });
   let routedReq: string | null = null;
   $effect(() => {

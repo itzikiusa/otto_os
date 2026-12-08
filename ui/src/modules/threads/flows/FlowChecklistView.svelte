@@ -17,7 +17,7 @@
   import { toastError } from '../../../lib/toastError';
   import FlowBadge from './FlowBadge.svelte';
   import FlowThreadLink from './FlowThreadLink.svelte';
-  import { checkCounts, checkGroups, checkMeta, evidencePath, evidenceView, needsYou, priorityMeta } from './flowModel';
+  import { apiEvidence, checkCounts, checkGroups, checkMeta, evidencePath, evidenceView, needsYou, priorityMeta } from './flowModel';
   import { threadFlows } from './threadFlowsStore.svelte';
 
   let { snap }: { snap: FlowRunSnapshot } = $props();
@@ -241,6 +241,9 @@
         {#if c.preexisting && !stuck}<p>It already failed before the flow changed anything.</p>{/if}
         {#if c.triage && !stuck}<p dir="auto"><span class="fcl-k">Triage</span> {c.triage.why} To fix: {c.triage.to_fix} (effort {c.triage.effort}{c.triage.risk ? `, risk ${c.triage.risk}` : ''})</p>{/if}
         {#if c.decision}<p dir="auto"><span class="fcl-k">Decision</span> {c.decision.decision.replace(/_/g, ' ')}{c.decision.note ? ` — ${c.decision.note}` : ''}</p>{/if}
+        {#if c.requests?.length}
+          <p><span class="fcl-k">Requests</span> <span class="mono">{c.requests.map((r) => `${(r.method ?? 'GET').toUpperCase()} ${r.url}`).join(' · ')}</span></p>
+        {/if}
         {#if c.task_ids.length}
           <p><span class="fcl-k">Tasks</span> {c.task_ids.map((id) => taskTitle.get(id) ?? id).join(' · ')}</p>
         {/if}
@@ -255,6 +258,20 @@
                 {#if ev.command}<p><code>{ev.command}</code>{ev.exit_code != null ? ` · exit ${ev.exit_code}` : ''}</p>{/if}
                 {#if ev.value != null}<p class="num">Measured {ev.value}{c.metric?.unit ?? ''}{c.metric ? ` · target ${c.metric.target}${c.metric.unit}` : ''}</p>{/if}
                 {#if ev.output_tail}<pre class="fcl-pre">{ev.output_tail}</pre>{/if}
+                {#if ev.api}
+                  {@const api = apiEvidence(ev)!}
+                  <ol class="fcl-steps" aria-label="API client run" data-testid="flow-api-steps">
+                    {#each api.steps as s, n (n)}
+                      <li class="fcl-step" class:pass={s.ok}>
+                        <p class="mono"><b>{s.method}</b> {s.url} · <span class="num">{s.status} · {s.time}</span></p>
+                        {#each s.checks as a, k (k)}<p class="fcl-assert" class:pass={a.passed}><Icon name={a.passed ? 'check' : 'x'} size={12} /> {a.desc}</p>{/each}
+                        {#if s.error}<p class="fcl-assert" dir="auto">{s.error}</p>{/if}
+                        {#if s.excerpt}<pre class="fcl-pre">{s.excerpt}</pre>{/if}
+                      </li>
+                    {/each}
+                  </ol>
+                  <a class="btn small ghost fcl-open" href={api.href} data-testid="flow-api-open"><Icon name="external" size={12} />Open in API client</a>
+                {/if}
                 {#if ev.files.length}
                   <div class="fcl-files">
                     {#each ev.files as f (f)}
@@ -529,6 +546,36 @@
   }
   .fcl-ev.pass {
     border-inline-start-color: var(--success);
+  }
+  .fcl-steps {
+    list-style: none;
+    margin: 2px 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .fcl-step {
+    padding: 4px 6px;
+    border-radius: var(--radius-s);
+    background: var(--surface-2);
+    min-width: 0;
+  }
+  .fcl-assert {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    font-size: var(--fs-xs);
+    color: var(--danger);
+  }
+  .fcl-assert.pass {
+    color: var(--success);
+  }
+  .fcl-open {
+    align-self: flex-start;
+  }
+  .fcl-step .num {
+    white-space: nowrap;
   }
   .fcl-ev-head {
     display: flex;

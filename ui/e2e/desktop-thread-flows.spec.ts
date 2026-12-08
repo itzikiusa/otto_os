@@ -709,6 +709,56 @@ test('Checklist: a stuck check waits for a decision, evidence opens, checks chan
   expect(errors, 'no page errors').toEqual([]);
 });
 
+test('Checklist: an api check shows the daemon\'s API client run, step by step, and opens its automation', async ({ page }) => {
+  test.setTimeout(120_000);
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  const m = await setup(page, 'replies');
+  m.runPatch = { status: 'running', current_step_id: 's4', goal: 'The notes API serves the 0.8 notes' };
+  const steps = [
+    { name: 'health', method: 'GET', url: 'http://127.0.0.1:8080/health', status: 200, duration_ms: 4, ok: true, assertions: [{ desc: 'status eq 200', passed: true }], response_excerpt: '{"ok":true}', error: null },
+    { name: 'notes', method: 'GET', url: 'http://127.0.0.1:8080/notes/0.8', status: 200, duration_ms: 31, ok: false,
+      assertions: [{ desc: 'status eq 200', passed: true }, { desc: '$.title eq "0.8"', passed: false }], response_excerpt: '{"title":"0.7","items":[]}', error: null },
+  ];
+  m.checks = [
+    check('c1', 1, {
+      title: 'GET /notes/0.8 returns the 0.8 notes', kind: 'api', priority: 'high', status: 'failed', attempts: 1, how: 'npm start, port 8080',
+      requests: [{ name: 'health', url: '{{base_url}}/health' }, { name: 'notes', method: 'GET', url: '{{base_url}}/notes/0.8' }],
+      evidence: [evidence({ kind: 'http', summary: 'Failed: notes.', session_id: null, api: { automation_id: 'auto1', run_id: 'run9', passed: false, session_id: 's1', at: TS, steps } })],
+    }),
+  ];
+  await page.goto('/#/threads/flow-root');
+  const banner = page.getByTestId('thread-flow-banner');
+  await expect(banner).toBeVisible({ timeout: 45_000 });
+  await banner.getByRole('button', { name: 'Monitor' }).click();
+  const list = page.getByTestId('thread-flow-monitor').getByTestId('flow-checklist');
+  const row = list.getByTestId('flow-check-c1');
+  await row.locator('.fcl-toggle').click();
+  await expect(row).toContainText('Requests GET {{base_url}}/health · GET {{base_url}}/notes/0.8');
+  const run = row.getByTestId('flow-api-steps');
+  await expect(run.locator('li')).toHaveCount(2);
+  await expect(run.locator('li').nth(1)).toContainText('GET http://127.0.0.1:8080/notes/0.8 · 200 · 31 ms');
+  await expect(run.locator('li').nth(1)).toContainText('$.title eq "0.8"');
+  await expect(run.locator('li').nth(1)).toContainText('{"title":"0.7","items":[]}');
+  await shoot(page, 'flow-checklist-api-run');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByTestId('thread-flow-banner').getByRole('button', { name: 'Monitor' }).click();
+  const narrow = page.getByTestId('flow-checklist').getByTestId('flow-check-c1');
+  if (!(await narrow.getByTestId('flow-api-steps').isVisible())) await narrow.locator('.fcl-toggle').click();
+  await narrow.getByTestId('flow-api-steps').scrollIntoViewIfNeeded();
+  await expect(narrow.getByTestId('flow-api-steps')).toBeVisible();
+  expect(await narrow.getByTestId('flow-api-steps').evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  await shoot(page, 'flow-checklist-api-run-narrow');
+  // Keyboard: the link is reachable and opens the automation in the API client.
+  const open = narrow.getByTestId('flow-api-open');
+  await open.focus();
+  await expect(open).toBeFocused();
+  await expect(open).toHaveAttribute('href', '#/api/automation/auto1');
+  await page.keyboard.press('Enter');
+  await expect(page).toHaveURL(/#\/api\/automation\/auto1/);
+  expect(errors).toEqual([]);
+});
+
 test('real daemon: 11 built-in presets, a custom preset + shortcut and a built-in override persist across reloads, reset and delete', async ({ page }) => {
   test.setTimeout(180_000);
   const { ctx, base } = await apiCtx();

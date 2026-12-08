@@ -975,3 +975,20 @@ test('presetCheckProblem applies the daemon\'s rules to a preset check', () => {
   assert.match(model.presetCheckProblem({ ...metric, metric: { ...metric.metric, target: NaN } }), /numeric target/);
   assert.match(model.presetCheckProblem({ ...metric, metric: null }), /numeric target/);
 });
+
+test('apiEvidence turns the daemon\'s API client run into step rows and an automation link', () => {
+  const ev = { round: 1, kind: 'http', passed: false, summary: '', command: null, exit_code: null, output_tail: '', value: null, files: [], session_id: 's1', at: '',
+    api: { automation_id: 'a/1', run_id: 'r1', passed: false, session_id: 's1', at: '', steps: [
+      { name: 'health', method: 'GET', url: 'http://127.0.0.1:8080/health', status: 200, duration_ms: 12, ok: true, assertions: [{ desc: 'status eq 200', passed: true }], response_excerpt: '{"ok":true}', error: null },
+      { name: 'broken', method: 'POST', url: 'http://127.0.0.1:8080/x', status: null, duration_ms: 3, ok: false, assertions: [], response_excerpt: null, error: 'connection refused' },
+    ] } };
+  const v = plainOf(model.apiEvidence(ev));
+  assert.equal(v.href, '#/api/automation/a%2F1');
+  assert.deepEqual(v.steps.map((s: { status: string; time: string; ok: boolean }) => [s.status, s.time, s.ok]), [['200', '12 ms', true], ['no response', '3 ms', false]]);
+  assert.deepEqual(v.steps[0].checks, [{ desc: 'status eq 200', passed: true }]);
+  assert.equal(v.steps[1].error, 'connection refused');
+  assert.equal(model.apiEvidence({ ...ev, api: undefined }), null);
+  const api = { title: 'Health', kind: 'api', priority: 'high' };
+  assert.match(model.presetCheckProblem(api), /command/);
+  assert.equal(model.presetCheckProblem({ ...api, requests: [{ name: 'health', url: '{{base_url}}/health' }] }), null);
+});

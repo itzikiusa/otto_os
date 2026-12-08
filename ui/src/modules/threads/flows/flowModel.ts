@@ -3,6 +3,7 @@
 // unit/thread-flows.test.ts loads it (its one import, lib/plural, is pure too).
 import type {
   FlowAgentStatus,
+  FlowCheckEvidence,
   FlowFindingSeverity,
   FlowFindingStatus,
   FlowPreset,
@@ -552,6 +553,35 @@ export function evidencePath(c: Pick<ThreadFlowCheck, 'run_id' | 'id'>, round: n
   return `/thread-flows/${e(c.run_id)}/checks/${e(c.id)}/evidence/${round}/${e(name)}`;
 }
 
+/** An api check's run by the daemon as Checklist rows, and its automation's link in the API client. */
+export function apiEvidence(ev: FlowCheckEvidence): { href: string; steps: ApiEvidenceStep[] } | null {
+  const run = ev.api;
+  if (!run) return null;
+  return {
+    href: `#/api/automation/${encodeURIComponent(run.automation_id)}`,
+    steps: run.steps.map((s) => ({
+      method: s.method,
+      url: s.url,
+      status: s.status == null ? 'no response' : String(s.status),
+      time: `${s.duration_ms} ms`,
+      ok: s.ok,
+      checks: (s.assertions ?? []).map((a) => ({ desc: a.desc, passed: a.passed })),
+      excerpt: s.response_excerpt ?? '',
+      error: s.error,
+    })),
+  };
+}
+export interface ApiEvidenceStep {
+  method: string;
+  url: string;
+  status: string;
+  time: string;
+  ok: boolean;
+  checks: { desc: string; passed: boolean }[];
+  excerpt: string;
+  error: string | null;
+}
+
 /** How the checklist shows an evidence file: a thumbnail, a sandboxed page, or a file to open. */
 export function evidenceView(name: string): 'image' | 'html' | 'file' {
   if (/\.(png|jpe?g|gif|webp)$/i.test(name)) return 'image';
@@ -637,7 +667,8 @@ type ThreadFlowComparison = NonNullable<ThreadFlowRun['comparison']>[number];
 /** Why a preset's standing check cannot be saved (the daemon's own rules), or null. */
 export function presetCheckProblem(c: FlowPresetCheck): string | null {
   if (!c.title.trim()) return 'Say what must be true.';
-  if ((c.kind === 'command' || c.kind === 'api' || c.kind === 'metric') && !c.command?.trim()) return 'A command, API or metric check needs the command that decides it.';
+  const planned = c.kind === 'api' && (c.requests?.length ?? 0) > 0;
+  if ((c.kind === 'command' || c.kind === 'api' || c.kind === 'metric') && !planned && !c.command?.trim()) return 'A command or metric check needs the command that decides it; an API check its command or its requests.';
   if (c.kind === 'metric' && (!c.metric?.name.trim() || !Number.isFinite(c.metric.target))) return 'A metric needs a name and a numeric target.';
   return null;
 }

@@ -88,7 +88,7 @@ is judged:
 | Kind | Passes when |
 |---|---|
 | Command | The command runs and exits 0. |
-| API | A request, run as a command, returns the expected fields. |
+| API | Requests on `{{base_url}}` that the daemon runs through the API client (the verifier starts the service), or a command that sends the request, return the expected fields. |
 | UI | The verifier captures at least one screenshot this round, using what your repository can already run (Playwright, its own end-to-end tests). When nothing can capture it, the check is yours to judge instead. |
 | Metric | A measuring command reports a number that meets the target. Otto reads the number from the command's own output; an agent's stated figure never counts. |
 | Code reading | An agent that did not write the change confirms it in the code and cites file and line. |
@@ -123,7 +123,9 @@ Open a row to see its evidence, newest round first: the command, its exit
 code and the end of its output; the measured value against the baseline and
 target; screenshots as thumbnails that open large; HTML snapshots of the page being
 judged, shown in a sandboxed frame with scripts off, that also open large;
-and a link to the verifier's thread. The last three rounds are kept on the check. Files are kept
+an API check's run by the daemon, each request with its method, URL, status,
+time, assertions ✓/✗ and the start of the response, with **Open in API client**
+to open the automation; and a link to the verifier's thread. The last three rounds are kept on the check. Files are kept
 with the run and removed when the run is deleted.
 
 ### When a check keeps failing
@@ -325,7 +327,8 @@ activity and still consumes its active-time allowance.
   governed write tools are `otto.start_thread_flow`, `otto.control_thread_flow`,
   `otto.answer_flow_question`, `otto.update_flow_task`,
   `otto.update_flow_check` (add, edit or decide on a check) and
-  `otto.report_flow_finding`. Workspace-pinned tokens supply the workspace
+  `otto.report_flow_finding`. A flow's verifier runs an API check's requests
+  with `otto.run_flow_api_check` (its own run's checks only, loopback only). Workspace-pinned tokens supply the workspace
   constraint on run-ID calls.
   [Thread Flows REST and MCP contract](../contracts/api.md#thread-flows) · [MCP Control Plane](./mcp-control-plane.md)
 
