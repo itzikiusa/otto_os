@@ -394,6 +394,9 @@ pub const UNTRACKED_OMITTED_MARKER: &str = "(diff omitted: ";
 /// drained and dropped.
 pub(crate) const GIT_STDOUT_CAP: usize = 128 * 1024 * 1024;
 
+/// How long the pipes may stay open after git exited ([`LocalGit::spawn_capture`]).
+const PIPE_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// stderr retained for error text; anything past it is drained and dropped.
 pub(crate) const GIT_STDERR_CAP: usize = 1024 * 1024;
 
@@ -517,6 +520,8 @@ async fn read_stderr_capped(mut stderr: tokio::process::ChildStderr) -> std::io:
 /// `Internal("spawn git: …")`) or I/O while collecting (`io_err`).
 enum SpawnErr {
     Spawn(String),
+    /// The git binary itself is missing (G-051).
+    NoGit,
     Io(std::io::Error),
 }
 
@@ -1443,6 +1448,16 @@ impl LocalGit {
                 base_config
             };
             cmd.env("GIT_CONFIG_PARAMETERS", config);
+            if HOOK_VERBS.contains(&verb_owned.as_str()) {
+                // Hooks and ssh keep the person's character set; only git's
+                // own messages (which the error mapping matches) stay
+                // English (G-048). `LC_ALL` would override both: it moves to
+                // `LANG`.
+                cmd.env_remove("LC_ALL").env("LC_MESSAGES", "C");
+                if let Some(all) = std::env::var_os("LC_ALL").filter(|v| !v.is_empty()) {
+                    cmd.env("LANG", all);
+                }
+            }
             if class == SpawnClass::LocalRead {
                 // A read must never take `index.lock`: `git status` otherwise
                 // refreshes the index opportunistically, and an agent's concurrent
@@ -1453,7 +1468,10 @@ impl LocalGit {
             if stdin.is_some() {
                 cmd.stdin(Stdio::piped());
             }
-            let mut child = cmd.spawn().map_err(|e| SpawnErr::Spawn(e.to_string()))?;
+            let mut child = cmd.spawn().map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound if repo.is_dir() => SpawnErr::NoGit,
+                _ => SpawnErr::Spawn(e.to_string()),
+            })?;
             // stdin is written INSIDE `collect`, concurrently with the readers and
             // under the time budget: written up front, a large patch could block
             // forever on a full pipe (git waiting on its own full stdout), and an
@@ -1477,15 +1495,38 @@ impl LocalGit {
                 }
                 // `si` drops here → EOF; git blocks reading otherwise.
             };
-            let (fed, so, se) = tokio::join!(
-                feed,
-                read_stdout_capped(stdout, &mut limit, kill_pid),
-                read_stderr_capped(stderr)
-            );
+            let readers = async {
+                tokio::join!(
+                    feed,
+                    read_stdout_capped(stdout, &mut limit, kill_pid),
+                    read_stderr_capped(stderr)
+                )
+            };
+            let mut readers = std::pin::pin!(readers);
+            // A helper git (or its hook) left running in the background can
+            // hold the pipes open after git exited: once git is gone, give
+            // the pipes a moment, then end its group (G-049) instead of
+            // reporting a finished commit as a timeout.
+            let (waited, (fed, so, se)) = tokio::select! {
+                r = &mut readers => (child.wait().await, r),
+                st = child.wait() => {
+                    let r = match tokio::time::timeout(PIPE_GRACE, &mut readers).await {
+                        Ok(r) => r,
+                        Err(_) => {
+                            // SAFETY: our own process group (`process_group(0)`).
+                            unsafe {
+                                libc::kill(-pid, libc::SIGKILL);
+                            }
+                            readers.await
+                        }
+                    };
+                    (st, r)
+                }
+            };
             let (stdout, cut) = so.map_err(SpawnErr::Io)?;
             let stderr = se.map_err(SpawnErr::Io)?;
             fed.map_err(SpawnErr::Io)?;
-            let mut status = child.wait().await.map_err(SpawnErr::Io)?;
+            let mut status = waited.map_err(SpawnErr::Io)?;
             if class != SpawnClass::LocalRead {
                 WRITE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
@@ -1505,6 +1546,11 @@ impl LocalGit {
         let lift = |r: std::result::Result<_, SpawnErr>| {
             r.map_err(|e| match e {
                 SpawnErr::Spawn(m) => Error::Internal(format!("spawn git: {m}")),
+                SpawnErr::NoGit => Error::Conflict(
+                    "git was not found: install Git (on macOS: xcode-select --install) and make \
+                     sure it is on PATH"
+                        .into(),
+                ),
                 SpawnErr::Io(e) => io_err(e),
             })
         };

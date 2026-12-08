@@ -91,6 +91,24 @@ pub(crate) fn local_refusal(msg: &str) -> bool {
     MARKERS.iter().any(|m| lc.contains(m))
 }
 
+/// Local failures that are the person's setup, never the remote's (G-051):
+/// a 409 with the next step instead of a 502 "provider unavailable".
+const LOCAL_FAILURES: [(&str, &str); 4] = [
+    (
+        "please tell me who you are",
+        "set your name and email (git config user.name and user.email), then commit again",
+    ),
+    (
+        "gpg failed to sign the data",
+        "commit signing failed: unlock your signing key or check user.signingkey, then commit again",
+    ),
+    (
+        "is not fully merged",
+        "the branch has commits no other branch has; delete it with force to drop them",
+    ),
+    ("no such path", "the file does not exist in that revision"),
+];
+
 /// Stable prefix of the 409 a non-fast-forward push rejection maps to. The UI
 /// matches on it to offer "Pull" / "Force push with lease…" instead of a dead
 /// end — keep it in sync with `ui/src/modules/git/push-errors.ts`.
@@ -207,6 +225,10 @@ pub(crate) fn upstream_err(stderr: &str, stdout: &str, code: Option<i32>) -> Err
             "not a Git repository any more — the folder has no .git (moved or deleted?): {pick}"
         ));
     }
+    let lc = full.to_ascii_lowercase();
+    if let Some((_, next)) = LOCAL_FAILURES.iter().find(|(m, _)| lc.contains(m)) {
+        return Error::Conflict(format!("{pick} — {next}"));
+    }
     if local_refusal(&full) {
         // git lists the files after "…would be overwritten by checkout:".
         let files: Vec<&str> = stderr
@@ -252,6 +274,21 @@ mod tests {
                     .contains(broken.trim_start_matches("fatal: ")),
                 "{err}"
             );
+        }
+    }
+
+    /// G-051: identity, signing, unmerged-branch and missing-path failures
+    /// are 409s with a next step, never a 502.
+    #[test]
+    fn local_setup_failures_are_conflicts_with_a_next_step() {
+        for (stderr, next) in [
+            ("Author identity unknown\n\n*** Please tell me who you are.\n\nRun\n\n  git config --global user.email", "user.email"),
+            ("error: gpg failed to sign the data\nfatal: failed to write commit object", "signing"),
+            ("error: the branch 'x' is not fully merged.\nIf you are sure you want to delete it", "force"),
+            ("fatal: no such path 'gone.txt' in HEAD", "revision"),
+        ] {
+            let err = upstream_err(stderr, "", Some(128));
+            assert!(matches!(&err, Error::Conflict(m) if m.contains(next)), "{stderr}: {err:?}");
         }
     }
 

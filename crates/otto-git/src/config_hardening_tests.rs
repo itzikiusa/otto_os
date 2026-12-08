@@ -393,3 +393,64 @@ async fn repo_auto_gc_is_off_inside_daemon_git() {
         .map(|_| ());
     assert!(got.is_ok(), "{got:?}");
 }
+
+/// G-048: a hook sees the person's locale (no forced `LC_ALL=C`) while git's
+/// own messages stay English for the error mapping.
+#[tokio::test]
+async fn hooks_keep_the_locale_and_git_messages_stay_english() {
+    let (tmp, repo) = repo();
+    let seen = tmp.path().join("seen");
+    let hook = repo.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\necho \"[$LC_ALL][$LC_MESSAGES]\" > '{}'\n", seen.display()),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let git = LocalGit::new(&repo);
+    git.run(&["commit", "--allow-empty", "-m", "c"]).await.expect("commit");
+    assert_eq!(std::fs::read_to_string(&seen).unwrap().trim(), "[][C]");
+}
+
+/// G-049: a hook that leaves a background child holding git's stdout must
+/// not turn a finished commit into a timeout, and the child is ended.
+#[tokio::test]
+async fn a_hook_child_holding_the_pipe_does_not_stall_the_commit() {
+    let (tmp, repo) = repo();
+    let pid_file = tmp.path().join("bg.pid");
+    let hook = repo.join(".git/hooks/post-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\nsleep 60 &\necho $! > '{}'\nexit 0\n", pid_file.display()),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let git = LocalGit::new(&repo).with_budget(std::time::Duration::from_secs(10));
+    let started = std::time::Instant::now();
+    let got = git.run(&["commit", "--allow-empty", "-m", "c"]).await;
+    assert!(got.is_ok(), "{got:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(4), "{:?}", started.elapsed());
+    let pid = std::fs::read_to_string(&pid_file).unwrap();
+    let alive = std::process::Command::new("kill")
+        .args(["-0", pid.trim()])
+        .status()
+        .unwrap()
+        .success();
+    assert!(!alive, "the hook's background child still runs");
+}
+
+/// G-051: a missing git binary is a 409 that says to install git, not a 500.
+#[tokio::test]
+async fn a_missing_git_binary_is_a_typed_error() {
+    let (_tmp, repo) = repo();
+    let git = LocalGit::new(&repo).with_git_bin("/nonexistent/otto-no-git");
+    let err = git.run(&["status"]).await.unwrap_err();
+    assert!(
+        matches!(&err, otto_core::Error::Conflict(m) if m.contains("install Git")),
+        "{err:?}"
+    );
+}
