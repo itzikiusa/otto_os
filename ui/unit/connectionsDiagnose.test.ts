@@ -118,9 +118,8 @@ test('an earlier diagnosis thread of the same connection is reused: open before 
   assert.equal(d.pickDiagnoseThread([rows[0]], 'c1'), null);
 });
 
-test('password on the command line: clickhouse with a password, mongodb with one in the URI', () => {
-  assert.equal(w.argvExposure('clickhouse', '', true), 'clickhouse');
-  assert.equal(w.argvExposure('clickhouse', '', false), null);
+test('password on the command line: mongodb with one in the URI, never clickhouse (CLICKHOUSE_PASSWORD env)', () => {
+  assert.equal(w.argvExposure('clickhouse', '', true), null);
   assert.equal(w.argvExposure('mongodb', 'mongodb://app:{secret}@h/db', false), 'mongodb');
   assert.equal(w.argvExposure('mongodb', 'mongodb://app:pw@h/db', false), 'mongodb');
   assert.equal(w.argvExposure('mongodb', 'mongodb://h/db?appName=a:b@c', true), null);
@@ -134,8 +133,7 @@ test('a Test that reports warn_argv decides the warning, true or false; otherwis
   assert.equal(w.argvWarningFor('mongodb', false, 'mongodb://app:{secret}@h/db', true), null);
   // The daemon says yes for a kind the rule does not know (a custom template with {secret}).
   assert.match(w.argvWarningFor('custom', true, '', true), /command line/);
-  assert.match(w.argvWarningFor('clickhouse', true, '', false), /clickhouse-client/);
   // No verdict (the driver-backed DB test): the local rule.
-  assert.match(w.argvWarningFor('clickhouse', undefined, '', true), /clickhouse-client/);
+  assert.equal(w.argvWarningFor('clickhouse', undefined, '', true), null);
   assert.equal(w.argvWarningFor('clickhouse', undefined, '', false), null);
 });

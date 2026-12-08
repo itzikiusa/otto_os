@@ -99,7 +99,7 @@ create/update via `validate_params`, which simply tries to build the command.
 | `postgres` | `host` | `port`, `user`, `db`, `jump`, `identity_file` | `psql` | `PGPASSWORD` env |
 | `redis` | `host` | `port`, `db` (→ `-n`), `jump`, `identity_file` | `redis-cli` | `REDISCLI_AUTH` env |
 | `mongodb` | `conn_string` | (`{secret}` placeholder inside the URI) | `mongosh` | substituted into the URI |
-| `clickhouse` | `host` | `port`, `user`, `db`, `jump`, `identity_file` | `clickhouse-client` | `--password <x>` argv ⚠️ |
+| `clickhouse` | `host` | `port`, `user`, `db`, `jump`, `identity_file` | `clickhouse-client` | `CLICKHOUSE_PASSWORD` env |
 | `custom` | `command_template` | any `{placeholder}` keys + `{secret}` | parsed from template | `{secret}` substitution |
 
 Notes:
@@ -114,12 +114,14 @@ Notes:
   contains the literal token `{secret}`, the stored secret is substituted in
   (`mongodb://app:{secret}@host/db`); a `{secret}` reference with no stored secret
   is a real `400`. Atlas `mongodb+srv://…` URIs are fully supported.
-- **Password on the command line (`warn_argv`).** Two terminal kinds put the
+- **Password on the command line (`warn_argv`).** **MongoDB** puts the
   password in argv, where other users of the same machine can see it in the
-  process list: **ClickHouse** whenever a password is stored (`clickhouse-client`
-  has **no** env or stdin password channel), and **MongoDB** when its
-  `conn_string` carries a password — inline (`user:pw@`) or as `{secret}` —
-  because `mongosh` takes the whole URI as an argument. The builder returns
+  process list, when its `conn_string` carries one — inline (`user:pw@`) or as
+  `{secret}` — because `mongosh` takes the whole URI as an argument.
+- **Jump host (`jump`).** The client runs on the jump host, where env vars do
+  not travel and argv is visible to every user: MySQL gets `-p`, ClickHouse
+  `--ask-password`, and MongoDB its URI without the password, so each client
+  prompts in the terminal instead. The builder returns
   `warn_argv = true` and the connection form shows a warning: from the Test's
   `warn_argv` when the probe reported one, otherwise from the same rule applied
   to the form's values. The Database Explorer's native drivers are not affected.
@@ -492,8 +494,7 @@ removes its env file from every cwd.
 - ✅ SFTP browse/read/transfer with a warm multiplexed connection and a hard
   control-char guard.
 - ✅ `prod` / `read_only` write-gating (DB Explorer) with PATCH-safe semantics.
-- ⚠️ **Some terminal passwords are in argv** (`warn_argv`) — ClickHouse
-  (`clickhouse-client` exposes no env/stdin password channel) and MongoDB whose
+- ⚠️ **Some terminal passwords are in argv** (`warn_argv`) — MongoDB whose
   URI carries a password (`mongosh` takes the URI as an argument). The form warns.
 - ⚠️ SFTP transfers touch the **daemon host's** disk (your Mac), not the browser
   client's — intended, since the daemon is local, but worth knowing for remote/PWA
@@ -515,9 +516,9 @@ removes its env file from every cwd.
 - **Secrets in the Keychain only.** The SQLite state DB stores an opaque
   `secret_ref` (`conn-<id>`); the secret itself lives in the macOS Keychain and is
   fetched only at open/test time. It is never serialized back to the client.
-- **Terminal credential channels.** MySQL/Redis use environment variables; SSH
-  uses keys/agent. ClickHouse terminal passwords, and MongoDB URIs that carry a
-  password (inline or via `{secret}`), appear in argv (`warn_argv`; the form
+- **Terminal credential channels.** MySQL/Postgres/Redis/ClickHouse use
+  environment variables; SSH uses keys/agent. MongoDB URIs that carry a
+  password (inline or via `{secret}`) appear in argv (`warn_argv`; the form
   warns). Native DB tests avoid the CLI argv channel.
 - **Test-connect error redaction** scrubs userinfo and `--password`/`-p` argv
   before surfacing stderr.

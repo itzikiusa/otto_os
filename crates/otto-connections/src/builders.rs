@@ -1,7 +1,7 @@
 //! Command builders per connection kind (spec §7.2).
 //!
 //! Secrets are injected via env vars or placeholder substitution — never in
-//! argv except `clickhouse-client`, which is flagged with `warn_argv=true`.
+//! argv except a MongoDB URI that carries one, flagged with `warn_argv=true`.
 
 use otto_core::domain::{Connection, ConnectionKind, Environment};
 use otto_core::{Error, Result};
@@ -184,7 +184,7 @@ pub async fn build_command_async(
 
 /// Build the terminal command for a connection. Returns the spec plus
 /// `warn_argv`: true when the secret unavoidably appears in argv
-/// (clickhouse-client, and mongosh when its URI carries a password).
+/// (mongosh when its URI carries a password, a custom `{secret}` template).
 pub fn build_command(conn: &Connection, secret: Option<&str>) -> Result<(CommandSpec, bool)> {
     let cfg = user_ssh_config();
     build_command_with_ssh_config(conn, secret, cfg.as_deref())
@@ -339,11 +339,23 @@ fn build_command_with_ssh_config(
             // the spawn (the PTY starts later, elsewhere) with nothing to delete
             // it. So a URI carrying a password is flagged like
             // clickhouse-client's, and the UI warns.
-            let warn_argv = template.contains("{secret}")
-                || matches!(
-                    otto_core::connection_credentials::extract_password(template),
-                    Ok(Some(_))
-                );
+            let inline = otto_core::connection_credentials::extract_password(template);
+            if runs_on_jump_host(p) {
+                // On a jump host the URI would sit in a shared machine's ps
+                // output: send it without the password so mongosh prompts.
+                let base = match inline {
+                    Ok(Some((t, _))) => t,
+                    _ => template.to_string(),
+                };
+                let spec = CommandSpec {
+                    program: "mongosh".into(),
+                    args: vec![base.replace(":{secret}@", "@")],
+                    cwd: None,
+                    env: vec![],
+                };
+                return Ok((maybe_wrap_ssh_tunnel(p, spec, "mongodb", user_ssh_cfg)?, false));
+            }
+            let warn_argv = template.contains("{secret}") || matches!(inline, Ok(Some(_)));
             let conn_string = if template.contains("{secret}") {
                 let secret = secret.ok_or_else(|| {
                     Error::Invalid(
@@ -384,13 +396,12 @@ fn build_command_with_ssh_config(
                 args.push("-u".into());
                 args.push(user.into());
             }
-            let mut warn_argv = false;
-            if let Some(pw) = secret {
-                // clickhouse-client has no env/stdin password channel — argv
-                // is the only option; flagged so the UI shows a warning.
-                args.push("--password".into());
-                args.push(pw.to_string());
-                warn_argv = true;
+            let mut env = Vec::new();
+            if secret.is_some() && runs_on_jump_host(p) {
+                // ssh drops the env on the way to the jump host: prompt there.
+                args.push("--ask-password".into());
+            } else if let Some(pw) = secret {
+                env.push(("CLICKHOUSE_PASSWORD".to_string(), pw.to_string()));
             }
             if let Some(db) = opt_str(p, "db") {
                 args.push("-d".into());
@@ -402,12 +413,12 @@ fn build_command_with_ssh_config(
                     program: "clickhouse-client".into(),
                     args,
                     cwd: None,
-                    env: vec![],
+                    env,
                 },
                 "clickhouse",
                 user_ssh_cfg,
             )?;
-            Ok((spec, warn_argv))
+            Ok((spec, false))
         }
         ConnectionKind::Postgres => {
             let host = match opt_str(p, "host") {
@@ -872,7 +883,7 @@ mod tests {
     }
 
     #[test]
-    fn clickhouse_password_in_argv_warns() {
+    fn clickhouse_password_via_env_never_argv() {
         let c = conn(
             ConnectionKind::Clickhouse,
             json!({"host":"ch1","port":9000,"user":"default","db":"analytics"}),
@@ -888,13 +899,15 @@ mod tests {
                 "9000",
                 "-u",
                 "default",
-                "--password",
-                "pw",
                 "-d",
                 "analytics"
             ]
         );
-        assert!(warn);
+        assert_eq!(
+            spec.env,
+            vec![("CLICKHOUSE_PASSWORD".to_string(), "pw".to_string())]
+        );
+        assert!(!warn);
     }
 
     #[test]
@@ -948,14 +961,36 @@ mod tests {
         );
         let (spec, warn) = build_command(&c, Some("pw")).unwrap();
         assert_eq!(spec.program, "ssh");
-        assert!(warn);
+        assert!(!warn);
         let sep = spec.args.iter().position(|a| a == "--").unwrap();
         assert_eq!(spec.args[sep - 1], "ops@bastion.internal");
         assert_eq!(spec.args[sep + 1], "mongosh");
+        // No password on the jump host's command line: mongosh prompts.
         assert_eq!(
             spec.args[sep + 2],
-            "'mongodb://app:pw@m1:27017/db?retryWrites=true&authSource=admin'"
+            "'mongodb://app@m1:27017/db?retryWrites=true&authSource=admin'"
         );
+        // An inline password (a profile not yet migrated) is dropped too.
+        let inline = conn(
+            ConnectionKind::Mongodb,
+            json!({"conn_string": "mongodb://app:s3cret@m1/db", "jump": "bastion"}),
+        );
+        let (spec, _) = build_command(&inline, None).unwrap();
+        assert!(!spec.args.iter().any(|a| a.contains("s3cret")));
+        assert!(spec.args.iter().any(|a| a == "mongodb://app@m1/db"));
+    }
+
+    #[test]
+    fn clickhouse_tunneled_via_jump_prompts_for_the_password() {
+        let c = conn(
+            ConnectionKind::Clickhouse,
+            json!({"host":"ch.internal","user":"u","jump":"bastion"}),
+        );
+        let (spec, warn) = build_command(&c, Some("s3cret")).unwrap();
+        assert!(!spec.args.iter().any(|a| a.contains("s3cret")));
+        assert!(spec.env.is_empty());
+        assert!(spec.args.iter().any(|a| a == "--ask-password"));
+        assert!(!warn);
     }
 
     #[test]
@@ -1051,11 +1086,10 @@ mod tests {
             json!({"host":"ch.internal","user":"a b","db":"x;touch /tmp/p","jump":"bastion"}),
         );
         let (spec, warn) = build_command(&c, Some("p$w'd")).unwrap();
-        assert!(warn, "clickhouse password is still in argv");
+        assert!(!warn, "the jump host prompts for the password");
         let dash = spec.args.iter().position(|a| a == "--").unwrap();
         let remote = &spec.args[dash + 1..];
         assert_eq!(remote[0], "clickhouse-client");
-        // Failure messages never print `remote`: it carries the password.
         assert!(remote.contains(&"'a b'".to_string()), "user not quoted");
         assert!(
             remote.contains(&"'x;touch /tmp/p'".to_string()),
@@ -1072,8 +1106,7 @@ mod tests {
                 "ch.internal",
                 "-u",
                 "a b",
-                "--password",
-                "p$w'd",
+                "--ask-password",
                 "-d",
                 "x;touch /tmp/p"
             ]
