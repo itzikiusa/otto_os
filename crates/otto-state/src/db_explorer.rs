@@ -63,8 +63,10 @@ fn redact_credentials(statement: &str) -> std::borrow::Cow<'_, str> {
         .expect("valid regex")
     });
     static REDIS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?im)^([ \t]*(?:AUTH|CONFIG[ \t]+SET[ \t]+(?:requirepass|masterauth))[ \t]+)\S.*$")
-            .expect("valid regex")
+        Regex::new(
+            r"(?im)^([ \t]*(?:AUTH|CONFIG[ \t]+SET[ \t]+(?:requirepass|masterauth))[ \t]+)\S.*$",
+        )
+        .expect("valid regex")
     });
     let sql = SQL.replace_all(statement, "${1}'***'");
     if !REDIS.is_match(&sql) {
@@ -865,14 +867,32 @@ mod tests {
     #[test]
     fn credentials_are_redacted_before_history() {
         for (input, want) in [
-            ("CREATE USER 'bob'@'%' IDENTIFIED BY 's3cr''et'", "CREATE USER 'bob'@'%' IDENTIFIED BY '***'"),
-            ("ALTER USER bob IDENTIFIED WITH caching_sha2_password BY \"pw\"", "ALTER USER bob IDENTIFIED WITH caching_sha2_password BY '***'"),
-            ("SET PASSWORD FOR 'bob'@'%' = 'pw'", "SET PASSWORD FOR 'bob'@'%' = '***'"),
-            ("ALTER ROLE bob WITH ENCRYPTED PASSWORD 'pw' VALID UNTIL 'infinity'", "ALTER ROLE bob WITH ENCRYPTED PASSWORD '***' VALID UNTIL 'infinity'"),
+            (
+                "CREATE USER 'bob'@'%' IDENTIFIED BY 's3cr''et'",
+                "CREATE USER 'bob'@'%' IDENTIFIED BY '***'",
+            ),
+            (
+                "ALTER USER bob IDENTIFIED WITH caching_sha2_password BY \"pw\"",
+                "ALTER USER bob IDENTIFIED WITH caching_sha2_password BY '***'",
+            ),
+            (
+                "SET PASSWORD FOR 'bob'@'%' = 'pw'",
+                "SET PASSWORD FOR 'bob'@'%' = '***'",
+            ),
+            (
+                "ALTER ROLE bob WITH ENCRYPTED PASSWORD 'pw' VALID UNTIL 'infinity'",
+                "ALTER ROLE bob WITH ENCRYPTED PASSWORD '***' VALID UNTIL 'infinity'",
+            ),
             ("AUTH default hunter2", "AUTH ***"),
             ("GET k\nauth hunter2\nGET j", "GET k\nauth ***\nGET j"),
-            ("CONFIG SET requirepass hunter2", "CONFIG SET requirepass ***"),
-            ("SELECT password FROM users WHERE password = 'x'", "SELECT password FROM users WHERE password = 'x'"),
+            (
+                "CONFIG SET requirepass hunter2",
+                "CONFIG SET requirepass ***",
+            ),
+            (
+                "SELECT password FROM users WHERE password = 'x'",
+                "SELECT password FROM users WHERE password = 'x'",
+            ),
             ("CONFIG SET maxmemory 1gb", "CONFIG SET maxmemory 1gb"),
         ] {
             assert_eq!(redact_credentials(input), want, "{input}");

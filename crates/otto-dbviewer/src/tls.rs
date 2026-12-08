@@ -192,7 +192,12 @@ fn pem_dir() -> Result<&'static Path> {
 
 fn claim_pem_dir(root: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
     use std::os::unix::fs::DirBuilderExt;
-    let mkdir = |p: &Path| std::fs::DirBuilder::new().recursive(true).mode(0o700).create(p);
+    let mkdir = |p: &Path| {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(p)
+    };
     mkdir(root)?;
     let name = format!("otto-dbv-{}", std::process::id());
     let lock = std::fs::File::create(root.join(format!("{name}.lock")))?;
@@ -529,9 +534,15 @@ mod tests {
         live.lock().unwrap();
 
         let (dir, _lock) = claim_pem_dir(root.path()).unwrap();
-        assert!(!p("otto-dbv-key-0123.pem").exists(), "legacy flat key removed");
+        assert!(
+            !p("otto-dbv-key-0123.pem").exists(),
+            "legacy flat key removed"
+        );
         assert!(!p("otto-dbv-2").exists() && !p("otto-dbv-2.lock").exists());
-        assert!(p("otto-dbv-1/otto-dbv-key-0123.pem").exists(), "a live process keeps its files");
+        assert!(
+            p("otto-dbv-1/otto-dbv-key-0123.pem").exists(),
+            "a live process keeps its files"
+        );
         let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
         let key = temp_pem_in(&dir, "key", KEY).unwrap();
