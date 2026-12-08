@@ -130,7 +130,7 @@ test('G-335: a walk to an abbreviated sha finds its commit, and the jump selects
   assert.equal(d.heldSha('abcdef9'), null);
 });
 
-function branchMenuItems(b: Record<string, unknown>, worktreeBranch?: string) {
+function branchMenuItems(b: Record<string, unknown>, worktreeBranch?: string, commit?: Record<string, unknown>) {
   const menus: { label?: string; action?: () => void }[][] = [];
   const calls: unknown[][] = [];
   const mod = loadSource(git('graph/graphMenus.ts'), {
@@ -138,6 +138,9 @@ function branchMenuItems(b: Record<string, unknown>, worktreeBranch?: string) {
     '../../../lib/stores/ui.svelte': { ui: {} },
     '../refTracking': loadSource(git('refTracking.ts'), {}),
     '../../../lib/diff/gitBridge.svelte': { gitBridge: { openFileTool: (r: unknown) => calls.push(['openFileTool', r]) } },
+    '../../../lib/stores/git.svelte': { git: { allRepos: [{ id: 'r1', remote_url: 'git@github.com:o/r.git', forge: 'github' }], repos: [] } },
+    '../../../lib/external': { openExternal: () => {} },
+    '../forgeLinks': loadSource(new URL('../src/modules/git/forgeLinks.ts', import.meta.url), {}),
   });
   const wt = new Map(worktreeBranch ? [[worktreeBranch, { path: '/wt', branch: worktreeBranch }]] : []);
   const host = {
@@ -147,7 +150,9 @@ function branchMenuItems(b: Record<string, unknown>, worktreeBranch?: string) {
     baseBranch: 'main', canOpenPr: false, openCreatePr() {}, chipsFor: () => [], setCleanupBase: async () => {},
   };
   const actions = new Proxy({}, { get: (_t, name) => (...args: unknown[]) => calls.push([name, ...args]) });
-  mod.createGraphMenus(host, actions).branchMenu({}, { is_current: false, remote: false, ...b });
+  const m = mod.createGraphMenus(host, actions);
+  if (commit) m.commitMenu({}, commit);
+  else m.branchMenu({}, { is_current: false, remote: false, ...b });
   return { items: menus[0], calls };
 }
 
@@ -244,4 +249,36 @@ test('G-162: a branch menu offers "Compare with <current>", opening base...branc
   items.find((i) => i.label === 'Compare with main')!.action!();
   assert.equal(JSON.stringify(calls), JSON.stringify([['openFileTool', { kind: 'compare', repoId: 'r1', path: '', base: 'main', rev: 'feat' }]]));
   assert.ok(!branchMenuItems({ name: 'main', upstream: null }).items.some((i) => i.label?.startsWith('Compare')));
+});
+
+test('G-173: commit links per forge, incl. ssh, nested GitLab groups, self-hosted GitLab and Bitbucket', () => {
+  const { forgeOf, commitWebUrl } = loadSource(git('forgeLinks.ts'), {});
+  const url = (r: string, f?: string) => commitWebUrl(forgeOf(r, f), 'abc');
+  assert.equal(url('git@github.com:o/r.git'), 'https://github.com/o/r/commit/abc');
+  assert.equal(url('https://github.com/o/r'), 'https://github.com/o/r/commit/abc');
+  assert.equal(url('ssh://git@gitlab.com:22/a/b/c.git'), 'https://gitlab.com/a/b/c/-/commit/abc');
+  assert.equal(url('https://gitlab.corp.io/team/sub/r.git'), 'https://gitlab.corp.io/team/sub/r/-/commit/abc');
+  assert.equal(url('https://me@bitbucket.org/ws/r.git'), 'https://bitbucket.org/ws/r/commits/abc');
+  assert.equal(url('git@code.corp:o/r.git', 'github'), 'https://code.corp/o/r/commit/abc');
+  assert.equal(url('ssh://git@stash.corp:7999/prj/r.git'), null, 'Bitbucket Server: no guess');
+  assert.equal(url(''), null);
+});
+
+test('G-174: #N becomes an issue link, never inside a code span, a URL or a word', () => {
+  const { forgeOf, linkIssues } = loadSource(git('forgeLinks.ts'), {});
+  const f = forgeOf('git@github.com:o/r.git');
+  const parts = linkIssues('fix #12 and `#3` see https://x.io/#4 a#5 (#6)', f);
+  assert.equal(JSON.stringify(parts.filter((p: { href?: string }) => p.href)), JSON.stringify([
+    { text: '#12', href: 'https://github.com/o/r/issues/12' },
+    { text: '#6', href: 'https://github.com/o/r/issues/6' },
+  ]));
+  assert.equal(parts.map((p: { text: string }) => p.text).join(''), 'fix #12 and `#3` see https://x.io/#4 a#5 (#6)');
+  assert.equal(linkIssues('x #1', forgeOf('git@gitlab.com:g/r.git'))[1].href, 'https://gitlab.com/g/r/-/issues/1');
+  assert.equal(linkIssues('x #1', null).length, 1);
+});
+
+test('G-173: the commit menu opens and copies the commit on the forge', () => {
+  const { items } = branchMenuItems({ name: 'x' }, undefined, { sha: 'abc', short_sha: 'abc', subject: 's', parents: [] });
+  assert.ok(items.some((i) => i.label === 'Open commit on GitHub'));
+  assert.ok(items.some((i) => i.label === 'Copy commit link'));
 });

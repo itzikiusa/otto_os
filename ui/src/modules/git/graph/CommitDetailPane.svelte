@@ -17,6 +17,8 @@
   import WipPanel from '../WipPanel.svelte';
   import GraphCommitDiff from '../graph-commit-diff.svelte';
   import RefChip from './RefChip.svelte';
+  import { forgeOf, linkIssues } from '../forgeLinks';
+  import { openExternal } from '../../../lib/external';
   import type { RefChip as Chip } from '../ref-menus';
 
   interface Props {
@@ -117,7 +119,7 @@
     {/if}
     <div class="detail-header">
       <div class="detail-header-main">
-        <h2 class="detail-subject" dir="auto">{commitMessage.subject}</h2>
+        <h2 class="detail-subject" dir="auto">{#each linkIssues(commitMessage.subject, forgeOf(repo?.remote_url, repo?.forge ?? repo?.provider)) as part, i (i)}{#if part.href}<a class="issue-link" href={part.href} title="Open {part.href}" onclick={(e) => { e.preventDefault(); void openExternal(part.href); }}>{part.text}</a>{:else}{part.text}{/if}{/each}</h2>
         {#if commitMessage.body}
           <pre class="detail-body">{commitMessage.body}</pre>
         {/if}
@@ -255,6 +257,7 @@
     flex-shrink: 1;
     min-width: 0;
   }
+  .issue-link { color: var(--accent-text); }
   .detail-subject {
     margin: 0;
     font-size: var(--fs-xl);
