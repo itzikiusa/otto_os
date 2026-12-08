@@ -781,6 +781,16 @@ async fn search_objects(
     Ok(Json(ctx.db().search_objects(&id, &user.id, &req).await?).into_response())
 }
 
+/// An agent's object detail lands in a transcript, so its real data (the
+/// Mongo sample document, the Redis value preview in `extra`) is masked as
+/// agent query rows are; a person sees it raw.
+fn mask_for_agent(mut detail: crate::types::ObjectDetail, agent: bool) -> crate::types::ObjectDetail {
+    if agent {
+        detail.extra = otto_core::redact::redact_data_json(&detail.extra).value;
+    }
+    detail
+}
+
 async fn object_detail(
     State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
@@ -853,7 +863,7 @@ async fn object_detail(
                 )
                 .await;
             }
-            Ok(Json(detail).into_response())
+            Ok(Json(mask_for_agent(detail, track)).into_response())
         }
         Err(e) => {
             if let Some((aid, started)) = activity_id {
@@ -2828,5 +2838,18 @@ mod tests {
             None,
             "root short-circuits"
         );
+    }
+
+    /// An agent never sees the real data in an object's sample (C-606).
+    #[test]
+    fn agent_object_detail_masks_the_sample() {
+        use crate::types::{NodeKind, ObjectDetail};
+        let mut detail = ObjectDetail::new("users", NodeKind::Collection);
+        detail.extra = serde_json::json!({"sample": {"password": "x", "plan": "pro"}});
+        let agent = super::mask_for_agent(detail.clone(), true);
+        assert_eq!(agent.extra["sample"]["password"], "[redacted]");
+        assert_eq!(agent.extra["sample"]["plan"], "pro");
+        let person = super::mask_for_agent(detail, false);
+        assert_eq!(person.extra["sample"]["password"], "x");
     }
 }
