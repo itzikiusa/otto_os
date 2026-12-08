@@ -136,6 +136,10 @@ pub(crate) enum SpawnClass {
     Remote,
 }
 
+/// Bumped when a write/remote git exits: a status read keyed on it never
+/// joins a walk that started before the write (G-060).
+pub(crate) static WRITE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Seconds a local spawn may run before it is signalled. `OTTO_GIT_TIMEOUT_SECS`
 /// overrides it; `0`/unparsable → the default (a budget is never disabled).
 fn local_budget_secs() -> u64 {
@@ -1474,6 +1478,9 @@ impl LocalGit {
             let stderr = se.map_err(SpawnErr::Io)?;
             fed.map_err(SpawnErr::Io)?;
             let mut status = child.wait().await.map_err(SpawnErr::Io)?;
+            if class != SpawnClass::LocalRead {
+                WRITE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             if cut != Cut::None && kill_pid.is_some() {
                 use std::os::unix::process::ExitStatusExt;
                 status = std::process::ExitStatus::from_raw(0);

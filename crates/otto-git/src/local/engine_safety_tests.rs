@@ -163,3 +163,36 @@ async fn keep_refuses_leftover_markers_and_sides_check_staleness() {
     git.resolve_take_side("a.txt", "keep", None, true).await.unwrap();
     assert!(git.conflicted_paths().await.unwrap().is_empty());
 }
+
+/// G-060: the status a write returns never comes from a walk that started
+/// before the write (a GET /status in flight when the user clicked Stage).
+#[tokio::test]
+async fn status_after_a_write_never_joins_an_older_walk() {
+    let (tmp, dir) = repo();
+    std::fs::write(dir.join("new.txt"), "new\n").unwrap();
+    std::fs::write(dir.join("slow"), "").unwrap();
+    std::fs::write(dir.join(".git/info/exclude"), "slow\nwalk.out\n").unwrap();
+    // The first status walks at once, then sits on its answer for 1 s.
+    let shim = tmp.path().join("slow-status");
+    std::fs::write(
+        &shim,
+        "#!/bin/sh\nif [ \"$1\" = status ] && [ -f slow ]; then rm slow; git \"$@\" > walk.out; s=$?; sleep 1; cat walk.out; exit $s; fi\nexec git \"$@\"\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let git = LocalGit::new(&dir).with_git_bin(&shim);
+    let early = tokio::spawn({
+        let git = git.clone();
+        async move { git.status().await }
+    });
+    while dir.join("slow").exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    git.stage(&["new.txt".to_string()]).await.unwrap();
+    let after = git.status().await.unwrap();
+    let row = after.changes.iter().find(|c| c.path == "new.txt").unwrap();
+    assert!(row.staged, "{row:?}");
+    early.await.unwrap().unwrap();
+}
