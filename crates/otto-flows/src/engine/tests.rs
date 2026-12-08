@@ -8329,7 +8329,29 @@ async fn a_moonshot_stops_after_two_flat_rounds_and_the_person_decides() {
 /// tests; later rounds are clean and unscored. The skeptic confirms every
 /// claim and re-verifies every fix.
 async fn review_stop_run(first: Value) -> (FlowRunSnapshot, Vec<FlowTurn>) {
-    let executor = MockFlowExecutor::new(move |t, _| match t.role {
+    let executor = review_executor(first, None);
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let run = start_stop_run(&svc, fs.path()).await;
+    let end = until(&svc, &run, RunStatus::Completed).await;
+    let calls = executor.calls.lock().unwrap().clone();
+    (end, calls)
+}
+
+async fn start_stop_run(svc: &Arc<FlowsService>, dir: &Path) -> Id {
+    let steps = vec![
+        step("fix", StepKind::FixLoop),
+        step("summary", StepKind::FinalSummary),
+    ];
+    let config = json!({"review_fix_iterations":3,"review_lenses":["correctness","tests"]});
+    svc.start("w".into(), "u".into(), request(dir, steps, config))
+        .await
+        .unwrap()
+        .run
+        .id
+}
+
+fn review_executor(first: Value, hold_call: Option<usize>) -> Arc<MockFlowExecutor> {
+    let mut executor = MockFlowExecutor::new(move |t, _| match t.role {
         AgentRole::LensReviewer if t.label.contains("lens-1-correctness") => first.clone(),
         AgentRole::LensReviewer if t.label.contains("lens-1-") => {
             json!({"findings":[],"score":"9/10","score_note":"tests cover it"})
@@ -8351,19 +8373,8 @@ async fn review_stop_run(first: Value) -> (FlowRunSnapshot, Vec<FlowTurn>) {
         }
         _ => json!({"summary":"fixed"}),
     });
-    let (svc, _, fs) = setup(executor.clone()).await;
-    let steps = vec![
-        step("fix", StepKind::FixLoop),
-        step("summary", StepKind::FinalSummary),
-    ];
-    let config = json!({"review_fix_iterations":3,"review_lenses":["correctness","tests"]});
-    let run = svc
-        .start("w".into(), "u".into(), request(fs.path(), steps, config))
-        .await
-        .unwrap();
-    let end = until(&svc, &run.run.id, RunStatus::Completed).await;
-    let calls = executor.calls.lock().unwrap().clone();
-    (end, calls)
+    Arc::get_mut(&mut executor).unwrap().hold_call = hold_call;
+    executor
 }
 
 fn roles(calls: &[FlowTurn]) -> Vec<AgentRole> {
@@ -8416,6 +8427,55 @@ async fn confirmed_minor_findings_get_one_fix_pass_and_no_second_lens_round() {
         Some(
             "Stopped after review round 1: no confirmed blocker or major findings; minor ones fixed without another round."
         )
+    );
+}
+
+#[tokio::test]
+async fn a_restart_at_the_major_fix_still_runs_the_delta_round() {
+    // Lens, lens, skeptic, then the fixer never returns before the restart.
+    let before = review_executor(one_finding("major"), Some(4));
+    let (svc, _, fs) = setup(before.clone()).await;
+    let id = start_stop_run(&svc, fs.path()).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while before.calls.lock().unwrap().len() < 4 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(before.calls.lock().unwrap()[3].role, AgentRole::Fixer);
+    let (events, _) = broadcast::channel(512);
+    let after = review_executor(one_finding("major"), None);
+    let restarted = FlowsService::with_executor(
+        svc.store.pool.clone(),
+        events,
+        after.clone(),
+        fs.path().join("worktrees"),
+    );
+    restarted.initialize().await.unwrap();
+    restarted
+        .control(
+            &id,
+            ControlFlowReq {
+                action: ControlAction::Resume,
+                step_key: None,
+                reason: None,
+                adopt_reply: false,
+            },
+        )
+        .await
+        .unwrap();
+    let end = until(&restarted, &id, RunStatus::Completed).await;
+    assert_eq!(
+        end.steps[0].output_summary.as_deref(),
+        Some("Stopped after review round 2: no confirmed blocker or major findings.")
+    );
+    let calls = after.calls.lock().unwrap();
+    assert!(
+        calls
+            .iter()
+            .any(|t| t.role == AgentRole::LensReviewer && t.label.contains("lens-2-")),
+        "the delta round ran"
     );
 }
 

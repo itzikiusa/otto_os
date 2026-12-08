@@ -580,7 +580,17 @@ impl Stage<'_> {
         let iterations = self.run.config.review_fix_iterations;
         let (mut more, mut minor_fixed) = (false, false);
         let why = loop {
-            let serious = self.serious(round, unverified).await?;
+            // Kept per round: the fix marks the findings, so a resumed round
+            // would read as minor-only and skip its delta review.
+            let serious = match self.prior(&format!("fix-serious-{round}")).await? {
+                Some(serious) => serious.as_bool().unwrap_or(true),
+                None => {
+                    let serious = self.serious(round, unverified).await?;
+                    self.mark(&format!("fix-serious-{round}"), json!(serious))
+                        .await?;
+                    serious
+                }
+            };
             if more || (serious && finished < iterations) || (!serious && iterations > 0) {
                 let Some(next) =
                     Box::pin(self.fix_round(round, unverified, need_gate, checked, serious))
