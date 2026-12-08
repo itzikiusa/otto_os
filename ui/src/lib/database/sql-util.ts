@@ -466,6 +466,16 @@ export function statementRangeAtCursor(
   return span(hit.from, hit.to);
 }
 
+/** Offsets of the statement ⌘↵ would run, for the editor's quiet mark; null
+ *  when there is none or it spans more than 500 lines (marking costs per line). */
+export function runMarkRange(sql: string, cursor: number, mode: SplitMode = 'sql'): { from: number; to: number } | null {
+  const r = mode === 'line' ? null : statementRangeAtCursor(sql, cursor, mode);
+  if (!r) return null;
+  let lines = 0;
+  for (let i = sql.indexOf('\n', r.from); i >= 0 && i < r.to && lines <= 500; i = sql.indexOf('\n', i + 1)) lines++;
+  return lines > 500 ? null : { from: r.from, to: r.to };
+}
+
 /** The text of {@link statementRangeAtCursor} — `''` when there is none. */
 export function statementAtCursor(sql: string, cursor: number, mode: SplitMode = 'sql'): string {
   return statementRangeAtCursor(sql, cursor, mode)?.text ?? '';

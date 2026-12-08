@@ -42,7 +42,7 @@
   import type { DbCompletionKind, MongoshInfo } from '../../lib/api/types';
   import TxSessionNotice from './TxSessionNotice.svelte';
   import {
-    statementAtCursor,
+    statementAtCursor, runMarkRange,
     analyzeStatement,
     extractVars,
     substituteVars,
@@ -149,7 +149,7 @@
   // only run() reads it, and `text` is a lazy getter — nothing re-renders or
   // copies the selection per cursor move. CodeEditor re-announces it whenever
   // it switches documents (tab switch), so it never describes another tab.
-  let editorSel: { readonly text: string; cursor: number } = { text: '', cursor: 0 };
+  let editorSel = $state.raw<{ readonly text: string; cursor: number }>({ text: '', cursor: 0 });
   let hasSelection = $state(false);
 
   // ── Buffer analysis (statement count, variables, mongosh-script) ─────────
@@ -191,6 +191,8 @@
     const h = setTimeout(apply, ANALYZE_IDLE_MS);
     return () => clearTimeout(h);
   });
+  // Mark the statement ⌘↵ will run when there is a choice (a scan per caret move, so not in huge buffers).
+  const runMark = $derived(analysis.count > 1 && !analysis.script && !hasSelection && tab.statement.length <= 65_536 ? runMarkRange(tab.statement, editorSel.cursor, splitMode) : null);
   function sameList(a: string[], b: string[]): boolean {
     return a.length === b.length && a.every((v, i) => v === b[i]);
   }
@@ -602,20 +604,11 @@
       execBase(tab.statement);
       return;
     }
-    const stmt = currentStatement();
-    // On a blank line between two statements nothing is "at the cursor" —
-    // never fall through to execBase(''), which runs the whole buffer.
-    if (!stmt.trim()) {
-      toasts.info('No statement at the cursor', 'Put the cursor in a statement, or use Run all.');
-      return;
-    }
+    const stmt = currentStatement(); // never execBase(''): that runs the whole buffer
+    if (!stmt.trim()) return void toasts.info('No statement at the cursor', 'Put the cursor in a statement, or use Run all.');
     execBase(stmt);
   }
-  /** The selection if there is one, else the statement under the cursor —
-   *  what Run sends, and what Explain explains. */
-  function currentStatement(): string {
-    return editorSel.text.trim() ? editorSel.text : statementAtCursor(tab.statement, editorSel.cursor, splitMode);
-  }
+  const currentStatement = (): string => editorSel.text.trim() ? editorSel.text : statementAtCursor(tab.statement, editorSel.cursor, splitMode);
 
   // Run the WHOLE buffer as one multi-statement batch (the backend splits it and
   // returns one result set per statement — the grid shows a result switcher).
@@ -1452,7 +1445,7 @@
       autoTriggerGate={(s, pos) => !inInertNode(s, pos)}
       onchange={(v) => database.setStatement(v)}
       onsubmit={run}
-      onselect={(s) => { editorSel = s; hasSelection = s.text.trim().length > 0; }}
+      onselect={(s) => { editorSel = s; hasSelection = s.text.trim().length > 0; }} {runMark}
     />
   </div>
 

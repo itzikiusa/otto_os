@@ -529,7 +529,7 @@ export class DbQueryRunsStore {
       toasts.error('Statement is empty');
       return null;
     }
-    const mode = this.db.queryLanguage === 'redis' ? 'line' : splitModeFor(this.db.selectedConn?.kind);
+    const mode = this.db.capabilities?.query_language === 'redis' ? 'line' : splitModeFor(this.db.selectedConn?.kind);
     if (countStatements(stmt, mode) > 1) {
       toasts.error('Explain one statement at a time', 'Put the cursor in it or select it.');
       return null;

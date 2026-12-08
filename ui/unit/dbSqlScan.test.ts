@@ -6,7 +6,7 @@ import {
   extractVars,
   looksLikeMongoshScript,
   stmtPreview,
-  statementAtCursor,
+  statementAtCursor, runMarkRange,
   type SplitMode,
 } from '../src/lib/database/sql-util.ts';
 
@@ -39,6 +39,19 @@ test('a caret just past a line\'s ; runs that line, not the next statement', () 
   assert.equal(statementAtCursor('SELECT 1; SELECT 2;', 'SELECT 1;'.length), 'SELECT 2');
   assert.equal(statementAtCursor('SELECT 1; SELECT 2;', 'SELECT 1; '.length), 'SELECT 2');
   assert.equal(statementAtCursor('GET a\nGET b\n', 'GET a\n'.length, 'line'), 'GET b');
+});
+
+test('the run mark covers exactly what ⌘↵ runs (C-123)', () => {
+  const sql = 'SELECT 1;\nSELECT\n  2;\n-- done\nSELECT 3;';
+  const at = (s: string) => sql.indexOf(s);
+  const mark = (c: number) => { const r = runMarkRange(sql, c); return r && sql.slice(r.from, r.to); };
+  assert.equal(mark(at('  2')), 'SELECT\n  2', 'caret inside the second statement');
+  assert.equal(mark(at('SELECT 1;') + 'SELECT 1;'.length), 'SELECT 1', 'caret just past a ;');
+  assert.equal(mark(at('-- done') + 3), '-- done\nSELECT 3', 'a comment line before a statement is part of it, as Run sends it');
+  assert.equal(runMarkRange('SELECT 1;\n\nSELECT 2;', 'SELECT 1;\n'.length), null, 'blank line between: no mark');
+  assert.equal(runMarkRange('GET a\nGET b', 2, 'line'), null, 'one command per line needs no mark');
+  const long = `SELECT 1;\nSELECT ${'1,\n'.repeat(501)}2;`;
+  assert.equal(runMarkRange(long, long.length - 3), null, 'over 500 lines: skipped');
 });
 
 test('a trailing comment belongs to the statement before it; a blank line between runs nothing (C-085)', () => {
