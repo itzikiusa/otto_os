@@ -65,6 +65,7 @@
   import SortChip from './SortChip.svelte';
   import { bufferIsRan, serverSortSql } from './server-sort';
   import { fillMenu, planFill } from './grid-fill';
+  import { api } from '../../lib/api/client';
   import { carryOrDrop, carryScope, parkOpenEditors, restorePending } from './pending-carry';
   import { hiddenCols } from './hidden-cols.svelte';
   import { tableLayoutKey } from './grid-layout';
@@ -920,6 +921,12 @@
     return `SELECT * FROM ${ref} WHERE ${conds.join(' AND ')} LIMIT 1`;
   }
 
+  /** C-213: the row an FK field of the detail row references — one keyed SELECT … LIMIT 1, peeked in the detail pane (the tab's result is untouched). */
+  function peekFk(ci: number): Promise<QueryResult> | null {
+    const fk = fksForColumn(result?.columns[ci]?.name ?? '')[0];
+    const sql = fk && detailRow !== null && connectionId ? fkTargetSql(fk, detailRow) : null;
+    return sql ? api.post<QueryResult>(`${database.connBase(connectionId!)}/query`, { statement: sql, node: flow.scopeNode() }) : null;
+  }
   function cellMenu(e: MouseEvent, ci: number, v: unknown, rowIdx: number): void {
     if (mini) return;
     const col = result?.columns[ci]?.name;
@@ -1873,6 +1880,7 @@
             onfilter={hosted ? (col, val) => database.addQuickFilter(col, val, 'include') : undefined}
             rawLabel={flow.rawDocLabel}
             onraw={() => { if (detailRow !== null) flow.openRawDoc(detailRow); }}
+            onpeek={peekFk} fkCols={new Set(flow.editFks.flatMap((fk) => fk.columns))}
             onclose={toggleDetail}
           />
         {/if}
