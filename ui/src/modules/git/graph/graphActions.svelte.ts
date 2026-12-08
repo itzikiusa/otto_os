@@ -8,7 +8,7 @@
 
 import { api, ApiError, isDirtyGitRefusal } from '../../../lib/api/client';
 import { worktreeName, worktreeRemovePlan } from '../gitopsPlan';
-import type { CommitInfo, RebasePreview, RefBranch, Repo, RepoStatusResp, ResetResp, StashInfo, SubmoduleInfo, WorktreeInfo } from '../../../lib/api/types';
+import type { CommitInfo, MergePreview, RebasePreview, RefBranch, Repo, RepoStatusResp, ResetResp, StashInfo, SubmoduleInfo, WorktreeInfo } from '../../../lib/api/types';
 import { toasts } from '../../../lib/toast.svelte';
 import { confirmer } from '../../../lib/confirm.svelte';
 import { confirmOutward } from '../../../lib/confirmOutward';
@@ -91,7 +91,21 @@ export function createGraphActions(h: GraphActionsHost) {
     await mutate('/branch', { name, start_point: startPoint, checkout: true }, `${label} branch created`, name);
   }
 
+  /** G-164: look before the leap — a pick predicted to conflict asks first
+   *  (a clean one, or one the prediction can't judge, runs as before). */
   async function cherryPick(c: CommitInfo): Promise<void> {
+    const p = await api
+      .post<MergePreview>(`/repos/${h.repoId}/merge/preview`, { source: c.sha, target: 'HEAD', base: `${c.sha}^` })
+      .catch(() => null);
+    if (p?.conflicts) {
+      const files = p.conflicted_files;
+      const list = files.slice(0, 5).join(', ') + (files.length > 5 ? ', …' : '');
+      const ok = await confirmer.ask(
+        `Cherry-picking ${c.short_sha} will conflict in ${plural(files.length, 'file')}: ${list}. You can resolve or abort it afterwards.`,
+        { title: 'Cherry-pick will conflict', confirmLabel: 'Cherry-pick anyway' },
+      );
+      if (!ok) return;
+    }
     await mutate('/cherry-pick', { sha: c.sha }, 'Cherry-picked', c.short_sha);
   }
 

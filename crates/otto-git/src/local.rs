@@ -4278,9 +4278,20 @@ impl LocalGit {
     /// Dry-run a merge of `source` into `target` via `git merge-tree --write-tree`
     /// (writes only to the object DB — the index and working tree are NEVER
     /// touched). Lets callers warn about conflicts BEFORE starting a real merge.
-    pub async fn merge_preview(&self, source: &str, target: &str) -> Result<MergePreview> {
+    /// `base` replaces the computed merge base: `<sha>^` with `source = <sha>`
+    /// predicts a cherry-pick of that commit onto `target` (G-164).
+    pub async fn merge_preview(
+        &self,
+        source: &str,
+        target: &str,
+        base: Option<&str>,
+    ) -> Result<MergePreview> {
         Self::guard_ref(source)?;
         Self::guard_ref(target)?;
+        if let Some(b) = base {
+            Self::guard_ref(b)?;
+        }
+        let base_arg = base.map(|b| format!("--merge-base={b}"));
         // No-op merge: source already contained in target.
         if self.is_ancestor_of(source, target).await.unwrap_or(false) {
             return Ok(MergePreview {
@@ -4292,20 +4303,17 @@ impl LocalGit {
         // `--no-messages -z`: without them the "Auto-merging x" / "CONFLICT
         // (content): …" message block that follows the name list was read as
         // more conflicted FILE names, and a quoted name never matched.
+        let mut args = vec![
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            "-z",
+        ];
+        args.extend(base_arg.as_deref());
+        args.extend([target, source]);
         let (ok, stdout, _stderr, code) = self
-            .run_raw_class(
-                &[
-                    "merge-tree",
-                    "--write-tree",
-                    "--name-only",
-                    "--no-messages",
-                    "-z",
-                    target,
-                    source,
-                ],
-                &[],
-                SpawnClass::LocalRead,
-            )
+            .run_raw_class(&args, &[], SpawnClass::LocalRead)
             .await?;
         if ok {
             return Ok(MergePreview {

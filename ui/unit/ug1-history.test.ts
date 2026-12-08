@@ -166,24 +166,26 @@ test('G-193: a behind, unshared branch offers "Fast-forward to <upstream>"; dive
   assert.ok(none({ name: 'feat', upstream: 'origin/feat', behind: 3, ahead: 0 }, 'feat'));
 });
 
-test('G-163: Reset asks for the mode, sends the HEAD it was built on, and Undo restores the old tip with the backup', async () => {
+function actions(post: (url: string, body: Record<string, unknown>) => unknown, answers: { choose?: string; ask?: boolean } = {}) {
   const posts: { url: string; body: Record<string, unknown> }[] = [];
   const pushed: { title: string; body?: string; action?: { run: () => Promise<void> } }[] = [];
+  const asked: string[] = [];
+  const mutated: unknown[][] = [];
   const refreshed: unknown[] = [];
   const mod = loadSource(git('graph/graphActions.svelte.ts'), {
     '../../../lib/api/client': {
-      api: { post: async (url: string, body: Record<string, unknown>) => {
-        posts.push({ url, body });
-        return posts.length === 1 ? { status: { s: 1 }, old_head: 'old', backup: 'stash1' } : { status: { s: 2 }, old_head: 'tgt' };
-      } },
+      api: { post: async (url: string, body: Record<string, unknown>) => { posts.push({ url, body }); return post(url, body); } },
       ApiError: Error, isDirtyGitRefusal: () => false,
     },
     '../gitopsPlan': {},
     '../../../lib/toast.svelte': { toasts: { push: (_l: string, title: string, body?: string, _t?: number, o?: { action?: { run: () => Promise<void> } }) => pushed.push({ title, body, action: o?.action }) } },
-    '../../../lib/confirm.svelte': { confirmer: { choose: async () => ({ value: 'hard', remember: false }) } },
+    '../../../lib/confirm.svelte': { confirmer: {
+      choose: async () => ({ value: answers.choose ?? null, remember: false }),
+      ask: async (m: string) => { asked.push(m); return answers.ask ?? true; },
+    } },
     '../../../lib/confirmOutward': {},
     '../../../lib/toastError': { toastError: (_t: string, e: unknown) => { throw e; } },
-    '../../../lib/plural': { plural: () => '' },
+    '../../../lib/plural': { plural: (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}` },
     '../../../lib/clipboard': {},
     '../../../lib/stores/git.svelte': { git: {} },
     '../../../lib/stores/workspace.svelte': { ws: {} },
@@ -192,7 +194,17 @@ test('G-163: Reset asks for the mode, sends the HEAD it was built on, and Undo r
   const a = mod.createGraphActions({
     repoId: 'r1', refKnowledge: { currentBranch: 'main', localNames: new Set(), remoteNames: new Set() },
     refreshAfter: async (s?: unknown) => { refreshed.push(s); },
+    mutate: async (...args: unknown[]) => { mutated.push(args); return true; },
   });
+  return { a, posts, pushed, asked, mutated, refreshed };
+}
+
+test('G-163: Reset asks for the mode, sends the HEAD it was built on, and Undo restores the old tip with the backup', async () => {
+  let n = 0;
+  const { a, posts, pushed, refreshed } = actions(
+    () => (++n === 1 ? { status: { s: 1 }, old_head: 'old', backup: 'stash1' } : { status: { s: 2 }, old_head: 'tgt' }),
+    { choose: 'hard' },
+  );
   await a.resetTo({ sha: 'tgt', short_sha: 'tgt', subject: 'x' }, 'old');
   assert.equal(JSON.stringify(posts[0]), JSON.stringify({ url: '/repos/r1/reset', body: { sha: 'tgt', mode: 'hard', expected_head: 'old' } }));
   assert.equal(pushed[0].title, 'Reset main to tgt');
@@ -200,4 +212,21 @@ test('G-163: Reset asks for the mode, sends the HEAD it was built on, and Undo r
   await pushed[0].action!.run();
   assert.equal(JSON.stringify(posts[1].body), JSON.stringify({ sha: 'old', mode: 'hard', expected_head: 'tgt', restore: 'stash1' }));
   assert.equal(JSON.stringify(refreshed), JSON.stringify([{ s: 1 }, { s: 2 }]));
+});
+
+test('G-164: a cherry-pick predicted to conflict asks first; a clean one runs at once', async () => {
+  const c = { sha: 'abc1234', short_sha: 'abc1234', subject: 'x' };
+  const conflicting = actions(() => ({ conflicts: true, conflicted_files: ['a.txt', 'b.txt'], up_to_date: false }), { ask: false });
+  await conflicting.a.cherryPick(c);
+  assert.equal(JSON.stringify(conflicting.posts[0]), JSON.stringify({ url: '/repos/r1/merge/preview', body: { source: 'abc1234', target: 'HEAD', base: 'abc1234^' } }));
+  assert.match(conflicting.asked[0], /conflict in 2 files: a\.txt, b\.txt/);
+  assert.equal(conflicting.mutated.length, 0, 'declined: nothing picked');
+  const clean = actions(() => ({ conflicts: false, conflicted_files: [], up_to_date: false }));
+  await clean.a.cherryPick(c);
+  assert.equal(clean.asked.length, 0);
+  assert.equal(JSON.stringify(clean.mutated), JSON.stringify([['/cherry-pick', { sha: 'abc1234' }, 'Cherry-picked', 'abc1234']]));
+  // A prediction that fails never blocks the pick.
+  const unknown = actions(() => { throw new Error('old git'); });
+  await unknown.a.cherryPick(c);
+  assert.equal(unknown.mutated.length, 1);
 });

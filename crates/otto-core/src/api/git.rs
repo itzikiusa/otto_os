@@ -592,6 +592,10 @@ pub struct MergeBranchReq {
 pub struct MergePreviewReq {
     pub source: String,
     pub target: String,
+    /// Merge base to use instead of the computed one: `<sha>^` with
+    /// `source = <sha>` predicts a cherry-pick of that commit (G-164).
+    #[serde(default)]
+    pub base: Option<String>,
 }
 
 /// Result of a merge dry-run.

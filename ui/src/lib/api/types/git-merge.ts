@@ -36,6 +36,8 @@ export interface MergeResult {
 export interface MergePreviewReq {
   source: string;
   target: string;
+  /** Merge base instead of the computed one: `<sha>^` predicts a cherry-pick of `<sha>`. */
+  base?: string;
 }
 
 /** Result of a merge dry-run. */

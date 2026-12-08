@@ -3450,7 +3450,10 @@ async fn repo_merge_preview(
     Json(req): Json<MergePreviewReq>,
 ) -> ApiResult<Json<MergePreview>> {
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Viewer).await?;
-    Ok(Json(git.merge_preview(&req.source, &req.target).await?))
+    Ok(Json(
+        git.merge_preview(&req.source, &req.target, req.base.as_deref())
+            .await?,
+    ))
 }
 
 async fn repo_merge_status(

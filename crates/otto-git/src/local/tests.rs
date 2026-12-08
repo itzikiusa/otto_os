@@ -3290,7 +3290,7 @@ async fn unstage_and_branch_name_before_the_first_commit() {
 async fn merge_preview_lists_only_conflicted_file_names() {
     let (_tmp, dir) = conflicted_fixture("c.txt");
     let git = LocalGit::new(&dir);
-    let p = git.merge_preview("side", "main").await.unwrap();
+    let p = git.merge_preview("side", "main", None).await.unwrap();
     assert!(p.conflicts);
     assert_eq!(p.conflicted_files, vec!["c.txt".to_string()]);
 }
@@ -3542,4 +3542,47 @@ async fn reset_modes_refuse_a_moved_head_and_a_hard_reset_undoes_without_loss() 
         "{:?}",
         st.changes
     );
+}
+
+/// G-164: `base = <sha>^` predicts a cherry-pick — the prediction matches
+/// what the real pick then does, clean and conflicting.
+#[tokio::test]
+async fn cherry_pick_prediction_matches_the_real_pick() {
+    let (_tmp, dir) = conflicted_fixture("c.txt");
+    sh_git(&dir, &["checkout", "-q", "side"]);
+    write(
+        &dir,
+        "clean.txt",
+        "only on side
+",
+    );
+    sh_git(&dir, &["add", "."]);
+    sh_git(&dir, &["commit", "-qm", "clean"]);
+    sh_git(&dir, &["checkout", "-q", "main"]);
+    let git = LocalGit::new(&dir);
+    let clean = git.rev_parse("side").await.unwrap();
+    let conflicting = git.rev_parse("side~1").await.unwrap();
+
+    let p = git
+        .merge_preview(&clean, "HEAD", Some(&format!("{clean}^")))
+        .await
+        .unwrap();
+    assert!(!p.conflicts, "{p:?}");
+    // Without the base the same commit "conflicts" (its whole branch merges).
+    assert!(
+        git.merge_preview(&clean, "HEAD", None)
+            .await
+            .unwrap()
+            .conflicts
+    );
+    let p = git
+        .merge_preview(&conflicting, "HEAD", Some(&format!("{conflicting}^")))
+        .await
+        .unwrap();
+    assert_eq!(p.conflicted_files, vec!["c.txt".to_string()]);
+
+    git.cherry_pick(&clean).await.unwrap();
+    assert!(dir.join("clean.txt").exists());
+    let _ = git.cherry_pick(&conflicting).await;
+    assert_eq!(git.conflicted_paths().await.unwrap(), vec!["c.txt"]);
 }
