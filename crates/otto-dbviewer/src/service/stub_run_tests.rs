@@ -351,3 +351,34 @@ async fn agent_reads_clip_long_cells() {
         .ends_with("… [608 chars total]"));
     assert_eq!(res.rows[1][1], json!({"k": 1}));
 }
+
+/// C-090: the restart warning counts a running query.
+#[tokio::test]
+async fn restart_impact_counts_running_queries() {
+    let (fx, stub, conn) = setup(Engine::Mysql, ConnectionKind::Mysql).await;
+    let count = |kind: &str| {
+        fx.svc
+            .restart_impact()
+            .into_iter()
+            .find(|i| i.kind == kind)
+            .map(|i| i.count)
+    };
+    assert_eq!(count("db_queries"), Some(0));
+    assert_eq!(count("db_multi_runs"), Some(0));
+    let req = QueryRequest {
+        statement: "SELECT slow".into(),
+        query_id: Some("q1".into()),
+        ..QueryRequest::default()
+    };
+    let run = fx.svc.run(&conn, &fx.user, &req);
+    let check = async {
+        while !stub.ran.lock().unwrap().iter().any(|s| s.contains("slow")) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(count("db_queries"), Some(1));
+    };
+    tokio::select! {
+        _ = run => panic!("the parked run finished"),
+        () = check => {}
+    }
+}

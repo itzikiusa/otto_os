@@ -1287,6 +1287,16 @@ impl DbViewerService {
     /// runs cancelled and signal the running ones (each issues the
     /// engine-native cancel for its own query). Idempotent; a finished job is
     /// returned unchanged.
+    /// Multi-runs still running (they live only in daemon memory).
+    pub(super) fn running_multi_runs(&self) -> usize {
+        let store = self.multi_runs.lock().unwrap_or_else(|p| p.into_inner());
+        store
+            .jobs
+            .values()
+            .filter(|j| lock(j).status == JobStatus::Running)
+            .count()
+    }
+
     pub fn multi_run_cancel(
         &self,
         user_id: &Id,
