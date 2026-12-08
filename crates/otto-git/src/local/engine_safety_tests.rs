@@ -228,3 +228,41 @@ fn hook_running_writes_get_their_own_budget() {
     assert!(local < std::time::Duration::from_secs(600), "{local:?}");
     assert_eq!(budget_for(SpawnClass::LocalRead, "commit"), budget_for(SpawnClass::LocalRead, "log"));
 }
+
+/// G-015: a failed git is logged by verb and argument count — a commit a
+/// hook rejected never writes its message into the daemon log.
+#[tokio::test]
+async fn failed_git_logs_never_carry_the_commit_message() {
+    #[derive(Clone, Default)]
+    struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buf = Buf::default();
+    let writer = buf.clone();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    let _log = tracing::subscriber::set_default(sub);
+    let (_tmp, dir) = repo();
+    let hook = dir.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\necho 'rejected by policy' >&2\nexit 1\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(dir.join("a.txt"), "changed\n").unwrap();
+    sh(&dir, &["add", "a.txt"]);
+    let canary = "PRIVATE_canary_subject_7f3a";
+    let err = LocalGit::new(&dir).person_initiated().commit(canary, false).await;
+    assert!(err.is_err());
+    let log = String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned();
+    assert!(log.contains("git failed"), "the failure is logged: {log}");
+    assert!(!log.contains(canary), "{log}");
+}

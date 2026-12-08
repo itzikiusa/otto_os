@@ -1155,7 +1155,8 @@ impl LocalGit {
             // record WHAT failed here so the daemon log is diagnosable.
             tracing::warn!(
                 repo = %self.repo_path.display(),
-                args = ?args,
+                verb = verb_of(args),
+                argc = args.len(),
                 code = out.status.code(),
                 "git failed: {err}"
             );
@@ -1269,7 +1270,8 @@ impl LocalGit {
             );
             tracing::warn!(
                 repo = %self.repo_path.display(),
-                args = ?c.args,
+                verb = verb_of(&c.argv()),
+                argc = c.args.len(),
                 code = out.status.code(),
                 "git failed: {err}"
             );
@@ -1287,7 +1289,8 @@ impl LocalGit {
             let err = upstream_err(&stderr, &String::from_utf8_lossy(&stdout), code);
             tracing::warn!(
                 repo = %self.repo_path.display(),
-                args = ?c.args,
+                verb = verb_of(&c.argv()),
+                argc = c.args.len(),
                 code = code,
                 "git failed: {err}"
             );
@@ -1312,7 +1315,8 @@ impl LocalGit {
             let err = upstream_err(&stderr, &String::from_utf8_lossy(&stdout), code);
             tracing::warn!(
                 repo = %self.repo_path.display(),
-                args = ?c.args,
+                verb = verb_of(&c.argv()),
+                argc = c.args.len(),
                 code = code,
                 "git failed: {err}"
             );
@@ -1338,7 +1342,8 @@ impl LocalGit {
             let err = upstream_err(&stderr, &String::from_utf8_lossy(&stdout), code);
             tracing::warn!(
                 repo = %self.repo_path.display(),
-                args = ?c.args,
+                verb = verb_of(&c.argv()),
+                argc = c.args.len(),
                 code = code,
                 "git failed: {err}"
             );
@@ -4037,7 +4042,8 @@ impl LocalGit {
             let e = upstream_err(&err, &out, code);
             tracing::warn!(
                 repo = %self.repo_path.display(),
-                args = ?args,
+                verb = verb_of(args),
+                argc = args.len(),
                 code = code,
                 "git failed: {e}"
             );
