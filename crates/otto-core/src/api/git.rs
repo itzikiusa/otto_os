@@ -142,6 +142,17 @@ pub struct RepoStatusResp {
     pub untracked_truncated: bool,
 }
 
+/// `POST /repos/{id}/reset` (G-163): the status after the reset plus what
+/// its Undo needs — the HEAD before it and the recovery stash a hard reset
+/// saved the uncommitted changes to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResetResp {
+    pub status: RepoStatusResp,
+    pub old_head: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BranchInfo {
     pub name: String,

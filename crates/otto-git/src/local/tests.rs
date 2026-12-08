@@ -3493,3 +3493,53 @@ async fn working_diff_errors_on_a_broken_head_and_still_handles_an_unborn_one() 
     let err = git.diff(DiffTarget::Working, None).await.unwrap_err();
     assert!(err.to_string().contains("bad object"), "{err}");
 }
+
+#[tokio::test]
+async fn reset_modes_refuse_a_moved_head_and_a_hard_reset_undoes_without_loss() {
+    let (_tmp, dir) = fixture();
+    let git = LocalGit::new(&dir);
+    let tip = git.rev_parse("HEAD").await.unwrap();
+    let parent = git.rev_parse("HEAD~1").await.unwrap();
+    let before = std::fs::read_to_string(dir.join("a.txt")).unwrap();
+
+    // Stale view: HEAD is not what the person looked at.
+    let err = git
+        .reset_to(&parent, "hard", Some(&parent), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+    assert_eq!(git.rev_parse("HEAD").await.unwrap(), tip);
+    assert!(matches!(
+        git.reset_to(&parent, "keep", None, None).await,
+        Err(Error::Invalid(_))
+    ));
+
+    // Hard: uncommitted work (staged, unstaged, untracked) goes to a backup.
+    let (old, backup) = git
+        .reset_to(&parent, "hard", Some(&tip), None)
+        .await
+        .unwrap();
+    assert_eq!(old, tip);
+    let backup = backup.expect("dirty tree is backed up");
+    assert_eq!(git.rev_parse("HEAD").await.unwrap(), parent);
+    assert!(!dir.join("f.txt").exists());
+
+    // Undo: back to the old tip with every change restored.
+    git.reset_to(&tip, "hard", Some(&parent), Some(&backup))
+        .await
+        .unwrap();
+    assert_eq!(git.rev_parse("HEAD").await.unwrap(), tip);
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), before);
+    assert!(dir.join("f.txt").exists());
+    assert!(dir.join("d.txt").exists());
+
+    // Soft keeps the undone commit's change staged.
+    let (_, none) = git.reset_to(&parent, "soft", None, None).await.unwrap();
+    assert!(none.is_none());
+    let st = git.status().await.unwrap();
+    assert!(
+        st.changes.iter().any(|c| c.path == "a.txt" && c.staged),
+        "{:?}",
+        st.changes
+    );
+}

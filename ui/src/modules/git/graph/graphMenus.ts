@@ -43,6 +43,7 @@ export function createGraphMenus(h: GraphMenusHost, a: GraphActions) {
     createBranchFrom,
     renameBranch,
     fastForward,
+    resetTo,
     deleteLocalBranch,
     deleteRemoteBranch,
     pushTag,
@@ -154,6 +155,11 @@ export function createGraphMenus(h: GraphMenusHost, a: GraphActions) {
     items.push(
       { separator: true },
       { label: 'Revert commit…', icon: 'refresh', action: () => void revertCommit(c) },
+      {
+        label: `Reset ${currentBranch ?? 'HEAD'} to this commit…`,
+        icon: 'undo',
+        action: () => void resetTo(c, h.refs?.local.find((b) => b.is_current)?.sha || null),
+      },
       { separator: true },
       { label: 'Copy commit SHA', icon: 'note', action: () => void clip(c.sha, c.sha) },
       { label: 'Copy short SHA', icon: 'note', action: () => void clip(c.short_sha, c.short_sha) },
@@ -286,7 +292,7 @@ export function createGraphMenus(h: GraphMenusHost, a: GraphActions) {
         });
       }
       // Behind and nothing of its own: catch it up without switching to it.
-      if (!isCurrent && !wtElsewhere && b.upstream && b.behind > 0 && b.ahead === 0) {
+      if (!isCurrent && !wtElsewhere && b.upstream && (b.behind ?? 0) > 0 && !b.ahead) {
         const up = b.upstream;
         items.push({ label: `Fast-forward to ${up}`, icon: 'arrowDown', action: () => void fastForward(b.name, up) });
       }

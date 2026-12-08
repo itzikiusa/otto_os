@@ -358,6 +358,9 @@ export interface FileChange {
 /** Multi-step git operation a worktree can be in the middle of. */
 export type GitOpInProgress = 'merge' | 'rebase' | 'cherry_pick' | 'revert';
 
+/** POST /repos/{id}/reset (G-163): status, the HEAD before, a hard reset's recovery stash. */
+export interface ResetResp { status: RepoStatusResp; old_head: string; backup?: string }
+
 export interface RepoStatusResp {
   branch: string;
   upstream: string | null;

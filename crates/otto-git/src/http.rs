@@ -15,7 +15,7 @@ use otto_core::api::{
     CreateGitAccountReq, CreatePrReq, DiffResp, EditPrCommentReq, GitAccountTestResp,
     MergeBranchReq, MergeCommitReq, MergeConflictStatus, MergePrReq, MergePreview, MergePreviewReq,
     MergeResult, NewPrCommentReq, PrComment, PrCommit, PrDetail, PrState, PrSummary, Problem,
-    RefsResp, RepoStatusResp, RequestChangesReq, ResolveConflictReq, ResolvePrThreadReq,
+    RefsResp, RepoStatusResp, RequestChangesReq, ResetResp, ResolveConflictReq, ResolvePrThreadReq,
     SetCleanupBaseReq, StagePathsReq, StashInfo, SubmoduleInfo, TestGitAccountReq,
     UpdateGitAccountReq, UpdatePrReq, UpdateRepoReq, WorktreeInfo,
 };
@@ -222,6 +222,7 @@ pub fn router(ctx: Arc<dyn GitCtx>) -> Router {
         .route("/repos/{id}/revert", post(repo_revert))
         .route("/repos/{id}/branch", post(repo_branch_create))
         .route("/repos/{id}/branch/rename", post(repo_branch_rename))
+        .route("/repos/{id}/reset", post(repo_reset))
         .route(
             "/repos/{id}/branch/fast-forward",
             post(repo_branch_fast_forward),
@@ -2933,6 +2934,43 @@ async fn repo_branch_create(
     )
     .await?;
     status_after_release(&git, _g).await
+}
+
+#[derive(Deserialize)]
+struct ResetReq {
+    sha: String,
+    /// "soft" | "mixed" | "hard".
+    mode: String,
+    expected_head: Option<String>,
+    /// A recovery stash to re-apply after the reset (Undo of a hard reset).
+    restore: Option<String>,
+}
+
+/// Reset the current branch to a commit (G-163); a hard reset first saves
+/// the uncommitted changes as a recovery stash.
+async fn repo_reset(
+    State(s): State<Arc<dyn GitCtx>>,
+    Extension(user): Extension<AuthUser>,
+    Path(id): Path<Id>,
+    Json(req): Json<ResetReq>,
+) -> ApiResult<Json<ResetResp>> {
+    let lock = repo_lock(&id);
+    let g = lock.lock().await;
+    let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
+    let (old_head, backup) = git
+        .reset_to(
+            req.sha.trim(),
+            &req.mode,
+            req.expected_head.as_deref(),
+            req.restore.as_deref(),
+        )
+        .await?;
+    drop(g);
+    Ok(Json(ResetResp {
+        status: git.status().await?,
+        old_head,
+        backup,
+    }))
 }
 
 #[derive(Deserialize)]

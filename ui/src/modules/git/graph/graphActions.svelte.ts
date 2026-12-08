@@ -8,7 +8,7 @@
 
 import { api, ApiError, isDirtyGitRefusal } from '../../../lib/api/client';
 import { worktreeName, worktreeRemovePlan } from '../gitopsPlan';
-import type { CommitInfo, RebasePreview, RefBranch, Repo, RepoStatusResp, StashInfo, SubmoduleInfo, WorktreeInfo } from '../../../lib/api/types';
+import type { CommitInfo, RebasePreview, RefBranch, Repo, RepoStatusResp, ResetResp, StashInfo, SubmoduleInfo, WorktreeInfo } from '../../../lib/api/types';
 import { toasts } from '../../../lib/toast.svelte';
 import { confirmer } from '../../../lib/confirm.svelte';
 import { confirmOutward } from '../../../lib/confirmOutward';
@@ -174,6 +174,40 @@ export function createGraphActions(h: GraphActionsHost) {
       { title: 'Rename branch', confirmLabel: 'Rename', initial: from },
       (to) => mutate('/branch/rename', { from, to }, 'Branch renamed', `${from} → ${to}`),
     );
+  }
+
+  /** Reset the checked-out branch to `c` (G-163). `head`: the HEAD the menu
+   *  was built on (a HEAD that moved since is refused). Hard first saves the
+   *  uncommitted changes as a recovery stash; the toast's Undo puts the old
+   *  tip — and those changes — back. */
+  async function resetTo(c: CommitInfo, head: string | null): Promise<void> {
+    const branch = h.refKnowledge.currentBranch ?? 'HEAD';
+    const { value: mode } = await confirmer.choose(
+      `Move ${branch} to ${c.short_sha} “${c.subject}”. Soft keeps the undone commits’ changes staged, Mixed keeps them unstaged, Hard matches the commit (uncommitted changes are saved to a recovery stash first).`,
+      {
+        title: `Reset ${branch}?`,
+        options: [
+          { label: 'Soft', value: 'soft', kind: 'normal' },
+          { label: 'Mixed', value: 'mixed', kind: 'primary' },
+          { label: 'Hard', value: 'hard', kind: 'danger' },
+        ],
+      },
+    );
+    if (!mode) return;
+    const reset = (body: Record<string, string | undefined>) => api.post<ResetResp>(`/repos/${h.repoId}/reset`, body);
+    try {
+      const r = await reset({ sha: c.sha, mode, expected_head: head ?? undefined });
+      await refreshAfter(r.status);
+      const undo = async () => {
+        const u = await reset({ sha: r.old_head, mode, expected_head: c.sha, restore: r.backup });
+        await refreshAfter(u.status);
+      };
+      const saved = r.backup ? 'Uncommitted changes were saved to a recovery stash.' : undefined;
+      toasts.push('success', `Reset ${branch} to ${c.short_sha}`, saved, 10_000, { action: { label: 'Undo', run: undo } });
+    } catch (e) {
+      toastError('Couldn’t reset the branch', e);
+      await refreshAfter().catch(() => {});
+    }
   }
 
   /** Move a branch you are not on up to its upstream (G-193); the daemon
@@ -581,6 +615,7 @@ export function createGraphActions(h: GraphActionsHost) {
     createBranchFrom,
     renameBranch,
     fastForward,
+    resetTo,
     deleteLocalBranch,
     deleteRemoteBranch,
     pushTag,

@@ -165,3 +165,39 @@ test('G-193: a behind, unshared branch offers "Fast-forward to <upstream>"; dive
   assert.ok(none({ name: 'main', upstream: 'origin/main', behind: 3, ahead: 0 }));
   assert.ok(none({ name: 'feat', upstream: 'origin/feat', behind: 3, ahead: 0 }, 'feat'));
 });
+
+test('G-163: Reset asks for the mode, sends the HEAD it was built on, and Undo restores the old tip with the backup', async () => {
+  const posts: { url: string; body: Record<string, unknown> }[] = [];
+  const pushed: { title: string; body?: string; action?: { run: () => Promise<void> } }[] = [];
+  const refreshed: unknown[] = [];
+  const mod = loadSource(git('graph/graphActions.svelte.ts'), {
+    '../../../lib/api/client': {
+      api: { post: async (url: string, body: Record<string, unknown>) => {
+        posts.push({ url, body });
+        return posts.length === 1 ? { status: { s: 1 }, old_head: 'old', backup: 'stash1' } : { status: { s: 2 }, old_head: 'tgt' };
+      } },
+      ApiError: Error, isDirtyGitRefusal: () => false,
+    },
+    '../gitopsPlan': {},
+    '../../../lib/toast.svelte': { toasts: { push: (_l: string, title: string, body?: string, _t?: number, o?: { action?: { run: () => Promise<void> } }) => pushed.push({ title, body, action: o?.action }) } },
+    '../../../lib/confirm.svelte': { confirmer: { choose: async () => ({ value: 'hard', remember: false }) } },
+    '../../../lib/confirmOutward': {},
+    '../../../lib/toastError': { toastError: (_t: string, e: unknown) => { throw e; } },
+    '../../../lib/plural': { plural: () => '' },
+    '../../../lib/clipboard': {},
+    '../../../lib/stores/git.svelte': { git: {} },
+    '../../../lib/stores/workspace.svelte': { ws: {} },
+    '../pullFlow': {},
+  });
+  const a = mod.createGraphActions({
+    repoId: 'r1', refKnowledge: { currentBranch: 'main', localNames: new Set(), remoteNames: new Set() },
+    refreshAfter: async (s?: unknown) => { refreshed.push(s); },
+  });
+  await a.resetTo({ sha: 'tgt', short_sha: 'tgt', subject: 'x' }, 'old');
+  assert.equal(JSON.stringify(posts[0]), JSON.stringify({ url: '/repos/r1/reset', body: { sha: 'tgt', mode: 'hard', expected_head: 'old' } }));
+  assert.equal(pushed[0].title, 'Reset main to tgt');
+  assert.match(pushed[0].body ?? '', /recovery stash/);
+  await pushed[0].action!.run();
+  assert.equal(JSON.stringify(posts[1].body), JSON.stringify({ sha: 'old', mode: 'hard', expected_head: 'tgt', restore: 'stash1' }));
+  assert.equal(JSON.stringify(refreshed), JSON.stringify([{ s: 1 }, { s: 2 }]));
+});
