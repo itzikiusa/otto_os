@@ -20,7 +20,7 @@
   import type { DbForeignKey, DbIndexDef, SchemaNode } from '../../lib/api/types';
   import { copyTextOrThrow } from '../../lib/clipboard';
   import { quoteIdent, stringLiteral } from '../../lib/database/sql-dialect';
-  import { indexEditSql, pgIndexFromDef, pgIndexHasExtras } from './table-designer-sql';
+  import { editedIndexCreate, indexEditSql, parseMongoPartial, type IdxCond } from './table-designer-sql';
 
   const scope = $derived(databaseAccessChild(database.selectedObjectPath ?? database.activeDb));
   const canSchema = $derived(!!database.selectedConnId && resourceAccess.can('connection',database.selectedConnId,'db_schema','database','edit',scope));
@@ -373,13 +373,6 @@
   //   • MySQL    — has NO partial index; emulated with a functional key part
   //                over a CASE expression (see mysqlPartialNote).
   //   • ClickHouse — no equivalent at all, so the section is hidden.
-  type IdxCondOp = 'exists' | 'in';
-  interface IdxCond {
-    field: string;
-    op: IdxCondOp;
-    /** Comma-separated literals, for `in` only. */
-    values: string;
-  }
   let idxConds = $state<IdxCond[]>([]);
   // Parts of an EXISTING partial filter this UI can't represent as rows, kept
   // verbatim so editing an index never silently widens what it covers.
@@ -578,36 +571,6 @@
     return `CREATE ${kind}INDEX ${q(name)} ON ${qualifiedObj()}${using} (${cols.map(q).join(', ')})${where};`;
   }
 
-  /** Split an existing Mongo `partialFilterExpression` into editable rows; keys
-   *  whose shape we don't model are handed back to be preserved verbatim. */
-  function parseMongoPartial(pf: unknown): {
-    rows: IdxCond[];
-    extra: Record<string, unknown> | null;
-  } {
-    const rows: IdxCond[] = [];
-    const extra: Record<string, unknown> = {};
-    if (pf && typeof pf === 'object') {
-      for (const [field, v] of Object.entries(pf as Record<string, unknown>)) {
-        const o = v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
-        const keys = o ? Object.keys(o) : [];
-        if (keys.length === 1 && o!.$exists === true) {
-          rows.push({ field, op: 'exists', values: '' });
-        } else if (keys.length === 1 && Array.isArray(o!.$in)) {
-          rows.push({
-            field,
-            op: 'in',
-            values: (o!.$in as unknown[])
-              .map((x) => (typeof x === 'string' ? x : JSON.stringify(x)))
-              .join(', '),
-          });
-        } else {
-          extra[field] = v;
-        }
-      }
-    }
-    return { rows, extra: Object.keys(extra).length > 0 ? extra : null };
-  }
-
   /** Toggle the builder open for a BRAND-NEW index (never inherits edit state). */
   function startNewIndex(): void {
     if (idxOpen && !idxEditing) {
@@ -652,26 +615,6 @@
       `This will drop the index ${idx.name}. Press Run to apply.`,
     );
   }
-  /** The CREATE for an edited index. Postgres rebuilds from pg_get_indexdef
-   *  when the keys are untouched (expressions, INCLUDE, DESC, opclass, WITH stay
-   *  verbatim); when they changed but the original has such parts, it opens the
-   *  original definition to edit by hand instead of dropping them silently. */
-  function editedCreate(editing: DbIndexDef, keysUntouched: boolean): string {
-    const def = editing.definition;
-    if (engine === 'postgres' && typeof def === 'string' && (keysUntouched || pgIndexHasExtras(def))) {
-      const fromDef = pgIndexFromDef(def, q(effectiveIdxName), idxUnique);
-      if (fromDef) {
-        return keysUntouched
-          ? fromDef
-          : `-- This index has parts the builder cannot represent (expressions, INCLUDE,\n-- DESC, opclass, WITH): edit its definition below.\n${fromDef}`;
-      }
-    }
-    const create = createIndexStmt(effectiveIdxName, idxCols, idxUnique, editing);
-    // A MySQL functional key part has no column name, so the builder cannot carry it.
-    return engine === 'mysql' && editing.columns.includes('')
-      ? `-- This index has an expression key part the builder cannot carry: add it back below.\n${create}`
-      : create;
-  }
   // Prepare a CREATE INDEX / createIndex statement (or the edit of an existing
   // index) and open it in a query tab for the user to review and run.
   function buildIndex(): void {
@@ -687,7 +630,7 @@
         oldName: editing.name,
         newName: effectiveIdxName,
         drop: dropIndexStmt(editing),
-        create: editedCreate(editing, keysUntouched),
+        create: editedIndexCreate(engine, editing, keysUntouched, q(effectiveIdxName), idxUnique, () => createIndexStmt(effectiveIdxName, idxCols, idxUnique, editing)),
         renameOnly: keysUntouched && idxUnique === editing.unique && effectiveIdxName !== editing.name,
       });
     }
@@ -1238,7 +1181,7 @@
     what="the table designer"
     quiet
     onerror={() => (designerOpen = false)}
-    props={{ table: detail.name, columns: detail.columns, onclose: () => (designerOpen = false) }}
+    props={{ table: detail.name, columns: detail.columns, pkName: detail.indexes.find(backsPrimaryKey)?.name ?? null, onclose: () => (designerOpen = false) }}
   />
 {/if}
 

@@ -233,7 +233,7 @@ test('SchemaTree openHit routes through onClick(hitNode(hit)) and per-node Refre
   let shownItems: any[] = [];
   const ctx = componentFunctions(
     new URL('../src/modules/database/SchemaTree.svelte', import.meta.url),
-    ['qualifiedNameOf', 'hitNode', 'openHit', 'showMenu'],
+    ['schemaOf', 'qualifiedNameOf', 'hitNode', 'openHit', 'showMenu'],
     {
       OBJECT_KINDS: new Set(['table', 'view', 'procedure', 'function', 'collection', 'key']),
       onClick: (node: any) => clicked.push(node),

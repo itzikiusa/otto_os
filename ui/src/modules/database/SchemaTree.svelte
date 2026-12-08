@@ -19,6 +19,17 @@
   import { copyWithToast } from '../../lib/clipboard';
   import { confirmer } from '../../lib/confirm.svelte';
   import { quoteIdent } from '../../lib/database/sql-dialect';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
+
+  const TableDesignerLazy = lazyComponent(() => import('./TableDesigner.svelte'));
+  /** "New table…": the database / schema the designer creates it in. */
+  let newTableIn = $state<string | null>(null);
+  /** The database / schema segment of a node path (`db:shop/…`, `schema:public`). */
+  function schemaOf(node: SchemaNode): string | null {
+    const seg = node.id.split('/').find((s) => s.startsWith('db:') || s.startsWith('schema:'));
+    return seg ? seg.slice(seg.indexOf(':') + 1) : null;
+  }
 
   // Top-level schema search / filter. Client-side, this only filters ROOT nodes
   // and already-cached subtrees — it can never find a table inside a schema you
@@ -114,35 +125,11 @@
     'key',
   ]);
 
-  function iconFor(kind: DbNodeKind): IconName {
-    switch (kind) {
-      case 'database':
-      case 'schema':
-        return 'db';
-      case 'table':
-        return 'grid';
-      case 'view':
-        return 'eye';
-      case 'procedure':
-        return 'procedure';
-      case 'function':
-        return 'function';
-      case 'column':
-      case 'field':
-        return 'dot';
-      case 'index':
-        return 'key';
-      case 'collection':
-        return 'box';
-      case 'keyspace':
-      case 'key_namespace':
-        return 'folder';
-      case 'key':
-        return 'key';
-      default:
-        return 'file';
-    }
-  }
+  const KIND_ICON: Partial<Record<DbNodeKind, IconName>> = {
+    database: 'db', schema: 'db', table: 'grid', view: 'eye', procedure: 'procedure', function: 'function', column: 'dot',
+    field: 'dot', index: 'key', collection: 'box', keyspace: 'folder', key_namespace: 'folder', key: 'key',
+  };
+  const iconFor = (kind: DbNodeKind): IconName => KIND_ICON[kind] ?? 'file';
 
   // Track failed child-loads inline; clear when switching connections so an
   // error for `public`/`db0` never bleeds onto another connection's schema.
@@ -194,18 +181,13 @@
 
   /** Extract qualified `schema.name` (or `db.name`) from a node path. */
   function qualifiedNameOf(node: SchemaNode): string | null {
-    const segs = node.id.split('/');
-    const dbSeg = segs.find((s) => s.startsWith('db:') || s.startsWith('schema:'));
-    if (!dbSeg) return null;
-    const prefix = dbSeg.slice(dbSeg.indexOf(':') + 1);
+    const prefix = schemaOf(node);
     return prefix ? `${prefix}.${node.label}` : null;
   }
 
   function quotedSqlTarget(node: SchemaNode): string {
     const engine = database.capabilities?.engine ?? null;
-    const segs = node.id.split('/');
-    const dbSeg = segs.find((s) => s.startsWith('db:') || s.startsWith('schema:'));
-    const prefix = dbSeg ? dbSeg.slice(dbSeg.indexOf(':') + 1) : null;
+    const prefix = schemaOf(node);
     return prefix ? `${quoteIdent(engine, prefix)}.${quoteIdent(engine, node.label)}` : quoteIdent(engine, node.label);
   }
 
@@ -506,6 +488,10 @@
       }
       items.push({ separator: true });
     }
+
+    // SQL database / schema / Tables folder: start a new table in it.
+    const newIn = database.capabilities?.sql === true && (node.kind === 'database' || node.kind === 'schema' || node.id.endsWith('/folder:tables')) ? schemaOf(node) : null;
+    if (newIn) items.push({ label: 'New table…', icon: 'plus', action: () => (newTableIn = newIn) }, { separator: true });
 
     // Redis keyspace (db0/db1/…): the active DB commands run against.
     if (node.kind === 'keyspace' && database.activeDb !== node.id) {
@@ -879,6 +865,10 @@
     </button>
   </div>
 {/snippet}
+
+{#if newTableIn !== null}
+  <LazyMount lazy={TableDesignerLazy} what="the table designer" quiet onerror={() => (newTableIn = null)} props={{ create: true, schema: newTableIn, onclose: () => (newTableIn = null) }} />
+{/if}
 
 <style>
   .schema-tree {
