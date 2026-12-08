@@ -7873,7 +7873,11 @@ verification ladder's rung: `shape`, `static`, `test`, `formal`, `runtime`,
 that failed on the untouched baseline. `evidence` keeps the last three rounds
 of `{round, kind, passed, summary, command, exit_code, output_tail, value,
 files, session_id, at, api?}` (kind `command`, `http`, `image`, `metric` or
-`note`). `requests` (default `[]`) are an `api` check's planned requests
+`note`). Round `0` on an agent-verified check is the verification of the
+task it is linked to alone, on that task's copy before integration (no
+attempt counted; kept beside the last three rounds; the Verify stage verifies
+it again); a summary starting "Fails without the change" there is the same
+command run with the task reverted. `requests` (default `[]`) are an `api` check's planned requests
 `{name, method (default GET), url, headers?, body?, assertions?: [{kind:
 status | json_path | duration_ms, path?, op: eq | ne | contains | lt | gt,
 value}], extract?: [{path, var}]}`, at most 20, with URLs on `{{base_url}}`;

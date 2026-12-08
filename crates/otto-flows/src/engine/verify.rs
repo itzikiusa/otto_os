@@ -12,6 +12,7 @@ use serde_json::json;
 use super::agents::{Call, wait_for_human};
 use super::moonshot;
 use super::review::{command_matches_any_evidence_in, fix_title};
+use super::tasks::{MAX_TASK_FIXES, REVERT_CHECK};
 use super::{GateCheck, Stage, TaskDraft};
 use crate::executor::ObservedCommand;
 use crate::service::{checkpoint, record_evidence};
@@ -26,6 +27,20 @@ const MAX_FILES: usize = 10;
 const BATCH: usize = 12;
 const IMAGES: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
 const TEXTS: &[&str] = &["json", "txt", "log", "md", "csv"];
+
+/// Where one verification runs and how it is recorded.
+pub(super) struct Scope {
+    /// The checkpoint name of this verification: the round, or the task's.
+    tag: String,
+    /// The evidence round; 0 is a task's own verification before integration,
+    /// which counts no attempt.
+    round: u32,
+    /// The tree to check out; `None` is the repository's current tree.
+    stamp: Option<String>,
+    /// The checks' commands must fail on `stamp` (the task's change reverted);
+    /// recorded as evidence only.
+    revert: bool,
+}
 
 /// What one verification established for one check.
 struct Verdict {
@@ -48,6 +63,22 @@ impl Stage<'_> {
             Some(value) => serde_json::from_value(value)?,
             None => 1,
         };
+        // A pass or failure of a task's own verification is not final: the
+        // integrated tree is verified again.
+        self.service
+            .store
+            .change(&self.run.id, |snap, _| {
+                for c in snap.checks.iter_mut().filter(|c| {
+                    c.kind != CheckKind::Human
+                        && matches!(c.status, CheckStatus::Passed | CheckStatus::Failed)
+                        && c.evidence.last().is_some_and(|e| e.round == 0)
+                }) {
+                    c.status = CheckStatus::Pending;
+                    c.updated_at = Utc::now();
+                }
+                Ok(())
+            })
+            .await?;
         loop {
             let snap = self.service.store.snapshot(&self.run.id).await?;
             if !self.live(&snap) {
@@ -67,7 +98,8 @@ impl Stage<'_> {
                     .is_some()
                 {
                     round = self.next_round(round).await?;
-                } else if !Box::pin(self.verify_round(round, pending, &snap)).await? {
+                } else if !Box::pin(self.verify_round(&Scope::round(round), pending, &snap)).await?
+                {
                     return Ok(None);
                 }
                 continue;
@@ -183,21 +215,23 @@ impl Stage<'_> {
     /// tree, recorded once: a result for a check edited meanwhile is dropped.
     async fn verify_round(
         &self,
-        round: u32,
+        scope: &Scope,
         pending: Vec<ThreadFlowCheck>,
         snap: &FlowRunSnapshot,
     ) -> Result<bool> {
+        let tag = &scope.tag;
         let root = self.repo.root.as_deref().map(Path::new);
-        let stamp = match root {
-            Some(root) => Some(tree(root).await?),
-            None => None,
+        let stamp = match (&scope.stamp, root) {
+            (Some(stamp), _) => Some(stamp.clone()),
+            (None, Some(root)) => Some(tree(root).await?),
+            (None, None) => None,
         };
         let checkout = if let (Some(root), Some(stamp)) = (root, stamp.as_deref()) {
             let path = self
                 .service
                 .worktrees
                 .join(&self.run.id)
-                .join(format!("verify-{}-{round}", self.step.step_order));
+                .join(format!("verify-{}-{tag}", self.step.step_order));
             // Kept across a restart: a saved receipt's evidence files live here.
             if !path.is_dir() {
                 prepare_worktree(root, &path, stamp).await?;
@@ -207,16 +241,16 @@ impl Stage<'_> {
             None
         };
         let cwd = checkout.as_deref().map(|path| self.subdir(path));
-        let started: DateTime<Utc> = match self.prior(&format!("verify-{round}-started")).await? {
+        let started: DateTime<Utc> = match self.prior(&format!("verify-{tag}-started")).await? {
             Some(value) => serde_json::from_value(value)?,
             None => {
                 let now = Utc::now();
-                self.mark(&format!("verify-{round}-started"), json!(now))
+                self.mark(&format!("verify-{tag}-started"), json!(now))
                     .await?;
                 now
             }
         };
-        let untouched = self.untouched(stamp.as_deref()).await?;
+        let untouched = scope.round > 0 && self.untouched(stamp.as_deref()).await?;
         let builders: HashSet<&Id> = snap
             .tasks
             .iter()
@@ -230,8 +264,8 @@ impl Stage<'_> {
             .collect();
         let folder = cwd.clone().unwrap_or_else(|| PathBuf::from(&self.run.cwd));
         let mut verdicts = Vec::new();
-        for (chunk, batch) in pending.chunks(BATCH).enumerate() {
-            let key = format!("verifier-{round}-{chunk}-{}", digest(batch)?);
+        for (chunk, batch) in batches(&pending).iter().enumerate() {
+            let key = format!("verifier-{tag}-{chunk}-{}", digest(batch)?);
             let prompt = verifier_prompt(batch);
             let mut call = Call::new(AgentRole::Skeptic, &key, &prompt)
                 .assignment(self.verifier())
@@ -249,7 +283,11 @@ impl Stage<'_> {
                 .is_some_and(|s| builders.contains(s));
             for check in batch {
                 let reply = receipt.report.checks.iter().find(|r| r.id == check.id);
-                let attempt = check.attempts + 1;
+                let attempt = if scope.round == 0 {
+                    0
+                } else {
+                    check.attempts + 1
+                };
                 let files = match reply {
                     Some(reply) if !reply.files.is_empty() => {
                         self.copy_evidence(&folder, &check.id, attempt, &reply.files, started)
@@ -292,11 +330,26 @@ impl Stage<'_> {
                     let Some(c) = snap.checks.iter_mut().find(|c| {
                         c.id == sent.id
                             && c.updated_at == sent.updated_at
-                            && c.status == CheckStatus::Pending
+                            && (scope.revert || c.status == CheckStatus::Pending)
                     }) else {
                         continue;
                     };
-                    c.attempts += 1;
+                    c.updated_at = now;
+                    if scope.revert {
+                        let mut e = evidence(verdict, 0, files, session, now);
+                        let fails = e.exit_code.filter(|_| !e.passed);
+                        e.summary = match fails {
+                            Some(code) => format!("Fails without the change: yes (exit {code})."),
+                            None if e.passed => "Fails without the change: no. The command passes with the task's change reverted, so it does not test the change.".into(),
+                            None => format!("Fails without the change: not confirmed. {}", e.summary),
+                        };
+                        e.passed = fails.is_some();
+                        record_evidence(c, e);
+                        continue;
+                    }
+                    if scope.round > 0 {
+                        c.attempts += 1;
+                    }
                     if let (Some(value), Some(metric)) = (verdict.value, c.metric.as_mut()) {
                         metric.best = Some(match (metric.best, metric.direction) {
                             (Some(best), MetricDirection::Lower) => best.min(value),
@@ -316,34 +369,17 @@ impl Stage<'_> {
                     } else {
                         CheckStatus::Failed
                     };
-                    let summary = if c.preexisting && !verdict.passed {
-                        format!(
+                    let round = if scope.round == 0 { 0 } else { c.attempts };
+                    let mut e = evidence(verdict, round, files, session, now);
+                    if c.preexisting && !e.passed {
+                        e.summary = format!(
                             "Already failed before the flow changed anything. {}",
-                            verdict.summary
-                        )
-                    } else {
-                        verdict.summary
-                    };
-                    record_evidence(
-                        c,
-                        CheckEvidence {
-                            round: c.attempts,
-                            kind: verdict.kind,
-                            passed: verdict.passed,
-                            summary,
-                            command: verdict.command,
-                            exit_code: verdict.exit_code,
-                            output_tail: verdict.output_tail,
-                            value: verdict.value,
-                            files,
-                            session_id: session,
-                            at: now,
-                            api: verdict.api,
-                        },
-                    );
-                    c.updated_at = now;
+                            e.summary
+                        );
+                    }
+                    record_evidence(c, e);
                 }
-                checkpoint(out, &self.key(&format!("verify-{round}-recorded")), true);
+                checkpoint(out, &self.key(&format!("verify-{tag}-recorded")), true);
                 Ok(true)
             })
             .await?;
@@ -354,6 +390,177 @@ impl Stage<'_> {
             let _ = tokio::fs::remove_dir_all(folder.join(EVIDENCE_DIR)).await;
         }
         Ok(recorded)
+    }
+
+    /// Verify the checks linked to this task alone in a scratch copy of its
+    /// worktree, before it is integrated. A failure goes back to the builder's
+    /// thread `session` with the evidence, up to `MAX_TASK_FIXES` times.
+    /// `Some(true)` when they all pass (then high-priority checks the coverage
+    /// turn flagged are run with the change reverted), `Some(false)` when the
+    /// attempts ran out, `None` when the run stopped.
+    pub(super) async fn task_checks(
+        &self,
+        task: &ThreadFlowTask,
+        key: &str,
+        role: AgentRole,
+        worker: Option<&Path>,
+        base: Option<&str>,
+        session: Option<Id>,
+    ) -> Result<Option<bool>> {
+        let own = |c: &ThreadFlowCheck| {
+            c.kind != CheckKind::Human && c.task_ids == std::slice::from_ref(&task.id)
+        };
+        let cwd = worker.map(|w| self.subdir(w));
+        for n in 0..=MAX_TASK_FIXES {
+            let tag = format!("{key}-checks-{n}");
+            // The rows sent, kept so a restart sends the same ones.
+            let sent: Vec<ThreadFlowCheck> = match self.prior(&format!("{tag}-sent")).await? {
+                Some(value) => serde_json::from_value(value)?,
+                None => {
+                    self.service
+                        .store
+                        .change(&self.run.id, |snap, out| {
+                            if !self.live(snap) {
+                                return Ok(Vec::new());
+                            }
+                            let now = Utc::now();
+                            let mut sent = Vec::new();
+                            for c in snap.checks.iter_mut().filter(|c| {
+                                own(c)
+                                    && matches!(
+                                        c.status,
+                                        CheckStatus::Pending
+                                            | CheckStatus::Passed
+                                            | CheckStatus::Failed
+                                    )
+                            }) {
+                                c.status = CheckStatus::Pending;
+                                c.updated_at = now;
+                                sent.push(c.clone());
+                            }
+                            checkpoint(out, &self.key(&format!("{tag}-sent")), &sent);
+                            Ok(sent)
+                        })
+                        .await?
+                }
+            };
+            if sent.is_empty() {
+                return Ok(Some(true));
+            }
+            let failed: Vec<Id> = match self.prior(&format!("{tag}-failed")).await? {
+                Some(value) => serde_json::from_value(value)?,
+                None => {
+                    if self
+                        .prior(&format!("verify-{tag}-recorded"))
+                        .await?
+                        .is_none()
+                    {
+                        let stamp = match worker {
+                            Some(worker) => Some(tree(worker).await?),
+                            None => None,
+                        };
+                        let scope = Scope {
+                            tag: tag.clone(),
+                            round: 0,
+                            stamp,
+                            revert: false,
+                        };
+                        let snap = self.service.store.snapshot(&self.run.id).await?;
+                        if !Box::pin(self.verify_round(&scope, sent.clone(), &snap)).await? {
+                            return Ok(None);
+                        }
+                    }
+                    let snap = self.service.store.snapshot(&self.run.id).await?;
+                    let failed: Vec<Id> = (snap.checks.iter())
+                        .filter(|c| {
+                            c.status == CheckStatus::Failed && sent.iter().any(|s| s.id == c.id)
+                        })
+                        .map(|c| c.id.clone())
+                        .collect();
+                    self.mark(&format!("{tag}-failed"), json!(failed)).await?;
+                    failed
+                }
+            };
+            if failed.is_empty() {
+                return Ok(Box::pin(self.revert_checks(&tag, &sent, base))
+                    .await?
+                    .then_some(true));
+            }
+            if n == MAX_TASK_FIXES {
+                break;
+            }
+            let snap = self.service.store.snapshot(&self.run.id).await?;
+            let failing: Vec<_> = (snap.checks.iter())
+                .filter(|c| failed.contains(&c.id))
+                .collect();
+            let titles: Vec<_> = failing.iter().map(|c| c.title.as_str()).collect();
+            let note = format!("Its own checks failed: {}.", titles.join("; "));
+            self.edit_task(&task.id, |row| {
+                row.status = TaskStatus::NeedsFixes;
+                row.review_notes = Some(note);
+            })
+            .await?;
+            let briefs: Vec<_> = failing.into_iter().map(fix_brief).collect();
+            let prompt = format!(
+                "YOUR TASK'S OWN CHECKS FAILED when verified on a copy of your working folder. Fix your change inside your owned files so they pass, then report as before.\n\n{}",
+                briefs.join("\n\n")
+            );
+            let fix_key = format!("{tag}-fix");
+            let call = Call::new(role, &fix_key, &prompt)
+                .task(&task.id, cwd.as_deref())
+                .write()
+                .heavy(self.run.preset_id == "test-coverage")
+                .continue_thread(session.clone());
+            if self.call(call).await?.is_none() {
+                return Ok(None);
+            }
+            self.edit_task(&task.id, |row| row.status = TaskStatus::InProgress)
+                .await?;
+        }
+        Ok(Some(false))
+    }
+
+    /// Run the passed high-priority command checks the coverage turn flagged
+    /// on the task's base tree (its change reverted) and record whether they
+    /// fail there. False when the run stopped.
+    async fn revert_checks(
+        &self,
+        tag: &str,
+        sent: &[ThreadFlowCheck],
+        base: Option<&str>,
+    ) -> Result<bool> {
+        let tag = format!("{tag}-revert");
+        let Some(base) = base else {
+            return Ok(true);
+        };
+        if self
+            .prior(&format!("verify-{tag}-recorded"))
+            .await?
+            .is_some()
+        {
+            return Ok(true);
+        }
+        let snap = self.service.store.snapshot(&self.run.id).await?;
+        let flagged: Vec<_> = (snap.checks.iter())
+            .filter(|c| {
+                sent.iter().any(|s| s.id == c.id)
+                    && c.status == CheckStatus::Passed
+                    && c.kind == CheckKind::Command
+                    && c.priority == CheckPriority::High
+                    && c.how.contains(REVERT_CHECK)
+            })
+            .cloned()
+            .collect();
+        if flagged.is_empty() {
+            return Ok(true);
+        }
+        let scope = Scope {
+            tag,
+            round: 0,
+            stamp: Some(base.to_string()),
+            revert: true,
+        };
+        Box::pin(self.verify_round(&scope, flagged, &snap)).await
     }
 
     /// Measure `check` with the verifier in `checkout`, a detached checkout
@@ -735,6 +942,74 @@ impl Stage<'_> {
     }
 }
 
+impl Scope {
+    /// A round of the Verify stage on the current tree.
+    fn round(round: u32) -> Self {
+        Self {
+            tag: round.to_string(),
+            round,
+            stamp: None,
+            revert: false,
+        }
+    }
+}
+
+/// The evidence entry of one verdict.
+fn evidence(
+    v: Verdict,
+    round: u32,
+    files: Vec<String>,
+    session_id: Option<Id>,
+    at: DateTime<Utc>,
+) -> CheckEvidence {
+    CheckEvidence {
+        round,
+        kind: v.kind,
+        passed: v.passed,
+        summary: v.summary,
+        command: v.command,
+        exit_code: v.exit_code,
+        output_tail: v.output_tail,
+        value: v.value,
+        files,
+        session_id,
+        at,
+        api: v.api,
+    }
+}
+
+/// Batches of at most `BATCH` checks, except that every check naming a
+/// command joins the batch of that command, so one turn runs it once and its
+/// result decides them all.
+fn batches(checks: &[ThreadFlowCheck]) -> Vec<Vec<ThreadFlowCheck>> {
+    let command = |c: &ThreadFlowCheck| {
+        c.command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let mut groups: Vec<Vec<ThreadFlowCheck>> = Vec::new();
+    for c in checks {
+        let named = command(c);
+        match groups
+            .iter_mut()
+            .find(|g| named.is_some() && command(&g[0]) == named)
+        {
+            Some(group) => group.push(c.clone()),
+            None => groups.push(vec![c.clone()]),
+        }
+    }
+    let mut out: Vec<Vec<ThreadFlowCheck>> = Vec::new();
+    for group in groups {
+        match out.last_mut() {
+            Some(batch) if batch.len() + group.len() <= BATCH => batch.extend(group),
+            _ => out.push(group),
+        }
+    }
+    out
+}
+
 /// A short key for these checks as they are now: an edit gives a new one.
 fn digest(checks: &[ThreadFlowCheck]) -> Result<String> {
     use sha2::{Digest, Sha256};
@@ -753,13 +1028,14 @@ fn verifier_prompt(batch: &[ThreadFlowCheck]) -> String {
         })
         .collect();
     format!(
-        "VERIFY THESE CHECKS ON THE CURRENT WORKING COPY ONLY. Do NOT modify source files. Run every command as its own command from your working directory (an optional leading `cd <folder> &&` is fine; no pipes, `;`, `&&` chains or `||`), so its exit code is attested.\n\
+        "VERIFY THESE CHECKS ON THE CURRENT WORKING COPY ONLY. Do NOT modify source files. Run each distinct command once, as its own command from your working directory (an optional leading `cd <folder> &&` is fine; no pipes, `;`, `&&` chains or `||`), so its exit code is attested.\n\
          - command: run its command exactly as given; the exit code is the verdict.\n\
          - api with requests: Otto runs the requests, not you. Start the service in your working directory as `how` says (in the background), wait until it answers, call otto_run_flow_api_check with the check id and its loopback base_url (http://127.0.0.1:<port>), then stop the service. If it cannot start, say why in evidence.\n\
          - api without requests: run its command exactly as given; its exit code asserts the stated fields.\n\
          - metric: run its measuring command; it must print a final line `OTTO_METRIC <name>=<number>`. The measured value is read from the output, never from your reply.\n\
          - ui: capture what `how` describes with the repository's own tooling when it has any, and save the images under `{EVIDENCE_DIR}/<check id>/` in your working directory. Whenever the thing judged is a web page, also save there a self-contained HTML snapshot of the page in the state being judged (inline CSS, images as data URIs, no external requests, no script needed to render; at most 2 MB). List every file name in files.\n\
          - inspect: read the code and confirm or refute the statement; cite path:line in evidence.\n\
+         Several checks may name the same command: run it once; its exit code decides every one of them.\n\
          Return checks: [{{id, passed, command, evidence, files}}] with exactly one entry per check id; command is the command you ran for it.\n\
          Checks: {}",
         json!(rows)
@@ -995,7 +1271,7 @@ pub(crate) fn evidence_type(name: &str) -> Option<&'static str> {
 }
 
 /// A fix task's brief for one failed check, with its failing evidence.
-fn fix_brief(c: &ThreadFlowCheck) -> String {
+pub(super) fn fix_brief(c: &ThreadFlowCheck) -> String {
     let mut brief = format!("Make this check pass: {}", c.title);
     for (label, text) in [
         ("How to judge", &c.detail),

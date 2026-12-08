@@ -1690,7 +1690,9 @@ pub(crate) fn check_fields(check: &ThreadFlowCheck, commanded: bool) -> Result<(
             return Err(Error::Invalid("only an api check carries requests".into()));
         }
         if check.requests.len() > 20 {
-            return Err(Error::Invalid("an api check runs at most 20 requests".into()));
+            return Err(Error::Invalid(
+                "an api check runs at most 20 requests".into(),
+            ));
         }
         let valid = |r: &CheckRequest| {
             !r.name.trim().is_empty()
@@ -1729,7 +1731,10 @@ pub(crate) fn check_fields(check: &ThreadFlowCheck, commanded: bool) -> Result<(
 pub(crate) fn record_evidence(check: &mut ThreadFlowCheck, entry: CheckEvidence) {
     check.evidence.push(entry);
     let newest = check.evidence.iter().map(|e| e.round).max().unwrap_or(0);
-    check.evidence.retain(|e| e.round + 3 > newest);
+    // A task's own verification (round 0) is kept beside the last three rounds.
+    check
+        .evidence
+        .retain(|e| e.round == 0 || e.round + 3 > newest);
 }
 
 fn restore_answered_tasks(snap: &mut FlowRunSnapshot) {

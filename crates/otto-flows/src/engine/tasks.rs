@@ -16,7 +16,9 @@ use crate::token_opt::{
 };
 use crate::types::*;
 
-const MAX_TASK_FIXES: u32 = 2;
+pub(super) const MAX_TASK_FIXES: u32 = 2;
+/// The coverage turn's mark on a check whose test must fail with the change reverted.
+pub(super) const REVERT_CHECK: &str = "Revert check: confirm it fails with the change reverted.";
 /// The most checks a run holds (the store refuses more).
 const MAX_CHECKS: usize = 200;
 const PAUSE_QUESTION: &str = "Review the checklist, then continue";
@@ -526,12 +528,9 @@ impl Stage<'_> {
         let index = |v: &str| v.trim().parse::<usize>().ok();
         for i in receipt.report.revert.iter().filter_map(|v| index(v)) {
             if let Some(c) = checklist.get_mut(i) {
-                c.how = format!(
-                    "{} Revert check: confirm it fails with the change reverted.",
-                    c.how.trim()
-                )
-                .trim()
-                .to_string();
+                c.how = format!("{} {REVERT_CHECK}", c.how.trim())
+                    .trim()
+                    .to_string();
             }
         }
         let mut links = vec![Vec::new(); checklist.len()];
@@ -896,6 +895,24 @@ impl Stage<'_> {
             .await?;
             return Ok(true);
         }
+        // The task's own checks are verified before it is integrated; the
+        // per-task review runs only after they pass.
+        let review_later = if fix {
+            review_later
+        } else {
+            let verified = self.task_checks(
+                &task,
+                &key,
+                role,
+                worktree.as_deref(),
+                baseline.as_deref(),
+                receipt.session.clone(),
+            );
+            match Box::pin(verified).await? {
+                None => return Ok(false),
+                Some(passed) => review_later && passed,
+            }
+        };
         let _integrate = match self.repo.root.as_deref() {
             Some(root) => Some(self.service.integrate(root).await),
             None => None,

@@ -341,6 +341,7 @@ export interface FlowCheckMetric {
 }
 
 export interface FlowCheckEvidence {
+  /** 0 on an agent-verified check: its task's own verification before integration. */
   round: number;
   kind: FlowEvidenceKind;
   passed: boolean;

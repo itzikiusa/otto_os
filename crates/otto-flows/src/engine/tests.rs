@@ -5746,7 +5746,8 @@ fn checklist_executor(blueprint: Value, verify: Arc<VerifyScript>) -> Arc<Output
         match turn.role {
             AgentRole::Planner => turn_output(turn, n, blueprint.to_string()),
             AgentRole::Implementer | AgentRole::Fixer => {
-                let path = turn.cwd.join("a.txt");
+                let own_b = turn.prompt.contains("b.txt") && !turn.prompt.contains("a.txt");
+                let path = turn.cwd.join(if own_b { "b.txt" } else { "a.txt" });
                 let mut text = std::fs::read_to_string(&path).unwrap_or_default();
                 text.push_str(&format!("work {n}\n"));
                 std::fs::write(&path, text).unwrap();
@@ -5798,7 +5799,7 @@ async fn a_failing_check_passes_after_one_fix_round() {
     let checklist =
         json!([{"title":"Tests pass","kind":"command","priority":"high","command":"cargo test"}]);
     let executor = checklist_executor(
-        plan(checklist, true, json!({})),
+        plan(checklist, false, json!({})),
         Arc::new(|turn, n, ids, count| {
             let rows =
                 vec![json!({"id":ids[0],"passed":true,"command":"cargo test","evidence":"ran"})];
@@ -6140,7 +6141,7 @@ async fn stuck_checks_resume_on_fix_skip_and_not_relevant() {
         {"title":"Tests pass","kind":"command","command":"tests"},
     ]);
     let executor = checklist_executor(
-        plan(checklist, true, json!({})),
+        plan(checklist, false, json!({})),
         Arc::new(|turn, n, ids, count| {
             let rows = ids
                 .iter()
@@ -6360,7 +6361,7 @@ async fn a_regression_pass_grants_fresh_rounds() {
     ]);
     let counts: Arc<Mutex<std::collections::HashMap<String, usize>>> = Arc::default();
     let executor = checklist_executor(
-        plan(checklist, true, json!({})),
+        plan(checklist, false, json!({})),
         Arc::new(move |turn, n, _, _| {
             let mut counts = counts.lock().unwrap();
             let (mut rows, mut ran) = (Vec::new(), Vec::new());
@@ -6504,7 +6505,7 @@ async fn a_human_check_does_not_stop_verify_and_holds_summary() {
         {"title":"The toggle looks right","kind":"human","how":"Open Settings"},
     ]);
     let executor = checklist_executor(
-        plan(checklist, true, json!({})),
+        plan(checklist, false, json!({})),
         Arc::new(|turn, n, ids, _| {
             let rows = ids
                 .iter()
@@ -6627,6 +6628,226 @@ async fn a_result_for_a_check_edited_during_its_turn_is_dropped() {
     );
 }
 
+// ---- A task's own checks ----------------------------------------------
+
+const IS_OWN_FIX: &str = "OWN CHECKS FAILED";
+
+fn rounds(check: &ThreadFlowCheck) -> Vec<(u32, bool)> {
+    check.evidence.iter().map(|e| (e.round, e.passed)).collect()
+}
+
+/// A verifier that sees `cargo test` fail on its first `fails` turns.
+fn failing_first(fails: usize) -> Arc<VerifyScript> {
+    Arc::new(move |turn, n, ids, count| {
+        let rows = ids
+            .iter()
+            .map(|id| json!({"id":id,"passed":true}))
+            .collect();
+        let exit = i32::from(count <= fails);
+        verifier_output(turn, n, rows, vec![observed("cargo test", exit, "out")])
+    })
+}
+
+#[tokio::test]
+async fn a_tasks_own_failing_check_goes_back_to_its_thread_then_integrates() {
+    let checklist = json!([{"title":"Tests pass","kind":"command","command":"cargo test"}]);
+    let executor = checklist_executor(plan(checklist, true, json!({})), failing_first(1));
+    let (svc, id, fs) = start_checklist_run(executor.clone(), json!({})).await;
+    let done = until(&svc, &id, RunStatus::Completed).await;
+    let check = &done.checks[0];
+    // Failed, then passed on the task's copy; then verified again on the integrated tree.
+    assert_eq!(rounds(check), [(0, false), (0, true), (1, true)]);
+    assert_eq!((check.status, check.attempts), (CheckStatus::Passed, 1));
+    assert_eq!(done.tasks.len(), 1, "no fix task was needed");
+    assert_eq!(done.tasks[0].status, TaskStatus::Done);
+    let calls = executor.calls.lock().unwrap();
+    let build = calls
+        .iter()
+        .find(|t| t.role == AgentRole::Implementer)
+        .unwrap();
+    let fix = calls
+        .iter()
+        .find(|t| t.prompt.contains(IS_OWN_FIX))
+        .unwrap();
+    assert_eq!(fix.role, AgentRole::Implementer);
+    assert_eq!(fix.cwd, build.cwd, "the same worktree");
+    assert!(fix.thread.is_some(), "the same thread");
+    assert!(fix.prompt.contains("Tests pass") && fix.prompt.contains("exit 1"));
+    // Both turns' work was integrated once, after the checks passed.
+    let text = std::fs::read_to_string(fs.path().join("repo/a.txt")).unwrap();
+    assert_eq!(text.matches("work").count(), 2, "{text}");
+}
+
+#[tokio::test]
+async fn a_task_out_of_attempts_integrates_and_verify_takes_over() {
+    let checklist = json!([{"title":"Tests pass","kind":"command","command":"cargo test"}]);
+    let executor = checklist_executor(plan(checklist, true, json!({})), failing_first(3));
+    let (svc, id, fs) = start_checklist_run(executor.clone(), json!({})).await;
+    let done = until(&svc, &id, RunStatus::Completed).await;
+    let check = &done.checks[0];
+    assert_eq!(
+        rounds(check),
+        [(0, false), (0, false), (0, false), (1, true)]
+    );
+    assert_eq!(check.attempts, 1);
+    // Integrated as it stood; Verify checked the integrated tree before any fix task.
+    assert_eq!(done.tasks.len(), 1);
+    assert_eq!(done.tasks[0].status, TaskStatus::Done);
+    let text = std::fs::read_to_string(fs.path().join("repo/a.txt")).unwrap();
+    assert_eq!(text.matches("work").count(), 3, "{text}");
+    let calls = executor.calls.lock().unwrap();
+    let fixes = calls
+        .iter()
+        .filter(|t| t.prompt.contains(IS_OWN_FIX))
+        .count();
+    assert_eq!(fixes, 2);
+}
+
+#[tokio::test]
+async fn a_check_linked_to_two_tasks_waits_for_verify() {
+    let blueprint = json!({"summary":"blueprint","checklist":[
+            {"title":"Tests pass","kind":"command","command":"cargo test"}],
+        "tasks":[{"title":"A","owned_files":["a.txt"],"checks":["0"]},
+            {"title":"B","owned_files":["b.txt"],"checks":["0"]}]});
+    let executor = checklist_executor(blueprint, failing_first(0));
+    let (svc, id, _fs) = start_checklist_run(executor.clone(), json!({})).await;
+    let done = until(&svc, &id, RunStatus::Completed).await;
+    assert_eq!(done.checks[0].task_ids.len(), 2);
+    assert_eq!(rounds(&done.checks[0]), [(1, true)]);
+}
+
+#[tokio::test]
+async fn checks_sharing_a_command_are_verified_in_one_turn() {
+    // 13 checks name `cargo test` between two `docs` checks: over one batch.
+    let mut checks = vec![json!({"title":"Docs build","kind":"command","command":"docs"})];
+    for i in 0..13 {
+        checks.push(json!({"title":format!("Case {i}"),"kind":"command","command":"cargo test"}));
+    }
+    checks.push(json!({"title":"Docs link","kind":"command","command":" docs "}));
+    let executor = checklist_executor(
+        plan(json!(checks), false, json!({})),
+        Arc::new(|turn, n, ids, _| {
+            let rows = ids
+                .iter()
+                .map(|id| json!({"id":id,"passed":true}))
+                .collect();
+            let ran = vec![observed("cargo test", 0, "ok"), observed("docs", 0, "ok")];
+            verifier_output(turn, n, rows, ran)
+        }),
+    );
+    let (svc, id, _fs) = start_checklist_run(executor.clone(), json!({})).await;
+    let done = until(&svc, &id, RunStatus::Completed).await;
+    assert!(done.checks.iter().all(|c| c.status == CheckStatus::Passed));
+    let calls = executor.calls.lock().unwrap();
+    let turns: Vec<Vec<String>> = calls
+        .iter()
+        .filter(|t| t.prompt.contains(IS_VERIFY))
+        .map(|t| verifier_ids(&t.prompt))
+        .collect();
+    let named = |command: &str| -> Vec<&String> {
+        done.checks
+            .iter()
+            .filter(|c| c.command.as_deref().map(str::trim) == Some(command))
+            .map(|c| &c.id)
+            .collect()
+    };
+    for command in ["cargo test", "docs"] {
+        let ids = named(command);
+        let with: Vec<_> = turns
+            .iter()
+            .filter(|t| ids.iter().any(|id| t.contains(id)))
+            .collect();
+        assert_eq!(with.len(), 1, "{command} ran in {} turns", with.len());
+        assert!(ids.iter().all(|id| with[0].contains(id)));
+    }
+}
+
+#[tokio::test]
+async fn a_flagged_test_is_confirmed_to_fail_with_the_change_reverted() {
+    let how = format!("Run it. {}", super::tasks::REVERT_CHECK);
+    let checklist = json!([{"title":"Tests pass","kind":"command","priority":"high",
+        "command":"cargo test","how":how}]);
+    // The task's copy passes; the reverted copy fails; Verify passes.
+    let executor = checklist_executor(
+        plan(checklist, true, json!({})),
+        Arc::new(|turn, n, ids, count| {
+            let rows = ids
+                .iter()
+                .map(|id| json!({"id":id,"passed":true}))
+                .collect();
+            let exit = i32::from(count == 2);
+            verifier_output(turn, n, rows, vec![observed("cargo test", exit, "out")])
+        }),
+    );
+    let (svc, id, _fs) = start_checklist_run(executor.clone(), json!({})).await;
+    let done = until(&svc, &id, RunStatus::Completed).await;
+    let check = &done.checks[0];
+    assert_eq!(rounds(check), [(0, true), (0, true), (1, true)]);
+    assert!(
+        check.evidence[1]
+            .summary
+            .starts_with("Fails without the change: yes"),
+        "{}",
+        check.evidence[1].summary
+    );
+    // The reverted copy was the task's base: the build's line is not there.
+    let calls = executor.calls.lock().unwrap();
+    let verifies: Vec<_> = calls
+        .iter()
+        .filter(|t| t.prompt.contains(IS_VERIFY))
+        .collect();
+    let base = std::fs::read_to_string(verifies[1].cwd.join("a.txt")).ok();
+    assert!(base.is_none_or(|t| !t.contains("work")));
+}
+
+#[tokio::test]
+async fn a_restart_mid_task_verification_counts_it_once() {
+    let checklist = json!([{"title":"Tests pass","kind":"command","command":"cargo test"}]);
+    let blueprint = plan(checklist, true, json!({}));
+    let before = checklist_executor(blueprint.clone(), failing_first(0));
+    // Blueprint, coverage, Build, then the task's verification never returns.
+    *before.hold.lock().unwrap() = Some(4);
+    let (svc, id, fs) = start_checklist_run(before.clone(), json!({})).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while before.calls.lock().unwrap().len() < 4 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(before.calls.lock().unwrap()[3].prompt.contains(IS_VERIFY));
+    let (events, _) = broadcast::channel(512);
+    let after = checklist_executor(blueprint, failing_first(0));
+    let restarted = FlowsService::with_executor(
+        svc.store.pool.clone(),
+        events,
+        after.clone(),
+        fs.path().join("worktrees"),
+    );
+    restarted.initialize().await.unwrap();
+    restarted
+        .control(
+            &id,
+            ControlFlowReq {
+                action: ControlAction::Resume,
+                step_key: None,
+                reason: None,
+                adopt_reply: false,
+            },
+        )
+        .await
+        .unwrap();
+    let done = until(&restarted, &id, RunStatus::Completed).await;
+    let check = &done.checks[0];
+    assert_eq!(rounds(check), [(0, true), (1, true)]);
+    assert_eq!(check.attempts, 1);
+    let calls = after.calls.lock().unwrap();
+    assert!(
+        calls.iter().all(|t| t.role != AgentRole::Implementer),
+        "the build was not redone"
+    );
+}
+
 #[tokio::test]
 async fn a_restart_mid_round_keeps_evidence_and_counts_the_round_once() {
     let checklist = json!([{"title":"Tests pass","kind":"command","command":"cargo test"}]);
@@ -6635,7 +6856,7 @@ async fn a_restart_mid_round_keeps_evidence_and_counts_the_round_once() {
         let exit = i32::from(count == 1);
         verifier_output(turn, n, rows, vec![observed("cargo test", exit, "out")])
     });
-    let blueprint = plan(checklist, true, json!({}));
+    let blueprint = plan(checklist, false, json!({}));
     let before = checklist_executor(blueprint.clone(), script.clone());
     // Blueprint, coverage, Build, round 1 (fails), the fix, then round 2 never returns.
     *before.hold.lock().unwrap() = Some(6);
@@ -6791,7 +7012,7 @@ async fn review_on_a_checklist_run_uses_the_chosen_lenses_and_rechecks_fixes() {
         {"title":"Tests pass","kind":"command","priority":"high","command":"cargo test"},
         {"title":"a.txt keeps its header","kind":"inspect","priority":"low"},
     ]);
-    let blueprint = plan(checklist, true, json!({"lenses":["security"]}));
+    let blueprint = plan(checklist, false, json!({"lenses":["security"]}));
     let finding = json!({"lens":"security","severity":"major","title":"Unsafe write","file_path":"a.txt",
         "line_start":1,"claim":"Writes without a check","evidence":"a.txt:1"});
     // Per check kind: the verifications that fail.
@@ -8114,9 +8335,15 @@ impl FlowAgentExecutor for ApiToolExecutor {
             tokio::spawn(async move {
                 let ctx = ApiCtx::new(svc.clone());
                 for id in ids {
-                    svc.run_api_check(&*ctx, &flow_user(), session.as_ref(), &id, "http://127.0.0.1:8080")
-                        .await
-                        .unwrap();
+                    svc.run_api_check(
+                        &*ctx,
+                        &flow_user(),
+                        session.as_ref(),
+                        &id,
+                        "http://127.0.0.1:8080",
+                    )
+                    .await
+                    .unwrap();
                 }
             })
             .await
@@ -8127,7 +8354,15 @@ impl FlowAgentExecutor for ApiToolExecutor {
     /// Every thread this executor opened belongs to the one run under test.
     async fn flow_run_of(&self, _: &Id) -> Option<Id> {
         let svc = self.svc.get()?;
-        Some(svc.store.runs("w", ListRuns::default()).await.ok()?.first()?.id.clone())
+        Some(
+            svc.store
+                .runs("w", ListRuns::default())
+                .await
+                .ok()?
+                .first()?
+                .id
+                .clone(),
+        )
     }
 }
 
@@ -8211,14 +8446,13 @@ impl crate::FlowsCtx for ApiCtx {
 
 /// A Blueprint, Build, Verify and Summary run with one api check whose
 /// requests are `names`; the verifier claims a pass either way.
-async fn api_check_run(
-    names: &[&str],
-    calls_tool: bool,
-) -> (FlowRunSnapshot, tempfile::TempDir) {
+async fn api_check_run(names: &[&str], calls_tool: bool) -> (FlowRunSnapshot, tempfile::TempDir) {
     let requests: Vec<_> = names
         .iter()
-        .map(|name| json!({"name":name,"url":"{{base_url}}/health",
-            "assertions":[{"kind":"status","op":"eq","value":200}]}))
+        .map(|name| {
+            json!({"name":name,"url":"{{base_url}}/health",
+            "assertions":[{"kind":"status","op":"eq","value":200}]})
+        })
         .collect();
     let checklist = json!([{"title":"Health answers","kind":"api","priority":"high",
         "how":"cargo run","requests":requests}]);
@@ -8277,11 +8511,20 @@ async fn an_api_check_passes_only_on_the_daemons_own_run_of_this_round() {
     assert_eq!(check.status, CheckStatus::Passed, "{:?}", check.evidence);
     let evidence = &check.evidence[0];
     assert_eq!(evidence.kind, EvidenceKind::Http);
-    let api = evidence.api.as_ref().expect("the daemon's run is the evidence");
-    assert_eq!((api.run_id.as_str(), api.automation_id.as_str()), ("api-run-1", "automation-1"));
+    let api = evidence
+        .api
+        .as_ref()
+        .expect("the daemon's run is the evidence");
+    assert_eq!(
+        (api.run_id.as_str(), api.automation_id.as_str()),
+        ("api-run-1", "automation-1")
+    );
     assert_eq!(api.steps[0].url, "http://127.0.0.1:8080/health");
     assert_eq!(api.steps[0].status, Some(200));
-    assert_eq!(api.steps[0].response_excerpt.as_deref(), Some("{\"ok\":true}"));
+    assert_eq!(
+        api.steps[0].response_excerpt.as_deref(),
+        Some("{\"ok\":true}")
+    );
 }
 
 #[tokio::test]
@@ -8289,18 +8532,31 @@ async fn an_api_check_claimed_without_a_run_fails() {
     let (snap, _fs) = api_check_run(&["health"], false).await;
     let check = &snap.checks[0];
     assert_ne!(check.status, CheckStatus::Passed);
-    assert!(check.evidence[0].summary.contains("No API client run"), "{}", check.evidence[0].summary);
+    assert!(
+        check.evidence[0].summary.contains("No API client run"),
+        "{}",
+        check.evidence[0].summary
+    );
     assert!(check.evidence[0].api.is_none());
 }
 
 #[tokio::test]
 async fn a_failing_assertion_fails_the_api_check_with_its_steps() {
     let (snap, _fs) = api_check_run(&["health", "broken"], true).await;
-    assert_eq!(snap.run.status, RunStatus::WaitingInput, "{:?}", snap.run.error_message);
+    assert_eq!(
+        snap.run.status,
+        RunStatus::WaitingInput,
+        "{:?}",
+        snap.run.error_message
+    );
     let check = &snap.checks[0];
     assert_ne!(check.status, CheckStatus::Passed);
     let evidence = &check.evidence[0];
-    assert!(evidence.summary.contains("Failed: broken"), "{}", evidence.summary);
+    assert!(
+        evidence.summary.contains("Failed: broken"),
+        "{}",
+        evidence.summary
+    );
     let steps = &evidence.api.as_ref().unwrap().steps;
     assert_eq!((steps[0].ok, steps[1].ok), (true, false));
     assert_eq!(steps[1].assertions[0]["passed"], false);
@@ -8311,19 +8567,27 @@ async fn the_api_check_tool_serves_only_the_runs_own_workers_on_loopback() {
     let (svc, id, _fs) = held_run().await;
     let mut req = add_req("Health answers", CheckKind::Api);
     req.command = None;
-    req.requests = vec![serde_json::from_value(json!({"name":"health","url":"{{base_url}}/health"})).unwrap()];
+    req.requests =
+        vec![serde_json::from_value(json!({"name":"health","url":"{{base_url}}/health"})).unwrap()];
     let check = svc.add_check(&id, req).await.unwrap();
     let ctx = ApiCtx::new(svc.clone());
     let call = |session: Option<&'static str>, cid: String, url: &'static str| {
         let (svc, ctx) = (svc.clone(), ctx.clone());
         async move {
             let session = session.map(Id::from);
-            svc.run_api_check(&*ctx, &flow_user(), session.as_ref(), &cid, url).await
+            svc.run_api_check(&*ctx, &flow_user(), session.as_ref(), &cid, url)
+                .await
         }
     };
     // Not a session, and a session that is not one of this run's workers.
-    assert!(matches!(call(None, check.id.clone(), "http://127.0.0.1:8080").await, Err(Error::Forbidden(_))));
-    assert!(matches!(call(Some("stranger"), check.id.clone(), "http://127.0.0.1:8080").await, Err(Error::Forbidden(_))));
+    assert!(matches!(
+        call(None, check.id.clone(), "http://127.0.0.1:8080").await,
+        Err(Error::Forbidden(_))
+    ));
+    assert!(matches!(
+        call(Some("stranger"), check.id.clone(), "http://127.0.0.1:8080").await,
+        Err(Error::Forbidden(_))
+    ));
     // A worker of another run asking for this run's check.
     let held = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -8336,7 +8600,11 @@ async fn the_api_check_tool_serves_only_the_runs_own_workers_on_loopback() {
     .await
     .expect("the held agent");
     let foreign = svc
-        .start("w".into(), "u".into(), request(_fs.path(), vec![step("plan", StepKind::Plan)], json!({})))
+        .start(
+            "w".into(),
+            "u".into(),
+            request(_fs.path(), vec![step("plan", StepKind::Plan)], json!({})),
+        )
         .await
         .unwrap();
     let worker = |run: &Id, session: &str| {
@@ -8354,7 +8622,15 @@ async fn the_api_check_tool_serves_only_the_runs_own_workers_on_loopback() {
         })
         .await
         .unwrap();
-    assert!(matches!(call(Some("foreign-worker"), check.id.clone(), "http://127.0.0.1:8080").await, Err(Error::Forbidden(_))));
+    assert!(matches!(
+        call(
+            Some("foreign-worker"),
+            check.id.clone(),
+            "http://127.0.0.1:8080"
+        )
+        .await,
+        Err(Error::Forbidden(_))
+    ));
     // This run's worker: loopback only.
     let own = worker(&id, "own-worker");
     svc.store
@@ -8365,8 +8641,17 @@ async fn the_api_check_tool_serves_only_the_runs_own_workers_on_loopback() {
         .await
         .unwrap();
     let remote = call(Some("own-worker"), check.id.clone(), "http://10.0.0.5:8080").await;
-    assert!(matches!(remote, Err(Error::Invalid(ref m)) if m.contains("loopback")), "{remote:?}");
-    let ran = call(Some("own-worker"), check.id.clone(), "http://127.0.0.1:8080/").await.unwrap();
+    assert!(
+        matches!(remote, Err(Error::Invalid(ref m)) if m.contains("loopback")),
+        "{remote:?}"
+    );
+    let ran = call(
+        Some("own-worker"),
+        check.id.clone(),
+        "http://127.0.0.1:8080/",
+    )
+    .await
+    .unwrap();
     assert!(ran.passed);
     assert_eq!(ran.session_id, "own-worker");
     let key = crate::api_checks::api_run_key(&check.id);
