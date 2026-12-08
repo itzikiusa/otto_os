@@ -2,15 +2,15 @@
 //! and adding / removing requested reviewers on an existing PR.
 //!
 //! GitHub has no list filter for "review requested from user X" on the pulls
-//! endpoint (only the search API, whose results are issues without branches),
-//! but every pulls-list row carries `requested_reviewers`. So one page is read
-//! as usual and narrowed to the rows naming the bound account — a page may
-//! come back shorter than `per_page`, while `has_more` stays GitHub's own
-//! `Link: rel="next"`. GitHub drops a reviewer from `requested_reviewers` once
-//! they review, so this is exactly "still waiting on you".
+//! endpoint, so the list comes from the search API (`review-requested:@me`
+//! matches the account and its teams, and drops a reviewer once they
+//! review — exactly "still waiting on you"). Search rows are issues without
+//! branches, so each hit is read through the cached PR endpoint. Filtering
+//! pages of every open PR instead left the first page empty with 300 open
+//! PRs and never matched team requests.
 
 use otto_core::api::{PrReviewSummary, PrState, PrSummary};
-use otto_core::{Error, Result};
+use otto_core::Result;
 use serde_json::{json, Value};
 
 use super::{summary_for, user_keys, Github};
@@ -61,34 +61,38 @@ impl Github {
         page: u32,
         per_page: u32,
     ) -> Result<PrPage> {
-        let (listed, me) = tokio::join!(
+        let q = format!(
+            "is:pr is:open review-requested:@me repo:{}/{}",
+            r.owner, r.repo
+        );
+        let (found, me) = tokio::join!(
             self.http
-                .get_cached_page(self.req(reqwest::Method::GET, &Self::prs_path(r)).query(&[
-                    ("state", "open".to_string()),
+                .json(self.req(reqwest::Method::GET, "/search/issues").query(&[
+                    ("q", q),
                     ("per_page", per_page.to_string()),
                     ("page", page.to_string()),
                 ])),
             self.me(),
         );
-        let me = me.ok_or_else(|| {
-            Error::Conflict(
-                "could not tell which GitHub account this is (GET /user failed), so the reviews \
-                 requested from you cannot be listed"
-                    .into(),
-            )
-        })?;
-        let (body, next) = listed?;
-        let v: Value = serde_json::from_str(&body)
-            .map_err(|e| Error::Upstream(format!("github: bad json: {e}")))?;
-        let mut items: Vec<PrSummary> = varr(&v, &[])
+        let found = found?;
+        let prs = futures_util::future::try_join_all(
+            varr(&found, &["items"])
+                .iter()
+                .map(|i| self.pr_raw(r, crate::providers::vu64(i, &["number"]))),
+        )
+        .await?;
+        let mut items: Vec<PrSummary> = prs
             .iter()
-            .filter(|p| requested_from(p, &me))
-            .map(|p| summary_for(p, Some(&me)))
+            .map(|p| PrSummary {
+                asks_me: true,
+                ..summary_for(p, me.as_ref())
+            })
             .collect();
         self.overlay_reviews(r, &mut items).await;
+        let total = crate::providers::vu64(&found, &["total_count"]);
         Ok(PrPage {
             items,
-            has_more: next.is_some(),
+            has_more: u64::from(page) * u64::from(per_page) < total,
         })
     }
 
