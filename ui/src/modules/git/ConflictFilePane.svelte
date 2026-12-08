@@ -279,7 +279,7 @@
     let markersLeft = false;
     try {
       const expected_fingerprint = (file as LoadedConflictFile).worktree_fingerprint;
-      await api.post(`/repos/${repoId}/conflict/resolve`, { path, side, expected_fingerprint, allow_markers: allowMarkers });
+      await api.post(`/repos/${repoId}/conflict/resolve`, { path, side, expected_fingerprint, allow_markers: allowMarkers || undefined });
       onresolved(path);
     } catch (e) {
       // G-262: the daemon refuses a stale file and leftover conflict markers.
