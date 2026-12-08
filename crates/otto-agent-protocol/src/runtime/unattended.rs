@@ -89,6 +89,11 @@ pub struct SettledTurn {
     pub failure: Option<ProviderFailure>,
     /// The newest turn's top-level answer that is not empty.
     pub answer: String,
+    /// A person's message ran as a turn of its own after the waited-for
+    /// turn (`start_ordinal + 1`), so `answer` may reply to them. A steer
+    /// joins the running turn; a sub-thread's reply waking the thread and
+    /// the agent's own turn are not a person's.
+    pub person_turn: bool,
     pub start_ordinal: u32,
     pub turns: u32,
     pub usage: TurnTokenUsage,
@@ -638,11 +643,16 @@ impl AgentRuntime {
             .map(|t| answer_of(t))
             .find(|a| !a.is_empty())
             .unwrap_or_default();
+        let wakes = live.wake_turns.lock().unwrap_or_else(|e| e.into_inner());
+        let person_turn = turns
+            .iter()
+            .any(|t| t.ordinal > since + 1 && t.origin.is_user() && !wakes.contains(&t.id));
         SettledTurn {
             ended,
             turn_status: last.map(|t| t.status),
             failure,
             answer,
+            person_turn,
             start_ordinal: since,
             turns: turns.len() as u32,
             usage,

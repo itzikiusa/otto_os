@@ -137,6 +137,9 @@ impl StepError {
 pub struct StepOutcome {
     pub thread_id: Id,
     pub reply: String,
+    /// A person's message ran as a turn of its own after the step's last
+    /// prompt, so `reply` may answer them rather than the step.
+    pub person_turn: bool,
     pub handoff_written: bool,
     /// `completed` · `failed` · `interrupted` · `canceled`.
     pub turn_status: String,

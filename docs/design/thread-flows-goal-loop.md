@@ -720,13 +720,17 @@ with it."
   Closed entries mount and load nothing; running ones start open.
 - **Interaction rules**, read from the daemon:
   - The engine's turn waits until the thread settles, including anything
-    queued (`unattended.rs` header), and takes the LAST turn's reply as the
-    report (`unattended.rs:635` → `step_runner.rs:618` →
-    `engine/agents.rs:239`). A message queued during the flow's turn would
-    become that last turn and be parsed as the report; steering is not
-    guaranteed (a provider that refuses queues it, `RuntimeThread.svelte:351`).
-    So while a flow turn runs in a thread its composer is closed, with that
-    reason; approval and question cards stay answerable.
+    queued (`unattended.rs` header), and the step's reply is the LAST turn's
+    (`unattended.rs` `settled_turn` → `step_runner.rs` `outcome` →
+    `engine/agents.rs` `agent_turn`). A steer joins the flow's own turn and
+    needs nothing. A queued message (the composer's default mid-turn delivery,
+    and what a provider that cannot steer falls back to) runs as a turn of its
+    own, so the settle reports `person_turn`: a user-origin turn after the
+    flow's that a sub-thread's reply did not start (`drain.rs` records those).
+    The engine then does not parse that reply, even valid JSON; it asks the
+    same thread for its report (`FollowUp::Report`), which costs one turn and
+    counts no failure. So the composer stays open while a flow turn runs, with
+    a line saying what happens; approval and question cards stay answerable.
   - After the turn the thread is closed (`executor.rs` `runner.close`); a
     message reopens it and runs a normal turn the flow does not read. If the
     engine starts another turn in that thread meanwhile (a follow-up), its

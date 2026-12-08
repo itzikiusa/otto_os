@@ -72,6 +72,7 @@ impl Fake {
             std::fs::write(path, text).unwrap();
         }
         Ok(StepOutcome {
+            person_turn: false,
             thread_id,
             reply: act.reply,
             handoff_written: act.write.is_some(),

@@ -138,11 +138,12 @@ export function continueReadsFrom(snap: FlowRunSnapshot): string | null {
   return snap.agents.findLast((a) => a.session_id && !(time(a.started_at) < since))?.session_id ?? null;
 }
 
-/** Whether a person may write into a worker thread now, and why not.
- *  While the flow's turn runs there, the engine waits for the thread to settle
- *  and reads its LAST turn's reply as the report (unattended.rs settled_turn):
- *  a queued message would become that last turn. */
+/** What a person's message to a worker thread does now (null: nothing to add).
+ *  While the flow's turn runs there, a steer joins that turn; a queued message
+ *  runs as a turn of its own after it, and the engine then asks the thread for
+ *  its report again instead of reading the reply to the person
+ *  (unattended.rs `person_turn` → engine/agents.rs `FollowUp::Report`). */
 export function storyComposer(entry: Pick<StoryEntry, 'live' | 'sessionId'>): string | null {
   if (!entry.sessionId) return 'No thread yet.';
-  return entry.live ? 'The flow is waiting for this agent’s report. A message now would be read as that report, so write when this turn ends. Approvals and questions here can still be answered.' : null;
+  return entry.live ? 'You can write now: a steered message reaches the agent in this turn, a queued one right after it, and the flow then asks the agent for its report.' : null;
 }

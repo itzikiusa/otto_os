@@ -250,6 +250,7 @@ impl otto_agent_run::step::StepRunner for FakeRunner {
         std::fs::write(t.handoff.as_ref().unwrap(), "# done\n").unwrap();
         let _ = ev.send(E::Finishing);
         Ok(otto_agent_run::step::StepOutcome {
+            person_turn: false,
             thread_id: "th-1".into(),
             reply: "all done".into(),
             handoff_written: true,
@@ -569,6 +570,7 @@ impl otto_agent_run::step::StepRunner for LimitRunner {
             message: None,
         };
         Ok(otto_agent_run::step::StepOutcome {
+            person_turn: false,
             thread_id: "th-l".into(),
             reply: "posted".into(),
             handoff_written: true,
@@ -697,6 +699,7 @@ impl otto_agent_run::step::StepRunner for NoResetRunner {
             start_ordinal: 0,
         });
         Ok(StepOutcome {
+            person_turn: false,
             thread_id,
             reply: String::new(),
             handoff_written: false,

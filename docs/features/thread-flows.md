@@ -274,9 +274,11 @@ the row) to read the thread itself — the prompt it was given and everything it
 did, in the normal Threads view — and write to it with its own composer. A
 running entry is open. **Open thread** shows it full size.
 
-- While the flow's turn runs in a thread, its composer is closed: the flow
-  reads that thread's last reply as the agent's report, so a message then would
-  replace the report. Approvals and questions in it stay answerable.
+- While the flow's turn runs in a thread you can still write to it. A steered
+  message reaches the agent within that turn; a queued one runs right after
+  it, and the flow then asks the agent for its report again — it never takes
+  the reply to your message as the report. Approvals and questions in it stay
+  answerable.
 - After the turn, a message starts a normal turn in that thread. The flow does
   not read it — except after a failure: **Continue** takes the failed step's
   latest worker's reply after the failure as the step's result if it is the

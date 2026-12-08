@@ -81,13 +81,13 @@ test('questions sit in their stage by time, rounds come from the job key, and sc
   assert.equal(story.agentRound('Build · review-01JX-1'), null, 'a task id is not a round');
 });
 
-test('a running flow turn opens its entry and closes the composer; a finished one leaves it open to the person', () => {
+test('a running flow turn opens its entry and says what a message does then; a finished one needs no note', () => {
   const s = plain(story.flowStory(snapshot()));
   const lens2 = s.stages[2].items.find((i: { key: string }) => i.key === 'lens2');
   const lens1 = s.stages[2].items.find((i: { key: string }) => i.key === 'lens1');
   assert.equal(lens2.live, true);
   assert.equal(lens1.live, false);
-  assert.match(story.storyComposer(lens2), /read as that report/);
+  assert.match(story.storyComposer(lens2), /flow then asks the agent for its report/);
   assert.equal(story.storyComposer(lens1), null);
   assert.equal(story.storyComposer({ live: false, sessionId: null }), 'No thread yet.');
   // A turn the engine settled with a question has finished: the thread is free.

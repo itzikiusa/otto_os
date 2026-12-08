@@ -3890,6 +3890,115 @@ async fn a_summary_step_keeps_prose_after_one_format_retry() {
     assert_eq!(executor.calls.lock().unwrap().len(), 2);
 }
 
+#[tokio::test]
+async fn a_reply_to_a_persons_message_is_not_taken_as_the_report() {
+    // Prose a summary step would otherwise keep as its summary.
+    let executor = OutputExecutor::new(|turn, n| {
+        if n == 1 {
+            return AgentOutput {
+                person_turn: true,
+                ..turn_output(turn, n, "Sure, I renamed the button.")
+            };
+        }
+        turn_output(
+            turn,
+            n,
+            json!({"summary":"plan with the rename"}).to_string(),
+        )
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let run = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            request(fs.path(), vec![step("plan", StepKind::Plan)], json!({})),
+        )
+        .await
+        .unwrap();
+    let done = until(&svc, &run.run.id, RunStatus::Completed).await;
+    assert_eq!(
+        done.steps[0].output_summary.as_deref(),
+        Some("plan with the rename")
+    );
+    let calls = executor.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].thread.as_deref(), Some("worker-1"));
+    assert!(calls[1].prompt.starts_with("A person wrote to you"));
+}
+
+#[tokio::test]
+async fn a_task_whose_worker_answered_a_person_asks_for_its_report_and_counts_no_failure() {
+    let executor = OutputExecutor::new(|turn, n| {
+        let reply = match turn.role {
+            AgentRole::Planner => json!({"checklist":[{"title":"Tests pass"}],"tasks":[
+                {"title":"A","description":"update A","owned_files":["a.txt"]}
+            ]}),
+            AgentRole::Implementer if !turn.prompt.starts_with("A person wrote") => {
+                // The reply to the person happens to be valid JSON.
+                std::fs::write(turn.cwd.join("a.txt"), "worker change\n").unwrap();
+                return AgentOutput {
+                    person_turn: true,
+                    ..turn_output(turn, n, json!({"summary":"the colour is blue"}).to_string())
+                };
+            }
+            AgentRole::Implementer => json!({"summary":"updated A as asked"}),
+            AgentRole::TaskReviewer => json!({"approved":true,"summary":"reviewed"}),
+            _ => json!({"summary":"done"}),
+        };
+        turn_output(turn, n, reply.to_string())
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let run = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            request(
+                &repo,
+                vec![
+                    step("list", StepKind::TaskList),
+                    step("implement", StepKind::Implement),
+                    step("review", StepKind::TaskReview),
+                ],
+                json!({}),
+            ),
+        )
+        .await
+        .unwrap();
+    let end = until(&svc, &run.run.id, RunStatus::Completed).await;
+    assert_eq!(end.tasks[0].status, TaskStatus::Done);
+    assert_eq!(end.tasks[0].fix_attempts, 0);
+    let implement = end
+        .steps
+        .iter()
+        .find(|s| s.step_key == "implement")
+        .unwrap();
+    assert!(
+        !implement
+            .output_summary
+            .as_deref()
+            .unwrap_or_default()
+            .contains("blue"),
+        "{:?}",
+        implement.output_summary
+    );
+    let calls = executor.calls.lock().unwrap();
+    let workers: Vec<_> = calls
+        .iter()
+        .filter(|t| t.role == AgentRole::Implementer)
+        .collect();
+    assert_eq!(workers.len(), 2);
+    let first = calls
+        .iter()
+        .position(|t| t.role == AgentRole::Implementer)
+        .unwrap();
+    let thread = (calls[first].thread.clone()).unwrap_or(format!("worker-{}", first + 1));
+    assert_eq!(workers[1].thread.as_deref(), Some(thread.as_str()));
+    assert!(workers[1].prompt.starts_with("A person wrote to you"));
+    assert!(calls.iter().all(|t| !t.prompt.contains("colour is blue")));
+}
+
 #[test]
 fn reports_accept_common_shape_slips() {
     let raw = json!({

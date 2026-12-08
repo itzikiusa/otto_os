@@ -103,11 +103,11 @@ test('the root thread tells the whole run; an entry opens its thread, and its co
   await expect(story(page).getByTestId('flow-story-question-q1')).toContainText('Include internal PRs? — No');
   await expect(page.getByTestId('thread-flow-inline-monitor')).toHaveCount(0);
 
-  // The running worker is open; its composer is closed while the flow waits for its report.
+  // The running worker is open, and so is its composer: the flow asks for the report after a person's message.
   const impl = story(page).getByTestId('flow-story-entry-a-impl');
   await expect(impl.getByTestId('flow-story-thread-a-impl')).toContainText('Return one JSON object only.');
-  await expect(impl.getByTestId('flow-story-rule-a-impl')).toContainText('read as that report');
-  await expect(impl.getByTestId('runtime-composer')).toHaveCount(0);
+  await expect(impl.getByTestId('flow-story-rule-a-impl')).toContainText('the flow then asks the agent for its report');
+  await expect(impl.getByTestId('runtime-composer')).toHaveCount(1);
 
   // A finished worker is one line until opened — by keyboard.
   const plan = story(page).getByTestId('flow-story-entry-a-plan');

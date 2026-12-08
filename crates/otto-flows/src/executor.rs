@@ -59,6 +59,10 @@ pub struct AgentOutput {
     pub model: Option<String>,
     pub usage: TurnTokenUsage,
     pub reply: String,
+    /// A person's message ran as its own turn after the flow's prompt, so
+    /// `reply` may answer them instead of being the report.
+    #[serde(default)]
+    pub person_turn: bool,
     pub error: Option<String>,
     /// The step runner's error class (`rate_limit`, `provider`, `spawn`, …).
     #[serde(default)]
@@ -490,6 +494,7 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
             model: outcome.model,
             usage: outcome.usage,
             reply: outcome.reply,
+            person_turn: outcome.person_turn,
             error_class: error.as_ref().map(|e| e.class.as_str().to_string()),
             error: error.map(|e| e.message),
             question: native_question,

@@ -38,6 +38,8 @@ enum FollowUp {
     Answers { repeated: bool },
     /// A transient provider failure interrupted the turn.
     Retry,
+    /// A person's message ran after the turn: its reply is not the report.
+    Report,
 }
 
 const MAX_FORMAT_RETRIES: u32 = 1;
@@ -226,6 +228,12 @@ impl Stage<'_> {
                     self.spec.title, job.key
                 )));
             }
+            // A person wrote into the thread meanwhile and the reply answers
+            // them: ask the same thread for the report instead of parsing it.
+            if output.person_turn && output.question.is_none() {
+                follow_up = Some(FollowUp::Report);
+                continue;
+            }
             let mut report = if let Some(question) = output.question {
                 Report {
                     questions: vec![QuestionDraft {
@@ -332,6 +340,7 @@ impl Stage<'_> {
                 json!(self.answers(job, snap)),
             ),
             FollowUp::Retry => "Your previous turn was interrupted by a transient provider error. Continue this step and return the requested JSON object only.".into(),
+            FollowUp::Report => "A person wrote to you in this thread during this step. Finish the step with what they asked for in mind, then return the requested JSON object only, covering what they asked for too.".into(),
         }
     }
 
@@ -544,7 +553,7 @@ impl Stage<'_> {
                 Ok(Some(output)) => (
                     parse_report(&output.reply)
                         .ok()
-                        .filter(|_| output.error.is_none())
+                        .filter(|_| output.error.is_none() && !output.person_turn)
                         .and_then(|report| report.answer)
                         .filter(|answer| !answer.trim().is_empty()),
                     output.session_id,
