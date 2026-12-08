@@ -1,6 +1,6 @@
 <script lang="ts">
   // Commit search above the graph. ⌘/Ctrl+F focuses the box; typing runs
-  // `log --all --grep=<q>` (or `--author=<q>`) on the daemon after a 250 ms
+  // `log --all --grep=<q>` (or `--author`, a path, `-S`) on the daemon after a 250 ms
   // debounce, and clicking a hit asks the graph to select that commit through
   // `gitBridge` (no prop path from here into GraphView).
   //
@@ -26,8 +26,12 @@
   let { repoId, scope = 'all', onscope }: Props = $props();
 
   let q = $state('');
-  /** Search the AUTHOR instead of the subject. */
-  let byAuthor = $state(false);
+  /** What the term matches: the message, the AUTHOR, a changed PATH, or
+   *  code a commit added or removed (`-S`, G-336). */
+  type Mode = 'grep' | 'author' | 'path' | 'pickaxe';
+  let mode = $state<Mode>('grep');
+  const byAuthor = $derived(mode === 'author');
+  const MODE_TEXT: Record<Mode, string> = { grep: 'commit messages', author: 'commits by author', path: 'commits by changed path', pickaxe: 'code added or removed' };
   let results = $state<CommitInfo[]>([]);
   /** The last page came back full: older matches exist (no 200-hit stop). */
   let moreHits = $state(false);
@@ -35,8 +39,8 @@
   let searching = $state(false);
   /** The query `results` belong to ('' = no active search). */
   let ran = $state('');
-  /** Which mode (`author` vs `grep`) produced `results`. */
-  let ranByAuthor = $state(false);
+  /** Which mode produced `results`. */
+  let ranMode = $state<Mode>('grep');
   /** Inline error when the last search failed (offers Retry instead of 0 matches). */
   let searchError = $state<string | null>(null);
   /** Keyboard-highlighted result SHA (↑/↓ navigation). */
@@ -66,7 +70,7 @@
   let inflight: AbortController | null = null;
 
   const queryComplete = $derived(
-    !searching && !searchError && ran !== '' && ran === q.trim() && ranByAuthor === byAuthor,
+    !searching && !searchError && ran !== '' && ran === q.trim() && ranMode === mode,
   );
 
   // Re-running a repo switch must not leave another repo's hits on screen.
@@ -131,8 +135,7 @@
     inflight?.abort();
     const ac = new AbortController();
     inflight = ac;
-    const modeAuthor = byAuthor;
-    const field = modeAuthor ? 'author' : 'grep';
+    const field = mode;
     searching = true;
     searchError = null;
     try {
@@ -144,14 +147,14 @@
       results = rows;
       moreHits = rows.length >= PAGE_HITS;
       ran = term;
-      ranByAuthor = modeAuthor;
+      ranMode = field;
       searchError = null;
       activeSha = rows[0]?.sha ?? null;
     } catch (e) {
       if (isAbortError(e)) return;
       results = [];
       ran = term;
-      ranByAuthor = modeAuthor;
+      ranMode = field;
       activeSha = null;
       searchError = loadErrorText(e);
     } finally {
@@ -173,7 +176,7 @@
   async function loadMoreHits(): Promise<void> {
     if (!queryComplete || loadingMoreHits) return;
     const term = ran;
-    const field = ranByAuthor ? 'author' : 'grep';
+    const field = ranMode;
     loadingMoreHits = true;
     try {
       const rows = await api.get<CommitInfo[]>(searchUrl(field, term, results.length));
@@ -189,7 +192,10 @@
   }
 
   function toggleAuthor(): void {
-    byAuthor = !byAuthor;
+    toggleMode('author');
+  }
+  function toggleMode(m: Mode): void {
+    mode = mode === m ? 'grep' : m;
     if (q.trim()) schedule();
   }
 
@@ -234,7 +240,7 @@
     } else if (e.key === 'Enter') {
       const term = q.trim();
       if (!term) return;
-      if (!byAuthor && SHA_RE.test(term)) {
+      if (mode === 'grep' && SHA_RE.test(term)) {
         e.preventDefault();
         listOpen = false;
         gitBridge.focusCommit(repoId, term.toLowerCase());
@@ -272,8 +278,8 @@
         aria-expanded={listOpen && results.length > 0}
         aria-controls={listId}
         aria-activedescendant={listOpen && activeIndex >= 0 ? `${listId}-opt-${activeIndex}` : undefined}
-        placeholder={byAuthor ? 'Search commits by author — ⌘F' : 'Search messages, or paste a SHA — ⌘F'}
-        aria-label={byAuthor ? 'Search commits by author' : 'Search commit messages'}
+        placeholder={mode === 'grep' ? 'Search messages, or paste a SHA — ⌘F' : `Search ${MODE_TEXT[mode]} — ⌘F`}
+        aria-label={`Search ${MODE_TEXT[mode]}`}
         spellcheck="false"
       />
       <button
@@ -284,6 +290,8 @@
       >
         Author
       </button>
+      <button class="chip gsb-author-toggle" aria-pressed={mode === 'path'} onclick={() => toggleMode('path')} title="Match commits that changed this path (a file or a folder)">Path</button>
+      <button class="chip gsb-author-toggle" aria-pressed={mode === 'pickaxe'} onclick={() => toggleMode('pickaxe')} title="Match commits that added or removed this exact text">Code</button>
       {#if q}
         <button class="gsb-x" onclick={clear} aria-label="Clear search" title="Clear search">
           <Icon name="x" size={12} />

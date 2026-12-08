@@ -2169,6 +2169,8 @@ struct LogQuery {
     author: Option<String>,
     /// Page TO this commit sha in one spawn (see `LogOpts::until`).
     until: Option<String>,
+    /// Commits that add or remove this literal text (`-S`).
+    pickaxe: Option<String>,
 }
 
 async fn repo_log(
@@ -2198,6 +2200,7 @@ async fn repo_log(
         grep: blank(&q.grep),
         author: blank(&q.author),
         until: blank(&q.until),
+        pickaxe: blank(&q.pickaxe),
     };
     let body = crate::history::log_page_cached(&id, &git, &opts).await?;
     Ok((
