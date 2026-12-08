@@ -129,7 +129,7 @@ impl SftpSession {
         params.validate()?;
         // A unique dir per session keeps the control socket private (0700 by
         // mkdir default under TMPDIR) and lets Drop clean it up wholesale.
-        let ctl_dir = std::env::temp_dir().join(format!("otto-sftp-{}", uniq_token()));
+        let ctl_dir = ctl_dir_in(&std::env::temp_dir());
         std::fs::create_dir_all(&ctl_dir)
             .map_err(|e| Error::Internal(format!("create sftp control dir: {e}")))?;
         #[cfg(unix)]
@@ -662,6 +662,20 @@ impl Drop for SftpSession {
         if sftp_reaper().try_send(job).is_err() {
             let _ = std::fs::remove_dir_all(&self.ctl_dir);
         }
+    }
+}
+
+/// The session's control dir under `tmp`, or under `/tmp` when that path would
+/// be too long: OpenSSH binds the master at `<ControlPath>.<16 random chars>`
+/// before renaming it, and macOS caps a socket path at 103 bytes (its default
+/// 49-byte TMPDIR does not fit, and the master then silently never starts).
+fn ctl_dir_in(tmp: &std::path::Path) -> PathBuf {
+    let name = format!("otto-sftp-{}", uniq_token());
+    let candidate = tmp.join(&name);
+    if candidate.as_os_str().len() + "/ctl.sock".len() + 17 <= 103 {
+        candidate
+    } else {
+        PathBuf::from("/tmp").join(name)
     }
 }
 
@@ -1433,6 +1447,19 @@ mod file_size_tests {
             );
         }
     }
+    /// A long TMPDIR (macOS's default is 49 bytes) leaves room for OpenSSH's
+    /// temporary `.<16 chars>` suffix: the master socket must still bind.
+    #[test]
+    fn control_socket_path_fits_sun_path_with_a_long_tmpdir() {
+        let tmp = std::path::Path::new("/var/folders/6p/t4qb4qmd2jj3gvd85w0shhmc0000gn/T/xxxxxxxxxxx");
+        assert_eq!(tmp.as_os_str().len(), 60);
+        let ctl = ctl_dir_in(tmp).join("ctl.sock");
+        assert!(ctl.as_os_str().len() + 17 <= 103, "{}", ctl.display());
+        assert!(ctl.starts_with("/tmp"));
+        // A short temp root keeps its own dir.
+        assert!(ctl_dir_in(std::path::Path::new("/t")).starts_with("/t"));
+    }
+
     /// A hung op (a master whose network died during sleep) fails within its
     /// bound and drops the control socket, so the next op reconnects instead
     /// of attaching to the same dead master.
