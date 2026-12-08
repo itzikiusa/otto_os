@@ -98,6 +98,10 @@ pub struct SftpEntry {
     pub size: u64,
     /// Raw date/time field from the listing (e.g. "Jun 20 12:00"), if present.
     pub mtime: Option<String>,
+    /// `mtime` as sortable ISO 8601 (server local time): `YYYY-MM-DDTHH:MM`, or
+    /// `YYYY-MM-DD` for an old file; absent when the listing can't be parsed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<String>,
     /// The 10-char permission string (e.g. "drwxr-xr-x").
     pub perms: String,
     /// For symlinks, the link target (part after " -> "); `None` otherwise.

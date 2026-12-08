@@ -837,6 +837,7 @@ async fn sftp_list(
                 kind: e.kind,
                 size: e.size,
                 mtime: e.mtime,
+                modified: e.modified,
                 perms: e.perms,
                 symlink_target: e.symlink_target,
             })

@@ -34,6 +34,7 @@
     isConflictError,
     isTextLike,
     joinRemotePath,
+    modifiedLabel,
     rememberSftpCwd,
     scpSnippet,
     TRANSFER_STATUS,
@@ -254,7 +255,7 @@
       () => listEl,
       () => shownEntries,
       (e) =>
-        [e.name, e.symlink_target ? `→ ${e.symlink_target}` : '', e.kind === 'dir' ? '' : humanSize(e.size), e.mtime ?? '', e.perms].join('\n'),
+        [e.name, e.symlink_target ? `→ ${e.symlink_target}` : '', e.kind === 'dir' ? '' : humanSize(e.size), modifiedLabel(e), e.perms].join('\n'),
       '.sftp-row.entry',
     ),
   );
@@ -657,7 +658,7 @@
               {#if e.symlink_target}<span class="link-to dim ellipsis" dir="ltr" title={e.symlink_target}>→ {e.symlink_target}</span>{/if}
             </button>
             <span class="cell size mono" dir="ltr">{e.kind === 'dir' ? '' : humanSize(e.size)}</span>
-            <span class="cell mtime dim" dir="ltr">{e.mtime ?? ''}</span>
+            <span class="cell mtime dim" dir="ltr">{modifiedLabel(e)}</span>
             <span class="cell perms mono dim" dir="ltr">{e.perms}</span>
             <span class="cell actions">
               {#if isTextLike(e)}
