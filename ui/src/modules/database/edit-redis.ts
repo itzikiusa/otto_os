@@ -97,6 +97,14 @@ export function redisLineSafe(s: string): boolean {
   return !/[\r\n]/.test(s);
 }
 
+/** The command that starts a new key of `type` (C-294): prepared in a tab
+ *  for review, never run here. Null for a key that can't ride one line. */
+export function newKeyCommand(type: 'string' | 'hash' | 'list' | 'set' | 'zset', key: string): string | null {
+  if (!key || !redisLineSafe(key)) return null;
+  const k = redisQuote(key);
+  return { string: `SET ${k} "value" NX`, hash: `HSETNX ${k} "field" "value"`, list: `RPUSH ${k} "value"`, set: `SADD ${k} "member"`, zset: `ZADD ${k} NX 0 "member"` }[type];
+}
+
 /** Parse a statement into the read command its rows came from. Null unless the
  *  statement is exactly ONE non-comment line naming a supported command with
  *  the argument count that command takes. */
