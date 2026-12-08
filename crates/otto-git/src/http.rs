@@ -299,16 +299,22 @@ async fn invalidate_status_after_write(
         || path.ends_with("/discard")
         || path.ends_with("/stage-hunk")
         || path.ends_with("/conflict/resolve");
-    let id = write.then(|| repo_id_of(path)).flatten();
-    let resp = next.run(req).await;
-    if let Some(id) = id {
+    let Some(id) = write.then(|| repo_id_of(path)).flatten() else {
+        return next.run(req).await;
+    };
+    // Detached (G-050): a client that drops the request must not skip the
+    // bump while its (already detached) git write still lands.
+    let run = tokio::spawn(async move {
+        let resp = next.run(req).await;
         if worktree_only {
             crate::status_cache::bump_worktree(&id);
         } else {
             crate::status_cache::bump(&id);
         }
-    }
-    resp
+        resp
+    });
+    run.await
+        .unwrap_or_else(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 /// The `{id}` of a `…/repos/{id}/…` request path.
