@@ -932,6 +932,7 @@ pub(crate) async fn refs_summary(root: PathBuf, base_override: Option<String>) -
             name: String,
             is_current: bool,
             upstream: Option<String>,
+            upstream_gone: bool,
             ahead: u32,
             behind: u32,
             oid: Oid,
@@ -968,7 +969,7 @@ pub(crate) async fn refs_summary(root: PathBuf, base_override: Option<String>) -
                     let tip_author = commit.author().name().unwrap_or("").to_string();
                     let is_current = head_ref_name.as_deref() == Some(full.as_str());
                     let branch = git2::Branch::wrap(r);
-                    let (upstream, ahead, behind) = match branch.upstream() {
+                    let (upstream, ahead, behind, upstream_gone) = match branch.upstream() {
                         Ok(up) => {
                             let up_full = up.get().name().unwrap_or("");
                             let up_short = up_full
@@ -983,7 +984,7 @@ pub(crate) async fn refs_summary(root: PathBuf, base_override: Option<String>) -
                                 .and_then(|c| cached_ahead_behind(&repo, oid, c.id()))
                                 .map(|(a, b)| (a as u32, b as u32))
                                 .unwrap_or((0, 0));
-                            ((!up_short.is_empty()).then_some(up_short), a, b)
+                            ((!up_short.is_empty()).then_some(up_short), a, b, false)
                         }
                         Err(_) => {
                             // Upstream configured in `.git/config` whose remote ref is gone.
@@ -995,13 +996,15 @@ pub(crate) async fn refs_summary(root: PathBuf, base_override: Option<String>) -
                                     .unwrap_or(s);
                                 (!short.is_empty()).then(|| short.to_string())
                             });
-                            (up_short, 0, 0)
+                            let gone = up_short.is_some();
+                            (up_short, 0, 0, gone)
                         }
                     };
                     locals.push(LocalRow {
                         name: name.to_string(),
                         is_current,
                         upstream,
+                        upstream_gone,
                         ahead,
                         behind,
                         oid,
@@ -1230,6 +1233,7 @@ pub(crate) async fn refs_summary(root: PathBuf, base_override: Option<String>) -
                     name: l.name,
                     is_current: l.is_current,
                     upstream: l.upstream,
+                    upstream_gone: l.upstream_gone,
                     remote: false,
                     ahead: l.ahead,
                     behind: l.behind,
@@ -1254,6 +1258,7 @@ pub(crate) async fn refs_summary(root: PathBuf, base_override: Option<String>) -
                     name: r.name,
                     is_current: false,
                     upstream: None,
+                    upstream_gone: false,
                     remote: true,
                     ahead: 0,
                     behind: 0,
@@ -1937,4 +1942,43 @@ pub(crate) async fn log_fast(
     .await
     .ok()
     .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["-c", "user.email=o@t.l", "-c", "user.name=O"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    #[tokio::test]
+    async fn refs_summary_marks_a_branch_whose_upstream_was_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (bare, dir) = (tmp.path().join("origin.git"), tmp.path().join("repo"));
+        git(tmp.path(), &["init", "-q", "--bare", "origin.git"]);
+        git(tmp.path(), &["init", "-q", "-b", "main", "repo"]);
+        git(&dir, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        git(&dir, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        git(&dir, &["push", "-q", "-u", "origin", "main"]);
+        git(&dir, &["switch", "-q", "-c", "feat"]);
+        git(&dir, &["push", "-q", "-u", "origin", "feat"]);
+        // Merged PR: the remote branch is deleted, the next fetch prunes it.
+        git(&dir, &["push", "-q", "origin", "--delete", "feat"]);
+        git(&dir, &["fetch", "-q", "--prune"]);
+
+        let refs = super::refs_summary(dir, None).await.unwrap();
+        let row = |n: &str| refs.local.iter().find(|b| b.name == n).unwrap().clone();
+        assert!(row("feat").upstream_gone);
+        assert_eq!(row("feat").upstream.as_deref(), Some("origin/feat"));
+        assert!(!row("main").upstream_gone);
+    }
 }

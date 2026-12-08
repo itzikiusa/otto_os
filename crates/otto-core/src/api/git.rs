@@ -178,6 +178,11 @@ pub struct RefBranch {
     pub name: String,
     pub is_current: bool,
     pub upstream: Option<String>,
+    /// A local branch's configured upstream no longer exists (deleted on the
+    /// remote and pruned, typically after its PR merged): `ahead`/`behind`
+    /// are then 0 without meaning "in sync". Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub upstream_gone: bool,
     pub remote: bool,
     /// Commits relative to this local branch's upstream (zero without a live
     /// upstream, and for remote refs). Computed without checking out the branch.

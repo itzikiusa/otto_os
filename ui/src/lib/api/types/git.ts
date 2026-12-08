@@ -509,6 +509,9 @@ export interface RefBranch {
   name: string;
   is_current: boolean;
   upstream: string | null;
+  /** The configured upstream was deleted on the remote (ahead/behind 0 does
+   *  not mean in sync). Absent when false and on older daemons. */
+  upstream_gone?: boolean;
   remote: boolean;
   /** Commits relative to this local branch's upstream; zero without a live
    *  upstream and for remote refs. Optional for older daemon responses. */
