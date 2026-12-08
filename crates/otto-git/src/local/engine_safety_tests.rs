@@ -286,3 +286,22 @@ async fn a_silent_remote_fails_as_a_stall() {
     assert!(started.elapsed() < std::time::Duration::from_secs(40), "{:?}", started.elapsed());
     assert!(err.to_string().contains("connection stalled"), "{err}");
 }
+
+/// G-001: a whole-file discard of a modified and an untracked file is undone
+/// byte-for-byte by applying the backup it keeps.
+#[tokio::test]
+async fn discard_backup_restores_modified_and_untracked_files() {
+    let (_tmp, dir) = repo();
+    std::fs::write(dir.join("a.txt"), "edited\r\nno newline").unwrap();
+    std::fs::write(dir.join("new.bin"), [0u8, 159, 146, 150, 10]).unwrap();
+    std::fs::write(dir.join("other.txt"), "not discarded\n").unwrap();
+    let git = LocalGit::new(&dir);
+    let paths = vec!["a.txt".to_string(), "new.bin".to_string()];
+    let sha = git.discard_backup(&paths).await.unwrap().expect("a backup");
+    git.discard_with(&paths, false).await.unwrap();
+    assert!(!dir.join("new.bin").exists());
+    git.stash_apply(&sha).await.unwrap();
+    assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"edited\r\nno newline");
+    assert_eq!(std::fs::read(dir.join("new.bin")).unwrap(), [0u8, 159, 146, 150, 10]);
+    assert_eq!(std::fs::read_to_string(dir.join("other.txt")).unwrap(), "not discarded\n");
+}

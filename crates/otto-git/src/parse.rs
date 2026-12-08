@@ -93,6 +93,7 @@ pub fn parse_status_capped(out: &str, cap: usize) -> RepoStatusResp {
         untracked_total: truncated.then(|| u32::try_from(untracked).unwrap_or(u32::MAX)),
         untracked_truncated: truncated,
         status_error: None,
+        backup_stash: None,
     }
 }
 

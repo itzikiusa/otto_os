@@ -2560,8 +2560,12 @@ async fn repo_discard(
     let lock = repo_lock(&id);
     let _g = lock.lock().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
+    // G-001: everything discarded stays recoverable (and undoable) as a stash.
+    let backup = git.discard_backup(&req.paths).await?;
     git.discard_with(&req.paths, req.keep_staged).await?;
-    status_after_release(&git, _g).await
+    let mut st = status_after_release(&git, _g).await?;
+    st.0.backup_stash = backup;
+    Ok(st)
 }
 
 async fn repo_commit(

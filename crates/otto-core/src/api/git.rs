@@ -145,6 +145,10 @@ pub struct RepoStatusResp {
     /// keep the last status and re-read it. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_error: Option<String>,
+    /// On a discard's answer: the stash sha holding what was discarded
+    /// (`POST /stash {op:"apply", sha}` undoes it). Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_stash: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -376,6 +376,8 @@ export interface RepoStatusResp {
   /** On a write's answer only: the write succeeded but the status read after
    *  it failed — the other fields are empty, keep the last status and re-read. */
   status_error?: string;
+  /** On a discard's answer: the stash sha holding what was discarded (apply it to undo). */
+  backup_stash?: string;
 }
 
 /** `POST /repos/{id}/pull` response: the fresh status plus an optional human
