@@ -339,6 +339,14 @@ impl otto_flows::FlowsCtx for ServerCtx {
         base_url: &str,
     ) -> otto_core::Result<otto_core::api::ApiAutomationRun> {
         use otto_apiclient::engine::{run_planned, ApiClientCtx};
+        use otto_core::domain::{Capability, Feature};
+        // The run writes a collection, requests and an automation.
+        let grants = otto_state::GrantsRepo::new(self.pool.clone());
+        if grants.capability_of(user, Feature::ApiClient).await? < Capability::Edit {
+            return Err(otto_core::Error::Forbidden(
+                "API Client edit access is required to run an api check".into(),
+            ));
+        }
         let (ctx, actor) = (self.clone_arc(), &user.id);
         Ok(run_planned(ctx, wid, actor, flow_run, collection, automation, automation_id, requests, base_url).await?)
     }
