@@ -2410,6 +2410,8 @@ struct ParsedCommand {
     distinct_field: Option<String>,
     /// True when `.explain()` was chained — return the query plan, don't execute.
     explain: bool,
+    /// `.explain("executionStats")`'s verbosity; `None` is queryPlanner.
+    explain_verbosity: Option<String>,
 }
 
 /// A fully-resolved command (op is known). [`ParsedCommand`] is the mutable
@@ -2433,6 +2435,7 @@ struct Parsed {
     /// Field path whose distinct values are requested.
     distinct_field: Option<String>,
     explain: bool,
+    explain_verbosity: Option<String>,
 }
 
 /// Split a pasted script into individual statements on top-level `;`,
@@ -2583,6 +2586,7 @@ fn parse_command(statement: &str) -> Result<Parsed> {
         index_name: parsed.index_name,
         distinct_field: parsed.distinct_field,
         explain: parsed.explain,
+        explain_verbosity: parsed.explain_verbosity,
     })
 }
 
@@ -3607,7 +3611,7 @@ async fn collection_validator(db: &mongodb::Database, coll_name: &str) -> Option
         .cloned()
 }
 
-/// Run the server `explain` command (queryPlanner verbosity) for a find/aggregate
+/// Run the server `explain` command for a find/aggregate
 /// and return the plan document as a single JSON cell.
 async fn explain_plan(
     db: &mongodb::Database,
@@ -3625,8 +3629,19 @@ async fn explain_plan(
         row_count: 1,
         bytes_read: None,
     };
-    result.message = Some("Query plan (explain · queryPlanner)".into());
+    result.message = Some(format!(
+        "Query plan (explain · {})",
+        explain_verbosity(parsed)
+    ));
     Ok(result)
+}
+
+/// The verbosity a chained `.explain(…)` asked for; queryPlanner by default.
+fn explain_verbosity(parsed: &Parsed) -> &str {
+    parsed
+        .explain_verbosity
+        .as_deref()
+        .unwrap_or("queryPlanner")
 }
 
 /// The `explain` inner command doc for a find/aggregate.
@@ -3667,7 +3682,7 @@ fn explain_inner(parsed: &Parsed) -> Result<Document> {
     }
 }
 
-/// Run the server `explain` command (queryPlanner verbosity) and return the plan
+/// Run the server `explain` command (queryPlanner unless `.explain(…)` named one) and return the plan
 /// document as JSON — shared by the interactive explain and the query-plan endpoint.
 async fn mongo_explain_value(
     db: &mongodb::Database,
@@ -3676,7 +3691,7 @@ async fn mongo_explain_value(
     comment: Option<&str>,
 ) -> Result<Value> {
     let inner = explain_inner(parsed)?;
-    let mut command = doc! { "explain": inner, "verbosity": "queryPlanner" };
+    let mut command = doc! { "explain": inner, "verbosity": explain_verbosity(parsed) };
     if let Some(ms) = max_time_ms {
         command.insert("maxTimeMS", ms);
     }
@@ -4240,6 +4255,23 @@ mod sql_e2e {
             .unwrap();
         assert_eq!(id_cells(&prev), id_cells(&p2));
         assert_eq!(prev.next_cursor, p2.next_cursor);
+
+        // `.explain("executionStats")` returns the executed plan's numbers.
+        let plan = d
+            .run(
+                &cfg,
+                &page(
+                    None,
+                    None,
+                    r#"db.keyset.find({even: true}).explain("executionStats")"#,
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.rows[0][0]["executionStats"]["totalDocsExamined"],
+            json!(2500)
+        );
 
         // An aggregate pages by offset too, unless it limits itself.
         let agg = r#"db.keyset.aggregate([{"$sort": {"n": 1}}, {"$project": {"_id": 0, "n": 1}}])"#;

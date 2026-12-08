@@ -1039,7 +1039,8 @@ fn native_parser_never_silently_discards_shell_semantics() {
         "db.c.find({}).countDocuments({})",
         "db.c.count({}).sort({a: 1})",
         "db.c.find({}).aggregate([])",
-        "db.c.find({}).explain('executionStats')",
+        "db.c.find({}).explain('everything')",
+        "db.c.find({}).explain(true)",
         "db.c.createIndex({a:1}, {}, {extra:true})",
     ] {
         assert!(
@@ -1047,6 +1048,19 @@ fn native_parser_never_silently_discards_shell_semantics() {
             "silently accepted: {statement}"
         );
     }
+}
+
+#[test]
+fn native_explain_carries_its_verbosity() {
+    let parsed = parse_command(r#"db.c.find({}).explain("executionStats")"#).unwrap();
+    assert!(parsed.explain);
+    assert_eq!(explain_verbosity(&parsed), "executionStats");
+    let parsed = parse_command("db.c.aggregate([]).explain('allPlansExecution')").unwrap();
+    assert_eq!(explain_verbosity(&parsed), "allPlansExecution");
+    assert_eq!(
+        explain_verbosity(&parse_command("db.c.find({}).explain()").unwrap()),
+        "queryPlanner"
+    );
 }
 
 #[test]
