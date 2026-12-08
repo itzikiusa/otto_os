@@ -130,10 +130,11 @@ test('a refresh after a drop removes the dropped table from the tree', async () 
   const refreshed = h.host.tree.refreshSchema();
   assert.equal(h.host.childrenCache.size, 0, 'refresh drops the cached children');
   h.gets[0].d.resolve([db]);
-  await refreshed;
-  const reopened = h.host.tree.expand(db);
+  // The open database re-opens by itself (C-322) and re-reads its children.
+  await new Promise((r) => setImmediate(r));
   h.posts[1].d.resolve([orders]);
-  await reopened;
+  await refreshed;
+  assert.equal(h.host.expanded.has(db.id), true);
   assert.deepEqual(h.host.childrenCache.get(db.id).map((n: Node) => n.label), ['orders'], 'the dropped table is gone');
   assert.equal(h.statuses.at(-1)?.[1] && (h.statuses.at(-1)![1] as { phase: string }).phase, 'ready');
 });
