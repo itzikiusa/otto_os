@@ -317,7 +317,8 @@ export function createCompletionExtension(
     closeCompletion(v);
     return insertNewlineAndIndent(v);
   } }]));
-  return [autocompletion({ override: [completionSource], activateOnTyping: true, maxRenderedOptions: 40 }), autoTrigger, enterOnTypedWord];
+  // Ahead of autocompletion's own Prec.highest keymap, so it sees Enter first.
+  return [enterOnTypedWord, autocompletion({ override: [completionSource], activateOnTyping: true, maxRenderedOptions: 40 }), autoTrigger];
 }
 
 export function splitSelectionIntoLinesSync(view: EditorView): boolean {
