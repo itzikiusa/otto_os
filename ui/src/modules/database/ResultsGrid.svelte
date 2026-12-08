@@ -1964,7 +1964,7 @@
           <span class="pager">
             <button class="pg-btn" disabled={offset <= 0} onclick={() => database.runPage(-1)} title="Previous page" aria-label="Previous page"><Icon name="chevronLeft" size={12} />Prev</button>
             <input dir="ltr" class="pg-num mono" inputmode="numeric" size="3" value={Math.floor(offset / pageSize) + 1} aria-label="Page" title="Page: type a number, then Enter"
-              onkeydown={(e) => { const p = Number.parseInt(e.currentTarget.value, 10); if (e.key === 'Enter' && p >= 1) void database.runPage(p - 1 - Math.floor(offset / pageSize)); }} />
+              onkeydown={(e) => { const p = Number.parseInt(e.currentTarget.value, 10); if (e.key === 'Enter' && p >= 1) void (e.preventDefault(), database.runPage(p - 1 - Math.floor(offset / pageSize))); }} />
             <span class="pg-range mono">rows {pageFrom.toLocaleString()}–{pageTo.toLocaleString()}</span>
             <button class="pg-btn" disabled={!hasNextPage} onclick={() => database.runPage(1)} title="Next page" aria-label="Next page">Next<Icon name="chevronRight" size={12} /></button>
             {#if !hasOrderBy}<span class="pg-unordered" title="Without an ORDER BY, row order can shift between pages">unordered</span>{/if}

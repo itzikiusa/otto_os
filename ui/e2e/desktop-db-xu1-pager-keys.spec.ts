@@ -1,0 +1,102 @@
+import { test, expect, type Page } from '@playwright/test';
+import { apiCtx, seedWorkspace } from './seed';
+import { mockDbRoutes, seedMockDbConnection } from './db-mock';
+
+// Batch XU1, engine calls mocked: ⌘-click a table name opens its Structure
+// (C-137); ⌘S in the grid reviews drafts (C-291); the page field jumps
+// (C-217); paging away from drafts asks first, and Cancel sends nothing (C-276).
+test.use({ serviceWorkers: 'block' });
+
+async function open(page: Page, tag: string): Promise<{ queries: { statement: string; offset?: number }[] }> {
+  const { ctx, base } = await apiCtx();
+  const workspaceId = await seedWorkspace(ctx, base);
+  const name = `${tag}-${Date.now()}`;
+  const connId = await seedMockDbConnection(ctx, base, workspaceId, name);
+  await ctx.dispose();
+  await mockDbRoutes(page, connId);
+  const queries: { statement: string; offset?: number }[] = [];
+  page.on('request', (r) => { if (r.method() === 'POST' && /\/db\/query$/.test(new URL(r.url()).pathname)) queries.push(r.postDataJSON()); });
+  await page.addInitScript((id) => {
+    localStorage.setItem('otto_workspace', id);
+    localStorage.setItem('otto_rail_expanded', '0');
+  }, workspaceId);
+  await page.goto('/#/database');
+  await page.locator('.conn-list .tr-title', { hasText: name }).click();
+  return { queries };
+}
+
+async function type(page: Page, sql: string): Promise<void> {
+  const editor = page.locator('.qe-edit .cm-content');
+  await expect(editor).toBeVisible();
+  await editor.click();
+  await page.keyboard.press('ControlOrMeta+A');
+  await page.keyboard.insertText(sql);
+}
+
+test('⌘-click a table name in the editor opens its Structure', async ({ page }, info) => {
+  test.skip(info.project.name !== 'desktop-browser', 'desktop-browser only');
+  await open(page, 'xu1-link');
+  const tree = page.getByRole('tree', { name: 'Schema' });
+  await tree.getByRole('button', { name: 'Expand shop' }).click();
+  await tree.getByRole('button', { name: 'Expand Tables' }).first().click();
+  await expect(tree.locator('.node-label', { hasText: /^orders/ }).first()).toBeVisible();
+  await type(page, 'SELECT * FROM orders');
+  const objectReq = page.waitForRequest((r) => /\/db\/object$/.test(new URL(r.url()).pathname) && r.postDataJSON()?.path === 'db:shop/table:orders');
+  const at = await page.locator('.qe-edit .cm-line').first().evaluate((line) => {
+    const walker = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const i = (n.textContent ?? '').indexOf('orders');
+      if (i < 0) continue;
+      const range = document.createRange();
+      range.setStart(n, i + 2);
+      range.setEnd(n, i + 3);
+      const b = range.getBoundingClientRect();
+      return { x: b.left + b.width / 2, y: b.top + b.height / 2 };
+    }
+    return null;
+  });
+  expect(at).not.toBeNull();
+  await page.keyboard.down('ControlOrMeta');
+  await page.mouse.click(at!.x, at!.y);
+  await page.keyboard.up('ControlOrMeta');
+  await objectReq;
+  await expect(page.getByTestId('db-conn-state')).toContainText('Structure');
+});
+
+test('page field, ⌘S review and the paging question over drafts', async ({ page }, info) => {
+  test.skip(info.project.name !== 'desktop-browser', 'desktop-browser only');
+  const { queries } = await open(page, 'xu1-pager');
+  await type(page, 'SELECT * FROM shop.orders');
+  await page.locator('.btn.small.primary', { hasText: 'Run' }).first().click();
+  const cell = page.locator('.grid tbody .cell').filter({ hasText: /^shipped$/ }).first();
+  await expect(cell).toBeVisible();
+  // C-217: type 40, Enter → offset 39 × page size (the mock's page size is 1,000).
+  const pageField = page.getByRole('textbox', { name: 'Page', exact: true });
+  await pageField.fill('40');
+  await pageField.press('Enter');
+  await expect.poll(() => queries.at(-1)?.offset).toBe(39 * 1000);
+  await expect(pageField).toHaveValue('40');
+  // A draft, then ⌘S with the grid focused opens the review (C-291).
+  await cell.dblclick();
+  const input = page.locator('.grid .cell-input');
+  await input.fill('reviewed');
+  await input.press('Enter');
+  const pending = page.getByTestId('pending-edits-bar');
+  await expect(pending).toBeVisible();
+  await page.locator('.grid tbody .cell').first().click();
+  await page.keyboard.press('ControlOrMeta+S');
+  await expect(page.locator('.review-modal .review-sql')).toHaveValue(/UPDATE[\s\S]*reviewed/);
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.review-modal')).toHaveCount(0);
+  await expect(page.locator('.save-bar, [data-testid="save-query-bar"]')).toHaveCount(0);
+  // C-276: paging away asks; Cancel keeps the drafts and sends no query.
+  const sent = queries.length;
+  await pageField.fill('1');
+  await pageField.press('Enter');
+  const ask = page.getByRole('dialog', { name: 'Discard changes?' });
+  await expect(ask).toBeVisible();
+  await ask.getByRole('button', { name: 'Cancel' }).click();
+  await expect(ask).toHaveCount(0);
+  await expect(pending).toBeVisible();
+  expect(queries.length).toBe(sent);
+});
