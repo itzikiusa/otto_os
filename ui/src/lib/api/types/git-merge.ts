@@ -43,6 +43,9 @@ export interface MergePreview {
   conflicts: boolean;
   conflicted_files: string[];
   up_to_date: boolean;
+  /** Set when the dry-run could not tell (git's reason): `conflicts: false`
+   *  is then "unknown", not "merges cleanly". Absent from older daemons. */
+  unknown?: string;
 }
 
 /** `GET /repos/{id}/merge/status` */

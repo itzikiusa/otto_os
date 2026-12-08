@@ -4267,12 +4267,13 @@ impl LocalGit {
                 conflicts: false,
                 conflicted_files: Vec::new(),
                 up_to_date: true,
+                unknown: None,
             });
         }
         // `--no-messages -z`: without them the "Auto-merging x" / "CONFLICT
         // (content): …" message block that follows the name list was read as
         // more conflicted FILE names, and a quoted name never matched.
-        let (ok, stdout, _stderr, code) = self
+        let (ok, stdout, stderr, code) = self
             .run_raw_class(
                 &[
                     "merge-tree",
@@ -4292,16 +4293,19 @@ impl LocalGit {
                 conflicts: false,
                 conflicted_files: Vec::new(),
                 up_to_date: false,
+                unknown: None,
             });
         }
         // `merge-tree` exits exactly 1 for "conflicts". Any other non-zero code is
-        // a usage/ref error (e.g. an older git) — don't block; let the real merge
-        // surface it.
+        // a usage/ref error (an older git, unrelated histories): "couldn't
+        // tell", never a green "no conflicts". The real merge stays possible.
         if code != Some(1) {
+            let why = stderr.lines().map(str::trim).find(|l| !l.is_empty());
             return Ok(MergePreview {
                 conflicts: false,
                 conflicted_files: Vec::new(),
                 up_to_date: false,
+                unknown: Some(why.unwrap_or("git merge-tree failed").to_string()),
             });
         }
         // Output: the tree OID record, then one record per conflicted file.
@@ -4315,6 +4319,7 @@ impl LocalGit {
             conflicts: true,
             conflicted_files,
             up_to_date: false,
+            unknown: None,
         })
     }
 

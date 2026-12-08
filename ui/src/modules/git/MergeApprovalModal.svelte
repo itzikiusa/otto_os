@@ -58,6 +58,9 @@
   // predicts conflicts we BLOCK the merge and tell the user to resolve first.
   let preview = $state<MergePreview | null>(null);
   let previewLoading = $state(true);
+  /** The dry-run request itself failed (bumping `previewTry` retries it). */
+  let previewFailed = $state(false);
+  let previewTry = $state(0);
 
   $effect(() => {
     const id = repoId;
@@ -73,13 +76,28 @@
 
   $effect(() => {
     const id = repoId;
+    void previewTry;
     previewLoading = true;
     void git
       .mergePreview(id, source, target)
-      .then((p) => (preview = p))
-      .catch(() => (preview = null))
+      .then((p) => {
+        preview = p;
+        previewFailed = false;
+      })
+      .catch(() => {
+        preview = null;
+        previewFailed = true;
+      })
       .finally(() => (previewLoading = false));
   });
+
+  /** G-255: a check that could not tell says so — never a silent "Merge" that
+   *  reads as "no conflicts". The merge itself stays possible. */
+  function uncheckedText(p: MergePreview | null, failed: boolean): string | null {
+    if (failed) return 'Couldn’t check for conflicts.';
+    return p?.unknown ? `Couldn’t check for conflicts — ${p.unknown}` : null;
+  }
+  const unchecked = $derived(uncheckedText(preview, previewFailed));
 
   const dirty = $derived((status?.changes.length ?? 0) > 0);
   const willConflict = $derived(preview?.conflicts === true);
@@ -207,6 +225,16 @@
           You have {plural(status?.changes.length ?? 0, 'uncommitted change')}.
           They’ll be <strong>stashed</strong>, the merge applied, then <strong>restored</strong>.
         </span>
+      </div>
+    {/if}
+
+    {#if !previewLoading && unchecked}
+      <div class="warn">
+        <Icon name="warning" size={14} />
+        <span>{unchecked}</span>
+        {#if previewFailed}
+          <button class="btn small ghost" onclick={() => previewTry++}>Retry</button>
+        {/if}
       </div>
     {/if}
 

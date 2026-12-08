@@ -104,3 +104,32 @@ async fn switch_and_merge_refuse_to_overwrite_an_ignored_file() {
         "TOKEN=mine\n"
     );
 }
+
+/// G-255: a merge-tree that fails for a reason other than conflicts (an old
+/// git: exit 129) is "couldn't tell", not "no conflicts".
+#[tokio::test]
+async fn merge_preview_that_could_not_tell_says_so() {
+    let (tmp, dir) = repo();
+    sh(&dir, &["checkout", "-qb", "b"]);
+    std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+    sh(&dir, &["add", "b.txt"]);
+    sh(&dir, &["commit", "-qm", "b"]);
+    sh(&dir, &["checkout", "-q", "main"]);
+    let shim = tmp.path().join("old-git");
+    std::fs::write(
+        &shim,
+        "#!/bin/sh\nif [ \"$1\" = merge-tree ]; then echo 'error: unknown option write-tree' >&2; exit 129; fi\nexec git \"$@\"\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let p = LocalGit::new(&dir)
+        .with_git_bin(&shim)
+        .merge_preview("b", "main")
+        .await
+        .unwrap();
+    assert!(!p.conflicts);
+    assert_eq!(p.unknown.as_deref(), Some("error: unknown option write-tree"));
+    let clean = LocalGit::new(&dir).merge_preview("b", "main").await.unwrap();
+    assert_eq!(clean.unknown, None);
+}

@@ -594,6 +594,10 @@ pub struct MergePreview {
     /// True if the merge would be a no-op (source already in target).
     #[serde(default)]
     pub up_to_date: bool,
+    /// Set when the dry-run could not tell (git's reason): `conflicts: false`
+    /// then means "unknown", never "merges cleanly". Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<String>,
 }
 
 /// Outcome of a local merge or merge-completion. Conflicts are a NORMAL 200
