@@ -252,6 +252,19 @@ fn dangerous_detail_surfaces_cadence_and_destination() {
     assert!(d.ends_with(" … (+50 more characters)"), "{d}");
 }
 
+#[test]
+fn dangerous_detail_says_what_a_check_update_changes() {
+    let args = serde_json::json!({"run_id":"r","check_id":"c","decision":"skip","note":"flaky"});
+    let d = dangerous_detail("otto.update_flow_check", &args);
+    assert!(
+        d.ends_with("'c' in Thread Flow 'r': decision 'skip'; edits note"),
+        "{d}"
+    );
+    let args = serde_json::json!({"run_id":"r","check_id":"c","command":"true","kind":"command"});
+    let d = dangerous_detail("otto.update_flow_check", &args);
+    assert!(d.ends_with(": command 'true'; edits kind"), "{d}");
+}
+
 // ----- All-features expansion -----------------------------------------
 
 /// (bare short name, mutating) for every spec.

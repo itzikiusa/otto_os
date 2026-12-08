@@ -221,11 +221,33 @@ pub(super) fn dangerous_detail(tool: &str, args: &Value) -> Option<String> {
             text("run_id")
         ),
         "update_flow_check" => match args.get("check_id") {
-            Some(_) => format!(
-                "Update check '{}' in Thread Flow '{}'",
-                text("check_id"),
-                text("run_id")
-            ),
+            Some(_) => {
+                // What changes: a decision or a rewritten command is visible.
+                let shown = |k: &str| {
+                    let v = args.get(k)?.as_str()?;
+                    Some(format!("{k} '{}'", v.chars().take(200).collect::<String>()))
+                };
+                let mut what: Vec<String> = ["decision", "status", "command"]
+                    .into_iter()
+                    .filter_map(shown)
+                    .collect();
+                let edited: Vec<&str> = [
+                    "title", "detail", "kind", "priority", "command", "how", "expect", "metric",
+                    "task_ids", "note",
+                ]
+                .into_iter()
+                .filter(|k| args.get(*k).is_some() && !(*k == "command" && shown(k).is_some()))
+                .collect();
+                if !edited.is_empty() {
+                    what.push(format!("edits {}", edited.join(", ")));
+                }
+                format!(
+                    "Update check '{}' in Thread Flow '{}': {}",
+                    text("check_id"),
+                    text("run_id"),
+                    what.join("; ")
+                )
+            }
             None => format!(
                 "Add check '{}' to Thread Flow '{}'",
                 text("title"),
