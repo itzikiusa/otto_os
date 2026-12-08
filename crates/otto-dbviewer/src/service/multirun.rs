@@ -1319,4 +1319,4 @@ fn target_label(conn: &Connection, node: Option<&str>) -> String {
 
 #[cfg(test)]
 #[path = "multirun_tests.rs"]
-mod tests;
+pub(super) mod tests;

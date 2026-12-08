@@ -2609,11 +2609,14 @@ impl DbViewerService {
                 SecretRead::CompletionCached,
             )
             .await?;
+        // A form restricted SQL can't prove got here only for an unrestricted
+        // caller (`execution_access_snap`), on the lexer's classification.
         if snap.enforced()
-            && !crate::access::only_reads(&crate::access::operations(
-                r.config.engine,
-                &req.statement,
-            )?)
+            && !crate::access::only_reads(
+                &crate::access::operations(r.config.engine, &req.statement).or_else(|_| {
+                    crate::access::lexer_operations(r.config.engine, &req.statement)
+                })?,
+            )
         {
             // Direct nonproduction mutations passed their separate resource gate.
             // Approved changes use another resolver operation entirely.
@@ -3195,6 +3198,7 @@ impl DbViewerService {
         batch_size: usize,
         confirm_write: bool,
         body: B,
+        cancel: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<ImportCounts>
     where
         B: futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Send + 'static,
@@ -3211,7 +3215,14 @@ impl DbViewerService {
                 let body = reqwest::Body::wrap_stream(body);
                 return self
                     .clickhouse_stream_import(
-                        conn_id, user_id, &r, &statement, table, node, body, None,
+                        conn_id,
+                        user_id,
+                        &r,
+                        &statement,
+                        table,
+                        node,
+                        body,
+                        cancel.as_ref(),
                     )
                     .await;
             }
@@ -3243,9 +3254,131 @@ impl DbViewerService {
             node,
             batch_size,
             confirm_write,
-            None,
+            cancel,
         )
         .await
+    }
+
+    /// Move each serial / identity sequence among the imported `columns` past
+    /// the table's largest id, so the application's next INSERT does not hit
+    /// a duplicate key (an empty table's sequence stays "not yet called").
+    /// Best effort, through the guarded run path; answers a history note.
+    async fn advance_pg_sequences(
+        &self,
+        conn_id: &Id,
+        user_id: &Id,
+        base: &QueryRequest,
+        table: &str,
+        columns: &[String],
+    ) -> String {
+        let lit = |s: &str| format!("'{}'", s.replace('\'', "''"));
+        let flavor = crate::import::SqlFlavor::Postgres;
+        let tbl = lit(&flavor.ident(table));
+        let run = |statement: String| {
+            let req = QueryRequest {
+                statement,
+                ..base.clone()
+            };
+            async move { self.run_with(conn_id, user_id, &req, false, false).await }
+        };
+        let list = columns
+            .iter()
+            .map(|c| lit(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        // The search path picks the schema, as it does for the INSERTs.
+        let Ok(serial) = run(format!(
+            "SELECT column_name FROM information_schema.columns \
+             WHERE table_name = {} AND column_name IN ({list}) \
+             AND (column_default LIKE 'nextval(%' OR is_identity = 'YES')",
+            lit(table)
+        ))
+        .await
+        else {
+            return String::new();
+        };
+        let mut note = String::new();
+        for col in serial.rows.iter().filter_map(|r| r.first()?.as_str()) {
+            let c = flavor.ident(col);
+            let sql = format!(
+                "SELECT setval(pg_get_serial_sequence({tbl}, {}), \
+                 GREATEST(COALESCE(MAX({c})::bigint, 0), 1), MAX({c}) IS NOT NULL) FROM {}",
+                lit(col),
+                flavor.ident(table)
+            );
+            if let Ok(res) = run(sql).await {
+                if let Some(v) = res.rows.first().and_then(|r| r.first()) {
+                    note.push_str(&format!("; {col} sequence now at {v}"));
+                }
+            }
+        }
+        note
+    }
+
+    /// Which row of a failed import batch the engine rejects, and its message.
+    /// A failed multi-row INSERT on InnoDB / Postgres inserted nothing, so its
+    /// rows re-run one statement each inside `BEGIN … ROLLBACK`: the driver
+    /// stops at the failing statement and nothing from the probe lands. A
+    /// non-transactional MySQL table (MyISAM) is not probed.
+    #[allow(clippy::too_many_arguments)]
+    async fn failing_row(
+        &self,
+        conn_id: &Id,
+        user_id: &Id,
+        batch: &QueryRequest,
+        table: &str,
+        columns: &[String],
+        chunk: &[Vec<Value>],
+        flavor: crate::import::SqlFlavor,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Option<(usize, String)> {
+        let run = |statement: String| {
+            let req = QueryRequest {
+                statement,
+                ..batch.clone()
+            };
+            async move {
+                race_import_cancel(cancel, self.run_with(conn_id, user_id, &req, false, false))
+                    .await
+            }
+        };
+        if matches!(flavor, crate::import::SqlFlavor::Mysql) {
+            let status = run(format!(
+                "SHOW TABLE STATUS LIKE '{}'",
+                table.replace('\\', "\\\\").replace('\'', "''")
+            ))
+            .await
+            .ok()?;
+            let col = |name: &str| {
+                status
+                    .columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(name))
+            };
+            let (name, engine) = (col("Name")?, col("Engine")?);
+            let row = status
+                .rows
+                .iter()
+                .find(|r| r.get(name).and_then(Value::as_str) == Some(table))?;
+            if row.get(engine)?.as_str()? != "InnoDB" {
+                return None;
+            }
+        }
+        let mut sql = String::from("BEGIN;\n");
+        for i in 0..chunk.len() {
+            sql.push_str(&crate::import::build_insert_batch(
+                table,
+                columns,
+                &chunk[i..=i],
+                flavor,
+            ));
+            sql.push_str(";\n");
+        }
+        sql.push_str("ROLLBACK;");
+        let res = run(sql).await.ok()?;
+        let failed = res.more_results.last().filter(|r| r.errored)?;
+        // Entry 0 is BEGIN; the errored entry is the failing row's statement.
+        Some((res.more_results.len() - 1, failed.message.clone()?))
     }
 
     /// Run the write gates for a streamed ClickHouse `INSERT … FORMAT X` —
@@ -3381,29 +3514,71 @@ impl DbViewerService {
                             confirm_write,
                             ..QueryRequest::default()
                         };
-                        // Free consumed rows in place once encoded into SQL so memory drops per batch.
-                        for row in &mut rows[start..end] {
-                            *row = Vec::new();
-                        }
-                        start = end;
                         // Routes through guard_write. A guarded connection
                         // without confirm_write fails here with write_blocked: 409.
                         let step = self.run_with(conn_id, user_id, &req, false, false);
                         match race_import_cancel(cancel.as_ref(), step).await {
                             Ok(res) => {
-                                counts.rows += res.rows_affected.unwrap_or(0);
+                                // ClickHouse reports no affected count for a write.
+                                counts.rows += res.rows_affected.unwrap_or((end - start) as u64);
                                 counts.batches += 1;
+                            }
+                            Err(Error::Upstream(msg))
+                                if matches!(engine, Engine::Mysql | Engine::Postgres) =>
+                            {
+                                let probe = self
+                                    .failing_row(
+                                        conn_id,
+                                        user_id,
+                                        &req,
+                                        table,
+                                        &parsed.columns,
+                                        &rows[start..end],
+                                        flavor,
+                                        cancel.as_ref(),
+                                    )
+                                    .await;
+                                failure = Some(Error::Upstream(match probe {
+                                    Some((i, row_msg)) => {
+                                        let n = start + i + 1;
+                                        match format {
+                                            crate::import::ImportFormat::Csv
+                                            | crate::import::ImportFormat::Tsv => {
+                                                format!("file row {}: {row_msg}", n + 1)
+                                            }
+                                            _ => format!("record {n}: {row_msg}"),
+                                        }
+                                    }
+                                    None => msg,
+                                }));
+                                break;
                             }
                             Err(e) => {
                                 failure = Some(e);
                                 break;
                             }
                         }
+                        // Free consumed rows in place once run so memory drops per batch.
+                        for row in &mut rows[start..end] {
+                            *row = Vec::new();
+                        }
+                        start = end;
                     }
                 }
                 // Best-effort summary row. A batch the write guard refused
                 // never ran, so (like a guarded single statement) it isn't
                 // recorded.
+                let mut note = String::new();
+                if failure.is_none() && counts.rows > 0 && matches!(engine, Engine::Postgres) {
+                    let probe = QueryRequest {
+                        node: node.map(str::to_owned),
+                        confirm_write,
+                        ..QueryRequest::default()
+                    };
+                    note = self
+                        .advance_pg_sequences(conn_id, user_id, &probe, table, &parsed.columns)
+                        .await;
+                }
                 let refused = matches!(&failure, Some(e) if [WRITE_BLOCKED_PREFIX, READ_ONLY_CONNECTION_PREFIX].iter().any(|p| e.to_string().contains(p.trim_end())));
                 if counts.batches > 0 || (failure.is_some() && !refused) {
                     let _ = self
@@ -3412,7 +3587,7 @@ impl DbViewerService {
                             conn_id,
                             user_id,
                             &format!(
-                                "import {} row(s) in {} batch(es) → {table}",
+                                "import {} row(s) in {} batch(es) → {table}{note}",
                                 counts.rows, counts.batches
                             ),
                             failure.is_none(),
@@ -4368,6 +4543,8 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod import_tests;
 #[cfg(test)]
 mod lifecycle_tests;
 #[cfg(test)]

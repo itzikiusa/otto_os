@@ -117,13 +117,13 @@ impl Driver for Stub {
 
 use serde_json::json;
 
-struct Fx {
-    svc: DbViewerService,
-    user: Id,
+pub(crate) struct Fx {
+    pub(crate) svc: DbViewerService,
+    pub(crate) user: Id,
     pool: sqlx::SqlitePool,
 }
 
-async fn fixture() -> Fx {
+pub(crate) async fn fixture() -> Fx {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")
@@ -147,7 +147,7 @@ async fn fixture() -> Fx {
 }
 
 impl Fx {
-    async fn conn(&self, name: &str, kind: ConnectionKind, env: Environment) -> Id {
+    pub(crate) async fn conn(&self, name: &str, kind: ConnectionKind, env: Environment) -> Id {
         ConnectionsRepo::new(self.pool.clone())
             .create(otto_state::NewConnection {
                 workspace_id: None,
