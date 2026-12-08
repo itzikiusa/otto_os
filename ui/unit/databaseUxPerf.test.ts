@@ -10,12 +10,12 @@ import { discardConfirmPrompt } from '../src/modules/database/queryTabClose.ts';
 
 type Node = { id: string; label: string; kind: string; has_children?: boolean };
 
-function setupTree() {
+function setupTree(root: Node[] = []) {
   const posts: Array<{ url: string; body: any; d: ReturnType<typeof deferred<unknown>> }> = [];
   let completionsRefreshed = 0;
   const client = {
     api: {
-      get: () => Promise.resolve([]),
+      get: () => Promise.resolve(root),
       post: (url: string, body: unknown) => {
         const d = deferred<unknown>();
         posts.push({ url, body, d });
@@ -233,7 +233,7 @@ test('SchemaTree openHit routes through onClick(hitNode(hit)) and per-node Refre
   let shownItems: any[] = [];
   const ctx = componentFunctions(
     new URL('../src/modules/database/SchemaTree.svelte', import.meta.url),
-    ['qualifiedNameOf', 'hitNode', 'openHit', 'showMenu'],
+    ['schemaOf', 'qualifiedNameOf', 'hitNode', 'openHit', 'showMenu'],
     {
       OBJECT_KINDS: new Set(['table', 'view', 'procedure', 'function', 'collection', 'key']),
       onClick: (node: any) => clicked.push(node),
@@ -264,4 +264,73 @@ test('SchemaTree openHit routes through onClick(hitNode(hit)) and per-node Refre
   assert.equal(refreshedNodes.length, 1);
   assert.equal(refreshedNodes[0].id, 'db:shop');
   assert.equal(fullRefreshes, 0, 'per-node Refresh must not trigger full refreshSchema');
+});
+
+test('refreshSchema re-opens the branches that were open (C-322)', async () => {
+  const dbA: Node = { id: 'db:a', label: 'a', kind: 'database', has_children: true };
+  const folder: Node = { id: 'db:a/folder:tables', label: 'Tables', kind: 'folder', has_children: true };
+  const dbB: Node = { id: 'db:b', label: 'b', kind: 'database', has_children: true };
+  const { host, posts } = setupTree([dbA, dbB]);
+  host.schemaRoot = [dbA, dbB];
+  host.childrenCache = new Map([[dbA.id, [folder]], [folder.id, []]]);
+  host.expanded = new Set([dbA.id, folder.id]);
+  const run = host.tree.refreshSchema();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(posts.length, 1, 'only the open database reloads, not db:b');
+  assert.equal(posts[0].body.path, dbA.id);
+  posts[0].d.resolve([folder]);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(posts[1].body.path, folder.id, 'its open folder reloads too');
+  posts[1].d.resolve([{ id: 'db:a/table:t', label: 't', kind: 'table' }]);
+  await run;
+  assert.deepEqual([...host.expanded].sort(), [dbA.id, folder.id]);
+  assert.equal(host.childrenCache.get(folder.id).length, 1);
+});
+
+test('a late children answer superseded by a newer load of the same node is dropped (C-326)', async () => {
+  const ks: Node = { id: 'kdb:0', label: 'db0', kind: 'keyspace', has_children: true };
+  const { host, posts } = setupTree();
+  host.schemaRoot = [ks];
+  const slow = host.tree.applyNodeFilter(ks, 'user:');
+  const fast = host.tree.applyNodeFilter(ks, 'user:42');
+  assert.equal(posts.length, 2);
+  posts[1].d.resolve([{ id: 'kdb:0/key:user:42', label: 'user:42', kind: 'key' }]);
+  await fast;
+  posts[0].d.resolve([{ id: 'kdb:0/key:user:1', label: 'user:1', kind: 'key' }, { id: 'kdb:0/key:user:42', label: 'user:42', kind: 'key' }]);
+  await slow;
+  assert.deepEqual(host.childrenCache.get(ks.id).map((n: Node) => n.label), ['user:42']);
+  assert.equal(host.loadingNodes.has(ks.id), false);
+});
+
+test('pinned tables: per connection, sorted by name, kept across a reload (C-330)', () => {
+  const { host } = setupTree();
+  const t = (n: string): Node => ({ id: `db:a/table:${n}`, label: n, kind: 'table' });
+  assert.equal(host.tree.loadPins().length, 0);
+  host.tree.togglePin(t('orders'));
+  assert.equal(host.tree.togglePin(t('accounts')).map((p: Node) => p.label).join(), ['accounts', 'orders'].join());
+  const reloaded = new host.tree.constructor(host); // a fresh store reads the saved list
+  assert.equal(reloaded.loadPins().map((p: Node) => p.label).join(), ['accounts', 'orders'].join());
+  host.selectedConnId = 'c2';
+  assert.equal(host.tree.loadPins().length, 0, 'another connection has its own pins');
+  host.selectedConnId = 'c1';
+  assert.equal(host.tree.togglePin(t('orders')).map((p: Node) => p.label).join(), ['accounts'].join(), 'toggling again unpins');
+});
+
+test('reveal opens the database and folder down to a table (C-335 Locate)', async () => {
+  const { host, posts } = setupTree();
+  const dbA: Node = { id: 'db:a', label: 'a', kind: 'database', has_children: true };
+  const views: Node = { id: 'db:a/folder:views', label: 'Views', kind: 'folder', has_children: true };
+  const tables: Node = { id: 'db:a/folder:tables', label: 'Tables', kind: 'folder', has_children: true };
+  host.schemaRoot = [{ id: 'db:b', label: 'b', kind: 'database', has_children: true }, dbA];
+  const found = host.tree.reveal('db:a/table:orders');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(posts[0].body.path, 'db:a', 'only the owning database loads');
+  posts[0].d.resolve([views, tables]);
+  await new Promise((r) => setImmediate(r));
+  posts[1].d.resolve([]);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(posts[2].body.path, tables.id);
+  posts[2].d.resolve([{ id: 'db:a/table:orders', label: 'orders', kind: 'table' }]);
+  assert.equal(await found, true);
+  assert.deepEqual([...host.expanded].sort(), ['db:a', 'db:a/folder:tables']);
 });

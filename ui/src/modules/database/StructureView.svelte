@@ -20,6 +20,7 @@
   import type { DbForeignKey, DbIndexDef, SchemaNode } from '../../lib/api/types';
   import { copyTextOrThrow } from '../../lib/clipboard';
   import { quoteIdent, stringLiteral } from '../../lib/database/sql-dialect';
+  import { editedIndexCreate, indexEditSql, parseMongoPartial, type IdxCond } from './table-designer-sql';
 
   const scope = $derived(databaseAccessChild(database.selectedObjectPath ?? database.activeDb));
   const canSchema = $derived(!!database.selectedConnId && resourceAccess.can('connection',database.selectedConnId,'db_schema','database','edit',scope));
@@ -372,13 +373,6 @@
   //   • MySQL    — has NO partial index; emulated with a functional key part
   //                over a CASE expression (see mysqlPartialNote).
   //   • ClickHouse — no equivalent at all, so the section is hidden.
-  type IdxCondOp = 'exists' | 'in';
-  interface IdxCond {
-    field: string;
-    op: IdxCondOp;
-    /** Comma-separated literals, for `in` only. */
-    values: string;
-  }
   let idxConds = $state<IdxCond[]>([]);
   // Parts of an EXISTING partial filter this UI can't represent as rows, kept
   // verbatim so editing an index never silently widens what it covers.
@@ -577,36 +571,6 @@
     return `CREATE ${kind}INDEX ${q(name)} ON ${qualifiedObj()}${using} (${cols.map(q).join(', ')})${where};`;
   }
 
-  /** Split an existing Mongo `partialFilterExpression` into editable rows; keys
-   *  whose shape we don't model are handed back to be preserved verbatim. */
-  function parseMongoPartial(pf: unknown): {
-    rows: IdxCond[];
-    extra: Record<string, unknown> | null;
-  } {
-    const rows: IdxCond[] = [];
-    const extra: Record<string, unknown> = {};
-    if (pf && typeof pf === 'object') {
-      for (const [field, v] of Object.entries(pf as Record<string, unknown>)) {
-        const o = v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
-        const keys = o ? Object.keys(o) : [];
-        if (keys.length === 1 && o!.$exists === true) {
-          rows.push({ field, op: 'exists', values: '' });
-        } else if (keys.length === 1 && Array.isArray(o!.$in)) {
-          rows.push({
-            field,
-            op: 'in',
-            values: (o!.$in as unknown[])
-              .map((x) => (typeof x === 'string' ? x : JSON.stringify(x)))
-              .join(', '),
-          });
-        } else {
-          extra[field] = v;
-        }
-      }
-    }
-    return { rows, extra: Object.keys(extra).length > 0 ? extra : null };
-  }
-
   /** Toggle the builder open for a BRAND-NEW index (never inherits edit state). */
   function startNewIndex(): void {
     if (idxOpen && !idxEditing) {
@@ -651,17 +615,29 @@
       `This will drop the index ${idx.name}. Press Run to apply.`,
     );
   }
-  // Prepare a CREATE INDEX / createIndex statement (preceded by the DROP when
-  // editing) and open it in a query tab for the user to review and run.
+  // Prepare a CREATE INDEX / createIndex statement (or the edit of an existing
+  // index) and open it in a query tab for the user to review and run.
   function buildIndex(): void {
     if (!detail || idxCols.length === 0) return;
     const editing = idxEditing;
-    const create = createIndexStmt(effectiveIdxName, idxCols, idxUnique, editing);
-    const stmt = editing ? `${dropIndexStmt(editing)}\n${create}` : create;
+    let stmt = createIndexStmt(effectiveIdxName, idxCols, idxUnique, editing);
+    if (editing) {
+      const orig = editing.columns.filter((c) => c !== '');
+      const keysUntouched = idxConds.length === 0 && idxCols.length === orig.length && idxCols.every((c, i) => c === orig[i]);
+      stmt = indexEditSql(engine, {
+        tableRef: qualifiedObj(),
+        idxRef: objSchema ? `${q(objSchema)}.${q(editing.name)}` : q(editing.name),
+        oldName: editing.name,
+        newName: effectiveIdxName,
+        drop: dropIndexStmt(editing),
+        create: editedIndexCreate(engine, editing, keysUntouched, q(effectiveIdxName), idxUnique, () => createIndexStmt(effectiveIdxName, idxCols, idxUnique, editing)),
+        renameOnly: keysUntouched && idxUnique === editing.unique && effectiveIdxName !== editing.name,
+      });
+    }
     void database.openInNewTab(stmt, {
       name: editing ? `EDIT ${editing.name}` : effectiveIdxName,
     });
-    if (editing) {
+    if (editing && engine !== 'mysql' && engine !== 'postgres') {
       toasts.warn(
         'Review before running',
         `No engine edits an index in place — this drops ${editing.name} and recreates it. The table is unindexed on that key in between.`,
@@ -1205,7 +1181,7 @@
     what="the table designer"
     quiet
     onerror={() => (designerOpen = false)}
-    props={{ table: detail.name, columns: detail.columns, onclose: () => (designerOpen = false) }}
+    props={{ table: detail.name, columns: detail.columns, pkName: detail.indexes.find(backsPrimaryKey)?.name ?? null, onclose: () => (designerOpen = false) }}
   />
 {/if}
 

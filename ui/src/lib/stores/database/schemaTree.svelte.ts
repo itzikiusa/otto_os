@@ -44,7 +44,8 @@ export class DbSchemaTreeStore {
     this.db = db;
   }
 
-  async loadSchemaRoot(id: Id): Promise<void> {
+  /** Load the root; true when it loaded. */
+  async loadSchemaRoot(id: Id): Promise<boolean> {
     const epoch = this.db.epochs.of(id);
     this.db.schemaLoading = true;
     // Preserve any prior serverVersion/latency across a refresh's connecting dip.
@@ -55,7 +56,7 @@ export class DbSchemaTreeStore {
       const root = await api.get<SchemaNode[]>(`${this.db.connBase(id)}/schema`);
       // Closed mid-fetch: write NOTHING (a status merge would resurrect the
       // connStatus entry closeConnection just deleted).
-      if (!this.db.epochs.live(id, epoch)) return;
+      if (!this.db.epochs.live(id, epoch)) return false;
       // The singleton tree belongs to the SELECTED connection only — a
       // background load (tab switched away mid-fetch) must not clobber it; its
       // snapshot re-fetches on restore (see restoreSnapshot's empty-root path).
@@ -78,29 +79,59 @@ export class DbSchemaTreeStore {
         error: undefined,
         latencyMs: Math.round(now - started),
       });
+      return true;
     } catch (e) {
-      if (!this.db.epochs.live(id, epoch)) return; // closed tab: no status, no toast
+      if (!this.db.epochs.live(id, epoch)) return false; // closed tab: no status, no toast
       // A hard failure drops any stale health data (replace, not merge).
       // SchemaTree renders this phase inline ("Couldn’t connect" + Retry) — no
       // toast on top of it.
       this.db.conn.setConnStatus(id, { phase: 'error', error: loadErrorText(e) });
+      return false;
     } finally {
       // The singleton loading flag tracks the selected connection's tree.
       if (this.db.selectedConnId === id) this.db.schemaLoading = false;
     }
   }
 
-  /** Re-fetch the schema root, clearing the children + completion + object caches. */
+  /** Re-fetch the schema root, clearing the children + completion + object
+   *  caches, then re-open the branches that were open (so a Refresh or a DDL
+   *  statement does not collapse the tree the user is working in). */
   async refreshSchema(): Promise<void> {
-    if (!this.db.selectedConnId) return;
+    const id = this.db.selectedConnId;
+    if (!id) return;
+    const epoch = this.db.epochs.of(id);
+    const wasOpen = this.db.expanded;
     this.db.childrenCache = new Map();
     this.db.builderTablesCache = new Map();
     this.db.expanded = new Set();
-    this.db.objects?.invalidateCache?.(this.db.selectedConnId);
+    this.db.objects?.invalidateCache?.(id);
     // Clear the daemon's smart-completion snapshot too so suggestions reflect
     // the schema the user just refreshed (fire-and-forget; non-blocking).
-    void this.db.refreshCompletions(this.db.selectedConnId);
-    await this.loadSchemaRoot(this.db.selectedConnId);
+    void this.db.refreshCompletions(id);
+    if (await this.loadSchemaRoot(id)) await this.reopen(id, epoch, null, wasOpen);
+  }
+
+  /** Re-open the children of `parentId` (null = the root) that were open in
+   *  `wasOpen`, reloading them 4 at a time, depth first. */
+  private async reopen(id: Id, epoch: number, parentId: string | null, wasOpen: Set<string>): Promise<void> {
+    const stale = (): boolean => !this.db.epochs.live(id, epoch) || this.db.selectedConnId !== id;
+    if (stale()) return;
+    const kids = (parentId === null ? this.db.schemaRoot : (this.db.childrenCache.get(parentId) ?? [])).filter(
+      (kid) => kid.has_children && wasOpen.has(kid.id),
+    );
+    if (kids.length === 0) return;
+    const nextExp = new Set(this.db.expanded);
+    for (const kid of kids) nextExp.add(kid.id);
+    this.db.expanded = nextExp;
+    let cursor = 0;
+    const worker = async (): Promise<void> => {
+      while (cursor < kids.length && !stale()) {
+        const kid = kids[cursor++];
+        await this.loadChildren(id, kid.id);
+        await this.reopen(id, epoch, kid.id, wasOpen);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, kids.length) }, worker));
   }
 
   /** Re-fetch a single node's branch without collapsing sibling schemas.
@@ -161,35 +192,7 @@ export class DbSchemaTreeStore {
     void this.db.refreshCompletions(id);
     await this.loadChildren(id, node.id);
     if (stale()) return;
-
-    const runBounded = async <T>(items: readonly T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> => {
-      let cursor = 0;
-      const worker = async (): Promise<void> => {
-        while (cursor < items.length) {
-          if (stale()) return;
-          const next = items[cursor++];
-          await fn(next);
-        }
-      };
-      await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
-    };
-
-    const reloadExpanded = async (parentId: string): Promise<void> => {
-      if (stale()) return;
-      const kids = (this.db.childrenCache.get(parentId) ?? []).filter(
-        (kid) => kid.has_children && prevExpanded.has(kid.id),
-      );
-      if (kids.length === 0) return;
-      const nextExp = new Set(this.db.expanded);
-      for (const kid of kids) nextExp.add(kid.id);
-      this.db.expanded = nextExp;
-      await runBounded(kids, 4, async (kid) => {
-        if (stale()) return;
-        await this.loadChildren(id, kid.id);
-        if (!stale()) await reloadExpanded(kid.id);
-      });
-    };
-    await reloadExpanded(node.id);
+    await this.reopen(id, epoch, node.id, prevExpanded);
   }
 
   // ── Tree expansion ──────────────────────────────────────────────────────
@@ -339,15 +342,66 @@ export class DbSchemaTreeStore {
     this.objectSearchErrorQuery = '';
   }
 
+  // ── Pinned tables: per connection, saved in localStorage, shown above the tree ──
+
+  private pinKey(): string | null {
+    return this.db.selectedConnId ? `otto_db_pins:${this.db.selectedConnId}` : null;
+  }
+  /** The selected connection's pinned objects, by name. */
+  loadPins(): SchemaNode[] {
+    const key = this.pinKey();
+    try {
+      return key ? (JSON.parse(localStorage.getItem(key) ?? '[]') as SchemaNode[]) : [];
+    } catch {
+      return [];
+    }
+  }
+  /** Pin or unpin `node`; returns the new list. */
+  togglePin(node: SchemaNode): SchemaNode[] {
+    const cur = this.loadPins();
+    const next = cur.some((p) => p.id === node.id)
+      ? cur.filter((p) => p.id !== node.id)
+      : [...cur, { id: node.id, label: node.label, kind: node.kind, has_children: node.has_children }].sort((a, b) => a.label.localeCompare(b.label));
+    const key = this.pinKey();
+    try {
+      if (key) localStorage.setItem(key, JSON.stringify(next));
+    } catch {
+      /* preference only — losing it must not break the tree */
+    }
+    return next;
+  }
+
+  /** Open the branches down to `path` (loading them, folders included); true
+   *  when it is in the tree. */
+  async reveal(path: string, level: SchemaNode[] = this.db.schemaRoot): Promise<boolean> {
+    const id = this.db.selectedConnId;
+    if (!id) return false;
+    if (level.some((n) => n.id === path)) return true;
+    for (const n of level.filter((k) => k.has_children && (path.startsWith(`${k.id}/`) || k.kind === 'folder'))) {
+      if (!this.db.childrenCache.has(n.id)) await this.loadChildren(id, n.id);
+      if (await this.reveal(path, this.db.childrenCache.get(n.id) ?? [])) {
+        this.db.expanded = new Set(this.db.expanded).add(n.id);
+        return true;
+      }
+    }
+    return false;
+  }
+
   objectSearchSeq = 0;
   private objectSearchAbort: AbortController | null = null;
+  /** The latest children request per node: an older answer that lands after a
+   *  newer one (a refined Redis filter, Refresh pressed twice) is dropped. */
+  private childrenSeq = new Map<string, number>();
 
   private async loadChildren(connId: string, nodeId: string): Promise<void> {
     const epoch = this.db.epochs.of(connId);
     // The tree singletons (children/expanded/loading) always describe the
     // SELECTED connection — after any await, a completion for a connection
     // that was closed or switched away must not touch them.
-    const stale = (): boolean => !this.db.epochs.live(connId, epoch) || this.db.selectedConnId !== connId;
+    const ticket = (this.childrenSeq.get(nodeId) ?? 0) + 1;
+    this.childrenSeq.set(nodeId, ticket);
+    const stale = (): boolean =>
+      !this.db.epochs.live(connId, epoch) || this.db.selectedConnId !== connId || this.childrenSeq.get(nodeId) !== ticket;
     this.db.loadingNodes.add(nodeId);
     this.db.loadingNodes = new Set(this.db.loadingNodes);
     try {

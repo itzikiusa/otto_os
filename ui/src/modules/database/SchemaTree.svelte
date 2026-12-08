@@ -17,8 +17,18 @@
   import { api } from '../../lib/api/client';
   import type { DbNodeKind, ObjectHit, SchemaNode } from '../../lib/api/types';
   import { copyWithToast } from '../../lib/clipboard';
-  import { confirmer } from '../../lib/confirm.svelte';
   import { quoteIdent } from '../../lib/database/sql-dialect';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
+
+  const TableDesignerLazy = lazyComponent(() => import('./TableDesigner.svelte'));
+  /** "New table…": the database / schema the designer creates it in. */
+  let newTableIn = $state<string | null>(null);
+  /** The database / schema segment of a node path (`db:shop/…`, `schema:public`). */
+  function schemaOf(node: SchemaNode): string | null {
+    const seg = node.id.split('/').find((s) => s.startsWith('db:') || s.startsWith('schema:'));
+    return seg ? seg.slice(seg.indexOf(':') + 1) : null;
+  }
 
   // Top-level schema search / filter. Client-side, this only filters ROOT nodes
   // and already-cached subtrees — it can never find a table inside a schema you
@@ -64,6 +74,9 @@
         { separator: true },
       );
     }
+    if (database.capabilities?.sql === true) items.push({ label: database.selectedConn?.kind === 'postgres' ? 'New schema…' : 'New database…', action: () => void database.objects.databaseDdl(null) }, { separator: true });
+    const at = database.selectedObjectPath;
+    items.push({ label: 'Collapse all', action: () => (database.expanded = new Set()) }, { label: 'Locate open object', disabled: !at, action: () => at && void locate(at) }, { separator: true });
     items.push({
       label: 'Show row counts',
       checked: database.showCounts,
@@ -114,41 +127,25 @@
     'key',
   ]);
 
-  function iconFor(kind: DbNodeKind): IconName {
-    switch (kind) {
-      case 'database':
-      case 'schema':
-        return 'db';
-      case 'table':
-        return 'grid';
-      case 'view':
-        return 'eye';
-      case 'procedure':
-        return 'procedure';
-      case 'function':
-        return 'function';
-      case 'column':
-      case 'field':
-        return 'dot';
-      case 'index':
-        return 'key';
-      case 'collection':
-        return 'box';
-      case 'keyspace':
-      case 'key_namespace':
-        return 'folder';
-      case 'key':
-        return 'key';
-      default:
-        return 'file';
-    }
-  }
+  const KIND_ICON: Partial<Record<DbNodeKind, IconName>> = {
+    database: 'db', schema: 'db', table: 'grid', view: 'eye', procedure: 'procedure', function: 'function', column: 'dot',
+    field: 'dot', index: 'key', collection: 'box', keyspace: 'folder', key_namespace: 'folder', key: 'key',
+  };
+  const iconFor = (kind: DbNodeKind): IconName => KIND_ICON[kind] ?? 'file';
 
   // Track failed child-loads inline; clear when switching connections so an
   // error for `public`/`db0` never bleeds onto another connection's schema.
   let failedNodes = $state<Set<string>>(new Set());
   let lazyCounts = $state<Record<string, string>>({});
-  $effect(() => { void database.selectedConnId; failedNodes = new Set(); lazyCounts = {}; });
+  let pins = $state<SchemaNode[]>([]);
+  $effect(() => { void database.selectedConnId; failedNodes = new Set(); lazyCounts = {}; pins = database.tree.loadPins(); });
+  /** Open the path to the object shown in Structure, then focus its row. */
+  async function locate(path: string): Promise<void> {
+    if (!(await database.tree.reveal(path))) return;
+    await tick();
+    const i = flat.findIndex((r) => r.t === 'node' && r.node.id === path);
+    if (i >= 0) void focusFlatNode(i);
+  }
   $effect(() => { if (!database.showCounts) lazyCounts = {}; });
   async function expandNode(node: SchemaNode): Promise<void> {
     const wasOpen = database.isExpanded(node.id);
@@ -194,18 +191,13 @@
 
   /** Extract qualified `schema.name` (or `db.name`) from a node path. */
   function qualifiedNameOf(node: SchemaNode): string | null {
-    const segs = node.id.split('/');
-    const dbSeg = segs.find((s) => s.startsWith('db:') || s.startsWith('schema:'));
-    if (!dbSeg) return null;
-    const prefix = dbSeg.slice(dbSeg.indexOf(':') + 1);
+    const prefix = schemaOf(node);
     return prefix ? `${prefix}.${node.label}` : null;
   }
 
   function quotedSqlTarget(node: SchemaNode): string {
     const engine = database.capabilities?.engine ?? null;
-    const segs = node.id.split('/');
-    const dbSeg = segs.find((s) => s.startsWith('db:') || s.startsWith('schema:'));
-    const prefix = dbSeg ? dbSeg.slice(dbSeg.indexOf(':') + 1) : null;
+    const prefix = schemaOf(node);
     return prefix ? `${quoteIdent(engine, prefix)}.${quoteIdent(engine, node.label)}` : quoteIdent(engine, node.label);
   }
 
@@ -216,27 +208,6 @@
     }
     const target = quotedSqlTarget(node);
     void database.openInNewTab(`SELECT COUNT(*) AS row_count FROM ${target};`, { run: true, name: `COUNT ${node.label}` });
-  }
-
-  function redisKeyQuoted(key: string): string {
-    return /\s|["']/.test(key) ? JSON.stringify(key) : key;
-  }
-
-  async function redisSetTtl(node: SchemaNode): Promise<void> {
-    const secs = await confirmer.promptText(`Expiration in seconds for “${node.label}”`, {
-      title: 'Prepare EXPIRE command',
-      confirmLabel: 'Open in editor',
-      placeholder: '3600',
-    });
-    if (!secs) return;
-    const n = Number(secs.trim());
-    if (!Number.isInteger(n) || n <= 0) return;
-    void database.openInNewTab(`EXPIRE ${redisKeyQuoted(node.label)} ${n}`, { run: false, name: `EXPIRE ${node.label}` });
-  }
-
-  function redisDeleteKey(node: SchemaNode): void {
-    // Guarded: opens in editor without auto-running so user reviews (and prod confirms).
-    void database.openInNewTab(`DEL ${redisKeyQuoted(node.label)}`, { run: false, name: `DEL ${node.label}` });
   }
 
   function redisTypeTone(detail: string | undefined): string {
@@ -507,6 +478,12 @@
       items.push({ separator: true });
     }
 
+    // SQL database / schema / Tables folder: start a new table in it.
+    const newIn = database.capabilities?.sql === true && (node.kind === 'database' || node.kind === 'schema' || node.id.endsWith('/folder:tables')) ? schemaOf(node) : null;
+    if (newIn) items.push({ label: 'New table…', icon: 'plus', action: () => (newTableIn = newIn) });
+    if (newIn && node.kind !== 'folder') items.push({ label: `Drop ${node.kind}…`, icon: 'trash', danger: true, action: () => void database.objects.databaseDdl(newIn) });
+    if (newIn) items.push({ separator: true });
+
     // Redis keyspace (db0/db1/…): the active DB commands run against.
     if (node.kind === 'keyspace' && database.activeDb !== node.id) {
       items.push({ label: 'Set as active database', icon: 'db', action: () => database.setActiveDb(node.id) });
@@ -531,19 +508,20 @@
       items.push({
         label: 'Check TTL',
         icon: 'clock',
-        action: () => void database.openInNewTab(`TTL ${redisKeyQuoted(node.label)}`, { run: true, name: `TTL ${node.label}` }),
+        action: () => void database.openInNewTab(`TTL ${database.objects.redisArg(node.label)}`, { run: true, name: `TTL ${node.label}` }),
       });
       items.push({
         label: 'Set TTL…',
         icon: 'clock',
-        action: () => void redisSetTtl(node),
+        action: () => void database.objects.redisSetTtl(node),
       });
       items.push({ separator: true });
       items.push({
         label: 'Delete key…',
         icon: 'trash',
         danger: true,
-        action: () => redisDeleteKey(node),
+        // Opens in the editor without running, so the user reviews it (and prod confirms).
+        action: () => void database.openInNewTab(`DEL ${database.objects.redisArg(node.label)}`, { name: `DEL ${node.label}` }),
       });
       items.push({ separator: true });
     }
@@ -571,7 +549,10 @@
         items.push({ label: 'Import into…', icon: 'arrowDown', action: () => database.openImportDialog(node) });
         // Opens the table and its "Add row" form (fields from the schema).
         items.push({ label: 'Insert row…', icon: 'plus', action: () => void database.objects.insertRowInto(node) });
+        items.push({ label: 'Duplicate…', icon: 'copy', action: () => void database.objects.duplicateTable(node) });
       }
+      items.push({ label: 'Rename…', icon: 'edit', action: () => void database.objects.renameObject(node) });
+      items.push({ label: pins.some((p) => p.id === node.id) ? 'Unpin' : 'Pin to top', icon: 'pin', action: () => (pins = database.tree.togglePin(node)) });
       items.push({ separator: true });
     }
 
@@ -727,6 +708,9 @@
       </div>
     </div>
   {/if}
+  {#if pins.length && hits === null && database.schemaRoot.length > 0}
+    <div role="group" aria-label="Pinned tables">{#each pins as p (p.id)}<button class="hit" onclick={() => onClick(p)} oncontextmenu={(e) => { e.preventDefault(); showMenu(e, p); }}><Icon name="pin" size={12} /><span class="hit-name">{p.label}</span><span class="hit-schema">{schemaOf(p)}</span></button>{/each}</div>
+  {/if}
   {#if database.schemaLoading || database.activeConnStatus?.phase === 'connecting'}
     <div class="tree-loading">
       <span class="spinner" style="--spinner-size: 13px" aria-hidden="true"></span>
@@ -879,6 +863,10 @@
     </button>
   </div>
 {/snippet}
+
+{#if newTableIn !== null}
+  <LazyMount lazy={TableDesignerLazy} what="the table designer" quiet onerror={() => (newTableIn = null)} props={{ create: true, schema: newTableIn, onclose: () => (newTableIn = null) }} />
+{/if}
 
 <style>
   .schema-tree {

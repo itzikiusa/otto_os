@@ -8,11 +8,16 @@
   // RENAME/MODIFY COLUMN (no FKs; nullability lives in the type).
   import Icon from '../../lib/components/Icon.svelte';
   import Modal from '../../lib/components/Modal.svelte';
+  import { announceShown } from '../../lib/announce.svelte';
   import { database } from '../../lib/stores/database.svelte';
   import type { DbColumnDef } from '../../lib/api/types';
   import { qualifiedName } from '../../lib/database/sql-dialect';
   import {
+    designerProblem,
     designerSql,
+    engineTypes,
+    idRow,
+    isGenerated,
     newRow,
     rowsFromColumns,
     type DesignerFk,
@@ -21,11 +26,20 @@
   } from './table-designer-sql';
 
   interface Props {
-    table: string;
-    columns: DbColumnDef[];
+    /** The table to alter; ignored when `create` is set. */
+    table?: string;
+    columns?: DbColumnDef[];
+    /** A new table (CREATE TABLE) in `schema` instead of an ALTER. */
+    create?: boolean;
+    /** The database / schema of the table; defaults to the selected object's. */
+    schema?: string | null;
+    /** Postgres: the primary-key constraint dropped when the key changes. */
+    pkName?: string | null;
     onclose: () => void;
   }
-  let { table, columns, onclose }: Props = $props();
+  let { table = '', columns = [], create = false, schema, pkName = null, onclose }: Props = $props();
+  let newName = $state('');
+  const tableName = $derived(create ? newName.trim() : table);
 
   // Engine of the active connection — decides quoting + ALTER dialect. The
   // designer is only reachable for SQL engines (StructureView gates the button).
@@ -42,11 +56,12 @@
   let fks = $state<DesignerFk[]>([]);
   let seededFor = $state<string | null>(null);
   $effect(() => {
-    if (seededFor !== table) {
-      rows = rowsFromColumns(engine, columns);
+    const key = create ? '\0new' : table;
+    if (seededFor !== key) {
+      rows = create ? [idRow(engine)] : rowsFromColumns(engine, columns);
       indexes = [];
       fks = [];
-      seededFor = table;
+      seededFor = key;
     }
   });
 
@@ -63,16 +78,19 @@
   // need not be this table's db — qualify from the selected object's path
   // (`db:{db}/table:{t}` or `schema:{s}/table:{t}`).
   const objSchema = $derived.by(() => {
+    if (schema !== undefined) return schema;
     const seg = (database.selectedObjectPath ?? '')
       .split('/')
       .find((s) => s.startsWith('db:') || s.startsWith('schema:'));
     return seg ? seg.slice(seg.indexOf(':') + 1) : null;
   });
-  const tableRef = $derived(qualifiedName(engine, objSchema, table));
+  const tableRef = $derived(tableName ? qualifiedName(engine, objSchema, tableName) : '');
 
-  // Diff the edited rows against the originals → engine-correct ALTER SQL
-  // (the generators live in `table-designer-sql.ts`, unit-tested).
-  const sql = $derived(designerSql({ engine, tableRef, columns, rows, indexes, fks }));
+  // Diff the edited rows against the originals → engine-correct ALTER (or
+  // CREATE TABLE) SQL (the generators live in `table-designer-sql.ts`, unit-tested).
+  const problem = $derived(designerProblem(rows));
+  const sql = $derived(tableRef ? designerSql({ engine, tableRef, columns, rows, indexes, fks, create, pkName }) : '');
+  const verb = $derived(create ? 'CREATE' : 'ALTER');
 
   function apply(): void {
     if (sql) void database.openInNewTab(sql);
@@ -83,25 +101,50 @@
 <!-- The shared Modal owns the backdrop, Esc / backdrop-click close, the focus
      trap + focus return, the Modal z-layer and ui.pushModal() (so the native
      browser pane hides under it). Focus lands on the first column field. -->
-<Modal title="Design {table}" width={860} {onclose}>
+<Modal title={create ? 'New table' : `Design ${table}`} width={860} {onclose}>
   <div class="td-modal">
+    {#if create}
+      <input dir="ltr" aria-label="Table name" class="mono td-name" bind:value={newName} placeholder="table name" spellcheck="false" />
+    {/if}
     <div class="td-cols">
       <div class="td-row td-hdr">
-        <span>Column</span><span>Type</span><span class="ctr">NN</span><span>Default</span><span></span>
+        <span>Column</span><span>Type</span><span class="ctr">NN</span><span class="ctr" title="Primary key">PK</span><span class="ctr" title="Auto-increment">AI</span><span>Default</span><span></span>
       </div>
       {#each rows as r, i (i)}
+        {@const gen = isGenerated(engine, columns.find((c) => c.name === r.orig))}
+        {@const genTitle = gen ? 'Generated column — only its name can be changed here' : undefined}
         <div class="td-row" class:dropped={r.drop}>
           <input dir="ltr" aria-label="Column name" class="mono" bind:value={r.name} placeholder="name" spellcheck="false" />
-          <input dir="ltr" aria-label="Column type" class="mono" bind:value={r.type} placeholder="type" spellcheck="false" />
+          <input dir="ltr" aria-label="Column type" class="mono" list="td-types" bind:value={r.type} placeholder="type" spellcheck="false" readonly={gen} title={genTitle} />
           <span class="ctr">
             <input
               type="checkbox"
               bind:checked={r.notNull}
-              disabled={isClickhouse}
-              title={isClickhouse ? 'ClickHouse nullability lives in the type — use Nullable(T)' : undefined}
+              disabled={isClickhouse || gen}
+              title={isClickhouse ? 'ClickHouse nullability lives in the type — use Nullable(T)' : genTitle}
             />
           </span>
-          <input dir="ltr" aria-label="Column default" class="mono" bind:value={r.def} placeholder="NULL" spellcheck="false" />
+          <span class="ctr">
+            <input
+              type="checkbox"
+              aria-label="Primary key"
+              bind:checked={r.pk}
+              onchange={() => { if (r.pk && !isClickhouse) r.notNull = true; }}
+              disabled={isClickhouse && !create}
+              title={isClickhouse && !create ? 'A ClickHouse primary key cannot be changed in place' : 'Primary key (in row order)'}
+            />
+          </span>
+          <span class="ctr">
+            <input
+              type="checkbox"
+              aria-label="Auto-increment"
+              bind:checked={r.autoInc}
+              onchange={() => { if (r.autoInc) r.notNull = true; }}
+              disabled={isClickhouse || gen}
+              title={isClickhouse ? 'ClickHouse has no auto-increment' : 'Auto-increment (integer types, one per table)'}
+            />
+          </span>
+          <input dir="ltr" aria-label="Column default" class="mono" bind:value={r.def} placeholder="NULL" spellcheck="false" readonly={gen} title={genTitle} />
           <button
             class="icon-btn"
             title={r.orig === null ? 'Remove' : r.drop ? 'Keep' : 'Drop column'}
@@ -114,6 +157,7 @@
         </div>
       {/each}
       <button class="td-add" onclick={addColumn}><Icon name="plus" size={12} />Add column</button>
+      <datalist id="td-types">{#each engineTypes(engine) as t (t)}<option value={t}></option>{/each}</datalist>
     </div>
 
     {#if isClickhouse}
@@ -158,18 +202,20 @@
     </div>
     {/if}
 
-    {#if sql}
+    {#if problem}
+      <div class="td-problem" use:announceShown={problem}>{problem}</div>
+    {:else if sql}
       <pre class="td-preview mono">{sql}</pre>
     {:else}
-      <div class="td-nochange dim">No changes yet.</div>
+      <div class="td-nochange dim">{create ? 'Name the table and its columns.' : 'No changes yet.'}</div>
     {/if}
 
   </div>
   {#snippet footer()}
-    <span class="dim small td-note">Opens the ALTER in a query tab to review &amp; run — nothing is applied automatically.</span>
+    <span class="dim small td-note">Opens the {verb} in a query tab to review &amp; run — nothing is applied automatically.</span>
     <span class="grow"></span>
     <button class="btn small" onclick={onclose}>Cancel</button>
-    <button class="btn small primary" disabled={!sql} onclick={apply}>Prepare ALTER →</button>
+    <button class="btn small primary" disabled={!sql} onclick={apply}>Prepare {verb} →</button>
   {/snippet}
 </Modal>
 
@@ -187,7 +233,7 @@
   }
   .td-row {
     display: grid;
-    grid-template-columns: 1.3fr 1.3fr 40px 1.2fr 28px;
+    grid-template-columns: 1.3fr 1.3fr 32px 32px 32px 1.2fr 28px;
     gap: 6px;
     align-items: center;
   }
@@ -293,6 +339,20 @@
     white-space: pre-wrap;
     margin: 0;
     color: var(--text);
+  }
+  .td-name {
+    height: 28px;
+    padding: 0 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    background: var(--surface-2);
+    color: var(--text);
+    font-size: var(--fs-s);
+  }
+  .td-problem {
+    font-size: var(--fs-s);
+    padding: 8px;
+    color: var(--danger);
   }
   .td-nochange {
     font-size: var(--fs-s);
