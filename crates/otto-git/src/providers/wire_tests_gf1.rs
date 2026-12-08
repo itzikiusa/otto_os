@@ -159,3 +159,33 @@ async fn gitlab_checks_read_every_job_page_and_bridges() {
     let got: Vec<(&str, &str)> = rows.iter().map(|c| (c.name.as_str(), c.state.as_str())).collect();
     assert_eq!(got, [("build", "success"), ("e2e", "failure"), ("deploy-child", "failure")]);
 }
+
+/// G-385: a write Bitbucket refuses with 403 (a branch restriction) is not
+/// re-sent with the other auth scheme, and the 403's own reason is returned.
+#[tokio::test]
+async fn bitbucket_403_on_a_write_keeps_its_reason_and_is_sent_once() {
+    let server = MockServer::start().await;
+    let merge = "/repositories/gf1-403/app/pullrequests/9/merge";
+    Mock::given(method("POST"))
+        .and(path(merge))
+        .respond_with(ResponseTemplate::new(403).set_body_json(
+            json!({ "error": { "message": "You can't merge into main: branch restriction" } }),
+        ))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(merge))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({ "error": { "message": "bad auth" } })))
+        .mount(&server)
+        .await;
+    let bb = super::bitbucket::Bitbucket::with_base("u".into(), "tok".into(), server.uri());
+    let err = bb
+        .merge(&rr("gf1-403"), 9, otto_core::api::MergeStrategy::Merge, false)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("branch restriction"), "{err}");
+    let posts = server.received_requests().await.unwrap().iter().filter(|r| r.method.as_str() == "POST").count();
+    assert_eq!(posts, 1);
+}

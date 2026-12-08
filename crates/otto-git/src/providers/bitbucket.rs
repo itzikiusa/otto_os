@@ -242,9 +242,10 @@ impl Bitbucket {
     }
 
     /// Send with the remembered auth mode (Basic by default, Bearer once
-    /// learned), retrying once with the opposite mode on 401/403 and
+    /// learned), retrying once with the opposite mode on a 401 and
     /// remembering the winning mode process-wide so Bearer tokens don't pay
-    /// an extra 401/403 RTT on every API call.
+    /// an extra 401 RTT on every API call. When the retry fails too, the
+    /// FIRST answer is the error.
     async fn send(
         &self,
         method: reqwest::Method,
@@ -257,8 +258,10 @@ impl Bitbucket {
             .http
             .send_raw(self.build(method.clone(), path, prefer_bearer, body))
             .await?;
-        let status = resp.status().as_u16();
-        if status == 401 || status == 403 {
+        // Only a 401 can be the wrong auth scheme. A 403 is the forge's
+        // answer (a branch restriction, a missing permission): re-sending it
+        // as Bearer drew a 401 that hid the real reason.
+        if resp.status().as_u16() == 401 {
             let alt = !prefer_bearer;
             let resp2 = self
                 .http
@@ -266,8 +269,8 @@ impl Bitbucket {
                 .await?;
             if resp2.status().is_success() {
                 set_bitbucket_prefers_bearer(key, alt);
+                return Ok(resp2);
             }
-            return self.http.into_result(resp2).await;
         }
         self.http.into_result(resp).await
     }
