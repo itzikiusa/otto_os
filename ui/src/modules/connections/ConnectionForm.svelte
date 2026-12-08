@@ -396,6 +396,10 @@
    *  that were never tested. */
   let testedSig = '';
   const formSig = $derived(JSON.stringify([kind, buildParams(), secret, tunnelOpen, tunHost]));
+  // What the form held when it opened: anything typed since asks before Esc / ✕ / backdrop discard it.
+  // (The kind is left out: picking one on a new form is not typing.)
+  const dirtySig = $derived(JSON.stringify([buildParams(), secret, name]));
+  const openedSig = untrack(() => dirtySig);
   $effect(() => {
     const sig = formSig;
     untrack(() => {
@@ -485,7 +489,7 @@
 
 <svelte:window onkeydown={onFormKeydown} />
 
-<Modal title={existing ? `Edit ${existing.name}` : 'New connection'} width={500} {onclose}>
+<Modal title={existing ? `Edit ${existing.name}` : 'New connection'} width={500} dirty={dirtySig !== openedSig} {onclose}>
   <div class="cf-body">
   {#if step === 'pick'}
     <!-- Step 1: paste a URI (the fastest path) or pick a kind. -->

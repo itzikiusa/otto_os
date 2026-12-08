@@ -98,6 +98,25 @@ test('New connection: pick a kind, then only its fields; the rest folds under Mo
   await expect(dialog.getByText('SSH tunnel', { exact: false }).first()).toBeVisible();
 });
 
+test('New connection: Esc closes an untouched form, asks before discarding a typed one (C-552)', async ({ page }) => {
+  await page.goto('/#/connections');
+  const open = async () => {
+    await page.getByRole('button', { name: /New connection/ }).first().click();
+    await page.getByRole('menuitem', { name: /^Database…/ }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'MySQL', exact: true }).click();
+  };
+  await open();
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await open();
+  await page.getByRole('dialog').getByLabel('Host', { exact: true }).fill('db.internal');
+  await page.keyboard.press('Escape');
+  const ask = page.getByRole('dialog', { name: /Discard unsaved changes/ });
+  await expect(ask).toBeVisible();
+  await ask.getByRole('button', { name: /Cancel|Keep/ }).click();
+  await expect(page.getByRole('dialog').getByLabel('Host', { exact: true })).toHaveValue('db.internal');
+});
+
 test('New connection: a pasted URI fills the fields and names the profile', async ({ page }) => {
   await page.goto('/#/connections');
   await page.getByRole('button', { name: /New connection/ }).first().click();
