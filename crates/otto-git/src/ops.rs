@@ -29,6 +29,10 @@ pub enum PullMode {
     Merge,
     Rebase,
     FfOnly,
+    /// `pull.rebase=merges`: a rebase that keeps local merge commits. Read
+    /// from config only, and reported to the UI as `rebase` (G-211).
+    #[serde(rename = "rebase", skip_deserializing)]
+    RebaseMerges,
 }
 
 impl PullMode {
@@ -39,6 +43,7 @@ impl PullMode {
             Self::Merge => "--no-rebase",
             Self::Rebase => "--rebase",
             Self::FfOnly => "--ff-only",
+            Self::RebaseMerges => "--rebase=merges",
         }
     }
 }
@@ -153,8 +158,7 @@ impl LocalGit {
     /// Git's own precedence: `branch.<current>.rebase` over `pull.rebase`, then
     /// `pull.ff`. A rebase value is any git boolean-true spelling (`yes`, `on`,
     /// `1` — they used to read as Merge) or `merges`/`interactive`. NOTE:
-    /// [`PullMode::Rebase`] pulls with a plain `--rebase`, so `merges` still
-    /// linearises merge commits.
+    /// `merges` is [`PullMode::RebaseMerges`], which keeps local merge commits.
     pub async fn pull_mode_default(&self) -> PullMode {
         // The three keys in ONE config read, beside the branch lookup (it was
         // four spawns in a row). `--get-regexp` prints `key value`; the
@@ -188,7 +192,12 @@ impl LocalGit {
         };
         let rebase = branch_rebase.or_else(|| get("pull.rebase"));
         if rebase.as_deref().is_some_and(is_rebase_value) {
-            return PullMode::Rebase;
+            let merges = matches!(rebase.as_deref().map(str::trim), Some("merges" | "m"));
+            return if merges {
+                PullMode::RebaseMerges
+            } else {
+                PullMode::Rebase
+            };
         }
         if get("pull.ff").as_deref() == Some("only") {
             return PullMode::FfOnly;
@@ -800,16 +809,53 @@ mod tests {
         assert_eq!(git.pull_mode_default().await, PullMode::FfOnly);
 
         // Every git boolean-true spelling means rebase, not merge.
-        for v in ["yes", "on", "1", "merges"] {
+        for v in ["yes", "on", "1"] {
             sh_git(&dir, &["config", "pull.rebase", v]);
             assert_eq!(git.pull_mode_default().await, PullMode::Rebase, "{v}");
         }
+        sh_git(&dir, &["config", "pull.rebase", "merges"]);
+        assert_eq!(git.pull_mode_default().await, PullMode::RebaseMerges);
+        sh_git(&dir, &["config", "pull.rebase", "true"]);
         // The current branch's own setting outranks pull.rebase.
         sh_git(&dir, &["config", "branch.main.rebase", "false"]);
         assert_eq!(git.pull_mode_default().await, PullMode::FfOnly);
         sh_git(&dir, &["config", "pull.rebase", "false"]);
         sh_git(&dir, &["config", "branch.main.rebase", "true"]);
         assert_eq!(git.pull_mode_default().await, PullMode::Rebase);
+    }
+
+    /// G-211: with `pull.rebase=merges` a pull keeps the local merge commit
+    /// (a plain `--rebase` flattened it), and the UI still reads "rebase".
+    #[tokio::test]
+    async fn pull_rebase_merges_keeps_local_merge_commits() {
+        let (_tmp, dir, seed) = clone_with_origin();
+        write(&seed, "up.txt", "upstream\n");
+        sh_git(&seed, &["add", "."]);
+        sh_git(&seed, &["commit", "-m", "upstream work"]);
+        sh_git(&seed, &["push", "origin", "main"]);
+        sh_git(&dir, &["checkout", "-q", "-b", "side"]);
+        write(&dir, "side.txt", "side\n");
+        sh_git(&dir, &["add", "."]);
+        sh_git(&dir, &["commit", "-m", "side"]);
+        sh_git(&dir, &["checkout", "-q", "main"]);
+        write(&dir, "main.txt", "main\n");
+        sh_git(&dir, &["add", "."]);
+        sh_git(&dir, &["commit", "-m", "main"]);
+        sh_git(
+            &dir,
+            &["merge", "--no-ff", "-q", "-m", "merge side", "side"],
+        );
+        sh_git(&dir, &["config", "pull.rebase", "merges"]);
+        let git = LocalGit::new(&dir);
+        let mode = git.pull_mode_default().await;
+        assert_eq!(serde_json::to_value(mode).unwrap(), "rebase");
+        git.pull_outcome_mode(None, mode).await.unwrap();
+        let merges = git
+            .run(&["rev-list", "--merges", "--count", "origin/main..HEAD"])
+            .await
+            .unwrap();
+        assert_eq!(merges.trim(), "1", "the local merge commit survives");
+        assert!(dir.join("up.txt").exists());
     }
 
     /// `--ff-only` on a DIVERGED branch is the caller's choice of mode failing,
