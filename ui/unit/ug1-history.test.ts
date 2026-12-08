@@ -72,3 +72,30 @@ test('G-198: the IDE branches menu creates a non-origin remote branch AT that re
   assert.equal(JSON.stringify(posts), JSON.stringify([['/repos/r1/branch', { name: 'x', start_point: 'upstream/x', checkout: true }]]));
   assert.equal(JSON.stringify(checkouts), JSON.stringify([{ branch: 'y', create: true }]));
 });
+
+test('G-160: "Current branch" scope reads history without --all, is remembered, and "All branches" stays the default', async () => {
+  const urls: string[] = [];
+  const src = loadSource(git('graph/graphData.svelte.ts'), {
+    svelte: { untrack: (fn: () => unknown) => fn() },
+    '../../../lib/api/client': { api: { get: async (url: string) => { urls.push(url); return []; } } },
+    '../../../lib/toast.svelte': { toasts: {} },
+    '../../../lib/toastError': { toastError() {} },
+    '../../../lib/stores/git.svelte': { git: { refsRev: {} } },
+    '../../../lib/api/gitOverview': { readOverview: () => Promise.reject(new Error('none')) },
+    '../../../lib/diff/gitBridge.svelte': { gitBridge: {} },
+    '../graph-cache': { graphCache: { get: () => null, set() {} } },
+    '../graph-splice': { spliceHistory: () => null },
+    '../ref-menus': loadSource(git('ref-menus.ts'), {}),
+    './graphSync.svelte': { createGraphSync: () => ({}) },
+  });
+  const d = src.createGraphData({ repoId: 'r1', onstatus() {}, graphVisible: () => true });
+  assert.equal(d.scope, 'all');
+  assert.equal(src.scopeParam('r1'), 'all=true');
+  await d.setScope('head');
+  assert.equal(d.scope, 'head');
+  assert.deepEqual(urls, ['/repos/r1/log?all=false&limit=200&skip=0']);
+  assert.equal(src.historyScope('r1'), 'head');
+  assert.equal(src.historyScope('r2'), 'all');
+  await d.setScope('all');
+  assert.equal(urls.at(-1), '/repos/r1/log?all=true&limit=200&skip=0');
+});

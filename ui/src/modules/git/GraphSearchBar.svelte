@@ -19,8 +19,11 @@
 
   interface Props {
     repoId: string;
+    /** History scope (G-160): every branch, or only the checked-out one. */
+    scope?: 'all' | 'head';
+    onscope?: (scope: 'all' | 'head') => void;
   }
-  let { repoId }: Props = $props();
+  let { repoId, scope = 'all', onscope }: Props = $props();
 
   let q = $state('');
   /** Search the AUTHOR instead of the subject. */
@@ -131,7 +134,7 @@
     searchError = null;
     try {
       const rows = await api.get<CommitInfo[]>(
-        `/repos/${repoId}/log?all=true&limit=200&${field}=${encodeURIComponent(term)}`,
+        `/repos/${repoId}/log?all=${scope !== 'head'}&limit=200&${field}=${encodeURIComponent(term)}`,
         ac.signal,
       );
       if (ac !== inflight) return; // a newer query already won
@@ -254,6 +257,22 @@
       {/if}
     </div>
 
+    {#if onscope}
+      <select
+        class="gsb-scope"
+        aria-label="History scope"
+        title="Which history the graph and search show"
+        value={scope}
+        onchange={(e) => {
+          onscope((e.currentTarget as HTMLSelectElement).value === 'head' ? 'head' : 'all');
+          if (q.trim()) schedule();
+        }}
+      >
+        <option value="all">All branches</option>
+        <option value="head">Current branch</option>
+      </select>
+    {/if}
+
     {#if ran || searching}
       <div class="gsb-banner" class:error={!!searchError}>
         {#if searching}
@@ -337,6 +356,14 @@
     font-size: var(--fs-s);
     padding: 2px 0;
     outline: none;
+  }
+  .gsb-scope {
+    font-size: var(--fs-xs);
+    padding: 2px 4px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    background: var(--surface-2);
+    color: var(--text);
   }
   .gsb-x {
     border: none;

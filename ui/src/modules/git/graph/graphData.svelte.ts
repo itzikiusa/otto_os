@@ -49,6 +49,21 @@ export const FIRST_PAGE = 200;
 /** What one scroll to the end adds. */
 export const SCROLL_PAGE = 1000;
 
+/** History scope (G-160): every ref (`log --all`, the default, so nothing
+ *  changes for anyone who never picks) or only what the checked-out branch
+ *  reaches. Remembered per repo. */
+export type HistoryScope = 'all' | 'head';
+const scopeKey = (repoId: string): string => `otto_git_history_scope:${repoId}`;
+export function historyScope(repoId: string): HistoryScope {
+  try {
+    return localStorage.getItem(scopeKey(repoId)) === 'head' ? 'head' : 'all';
+  } catch {
+    return 'all';
+  }
+}
+/** The `all=` query of a history read in the repo's scope. */
+export const scopeParam = (repoId: string): string => `all=${historyScope(repoId) === 'all'}`;
+
 /** A cold mount's first page, asked for while the repo's overview (which the
  *  graph waits on to mount) is still in flight: log and overview in parallel,
  *  not one after the other. Taken once, within 3 s; a failed read is dropped,
@@ -59,7 +74,7 @@ const firstPages = new Map<string, { p: Promise<CommitInfo[]>; at: number; rev: 
 export function prefetchFirstPage(repoId: string): void {
   if (graphCache.get(repoId) || firstPages.has(repoId)) return;
   const ctl = new AbortController();
-  const p = api.get<CommitInfo[]>(`/repos/${repoId}/log?all=true&limit=${FIRST_PAGE}&skip=0`, ctl.signal);
+  const p = api.get<CommitInfo[]>(`/repos/${repoId}/log?${scopeParam(repoId)}&limit=${FIRST_PAGE}&skip=0`, ctl.signal);
   const hit = { p, at: Date.now(), rev: git.refsRev[repoId] ?? 0 };
   firstPages.set(repoId, hit);
   const drop = (): boolean => firstPages.get(repoId) === hit && firstPages.delete(repoId);
@@ -284,7 +299,7 @@ export function createGraphData(h: GraphDataHost) {
       // Only a sha is a valid target (the daemon 400s anything else).
       const to = until && /^[0-9a-f]{4,64}$/i.test(until) ? `&until=${until}` : '';
       const pre = skipCursor === 0 && !to && limit === FIRST_PAGE ? takeFirstPage(h.repoId) : null;
-      const page = await (pre?.page ?? api.get<CommitInfo[]>(`/repos/${h.repoId}/log?all=true&limit=${limit}&skip=${skipCursor}${to}`));
+      const page = await (pre?.page ?? api.get<CommitInfo[]>(`/repos/${h.repoId}/log?${scopeParam(h.repoId)}&limit=${limit}&skip=${skipCursor}${to}`));
       if (pre?.moved) void sync.resyncRefs().catch(noteBackgroundRead);
       // Repo changed, or a reload landed and moved the cursor: drop it (its
       // offset no longer matches what is held — adding it skipped commits).
@@ -620,7 +635,7 @@ export function createGraphData(h: GraphDataHost) {
     const gen = loadGen;
     const readLog = (limit: number) =>
       api
-        .get<CommitInfo[]>(`/repos/${id}/log?all=true&limit=${limit}`)
+        .get<CommitInfo[]>(`/repos/${id}/log?${scopeParam(id)}&limit=${limit}`)
         .then((v) => ({ v, e: null as unknown }))
         .catch((e: unknown) => ({ v: null, e }));
     const [c0, st, wt] = await Promise.all([
@@ -677,6 +692,32 @@ export function createGraphData(h: GraphDataHost) {
       stashesKnown = true;
     }
     if (g.worktrees && !sameJson(worktrees, g.worktrees)) worktrees = g.worktrees;
+  }
+
+  /** Bumped when the scope changes (`historyScope` reads storage). */
+  let scopeRev = $state(0);
+  /** Switch the history scope and re-read history from the top. */
+  async function setScope(next: HistoryScope): Promise<void> {
+    const id = h.repoId;
+    try {
+      if (next === 'all') localStorage.removeItem(scopeKey(id));
+      else localStorage.setItem(scopeKey(id), next);
+    } catch {
+      // storage blocked: the switch still applies to this read
+    }
+    scopeRev++;
+    loadGen++;
+    inflight = null;
+    loadingMore = false;
+    commitsError = null;
+    movedRefTips.clear();
+    newRefTips.clear();
+    refRemoved = false;
+    setCommits([]);
+    hasMore = true;
+    skipCursor = 0;
+    commitsLoading = true;
+    await loadMore(undefined, FIRST_PAGE).finally(() => (commitsLoading = false));
   }
 
   async function reloadGraph(full = false): Promise<void> {
@@ -750,6 +791,8 @@ export function createGraphData(h: GraphDataHost) {
     get commitsError() { return commitsError; },
     get refreshError() { return refreshError; },
     get hasMore() { return hasMore; },
+    get scope(): HistoryScope { void scopeRev; return historyScope(h.repoId); },
+    setScope,
     get loadingMore() { return loadingMore; },
     get stashes() { return stashes; },
     get worktrees() { return worktrees; },
