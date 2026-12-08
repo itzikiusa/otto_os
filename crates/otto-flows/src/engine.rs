@@ -55,6 +55,10 @@ pub(crate) struct Report {
     pub(crate) stages: Option<StageChoices>,
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) triage: Vec<TriageDraft>,
+    /// A lens reviewer's 0–10 score of the change and its one-line reason.
+    pub(crate) score: Option<Value>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) score_note: String,
 }
 
 /// A blueprint task: the task plus what its worker should know.
@@ -780,11 +784,12 @@ impl Stage<'_> {
             ""
         };
         let prompt = format!(
-            "Write a final summary in Markdown, including what was verified, what remains, and any limits. Use these sections: Goal; What changed; Checklist (each check with its status, priority and evidence); Skipped or not relevant (each with who decided and why); Findings and what became of each (fixed, refuted, accepted as a known issue, open); Measurements (baseline against after, from the measured checks); Open risks (skipped checks, known issues, anything unverified). Report only what the records below show; leave out a section with nothing in it. {perf}\nGoal: {}\nPrior phases:\n{previous}\nChecklist:\n{}\nFindings:\n{}\nMeasured:\n{}",
+            "Write a final summary in Markdown, including what was verified, what remains, and any limits. Use these sections: Goal; What changed; Checklist (each check with its status, priority and evidence); Skipped or not relevant (each with who decided and why); Findings and what became of each (fixed, refuted, accepted as a known issue, open); Review (each round's score per lens, labelled as the reviewers' own opinion, and why review stopped as the prior phases say); Measurements (baseline against after, from the measured checks); Open risks (skipped checks, known issues, anything unverified). Report only what the records below show; leave out a section with nothing in it. {perf}\nGoal: {}\nPrior phases:\n{previous}\nChecklist:\n{}\nFindings:\n{}\nMeasured:\n{}\nReview scores:\n{}",
             snap.run.goal.as_deref().unwrap_or(&snap.run.prompt),
             clip(&json!(checks).to_string(), 16_000),
             clip(&json!(findings).to_string(), 8000),
             json!(measured),
+            clip(&json!(snap.run.review_scores).to_string(), 4000),
         ) + &bets;
         let final_isolated = if self.run.config.capture_before_after
             && !self.run.config.read_only

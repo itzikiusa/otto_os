@@ -139,6 +139,15 @@ The run continues once no check needs a decision and no blocking question is
 open. The flow bar's alert counts checks that need you together with open
 questions, and opens the checklist first.
 
+Review stops after a round with no confirmed blocker or major finding, often
+round 1. Confirmed minor findings from that round get one fix pass and no
+further review round; the closing checklist verification covers them. Only a
+round with a confirmed blocker or major finding gets a fix and another review
+round, up to the preset's fix rounds. Each reviewer also gives the change a
+score out of 10 through its lens. The score is the reviewer's opinion and
+never decides when review stops. The Findings tab shows the latest round's
+scores and their average, with earlier rounds on expand.
+
 Review findings that are still open after the review rounds come to you as a
 question: **Fix more** or **Accept as known issue**.
 
@@ -146,8 +155,8 @@ question: **Fix more** or **Accept as known issue**.
 
 The Summary tab shows the report: the goal, what changed, every check with
 its status and evidence, the checks skipped or marked not relevant and who
-decided, the findings and what became of them, measured before-and-after
-numbers, and open risks. Below it are token use, the heavy-lock state and
+decided, the findings and what became of them, the review scores per round and
+why review stopped, measured before-and-after numbers, and open risks. Below it are token use, the heavy-lock state and
 machine health.
 
 When the run changed files in a Git repository registered in Otto, the

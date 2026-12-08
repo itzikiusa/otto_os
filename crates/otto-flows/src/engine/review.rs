@@ -346,7 +346,7 @@ impl Stage<'_> {
             let scope = &scope;
             async move {
                 let prompt = format!(
-                    "Review only the {lens} lens. {scope}\nReturn findings: [{{severity, title, file_path, line_start, symbol, claim, evidence, lens}}].                      Severity is blocker, major, minor or note. Include concrete evidence or return an empty array.",
+                    "Review only the {lens} lens. {scope}\nReturn findings: [{{severity, title, file_path, line_start, symbol, claim, evidence, lens}}].                      Severity is blocker, major, minor or note. Include concrete evidence or return an empty array.                      Also return score (0 to 10, one decimal: your judgement of the change through this lens, 10 = nothing to fix) and score_note (one line).",
                 );
                 let key = format!("lens-{round}-{lens}");
                 self.call(Call::new(AgentRole::LensReviewer, &key, &prompt).lens(&lens).delta(delta_only)).await
@@ -368,6 +368,15 @@ impl Stage<'_> {
                 if self.live(snap) {
                     for (lens, receipt) in receipts {
                         if let Some(r) = receipt {
+                            snap.run
+                                .review_scores
+                                .retain(|s| s.round != round || s.lens != lens);
+                            snap.run.review_scores.push(ReviewScore {
+                                round,
+                                lens: lens.clone(),
+                                score: review_score(r.report.score.as_ref()),
+                                note: clip(r.report.score_note.trim(), 300).into(),
+                            });
                             for mut finding in r.report.findings {
                                 finding.lens.clone_from(&lens);
                                 finding.round = Some(round);
@@ -553,52 +562,85 @@ impl Stage<'_> {
         if self.run.config.read_only {
             return Ok(Some(format!("Verified review round {round}.")));
         }
-        // Fix rounds while the preset allows them, then one more each time
-        // the person asks to fix what still stands.
-        let mut more = false;
-        loop {
-            if finished < self.run.config.review_fix_iterations || more {
+        // A round with a confirmed blocker or major finding gets a fix round
+        // and a delta review while the preset allows, then one more each
+        // time the person asks to fix what still stands. A round without
+        // one ends the review: its confirmed minor findings get one fix pass
+        // and no further lens round.
+        let iterations = self.run.config.review_fix_iterations;
+        let (mut more, mut minor_fixed) = (false, false);
+        let why = loop {
+            let serious = self.serious(round, unverified).await?;
+            if more || (serious && finished < iterations) || (!serious && iterations > 0) {
                 let Some(next) =
-                    Box::pin(self.fix_round(round, unverified, need_gate, checked)).await?
+                    Box::pin(self.fix_round(round, unverified, need_gate, checked, serious))
+                        .await?
                 else {
                     return Ok(None);
                 };
-                if let Some(next) = next {
-                    (round, finished, more) = (next, finished + 1, false);
-                    self.mark("fix-progress", json!([round, finished])).await?;
-                    continue;
+                match next {
+                    Some(next) if serious => {
+                        (round, finished, more) = (next, finished + 1, false);
+                        self.mark("fix-progress", json!([round, finished])).await?;
+                        continue;
+                    }
+                    Some(_) => minor_fixed = true,
+                    None if more => break "nothing the flow owns is left to fix",
+                    None => {}
                 }
-                if more {
-                    break;
-                }
+            }
+            if !serious {
+                break if minor_fixed {
+                    "no confirmed blocker or major findings; minor ones fixed without another round"
+                } else {
+                    "no confirmed blocker or major findings"
+                };
             }
             match Box::pin(self.leftovers(round)).await? {
                 None => return Ok(None),
                 Some(true) => more = true,
-                Some(false) => break,
+                Some(false) => {
+                    break "the open blocker or major findings were accepted as known issues";
+                }
             }
-        }
+        };
         // The fixes changed the tree Verify passed: verify the checklist
         // again, reviewing each fix it needs on its own.
         if checked
-            && round > start
+            && (round > start || minor_fixed)
             && !Box::pin(self.recheck("closing-verify", |c| c.kind != CheckKind::Human, true))
                 .await?
         {
             return Ok(None);
         }
-        Ok(Some(format!("Finished on review round {round}.")))
+        Ok(Some(format!("Stopped after review round {round}: {why}.")))
     }
 
-    /// One fix round on the round's verified findings, then the command
-    /// checks and a re-review. `Some(None)` = nothing to fix; `None` = the
-    /// run stopped.
+    /// A confirmed blocker or major finding still standing after `round`:
+    /// verified by the skeptic, or reported when there is no skeptic step.
+    async fn serious(&self, round: u32, unverified: bool) -> Result<bool> {
+        let known = self.known_issues().await?;
+        let snap = self.service.store.snapshot(&self.run.id).await?;
+        Ok(snap.findings.iter().any(|f| {
+            f.round <= round
+                && f.duplicate_of.is_none()
+                && !known.contains(&f.id)
+                && matches!(f.severity, Severity::Blocker | Severity::Major)
+                && (f.status == FindingStatus::Verified
+                    || (unverified && f.status == FindingStatus::Unverified))
+        }))
+    }
+
+    /// One fix round on the round's verified findings, then (`serious`) the
+    /// command checks and a re-review. `Some(None)` = nothing to fix;
+    /// `None` = the run stopped.
     async fn fix_round(
         &self,
         round: u32,
         unverified: bool,
         need_gate: bool,
         checked: bool,
+        serious: bool,
     ) -> Result<Option<Option<u32>>> {
         let tasks = self.split_fixes(round, unverified).await?;
         if tasks.is_empty() {
@@ -612,6 +654,10 @@ impl Stage<'_> {
             .collect();
         if !Box::pin(self.fix_batch(tasks, false)).await? || !self.record_fixed(round).await? {
             return Ok(None);
+        }
+        // Minor fixes only: the closing checklist verification covers them.
+        if !serious {
+            return Ok(Some(Some(round)));
         }
         let next = round + 1;
         // A fix that breaks a command check goes to the verify fix path
@@ -904,6 +950,19 @@ impl Stage<'_> {
             })
             .await
     }
+}
+
+/// A reviewer's 0–10 score given as a number or text (`9.3`, `"9.3/10"`),
+/// to one decimal; anything else, or out of range, is none.
+pub(super) fn review_score(value: Option<&serde_json::Value>) -> Option<f32> {
+    let n = match value? {
+        serde_json::Value::Number(n) => n.as_f64()?,
+        serde_json::Value::String(s) => s.split('/').next()?.trim().parse().ok()?,
+        _ => return None,
+    };
+    (0.0..=10.0)
+        .contains(&n)
+        .then(|| ((n * 10.0).round() / 10.0) as f32)
 }
 
 /// A fix task's title, naming the area its batch came from.

@@ -7780,8 +7780,11 @@ started under the 600 s default lifts its unfinished 600 s steps the same way.
 
 `FlowRunSnapshot` has `{run, steps, tasks, questions, findings, agents, checks}`. Fields
 for persisted JSON travel without their database `_json` suffix. A run also
-carries `goal` (string or null) and `pull_requests`
-(`[{repo_id, number, url, branch, title, created_at}]`). A task also carries
+carries `goal` (string or null), `pull_requests`
+(`[{repo_id, number, url, branch, title, created_at}]`) and `review_scores`
+(`[{round, lens, score, note}]`: each lens reviewer's own 0–10 score of the
+change per review round, one decimal; `score` is null when the reviewer gave
+none; the review stop rule never reads it). A task also carries
 `context` (string) and `bet` (null, or `{hypothesis, expected,
 cost, kill_if, measured, kept, note}` on Moonshot bets). Older rows read
 `null`, `[]` and `""`. Run metrics

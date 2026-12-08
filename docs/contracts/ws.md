@@ -2124,8 +2124,8 @@ the full changed row for `step`, `task`, `question`, `finding`, `agent` and
 `check` (a `ThreadFlowCheck`).
 The example abbreviates the task row. The `run` payload is a lean header: the
 `ThreadFlowRun` without `prompt`, `config`, `context_digest`,
-`summary_markdown`, `comparison` and `metrics` (status, current step, error and
-timestamps stay). The `metrics` payload is `FlowRunMetrics`. The `summary`
+`summary_markdown`, `comparison` and `metrics` (status, current step, error,
+timestamps and `review_scores` stay). The `metrics` payload is `FlowRunMetrics`. The `summary`
 payload is
 `{summary_markdown: string | null, comparison: ComparisonMetric[] | null}`.
 Events are broadcast as soon as the data and audit record commit together. A payload over 64 KiB is clipped and carries `"_clipped": true`:

@@ -349,6 +349,7 @@ impl FlowsService {
             finished_at: None,
             goal: None,
             pull_requests: Vec::new(),
+            review_scores: Vec::new(),
         };
         // Once session creation begins, the run and its thread must settle
         // together even if the HTTP caller disconnects.

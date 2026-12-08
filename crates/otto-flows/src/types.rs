@@ -491,6 +491,19 @@ pub struct ThreadFlowRun {
     pub goal: Option<String>,
     #[serde(default, deserialize_with = "null_or_default")]
     pub pull_requests: Vec<FlowPullRequest>,
+    #[serde(default, deserialize_with = "null_or_default")]
+    pub review_scores: Vec<ReviewScore>,
+}
+
+/// A lens reviewer's own score of the change in one review round: 0 to 10,
+/// 10 = nothing to fix; `None` when it gave none. An opinion only: the
+/// review's stop rule keys on confirmed findings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReviewScore {
+    pub round: u32,
+    pub lens: String,
+    pub score: Option<f32>,
+    pub note: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

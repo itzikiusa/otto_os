@@ -15,6 +15,7 @@ import type {
   FlowRunStatus,
   FlowStepStatus,
   FlowTaskStatus,
+  ReviewScore,
   ThreadFlowCheck,
   ThreadFlowRun,
   ThreadFlowStep,
@@ -554,6 +555,39 @@ export function evidencePath(c: Pick<ThreadFlowCheck, 'run_id' | 'id'>, round: n
 export function evidenceView(name: string): 'image' | 'html' | 'file' {
   if (/\.(png|jpe?g|gif|webp)$/i.test(name)) return 'image';
   return /\.html?$/i.test(name) ? 'html' : 'file';
+}
+
+export interface ReviewRound {
+  round: number;
+  /** The lens scores' mean to one decimal; null when no lens gave a score. */
+  average: number | null;
+  scores: ReviewScore[];
+}
+
+/** The run's review scores by round, latest first. */
+export function reviewRounds(run: Pick<ThreadFlowRun, 'review_scores'>): ReviewRound[] {
+  const byRound = new Map<number, ReviewScore[]>();
+  for (const s of run.review_scores ?? []) byRound.set(s.round, [...(byRound.get(s.round) ?? []), s]);
+  return [...byRound]
+    .sort(([a], [b]) => b - a)
+    .map(([round, scores]) => {
+      const given = scores.flatMap((s) => (s.score == null ? [] : [s.score]));
+      return { round, scores, average: given.length ? Math.round((10 * given.reduce((a, b) => a + b, 0)) / given.length) / 10 : null };
+    });
+}
+
+const scoreText = (n: number | null): string => (n == null ? '—' : n.toFixed(1));
+
+/** `Review round 1 · 9.3 — correctness 9.5 · tests 9.0`. */
+export function reviewRoundLabel(r: ReviewRound): string {
+  return `Review round ${r.round} · ${scoreText(r.average)} — ${r.scores.map((s) => `${s.lens} ${scoreText(s.score)}`).join(' · ')}`;
+}
+
+/** Why the review stopped: the fix step's closing line, once it has one. */
+export function reviewStop(snap: Pick<FlowRunSnapshot, 'run' | 'steps'>): string | null {
+  const kinds = snap.run.config?.steps ?? [];
+  const fix = snap.steps.find((s) => kinds[s.step_order]?.kind === 'fix_loop' && s.output_summary?.startsWith('Stopped after'));
+  return fix?.output_summary ?? null;
 }
 
 /** The stages a run shows: the ones it runs, and the ones its plan dropped

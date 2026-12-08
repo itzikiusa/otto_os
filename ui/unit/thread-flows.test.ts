@@ -936,3 +936,29 @@ test('a Moonshot ledger reads bets against the first metric check', () => {
   assert.equal(model.timesLabel(60, { baseline: null, direction: 'lower' }), '');
   assert.deepEqual([true, false, null].map((k) => model.betOutcome(k)), ['kept', 'discarded', 'open']);
 });
+
+test('review rounds: latest first, average of the given scores, a missing score stays none', () => {
+  const run = { review_scores: [
+    { round: 1, lens: 'correctness', score: 8, note: '' },
+    { round: 1, lens: 'tests', score: null, note: '' },
+    { round: 2, lens: 'correctness', score: 9.5, note: 'ok' },
+    { round: 2, lens: 'tests', score: 9.0, note: '' },
+    { round: 2, lens: 'performance', score: 9.4, note: '' },
+  ] };
+  const rounds = plainOf(model.reviewRounds(run));
+  assert.deepEqual(rounds.map((r: { round: number; average: number | null }) => [r.round, r.average]), [[2, 9.3], [1, 8]]);
+  assert.equal(model.reviewRoundLabel(rounds[0]), 'Review round 2 · 9.3 — correctness 9.5 · tests 9.0 · performance 9.4');
+  assert.equal(model.reviewRoundLabel(rounds[1]), 'Review round 1 · 8.0 — correctness 8.0 · tests —');
+  assert.deepEqual(plainOf(model.reviewRounds({})), []);
+});
+
+test('review stop: the fix step\'s closing line, nothing before it', () => {
+  const run = { config: { steps: [{ kind: 'full_review' }, { kind: 'fix_loop' }] } };
+  const line = 'Stopped after review round 1: no confirmed blocker or major findings.';
+  const steps = [
+    { step_order: 0, output_summary: 'Review round 1 recorded.' },
+    { step_order: 1, output_summary: line },
+  ];
+  assert.equal(model.reviewStop({ run, steps }), line);
+  assert.equal(model.reviewStop({ run, steps: [steps[0], { step_order: 1, output_summary: null }] }), null);
+});

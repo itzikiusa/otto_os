@@ -9,7 +9,7 @@
   import Markdown from '../../agents/conversation/Markdown.svelte'; // ui-guards: allow — shared chat markdown
   import FlowBadge from './FlowBadge.svelte';
   import FlowPrSheet from './FlowPrSheet.svelte';
-  import { BET, TREND, betLedger, betOutcome, comparisonTrend, compactNumber, durationLabel, timesLabel } from './flowModel';
+  import { BET, TREND, betLedger, betOutcome, comparisonTrend, compactNumber, durationLabel, reviewRoundLabel, reviewRounds, reviewStop, timesLabel } from './flowModel';
   let { snap }: { snap: FlowRunSnapshot } = $props();
   const run = $derived(snap.run);
   const m = $derived(run.metrics ?? {});
@@ -20,6 +20,8 @@
   let sheet = $state(false);
   const pr = $derived(run.pull_requests?.[0] ?? (created?.url ? created : null));
   const canPr = $derived(run.status === 'completed' && !run.config.read_only && !pr);
+  const rounds = $derived(reviewRounds(run));
+  const stop = $derived(reviewStop(snap));
   const ledger = $derived(betLedger(snap));
   const kept = $derived(ledger.bets.filter((b) => b.bet.kept === true).length);
   const trends = $derived((run.comparison ?? []).map((c) => ({ c, t: comparisonTrend(c) })));
@@ -86,6 +88,19 @@
       <p class="fsv-dim" data-testid="flow-summary-empty">{noSummary}</p>
     {/if}
   </section>
+
+  {#if rounds.length > 0 || stop}
+    <section data-testid="flow-review-summary">
+      <h4>Review</h4>
+      {#if stop}<p class="fsv-dim" data-testid="flow-review-stop">{stop}</p>{/if}
+      {#if rounds.length > 0}
+        <ul class="fsv-rounds">
+          {#each [...rounds].reverse() as r (r.round)}<li>{reviewRoundLabel(r)}</li>{/each}
+        </ul>
+        <p class="fsv-dim">Scores out of 10 are each reviewer’s own opinion.</p>
+      {/if}
+    </section>
+  {/if}
 
   {#if trends.length > 0}
     <section>
@@ -236,6 +251,13 @@
     margin: 6px 0 0;
     font-size: var(--fs-s);
     color: var(--warning);
+  }
+  .fsv-rounds {
+    margin: 4px 0;
+    padding-inline-start: 16px;
+    font-size: var(--fs-s);
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
   }
   .fsv-scroll {
     overflow-x: auto;

@@ -154,6 +154,16 @@ export interface ThreadFlowRun {
   /** The blueprint's goal; null until planned (and on older runs). */
   goal: string | null;
   pull_requests: FlowPullRequest[];
+  /** Each lens reviewer's own score per review round (an opinion; absent on older daemons). */
+  review_scores?: ReviewScore[];
+}
+
+/** A lens reviewer's 0–10 score of the change in one round (10 = nothing to fix); null when it gave none. */
+export interface ReviewScore {
+  round: number;
+  lens: string;
+  score: number | null;
+  note: string;
 }
 
 export interface FlowPullRequest {

@@ -7651,3 +7651,156 @@ async fn a_moonshot_stops_after_two_flat_rounds_and_the_person_decides() {
     assert!(summary.prompt.contains("Ledger (Moonshot bets"));
     assert!(summary.prompt.contains("Bet D") && summary.prompt.contains("\"multiplier\""));
 }
+
+/// Round-1 lens replies: `first` for correctness, a clean scored one for
+/// tests; later rounds are clean and unscored. The skeptic confirms every
+/// claim and re-verifies every fix.
+async fn review_stop_run(first: Value) -> (FlowRunSnapshot, Vec<FlowTurn>) {
+    let executor = MockFlowExecutor::new(move |t, _| match t.role {
+        AgentRole::LensReviewer if t.label.contains("lens-1-correctness") => first.clone(),
+        AgentRole::LensReviewer if t.label.contains("lens-1-") => {
+            json!({"findings":[],"score":"9/10","score_note":"tests cover it"})
+        }
+        AgentRole::LensReviewer => json!({"summary":"delta clean","findings":[]}),
+        AgentRole::Skeptic => {
+            let verifications: Vec<_> = extract_skeptic_findings(&t.prompt)
+                .iter()
+                .map(|f| {
+                    let status = if f["status"] == "fixed" {
+                        "reverified"
+                    } else {
+                        "verified"
+                    };
+                    json!({"id": f["id"], "status": status, "note": "checked src/a.rs"})
+                })
+                .collect();
+            json!({"verifications": verifications})
+        }
+        _ => json!({"summary":"fixed"}),
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let steps = vec![
+        step("fix", StepKind::FixLoop),
+        step("summary", StepKind::FinalSummary),
+    ];
+    let config = json!({"review_fix_iterations":3,"review_lenses":["correctness","tests"]});
+    let run = svc
+        .start("w".into(), "u".into(), request(fs.path(), steps, config))
+        .await
+        .unwrap();
+    let end = until(&svc, &run.run.id, RunStatus::Completed).await;
+    let calls = executor.calls.lock().unwrap().clone();
+    (end, calls)
+}
+
+fn roles(calls: &[FlowTurn]) -> Vec<AgentRole> {
+    calls.iter().map(|t| t.role).collect()
+}
+
+fn one_finding(severity: &str) -> Value {
+    json!({"findings":[{"lens":"correctness","severity":severity,"title":"Wrong total",
+        "file_path":"src/a.rs","line_start":3,"claim":"sums twice","evidence":"line 3"}]})
+}
+
+#[tokio::test]
+async fn a_clean_first_review_round_ends_the_review_and_keeps_its_scores() {
+    let (end, calls) =
+        review_stop_run(json!({"findings":[],"score":9.46,"score_note":"reads right"})).await;
+    use AgentRole::*;
+    assert_eq!(roles(&calls), [LensReviewer, LensReviewer, Summarizer]);
+    assert_eq!(
+        end.steps[0].output_summary.as_deref(),
+        Some("Stopped after review round 1: no confirmed blocker or major findings.")
+    );
+    let scores: Vec<_> = end
+        .run
+        .review_scores
+        .iter()
+        .map(|s| (s.round, s.lens.as_str(), s.score, s.note.as_str()))
+        .collect();
+    assert_eq!(
+        scores,
+        [
+            (1, "correctness", Some(9.5), "reads right"),
+            (1, "tests", Some(9.0), "tests cover it")
+        ]
+    );
+    let summary = calls.iter().find(|t| t.role == Summarizer).unwrap();
+    assert!(summary.prompt.contains("\"note\":\"reads right\""));
+}
+
+#[tokio::test]
+async fn confirmed_minor_findings_get_one_fix_pass_and_no_second_lens_round() {
+    let (end, calls) = review_stop_run(one_finding("minor")).await;
+    use AgentRole::*;
+    assert_eq!(
+        roles(&calls),
+        [LensReviewer, LensReviewer, Skeptic, Fixer, Summarizer]
+    );
+    assert_eq!(end.findings[0].status, FindingStatus::Fixed);
+    assert_eq!(
+        end.steps[0].output_summary.as_deref(),
+        Some(
+            "Stopped after review round 1: no confirmed blocker or major findings; minor ones fixed without another round."
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_confirmed_major_gets_a_fix_and_one_delta_round_then_stops() {
+    let (end, calls) = review_stop_run(one_finding("major")).await;
+    use AgentRole::*;
+    assert_eq!(
+        roles(&calls),
+        [
+            LensReviewer,
+            LensReviewer,
+            Skeptic,
+            Fixer,
+            LensReviewer,
+            LensReviewer,
+            Skeptic,
+            Summarizer
+        ]
+    );
+    assert_eq!(end.findings[0].status, FindingStatus::Reverified);
+    assert_eq!(
+        end.steps[0].output_summary.as_deref(),
+        Some("Stopped after review round 2: no confirmed blocker or major findings.")
+    );
+    // The round-1 correctness reply gave no score: none, never invented.
+    let scores: Vec<_> = end
+        .run
+        .review_scores
+        .iter()
+        .map(|s| (s.round, s.lens.as_str(), s.score))
+        .collect();
+    assert_eq!(
+        scores,
+        [
+            (1, "correctness", None),
+            (1, "tests", Some(9.0)),
+            (2, "correctness", None),
+            (2, "tests", None)
+        ]
+    );
+}
+
+#[test]
+fn review_scores_parse_leniently_and_are_never_invented() {
+    use super::review::review_score;
+    let score = |v: Value| review_score(Some(&v));
+    assert_eq!(score(json!(9.34)), Some(9.3));
+    assert_eq!(score(json!("8.5/10")), Some(8.5));
+    assert_eq!(score(json!(" 7 ")), Some(7.0));
+    for none in [
+        json!(11),
+        json!(-1),
+        json!("great"),
+        json!(null),
+        json!([9]),
+    ] {
+        assert_eq!(score(none), None);
+    }
+    assert_eq!(review_score(None), None);
+}

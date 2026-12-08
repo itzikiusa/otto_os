@@ -30,6 +30,7 @@ CREATE INDEX IF NOT EXISTS thread_flow_checks_run ON thread_flow_checks (run_id,
 
 ALTER TABLE thread_flow_runs ADD COLUMN goal TEXT;
 ALTER TABLE thread_flow_runs ADD COLUMN pull_requests_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE thread_flow_runs ADD COLUMN review_scores_json TEXT NOT NULL DEFAULT '[]';
 
 ALTER TABLE thread_flow_tasks ADD COLUMN context TEXT NOT NULL DEFAULT '';
 ALTER TABLE thread_flow_tasks ADD COLUMN bet_json TEXT;

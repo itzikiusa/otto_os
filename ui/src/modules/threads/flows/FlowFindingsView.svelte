@@ -9,7 +9,7 @@
   import FlowAgentCard from './FlowAgentCard.svelte';
   import FlowBadge from './FlowBadge.svelte';
   import FlowThreadLink from './FlowThreadLink.svelte';
-  import { FINDING_STATUS, SEVERITY, findingMeta, severityMeta } from './flowModel';
+  import { FINDING_STATUS, SEVERITY, findingMeta, reviewRoundLabel, reviewRounds, severityMeta, type ReviewRound } from './flowModel';
 
   let { snap }: { snap: FlowRunSnapshot } = $props();
   const REVIEW_ROLES = new Set(['task_reviewer', 'lens_reviewer', 'skeptic', 'fixer', 'plan_reviewer']);
@@ -20,6 +20,8 @@
   let status = $state('');
   const findingSessions = $derived(new Set(snap.findings.flatMap((f) => [f.reviewer_session_id, f.fixer_session_id]).filter(Boolean)));
   const agents = $derived(snap.agents.filter((a) => REVIEW_ROLES.has(a.role) || (a.session_id && findingSessions.has(a.session_id))));
+  const rounds = $derived(reviewRounds(snap.run));
+  const notes = (r: ReviewRound): string => r.scores.map((s) => `${s.lens}: ${s.note || 'no note'}`).join('\n');
   const lenses = $derived([...new Set(snap.findings.map((f) => f.lens))].sort());
   const byId = $derived(new Map(snap.findings.map((f) => [f.id, f])));
   const count = (key: 'severity' | 'status', v: string): number => snap.findings.filter((f) => f[key] === v).length;
@@ -34,6 +36,23 @@
     void activatePathLink({ path: f.file_path, line: f.line_start ?? undefined }, { sessionId: f.reviewer_session_id ?? snap.run.root_session_id, cwd: snap.run.cwd, workspaceId: snap.run.workspace_id });
   }
 </script>
+
+{#if rounds.length > 0}
+  {@const [latest, ...earlier] = rounds}
+  <div class="ffv-score" data-testid="flow-review-score">
+    {#if earlier.length > 0}
+      <details>
+        <summary title={notes(latest)}>{reviewRoundLabel(latest)}</summary>
+        <ul>
+          {#each earlier as r (r.round)}<li title={notes(r)}>{reviewRoundLabel(r)}</li>{/each}
+        </ul>
+      </details>
+    {:else}
+      <p title={notes(latest)}>{reviewRoundLabel(latest)}</p>
+    {/if}
+    <p class="ffv-dim">Each reviewer’s own score out of 10; review stops on confirmed findings, not on scores.</p>
+  </div>
+{/if}
 
 {#if agents.length > 0}
   <ul class="ffv-agents" aria-label="Review agents" data-testid="flow-review-agents">
@@ -96,6 +115,27 @@
 {/if}
 
 <style>
+  .ffv-score {
+    margin-block-end: 10px;
+    font-size: var(--fs-s);
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+  }
+  .ffv-score p,
+  .ffv-score ul {
+    margin: 0;
+  }
+  .ffv-score summary {
+    cursor: pointer;
+  }
+  .ffv-score ul {
+    padding-inline-start: 16px;
+    color: var(--text-dim);
+  }
+  .ffv-dim {
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
   .ffv-agents {
     list-style: none;
     margin: 0 0 12px;
