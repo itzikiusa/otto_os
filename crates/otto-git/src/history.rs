@@ -238,8 +238,20 @@ impl LocalGit {
                 return res;
             }
         }
-        let limit_s = o.limit.to_string();
-        let skip_s = o.skip.to_string();
+        // `--follow` stops git pruning the walk by path, so `--skip` would
+        // count every walked commit, not this file's (G-330): read
+        // skip + limit (≤ 10,000) from the tip and drop the first `skip`.
+        let follow_skip = if o.follow && o.until.is_none() {
+            o.skip
+        } else {
+            0
+        };
+        let n = match follow_skip {
+            0 => o.limit,
+            s => o.limit.saturating_add(s).min(10_000),
+        };
+        let limit_s = n.to_string();
+        let skip_s = (o.skip - follow_skip).to_string();
         let grep_arg = o.grep.as_deref().map(|g| format!("--grep={g}"));
         let author_arg = o.author.as_deref().map(|a| format!("--author={a}"));
         let pickaxe_arg = o.pickaxe.as_deref().map(|p| format!("-S{p}"));
@@ -254,7 +266,7 @@ impl LocalGit {
             args.push("--all");
             args.push("--date-order");
         }
-        if o.limit > 0 && o.until.is_none() {
+        if n > 0 && o.until.is_none() {
             args.push("-n");
             args.push(&limit_s);
         }
@@ -307,7 +319,10 @@ impl LocalGit {
             self.seed_commit_graph();
         }
         // A 10k-commit page is ~2.5 MB of records — parsed off the workers.
-        crate::local::off_runtime(out.len(), move || crate::parse::parse_log(&out)).await?
+        let mut page =
+            crate::local::off_runtime(out.len(), move || crate::parse::parse_log(&out)).await??;
+        page.drain(..page.len().min(follow_skip as usize));
+        Ok(page)
     }
 
     /// `git blame --porcelain <rev> -- <path>` grouped into runs.
@@ -688,6 +703,37 @@ mod tests {
             ..opts.clone()
         };
         assert_eq!(git.log_with(&no_follow).await.unwrap().len(), 1);
+    }
+
+    /// G-330: with `--follow` git's `--skip` counts every walked commit, not
+    /// the file's — page 2 must continue after page 1, not repeat it.
+    #[tokio::test]
+    async fn log_follow_pages_continue_past_the_first_page() {
+        let (_tmp, dir) = repo();
+        for n in 1..=30 {
+            let file = if [1, 11, 21].contains(&n) {
+                "f.txt"
+            } else {
+                "other.txt"
+            };
+            write(&dir, file, &format!("{n}\n"));
+            sh_git(&dir, &["add", "."]);
+            sh_git(&dir, &["commit", "-q", "-m", &format!("c{n}")]);
+        }
+        let git = LocalGit::new(&dir);
+        let page = |skip| LogOpts {
+            limit: 2,
+            skip,
+            path: Some("f.txt".into()),
+            follow: true,
+            ..Default::default()
+        };
+        let subjects = |v: Vec<CommitInfo>| v.into_iter().map(|c| c.subject).collect::<Vec<_>>();
+        assert_eq!(
+            subjects(git.log_with(&page(0)).await.unwrap()),
+            ["c21", "c11"]
+        );
+        assert_eq!(subjects(git.log_with(&page(2)).await.unwrap()), ["c1"]);
     }
 
     /// `pickaxe` (G-336): exactly the commits that add or remove the text.
