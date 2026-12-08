@@ -73,3 +73,17 @@ test('G-326: blame opens at the line being read in the diff', () => {
   assert.equal(readingLine(undefined, { path: 'a.ts', hunks: [] }), undefined);
   assert.equal(BLAME_WRAP_MAX, 400, 'G-328: wrap only where TableWindow renders every row');
 });
+
+test('G-547: ⌥S picks the hunk being read — the one around the top row, or the next below a file header', () => {
+  const { hunkRowNear } = loadSource(src('modules/git/diffBlockLayout.ts'), { '../../lib/diff/diff-model': { estimateRow: () => 20 } });
+  const rows = [{ kind: 'file' }, { kind: 'hunk', hi: 0 }, { kind: 'line' }, { kind: 'line' }, { kind: 'hunk', hi: 1 }, { kind: 'line' }, { kind: 'file' }, { kind: 'hunk', hi: 0, other: true }];
+  const l = {
+    rowAtIdx: (i: number) => rows[i],
+    findNextHunk: (cur: number) => rows.findIndex((r, i) => i > cur && r.kind === 'hunk'),
+  };
+  assert.equal(hunkRowNear(l, 3).hi, 0);
+  assert.equal(hunkRowNear(l, 5).hi, 1);
+  assert.equal(hunkRowNear(l, 0).hi, 0, 'file header: its first hunk');
+  assert.equal(hunkRowNear(l, 6).other, true);
+  assert.equal(hunkRowNear({ rowAtIdx: () => undefined, findNextHunk: () => -1 }, 0), null);
+});

@@ -33,7 +33,7 @@
     composerDraftKey, dispatchDiffKeydown, fileNavDelta,
     lineTapRow, onComposerKeydown, revealComposer, stageErrorToast,
   } from './diff-dom';
-  import { buildBlockLayout, buildFileBlock, fileMatchesFast, type FileBlock } from './diffBlockLayout';
+  import { buildBlockLayout, buildFileBlock, fileMatchesFast, hunkRowNear, type FileBlock } from './diffBlockLayout';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { PREF_HIDE_TESTS, PREF_SPLIT, PREF_WRAP, fileStatus, readPref, writePref } from './diff-pr';
   const DiffPrToolbarLazy = lazyComponent(() => import('./DiffPrToolbar.svelte'));
@@ -1061,6 +1061,8 @@
   function onDiffKeydown(e: KeyboardEvent): void {
     const d = fileNavDelta(e);
     if (d !== 0) { e.preventDefault(); navToFile(d); return; }
+    const h = wip && e.altKey && e.code === 'KeyS' && !wsNoStage && !applying && !(e.target as HTMLElement).closest('input, textarea') ? hunkRowNear(layout, layout.rowAt(view.top + 16)) : null;
+    if (h) { e.preventDefault(); void applyHunk(h.eff, h.hi, h.hunk, wip!.target === 'staged' ? 'unstage' : 'stage'); return; } // ⌥S: the hunk being read
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     const cur = () => layout.rowAt(view.top + 16);
     dispatchDiffKeydown(e, {
