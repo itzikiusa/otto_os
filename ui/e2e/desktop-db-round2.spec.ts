@@ -176,8 +176,10 @@ test('Processes lists read-only and Kill asks first, naming the query', async ({
 test('History → All connections lists rows labelled with their connection', async ({ page }) => {
   await mockDbRoutes(page, connId);
   const entry = { id: 'h1', connection_id: connId, statement: 'SELECT 42 AS answer', ok: true, duration_ms: 1, row_count: 1, created_at: new Date().toISOString() };
-  await page.route(new RegExp(`/connections/${connId}/db/history\\?`), (route) =>
-    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([entry]) }),
+  // The merged view reads one server-merged page (`GET /db/history?connection_ids=`).
+  const page1 = { items: [{ ...entry, connName: CONN }], connections: [{ id: connId, name: CONN }], next_cursor: null, skipped: 0 };
+  await page.route(/\/api\/v1\/db\/history\?/, (route) =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(page1) }),
   );
   await openConn(page);
   await page.getByRole('tab', { name: 'History' }).click();
