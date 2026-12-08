@@ -1229,7 +1229,14 @@ impl MongoDriver {
                 // Bound the result on the SERVER (DB-07): a trailing `$limit` of
                 // the +1 probe and a matching first batch, so a huge aggregate
                 // doesn't stream batches we'd only discard.
-                let pipeline = bound_pipeline(parsed.pipeline.unwrap_or_default(), max_rows);
+                // Pages like a find: the pager's offset applies unless the pipeline
+                // limits itself or writes (`$limit`, `$out`, `$merge`).
+                let pipeline = parsed.pipeline.unwrap_or_default();
+                let pageable = !pipeline.iter().any(|s| {
+                    s.contains_key("$limit") || s.contains_key("$out") || s.contains_key("$merge")
+                });
+                let offset = req.offset.filter(|_| pageable).unwrap_or(0);
+                let pipeline = bound_pipeline(pipeline, max_rows, offset);
                 let mut agg_opts = mongodb::options::AggregateOptions::default();
                 agg_opts.batch_size = Some(agg_batch_size(max_rows));
                 if let Some(ms) = max_time_ms {
@@ -1241,7 +1248,10 @@ impl MongoDriver {
                     .with_options(agg_opts)
                     .await
                     .map_err(types::upstream)?;
-                collect_docs(cursor, max_rows, started).await
+                collect_docs(cursor, max_rows, started).await.map(|mut r| {
+                    r.auto_limited = pageable.then_some(max_rows as u64);
+                    r
+                })
             }
             MongoOp::UpdateOne | MongoOp::UpdateMany => {
                 let filter = parsed.filter.unwrap_or_default();
@@ -4231,6 +4241,16 @@ mod sql_e2e {
         assert_eq!(id_cells(&prev), id_cells(&p2));
         assert_eq!(prev.next_cursor, p2.next_cursor);
 
+        // An aggregate pages by offset too, unless it limits itself.
+        let agg = r#"db.keyset.aggregate([{"$sort": {"n": 1}}, {"$project": {"_id": 0, "n": 1}}])"#;
+        let a2 = d.run(&cfg, &page(None, Some(1000), agg)).await.unwrap();
+        assert_eq!(a2.auto_limited, Some(1000));
+        assert!(a2.truncated);
+        assert_eq!(a2.rows.first().unwrap()[0], json!(1000));
+        let limited = r#"db.keyset.aggregate([{"$limit": 5}])"#;
+        let l = d.run(&cfg, &page(None, Some(1000), limited)).await.unwrap();
+        assert_eq!((l.rows.len(), l.auto_limited), (5, None));
+
         // A filter + cursor keeps the filter (`$and`) — the even half only.
         let e1 = d
             .run(&cfg, &page(None, None, "db.keyset.find({even: true})"))
@@ -4565,18 +4585,24 @@ mod perf_tests {
 
     #[test]
     fn bound_pipeline_appends_the_probe_limit_but_never_after_a_write_stage() {
-        let p = bound_pipeline(vec![doc! { "$match": { "a": 1 } }], 50);
+        let p = bound_pipeline(vec![doc! { "$match": { "a": 1 } }], 50, 0);
         assert_eq!(p.len(), 2);
         assert_eq!(p[1], doc! { "$limit": 51_i64 });
+        // The pager's offset skips before the probe limit.
+        let p = bound_pipeline(vec![doc! { "$match": { "a": 1 } }], 50, 50);
+        assert_eq!(
+            &p[1..],
+            [doc! { "$skip": 50_i64 }, doc! { "$limit": 51_i64 }]
+        );
         // Empty pipeline still gets bounded.
         assert_eq!(
-            bound_pipeline(Vec::new(), 0),
+            bound_pipeline(Vec::new(), 0, 0),
             vec![doc! { "$limit": 1_i64 }]
         );
         for stage in ["$out", "$merge"] {
             let mut last = Document::new();
             last.insert(stage, "target");
-            let p = bound_pipeline(vec![doc! { "$match": {} }, last.clone()], 50);
+            let p = bound_pipeline(vec![doc! { "$match": {} }, last.clone()], 50, 50);
             assert_eq!(p.len(), 2, "{stage} must stay the last stage");
             assert_eq!(p[1], last);
         }

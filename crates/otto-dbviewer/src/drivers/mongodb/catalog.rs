@@ -2,16 +2,23 @@
 
 use mongodb::bson::{doc, Document};
 
-/// Append `{$limit: max_rows+1}` (the truncation probe) to a run-path
-/// aggregate so the server stops producing rows we'd discard — unless the
-/// pipeline ends in a write stage (`$out`/`$merge` must stay last, and they
-/// return no rows anyway).
-pub(super) fn bound_pipeline(mut pipeline: Vec<Document>, max_rows: usize) -> Vec<Document> {
+/// Append the pager's `{$skip: offset}` and `{$limit: max_rows+1}` (the
+/// truncation probe) to a run-path aggregate so the server stops producing rows
+/// we'd discard — unless the pipeline ends in a write stage (`$out`/`$merge`
+/// must stay last, and they return no rows anyway).
+pub(super) fn bound_pipeline(
+    mut pipeline: Vec<Document>,
+    max_rows: usize,
+    offset: u64,
+) -> Vec<Document> {
     let ends_in_write = pipeline
         .last()
         .and_then(|stage| stage.keys().next())
         .is_some_and(|k| k == "$out" || k == "$merge");
     if !ends_in_write {
+        if offset > 0 {
+            pipeline.push(doc! { "$skip": i64::try_from(offset).unwrap_or(i64::MAX) });
+        }
         let probe = i64::try_from(max_rows.saturating_add(1)).unwrap_or(i64::MAX);
         pipeline.push(doc! { "$limit": probe });
     }
