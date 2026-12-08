@@ -29,7 +29,7 @@
   import Modal from '../../lib/components/Modal.svelte';
   import JoinForm from './builder/JoinForm.svelte';
   import OpenNotice from './builder/OpenNotice.svelte';
-  import { canvasGeometry, CARD_W, ROW_H } from './builder/canvas-geometry';
+  import { canvasGeometry, cardH, freeSlot, CARD_W, ROW_H } from './builder/canvas-geometry';
   import { highlightSql } from './builder/sql-highlight';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { toasts } from '../../lib/toast.svelte';
@@ -389,17 +389,12 @@
       fks: (detail?.foreign_keys ?? []).map((f) => ({ columns: f.columns, ref_table: f.ref_table, ref_columns: f.ref_columns })),
     };
   }
-  function nextSlot(n: number): { x: number; y: number } {
-    const sx = canvasEl?.scrollLeft ?? 0;
-    const sy = canvasEl?.scrollTop ?? 0;
-    return { x: 24 + (n % 4) * (CARD_W + 56) + sx, y: 20 + Math.floor(n / 4) * 40 + (n % 4) * 18 + sy };
-  }
   async function addTable(t: { label: string; path: string }): Promise<void> {
     const taken = new Set(tables.map((x) => x.alias));
     const alias = uniqueAlias(t.label, taken);
     const uid = nid('tbl');
     const first = tables.length === 0;
-    const slot = nextSlot(tables.length);
+    const slot = freeSlot(tables.map((c) => ({ x: c.x, y: c.y, h: cardH(c) })), { x: canvasEl?.scrollLeft ?? 0, y: canvasEl?.scrollTop ?? 0 });
     tables = [...tables, cardFrom(null, { uid, db: dbName(selectedDb), table: t.label, alias, path: t.path, ...slot })];
     importError = null;
     const detail = await database.fetchObject(t.path);
