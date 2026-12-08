@@ -214,6 +214,12 @@ impl LocalGit {
         token: Option<TransportCredential>,
         mode: PullMode,
     ) -> Result<PullOutcome> {
+        if matches!(mode, PullMode::Rebase | PullMode::RebaseMerges) {
+            // A rebasing pull rewrites local commits: Recovery can undo it (G-213).
+            if let Ok(tip) = self.rev_parse("HEAD").await {
+                self.keep_tips("pull-rebase", &[("HEAD", &tip)]).await?;
+            }
+        }
         let (ok, stdout, stderr, code) = self.run_remote_raw(&["pull", mode.flag()], token).await?;
         let mut output = crate::local::strip_noise(&stdout);
         let err = crate::local::strip_noise(&stderr);
@@ -856,6 +862,36 @@ mod tests {
             .unwrap();
         assert_eq!(merges.trim(), "1", "the local merge commit survives");
         assert!(dir.join("up.txt").exists());
+    }
+
+    /// G-213: a rebasing pull keeps the old tip, and resetting to it undoes
+    /// the pull exactly (HEAD and tree).
+    #[tokio::test]
+    async fn rebasing_pull_can_be_undone_from_the_kept_tip() {
+        let (_tmp, dir, seed) = clone_with_origin();
+        write(&seed, "up.txt", "upstream\n");
+        sh_git(&seed, &["add", "."]);
+        sh_git(&seed, &["commit", "-m", "upstream work"]);
+        sh_git(&seed, &["push", "origin", "main"]);
+        write(&dir, "mine.txt", "mine\n");
+        sh_git(&dir, &["add", "."]);
+        sh_git(&dir, &["commit", "-m", "local work"]);
+        let git = LocalGit::new(&dir);
+        let before = git.rev_parse("HEAD").await.unwrap();
+        git.pull_outcome_mode(None, PullMode::Rebase).await.unwrap();
+        assert_ne!(git.rev_parse("HEAD").await.unwrap(), before);
+        let kept = git
+            .run(&[
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/otto/recovery/pull-rebase/",
+            ])
+            .await
+            .unwrap();
+        assert_eq!(kept.trim(), before);
+        git.reset_to(kept.trim(), "hard", None, None).await.unwrap();
+        assert_eq!(git.rev_parse("HEAD").await.unwrap(), before);
+        assert!(!dir.join("up.txt").exists() && dir.join("mine.txt").exists());
     }
 
     /// `--ff-only` on a DIVERGED branch is the caller's choice of mode failing,
