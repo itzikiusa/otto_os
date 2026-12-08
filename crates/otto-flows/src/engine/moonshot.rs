@@ -398,8 +398,9 @@ impl Stage<'_> {
             let snap = self.service.store.snapshot(&self.run.id).await?;
             let prompt = replan_prompt(&target, &ledger(&snap));
             let plan_key = format!("{key}-plan");
-            let Some(receipt) =
-                Box::pin(self.call(Call::new(AgentRole::Planner, &plan_key, &prompt))).await?
+            let Some(receipt) = self
+                .call(Call::new(AgentRole::Planner, &plan_key, &prompt))
+                .await?
             else {
                 return Ok(false);
             };

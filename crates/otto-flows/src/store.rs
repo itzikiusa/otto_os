@@ -394,7 +394,17 @@ impl Store {
         Ok(())
     }
 
-    pub async fn change<'a, T: Send + 'a>(
+    /// Boxed: awaited at dozens of engine sites, each of which would
+    /// otherwise copy this state machine (two snapshots) onto its poll frame.
+    pub fn change<'a, T: Send + 'a>(
+        &'a self,
+        id: &'a str,
+        f: impl FnOnce(&mut FlowRunSnapshot, &mut Payloads) -> Result<T> + Send + 'a,
+    ) -> futures_util::future::BoxFuture<'a, Result<T>> {
+        Box::pin(self.apply_change(id, f))
+    }
+
+    async fn apply_change<'a, T: Send + 'a>(
         &'a self,
         id: &'a str,
         f: impl FnOnce(&mut FlowRunSnapshot, &mut Payloads) -> Result<T> + Send + 'a,

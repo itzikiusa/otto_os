@@ -238,7 +238,7 @@ impl Stage<'_> {
             if checkout.is_some() || !self.run.config.read_only {
                 call = call.write();
             }
-            let Some(receipt) = Box::pin(self.call(call)).await? else {
+            let Some(receipt) = self.call(call).await? else {
                 return Ok(false);
             };
             let own_thread = receipt
@@ -358,7 +358,7 @@ impl Stage<'_> {
             .heavy(true)
             .gate(Some(&cwd))
             .write();
-        let Some(receipt) = Box::pin(self.call(call)).await? else {
+        let Some(receipt) = self.call(call).await? else {
             return Ok(None);
         };
         let reply = receipt.report.checks.iter().find(|r| r.id == check.id);
@@ -461,10 +461,9 @@ impl Stage<'_> {
             clip(&json!(rows).to_string(), 24_000)
         );
         let key = format!("triage-{round}-{}", digest(&stuck)?);
-        let Some(receipt) = Box::pin(
-            self.call(Call::new(AgentRole::Skeptic, &key, &prompt).assignment(self.verifier())),
-        )
-        .await?
+        let Some(receipt) = self
+            .call(Call::new(AgentRole::Skeptic, &key, &prompt).assignment(self.verifier()))
+            .await?
         else {
             return Ok(false);
         };

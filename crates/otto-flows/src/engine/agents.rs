@@ -131,7 +131,17 @@ impl<'a> Call<'a> {
 }
 
 impl Stage<'_> {
-    pub(super) async fn call(&self, job: Call<'_>) -> Result<Option<Receipt>> {
+    /// Boxed here, not at the call sites: a caller's poll frame then holds a
+    /// pointer instead of a copy of this ~20 KB state machine per call site,
+    /// which in debug builds overflowed a 2 MB thread stack.
+    pub(super) fn call<'a>(
+        &'a self,
+        job: Call<'a>,
+    ) -> futures_util::future::BoxFuture<'a, Result<Option<Receipt>>> {
+        Box::pin(self.agent_turn(job))
+    }
+
+    async fn agent_turn(&self, job: Call<'_>) -> Result<Option<Receipt>> {
         let key = self.key(job.key);
         if let Some(value) = self.service.store.checkpoint(&self.run.id, &key).await?
             && !value.is_null()
