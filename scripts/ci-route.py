@@ -15,6 +15,8 @@ Outputs:
           team-performance), which also read ui/src/lib/tokens.css.
   daemon  macOS daemon crates (macos.yml): anything outside apps/desktop/.
   desktop macOS Tauri app (macos.yml): apps/desktop/ or macos.yml itself.
+  db_ui   The route-mocked DB Explorer specs in the E2E gate (ui/e2e/gate-specs.ts
+          DB_PR_SPECS): the DB module, its stores and helpers, or a DB spec.
 
 Unknown paths count as Rust + code (fail open: a new top-level directory
 runs the full gate until it is classified here).
@@ -50,8 +52,12 @@ PLUGIN = re.compile(
     r"|ui/package(?:-lock)?\.json$|\.github/workflows/ci\.yml$)"
 )
 DESKTOP = re.compile(r"^(?:apps/desktop/|\.github/workflows/macos\.yml$)")
+DB_UI = re.compile(
+    r"^ui/(?:src/modules/database/|src/lib/database/|src/lib/stores/database/"
+    r"|e2e/(?:desktop-)?db-|e2e/gate-specs\.ts$)"
+)
 
-KEYS = ("rust", "code", "plugin", "daemon", "desktop")
+KEYS = ("rust", "code", "plugin", "daemon", "desktop", "db_ui")
 
 
 def route(paths: list[str]) -> dict[str, bool]:
@@ -65,6 +71,7 @@ def route(paths: list[str]) -> dict[str, bool]:
         "plugin": any(PLUGIN.match(p) for p in paths),
         "daemon": any(not p.startswith("apps/desktop/") for p in paths),
         "desktop": any(DESKTOP.match(p) for p in paths),
+        "db_ui": any(DB_UI.match(p) for p in paths),
     }
 
 

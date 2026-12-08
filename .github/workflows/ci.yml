@@ -9,7 +9,8 @@ name: CI
 #   - rust-lint: cargo fmt, clippy --workspace --all-targets -D warnings, deny
 #   - rust-test-core: otto-core, otto-state (SQLite migrations/compat), otto-rbac (859 tests)
 #   - rust-test-ottod: ottod daemon startup & lock tests (146 tests)
-#   - rust-build-daemon + e2e (1 shard, 5 critical startup specs / 10 tests) + e2e-gate
+#   - rust-build-daemon + e2e (1 shard, 5 critical startup specs / 10 tests) + e2e-gate;
+#     a PR touching the DB UI adds the route-mocked DB specs (gate-specs.ts DB_PR_SPECS)
 #
 # Full non-critical regression suites run in separate workflows:
 #   - .github/workflows/ci-full.yml (all 52 crates, server-unit/it/snips, ClickHouse, all 4,691 UI unit tests)
@@ -56,6 +57,7 @@ jobs:
       rust: ${{ steps.route.outputs.rust }}
       code: ${{ steps.route.outputs.code }}
       plugin: ${{ steps.route.outputs.plugin }}
+      db_ui: ${{ steps.route.outputs.db_ui }}
       no_cache: ${{ steps.route.outputs.no_cache }}
     steps:
       - uses: actions/checkout@v7.0.1
@@ -813,9 +815,12 @@ jobs:
           OTTO_E2E_SLOT: '${{ matrix.slot }}'
           OTTO_E2E_FUNCTIONAL_ONLY: '1'
           OTTO_E2E_GATE: '1'
+          DB_UI: ${{ needs.changes.outputs.db_ui }}
         run: |
           if [ "${{ matrix.project }}" = "desktop-browser" ]; then
             specs="$(node scripts/e2e-shard.mjs --shard=${{ matrix.shard }}/${{ matrix.total }})"
+            # A PR touching the DB UI also runs the route-mocked DB specs (C-727).
+            [ "$DB_UI" = "true" ] && specs="$specs $(node scripts/e2e-shard.mjs --db)"
             npx playwright test --project=${{ matrix.project }} --retries=0 $specs
           else
             npx playwright test --project=${{ matrix.project }} --shard=${{ matrix.shard }}/${{ matrix.total }} --retries=0

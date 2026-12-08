@@ -62,6 +62,14 @@ class CiRouteTests(unittest.TestCase):
         self.assertFalse(r["daemon"])
         self.assertFalse(r["rust"])
 
+    def test_db_ui_route_adds_the_db_specs_only_for_db_paths(self) -> None:
+        for p in ["ui/src/modules/database/ErrorPanel.svelte", "ui/src/lib/database/sql-util.ts",
+                  "ui/src/lib/stores/database/queryRuns.svelte.ts", "ui/e2e/desktop-db-error-panel.spec.ts",
+                  "ui/e2e/db-mock.ts", "ui/e2e/gate-specs.ts"]:
+            self.assertTrue(route([p])["db_ui"], p)
+        for p in ["ui/src/modules/git/GitTabs.svelte", "crates/otto-dbviewer/src/lib.rs", "ui/e2e/desktop-shell.spec.ts"]:
+            self.assertFalse(route([p])["db_ui"], p)
+
     def test_empty_diff_runs_everything(self) -> None:
         self.assertTrue(all(route([]).values()))
 

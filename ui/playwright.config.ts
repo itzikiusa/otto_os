@@ -1,5 +1,5 @@
 import { defineConfig, devices } from '@playwright/test';
-import { DESKTOP_GATE_SPECS, MOBILE_GATE_SPECS, gateMatcher } from './e2e/gate-specs';
+import { DB_PR_SPECS, DESKTOP_GATE_SPECS, MOBILE_GATE_SPECS, gateMatcher } from './e2e/gate-specs';
 
 // Mobile/tablet E2E suite. Runs the real UI (Vite dev server) against an
 // ISOLATED throwaway daemon spun up in global-setup (temp data dir + temp port)
@@ -87,7 +87,7 @@ export default defineConfig({
     // mobile specs don't run at desktop width.
     {
       name: 'desktop-browser',
-      testMatch: GATE ? gateMatcher(DESKTOP_GATE_SPECS) : /desktop-.*\.spec\.ts/,
+      testMatch: GATE ? gateMatcher([...DESKTOP_GATE_SPECS, ...DB_PR_SPECS]) : /desktop-.*\.spec\.ts/,
       testIgnore: FUNCTIONAL_ONLY ? /desktop-.*perf.*\.spec\.ts/ : undefined,
       use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 }, storageState: STATE },
     },

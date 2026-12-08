@@ -21,6 +21,18 @@ export const DESKTOP_GATE_SPECS = [
   'desktop-threads-clean.spec.ts',
 ] as const;
 
+/**
+ * Route-mocked DB Explorer specs (db-mock, no Docker) the gate adds when a pull
+ * request touches the DB UI (scripts/ci-route.py `db_ui`), so a broken Run,
+ * error panel, grid or edit flow cannot merge green. Read by scripts/e2e-shard.mjs --db.
+ * Only specs measured green belong here (~16 tests, ~10 s at 4 workers).
+ */
+export const DB_PR_SPECS = [
+  'desktop-db-error-panel.spec.ts',
+  'desktop-db-grid-keyboard.spec.ts',
+  'desktop-db-grid-range.spec.ts',
+] as const;
+
 /** Mobile specs run in `e2e-nightly.yml` (kept empty on PR/main critical CI). */
 export const MOBILE_GATE_SPECS: readonly string[] = [] as const;
 
