@@ -15,7 +15,7 @@ use otto_core::api::{
     CreateGitAccountReq, CreatePrReq, DiffResp, EditPrCommentReq, GitAccountTestResp,
     MergeBranchReq, MergeCommitReq, MergeConflictStatus, MergePrReq, MergePreview, MergePreviewReq,
     MergeResult, NewPrCommentReq, PrComment, PrCommit, PrDetail, PrState, PrSummary, Problem,
-    RefsResp, RepoStatusResp, RequestChangesReq, ResetResp, ResolveConflictReq, ResolvePrThreadReq,
+    RefsResp, RepoStatusResp, RequestChangesReq, ResolveConflictReq, ResolvePrThreadReq,
     SetCleanupBaseReq, StagePathsReq, StashInfo, SubmoduleInfo, TestGitAccountReq,
     UpdateGitAccountReq, UpdatePrReq, UpdateRepoReq, WorktreeInfo,
 };
@@ -222,11 +222,7 @@ pub fn router(ctx: Arc<dyn GitCtx>) -> Router {
         .route("/repos/{id}/revert", post(repo_revert))
         .route("/repos/{id}/branch", post(repo_branch_create))
         .route("/repos/{id}/branch/rename", post(repo_branch_rename))
-        .route("/repos/{id}/reset", post(repo_reset))
-        .route(
-            "/repos/{id}/branch/fast-forward",
-            post(repo_branch_fast_forward),
-        )
+        .merge(history_routes::routes())
         .route("/repos/{id}/branch/delete", post(repo_branch_delete))
         .route("/repos/{id}/tag", post(repo_tag_create))
         .route("/repos/{id}/tag/push", post(repo_tag_push))
@@ -2940,62 +2936,6 @@ async fn repo_branch_create(
 }
 
 #[derive(Deserialize)]
-struct ResetReq {
-    sha: String,
-    /// "soft" | "mixed" | "hard".
-    mode: String,
-    expected_head: Option<String>,
-    /// A recovery stash to re-apply after the reset (Undo of a hard reset).
-    restore: Option<String>,
-}
-
-/// Reset the current branch to a commit (G-163); a hard reset first saves
-/// the uncommitted changes as a recovery stash.
-async fn repo_reset(
-    State(s): State<Arc<dyn GitCtx>>,
-    Extension(user): Extension<AuthUser>,
-    Path(id): Path<Id>,
-    Json(req): Json<ResetReq>,
-) -> ApiResult<Json<ResetResp>> {
-    let lock = repo_lock(&id);
-    let g = lock.lock().await;
-    let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
-    let (old_head, backup) = git
-        .reset_to(
-            req.sha.trim(),
-            &req.mode,
-            req.expected_head.as_deref(),
-            req.restore.as_deref(),
-        )
-        .await?;
-    drop(g);
-    Ok(Json(ResetResp {
-        status: git.status().await?,
-        old_head,
-        backup,
-    }))
-}
-
-#[derive(Deserialize)]
-struct FastForwardReq {
-    name: String,
-}
-
-/// Fast-forward a branch that is not checked out to its upstream (G-193).
-async fn repo_branch_fast_forward(
-    State(s): State<Arc<dyn GitCtx>>,
-    Extension(user): Extension<AuthUser>,
-    Path(id): Path<Id>,
-    Json(req): Json<FastForwardReq>,
-) -> ApiResult<Json<RepoStatusResp>> {
-    let lock = repo_lock(&id);
-    let _g = lock.lock().await;
-    let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
-    git.fast_forward_branch(req.name.trim()).await?;
-    status_after_release(&git, _g).await
-}
-
-#[derive(Deserialize)]
 struct RenameBranchReq {
     from: String,
     to: String,
@@ -3450,10 +3390,8 @@ async fn repo_merge_preview(
     Json(req): Json<MergePreviewReq>,
 ) -> ApiResult<Json<MergePreview>> {
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Viewer).await?;
-    Ok(Json(
-        git.merge_preview(&req.source, &req.target, req.base.as_deref())
-            .await?,
-    ))
+    let (src, dst, base) = (&req.source, &req.target, req.base.as_deref());
+    Ok(Json(git.merge_preview(src, dst, base).await?))
 }
 
 async fn repo_merge_status(
@@ -4088,6 +4026,8 @@ pub use file_routes::RepoFileResp;
 
 #[path = "http_gitops.rs"]
 mod gitops_routes;
+#[path = "http_history_ops.rs"]
+mod history_routes;
 
 #[cfg(test)]
 #[path = "http_tests.rs"]

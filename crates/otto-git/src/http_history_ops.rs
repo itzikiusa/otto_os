@@ -1,0 +1,80 @@
+//! Routes that move a branch tip: reset (G-163) and fast-forward (G-193).
+//! A child of `http` so it shares the repo context and locks.
+
+use std::sync::Arc;
+
+use axum::extract::{Path, State};
+use axum::routing::post;
+use axum::{Extension, Json, Router};
+use otto_core::api::{RepoStatusResp, ResetResp};
+use otto_core::auth::AuthUser;
+use otto_core::domain::WorkspaceRole;
+use otto_core::Id;
+use serde::Deserialize;
+
+use super::{repo_ctx, repo_lock, status_after_release, ApiResult, GitCtx};
+
+pub(super) fn routes() -> Router<Arc<dyn GitCtx>> {
+    Router::new()
+        .route("/repos/{id}/reset", post(repo_reset))
+        .route(
+            "/repos/{id}/branch/fast-forward",
+            post(repo_branch_fast_forward),
+        )
+}
+
+#[derive(Deserialize)]
+pub(super) struct ResetReq {
+    sha: String,
+    /// "soft" | "mixed" | "hard".
+    mode: String,
+    expected_head: Option<String>,
+    /// A recovery stash to re-apply after the reset (Undo of a hard reset).
+    restore: Option<String>,
+}
+
+/// Reset the current branch to a commit (G-163); a hard reset first saves
+/// the uncommitted changes as a recovery stash.
+pub(super) async fn repo_reset(
+    State(s): State<Arc<dyn GitCtx>>,
+    Extension(user): Extension<AuthUser>,
+    Path(id): Path<Id>,
+    Json(req): Json<ResetReq>,
+) -> ApiResult<Json<ResetResp>> {
+    let lock = repo_lock(&id);
+    let g = lock.lock().await;
+    let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
+    let (old_head, backup) = git
+        .reset_to(
+            req.sha.trim(),
+            &req.mode,
+            req.expected_head.as_deref(),
+            req.restore.as_deref(),
+        )
+        .await?;
+    drop(g);
+    Ok(Json(ResetResp {
+        status: git.status().await?,
+        old_head,
+        backup,
+    }))
+}
+
+#[derive(Deserialize)]
+pub(super) struct FastForwardReq {
+    name: String,
+}
+
+/// Fast-forward a branch that is not checked out to its upstream (G-193).
+pub(super) async fn repo_branch_fast_forward(
+    State(s): State<Arc<dyn GitCtx>>,
+    Extension(user): Extension<AuthUser>,
+    Path(id): Path<Id>,
+    Json(req): Json<FastForwardReq>,
+) -> ApiResult<Json<RepoStatusResp>> {
+    let lock = repo_lock(&id);
+    let _g = lock.lock().await;
+    let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
+    git.fast_forward_branch(req.name.trim()).await?;
+    status_after_release(&git, _g).await
+}
