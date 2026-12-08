@@ -446,6 +446,7 @@ export interface RebaseReq {
 export interface RebasePreview {
   commits: number;
   onto_sha: string;
+  /** Predicted conflicts (G-256); `unknown` = couldn't check. Absent from older daemons. */ conflicted_files?: string[]; unknown?: string;
 }
 
 export interface BranchInfo {

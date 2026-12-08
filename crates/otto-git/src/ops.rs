@@ -62,6 +62,12 @@ fn is_rebase_value(v: &str) -> bool {
 pub struct RebasePreview {
     pub commits: u64,
     pub onto_sha: String,
+    /// Files the replay is predicted to conflict in (a merge-tree dry run of
+    /// HEAD and `onto`), empty when clean or unknown (G-256).
+    pub conflicted_files: Vec<String>,
+    /// Set when the prediction could not run: "couldn't check", not "clean".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<String>,
 }
 
 /// One `git remote`, with any `user:password@` userinfo stripped from the URLs.
@@ -147,9 +153,15 @@ impl LocalGit {
             .await?
             .trim()
             .to_string();
+        let (conflicted_files, unknown) = match self.merge_preview("HEAD", &onto_sha, None).await {
+            Ok(p) => (p.conflicted_files, p.unknown),
+            Err(e) => (Vec::new(), Some(e.to_string())),
+        };
         Ok(RebasePreview {
             commits: count.trim().parse().unwrap_or(0),
             onto_sha,
+            conflicted_files,
+            unknown,
         })
     }
 
@@ -1115,6 +1127,34 @@ mod tests {
                 "abort={abort}"
             );
         }
+    }
+
+    /// G-256: the rebase preview predicts the conflict the rebase then hits,
+    /// and a clean replay predicts none.
+    #[tokio::test]
+    async fn rebase_preview_predicts_conflicts() {
+        let (_tmp, dir) = repo();
+        sh_git(&dir, &["checkout", "-q", "-b", "feat"]);
+        write(&dir, "a.txt", "feat\n");
+        sh_git(&dir, &["commit", "-qam", "feat"]);
+        sh_git(&dir, &["checkout", "-q", "-b", "clean", "HEAD~1"]);
+        write(&dir, "c.txt", "c\n");
+        sh_git(&dir, &["add", "."]);
+        sh_git(&dir, &["commit", "-qm", "clean"]);
+        sh_git(&dir, &["checkout", "-q", "-b", "other", "HEAD~1"]);
+        write(&dir, "a.txt", "other\n");
+        sh_git(&dir, &["commit", "-qam", "other"]);
+        let git = LocalGit::new(&dir);
+        let clean = git.rebase_preview("clean").await.unwrap();
+        assert!(clean.conflicted_files.is_empty() && clean.unknown.is_none());
+        let p = git.rebase_preview("feat").await.unwrap();
+        assert_eq!(p.conflicted_files, vec!["a.txt".to_string()]);
+        git.rebase("feat", false).await.unwrap();
+        assert_eq!(
+            git.op_in_progress().await,
+            Some("rebase"),
+            "it did conflict"
+        );
     }
 
     /// G-143: commit-config carries commit.template's text without its hints.

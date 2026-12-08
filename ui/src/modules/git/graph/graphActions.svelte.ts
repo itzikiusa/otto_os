@@ -603,16 +603,21 @@ export function createGraphActions(h: GraphActionsHost) {
     const { currentBranch } = h.refKnowledge;
     if (!currentBranch) return;
     let commits: number | string = '?';
+    let risk = '';
     try {
       const p = await api.get<RebasePreview>(
         `/repos/${h.repoId}/rebase-preview?onto=${encodeURIComponent(onto)}`,
       );
       commits = p.commits;
+      const files = p.conflicted_files ?? [];
+      // G-256: say before the rebase what it is likely to conflict in.
+      if (files.length) risk = ` It will likely conflict in ${plural(files.length, 'file')}: ${files.slice(0, 5).join(', ')}${files.length > 5 ? ', …' : ''}.`;
+      else if (p.unknown) risk = ' Otto couldn’t check it for conflicts.';
     } catch {
       // Preview is advisory — a repo whose daemon predates it still rebases.
     }
     const ok = await confirmer.ask(
-      `Rebase \`${currentBranch}\` onto \`${onto}\`? ${typeof commits === 'number' ? plural(commits, 'commit') : '? commits'} will be replayed; conflicts open the resolver. Uncommitted changes are stashed and restored afterwards.`,
+      `Rebase \`${currentBranch}\` onto \`${onto}\`? ${typeof commits === 'number' ? plural(commits, 'commit') : '? commits'} will be replayed; conflicts open the resolver.${risk} Uncommitted changes are stashed and restored afterwards.`,
       { title: 'Rebase', confirmLabel: 'Rebase', danger: false },
     );
     if (ok) await mutate('/rebase', { onto, auto_stash: true }, 'Rebased', onto);
