@@ -465,6 +465,19 @@ pub async fn check_url(url: &str) -> Result<(), String> {
     resolve_checked(url).await.map(|_| ())
 }
 
+/// A caller-supplied https URL (a git clone source), rebuilt from its parsed
+/// parts — never the raw string, so no `-…` option smuggling and no other
+/// transport — and refused for a blocked host as [`check_url`] does.
+pub async fn check_https_url(raw: &str) -> Result<String, String> {
+    let url = reqwest::Url::parse(raw)
+        .ok()
+        .filter(|u| u.scheme() == "https" && u.host_str().is_some())
+        .ok_or_else(|| format!("'{raw}' is not an https:// URL"))?
+        .to_string();
+    check_url(&url).await?;
+    Ok(url)
+}
+
 /// DNS-free check of a URL: scheme allowed, has a host, and — when the host
 /// is an IP literal — the address is not blocked. Hostnames pass here (they are
 /// vetted at connect time by [`GuardedResolver`]). Used by
@@ -977,6 +990,18 @@ pub fn is_blocked_ip_for(ip: IpAddr, port: u16, allow_local: bool) -> bool {
 mod tests {
     use super::*;
     use reqwest::dns::Resolve;
+
+    /// G-053: plain http, a loopback host and an option-like string are
+    /// refused before anything dials or spawns.
+    #[tokio::test]
+    async fn https_urls_need_the_scheme_and_a_public_host() {
+        assert!(check_https_url("http://127.0.0.1:1/x.git")
+            .await
+            .unwrap_err()
+            .contains("https"));
+        assert!(check_https_url("https://127.0.0.1:1/x.git").await.is_err());
+        assert!(check_https_url("--upload-pack=x").await.is_err());
+    }
 
     #[test]
     fn blocks_internal_addresses() {
