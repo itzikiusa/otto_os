@@ -525,8 +525,17 @@ impl Stage<'_> {
             if self.call(call).await?.is_none() {
                 return Ok(None);
             }
-            self.edit_task(&task.id, |row| row.status = TaskStatus::InProgress)
+            // The person may have skipped the task during the fix turn.
+            let (row, ()) = self
+                .edit_task(&task.id, |row| {
+                    if row.status == TaskStatus::NeedsFixes {
+                        row.status = TaskStatus::InProgress;
+                    }
+                })
                 .await?;
+            if row.status == TaskStatus::Skipped {
+                return Ok(Some(false));
+            }
         }
         Ok(Some(false))
     }

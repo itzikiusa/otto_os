@@ -6826,6 +6826,45 @@ async fn a_tasks_own_failing_check_goes_back_to_its_thread_then_integrates() {
 }
 
 #[tokio::test]
+async fn a_skip_during_the_tasks_own_fix_turn_holds() {
+    let checklist = json!([{"title":"Tests pass","kind":"command","command":"cargo test"}]);
+    let executor = checklist_executor(plan(checklist, true, json!({})), failing_first(1));
+    // Blueprint, coverage, Build, verification, then the own-check fix waits.
+    *executor.hold.lock().unwrap() = Some(5);
+    let (svc, id, fs) = start_checklist_run(executor.clone(), json!({})).await;
+    let task = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let snap = svc.snapshot(&id).await.unwrap();
+            if executor.calls.lock().unwrap().len() >= 5
+                && snap.tasks.first().map(|t| t.status) == Some(TaskStatus::NeedsFixes)
+            {
+                return snap.tasks[0].id.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(executor.calls.lock().unwrap()[4].prompt.contains(IS_OWN_FIX));
+    svc.update_task(
+        &id,
+        &task,
+        UpdateFlowTaskReq {
+            status: Some(TaskStatus::Skipped),
+            review_notes: None,
+            skill_checks: None,
+        },
+    )
+    .await
+    .unwrap();
+    executor.release.notify_one();
+    let done = until(&svc, &id, RunStatus::Completed).await;
+    assert_eq!(done.tasks[0].status, TaskStatus::Skipped);
+    let text = std::fs::read_to_string(fs.path().join("repo/a.txt")).unwrap();
+    assert!(!text.contains("work"), "the skipped work was integrated: {text}");
+}
+
+#[tokio::test]
 async fn each_task_verification_keeps_its_own_evidence_files() {
     let checklist = json!([{"title":"Settings shows the toggle","kind":"ui"}]);
     // The same file name each time: failed, then passed on the task's copy,
