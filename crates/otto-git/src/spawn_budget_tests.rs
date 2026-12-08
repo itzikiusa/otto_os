@@ -248,6 +248,235 @@ async fn commit_graph_seed_runs_once_while_in_flight() {
     }
 }
 
+/// Whole-flow spawn counts (G-491): what one user scenario costs, not one
+/// endpoint. The UI refreshes status after each mutation, so a click is the
+/// verb plus a status. Printed with `--nocapture` for the perf notes
+/// (docs/testing/git-performance.md).
+#[tokio::test]
+async fn spawn_budget_per_scenario() {
+    let f = Fixture::new();
+    f.take();
+
+    // Open a repository: status, the first graph page, the refs.
+    f.git.status().await.unwrap();
+    f.git.log(200, 0, true).await.unwrap();
+    f.git.refs().await.unwrap();
+    let open = f.take_fg().len();
+
+    // Stage ten files one by one, the status refresh after each click.
+    for i in 0..10 {
+        std::fs::write(f.repo.join(format!("s{i}.txt")), "x\n").unwrap();
+    }
+    for i in 0..10 {
+        f.git.stage(&[format!("s{i}.txt")]).await.unwrap();
+        f.git.status().await.unwrap();
+    }
+    let stage10 = f.take_fg().len();
+
+    // Step through the five commits of the history, each one's diff.
+    let shas: Vec<String> = f
+        .git
+        .log(50, 0, false)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| c.sha)
+        .collect();
+    f.take();
+    for sha in &shas {
+        f.git
+            .diff(crate::local::DiffTarget::Commit(sha.clone()), None)
+            .await
+            .unwrap();
+    }
+    let step = f.take_fg().len();
+
+    eprintln!(
+        "scenario spawns: open={open} stage10={stage10} step{}={step}",
+        shas.len()
+    );
+    // Measured 2026-12-09: open=2 (refs read in-process), stage10=20, step5=5.
+    assert!(open <= 3, "open a repository ≤ 3 spawns: {open}");
+    assert!(
+        stage10 <= 20,
+        "stage ten files one by one ≤ 20 spawns: {stage10}"
+    );
+    assert!(
+        step <= shas.len(),
+        "stepping commits ≤ 1 spawn each: {step}"
+    );
+}
+
+/// The `OTTO_PERF_BUDGET_SCALE` factor the UI perf specs use (a slow shared
+/// runner widens timings, never counts).
+fn budget(ms: u64) -> Duration {
+    let k: f64 = std::env::var("OTTO_PERF_BUDGET_SCALE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|k: &f64| *k > 0.0)
+        .unwrap_or(1.0);
+    Duration::from_millis((ms as f64 * k) as u64)
+}
+
+/// Worst of `n` runs (with five runs that is the p95 by nearest rank).
+async fn worst<F, Fut>(n: usize, mut run: F) -> Duration
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let mut max = Duration::ZERO;
+    for i in 0..n {
+        let t0 = Instant::now();
+        run(i).await;
+        max = max.max(t0.elapsed());
+    }
+    max
+}
+
+/// Wall-clock budgets (G-451) for stage one file, stage 200 files, commit and
+/// a branch switch on a medium tree (2,000 tracked files, two branches that
+/// differ in 200). Budgets sit 20-100x above a dev-Mac run (10-60 ms) so
+/// only a real regression (a per-file spawn, a lock wait) fails, never a busy
+/// machine; the numbers print for the notes.
+#[tokio::test]
+async fn wall_clock_budgets_medium_tree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = std::fs::canonicalize(tmp.path()).unwrap();
+    sh(&repo, &["init", "-q", "-b", "main"]);
+    sh(&repo, &["config", "user.email", "t@example.com"]);
+    sh(&repo, &["config", "user.name", "T"]);
+    sh(&repo, &["config", "commit.gpgsign", "false"]);
+    for d in 0..20 {
+        let dir = repo.join(format!("d{d}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in 0..100 {
+            std::fs::write(dir.join(format!("f{f}.txt")), format!("{d}/{f}\n")).unwrap();
+        }
+    }
+    sh(&repo, &["add", "-A"]);
+    sh(&repo, &["commit", "-q", "-m", "base"]);
+    sh(&repo, &["checkout", "-q", "-b", "side"]);
+    for f in 0..100 {
+        for d in [0, 1] {
+            std::fs::write(repo.join(format!("d{d}/f{f}.txt")), "side\n").unwrap();
+        }
+    }
+    sh(&repo, &["commit", "-q", "-am", "side"]);
+    sh(&repo, &["checkout", "-q", "main"]);
+    let git = LocalGit::new(&repo);
+    git.status().await.unwrap(); // warm the OS caches
+
+    let edit = |round: usize, files: std::ops::Range<usize>| {
+        files
+            .map(|f| {
+                let p = format!("d{}/f{}.txt", 2 + f / 100, f % 100);
+                std::fs::write(repo.join(&p), format!("r{round}\n")).unwrap();
+                p
+            })
+            .collect::<Vec<_>>()
+    };
+    let stage_one = worst(5, |i| {
+        let p = edit(i, 0..1);
+        let git = &git;
+        async move { git.stage(&p).await.unwrap() }
+    })
+    .await;
+    let stage_200 = worst(5, |i| {
+        let p = edit(i, 0..200);
+        let git = &git;
+        async move { git.stage(&p).await.unwrap() }
+    })
+    .await;
+    let commit = worst(5, |i| {
+        let p = edit(i + 10, 0..200);
+        let git = &git;
+        async move {
+            git.stage(&p).await.unwrap();
+            git.commit(&format!("c{i}"), false).await.unwrap();
+        }
+    })
+    .await;
+    let switch = worst(5, |i| {
+        let git = &git;
+        async move {
+            git.checkout(if i % 2 == 0 { "side" } else { "main" }, false)
+                .await
+                .unwrap()
+        }
+    })
+    .await;
+    eprintln!(
+        "medium tree p95: stage1={stage_one:?} stage200={stage_200:?} commit+stage200={commit:?} switch={switch:?}"
+    );
+    for (name, took, ms) in [
+        ("stage one file", stage_one, 500),
+        ("stage 200 files", stage_200, 1_000),
+        ("stage 200 + commit", commit, 1_500),
+        ("branch switch (200 files differ)", switch, 1_500),
+    ] {
+        assert!(
+            took < budget(ms),
+            "{name} took {took:?} (budget {:?})",
+            budget(ms)
+        );
+    }
+}
+
+/// Idle means idle (G-489): ten watched repositories, each opened once (a
+/// status, which may refresh the index's stat cache), and a reactor that
+/// re-reads status on every change event as the UI does. With nothing
+/// changing, the next seconds must bring no event and no git process — our
+/// own status writing `.git/index` must not wake the watcher into a loop.
+#[tokio::test]
+async fn idle_watched_repos_spawn_nothing() {
+    use std::collections::HashMap;
+    let (tx, mut rx) = tokio::sync::broadcast::channel(256);
+    let w = crate::watch::RepoWatchers::new(tx);
+    let mut repos = HashMap::new();
+    for i in 0..10 {
+        let f = Fixture::new();
+        // Dirty, with a stale stat cache: the case where status rewrites the index.
+        std::fs::write(f.repo.join("a.txt"), "dirty\n").unwrap();
+        let id = format!("r{i}");
+        w.touch(&id, &"w".to_string(), &f.repo, None);
+        repos.insert(id, f);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for f in repos.values() {
+        f.git.status().await.unwrap();
+    }
+    /// Events seen in `within`, re-reading status for each (as the UI does).
+    async fn react(
+        rx: &mut tokio::sync::broadcast::Receiver<otto_core::event::Event>,
+        repos: &HashMap<String, Fixture>,
+        within: Duration,
+    ) -> usize {
+        let deadline = tokio::time::Instant::now() + within;
+        let mut events = 0;
+        while let Ok(Ok(ev)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+            if let otto_core::event::Event::RepoStatusChanged { repo_id, .. } = ev {
+                events += 1;
+                repos[&repo_id].git.status().await.unwrap();
+            }
+        }
+        events
+    }
+    let settle = react(&mut rx, &repos, Duration::from_secs(3)).await;
+    for f in repos.values() {
+        f.take();
+    }
+    let idle = react(&mut rx, &repos, Duration::from_secs(3)).await;
+    let spawns: usize = repos.values().map(|f| f.take_fg().len()).sum();
+    eprintln!("idle: {settle} events while settling, then {idle} events / {spawns} spawns in 3 s");
+    assert_eq!((idle, spawns), (0, 0), "idle repos woke up");
+    // Not vacuous: the watchers are live, a real edit is heard.
+    std::fs::write(repos["r3"].repo.join("a.txt"), "edit\n").unwrap();
+    assert!(
+        react(&mut rx, &repos, Duration::from_secs(3)).await >= 1,
+        "the watcher heard nothing"
+    );
+}
+
 /// Large-tree guard: 100k tracked files + 10k untracked, `status()` under a
 /// generous budget and the untracked rows capped. Slow to build (~20 s), so
 /// ignored per PR; `.github/workflows/nightly-bench.yml` runs it nightly.
