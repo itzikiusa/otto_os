@@ -129,6 +129,32 @@ pub const READ_ONLY_PREFIX: &str = "read_only: ";
 /// agent's context.
 pub const MCP_MAX_ROWS: usize = 200;
 
+/// Characters of one cell an agent receives; a longer value (text, or JSON
+/// serialized) is cut there with a marker naming its true length, so one
+/// TEXT / JSON column cannot fill the model's context. The agent reads the
+/// rest with `SUBSTRING`.
+pub const MCP_CELL_CHARS: usize = 500;
+
+fn clip_cells(res: &mut QueryResult, cap: usize) {
+    let sets =
+        std::iter::once(&mut res.rows).chain(res.more_results.iter_mut().map(|r| &mut r.rows));
+    for cell in sets.flatten().flatten() {
+        let text = match cell {
+            Value::String(s) if s.len() > cap => std::mem::take(s),
+            Value::Array(_) | Value::Object(_) => match cell.to_string() {
+                json if json.len() > cap => json,
+                _ => continue,
+            },
+            _ => continue,
+        };
+        let total = text.chars().count();
+        *cell = Value::String(match text.char_indices().nth(cap) {
+            Some((cut, _)) => format!("{}… [{total} chars total]", &text[..cut]),
+            None => text,
+        });
+    }
+}
+
 /// Server-side time limit of an agent's read-only query (`/db/mcp-query`),
 /// below the MCP bridge's own call budget (≥ 20 s): the engine stops the
 /// statement itself (MySQL `MAX_EXECUTION_TIME`, Postgres `statement_timeout`,
@@ -3060,7 +3086,9 @@ impl DbViewerService {
         // and Redis have no such mode; their gate is a positive allow-list of
         // read operations (Mongo: find/count/countDocuments/distinct/getIndexes
         // and aggregations without `$out`/`$merge`; Redis: known read commands only).
-        self.run_inner(conn_id, user_id, &safe, true).await
+        let mut res = self.run_inner(conn_id, user_id, &safe, true).await?;
+        clip_cells(&mut res, MCP_CELL_CHARS);
+        Ok(res)
     }
 
     /// Export a (potentially huge) **uncapped** read result to a local file, in

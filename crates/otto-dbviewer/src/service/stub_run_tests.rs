@@ -88,6 +88,19 @@ impl Driver for Stub {
                 ..QueryResult::empty()
             });
         }
+        if s.contains("big_cells") {
+            return Ok(QueryResult {
+                columns: vec![
+                    crate::types::Column::new("a"),
+                    crate::types::Column::new("b"),
+                ],
+                rows: vec![
+                    vec![json!("é".repeat(100_000)), json!("twenty chars exactly")],
+                    vec![json!({"k": "v".repeat(600)}), json!({"k": 1})],
+                ],
+                ..QueryResult::empty()
+            });
+        }
         if s.contains("information_schema.columns") {
             return Ok(rows(vec![vec![json!("id")]]));
         }
@@ -315,4 +328,26 @@ async fn widget_refreshes_write_no_history() {
         fx.svc.run_widget(&widget.id, &fx.user).await.unwrap();
     }
     assert!(fx.svc.list_history(&conn, 10).await.unwrap().is_empty());
+}
+
+/// C-608: an agent's read clips each long cell and says how long it was.
+#[tokio::test]
+async fn agent_reads_clip_long_cells() {
+    let (fx, _stub, conn) = setup(Engine::Mysql, ConnectionKind::Mysql).await;
+    let req = QueryRequest {
+        statement: "SELECT * FROM big_cells".into(),
+        ..QueryRequest::default()
+    };
+    let res = fx.svc.run_read_only(&conn, &fx.user, &req).await.unwrap();
+    let text = res.rows[0][0].as_str().unwrap();
+    assert_eq!(
+        text,
+        format!("{}… [100000 chars total]", "é".repeat(MCP_CELL_CHARS))
+    );
+    assert_eq!(res.rows[0][1], json!("twenty chars exactly"));
+    assert!(res.rows[1][0]
+        .as_str()
+        .unwrap()
+        .ends_with("… [608 chars total]"));
+    assert_eq!(res.rows[1][1], json!({"k": 1}));
 }
