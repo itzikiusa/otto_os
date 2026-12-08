@@ -44,11 +44,20 @@ export function toFilterVal(value: unknown): FilterVal {
   return { raw: String(value), numeric: false, isNull: false };
 }
 
-/** Parse a value typed into the filter bar (numbers stay bare, NULL → IS NULL). */
-export function parseFilterValText(text: string): FilterVal {
+const NUM_TYPE_RE =
+  /^(?:nullable\()?\s*(?:u?int\d*|(?:tiny|small|medium|big)?int(?:eger)?|serial|bigserial|smallserial|dec(?:imal)?|numeric|number|float\d*|double(?: precision)?|real|money|decimal\d*)\b/i;
+/** Whether an engine type hint names a numeric column (int4, DECIMAL(10,2), Nullable(UInt64)…). */
+export function isNumericType(typeHint: string): boolean {
+  return NUM_TYPE_RE.test(typeHint.trim());
+}
+
+/** Parse a value typed into the filter bar (NULL → IS NULL). Digits stay a bare
+ *  number only on a numeric column, or — type unknown — without a leading zero:
+ *  `00123` on a VARCHAR zip is a string, never `= 00123`. */
+export function parseFilterValText(text: string, typeHint?: string | null): FilterVal {
   const t = text.trim();
   if (t.toUpperCase() === 'NULL') return { raw: 'NULL', numeric: false, isNull: true };
-  if (/^-?\d+(\.\d+)?$/.test(t)) return { raw: t, numeric: true, isNull: false };
+  if (/^-?\d+(\.\d+)?$/.test(t) && (typeHint ? isNumericType(typeHint) : !/^-?0\d/.test(t))) return { raw: t, numeric: true, isNull: false };
   return { raw: text, numeric: false, isNull: false };
 }
 

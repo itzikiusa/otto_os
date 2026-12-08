@@ -1135,7 +1135,8 @@
   function submitFilterValue(i: number): void {
     const text = (addValText[i] ?? '').trim();
     if (!text) return;
-    database.addFilterValue(i, text);
+    const c = database.filters[i];
+    database.chips.addFilterValue(i, text, c?.kind === 'col' ? result?.columns.find((x) => x.name === c.column)?.type_hint : null);
     addValText[i] = '';
   }
 

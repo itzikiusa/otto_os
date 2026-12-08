@@ -4,6 +4,7 @@
 // Self-contained on purpose (node:test imports it directly, without a bundler).
 export { columnZone, type ColumnZone } from './temporal-zone.ts';
 import { bsonScalar } from '../../lib/jsonTree/bson.ts';
+import { isNumericType } from '../../lib/database/filter-chips.ts';
 
 /** Structured (object/array) and not a one-key Extended-JSON scalar sentinel
  *  (`{"$oid": …}`, `{"$date": …}` …) — the classification `isComplex` makes in
@@ -19,8 +20,6 @@ function isComplex(v: unknown): boolean {
  *  figures, JSON as a link-styled summary, everything else left-aligned. */
 export type ColumnKind = 'num' | 'bool' | 'json' | 'time' | 'text';
 
-const NUM_RE =
-  /^(?:nullable\()?\s*(?:u?int\d*|(?:tiny|small|medium|big)?int(?:eger)?|serial|bigserial|smallserial|dec(?:imal)?|numeric|number|float\d*|double(?: precision)?|real|money|decimal\d*)\b/i;
 const BOOL_RE = /^(?:nullable\()?\s*(?:bool(?:ean)?|bit\(1\)|tinyint\(1\))/i;
 const TIME_RE = /^(?:nullable\()?\s*(?:date(?:time\d*)?|timestamp(?:tz)?|time(?:tz)?|interval|year)\b/i;
 const JSON_RE = /^(?:nullable\()?\s*(?:jsonb?|object|array|map|tuple)\b/i;
@@ -35,7 +34,7 @@ export function columnKind(typeHint: string | null | undefined, sample: unknown[
   const t = (typeHint ?? '').trim();
   if (t) {
     if (BOOL_RE.test(t)) return 'bool';
-    if (NUM_RE.test(t)) return 'num';
+    if (isNumericType(t)) return 'num';
     if (TIME_RE.test(t)) return 'time';
     if (JSON_RE.test(t)) return 'json';
     return 'text';
