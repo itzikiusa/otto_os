@@ -127,3 +127,19 @@ test('Filter on the server adds a WHERE chip and re-runs; the bar names where it
   expect(queries.at(-1)?.statement).toMatch(/\(status = 'paid'\) AND \(`status` <> 'paid'/);
   await expect(bar).toContainText('filtered on the server');
 });
+
+// E3 leftover (C-218): Shift+click secondary sort keys survive a tab switch.
+test('secondary sort keys come back with their tab', async ({ page }, info) => {
+  test.skip(info.project.name !== 'desktop-browser', 'desktop-browser only');
+  await open(page, 'xu1-sort');
+  await type(page, 'SELECT * FROM shop.orders LIMIT 5');
+  await page.locator('.btn.small.primary', { hasText: 'Run' }).first().click();
+  const head = (name: string) => page.locator('.grid thead th').filter({ has: page.locator('.th-name', { hasText: new RegExp(`^${name}$`) }) });
+  await head('status').locator('.th-sort').click();
+  await head('total').locator('.th-sort').click({ modifiers: ['Shift'] });
+  await expect(head('total').locator('.th-sort-ind')).toHaveText('▲2');
+  await page.getByRole('button', { name: 'New query tab' }).click();
+  await page.getByRole('tab', { name: /^orders/ }).click();
+  await expect(head('status').locator('.th-sort-ind')).toHaveText('▲');
+  await expect(head('total').locator('.th-sort-ind')).toHaveText('▲2');
+});

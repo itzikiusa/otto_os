@@ -335,6 +335,7 @@
       search: searchInput,
       sortCol,
       sortDir,
+      sortThen,
       colFilters: colFiltersInput,
       pending: parkOpenEditors(flow), // a half-typed cell / viewer edit survives the switch
     };
@@ -360,7 +361,7 @@
       const saved = key ? takeGridState<RowPatch>(key) : null;
       if (saved && saved.colKey === colKey) {
         setSearch(saved.search);
-        [sortCol, sortDir, sortThen] = [saved.sortCol, saved.sortDir, []];
+        [sortCol, sortDir, sortThen] = [saved.sortCol, saved.sortDir, saved.sortThen ?? []];
         setColFilters(saved.colFilters);
         filterRow = Object.values(saved.colFilters).some((v) => v.trim() !== '');
         detailIdx = null; expansion = newExpansionState();

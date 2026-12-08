@@ -14,6 +14,8 @@ export interface GridTabState<P = unknown> {
   search: string;
   sortCol: number | null;
   sortDir: 'asc' | 'desc' | null;
+  /** Shift+click secondary sort keys (C-218). */
+  sortThen?: { col: number; dir: 'asc' | 'desc' }[];
   colFilters: Record<number, string>;
   /** Un-applied cell edits (EditFlow.pending), row index → patch. */
   pending: Map<number, P>;
