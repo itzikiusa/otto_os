@@ -12,7 +12,7 @@ test('G-261: sides are named by what they are for each operation', () => {
   assert.equal(rebase.ours.name, 'main');
   assert.equal(sideLabel(rebase.ours), 'main (the base you are rebasing onto)');
   assert.equal(rebase.theirs.name, 'your commit abc1234');
-  assert.equal(sideLabel(rebase.theirs), 'your commit abc1234 (your commit “Add login”)');
+  assert.equal(sideLabel(rebase.theirs), 'your commit abc1234 (“Add login”)');
   assert.equal(conflictSides('rebase', null, 'feature', null, null).theirs.role, 'your commit on feature');
 
   assert.equal(sideLabel(conflictSides('cherry_pick', 'main', 'cherry-pick 1a2b3c').theirs), 'cherry-pick 1a2b3c (the commit being picked)');

@@ -29,7 +29,7 @@ export function conflictSides(
       ours: { name: ours || 'upstream', role: 'the base you are rebasing onto' },
       theirs: {
         name: sha ? `your commit ${sha}` : 'your commit',
-        role: step?.subject ? `your commit “${step.subject}”` : `your commit${source && source !== 'rebase' ? ` on ${source}` : ''}`,
+        role: step?.subject ? `“${step.subject}”` : `your commit${source && source !== 'rebase' ? ` on ${source}` : ''}`,
       },
     };
   }
