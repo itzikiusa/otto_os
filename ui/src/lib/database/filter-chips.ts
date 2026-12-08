@@ -63,7 +63,8 @@ function quoteFilterVal(v: FilterVal, engine: EngineLike): string {
  * `IS [NOT] NULL`. Identifier quoting, string escaping and boolean literals
  * follow the engine (`sql-dialect.ts`); no engine = MySQL style (labels). */
 export function condToSql(c: FilterCond, engine: EngineLike = null): string {
-  if (c.kind === 'raw') return c.text.trim();
+  // Chips are joined with AND: a hand-written `a = 1 OR a = 2` must stay one group.
+  if (c.kind === 'raw') return oneGroup(c.text.trim()) ? c.text.trim() : `(${c.text.trim()})`;
   const col = quoteIdent(engine, c.column);
   const quote = (v: FilterVal): string => quoteFilterVal(v, engine);
   const nonNull = c.values.filter((v) => !v.isNull);
@@ -79,8 +80,64 @@ export function condToSql(c: FilterCond, engine: EngineLike = null): string {
     if (nonNull.length === 1) parts.push(`${col} <> ${quote(nonNull[0])}`);
     else if (nonNull.length > 1) parts.push(`${col} NOT IN (${nonNull.map(quote).join(', ')})`);
     if (hasNull) parts.push(`${col} IS NOT NULL`);
-    return parts.join(' AND ');
+    // SQL drops NULL rows from <> / NOT IN; keep them, as the grid's preview does.
+    if (hasNull || parts.length === 0) return parts.join(' AND ');
+    return `(${parts[0]} OR ${col} IS NULL)`;
   }
+}
+
+/** Whether `t` is already one parenthesised group: `(…)` whose first `(` closes at the end. */
+function oneGroup(t: string): boolean {
+  let depth = 0;
+  for (let i = 0; i < t.length; i++) {
+    if (t[i] === '(') depth++;
+    else if (t[i] === ')' && --depth === 0) return i === t.length - 1 && t[0] === '(';
+  }
+  return false;
+}
+
+/** A column chip compiled for the grid's client-side narrowing: Set lookups,
+ *  so filtering 100k loaded rows never re-scans the chip's values per row. */
+export interface CompiledChip {
+  ci: number;
+  op: 'in' | 'not_in';
+  hasNull: boolean;
+  bools: Set<boolean>;
+  strVals: Set<string>;
+}
+
+/** Compile a column chip whose column sits at result index `ci`. */
+export function compileChip(c: Extract<FilterCond, { kind: 'col' }>, ci: number): CompiledChip {
+  const out: CompiledChip = { ci, op: c.op, hasNull: false, bools: new Set(), strVals: new Set() };
+  for (const v of c.values) {
+    if (v.isNull) out.hasNull = true;
+    else if (typeof v.bool === 'boolean') out.bools.add(v.bool);
+    else out.strVals.add(v.raw);
+  }
+  return out;
+}
+
+/** Whether a loaded row passes every compiled chip — the same rows the chip's
+ *  SQL (`condToSql`) returns on Run. `text` is the grid's `cellStr`. */
+export function chipsMatch(row: unknown[], chips: readonly CompiledChip[], text: (v: unknown) => string): boolean {
+  for (const c of chips) {
+    const cell = row[c.ci];
+    let inSet = false;
+    if (cell === null || cell === undefined) {
+      inSet = c.hasNull;
+    } else if (c.bools.size > 0 && typeof cell === 'boolean' && c.bools.has(cell)) {
+      inSet = true;
+    } else if (c.bools.size > 0 && typeof cell === 'number' && (cell === 0 || cell === 1) && c.bools.has(cell === 1)) {
+      inSet = true;
+    } else if (c.strVals.size > 0 && c.strVals.has(text(cell))) {
+      inSet = true;
+    } else if (c.bools.size > 0 && typeof cell === 'string') {
+      const lc = cell.toLowerCase();
+      inSet = ((lc === 'true' || lc === '1') && c.bools.has(true)) || ((lc === 'false' || lc === '0') && c.bools.has(false));
+    }
+    if (c.op === 'in' ? !inSet : inSet) return false;
+  }
+  return true;
 }
 
 /** Whether a result cell matches a chip value client-side (the grid narrows

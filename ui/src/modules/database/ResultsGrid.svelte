@@ -46,7 +46,7 @@
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { obviousWriteVerb } from '../../lib/database/sql-dialect';
   import { buildFilteredQuery, type FilterMode } from './query-filter';
-  import { filterValMatches, type FilterVal } from '../../lib/database/filter-chips';
+  import { chipsMatch, compileChip, type CompiledChip } from '../../lib/database/filter-chips';
   import { databaseAccessChild } from '../../lib/access-options';
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
   import type { QueryResult, DbForeignKey } from '../../lib/api/types';
@@ -65,6 +65,7 @@
   import { serverSortSql } from './server-sort';
   import { carryOrDrop, carryScope, parkOpenEditors, restorePending } from './pending-carry';
   import { hiddenCols } from './hidden-cols.svelte';
+  import { tableLayoutKey } from './grid-layout';
   import { binaryFilterOff } from '../../lib/database/binary-cells';
   import {
     colCellAt,
@@ -395,6 +396,11 @@
 
   // Engine behind this result (drives dialect for inline edits).
   const engine = $derived(hosted ? (database.capabilities?.engine ?? null) : null);
+  // A plain table view keeps its column layout per table (grid-layout.ts);
+  // anything else per tab. `hiddenNow` names only columns this result has.
+  const layoutKey = $derived(hosted ? tableLayoutKey(connectionId, statement, engine, ranNode) : null);
+  const hideScope = $derived(layoutKey ?? tabKey);
+  const hiddenNow = $derived(hosted ? hiddenCols.of(hideScope, colKey).filter((n) => colKey.split('\u0001').includes(n)) : []);
 
   // "Expand JSON" mode pretty-prints complex grid cells inline (GridView grows
   // its rows to a fixed taller height so the virtualization math stays exact).
@@ -525,65 +531,16 @@
   const activeChips = $derived(
     (hosted ? database.filters : []).filter((c) => c.kind === 'col' && c.values.length > 0),
   );
-  // Pre-compile each active filter chip into O(1) lookup Sets so filtering
-  // 100k rows never re-scans `c.values` per row.
-  interface CompiledChip {
-    ci: number;
-    op: 'in' | 'not_in';
-    hasNull: boolean;
-    bools: Set<boolean>;
-    strVals: Set<string>;
-    fallback: FilterVal[];
-  }
+  // Each active chip compiled into Set lookups (`compileChip`, filter-chips.ts).
   const compiledChips = $derived.by<CompiledChip[]>(() => {
     const out: CompiledChip[] = [];
     for (const c of activeChips) {
-      if (c.kind !== 'col') continue;
-      const ci = colIndexByName.get(c.column);
-      if (ci === undefined) continue;
-      const bools = new Set<boolean>();
-      const strVals = new Set<string>();
-      const fallback: FilterVal[] = [];
-      let hasNull = false;
-      for (const v of c.values) {
-        if (v === null || v === undefined) {
-          hasNull = true;
-        } else if (typeof v === 'boolean') {
-          bools.add(v);
-        } else if (typeof v === 'string' || typeof v === 'number') {
-          strVals.add(String(v));
-        } else {
-          fallback.push(v);
-        }
-      }
-      out.push({ ci, op: c.op, hasNull, bools, strVals, fallback });
+      const ci = c.kind === 'col' ? colIndexByName.get(c.column) : undefined;
+      if (c.kind === 'col' && ci !== undefined) out.push(compileChip(c, ci));
     }
     return out;
   });
-  function chipMatches(row: unknown[]): boolean {
-    for (const c of compiledChips) {
-      const cell = row[c.ci];
-      let inSet = false;
-      if (cell === null || cell === undefined) {
-        inSet = c.hasNull;
-      } else if (c.bools.size > 0 && typeof cell === 'boolean' && c.bools.has(cell)) {
-        inSet = true;
-      } else if (c.bools.size > 0 && typeof cell === 'number' && (cell === 0 || cell === 1) && c.bools.has(cell === 1)) {
-        inSet = true;
-      } else if (c.strVals.size > 0 && c.strVals.has(cellStr(cell))) {
-        inSet = true;
-      } else if (c.fallback.length > 0) {
-        inSet = c.fallback.some((v) => filterValMatches(cell, v, cellStr));
-      } else if (c.bools.size > 0 && typeof cell === 'string') {
-        const lc = cell.toLowerCase();
-        if ((lc === 'true' || lc === '1') && c.bools.has(true)) inSet = true;
-        else if ((lc === 'false' || lc === '0') && c.bools.has(false)) inSet = true;
-      }
-      if (c.op === 'in' && !inSet) return false;
-      if (c.op === 'not_in' && inSet) return false;
-    }
-    return true;
-  }
+  const chipMatches = (row: unknown[]): boolean => chipsMatch(row, compiledChips, cellStr);
 
   // ── Header filter row (per column, client-side) ──────────────────────────────
   // Toggled from the toolbar; each column gets a "contains" box (plus =exact,
@@ -1167,8 +1124,8 @@
             { label: 'Reset column layout', icon: 'undo' as const, disabled: !layout.hasCustomLayout, action: layout.resetLayout },
           ]
         : []),
-      ...(hosted && tabKey ? [{ separator: true as const }, { label: 'Hide column', icon: 'eyeOff' as const, disabled: hiddenCols.of(tabKey, colKey).length >= (result?.columns.length ?? 0) - 1, action: () => hiddenCols.hide(tabKey, colKey, col, (result?.columns ?? []).map((c) => c.name)) }] : []),
-      ...(hosted && hiddenCols.of(tabKey, colKey).length ? [{ label: `Show all columns (${hiddenCols.of(tabKey, colKey).length} hidden)`, icon: 'eye' as const, action: () => hiddenCols.showAll(tabKey, colKey) }] : []),
+      ...(hosted && tabKey ? [{ separator: true as const }, { label: 'Hide column', icon: 'eyeOff' as const, disabled: hiddenNow.length >= (result?.columns.length ?? 0) - 1, action: () => hiddenCols.hide(hideScope, colKey, col, (result?.columns ?? []).map((c) => c.name)) }] : []),
+      ...(hiddenNow.length ? [{ label: `Show all columns (${hiddenNow.length} hidden)`, icon: 'eye' as const, action: () => hiddenCols.showAll(hideScope, colKey) }] : []),
     ]);
   }
 
@@ -1913,7 +1870,7 @@
           {searchLc}
           {sortCol}
           {sortDir}
-          resetToken={colKey} hidden={hosted ? hiddenCols.of(tabKey, colKey) : []}
+          resetToken={colKey} hidden={hiddenNow} {layoutKey}
           filterRow={filterRow && !mini}
           colFilters={colFiltersInput}
           oncolfilter={setColFilter}

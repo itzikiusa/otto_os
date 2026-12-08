@@ -3,6 +3,7 @@
 
 // Self-contained on purpose (node:test imports it directly, without a bundler).
 export { columnZone, type ColumnZone } from './temporal-zone.ts';
+import { bsonScalar } from '../../lib/jsonTree/bson.ts';
 
 /** Structured (object/array) and not a one-key Extended-JSON scalar sentinel
  *  (`{"$oid": …}`, `{"$date": …}` …) — the classification `isComplex` makes in
@@ -145,4 +146,44 @@ export function highlightParts(text: string, needleLc: string | null): { t: stri
   }
   if (i < text.length) out.push({ t: text.slice(i), hit: false });
   return out.length ? out : [{ t: text, hit: false }];
+}
+
+export const MIN_CH = 6;
+const MAX_CH = 48;
+const WIDTH_SAMPLE = 200;
+
+/** Auto width (ch) of result column `ci`: header (name OR type — they sit on
+ *  two lines; one line in a mini grid) + cell content over up to 200 rows,
+ *  clamped to [MIN_CH, MAX_CH]. NULLs never widen a column. PK badge room is
+ *  reserved for EVERY column so the badge landing after the editability probe
+ *  can't reflow the header. */
+export function autoWidthCh(col: { name: string; type_hint?: string | null }, rows: readonly unknown[][], ci: number, mini: boolean): number {
+  let max = mini
+    ? col.name.length + (col.type_hint ? col.type_hint.length + 2 : 0)
+    : Math.max(col.name.length + 5, (col.type_hint ?? '').length + 1);
+  const n = Math.min(rows.length, WIDTH_SAMPLE);
+  for (let r = 0; r < n; r++) {
+    const v = rows[r][ci];
+    if (v === null || v === undefined) continue;
+    // Never serialize a complex value just to MEASURE it (a Mongo document can
+    // be ~90KB); sentinels measure by their rendered form, scalars exactly.
+    const b = bsonScalar(v);
+    const len = b !== null ? b.length : isComplex(v) ? MAX_CH : String(v).length;
+    if (len > max) max = len;
+    if (max >= MAX_CH) break; // already clamped
+  }
+  // +4 ch: the cell's 20px of horizontal padding plus a little air.
+  return Math.max(MIN_CH, Math.min(MAX_CH, max + 4));
+}
+
+/** First display position whose right edge is past `x` (binary search). */
+export function edgeAt(edges: readonly number[], x: number): number {
+  let lo = 0;
+  let hi = edges.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (edges[mid] < x) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
 }

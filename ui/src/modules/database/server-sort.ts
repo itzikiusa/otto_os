@@ -35,7 +35,14 @@ export function withServerOrder(
   // The scanner matches `order by` with one space only: any other spelling of
   // an existing ORDER BY would be left in place and doubled — refuse instead.
   if (/\border(?! by\b)\s+by\b/i.test(stripSqlComments(core))) return null;
-  const after = hits.find((h) => AFTER_ORDER.has(h.kw) && (!ob || h.idx > ob.idx));
+  // OFFSET / FETCH / FOR UPDATE are not scanner keywords: find them at depth 0
+  // (strings, comments and parenthesised groups blanked, offsets kept).
+  let flat = core.replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"|`[^`]*`|--[^\n]*|\/\*[\s\S]*?\*\//g, (s) => ' '.repeat(s.length));
+  for (let prev = ''; prev !== flat; ) [prev, flat] = [flat, flat.replace(/\([^()]*\)/g, (s) => ' '.repeat(s.length))];
+  const lockOrPage = [...flat.matchAll(/\s(offset|fetch|for)\b/gi)].map((m) => ({ kw: m[1], idx: m.index + 1 }));
+  const after = [...hits, ...lockOrPage]
+    .filter((h) => (AFTER_ORDER.has(h.kw) || lockOrPage.includes(h)) && (!ob || h.idx > ob.idx))
+    .sort((x, y) => x.idx - y.idx)[0];
   const head = core.slice(0, ob ? ob.idx : after ? after.idx : core.length).trimEnd();
   const tail = after ? core.slice(after.idx).trim() : '';
   return tail ? `${head}\n${order}\n${tail}` : `${head}\n${order}`;

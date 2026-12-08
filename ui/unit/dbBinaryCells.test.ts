@@ -57,7 +57,7 @@ for (const c of CASES) {
   test(`${c.engine}: UPDATE targets a binary primary key by its bytes`, () => {
     const { sqlAdapter } = sqlModule();
     const { sql } = sqlAdapter.buildUpdate([{ rowIdx: 0, patch: { cells: new Map([[2, 'c.bin']]) } }], ctxFor(c.engine, c.key, c.blob));
-    assert.equal(sql, `UPDATE ${c.ref} SET ${c.q('name')} = 'c.bin' WHERE ${c.q('id')} = ${c.dec(KEY)};`);
+    assert.equal(sql, `UPDATE ${c.ref} SET ${c.q('name')} = 'c.bin' WHERE ${c.q('id')} = ${c.dec(KEY)} AND ${c.q('name')} = 'a.bin';`);
   });
 
   test(`${c.engine}: DELETE targets binary primary keys by their bytes`, () => {

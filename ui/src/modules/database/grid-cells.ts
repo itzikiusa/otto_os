@@ -125,3 +125,20 @@ export function buildCell(v: unknown, idx: number, ci: number, pos: number, o: C
   td.dataset.k = k;
   return td;
 }
+
+/** Whether two row signatures hold the same values, element by element. */
+export function sameSig(a: unknown[], b: unknown[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+/** A spacer cell standing for `span` columns outside the column window. */
+export function hpadCell(span: number): HTMLTableCellElement {
+  const td = document.createElement('td');
+  td.className = 'hpad';
+  td.colSpan = span;
+  td.setAttribute('aria-hidden', 'true');
+  td.dataset.findSkip = '';
+  return td;
+}

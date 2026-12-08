@@ -23,7 +23,7 @@ import {
   type RowPatch,
   type TypedValue,
 } from './edit-types';
-import { parseSimpleSelect, qid, scopeDatabase, typedCellDraft, valueLiteral, whereByPk } from './edit-sql';
+import { editKey, parseSimpleSelect, qid, scopeDatabase, typedCellDraft, valueLiteral, whereByPk } from './edit-sql';
 import { mongoCollectionForEdit, mongoStatementId } from './edit-mongo';
 import { InsertFlow } from './insert-flow.svelte';
 import { applyPatchAtPath, flattenPaths, valueKind } from '../../lib/jsonTree/expansion-plan';
@@ -92,6 +92,7 @@ export class EditFlow {
   editDb: string | null = $state(null);
   editTable: string | null = $state(null);
   editPkCols: string[] = $state([]); // pk column name(s) (when editable)
+  editByUniqueKey: boolean = $state(false); // editPkCols is a unique NOT NULL index, not the PK
   editReason: string | null = $state(null); // why editing is unavailable
   // Foreign keys of the resolved single-table result (0003a in-grid FK nav).
   // Populated alongside the PK in resolveTarget; reused (no extra fetch).
@@ -235,21 +236,13 @@ export class EditFlow {
     const path = `db:${dbName}/table:${table}`;
     const detail = database.objects?.peekObject?.(path, conn) ?? (await database.fetchObject(path));
     if (gen !== this.targetGen || !detail) return;
-    // Need a primary key (one or more columns), all present in the result so
-    // we can target the exact row. Composite keys are supported.
-    if (detail.primary_key.length === 0) {
-      this.editReason = `“${table}” has no primary key, so rows can’t be safely targeted for edits.`;
-      return;
-    }
-    const missing = detail.primary_key.filter((pk) => !cols.some((c) => c.name === pk));
-    if (missing.length > 0) {
-      const pkWord = detail.primary_key.length > 1 ? 'columns' : 'column';
-      this.editReason = `Include the primary key ${pkWord} (${detail.primary_key.join(', ')}) in your SELECT to enable editing.`;
-      return;
-    }
+    // The row key (`editKey`): the primary key, else a unique NOT NULL index.
+    const key = editKey(detail, cols, table);
+    if ('reason' in key) return void (this.editReason = key.reason);
     this.editDb = dbName;
     this.editTable = table;
-    this.editPkCols = detail.primary_key;
+    this.editPkCols = key.cols;
+    this.editByUniqueKey = key.unique;
     this.editFks = detail.foreign_keys ?? [];
     this.editReason = null;
   }
@@ -347,18 +340,17 @@ export class EditFlow {
     return !!col?.name && !col.binary && (!this.editPkCols.includes(col.name) || (this.engine === 'mongodb' && col.name === '_id'));
   }
 
-  beginEdit(rowIdx: number, colIdx: number): void {
+  beginEdit(rowIdx: number, colIdx: number, seed?: string): void {
     if (!this.isEditableCell(colIdx) || this.reviewSql) return;
     // Re-editing a parked cell resumes its draft, not the stored value; the
     // Set-NULL/empty sentinels resume as an empty input.
     const parked = this.pendingValue(rowIdx, colIdx);
     const draft = parked === SET_NULL || parked === SET_EMPTY ? '' : parked;
     const v = this.liveRows[rowIdx]?.[colIdx];
-    this.editing = {
-      rowIdx,
-      colIdx,
-      value: draft ?? (v === null || v === undefined ? '' : cellStr(v)),
-    };
+    const value = seed ?? draft ?? (v === null || v === undefined ? '' : cellStr(v)); // seed: type-to-edit
+    if (!/[\r\n]/.test(value)) return void (this.editing = { rowIdx, colIdx, value });
+    this.openCell(v, rowIdx, colIdx); // a one-line <input> strips line breaks: edit in the viewer
+    this.startViewerEdit(value);
   }
   cancelEdit(): void { this.editing = null; }
 
@@ -1011,13 +1003,13 @@ export class EditFlow {
     }
   }
 
-  startViewerEdit(): void {
+  startViewerEdit(draft?: string): void {
     if (!this.viewer?.edit) return;
     const prev = this.liveRows[this.viewer.edit.rowIdx]?.[this.viewer.edit.colIdx];
     // Seed the draft with what the cell actually holds: pretty JSON for
     // complex values, the raw string for scalars, empty for NULL.
     this.viewerDraft =
-      prev === null || prev === undefined ? '' : isComplex(prev) ? prettyJson(prev) : cellStr(prev);
+      draft ?? (prev === null || prev === undefined ? '' : isComplex(prev) ? prettyJson(prev) : cellStr(prev));
     this.viewerErr = null;
     this.viewerEditing = true;
   }

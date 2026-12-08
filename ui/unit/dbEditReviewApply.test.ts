@@ -212,6 +212,10 @@ test('reviewBatchSql wraps only multi-statement MySQL / Postgres reviews that ma
   assert.equal(reviewBatch.reviewBatchSql('mysql', `START TRANSACTION;\n${two}\nCOMMIT;`).atomic, false);
   // A `;` inside a string literal is not a statement break.
   assert.equal(reviewBatch.reviewBatchSql('mysql', "UPDATE t SET v = 'a;b' WHERE id = 1;").atomic, false);
+  // C-260: "; end" / "; commit" inside a value is data, not transaction control.
+  assert.equal(reviewBatch.reviewBatchSql('mysql', "UPDATE t SET v = 'done; end of shift' WHERE id = 1;\nUPDATE t SET v = 'a; commit later' WHERE id = 2;").atomic, true);
+  assert.equal(reviewBatch.reviewBatchSql('postgres', `BEGIN;\n${two}`).atomic, false);
+  assert.equal(reviewBatch.reviewBatchSql('postgres', `${two}\nSAVEPOINT s;`).atomic, false);
 });
 
 test('completedRows: a row split over several statements counts only once all of them ran', () => {

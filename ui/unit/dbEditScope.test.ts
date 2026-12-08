@@ -116,6 +116,44 @@ test('Postgres mutation builder quotes the resolved source table, not its unquot
     const target={...parseSimpleSelect(`SELECT id, name FROM ${source}`,'postgres'),pkCols:['id']};
     const ctx={engine:'postgres',target,columns:[{name:'id'},{name:'name'}],liveRows:[[1,'source']],qid:(s:string)=>qid('postgres',s)};
     const update=sqlAdapter.buildUpdate([{rowIdx:0,patch:{cells:new Map([[1,'changed']])}}],ctx);
-    assert.equal(update.sql,`UPDATE ${expected} SET "name" = 'changed' WHERE "id" = 1;`);
+    assert.equal(update.sql,`UPDATE ${expected} SET "name" = 'changed' WHERE "id" = 1 AND "name" = 'source';`);
   }
+});
+
+// C-266: every edited column must still hold the loaded value, so a row changed
+// since the result loaded matches nothing instead of being overwritten.
+test('UPDATE guards each edited column with its loaded value', () => {
+  const {sqlAdapter}=sqlModule();
+  const ctx={engine:'mysql',target:{db:'app',table:'t',pkCols:['id']},
+    columns:[{name:'id'},{name:'name'},{name:'note'},{name:'score',type_hint:'DOUBLE'},{name:'at',type_hint:'TIMESTAMP'}],
+    liveRows:[[1,"o'neil",null,0.5,'2026-01-01 00:00:00']],qid:(s: string)=>s};
+  const cells=new Map([[1,'x'],[2,'y'],[3,'1'],[4,'2026-02-02 00:00:00']]);
+  assert.equal(sqlAdapter.buildUpdate([{rowIdx:0,patch:{cells}}],ctx).sql,
+    "UPDATE app.t SET name = 'x', note = 'y', score = 1, at = '2026-02-02 00:00:00' WHERE id = 1 AND name = 'o''neil' AND note IS NULL;");
+});
+
+// C-265: a typed decimal keeps every digit; exponent input still goes through Number().
+test('typedCellDraft keeps a decimal exactly as typed', () => {
+  const {typedCellDraft}=sqlModule();
+  assert.equal(typedCellDraft('mysql',{kind:'number',raw:'0.1234567890123456789'}),'0.1234567890123456789');
+  assert.equal(typedCellDraft('mysql',{kind:'number',raw:' -12345678901234567890.5 '}),'-12345678901234567890.5');
+  assert.equal(typedCellDraft('mysql',{kind:'number',raw:'1e3'}),'1000');
+});
+
+// C-268: a table without a primary key is editable through a unique index whose
+// columns are all NOT NULL and in the result; a nullable or partial one is not.
+test('a unique NOT NULL index stands in for a missing primary key', () => {
+  const { editKey } = sqlModule();
+  const cols = [{ name: 'email' }, { name: 'note' }];
+  const key = (indexes: unknown[], nullable = false, primary_key: string[] = []) =>
+    JSON.stringify(editKey({ primary_key, indexes, columns: [{ name: 'email', nullable }, { name: 'note', nullable: true }] }, cols, 't'));
+  assert.equal(key([{ name: 'u', columns: ['email'], unique: true }]), JSON.stringify({ cols: ['email'], unique: true }));
+  assert.equal(key([], false, ['email']), JSON.stringify({ cols: ['email'], unique: false }), 'the primary key wins');
+  assert.match(key([], false, ['id']), /Include the primary key column \(id\)/);
+  for (const k of [
+    key([{ name: 'u', columns: ['email'], unique: true }], true),
+    key([{ name: 'u', columns: ['email'], unique: true, definition: 'CREATE UNIQUE INDEX u ON t (email) WHERE note IS NULL' }]),
+    key([{ name: 'i', columns: ['email'], unique: false }]),
+    key([{ name: 'u', columns: ['gone'], unique: true }]),
+  ]) assert.match(k, /no primary key or unique NOT NULL key/);
 });

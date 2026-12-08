@@ -95,6 +95,13 @@ export function mongoLiteral(raw: string, prev: unknown): string {
   if ((typeof prev === 'boolean' || prev === null || prev === undefined) && (raw === 'true' || raw === 'false')) return raw;
   const oid = raw.match(/^(?:ObjectId\(\s*["']?)?([0-9a-fA-F]{24})(?:["']?\s*\))?$/);
   if (oid && prev !== null && typeof prev === 'object' && '$oid' in prev) return `{"$oid": ${JSON.stringify(oid[1])}}`;
+  // A Date / Long / Decimal keeps its BSON type, typed as shown (ISODate("…"),
+  // NumberLong("…")) or bare; the daemon's Extended JSON decoder refuses a bad value.
+  const sentinel = prev !== null && typeof prev === 'object' ? Object.keys(prev) : [];
+  if (sentinel.length === 1 && ['$date', '$numberLong', '$numberDecimal'].includes(sentinel[0])) {
+    const inner = raw.trim().match(/^(?:ISODate|NumberLong|NumberDecimal)\(\s*["']?(.*?)["']?\s*\)$/)?.[1] ?? raw.trim();
+    return `{"${sentinel[0]}": ${JSON.stringify(inner)}}`;
+  }
   if (isComplex(prev)) {
     try {
       JSON.parse(raw);
