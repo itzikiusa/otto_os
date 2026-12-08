@@ -14,6 +14,7 @@ import { plural } from '../plural';
 import type {
   BlameResp,
   CheckoutReq,
+  CommitDetail,
   PrDetail,
   PrListResp,
   PrState,
@@ -29,6 +30,14 @@ import type {
 } from './types';
 
 const repo = (repoId: string): string => `/repos/${encodeURIComponent(repoId)}`;
+
+/** Commit records never change: one read per (repo, sha), failures retried. */
+const commitDetails = new Map<string, Promise<CommitDetail>>();
+
+/** A commit's whole message: subject, a blank line, then the body. */
+export function fullMessage(d: Pick<CommitDetail, 'subject' | 'body'>): string {
+  return d.body ? `${d.subject}\n\n${d.body}` : d.subject;
+}
 
 /** `readRefs`: the refs, or why they couldn't be read. */
 export type RefsRead = { refs: RefsResp; error: null } | { refs: null; error: unknown };
@@ -114,6 +123,17 @@ export const gitApi = {
       opts?.signal,
     ),
   refs: (repoId: string): Promise<RefsResp> => api.get<RefsResp>(`${repo(repoId)}/refs`),
+  commitDetail: (repoId: string, sha: string): Promise<CommitDetail> => {
+    const key = `${repoId}:${sha}`;
+    let p = commitDetails.get(key);
+    if (!p) {
+      p = api.get<CommitDetail>(`${repo(repoId)}/commits/${encodeURIComponent(sha)}`);
+      p.catch(() => commitDetails.delete(key));
+      if (commitDetails.size > 500) commitDetails.clear();
+      commitDetails.set(key, p);
+    }
+    return p;
+  },
   /** The one `/refs` loader with one error policy: never throws, a failure
    *  comes back as `error` (the raw cause — show it via `loadErrorText`), and
    *  each caller decides only what a miss means on its own screen. */

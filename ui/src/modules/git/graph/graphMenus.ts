@@ -10,6 +10,7 @@ import { ui } from '../../../lib/stores/ui.svelte';
 import { splitRemoteRef } from '../refTracking';
 import { gitBridge } from '../../../lib/diff/gitBridge.svelte';
 import { git } from '../../../lib/stores/git.svelte';
+import { fullMessage, gitApi } from '../../../lib/api/git';
 import { openExternal } from '../../../lib/external';
 import { commitWebUrl, forgeLabel, forgeOf } from '../forgeLinks';
 import type { RefChip } from '../ref-menus';
@@ -169,7 +170,8 @@ export function createGraphMenus(h: GraphMenusHost, a: GraphActions) {
       {
         label: 'Copy commit message',
         icon: 'note',
-        action: () => void clip(c.subject, c.subject),
+        // The whole message (G-159); the subject alone if it can't be read.
+        action: () => void gitApi.commitDetail(h.repoId, c.sha).then(fullMessage, () => c.subject).then((m) => clip(m, c.subject)),
       },
     );
     // G-173: the commit's page on the forge.

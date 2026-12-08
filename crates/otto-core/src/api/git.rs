@@ -173,6 +173,23 @@ pub struct CommitInfo {
     pub refs: Vec<String>,
 }
 
+/// One commit's full record (`GET /repos/{id}/commits/{sha}`): the list rows
+/// (`CommitInfo`) carry only the subject.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CommitDetail {
+    pub sha: String,
+    pub subject: String,
+    /// The message after the subject line and its blank separator ("" if none).
+    pub body: String,
+    pub author_name: String,
+    pub author_email: String,
+    pub author_date: DateTime<Utc>,
+    pub committer_name: String,
+    pub committer_email: String,
+    pub committer_date: DateTime<Utc>,
+    pub parents: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RefBranch {
     pub name: String,
