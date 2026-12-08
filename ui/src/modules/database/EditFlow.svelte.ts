@@ -23,7 +23,7 @@ import {
   type RowPatch,
   type TypedValue,
 } from './edit-types';
-import { parseSimpleSelect, qid, scopeDatabase, typedCellDraft, valueLiteral, whereByPk } from './edit-sql';
+import { editKey, parseSimpleSelect, qid, scopeDatabase, typedCellDraft, valueLiteral, whereByPk } from './edit-sql';
 import { mongoCollectionForEdit, mongoStatementId } from './edit-mongo';
 import { InsertFlow } from './insert-flow.svelte';
 import { applyPatchAtPath, flattenPaths, valueKind } from '../../lib/jsonTree/expansion-plan';
@@ -236,28 +236,13 @@ export class EditFlow {
     const path = `db:${dbName}/table:${table}`;
     const detail = database.objects?.peekObject?.(path, conn) ?? (await database.fetchObject(path));
     if (gen !== this.targetGen || !detail) return;
-    // Need a primary key (one or more columns), all present in the result so
-    // we can target the exact row. Composite keys are supported. Without one, a
-    // unique index over NOT NULL columns in the result identifies a row as
-    // safely (a Postgres partial index — `… WHERE …` — does not).
-    const notNull = new Set(detail.columns.filter((c) => !c.nullable).map((c) => c.name));
-    const unique = detail.primary_key.length > 0 ? undefined : detail.indexes.find((ix) =>
-      ix.unique && ix.columns.length > 0 && !(typeof ix.definition === 'string' && /\bwhere\b/i.test(ix.definition))
-      && ix.columns.every((n) => notNull.has(n) && cols.some((c) => c.name === n)));
-    if (detail.primary_key.length === 0 && !unique) {
-      this.editReason = `“${table}” has no primary key or unique NOT NULL key in this result, so rows can’t be safely targeted for edits.`;
-      return;
-    }
-    const missing = detail.primary_key.filter((pk) => !cols.some((c) => c.name === pk));
-    if (missing.length > 0) {
-      const pkWord = detail.primary_key.length > 1 ? 'columns' : 'column';
-      this.editReason = `Include the primary key ${pkWord} (${detail.primary_key.join(', ')}) in your SELECT to enable editing.`;
-      return;
-    }
+    // The row key (`editKey`): the primary key, else a unique NOT NULL index.
+    const key = editKey(detail, cols, table);
+    if ('reason' in key) return void (this.editReason = key.reason);
     this.editDb = dbName;
     this.editTable = table;
-    this.editPkCols = unique?.columns ?? detail.primary_key;
-    this.editByUniqueKey = !!unique;
+    this.editPkCols = key.cols;
+    this.editByUniqueKey = key.unique;
     this.editFks = detail.foreign_keys ?? [];
     this.editReason = null;
   }
@@ -355,22 +340,17 @@ export class EditFlow {
     return !!col?.name && !col.binary && (!this.editPkCols.includes(col.name) || (this.engine === 'mongodb' && col.name === '_id'));
   }
 
-  beginEdit(rowIdx: number, colIdx: number): void {
+  beginEdit(rowIdx: number, colIdx: number, seed?: string): void {
     if (!this.isEditableCell(colIdx) || this.reviewSql) return;
     // Re-editing a parked cell resumes its draft, not the stored value; the
     // Set-NULL/empty sentinels resume as an empty input.
     const parked = this.pendingValue(rowIdx, colIdx);
     const draft = parked === SET_NULL || parked === SET_EMPTY ? '' : parked;
     const v = this.liveRows[rowIdx]?.[colIdx];
-    const value = draft ?? (v === null || v === undefined ? '' : cellStr(v));
-    // A one-line <input> strips line breaks: edit multi-line text in the viewer.
-    if (/[\r\n]/.test(value)) {
-      this.openCell(v, rowIdx, colIdx);
-      this.startViewerEdit();
-      this.viewerDraft = value;
-      return;
-    }
-    this.editing = { rowIdx, colIdx, value };
+    const value = seed ?? draft ?? (v === null || v === undefined ? '' : cellStr(v)); // seed: type-to-edit
+    if (!/[\r\n]/.test(value)) return void (this.editing = { rowIdx, colIdx, value });
+    this.openCell(v, rowIdx, colIdx); // a one-line <input> strips line breaks: edit in the viewer
+    this.startViewerEdit(value);
   }
   cancelEdit(): void { this.editing = null; }
 
@@ -1023,13 +1003,13 @@ export class EditFlow {
     }
   }
 
-  startViewerEdit(): void {
+  startViewerEdit(draft?: string): void {
     if (!this.viewer?.edit) return;
     const prev = this.liveRows[this.viewer.edit.rowIdx]?.[this.viewer.edit.colIdx];
     // Seed the draft with what the cell actually holds: pretty JSON for
     // complex values, the raw string for scalars, empty for NULL.
     this.viewerDraft =
-      prev === null || prev === undefined ? '' : isComplex(prev) ? prettyJson(prev) : cellStr(prev);
+      draft ?? (prev === null || prev === undefined ? '' : isComplex(prev) ? prettyJson(prev) : cellStr(prev));
     this.viewerErr = null;
     this.viewerEditing = true;
   }

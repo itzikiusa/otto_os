@@ -2,7 +2,7 @@
 // plus the UPDATE / DELETE / INSERT builders the edit flow used to inline. The
 // literal/identifier helpers are exported on their own because ResultsGrid's
 // FK navigation and the "WHERE pk IN (…)" copy build predicates with them too.
-import type { DbEngine } from '../../lib/api/types';
+import type { DbEngine, ObjectDetail } from '../../lib/api/types';
 import { backslashEscapes, binaryLiteral, boolLiteral, escapeSqlText, isBinaryType, quoteIdent } from '../../lib/database/sql-dialect.ts';
 import { cellStr, compactJson, isComplex, SET_EMPTY, SET_NULL } from './results-format';
 import type { DiffLine, EditAdapter, EditCtx, TypedValue } from './edit-types';
@@ -104,6 +104,29 @@ export function scopeDatabase(node: string | null | undefined): string | null {
   return n;
 }
 
+/** The columns that identify one row of `table` for edits, all present in
+ *  the result: its primary key (composite allowed), else the first unique
+ *  index over NOT NULL columns (a Postgres partial `… WHERE …` index does not
+ *  qualify) — or why there are none. */
+export function editKey(
+  detail: Pick<ObjectDetail, 'primary_key' | 'columns' | 'indexes'>,
+  cols: readonly { name: string }[],
+  table: string,
+): { cols: string[]; unique: boolean } | { reason: string } {
+  const has = (n: string) => cols.some((c) => c.name === n);
+  const pk = detail.primary_key;
+  if (pk.length > 0) {
+    if (pk.every(has)) return { cols: pk, unique: false };
+    return { reason: `Include the primary key ${pk.length > 1 ? 'columns' : 'column'} (${pk.join(', ')}) in your SELECT to enable editing.` };
+  }
+  const notNull = new Set(detail.columns.filter((c) => !c.nullable).map((c) => c.name));
+  const ix = detail.indexes.find((i) =>
+    i.unique && i.columns.length > 0 && !(typeof i.definition === 'string' && /\bwhere\b/i.test(i.definition))
+    && i.columns.every((n) => notNull.has(n) && has(n)));
+  if (ix) return { cols: ix.columns, unique: true };
+  return { reason: `“${table}” has no primary key or unique NOT NULL key in this result, so rows can’t be safely targeted for edits.` };
+}
+
 /** Parse a simple SELECT … FROM <table>. Returns {db, table} or null. */
 export function parseSimpleSelect(sql: string, engine: DbEngine | null = null): { db: string | null; table: string } | null {
   const s = sql.trim().replace(/;\s*$/, '');
@@ -145,7 +168,7 @@ function loadedGuard(ctx: EditCtx, rowIdx: number, ci: number): string | null {
   const v = ctx.liveRows[rowIdx][ci];
   const c = ctx.columns[ci];
   if (v === null || v === undefined) return `${ctx.qid(c.name)} IS NULL`;
-  if (c.binary || isComplex(v) || (typeof v === 'number' && !Number.isInteger(v))) return null;
+  if (isBinaryType(c.type_hint) || isComplex(v) || (typeof v === 'number' && !Number.isInteger(v))) return null;
   if (/float|double|real|time|date|json|xml|money|geo|point|interval|bit/i.test(c.type_hint ?? '')) return null;
   return `${ctx.qid(c.name)} = ${valueLiteral(ctx.engine, v, c.type_hint)}`;
 }
