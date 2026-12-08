@@ -136,13 +136,6 @@ pub(crate) enum SpawnClass {
     Remote,
 }
 
-/// One index-writing git per work tree at a time, held by the (detached)
-/// spawn itself: a dropped request used to release the route's repo lock
-/// while its git was still writing, and the next click died on
-/// `index.lock` (G-026).
-static WRITE_LOCKS: otto_core::keyed_lock::KeyedLocks<PathBuf> =
-    otto_core::keyed_lock::KeyedLocks::new();
-
 /// Bumped when a write/remote git exits: a status read keyed on it never
 /// joins a walk that started before the write (G-060).
 pub(crate) static WRITE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -162,29 +155,12 @@ fn remote_budget_secs() -> u64 {
     *V.get_or_init(|| env_secs("OTTO_GIT_REMOTE_TIMEOUT_SECS", 900))
 }
 
-/// An HTTP(S) transfer under 1 KB/s for this long is stalled and git ends it
-/// (`OTTO_GIT_STALL_SECS`, default 30) — the bound for a remote that accepts
-/// and never answers.
-pub(crate) fn stall_secs() -> u64 {
-    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *V.get_or_init(|| env_secs("OTTO_GIT_STALL_SECS", 30))
-}
-
 pub(crate) fn env_secs(key: &str, default: u64) -> u64 {
     std::env::var(key)
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|v| *v > 0)
         .unwrap_or(default)
-}
-
-/// A local write that runs the repo's hooks (commit / merge / rebase /
-/// cherry-pick / revert / am / checkout — [`HOOK_VERBS`]): a pre-commit that
-/// lints and tests legitimately passes 30 s, and the kill left a half-done
-/// operation (G-030). `OTTO_GIT_HOOK_TIMEOUT_SECS` overrides the 10 min.
-fn hook_budget_secs() -> u64 {
-    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *V.get_or_init(|| env_secs("OTTO_GIT_HOOK_TIMEOUT_SECS", 600))
 }
 
 fn budget_for(class: SpawnClass, verb: &str) -> std::time::Duration {
@@ -972,14 +948,6 @@ impl LocalGit {
         }
     }
 
-    /// Pin this handle to `repo_path` as the work-tree root (the git routes'
-    /// registered repos): a folder that stopped being a repository then fails
-    /// instead of status / discard / commit acting on the parent repository.
-    pub fn at_root(mut self) -> Self {
-        self.at_root = true;
-        self
-    }
-
     /// Mark this handle as acting on a person's request (see
     /// `person_initiated`): hooks from an in-work-tree `core.hooksPath` run.
     pub fn person_initiated(mut self) -> Self {
@@ -1167,7 +1135,6 @@ impl LocalGit {
             tracing::warn!(
                 repo = %self.repo_path.display(),
                 verb = verb_of(args),
-                argc = args.len(),
                 code = out.status.code(),
                 "git failed: {err}"
             );
@@ -1282,7 +1249,6 @@ impl LocalGit {
             tracing::warn!(
                 repo = %self.repo_path.display(),
                 verb = verb_of(&c.argv()),
-                argc = c.args.len(),
                 code = out.status.code(),
                 "git failed: {err}"
             );
@@ -1301,7 +1267,6 @@ impl LocalGit {
             tracing::warn!(
                 repo = %self.repo_path.display(),
                 verb = verb_of(&c.argv()),
-                argc = c.args.len(),
                 code = code,
                 "git failed: {err}"
             );
@@ -1327,7 +1292,6 @@ impl LocalGit {
             tracing::warn!(
                 repo = %self.repo_path.display(),
                 verb = verb_of(&c.argv()),
-                argc = c.args.len(),
                 code = code,
                 "git failed: {err}"
             );
@@ -1354,7 +1318,6 @@ impl LocalGit {
             tracing::warn!(
                 repo = %self.repo_path.display(),
                 verb = verb_of(&c.argv()),
-                argc = c.args.len(),
                 code = code,
                 "git failed: {err}"
             );
@@ -1455,7 +1418,7 @@ impl LocalGit {
         let serialize = class == SpawnClass::LocalWrite || verb == "pull";
         let collect = async move {
             let _write = match serialize {
-                true => Some(WRITE_LOCKS.lock(&repo).await),
+                true => Some(engine_safety::WRITE_LOCKS.lock(&repo).await),
                 false => None,
             };
             let in_worktree = match probe {
@@ -1593,23 +1556,6 @@ impl LocalGit {
                      process is running"
                 )))
             }
-        }
-    }
-
-    /// G-028: git removes `index.lock` on SIGTERM, but not after the SIGKILL a
-    /// stubborn hook earns. A lock created since our killed spawn started was
-    /// ours (no other git takes it while ours holds it): remove it, instead of
-    /// asking the person to find a terminal.
-    async fn remove_own_index_lock(&self, started: std::time::SystemTime) {
-        let Some(lock) = self.git_dir().await.map(|d| d.join("index.lock")) else {
-            return;
-        };
-        let ours = tokio::fs::metadata(&lock)
-            .await
-            .and_then(|m| m.modified())
-            .is_ok_and(|t| t >= started);
-        if ours && tokio::fs::remove_file(&lock).await.is_ok() {
-            tracing::warn!(repo = %self.repo_path.display(), "removed the index.lock a killed git left");
         }
     }
 
@@ -4080,7 +4026,6 @@ impl LocalGit {
             tracing::warn!(
                 repo = %self.repo_path.display(),
                 verb = verb_of(args),
-                argc = args.len(),
                 code = code,
                 "git failed: {e}"
             );
@@ -4491,44 +4436,6 @@ impl LocalGit {
         }
     }
 
-    /// G-013: a real merge silently replaces an IGNORED file that `source`
-    /// adds (`--no-overwrite-ignore` only guards fast-forwards). Refuse when
-    /// one is on disk, naming it.
-    async fn refuse_ignored_in_the_way(&self, source: &str) -> Result<()> {
-        let added = self
-            .exec_text(&GitCmd::read(&[
-                "diff",
-                "--name-only",
-                "-z",
-                "--no-renames",
-                "--diff-filter=A",
-                &format!("HEAD...{source}"),
-            ]))
-            .await?;
-        let stdin: Vec<u8> = nul_records(&added)
-            .filter(|p| self.repo_path.join(p).exists())
-            .flat_map(|p| p.bytes().chain([0]))
-            .collect();
-        if stdin.is_empty() {
-            return Ok(());
-        }
-        let (_, out, ..) = self
-            .exec(
-                &GitCmd::read(&["check-ignore", "-z", "--stdin"]),
-                Some(&stdin),
-            )
-            .await?;
-        let out = String::from_utf8_lossy(&out);
-        let ignored: Vec<&str> = nul_records(&out).collect();
-        if ignored.is_empty() {
-            return Ok(());
-        }
-        Err(Error::Conflict(format!(
-            "the merge would overwrite ignored files: {} — move them aside first",
-            ignored.join(", ")
-        )))
-    }
-
     /// [`Self::merge_branch`] after the dirty-tree decision. `stash` is the
     /// auto-stash taken for this merge: popped (by SHA) after a clean merge,
     /// kept with a note on conflicts. An `Err` pops nothing — the caller
@@ -4857,30 +4764,8 @@ impl LocalGit {
         allow_markers: bool,
     ) -> Result<()> {
         let (ours, theirs) = self.conflict_sides(path).await?;
-        let check_markers = side == "keep" && !allow_markers;
-        let expected = expected_fingerprint.filter(|s| !s.is_empty());
-        if check_markers || expected.is_some() {
-            let abs = self.confined_worktree_file(path, false).await?;
-            let (present, bytes) = match tokio::fs::read(&abs).await {
-                Ok(b) => (true, b),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, Vec::new()),
-                Err(e) => return Err(Error::Internal(format!("read {path}: {e}"))),
-            };
-            if expected.is_some_and(|e| e != Self::hash_worktree_bytes(present, &bytes)) {
-                return Err(Error::Conflict(format!(
-                    "{path} changed on disk since this conflict view opened — reload before resolving"
-                )));
-            }
-            let marker = String::from_utf8_lossy(&bytes)
-                .lines()
-                .position(|l| l.starts_with("<<<<<<<") || l.starts_with(">>>>>>>"));
-            if let Some(n) = marker.filter(|_| check_markers) {
-                return Err(Error::Conflict(format!(
-                    "{path} still holds conflict markers (line {}) — fix them, or mark it resolved anyway",
-                    n + 1
-                )));
-            }
-        }
+        self.refuse_stale_or_marked(path, side, expected_fingerprint, allow_markers)
+            .await?;
         let delete = match side {
             "ours" => !ours,
             "theirs" => !theirs,
@@ -5371,6 +5256,11 @@ mod tests;
 #[cfg(test)]
 #[path = "local/sweep_ignored_tests.rs"]
 mod sweep_ignored_tests;
+
+#[path = "local/engine_safety.rs"]
+mod engine_safety;
+use engine_safety::hook_budget_secs;
+pub(crate) use engine_safety::stall_secs;
 
 #[cfg(test)]
 #[path = "local/engine_safety_tests.rs"]

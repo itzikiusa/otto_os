@@ -715,17 +715,7 @@ pub(crate) async fn status_after_release(
     guard: tokio::sync::MutexGuard<'_, ()>,
 ) -> ApiResult<Json<RepoStatusResp>> {
     drop(guard);
-    Ok(Json(status_after_write(git).await))
-}
-
-/// The status a write that SUCCEEDED answers with. A failed read (a cold
-/// walk past its budget right after a checkout) must not turn the write into
-/// "Couldn't …" — the retry would then fail for another reason (G-035).
-pub(crate) async fn status_after_write(git: &LocalGit) -> RepoStatusResp {
-    git.status().await.unwrap_or_else(|e| RepoStatusResp {
-        status_error: Some(e.to_string()),
-        ..RepoStatusResp::default()
-    })
+    Ok(Json(git.status_after_write().await))
 }
 
 // ---------------------------------------------------------------------------
@@ -2560,7 +2550,6 @@ async fn repo_discard(
     let lock = repo_lock(&id);
     let _g = lock.lock().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
-    // G-001: everything discarded stays recoverable (and undoable) as a stash.
     let backup = git.discard_backup(&req.paths).await?;
     git.discard_with(&req.paths, req.keep_staged).await?;
     let mut st = status_after_release(&git, _g).await?;
@@ -2722,7 +2711,7 @@ async fn repo_pull(
         bg_s.worktree_files_changed(changed);
     });
     Ok(Json(serde_json::json!({
-        "status": status_after_write(&git).await,
+        "status": git.status_after_write().await,
         "note": note,
     })))
 }
@@ -2859,7 +2848,7 @@ async fn repo_checkout(
         let changed = crate::worktree_changes::changed_since(&bg_git, before).await;
         bg_s.worktree_files_changed(changed);
     });
-    Ok(Json(status_after_write(&git).await))
+    Ok(Json(git.status_after_write().await))
 }
 
 // ---------------------------------------------------------------------------
@@ -3370,7 +3359,7 @@ async fn repo_stash(
         let changed = crate::worktree_changes::changed_since(&bg_git, before).await;
         bg_s.worktree_files_changed(changed);
     });
-    Ok(Json(status_after_write(&git).await))
+    Ok(Json(git.status_after_write().await))
 }
 
 // ---------------------------------------------------------------------------
@@ -3488,16 +3477,9 @@ async fn repo_conflict_resolve(
     let lock = repo_lock(&id);
     let _g = lock.lock().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
+    let (fp, m) = (req.expected_fingerprint.as_deref(), req.allow_markers);
     match req.inner.side.as_deref() {
-        Some(side) => {
-            git.resolve_take_side(
-                &req.inner.path,
-                side,
-                req.expected_fingerprint.as_deref(),
-                req.allow_markers,
-            )
-            .await?
-        }
+        Some(side) => git.resolve_take_side(&req.inner.path, side, fp, m).await?,
         None => {
             git.write_resolution_checked(
                 &req.inner.path,

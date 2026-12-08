@@ -231,14 +231,17 @@ async fn a_failed_status_after_a_write_is_not_an_error() {
     .unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let st = crate::http::status_after_write(&LocalGit::new(&dir).with_git_bin(&shim)).await;
+    let st = LocalGit::new(&dir)
+        .with_git_bin(&shim)
+        .status_after_write()
+        .await;
     assert!(
         st.status_error
             .as_deref()
             .is_some_and(|e| e.contains("timed out")),
         "{st:?}"
     );
-    let ok = crate::http::status_after_write(&LocalGit::new(&dir)).await;
+    let ok = LocalGit::new(&dir).status_after_write().await;
     assert_eq!((ok.status_error, ok.branch.as_str()), (None, "main"));
 }
 
