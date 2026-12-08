@@ -31,7 +31,8 @@ import type {
   RunOutcome,
 } from './model';
 import { parseExplicitLimit } from './statement';
-import { isDdl } from '../../database/sql-util';
+import { countStatements, isDdl } from '../../database/sql-util';
+import { splitModeFor } from '../../database/sql-dialect';
 import type { DatabaseStore } from '../database.svelte';
 
 /** The DatabaseStore members this part reads and calls (its whole contract with the façade). */
@@ -183,6 +184,8 @@ export class DbQueryRunsStore {
       /** Row cap for THIS run instead of the persisted default (`rowLimit`) —
        *  an agent's `row_limit` must not rewrite the person's preference. */
       maxRows?: number;
+      /** Return the query plan instead of running it (Mongo's `explain`). */
+      explain?: boolean;
     },
   ): Promise<QueryResult | null> {
     const id = this.db.selectedConnId;
@@ -264,6 +267,7 @@ export class DbQueryRunsStore {
           // the server. Only sent when the toggle is explicitly on.
           ...(tabMask ? { mask: true } : {}),
           ...(readOnly ? { read_only: true } : {}),
+          ...(opts?.explain ? { explain: true } : {}),
         };
         return api.post<QueryResult>(`${this.db.connBase(id)}/query`, body, controller.signal);
       };
@@ -515,49 +519,37 @@ export class DbQueryRunsStore {
     }
   }
 
-  /**
-   * Run a real query plan for the active tab's statement: SQL engines prepend
-   * `EXPLAIN`; Mongo sends the `explain` flag (server `explain` command). The
-   * plan replaces the tab's result.
-   */
-  async runExplain(opts?: { readOnly?: boolean }): Promise<QueryResult | null> {
-    const id = this.db.selectedConnId;
-    const t = this.db.tab;
-    if (!id) {
-      toasts.error('No connection selected');
-      return null;
-    }
-    const stmt = t.statement.trim();
+  /** The one statement Explain works on: `statement` (what Run would send —
+   *  the selection, else the statement at the caret) or the tab's buffer.
+   *  Null (with a toast) when it is empty or still holds several statements,
+   *  so a trailing `DELETE` never rides along behind an `EXPLAIN`. */
+  private explainTarget(statement?: string): string | null {
+    const stmt = (statement ?? this.db.tab.statement).trim();
     if (!stmt) {
       toasts.error('Statement is empty');
       return null;
     }
-    const isSql = this.db.capabilities?.sql === true;
-    const accessEpoch=this.db.accessEpoch;
-    t.running = true;
-    t.error = null;
-    t.err_statement = null;
-    try {
-      const body: Record<string, unknown> = isSql
-        ? { statement: `EXPLAIN ${stmt}`, max_rows: this.db.rowLimit, node: this.db.activeDb || null }
-        : { statement: stmt, max_rows: this.db.rowLimit, node: this.db.activeDb || null, explain: true };
-      // An agent's Explain can't smuggle a write through `EXPLAIN ANALYZE …`.
-      if (opts?.readOnly) body.read_only = true;
-      const result = await api.post<QueryResult>(`${this.db.connBase(id)}/query`, body);
-      if(accessEpoch!==this.db.accessEpoch)return null;
-      this.db.conn.touchActivity?.(id);
-      this.installResult(t, result);
-      t.ran_statement = stmt;
-      t.ran_node = this.db.activeDb || null;
-      return result;
-    } catch (e) {
-      t.error = loadErrorText(e);
-      t.err_statement = stmt;
-      toastError('Couldn’t explain', e);
+    const mode = this.db.queryLanguage === 'redis' ? 'line' : splitModeFor(this.db.selectedConn?.kind);
+    if (countStatements(stmt, mode) > 1) {
+      toasts.error('Explain one statement at a time', 'Put the cursor in it or select it.');
       return null;
-    } finally {
-      t.running = false;
     }
+    return stmt;
+  }
+
+  /**
+   * Run a real query plan for one statement as an ordinary tracked run (Stop
+   * cancels it server-side): SQL engines prepend `EXPLAIN`, so the grid's
+   * `ran_statement` names the plan; Mongo sends the `explain` flag. The plan
+   * replaces the tab's result.
+   */
+  async runExplain(opts?: { readOnly?: boolean; statement?: string }): Promise<QueryResult | null> {
+    const stmt = this.explainTarget(opts?.statement);
+    if (stmt === null) return null;
+    const run = { transient: true, readOnly: opts?.readOnly };
+    return this.db.capabilities?.sql === true
+      ? this.runQuery(`EXPLAIN ${stmt}`, undefined, run)
+      : this.runQuery(stmt, undefined, { ...run, explain: true });
   }
 
   /**
@@ -567,18 +559,15 @@ export class DbQueryRunsStore {
    * Explain always shows something. The statement is EXPLAIN-wrapped server-side
    * (never executed raw), so this is read-only even on a guarded connection.
    */
-  async explainPlan(opts?: { readOnly?: boolean }): Promise<void> {
+  async explainPlan(opts?: { readOnly?: boolean; statement?: string }): Promise<void> {
     const accessEpoch=this.db.accessEpoch;
     const id = this.db.selectedConnId;
-    const stmt = this.db.tab.statement.trim();
     if (!id) {
       toasts.error('No connection selected');
       return;
     }
-    if (!stmt) {
-      toasts.error('Statement is empty');
-      return;
-    }
+    const stmt = this.explainTarget(opts?.statement);
+    if (stmt === null) return;
     try {
       const plan = await api.post<DbQueryPlan>(`${this.db.connBase(id)}/query-plan`, {
         statement: stmt,
@@ -593,7 +582,7 @@ export class DbQueryRunsStore {
       // back to the always-available raw EXPLAIN → grid path.
       if(accessEpoch!==this.db.accessEpoch)return;
       this.closePlan();
-      await this.runExplain(opts);
+      await this.runExplain({ ...opts, statement: stmt });
     }
   }
 

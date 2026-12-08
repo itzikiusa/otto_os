@@ -602,12 +602,12 @@
       execBase(tab.statement);
       return;
     }
-    // Run the selection if there is one, else the statement under the cursor.
-    execBase(
-      editorSel.text.trim()
-        ? editorSel.text
-        : statementAtCursor(tab.statement, editorSel.cursor, splitMode),
-    );
+    execBase(currentStatement());
+  }
+  /** The selection if there is one, else the statement under the cursor —
+   *  what Run sends, and what Explain explains. */
+  function currentStatement(): string {
+    return editorSel.text.trim() ? editorSel.text : statementAtCursor(tab.statement, editorSel.cursor, splitMode);
   }
 
   // Run the WHOLE buffer as one multi-statement batch (the backend splits it and
@@ -892,7 +892,7 @@
         hint: '⌥⌘E',
         disabled: !hasStatement || tab.running,
         title: 'Show the query plan (EXPLAIN) — a normalized tree with cost warnings (⌥⌘E)',
-        action: () => void database.explainPlan(),
+        action: () => void database.runs.explainPlan({ statement: currentStatement() }),
       });
     }
     items.push(
@@ -1052,7 +1052,7 @@
     // ⌥⌘E — show query plan (EXPLAIN).
     if (cmd && e.altKey && !e.shiftKey && e.code === 'KeyE') {
       e.preventDefault();
-      if (database.capabilities?.explain !== false && hasStatement && !tab.running) void database.explainPlan();
+      if (database.capabilities?.explain !== false && hasStatement && !tab.running) void database.runs.explainPlan({ statement: currentStatement() });
       return;
     }
     // ⇧⌘V — cycle the results view Grid → Vertical → JSON (stored as the tab's
