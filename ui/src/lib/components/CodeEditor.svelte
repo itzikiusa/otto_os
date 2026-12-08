@@ -25,10 +25,10 @@
   import { onDestroy, untrack } from 'svelte';
   import { EditorView, lineNumbers, keymap, drawSelection, placeholder as cmPlaceholder } from '@codemirror/view';
   import { EditorSelection, EditorState, Compartment, Prec, type Text, type StateEffect, type Extension } from '@codemirror/state';
-  import { defaultKeymap, insertNewlineAndIndent, selectAll } from '@codemirror/commands';
+  import { defaultKeymap, selectAll } from '@codemirror/commands';
   import { registerLiveParker, PERSIST_MAX_BYTES } from '../editor-history';
   import { search, searchKeymap, openSearchPanel } from '@codemirror/search';
-  import { closeCompletion, completionKeymap, completionStatus, selectedCompletion, type CompletionSource } from '@codemirror/autocomplete';
+  import { completionKeymap, type CompletionSource } from '@codemirror/autocomplete';
   import { lintGutter, lintKeymap, setDiagnostics } from '@codemirror/lint';
   import { indentOnInput, bracketMatching, foldKeymap, defaultHighlightStyle, syntaxHighlighting } from '@codemirror/language';
   import { oneDark, oneDarkTheme } from '@codemirror/theme-one-dark';
@@ -338,19 +338,7 @@
     if (keyContext.openFind === openEditorSearch) keyContext.openFind = null;
   }
 
-  // Enter on a suggestion equal to the word just typed (`FROM users⏎`) is a newline, not a no-op accept.
-  const enterOnTypedWord = Prec.highest(keymap.of([{ key: 'Enter', run: (v) => {
-    const c = completionStatus(v.state) === 'active' ? selectedCompletion(v.state) : null;
-    const text = c && (typeof c.apply === 'string' ? c.apply : c.apply ? null : c.label);
-    const head = v.state.selection.main.head;
-    if (!text || v.state.sliceDoc(head - text.length, head) !== text || /[\w$]/.test(v.state.sliceDoc(head - text.length - 1, head - text.length))) return false;
-    closeCompletion(v);
-    return insertNewlineAndIndent(v);
-  } }]));
-  const completionExt = (): Extension => {
-    const ext = createCompletionExtension(completionSource, autoTriggerGate, () => langExtOf(path, language));
-    return completionSource ? [enterOnTypedWord, ext] : ext;
-  };
+  const completionExt = (): Extension => createCompletionExtension(completionSource, autoTriggerGate, () => langExtOf(path, language));
   const submitKeymap = keymap.of([{ key: 'Mod-Enter', run: () => { if (!onsubmit) return false; changes.flush(); onsubmit(); return true; } }]);
   function openEditorSearch(): void { if (view) openSearchPanel(view); }
 
