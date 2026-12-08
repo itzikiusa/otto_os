@@ -289,17 +289,22 @@ impl Driver for MysqlDriver {
              WHERE LOWER(CAST(table_name AS CHAR)) LIKE LOWER(?) \
              AND table_schema NOT IN ('information_schema','performance_schema','mysql','sys')",
         );
-        if !req.all_schemas() {
+        // A typed `db.name` names its database, so it searches past the scope.
+        let (schema_pattern, pattern) = super::sql_common::search_patterns(&req.q);
+        let scoped = !req.all_schemas() && schema_pattern.is_none();
+        if scoped {
             sql.push_str(" AND table_schema = ?");
         }
+        if schema_pattern.is_some() {
+            sql.push_str(" AND LOWER(CAST(table_schema AS CHAR)) LIKE LOWER(?)");
+        }
         sql.push_str(" ORDER BY table_schema, table_name LIMIT ?");
-        let pattern = format!("%{}%", req.q);
         let q = sqlx::query_as::<_, (String, String, String)>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&pattern);
-        let q = if req.all_schemas() {
-            q
-        } else {
-            q.bind(req.schema.clone().unwrap_or_default())
+        let q = match schema_pattern {
+            Some(p) => q.bind(p),
+            None if scoped => q.bind(req.schema.clone().unwrap_or_default()),
+            None => q,
         };
         let rows = q
             .bind((limit + 1) as i64)

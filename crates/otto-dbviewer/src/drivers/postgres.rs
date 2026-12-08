@@ -343,18 +343,23 @@ impl Driver for PostgresDriver {
              AND n.nspname NOT IN ('pg_catalog','information_schema') \
              AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%'",
         );
-        if !req.all_schemas() {
+        // A typed `schema.name` names its schema, so it searches past the scope.
+        let (schema_pattern, pattern) = super::sql_common::search_patterns(&req.q);
+        let scoped = !req.all_schemas() && schema_pattern.is_none();
+        if scoped {
             sql.push_str(" AND n.nspname = $3");
         }
+        if schema_pattern.is_some() {
+            sql.push_str(" AND n.nspname ILIKE $3");
+        }
         sql.push_str(" ORDER BY n.nspname, c.relname LIMIT $2");
-        let pattern = format!("%{}%", req.q);
         let q = sqlx::query_as::<_, (String, String, String)>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&pattern)
             .bind((limit + 1) as i64);
-        let q = if req.all_schemas() {
-            q
-        } else {
-            q.bind(req.schema.clone().unwrap_or_default())
+        let q = match schema_pattern {
+            Some(p) => q.bind(p),
+            None if scoped => q.bind(req.schema.clone().unwrap_or_default()),
+            None => q,
         };
         let rows = q.fetch_all(&pool).await.map_err(types::upstream)?;
 

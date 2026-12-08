@@ -155,9 +155,40 @@ pub(crate) fn float_to_json(v: Option<f64>) -> Value {
     }
 }
 
+/// The LIKE patterns of an object search, as `(schema, name)`: a qualified
+/// query (`billing.inv`, `db.schema.table`) matches the schema by the segment
+/// before its last dot and the name by the part after it (C-315); a bare query
+/// matches the name only.
+pub(crate) fn search_patterns(q: &str) -> (Option<String>, String) {
+    match q.rsplit_once('.') {
+        Some((left, name)) => {
+            let schema = left.rsplit('.').next().unwrap_or(left);
+            (Some(format!("%{schema}%")), format!("%{name}%"))
+        }
+        None => (None, format!("%{q}%")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_patterns_split_a_qualified_name() {
+        assert_eq!(search_patterns("inv"), (None, "%inv%".into()));
+        assert_eq!(
+            search_patterns("billing.inv"),
+            (Some("%billing%".into()), "%inv%".into())
+        );
+        assert_eq!(
+            search_patterns("shop.billing.inv"),
+            (Some("%billing%".into()), "%inv%".into())
+        );
+        assert_eq!(
+            search_patterns("billing."),
+            (Some("%billing%".into()), "%%".into())
+        );
+    }
 
     #[test]
     fn acquire_error_names_the_pool_size_and_wait() {

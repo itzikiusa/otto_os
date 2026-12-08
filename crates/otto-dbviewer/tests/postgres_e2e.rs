@@ -823,3 +823,29 @@ async fn postgres_failed_timed_run_clears_its_timeout() {
     .await
     .expect("the export runs without the earlier tab timeout");
 }
+
+/// A qualified search (`schema.name`) filters by both parts and searches
+/// past a schema scope that names another schema (C-315).
+#[tokio::test]
+#[ignore]
+async fn postgres_search_accepts_qualified_names() {
+    if gated() {
+        return;
+    }
+    let req = otto_dbviewer::types::ObjectSearchReq {
+        q: "reporting.daily".into(),
+        schema: Some("public".into()),
+        scope: "schema".into(),
+        ..Default::default()
+    };
+    let res = PostgresDriver::default()
+        .search_objects(&cfg(), &req)
+        .await
+        .expect("search");
+    let hits: Vec<_> = res
+        .hits
+        .iter()
+        .map(|h| (h.schema.as_str(), h.name.as_str()))
+        .collect();
+    assert_eq!(hits, vec![("reporting", "daily_sales")]);
+}
