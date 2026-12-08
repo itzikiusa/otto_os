@@ -188,7 +188,22 @@ changes stay uncommitted in it. Two cases are shown first:
 
 When the folder's repository is not registered in Otto, the sheet says so and
 lists the changed files. Once created, the Summary links the pull request.
-One pull request per run.
+One pull request per run, or per repository (below).
+
+## Several repositories
+
+Start a flow in a folder that is not itself a repository but holds several
+side by side (services, up to three folders down) and it works over all of
+them. Each task works in one repository: the blueprint names it, and every
+file the task owns lies inside it. Tasks and the Checklist are grouped by
+repository. Verification, the gate and review run in a copy of the folder
+with every repository side by side, so a check that spans services can start
+them together; loose files in the folder (a compose file, shared docs) are
+copied in read-only and no task can own them. Fix tasks own one repository
+each. Summary lists the repositories the run wrote to, each with its own
+**Create pull request**, preview and link; one that fails to open leaves the
+others as they are. Moonshot is refused in such a folder: start it inside one
+repository. A flow started inside a repository works as before.
 
 ## Moonshot
 

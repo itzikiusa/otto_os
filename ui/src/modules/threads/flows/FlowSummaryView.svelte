@@ -9,17 +9,22 @@
   import Markdown from '../../agents/conversation/Markdown.svelte'; // ui-guards: allow — shared chat markdown
   import FlowBadge from './FlowBadge.svelte';
   import FlowPrSheet from './FlowPrSheet.svelte';
-  import { BET, TREND, betLedger, betOutcome, comparisonTrend, compactNumber, durationLabel, reviewRoundLabel, reviewRounds, reviewStop, timesLabel } from './flowModel';
+  import { BET, TREND, writtenRepos, betLedger, betOutcome, comparisonTrend, compactNumber, durationLabel, reviewRoundLabel, reviewRounds, reviewStop, timesLabel } from './flowModel';
   let { snap }: { snap: FlowRunSnapshot } = $props();
   const run = $derived(snap.run);
   const m = $derived(run.metrics ?? {});
   const res = $derived(m.resources ?? null);
   // The PR this run opened: from the run, or the one just created here
   // until the live update lands.
-  let created = $state.raw<FlowPullRequest | null>(null);
-  let sheet = $state(false);
-  const pr = $derived(run.pull_requests?.[0] ?? (created?.url ? created : null));
-  const canPr = $derived(run.status === 'completed' && !run.config.read_only && !pr);
+  // Over several repositories: one per repository the run wrote to.
+  let created = $state.raw<Record<string, FlowPullRequest>>({});
+  /** The open sheet's repository (`''` = the run's one repository). */
+  let sheet = $state<string | null>(null);
+  const repos = $derived(writtenRepos(snap));
+  const prFor = (repo: string): FlowPullRequest | null => run.pull_requests?.find((p) => (p.repo ?? '') === repo) ?? created[repo] ?? null;
+  const pr = $derived(repos.length ? null : prFor(''));
+  const finished = $derived(run.status === 'completed' && !run.config.read_only);
+  const canPr = $derived(finished && !repos.length && !pr);
   const rounds = $derived(reviewRounds(run));
   const stop = $derived(reviewStop(snap));
   const ledger = $derived(betLedger(snap));
@@ -53,13 +58,15 @@
   );
 </script>
 
-{#if sheet}
+{#if sheet !== null}
+  {@const repo = sheet}
   <FlowPrSheet
     runId={run.id}
-    onclose={() => (sheet = false)}
+    repo={repo || undefined}
+    onclose={() => (sheet = null)}
     oncreated={(row) => {
-      created = row;
-      sheet = false;
+      created = { ...created, [repo]: row };
+      sheet = null;
     }}
   />
 {/if}
@@ -69,7 +76,7 @@
     <div class="fsv-head">
       <h4>Summary</h4>
       {#if canPr}
-        <button class="btn primary small" onclick={() => (sheet = true)} data-testid="flow-create-pr">
+        <button class="btn primary small" onclick={() => (sheet = '')} data-testid="flow-create-pr">
           <Icon name="pr" size={13} /> Create pull request
         </button>
       {/if}
@@ -81,6 +88,27 @@
         </button>
         <p class="fsv-dim">The flow’s changes are still uncommitted in your checkout; <span class="mono">{pr.branch}</span> holds them.</p>
       </div>
+    {/if}
+    {#if repos.length}
+      <ul class="fsv-repos" aria-label="Pull requests by repository" data-testid="flow-pr-repos">
+        {#each repos as repo (repo)}
+          {@const p = prFor(repo)}
+          <li class="fsv-repo" data-testid="flow-pr-repo">
+            <span class="mono fsv-repo-name" title={repo}>{repo}</span>
+            {#if p}
+              <button class="fsv-pr-link" onclick={() => void openExternal(p.url)} title={p.url}>
+                <Icon name="pr" size={13} /> <span>#{p.number} {p.title}</span> <Icon name="external" size={12} />
+              </button>
+            {:else if finished}
+              <button class="btn small" onclick={() => (sheet = repo)} data-testid="flow-create-pr">
+                <Icon name="pr" size={13} /> Create pull request
+              </button>
+            {:else}
+              <span class="fsv-dim">Pull request once the flow finishes</span>
+            {/if}
+          </li>
+        {/each}
+      </ul>
     {/if}
     {#if run.summary_markdown}
       <Markdown md={run.summary_markdown} small emoji={false} />
@@ -211,6 +239,30 @@
     padding: 8px 10px;
     border-radius: var(--radius-m);
     background: var(--surface-2);
+  }
+  .fsv-repos {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin: 0 0 8px;
+    padding: 0;
+    list-style: none;
+  }
+  .fsv-repo {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    padding: 6px 10px;
+    border-radius: var(--radius-m);
+    background: var(--surface-2);
+  }
+  .fsv-repo-name {
+    flex: 1 1 8em;
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .fsv-pr-link {
     display: inline-flex;

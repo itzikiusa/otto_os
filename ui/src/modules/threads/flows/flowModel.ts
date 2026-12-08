@@ -573,6 +573,18 @@ export function checkFilter(checks: readonly ThreadFlowCheck[], f: CheckFilter):
   return f ? checkGroups(checks)[f] : [...checks];
 }
 
+/** The repositories' folders of a run over several side by side; empty otherwise. */
+export function runRepos(run: { context_digest: unknown }): string[] {
+  const repos = (run.context_digest as { repos?: { folder?: string }[] } | null)?.repos ?? [];
+  return repos.map((r) => r.folder ?? '').filter(Boolean);
+}
+
+/** The repositories a run over several wrote to: those with a finished task (a task's group is its repository there). */
+export function writtenRepos(snap: { run: { context_digest: unknown }; tasks: readonly { status: string; group?: string }[] }): string[] {
+  const done = new Set(snap.tasks.filter((t) => t.status === 'done').map((t) => t.group ?? ''));
+  return runRepos(snap.run).filter((r) => done.has(r));
+}
+
 export const WHOLE_CHANGE = 'Whole change';
 
 /** Checks by the group of their linked tasks: one group when every linked

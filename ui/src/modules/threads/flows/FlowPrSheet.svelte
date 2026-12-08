@@ -15,10 +15,13 @@
 
   interface Props {
     runId: string;
+    /** The repository's folder on a run over several repositories. */
+    repo?: string;
     onclose: () => void;
     oncreated: (pr: FlowPullRequest) => void;
   }
-  let { runId, onclose, oncreated }: Props = $props();
+  let { runId, repo, onclose, oncreated }: Props = $props();
+  const scope = $derived(repo ? { repo } : {});
 
   let preview = $state.raw<FlowPullRequestPreview | null>(null);
   let error = $state<string | null>(null);
@@ -32,7 +35,7 @@
     void retry;
     let alive = true;
     error = null;
-    previewFlowPullRequest(runId)
+    previewFlowPullRequest(runId, scope)
       .then((p) => {
         if (!alive) return;
         preview = p;
@@ -56,7 +59,7 @@
     if (!canCreate) return;
     busy = true;
     try {
-      oncreated(await createFlowPullRequest(runId, { title: title.trim(), description, draft, head: preview?.head }));
+      oncreated(await createFlowPullRequest(runId, { ...scope, title: title.trim(), description, draft, head: preview?.head }));
     } catch (e) {
       toastError('Couldn’t open the pull request', e);
     } finally {
@@ -65,7 +68,7 @@
   }
 </script>
 
-<Modal title="Create pull request" width={560} onclose={onclose} dismissable={!busy} {dirty}>
+<Modal title={repo ? `Create pull request · ${repo}` : 'Create pull request'} width={560} onclose={onclose} dismissable={!busy} {dirty}>
   <div class="fpr" data-testid="flow-pr-sheet">
     <LoadState what="the pull request preview" loading={!preview && !error} {error} onretry={() => retry++} variant="panel" rows={4}>
       {#if preview}

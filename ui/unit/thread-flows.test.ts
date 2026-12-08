@@ -555,6 +555,15 @@ test('checksByTaskGroup, checkMix, checkFilter: groups by task group, the ladder
   assert.equal(model.evidenceRound({ kind: 'command' }, 2), 'Round 2');
 });
 
+test('runRepos, writtenRepos: the repositories of a run over several, and those it wrote to', () => {
+  const run = { context_digest: { repos: [{ folder: 'svc-a', branch: 'main' }, { folder: 'svc-b', branch: 'main' }] } };
+  assert.deepEqual(plainOf(model.runRepos(run)), ['svc-a', 'svc-b']);
+  assert.deepEqual(plainOf(model.runRepos({ context_digest: { repo_tree: [] } })), [], 'a run inside one repository');
+  assert.deepEqual(plainOf(model.runRepos({ context_digest: null })), []);
+  const tasks = [{ status: 'done', group: 'svc-b' }, { status: 'skipped', group: 'svc-a' }];
+  assert.deepEqual(plainOf(model.writtenRepos({ run, tasks })), ['svc-b'], 'only repositories with a finished task');
+});
+
 test('stagesShown: skipped stages are "not needed", the rest keep their order', () => {
   const step = (id: string, status: string, output_summary: string | null = null) => ({ id, step_key: id, title: id, step_order: 0, status, output_summary, iteration: 0 });
   const r = model.stagesShown([step('plan', 'completed'), step('build', 'skipped', 'Read-only'), step('verify', 'running'), step('review', 'skipped', 'Docs only'), step('summary', 'pending')]);

@@ -576,6 +576,71 @@ test('Summary: Create pull request previews the PR, refuses a file you had edite
   await expectNoHorizontalOverflow(page);
 });
 
+test('Summary: a run over two repositories offers one pull request each; one failing leaves the other', async ({ page }) => {
+  const m = await setup(page, 'replies');
+  const repos = ['svc-ledger', 'svc-wallet'];
+  m.runPatch = { status: 'completed', current_step_id: null, finished_at: TS, goal: 'Payouts settle across services', summary_markdown: '## Goal\nPayouts settle across services.', context_digest: { repos: repos.map((folder) => ({ folder, branch: 'main' })) } };
+  m.tasks = repos.map((group, i) => ({
+    id: `t${i + 1}`, run_id: 'run1', seq: i + 1, title: `${group}: settle payouts`, description: '', owned_files: [`${group}/src`], status: 'done',
+    assigned_provider: 'claude', assigned_model: 'opus', assigned_session_id: null, worktree_path: null, required_skills: [], skill_checks: [], review_notes: null, fix_attempts: 0, tokens_used: 0, created_at: TS, updated_at: TS, group,
+  }));
+  const posts: Record<string, any>[] = [];
+  let failOnce = true;
+  await page.route(/\/api\/v1\/thread-flows\/run1\/pull-request$/, (r) => {
+    const body = r.request().postDataJSON();
+    posts.push(body);
+    const repo = body.repo as string;
+    if (body.dry_run) {
+      return r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
+        repo, repos, repo_id: `id-${repo}`, repository: repo, target_branch: 'main', branch: 'flow/payouts-settle-a1b2c3', commit_message: 'Payouts settle',
+        title: 'Payouts settle', description: 'Payouts settle across services', draft: false, files: [`src/${repo}.rs`], commits_ahead: [], blocked_files: [], head: 'abc', target_missing: false,
+      }) });
+    }
+    if (repo === 'svc-ledger' && failOnce) {
+      failOnce = false;
+      return r.fulfill({ status: 502, contentType: 'application/json', body: JSON.stringify({ error: 'the forge is down' }) });
+    }
+    return r.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify({ repo, repo_id: `id-${repo}`, number: repo === 'svc-ledger' ? 12 : 7, url: `https://forge.invalid/${repo}/pull/1`, branch: 'flow/payouts-settle-a1b2c3', title: body.title, created_at: TS }) });
+  });
+  await page.goto('/#/threads/flow-root');
+  await expect(page.getByTestId('thread-flow-banner')).toBeVisible({ timeout: 45_000 });
+  await page.getByTestId('thread-flow-banner').getByRole('button', { name: 'Monitor' }).click();
+  const monitor = page.getByTestId('thread-flow-monitor');
+  await monitor.getByTestId('flow-tab-summary').click();
+  const rows = monitor.getByTestId('flow-pr-repo');
+  await expect(rows).toHaveText([/^svc-ledger\s*Create pull request/, /^svc-wallet\s*Create pull request/]);
+  await shoot(page, 'flow-summary-prs-by-repo');
+
+  // The ledger's pull request fails to open; its row still offers it.
+  await rows.nth(0).getByTestId('flow-create-pr').click();
+  const sheet = page.getByTestId('flow-pr-sheet');
+  await expect(sheet.getByTestId('flow-pr-files')).toContainText('src/svc-ledger.rs');
+  await expect(page.getByText('Create pull request · svc-ledger')).toBeVisible();
+  await shoot(page, 'flow-pr-preview-repo');
+  await page.getByTestId('flow-pr-create').click();
+  await expect(sheet).toBeVisible();
+  await page.getByRole('button', { name: 'Cancel' }).click();
+  await expect(sheet).toBeHidden();
+  await expect(rows.nth(0).getByTestId('flow-create-pr')).toBeVisible();
+
+  // The wallet's opens; then the ledger's retry does.
+  await rows.nth(1).getByTestId('flow-create-pr').click();
+  await expect(sheet.getByTestId('flow-pr-files')).toContainText('src/svc-wallet.rs');
+  await page.getByTestId('flow-pr-create').click();
+  await expect(sheet).toBeHidden();
+  await expect(rows.nth(1)).toContainText('#7 Payouts settle');
+  await expect(rows.nth(0).getByTestId('flow-create-pr')).toBeVisible();
+  await rows.nth(0).getByTestId('flow-create-pr').click();
+  await page.getByTestId('flow-pr-create').click();
+  await expect(sheet).toBeHidden();
+  await expect(rows.nth(0)).toContainText('#12 Payouts settle');
+  expect(posts.filter((p) => !p.dry_run).map((p) => p.repo)).toEqual(['svc-ledger', 'svc-wallet', 'svc-ledger']);
+  await shoot(page, 'flow-summary-prs-linked');
+  await page.setViewportSize({ width: 390, height: 900 });
+  await expectNoHorizontalOverflow(page);
+  await shoot(page, 'flow-summary-prs-390');
+});
+
 /** A check row as the daemon sends it. */
 function check(id: string, seq: number, fields: Record<string, unknown>): Record<string, unknown> {
   return {
