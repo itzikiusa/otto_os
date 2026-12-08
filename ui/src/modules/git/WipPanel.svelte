@@ -21,7 +21,7 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
-  import { localWs, repoDiffFileLoader } from '../../lib/diff/diff-load';
+  import { repoDiffFileLoader } from '../../lib/diff/diff-load';
   import Badge from '../../lib/components/Badge.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { ListWindow } from '../../lib/listWindow.svelte';
@@ -181,7 +181,6 @@
   let diffRefreshError = $state<string | null>(null);
   /** Bumped by the diff error's Retry; the select effect reads it. */
   let diffRetry = $state(0);
-  $effect(() => localWs.on(() => diffRetry++)); // "Hide whitespace changes" re-reads the open diff
 
   /** Which side to show when a path is staged AND unstaged (default unstaged). */
   let stagedView = $state(false);

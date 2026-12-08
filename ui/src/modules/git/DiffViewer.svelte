@@ -124,8 +124,7 @@
      *  is pinned to the file's status + line counts (+ patch hash once loaded),
      *  so a push that changes the file drops it; an untouched one stays viewed. */
     viewedStorageKey?: string;
-    /** Offer "Hide whitespace changes" (the host's loaders follow it; outside
-     *  PR mode it is the local-diff switch and turns hunk staging off). */
+    /** Offer "Hide whitespace changes" (host loaders follow it; outside PR mode: the local switch, no hunk staging). */
     canIgnoreWs?: boolean;
     /** PR mode: inline AI review draft comments & persisted findings overlay (E-08). */
     aiOverlay?: DiffAiOverlayData;
@@ -156,15 +155,13 @@
   // ── PR-mode view preferences (persisted; helpers in diff-pr.ts) ──────────
   /** Test files filtered out of rows, tree and counts — PR mode. */
   let hideTests = $state(readPref(PREF_HIDE_TESTS, false));
-  /** Soft-wrap long code lines (desktop; ≤1024 always wraps). */
-  let wrapLines = $state(readPref(PREF_WRAP, true));
+  let wrapLines = $state(readPref(PREF_WRAP, true)); // soft-wrap long lines (desktop; ≤1024 always wraps)
   function toggleHideTests(): void { hideTests = !hideTests; writePref(PREF_HIDE_TESTS, hideTests); }
   function toggleWrap(): void { wrapLines = !wrapLines; writePref(PREF_WRAP, wrapLines); }
   /** Whitespace-only changes left out (diff-load.ts; the host re-reads its diff). */
-  let ignoreWs = $state(prMode ? prIgnoreWhitespace() : localWs.get());
+  let ignoreWs = $state(untrack(() => (prMode ? prIgnoreWhitespace() : localWs.get())));
   function toggleWs(): void { ignoreWs = !ignoreWs; (prMode ? setPrIgnoreWhitespace : localWs.set)(ignoreWs); }
-  /** A whitespace-ignoring patch can't be staged by hunk index. */
-  const wsNoStage = $derived(!prMode && canIgnoreWs && ignoreWs);
+  const wsNoStage = $derived(!prMode && canIgnoreWs && ignoreWs); // a -w patch can't be staged by hunk index
   /** The files this view shows: everything, minus test files when hidden (PR mode). */
   const visibleFiles = $derived(prMode && hideTests ? diff.files.filter((f) => !isTestPath(f.path)) : diff.files);
   const hiddenTests = $derived(diff.files.length - visibleFiles.length);
@@ -1249,15 +1246,13 @@
           <span class="grow"></span>
           <button
             class="hunk-btn"
-            disabled={applying || wsNoStage}
-            title={wsNoStage ? 'Show whitespace changes to stage parts of a file' : undefined}
+            disabled={applying || wsNoStage} title={wsNoStage ? 'Show whitespace changes to stage parts of a file' : undefined}
             onclick={() => void applyHunk(r.eff, r.hi, r.hunk, w.target === 'staged' ? 'unstage' : 'stage')}
           >{selLabel(w.target === 'staged' ? 'Unstage' : 'Stage', r.file.path, r.hi)}</button>
           {#if w.target === 'worktree'}
             <button
               class="hunk-btn danger"
-              disabled={applying || wsNoStage}
-              title={wsNoStage ? 'Show whitespace changes to discard parts of a file' : undefined}
+              disabled={applying || wsNoStage} title={wsNoStage ? 'Show whitespace changes to discard parts of a file' : undefined}
               onclick={() => void applyHunk(r.eff, r.hi, r.hunk, 'discard')}
             >{selLabel('Discard', r.file.path, r.hi)}</button>
           {/if}
@@ -1396,9 +1391,7 @@
           {#if search}<span class="toolbar-match-count">{matchCount} match{matchCount === 1 ? '' : 'es'}</span>{/if}
           {#if rawSearch}<button type="button" class="toolbar-search-clear" aria-label="Clear search" title="Clear search" onclick={() => { rawSearch = ''; search = ''; }}><Icon name="x" size={12} /></button>{/if}
         </div>
-      {#if diff.files.length > 1}
-        <button class="btn small ghost" onclick={() => setAllCollapsed(!allCollapsed)} title={allCollapsed ? 'Expand every file (only the rows on screen render)' : 'Collapse every file'}>{allCollapsed ? 'Expand all' : 'Collapse all'}</button>
-      {/if}
+      {#if diff.files.length > 1}<button class="btn small ghost" onclick={() => setAllCollapsed(!allCollapsed)} title={allCollapsed ? 'Expand every file (only the rows on screen render)' : 'Collapse every file'}>{allCollapsed ? 'Expand all' : 'Collapse all'}</button>{/if}
       {#if !isMobile}
         <div class="segmented" role="group" aria-label="Diff layout">
           <button class:active={mode === 'unified'} aria-pressed={mode === 'unified'} onclick={() => (mode = 'unified')}>Unified</button>
@@ -1406,9 +1399,7 @@
         </div>
         <button class="icon-btn" aria-pressed={wrapLines} aria-label="Wrap long lines" title={wrapLines ? 'Long lines wrap (w) — click to scroll them sideways instead' : 'Long lines scroll sideways (w) — click to wrap them'} onclick={toggleWrap}><Icon name="wrap" size={14} /></button>
       {/if}
-      {#if canIgnoreWs}
-        <button class="icon-btn" aria-pressed={ignoreWs} aria-label="Hide whitespace changes" title={ignoreWs ? 'Whitespace-only changes hidden, hunk staging off (i) — click to show them' : 'Hide whitespace-only changes (i)'} onclick={toggleWs}><Icon name="format" size={14} /></button>
-      {/if}
+      {#if canIgnoreWs}<button class="icon-btn" aria-pressed={ignoreWs} aria-label="Hide whitespace changes" title={ignoreWs ? 'Whitespace-only changes hidden, hunk staging off (i) — click to show them' : 'Hide whitespace-only changes (i)'} onclick={toggleWs}><Icon name="format" size={14} /></button>{/if}
     </div>
 
     {/if}

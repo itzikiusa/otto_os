@@ -306,11 +306,11 @@ export function prDiffFile(
 }
 
 export function prDiffFileLoader(repoId: string, num: number): DiffFileLoader {
-  return (file, { full, signal }) => prDiffFile(repoId, num, file, full, signal, ignoreWs);
+  return (file, { full, signal }) => prDiffFile(repoId, num, file, full, signal, prWs.get());
 }
 
 export function prDiffHead(repoId: string, num: number): string {
-  return prCache.get(prCacheKey(repoId, num, ignoreWs))?.head ?? '';
+  return prCache.get(prCacheKey(repoId, num, prWs.get()))?.head ?? '';
 }
 
 export function notePrHead(repoId: string, num: number, head: string | null | undefined): void {

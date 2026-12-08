@@ -32,6 +32,7 @@
   }
   let { path, id, both, stagedView = $bindable(), diff, loading, error, refreshError = null, repoId, loadFile, wip, onretry, onclose, onpickhunks }: Props = $props();
   const parts = $derived(splitPath(path));
+  $effect(() => localWs.on(onretry)); // "Hide whitespace changes" re-reads the diff
 </script>
 
 <div class="wp-diff" {id}>
