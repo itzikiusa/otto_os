@@ -698,7 +698,7 @@ test('Checklist: a stuck check waits for a decision, evidence opens, checks chan
   await page.goto('/#/threads/flow-root');
   const banner = page.getByTestId('thread-flow-banner');
   await expect(banner).toBeVisible({ timeout: 45_000 });
-  await expect(page.getByTestId('thread-flow-counts')).toContainText('1/5 checks passed');
+  await expect(page.getByTestId('thread-flow-counts')).toHaveText(/1\/5 checks passed · \d+\/\d+ tasks done/);
   // One alert for the stuck check and the unanswered human check; it lands on the checklist.
   await expect(page.getByTestId('thread-flow-questions-alert')).toContainText('2');
   // A live run with checks opens on its Checklist.

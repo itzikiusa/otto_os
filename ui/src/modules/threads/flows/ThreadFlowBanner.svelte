@@ -82,7 +82,7 @@
       </button>
       <strong class="tfb-name ellipsis" title={run.title}>{run.preset_name}</strong>
       <span class="tfb-counts ellipsis num" data-testid="thread-flow-counts">
-        {#if checks?.total}{checks.passed}/{checks.total} checks passed · {/if}{counts.done}/{counts.tasks} tasks done · {counts.reviewing} reviewing · {plural(counts.openQuestions, 'open question')}
+        {#if checks?.total}{`${checks.passed}/${checks.total} checks passed · `}{/if}{counts.done}/{counts.tasks} tasks done · {counts.reviewing} reviewing · {plural(counts.openQuestions, 'open question')}
       </span>
       {#if run.error_message}
         <button type="button" class="btn small ghost tfb-error" data-testid="thread-flow-error" aria-label="{runMeta(run.status).label}: Open flow details" title={run.error_message} onclick={() => openMonitor('summary')}>
