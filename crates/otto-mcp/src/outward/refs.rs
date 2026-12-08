@@ -306,6 +306,9 @@ pub fn pin_global(tool: &str) -> bool {
         // the route resolves its agent and keeps to that agent's workspace.
         || tool.starts_with("personal_agent_")
         || is_agent_own_tool(tool)
+        // A flow verifier runs its check AS the calling worker session: the
+        // route refuses any session that is not that flow's own worker.
+        || tool == "run_flow_api_check"
         || tool.starts_with("aws_")
         || tool.starts_with("k8s_")
         || tool.starts_with("sim_")
