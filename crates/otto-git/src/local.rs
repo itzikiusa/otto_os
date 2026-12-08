@@ -2940,6 +2940,7 @@ impl LocalGit {
         let commit = self
             .run_read(&["rev-parse", "--verify", "--end-of-options", &spec])
             .await?;
+        self.keep_tips("reset", &[("HEAD", &old)]).await?;
         let backup = if mode == "hard" {
             self.stash_save_unique("otto: reset recovery backup")
                 .await?
@@ -3845,6 +3846,9 @@ impl LocalGit {
     /// Delete a local branch. `force=true` → `-D` (drops unmerged work), else
     /// `-d` (refuses to delete an unmerged branch).
     pub async fn delete_branch(&self, name: &str, force: bool) -> Result<()> {
+        if let Ok(tip) = self.rev_parse(&format!("refs/heads/{name}")).await {
+            self.keep_tips("branch-delete", &[(name, &tip)]).await?;
+        }
         self.run(&[
             "branch",
             if force { "-D" } else { "-d" },
@@ -3867,6 +3871,22 @@ impl LocalGit {
             "--end-of-options",
         ];
         args.extend(names.iter().map(String::as_str));
+        let heads = self
+            .run_read(&[
+                "for-each-ref",
+                "--format=%(refname:short) %(objectname)",
+                "refs/heads/",
+            ])
+            .await
+            .unwrap_or_default();
+        let tips: Vec<(&str, &str)> = heads
+            .lines()
+            .filter_map(|l| l.rsplit_once(' '))
+            .filter(|(n, _)| names.iter().any(|x| x == n))
+            .collect();
+        if let Err(e) = self.keep_tips("branch-delete", &tips).await {
+            return names.iter().map(|_| Err(e.clone())).collect();
+        }
         let c = [("LC_ALL".to_string(), "C".to_string())];
         let deleted = match self.run_raw(&args, &c).await {
             Ok((_, out, ..)) => out,
@@ -4031,6 +4051,9 @@ impl LocalGit {
 
     /// Delete a local tag (`git tag -d <name>`).
     pub async fn delete_tag(&self, name: &str) -> Result<()> {
+        if let Ok(tip) = self.rev_parse(&format!("refs/tags/{name}")).await {
+            self.keep_tips("tag-delete", &[(name, &tip)]).await?;
+        }
         self.run(&["tag", "-d", "--end-of-options", name]).await?;
         Ok(())
     }

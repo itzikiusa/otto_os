@@ -78,9 +78,11 @@
     finally { if (alive) busy = false; }
   }
   async function loadHistory(reset = false): Promise<void> {
-    const offset = reset ? 0 : entries.length;
+    // Kept tips come only with the first page and are not reflog rows (G-005).
+    const reflogRows = (list: GitRecoveryEntry[]) => list.filter((e) => !e.kept).length;
+    const offset = reset ? 0 : reflogRows(entries);
     const rows = await api.get<GitRecoveryEntry[]>(`/repos/${id}/reflog?limit=50&skip=${offset}`);
-    if (alive) { entries = reset ? rows : [...entries, ...rows]; more = rows.length === 50; }
+    if (alive) { entries = reset ? rows : [...entries, ...rows]; more = reflogRows(rows) === 50; }
   }
   async function loadRefs(): Promise<void> {
     try {
@@ -189,7 +191,7 @@
       {/each}
     </datalist>
     {#if mode === 'history'}
-      <p>Browse previous HEAD positions. Recover creates a new branch without moving your current branch.</p>
+      <p>Browse previous HEAD positions and the tips Otto kept before a delete, reset, amend or rebase (30 days). Recover creates a new branch without moving your current branch.</p>
       {#if entries.length > 0}
         <input
           type="search"

@@ -99,6 +99,8 @@ impl LocalGit {
             )));
         }
         Self::guard_ref(onto)?;
+        let tip = self.rev_parse("HEAD").await?;
+        self.keep_tips("rebase", &[("HEAD", &tip)]).await?;
         let mut args = vec!["rebase"];
         if auto_stash {
             args.push("--autostash");
@@ -330,6 +332,10 @@ impl LocalGit {
             Some(true) => args.push("-S"),
             Some(false) => args.push("--no-gpg-sign"),
             None => {}
+        }
+        if amend {
+            let tip = self.rev_parse("HEAD").await?;
+            self.keep_tips("amend", &[("HEAD", &tip)]).await?;
         }
         let (ok, out, err, code) = self.run_raw_retry_lock(&args).await?;
         if !ok {

@@ -21,6 +21,21 @@ pub struct RecoveryEntry {
     pub sha: String,
     pub selector: String,
     pub subject: String,
+    /// A tip Otto kept under [`KEPT_PREFIX`], listed ahead of the reflog page.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
+}
+
+/// Where Otto keeps the tip a branch/tag delete, reset, amend or rebase moved
+/// away from: `<prefix><kind>/<unix seconds>-<name>`, dropped after 30 days (G-005).
+pub(crate) const KEPT_PREFIX: &str = "refs/otto/recovery/";
+const KEPT_SECS: i64 = 30 * 24 * 3600;
+
+/// `(kind, time, name)` of a kept-tip ref.
+fn kept_parts(refname: &str) -> Option<(&str, i64, &str)> {
+    let (kind, rest) = refname.strip_prefix(KEPT_PREFIX)?.split_once('/')?;
+    let (ts, name) = rest.split_once('-')?;
+    Some((kind, ts.parse().ok()?, name))
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -80,6 +95,66 @@ pub struct BisectRequest {
 }
 
 impl LocalGit {
+    /// Keep each `(name, oid)` under [`KEPT_PREFIX`] before a write moves or
+    /// deletes the ref holding it, and drop kept tips older than 30 days, in
+    /// one transaction. A failure refuses the write: nothing goes unkept.
+    pub(crate) async fn keep_tips(&self, kind: &str, tips: &[(&str, &str)]) -> Result<()> {
+        if tips.is_empty() {
+            return Ok(());
+        }
+        let now = chrono::Utc::now().timestamp();
+        let mut stdin = String::new();
+        for (name, oid) in tips {
+            stdin.push_str(&format!("update {KEPT_PREFIX}{kind}/{now}-{name} {oid}\n"));
+        }
+        let old = self
+            .run_read(&["for-each-ref", "--format=%(refname)", KEPT_PREFIX])
+            .await?;
+        for r in old.lines() {
+            if kept_parts(r).is_some_and(|(_, t, _)| now - t > KEPT_SECS) {
+                stdin.push_str(&format!("delete {r}\n"));
+            }
+        }
+        let (ok, out, err, code) = self
+            .run_raw_stdin(&["update-ref", "--stdin"], stdin.as_bytes())
+            .await?;
+        if ok {
+            Ok(())
+        } else {
+            Err(crate::local::upstream_err(&err, &out, code))
+        }
+    }
+
+    /// The kept tips, newest first (rows of the first recovery page).
+    async fn kept_tips(&self) -> Result<Vec<RecoveryEntry>> {
+        let text = self
+            .run_read(&[
+                "for-each-ref",
+                "--format=%(objectname)%09%(refname)",
+                KEPT_PREFIX,
+            ])
+            .await?;
+        let mut rows: Vec<(i64, RecoveryEntry)> = text
+            .lines()
+            .filter_map(|line| {
+                let (sha, refname) = line.split_once('\t')?;
+                let (kind, t, name) = kept_parts(refname)?;
+                let when = chrono::DateTime::from_timestamp(t, 0)?.format("%Y-%m-%d %H:%M UTC");
+                Some((
+                    t,
+                    RecoveryEntry {
+                        sha: sha.into(),
+                        selector: refname.trim_start_matches("refs/").into(),
+                        subject: format!("{name} before {} ({when})", kind.replace('-', " ")),
+                        kept: true,
+                    },
+                ))
+            })
+            .collect();
+        rows.sort_by(|a, b| b.0.cmp(&a.0));
+        Ok(rows.into_iter().map(|(_, e)| e).collect())
+    }
+
     pub async fn recovery_log(&self, limit: usize, skip: usize) -> Result<Vec<RecoveryEntry>> {
         let text = self
             .run_read(&[
@@ -91,17 +166,21 @@ impl LocalGit {
                 "HEAD",
             ])
             .await?;
-        Ok(text
-            .lines()
-            .filter_map(|line| {
-                let mut cols = line.splitn(3, '\t');
-                Some(RecoveryEntry {
-                    sha: cols.next()?.into(),
-                    selector: cols.next()?.into(),
-                    subject: cols.next()?.into(),
-                })
+        let mut rows = if skip == 0 {
+            self.kept_tips().await?
+        } else {
+            Vec::new()
+        };
+        rows.extend(text.lines().filter_map(|line| {
+            let mut cols = line.splitn(3, '\t');
+            Some(RecoveryEntry {
+                sha: cols.next()?.into(),
+                selector: cols.next()?.into(),
+                subject: cols.next()?.into(),
+                kept: false,
             })
-            .collect())
+        }));
+        Ok(rows)
     }
     async fn commit_sha(&self, revision: &str) -> Result<String> {
         Self::guard_ref(revision)?;
@@ -229,6 +308,8 @@ impl LocalGit {
             ),
             ("GIT_EDITOR".into(), "true".into()),
         ];
+        self.keep_tips("rebase", &[("HEAD", &fresh.head_sha)])
+            .await?;
         let result = self
             .run_env(
                 &[
@@ -569,6 +650,73 @@ mod tests {
         let local = LocalGit::new(dir.path());
         (dir, local)
     }
+    /// G-005: every verb that moves or deletes a ref keeps the old tip under
+    /// refs/otto/recovery/, Recovery lists it first, and 30-day-old ones go.
+    #[tokio::test]
+    async fn ref_moving_verbs_keep_the_old_tip() {
+        let (dir, local) = fixture();
+        let d = dir.path();
+        let kept = |kind: &str| -> Vec<String> {
+            git(
+                d,
+                &[
+                    "for-each-ref",
+                    "--format=%(objectname)",
+                    &format!("refs/otto/recovery/{kind}/"),
+                ],
+            )
+            .lines()
+            .map(str::to_string)
+            .collect()
+        };
+        git(
+            d,
+            &["update-ref", "refs/otto/recovery/reset/1000-HEAD", "HEAD"],
+        );
+        let head = git(d, &["rev-parse", "HEAD"]);
+        git(d, &["branch", "one"]);
+        git(d, &["branch", "two", "HEAD~1"]);
+        git(d, &["branch", "three", "HEAD~2"]);
+        git(d, &["tag", "v1", "HEAD~3"]);
+        local.delete_branch("one", true).await.unwrap();
+        assert_eq!(kept("branch-delete"), vec![head.clone()]);
+        let res = local
+            .delete_branches(&["two".into(), "three".into()], true)
+            .await;
+        assert!(res.iter().all(Result::is_ok));
+        assert_eq!(kept("branch-delete").len(), 3);
+        local.delete_tag("v1").await.unwrap();
+        assert_eq!(kept("tag-delete"), vec![git(d, &["rev-parse", "HEAD~3"])]);
+
+        local.reset_to("HEAD~1", "hard", None, None).await.unwrap();
+        assert_eq!(
+            kept("reset"),
+            vec![head.clone()],
+            "the 30-day-old one is gone"
+        );
+        let before_amend = git(d, &["rev-parse", "HEAD"]);
+        local
+            .commit_signed("amended", true, Some(false))
+            .await
+            .unwrap();
+        assert_eq!(kept("amend"), vec![before_amend]);
+        let before_rebase = git(d, &["rev-parse", "HEAD"]);
+        local.rebase("HEAD~2", false).await.unwrap();
+        assert_eq!(kept("rebase"), vec![before_rebase]);
+
+        let rows = local.recovery_log(50, 0).await.unwrap();
+        assert!(rows[0].kept && rows[0].selector.starts_with("otto/recovery/"));
+        assert!(rows
+            .iter()
+            .any(|r| r.kept && r.subject.starts_with("v1 before tag delete")));
+        assert!(local
+            .recovery_log(50, 1)
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| !r.kept));
+    }
+
     /// S2-22: GET /bisect on a repo with no commits reports inactive.
     #[tokio::test]
     async fn bisect_state_on_unborn_head_is_inactive() {
