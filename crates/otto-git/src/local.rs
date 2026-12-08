@@ -1502,36 +1502,46 @@ impl LocalGit {
         };
         let budget = self.budget_override.unwrap_or_else(|| budget_for(class));
         let secs = budget.as_secs();
+        // `None` = the budget ran out.
         let waited = match class {
-            SpawnClass::LocalRead => tokio::time::timeout(budget, collect).await.map(lift),
+            SpawnClass::LocalRead => tokio::time::timeout(budget, collect).await.ok().map(lift),
             SpawnClass::LocalWrite | SpawnClass::Remote => {
                 // Detached: dropping the request future stops the WAIT, not
                 // the probe + git (a commit already started must finish).
-                let jh = tokio::spawn(collect);
-                tokio::time::timeout(budget, async move {
-                    match jh.await {
-                        Ok(r) => lift(r),
-                        Err(e) => Err(Error::Internal(format!("git task: {e}"))),
+                // The budget and the group kill live IN the task, so a git
+                // whose caller is gone still stops at its deadline (G-027);
+                // `collect` is not dropped first — that SIGKILLs git before
+                // the SIGTERM that lets it remove `index.lock`.
+                let pid_task = pid_seen.clone();
+                let jh = tokio::spawn(async move {
+                    tokio::pin!(collect);
+                    tokio::select! {
+                        r = &mut collect => Some(lift(r)),
+                        () = tokio::time::sleep(budget) => {
+                            let pid = pid_task.load(std::sync::atomic::Ordering::SeqCst);
+                            if pid > 0 {
+                                kill_group(pid).await;
+                            }
+                            None
+                        }
                     }
-                })
-                .await
+                });
+                match jh.await {
+                    Ok(r) => r,
+                    Err(e) => Some(Err(Error::Internal(format!("git task: {e}")))),
+                }
             }
         };
         match waited {
-            Ok(r) => r,
-            Err(_) => {
+            Some(r) => r,
+            None => {
                 let pid = pid_seen.load(std::sync::atomic::Ordering::SeqCst);
-                if pid > 0 {
-                    // For LocalRead, dropping `collect` already SIGKILLed the
-                    // child via `kill_on_drop(true)` — immediately SIGKILL any
-                    // remaining process-group descendants instead of sleeping 2s.
-                    if matches!(class, SpawnClass::LocalRead) {
-                        // SAFETY: signalling a process group created by `process_group(0)`.
-                        unsafe {
-                            libc::kill(-pid, libc::SIGKILL);
-                        }
-                    } else {
-                        kill_group(pid).await;
+                // A read's `collect` was dropped, which SIGKILLed the child via
+                // `kill_on_drop(true)`: SIGKILL its group's descendants now.
+                if pid > 0 && class == SpawnClass::LocalRead {
+                    // SAFETY: signalling a process group created by `process_group(0)`.
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
                     }
                 }
                 Err(Error::Upstream(format!(

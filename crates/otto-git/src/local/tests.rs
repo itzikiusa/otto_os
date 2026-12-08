@@ -3042,6 +3042,29 @@ async fn spawn_timeout_escalates_to_sigkill() {
     wait_dead(&pids, std::time::Duration::from_secs(5)).await;
 }
 
+/// G-027: a detached write whose caller is gone still has a deadline — the
+/// budget and the group kill belong to the task, not to the dropped waiter.
+#[tokio::test]
+async fn detached_write_is_killed_at_its_budget_after_the_caller_left() {
+    let (tmp, dir) = fixture_n_commits(1);
+    let sh = shim(
+        tmp.path(),
+        "hung-write",
+        "sleep 30 &\necho $! > shim-pids\necho $$ >> shim-pids\nwait",
+    );
+    let git = LocalGit::new(&dir)
+        .with_git_bin(&sh)
+        .with_budget(SHIM_BUDGET);
+    let caller = tokio::time::timeout(
+        std::time::Duration::from_millis(400),
+        git.run(&["commit", "-m", "x"]),
+    );
+    assert!(caller.await.is_err(), "the caller gives up first");
+    let pids = shim_pids(&dir.join("shim-pids"));
+    assert_eq!(pids.len(), 2);
+    wait_dead(&pids, SHIM_BUDGET + std::time::Duration::from_secs(4)).await;
+}
+
 /// The reason `LocalWrite` is detached: the UI aborts in-flight requests, and
 /// hyper drops the handler future with them. A commit that is already writing
 /// the index must survive that, or the repo is left with `index.lock`.
