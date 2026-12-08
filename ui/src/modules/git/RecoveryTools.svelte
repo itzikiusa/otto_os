@@ -230,7 +230,7 @@
           <button class="btn danger" disabled={busy} onclick={() => rebaseAction('abort')}>Abort…</button>
         </div>
       {:else}
-        <p>Preview linear commits, reorder them, squash into the previous commit, or stop to edit. Commit or stash changes before starting.</p>
+        <p>Preview linear commits, reorder them, squash or fix up into the previous commit, drop one, or stop to edit. Commit or stash changes before starting.</p>
         <div class="actions"><label>Onto revision <input dir="auto" list="git-recovery-refs-{id}" bind:value={onto} oninput={() => { plan = null; }} placeholder="main or a commit SHA" disabled={busy} /></label>
           <button class="btn" disabled={busy || !onto.trim()} onclick={preview}>Preview plan</button></div>
         {#if plan}
@@ -240,7 +240,7 @@
               <div class="entry">
                 <span>{index + 1}</span>
                 <select aria-label="Action for {commit.subject}" bind:value={commit.action} disabled={busy}>
-                  <option value="pick">Pick</option><option value="edit">Edit</option><option value="squash" disabled={index === 0}>Squash</option>
+                  <option value="pick">Pick</option><option value="edit">Edit</option><option value="squash" disabled={index === 0}>Squash</option><option value="fixup" disabled={index === 0}>Fixup (keep the previous message)</option><option value="drop">Drop</option>
                 </select>
                 <div><code>{commit.sha.slice(0, 10)}</code><p>{commit.subject}</p></div>
                 <button
@@ -255,8 +255,8 @@
               </div>
             {/each}
           </div>
-          {#if plan.commits[0]?.action === 'squash'}<p class="error">The first commit must be Pick or Edit.</p>{/if}
-          <button class="btn primary" disabled={busy || plan.commits.length === 0 || plan.commits[0]?.action === 'squash'} onclick={startRebase}>Start rebase…</button>
+          {#if ['squash', 'fixup'].includes(plan.commits[0]?.action)}<p class="error">The first commit must be Pick, Edit or Drop.</p>{/if}
+          <button class="btn primary" disabled={busy || plan.commits.length === 0 || ['squash', 'fixup'].includes(plan.commits[0]?.action) || plan.commits.every((c) => c.action === 'drop')} onclick={startRebase}>Start rebase…</button>
         {/if}
       {/if}
     {:else}

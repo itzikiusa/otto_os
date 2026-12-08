@@ -413,7 +413,7 @@ export type ChangeDetail = {change:DatabaseChange;attempts:ChangeAttempt[];histo
 // Git recovery tools (otto-git/recovery.rs).
 /** `kept`: a tip Otto kept under refs/otto/recovery/ (G-005), listed ahead of the first reflog page. */
 export interface GitRecoveryEntry { sha: string; selector: string; subject: string; kept?: boolean }
-export interface GitPlanCommit { sha: string; subject: string; action: 'pick' | 'squash' | 'edit' }
+export interface GitPlanCommit { sha: string; subject: string; action: 'pick' | 'squash' | 'edit' | 'fixup' | 'drop' }
 export interface GitInteractivePlan { head_sha: string; onto_sha: string; base_sha: string; commits: GitPlanCommit[] }
 export interface GitBisectState {
   active: boolean; current_sha: string; current_subject: string;

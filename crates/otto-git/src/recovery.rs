@@ -43,6 +43,10 @@ pub enum RebaseAction {
     Pick,
     Squash,
     Edit,
+    /// Squash, keeping only the previous commit's message (G-258).
+    Fixup,
+    /// Leave the commit out (G-258).
+    Drop,
 }
 impl RebaseAction {
     fn word(self) -> &'static str {
@@ -50,6 +54,8 @@ impl RebaseAction {
             Self::Pick => "pick",
             Self::Squash => "squash",
             Self::Edit => "edit",
+            Self::Fixup => "fixup",
+            Self::Drop => "drop",
         }
     }
 }
@@ -284,9 +290,17 @@ impl LocalGit {
                 "the plan must contain every previewed commit exactly once".into(),
             ));
         }
-        if plan.commits[0].action == RebaseAction::Squash {
+        if matches!(
+            plan.commits[0].action,
+            RebaseAction::Squash | RebaseAction::Fixup
+        ) {
             return Err(Error::Invalid(
                 "the first commit cannot squash into a previous commit".into(),
+            ));
+        }
+        if plan.commits.iter().all(|c| c.action == RebaseAction::Drop) {
+            return Err(Error::Invalid(
+                "the plan must keep at least one commit".into(),
             ));
         }
         // Only validated SHA/action pairs enter the todo, never editable subjects
@@ -751,6 +765,33 @@ mod tests {
         local.start_interactive_rebase(plan.clone()).await.unwrap();
         assert_eq!(git(dir.path(), &["rev-list", "--count", "HEAD"]), "4");
         assert!(local.start_interactive_rebase(plan).await.is_err());
+        assert!(local.op_in_progress().await.is_none());
+    }
+    /// G-258: fixup folds a commit into the previous one keeping its message,
+    /// drop leaves one out; an all-drop or fixup-first plan is refused.
+    #[tokio::test]
+    async fn rebase_plan_fixes_up_and_drops() {
+        let (dir, local) = fixture();
+        let d = dir.path();
+        let mut plan = local.interactive_plan("HEAD~4").await.unwrap();
+        plan.commits[0].action = RebaseAction::Fixup;
+        assert!(local.start_interactive_rebase(plan.clone()).await.is_err());
+        for c in plan.commits.iter_mut() {
+            c.action = RebaseAction::Drop;
+        }
+        assert!(local.start_interactive_rebase(plan.clone()).await.is_err());
+        for c in plan.commits.iter_mut() {
+            c.action = RebaseAction::Pick;
+        }
+        plan.commits[1].action = RebaseAction::Drop; // commit 2
+        plan.commits[3].action = RebaseAction::Fixup; // commit 4 into 3
+        local.start_interactive_rebase(plan).await.unwrap();
+        assert_eq!(
+            git(d, &["log", "--format=%s", "HEAD~2..HEAD"]),
+            "test: commit 3\ntest: commit 1"
+        );
+        assert!(!d.join("file2").exists());
+        assert!(d.join("file4").exists());
         assert!(local.op_in_progress().await.is_none());
     }
     #[tokio::test]
