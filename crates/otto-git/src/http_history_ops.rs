@@ -1,4 +1,5 @@
-//! Routes that move a branch tip: reset (G-163) and fast-forward (G-193).
+//! Routes that move a branch tip: reset (G-163) and fast-forward (G-193);
+//! and re-opening a resolved conflict (G-260).
 //! A child of `http` so it shares the repo context and locks.
 
 use std::sync::Arc;
@@ -21,6 +22,7 @@ pub(super) fn routes() -> Router<Arc<dyn GitCtx>> {
             "/repos/{id}/branch/fast-forward",
             post(repo_branch_fast_forward),
         )
+        .route("/repos/{id}/conflict/restore", post(repo_conflict_restore))
 }
 
 #[derive(Deserialize)]
@@ -89,4 +91,30 @@ pub(super) async fn repo_branch_fast_forward(
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     git.fast_forward_branch(req.name.trim()).await?;
     status_after_release(&git, _g).await
+}
+
+#[derive(Deserialize)]
+pub(super) struct RestoreConflictReq {
+    path: String,
+}
+
+/// Re-open a file resolved during the current operation (G-260): `git
+/// checkout -m -- <path>` rebuilds its conflict from the index's
+/// resolve-undo record. It overwrites the working file; the UI confirms.
+pub(super) async fn repo_conflict_restore(
+    State(s): State<Arc<dyn GitCtx>>,
+    Extension(user): Extension<AuthUser>,
+    Path(id): Path<Id>,
+    Json(req): Json<RestoreConflictReq>,
+) -> ApiResult<Json<RepoStatusResp>> {
+    let path = req.path.trim();
+    if path.is_empty() {
+        return Err(otto_core::Error::Invalid("path must not be empty".into()).into());
+    }
+    let lock = repo_lock(&id);
+    let g = lock.lock().await;
+    let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
+    git.confined_worktree_file(path, false).await?;
+    git.run(&["checkout", "-m", "--", path]).await?;
+    status_after_release(&git, g).await
 }

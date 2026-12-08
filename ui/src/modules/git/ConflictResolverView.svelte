@@ -244,6 +244,21 @@
     }
   }
 
+  /** G-260: bring a resolved file's conflict back (`checkout -m`) to resolve it again. */
+  async function reopen(path: string): Promise<void> {
+    const ok = await confirmer.ask(`${path} goes back to its conflict markers and your resolution of it is lost.`, { title: 'Reopen conflict?', confirmLabel: 'Reopen', danger: true });
+    if (!ok) return;
+    try {
+      const s = await api.post<RepoStatusResp>(`/repos/${repoId}/conflict/restore`, { path });
+      if (git.primary?.id === repoId) git.primaryStatus = s;
+      const next = new Set(resolved);
+      next.delete(path);
+      resolved = next;
+    } catch (e) {
+      toastError('Couldn’t reopen the conflict', e);
+    }
+  }
+
   /** G-264: skip the rebase's current commit here, not only in Recovery tools. */
   async function skip(): Promise<void> {
     if (busy) return;
@@ -311,8 +326,8 @@
                conflict (409), so a load error with a Retry that always fails
                was all this pane could show. -->
           <div class="detail-empty dim" use:announceShown={`${baseName(selected)} is resolved.`}>
-            <Icon name="check" size={14} />
-            <span>{baseName(selected)} is resolved.</span>
+            <span><Icon name="check" size={14} /> {baseName(selected)} is resolved.</span>
+            <button class="btn small" disabled={busy !== ''} onclick={() => selected && reopen(selected)}>Reopen conflict…</button>
           </div>
         {:else if selected}
           {#key selected}
@@ -392,7 +407,9 @@
   }
   .detail-empty {
     display: grid;
-    place-items: center;
+    place-content: center;
+    justify-items: center;
+    gap: 10px;
     height: 100%;
     font-size: var(--fs-s);
   }
