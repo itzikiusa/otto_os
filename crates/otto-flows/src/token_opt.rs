@@ -113,7 +113,9 @@ pub(crate) async fn nested_roots(cwd: &Path, skip: &Path) -> Result<Vec<String>>
 }
 
 /// Copy the regular files of `cwd` that lie outside the repositories at
-/// `rels` into `mirror`, read-only, along the folders that lead to them.
+/// `rels` into `mirror`, read-only, along the folders that lead to them;
+/// never a hidden file (`.env`) or one over 1 MB (a dump or an archive),
+/// since every checkout gets its own copy.
 pub(crate) async fn copy_loose(cwd: &Path, mirror: &Path, rels: &[&str]) -> Result<()> {
     let internal = |e: std::io::Error| Error::Internal(format!("copying the flow folder: {e}"));
     let mut dirs = vec![String::new()];
@@ -128,7 +130,11 @@ pub(crate) async fn copy_loose(cwd: &Path, mirror: &Path, rels: &[&str]) -> Resu
             let target = mirror.join(&*rel);
             if kind.is_dir() && rels.iter().any(|r| r.starts_with(&format!("{rel}/"))) {
                 dirs.push(rel.into_owned());
-            } else if kind.is_file() && !target.exists() {
+            } else if kind.is_file()
+                && !target.exists()
+                && !entry.file_name().to_string_lossy().starts_with('.')
+                && entry.metadata().await.map_err(internal)?.len() <= 1 << 20
+            {
                 tokio::fs::create_dir_all(target.parent().unwrap_or(mirror))
                     .await
                     .map_err(internal)?;
@@ -1005,6 +1011,19 @@ pub(crate) fn clip(s: &str, max: usize) -> &str {
 mod tests {
     use super::*;
     use crate::types::Severity;
+
+    #[tokio::test]
+    async fn the_mirror_skips_hidden_and_large_loose_files() {
+        let (cwd, mirror) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(cwd.path().join("README.md"), "notes").unwrap();
+        std::fs::write(cwd.path().join(".env"), "SECRET=1").unwrap();
+        std::fs::write(cwd.path().join("dump.sql"), vec![b'x'; 2 << 20]).unwrap();
+        copy_loose(cwd.path(), mirror.path(), &[]).await.unwrap();
+        let copied = mirror.path().join("README.md");
+        assert!(std::fs::metadata(&copied).unwrap().permissions().readonly());
+        assert!(!mirror.path().join(".env").exists());
+        assert!(!mirror.path().join("dump.sql").exists());
+    }
 
     #[tokio::test]
     async fn digest_caps_serialized_names_and_excludes_private_artifacts() {
