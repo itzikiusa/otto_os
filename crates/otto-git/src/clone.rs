@@ -25,6 +25,7 @@ enum CloneReadErr {
 
 fn build_clone_cmd(url: &str, dest: &Path, askpass: Option<&AskPass>) -> Command {
     let mut cmd = Command::new("git");
+    otto_git_cmd::scrub_inherited_env(cmd.as_std_mut());
     cmd.arg("clone")
         .arg("--progress")
         // `--` so a URL can never be read as an option, and `LC_ALL=C` so the

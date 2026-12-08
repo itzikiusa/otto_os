@@ -241,7 +241,8 @@ fn commit_graph_enabled() -> bool {
 /// `.git/config` instead.
 pub(crate) use otto_git_cmd::HARDENED_GIT_CONFIG;
 /// [`HARDENED_GIT_CONFIG`] for a [`HOOK_VERBS`] spawn: the repo's hooks run.
-pub(crate) const HOOKED_GIT_CONFIG: &str = "'core.fsmonitor=false' 'protocol.ext.allow=never'";
+pub(crate) const HOOKED_GIT_CONFIG: &str =
+    "'core.fsmonitor=false' 'protocol.ext.allow=never' 'gc.auto=0' 'maintenance.auto=false'";
 
 /// Verbs a person runs deliberately (commit / merge / push / branch switch…)
 /// whose hooks (pre-commit, commit-msg, pre-push, LFS post-checkout) they
@@ -1000,6 +1001,7 @@ impl LocalGit {
 
     pub(crate) fn base_cmd(&self) -> Command {
         let mut cmd = Command::new(&self.git_bin);
+        otto_git_cmd::scrub_inherited_env(cmd.as_std_mut());
         cmd.current_dir(&self.repo_path)
             .env("GIT_TERMINAL_PROMPT", "0")
             // The repo's `.git` is writable by the (sandboxed) agent working in

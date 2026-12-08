@@ -361,3 +361,35 @@ async fn early_exit_with_large_stdin_reports_git_error_not_epipe() {
         "{stderr}"
     );
 }
+
+/// G-037: a GIT_DIR / GIT_INDEX_FILE inherited from the shell that started
+/// the daemon must not redirect a repo's git.
+#[test]
+fn base_cmd_scrubs_inherited_repo_location() {
+    let cmd = LocalGit::new("/tmp").base_cmd();
+    for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"] {
+        assert!(
+            cmd.as_std().get_envs().any(|(n, v)| n == k && v.is_none()),
+            "{k} is inherited"
+        );
+    }
+}
+
+/// G-039: a repo's `gc.auto` / `maintenance.auto` never start an auto-gc
+/// inside a daemon spawn (command-line config beats the repo's).
+#[tokio::test]
+async fn repo_auto_gc_is_off_inside_daemon_git() {
+    let (_tmp, repo) = repo();
+    sh(&repo, &["config", "gc.auto", "1"]);
+    sh(&repo, &["config", "maintenance.auto", "true"]);
+    let git = LocalGit::new(&repo);
+    for (verb, want) in [("gc.auto", "0"), ("maintenance.auto", "false")] {
+        let got = git.run(&["config", "--get", verb]).await.expect("config");
+        assert_eq!(got.trim(), want, "{verb}");
+    }
+    let got = git
+        .run(&["commit", "--allow-empty", "-m", "x"])
+        .await
+        .map(|_| ());
+    assert!(got.is_ok(), "{got:?}");
+}
