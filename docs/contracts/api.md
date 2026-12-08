@@ -1373,8 +1373,9 @@ existing directory, the remote file's basename is used.
 | POST /connections/{id}/sftp/remove | ws editor | SftpRemoveReq `{path, dir?}` | 200 — `dir:true` ⇒ `rmdir`, else `rm` |
 | POST /connections/{id}/sftp/rename | ws editor | SftpRenameReq `{from, to}` | 200 |
 
-`SftpEntry { name, kind: "dir"|"file"|"symlink"|"other", size, mtime?, perms,
-symlink_target? }`. Errors surface the `sftp` client's stderr (e.g. permission
+`SftpEntry { name, kind: "dir"|"file"|"symlink"|"other", size, mtime?, modified?, perms,
+symlink_target? }` — `mtime` is the listing's raw date words, `modified` the same as
+sortable ISO 8601 in the server's local time (`2025-06-20T12:00`, or `2025-06-20` for an old file). Errors surface the `sftp` client's stderr (e.g. permission
 denied, no such file) as a `502 upstream`.
 
 ### Transfer lifecycle and connection editing

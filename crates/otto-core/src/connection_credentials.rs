@@ -23,8 +23,18 @@ pub fn extract_password(uri: &str) -> Result<Option<(String, String)>> {
     let end = uri[start..]
         .find(['/', '?', '#'])
         .map_or(uri.len(), |n| start + n);
-    let Some(at) = uri[start..end].rfind('@').map(|n| start + n) else {
-        return Ok(None);
+    let at = match uri[start..end].rfind('@') {
+        Some(n) => start + n,
+        // An unencoded `/`, `?` or `#` in the password ends the authority
+        // early (`app:pa/ss@host`): look past it, unless it reads as host:port.
+        None => match (uri[start..end].split_once(':'), uri[end..].find('@')) {
+            (Some((_, tail)), Some(n))
+                if !tail.bytes().all(|b| b.is_ascii_digit()) && !tail.contains([',', ']']) =>
+            {
+                end + n
+            }
+            _ => return Ok(None),
+        },
     };
     let Some(colon) = uri[start..at].find(':').map(|n| start + n) else {
         return Ok(None);
@@ -77,6 +87,26 @@ mod tests {
             uri
         );
         assert!(extract_password(&template).unwrap().is_none());
+    }
+    #[test]
+    fn moves_an_unencoded_slash_or_question_mark_password_out_of_the_uri() {
+        for (uri, pw) in [
+            ("mongodb://app:pa/ss@host:27017/db", "pa/ss"),
+            ("mongodb://app:pa?ss@host/db?authSource=admin", "pa?ss"),
+        ] {
+            let (template, password) = extract_password(uri).unwrap().unwrap();
+            assert_eq!(password, pw);
+            assert!(!template.contains(pw), "{template}");
+            assert!(template.starts_with("mongodb://app:{secret}@host"));
+        }
+        // host:port, multi-host and IPv6 authorities stay as typed.
+        for uri in [
+            "mongodb://h:27017/db?appName=a@b",
+            "mongodb://a:1,b/db?x=c@d",
+            "mongodb://[::1]/db?x=c@d",
+        ] {
+            assert!(extract_password(uri).unwrap().is_none(), "{uri}");
+        }
     }
     #[test]
     fn rejects_invalid_encoding_without_echoing_secret() {

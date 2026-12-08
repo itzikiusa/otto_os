@@ -89,7 +89,7 @@ const PATTERNS: &[(&str, &str)] = &[
         // Auth failures always list the methods tried — "Permission denied
         // (publickey,password)." — unlike an SFTP file-permission error.
         "permission denied (",
-        "the server rejected the login. Check the user name and the identity file, or load the key into ssh-agent (`ssh-add`). Password-only logins work only in a terminal session",
+        "the server rejected the login. Check the user name and the identity file, or load the key into ssh-agent (`ssh-add --apple-use-keychain <key>` also keeps a passphrase-protected key working after a reboot). Password-only logins work only in a terminal session",
     ),
     (
         "could not resolve hostname",
@@ -219,6 +219,12 @@ fn strip_ansi(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auth_failure_hint_names_the_keychain_ssh_add() {
+        let d = diagnose("me@bastion: Permission denied (publickey).\n");
+        assert!(d.hint.unwrap().contains("ssh-add --apple-use-keychain"));
+    }
 
     #[test]
     fn terminal_output_is_stripped_and_tail_diagnosed() {

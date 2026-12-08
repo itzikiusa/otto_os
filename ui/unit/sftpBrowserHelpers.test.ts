@@ -5,7 +5,9 @@ import {
   createTokenGate,
   getRememberedSftpCwd,
   isConflictError,
+  filterAndSortSftpEntries,
   joinRemotePath,
+  modifiedLabel,
   rememberSftpCwd,
   uploadWithOverwrite,
 } from '../src/modules/connections/sftpBrowserHelpers.ts';
@@ -22,6 +24,16 @@ test('rememberSftpCwd stores bounded cwd strings without retaining entry listing
   assert.equal(getRememberedSftpCwd('c1'), '/var/log');
   assert.equal(getRememberedSftpCwd('c3'), '/home/deploy');
   clearRememberedSftpCwd();
+});
+
+test('Modified sorts by the parsed timestamp, not the month name', () => {
+  const e = (name: string, mtime: string, modified?: string) => ({ name, kind: 'file' as const, size: 1, mtime, modified, perms: '-rw-r--r--', symlink_target: null });
+  const rows = [e('new', 'Jan 02 09:00', '2026-01-02T09:00'), e('old', 'Mar 03 2025', '2025-03-03')];
+  const sorted = filterAndSortSftpEntries(rows, { query: '', showDotfiles: true, sortCol: 'mtime', sortDir: 'asc' });
+  assert.deepEqual(sorted.map((r) => r.name), ['old', 'new']);
+  assert.equal(modifiedLabel(rows[0]), '2026-01-02 09:00');
+  // An older daemon sends no `modified`: the listing's words are shown as before.
+  assert.equal(modifiedLabel(e('x', 'Jun 20 12:00')), 'Jun 20 12:00');
 });
 
 test('joinRemotePath freezes exact parent directory joins', () => {

@@ -22,6 +22,12 @@ function form(overrides: Record<string, unknown> = {}) {
   runInNewContext(ts.transpileModule(functions, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, ctx);
   return ctx;
 }
+test('a cleared Port (Svelte binds null) is omitted, not saved as 0 (C-551)', () => {
+  const c = form({ fPort: null, tunnelOpen: true, tunHost: 'bastion', tunPort: null });
+  const result = c.buildParams();
+  assert.equal(result.port, undefined);
+  assert.equal(result.ssh.port, undefined);
+});
 test('renaming retains unknown parameters and TLS shorthand', () => {
   const c = form({ existing: { kind: 'mysql', params: { host: 'db', secure: true, custom_option: 'keep' } }, tlsMode: 'required' });
   const result = c.buildParams();

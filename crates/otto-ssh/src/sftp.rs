@@ -46,6 +46,10 @@ pub struct SftpEntry {
     /// The raw date/time field from the listing (e.g. "Jun 20 12:00" or
     /// "Jun 20  2025"); `None` if it couldn't be located.
     pub mtime: Option<String>,
+    /// `mtime` as sortable ISO 8601 in the server's local time: `YYYY-MM-DDTHH:MM`
+    /// for recent files, `YYYY-MM-DD` for older ones; `None` if unparseable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<String>,
     /// The 10-char permission string (e.g. "drwxr-xr-x").
     pub perms: String,
     /// For symlinks, the link target (the part after " -> "); `None` otherwise.
@@ -129,7 +133,7 @@ impl SftpSession {
         params.validate()?;
         // A unique dir per session keeps the control socket private (0700 by
         // mkdir default under TMPDIR) and lets Drop clean it up wholesale.
-        let ctl_dir = std::env::temp_dir().join(format!("otto-sftp-{}", uniq_token()));
+        let ctl_dir = ctl_dir_in(&std::env::temp_dir());
         std::fs::create_dir_all(&ctl_dir)
             .map_err(|e| Error::Internal(format!("create sftp control dir: {e}")))?;
         #[cfg(unix)]
@@ -185,6 +189,7 @@ impl SftpSession {
         if let Some(port) = p.port {
             args.extend(["-P".into(), port.to_string()]);
         }
+        args.extend(crate::KEYCHAIN_OPTS.iter().map(|s| s.to_string()));
         let identity = p.identity_file.as_deref().filter(|s| !s.is_empty());
         if let Some(identity) = identity {
             args.push("-i".into());
@@ -665,6 +670,20 @@ impl Drop for SftpSession {
     }
 }
 
+/// The session's control dir under `tmp`, or under `/tmp` when that path would
+/// be too long: OpenSSH binds the master at `<ControlPath>.<16 random chars>`
+/// before renaming it, and macOS caps a socket path at 103 bytes (its default
+/// 49-byte TMPDIR does not fit, and the master then silently never starts).
+fn ctl_dir_in(tmp: &std::path::Path) -> PathBuf {
+    let name = format!("otto-sftp-{}", uniq_token());
+    let candidate = tmp.join(&name);
+    if candidate.as_os_str().len() + "/ctl.sock".len() + 17 <= 103 {
+        candidate
+    } else {
+        PathBuf::from("/tmp").join(name)
+    }
+}
+
 /// A short, collision-resistant token for the control-socket dir name. Avoids a
 /// uuid dep: pid + a monotonic counter + the coarse wall clock are unique enough
 /// for a per-process temp dir.
@@ -998,6 +1017,7 @@ fn parse_longname_line(raw: &str) -> Option<SftpEntry> {
     let perms = fields[0].to_string();
     let size = fields[4].parse().unwrap_or(0);
     let mtime = Some(fields[5..8].join(" "));
+    let modified = ls_date_iso(fields[5], fields[6], fields[7], today());
     let kind = match perms.as_bytes()[0] {
         b'd' => "dir",
         b'l' => "symlink",
@@ -1014,9 +1034,50 @@ fn parse_longname_line(raw: &str) -> Option<SftpEntry> {
         kind,
         size,
         mtime,
+        modified,
         perms,
         symlink_target: None,
     })
+}
+
+/// Today's UTC date as (year, month, day).
+fn today() -> (i64, u32, u32) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    // Civil date from days since 1970-01-01 (H. Hinnant's algorithm).
+    let z = secs.div_euclid(86_400) + 719_468;
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (z.div_euclid(146_097) * 400 + yoe + i64::from(m <= 2), m, d)
+}
+
+/// `ls -l`'s date words ("Jun 20 12:00" or "Jun 20 2025") as ISO 8601. The
+/// no-year form is the most recent such date not in the future (a day of
+/// slack for the server's time zone).
+fn ls_date_iso(mon: &str, day: &str, year_or_time: &str, today: (i64, u32, u32)) -> Option<String> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let m = MONTHS.iter().position(|x| *x == mon)? as u32 + 1;
+    let d: u32 = day.parse().ok().filter(|d| (1..=31).contains(d))?;
+    if let Some((h, min)) = year_or_time.split_once(':') {
+        let (h, min): (u32, u32) = (h.parse().ok()?, min.parse().ok()?);
+        let (ty, tm, td) = today;
+        let y = if m * 32 + d > tm * 32 + td + 1 {
+            ty - 1
+        } else {
+            ty
+        };
+        Some(format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}"))
+    } else {
+        let y: i64 = year_or_time.parse().ok()?;
+        Some(format!("{y:04}-{m:02}-{d:02}"))
+    }
 }
 
 /// Parse at most `max` entries; the flag reports that a further entry existed.
@@ -1140,6 +1201,37 @@ drwxr-xr-x    3 me   staff    96 Jun 20 12:00 src
         assert_eq!(recent.mtime.as_deref(), Some("Jun 20 12:00"));
         let old = e.iter().find(|x| x.name == "old.txt").unwrap();
         assert_eq!(old.mtime.as_deref(), Some("Jun 20 2025"));
+        assert_eq!(old.modified.as_deref(), Some("2025-06-20"));
+        assert!(recent
+            .modified
+            .as_deref()
+            .unwrap()
+            .ends_with("-06-20T12:00"));
+    }
+
+    /// The no-year form is this year unless that would be in the future.
+    #[test]
+    fn ls_dates_become_sortable_iso() {
+        let jan_5 = (2026, 1, 5);
+        assert_eq!(
+            ls_date_iso("Jan", "02", "09:00", jan_5).as_deref(),
+            Some("2026-01-02T09:00")
+        );
+        assert_eq!(
+            ls_date_iso("Dec", "30", "23:15", jan_5).as_deref(),
+            Some("2025-12-30T23:15")
+        );
+        assert_eq!(
+            ls_date_iso("Jan", "6", "08:00", jan_5).as_deref(),
+            Some("2026-01-06T08:00")
+        );
+        assert_eq!(
+            ls_date_iso("Dec", "30", "2025", jan_5).as_deref(),
+            Some("2025-12-30")
+        );
+        assert_eq!(ls_date_iso("Juin", "30", "2025", jan_5), None);
+        let (y, m, d) = today();
+        assert!(y >= 2026 && (1..=12).contains(&m) && (1..=31).contains(&d));
     }
 
     #[test]
@@ -1433,6 +1525,20 @@ mod file_size_tests {
             );
         }
     }
+    /// A long TMPDIR (macOS's default is 49 bytes) leaves room for OpenSSH's
+    /// temporary `.<16 chars>` suffix: the master socket must still bind.
+    #[test]
+    fn control_socket_path_fits_sun_path_with_a_long_tmpdir() {
+        let tmp =
+            std::path::Path::new("/var/folders/6p/t4qb4qmd2jj3gvd85w0shhmc0000gn/T/xxxxxxxxxxx");
+        assert_eq!(tmp.as_os_str().len(), 60);
+        let ctl = ctl_dir_in(tmp).join("ctl.sock");
+        assert!(ctl.as_os_str().len() + 17 <= 103, "{}", ctl.display());
+        assert!(ctl.starts_with("/tmp"));
+        // A short temp root keeps its own dir.
+        assert!(ctl_dir_in(std::path::Path::new("/t")).starts_with("/t"));
+    }
+
     /// A hung op (a master whose network died during sleep) fails within its
     /// bound and drops the control socket, so the next op reconnects instead
     /// of attaching to the same dead master.

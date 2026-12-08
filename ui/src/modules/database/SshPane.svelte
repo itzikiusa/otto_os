@@ -25,6 +25,8 @@
   import DiagnoseButton from './DiagnoseButton.svelte';
   import { probeOf } from './diagnose-prompt';
   import { sshTabs } from './ssh-tabs.svelte';
+  import { sshCloseQuestion } from './ssh-tab-rules';
+  import { confirmer } from '../../lib/confirm.svelte';
 
   interface Props {
     tab: SshTab;
@@ -54,6 +56,12 @@
   // Bound to the session it reports for, so a frame can never be filed
   // under the tab the pane switched to.
   const onstatus = $derived((s: SessionStatus) => sshTabs.report(sessionId, s));
+  // Reconnect replaces the session: on a live one, ask like closing the tab does.
+  async function reconnect(): Promise<void> {
+    const q = sshCloseQuestion(tab, liveness);
+    if (q && !(await confirmer.ask(q, { title: 'Reconnect?', confirmLabel: 'Reconnect', danger: true }))) return;
+    onreconnect();
+  }
 </script>
 
 <div class="ssh-pane">
@@ -70,7 +78,7 @@
         <Icon name="folder" size={12} /> SFTP
       </button>
     {/if}
-    <button type="button" class="btn small ghost" onclick={onreconnect} title="Reconnect session">
+    <button type="button" class="btn small ghost" onclick={() => void reconnect()} title="Reconnect session">
       <Icon name="refresh" size={12} /> Reconnect
     </button>
   </div>

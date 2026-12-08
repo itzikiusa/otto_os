@@ -64,3 +64,32 @@ test('an ended SSH tab says why, is marked, reconnects from the tree and closes 
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await ctx.dispose();
 });
+
+// The bar's Reconnect replaces the session: on a live one it asks first, and
+// Cancel keeps the running shell (no new open, no session delete).
+test('Reconnect on a live terminal tab asks before killing what runs (C-547)', async ({ page }) => {
+  const { ctx, base } = await apiCtx();
+  const ws = await seedWorkspace(ctx, base);
+  const name = `live-term-${Date.now()}`;
+  const created = await ctx.post(`${base}/api/v1/workspaces/${ws}/connections`, {
+    data: { name, kind: 'custom', params: { command_template: 'sleep 120' } },
+  });
+  expect(created.ok()).toBeTruthy();
+  const { id } = await created.json();
+  const calls: string[] = [];
+  page.on('request', (r) => {
+    if (r.method() === 'POST' && r.url().endsWith(`/connections/${id}/open`)) calls.push('open');
+    if (r.method() === 'DELETE' && r.url().includes('/sessions/')) calls.push('delete');
+  });
+  await openPage(page, 'connections');
+  await page.locator('.conn-row', { hasText: name }).click();
+  await expect.poll(() => calls).toEqual(['open']);
+  await expect(page.getByTestId('ssh-tab')).toHaveCount(1);
+  await page.getByRole('button', { name: 'Reconnect', exact: true }).click();
+  const ask = page.getByRole('dialog', { name: 'Reconnect?' });
+  await expect(ask).toContainText('Anything running in it stops');
+  await ask.getByRole('button', { name: 'Cancel' }).click();
+  await expect(ask).toHaveCount(0);
+  expect(calls).toEqual(['open']);
+  await ctx.dispose();
+});

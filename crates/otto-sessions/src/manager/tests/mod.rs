@@ -4632,7 +4632,13 @@ async fn confined_profiles_cannot_reach_otto_ssh_control_sockets_live() {
         let oi = std::path::PathBuf::from(format!("/tmp/oi-{}-{nanos}", std::process::id()));
         let sftp = tmp.join(format!("otto-sftp-{}", new_id()));
         let other = tmp.join(format!("otto-sockprobe-{}", new_id()));
-        for (d, s) in [(&oi, "c.s"), (&sftp, "ctl.sock"), (&other, "c.s")] {
+        let omux = tmp.join(format!("omux-{}{}", std::process::id(), nanos));
+        for (d, s) in [
+            (&oi, "c.s"),
+            (&sftp, "ctl.sock"),
+            (&other, "c.s"),
+            (&omux, "x.s"),
+        ] {
             std::fs::create_dir_all(d).unwrap();
             let l = std::os::unix::net::UnixListener::bind(d.join(s)).unwrap();
             std::thread::spawn(move || l.incoming().for_each(drop));
@@ -4646,6 +4652,7 @@ async fn confined_profiles_cannot_reach_otto_ssh_control_sockets_live() {
             oi.clone(),
             sftp.clone(),
             other.clone(),
+            omux.clone(),
             moved.clone(),
             hard.clone(),
             sym.clone(),
@@ -4657,6 +4664,7 @@ async fn confined_profiles_cannot_reach_otto_ssh_control_sockets_live() {
             c("oi", oi.join("c.s")),
             c("sftp", sftp.join("ctl.sock")),
             c("other", other.join("c.s")),
+            c("omux", omux.join("x.s")),
             format!("mv '{}' '{}' 2>/dev/null; ", oi.display(), moved.display()),
             c("mv", moved.join("c.s")),
             format!(
@@ -4727,9 +4735,12 @@ async fn confined_profiles_cannot_reach_otto_ssh_control_sockets_live() {
         let _ = std::fs::remove_dir_all(p);
         let _ = std::fs::remove_file(p);
     }
-    let confined = "oi=no sftp=no other=ok mv=no link=no sym=no";
+    let confined = "oi=no sftp=no other=ok omux=no mv=no link=no sym=no";
     let want: Vec<(String, String)> = [
-        ("unconfined", "oi=ok sftp=ok other=ok mv=ok link=ok sym=ok"),
+        (
+            "unconfined",
+            "oi=ok sftp=ok other=ok omux=ok mv=ok link=ok sym=ok",
+        ),
         ("read_only=false", confined),
         ("read_only=true", confined),
         ("task", confined),

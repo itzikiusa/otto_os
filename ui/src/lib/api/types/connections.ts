@@ -178,6 +178,8 @@ export interface SftpEntry {
   size: number;
   /** Raw date/time field from the listing (e.g. "Jun 20 12:00"), if present. */
   mtime: string | null;
+  /** `mtime` as sortable ISO 8601 (server local time): "2025-06-20T12:00", or "2025-06-20" for an old file. Absent from older daemons. */
+  modified?: string;
   /** The 10-char permission string (e.g. "drwxr-xr-x"). */
   perms: string;
   /** For symlinks, the link target; null otherwise. */

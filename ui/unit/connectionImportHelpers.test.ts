@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   buildSavedConnectionIndex,
   computeSelectionSummary,
+  defaultImportEnvironment,
   describeEndpointChange,
   matchUniqueTarget,
   reconcileImportResults,
@@ -127,4 +128,11 @@ test('reconcileImportResults keeps failed rows with inline reasons and marks suc
   assert.deepEqual(outcomes.get(0), { status: 'created' });
   assert.deepEqual(outcomes.get(1), { status: 'failed', error: 'import target kind does not match' });
   assert.deepEqual(outcomes.get(2), { status: 'created' });
+});
+
+test('an imported row named or hosted like prod starts as Production (C-455)', () => {
+  assert.equal(defaultImportEnvironment(parsed({ name: 'orders-prod' })), 'prod');
+  assert.equal(defaultImportEnvironment(parsed({ name: 'orders', params: { host: 'db.prd.internal' } })), 'prod');
+  assert.equal(defaultImportEnvironment(parsed({ name: 'orders', params: { conn_string: 'mongodb://app@mongo.live.example/db' } })), 'prod');
+  assert.equal(defaultImportEnvironment(parsed({ name: 'products-staging', params: { host: 'reproduce.local' } })), 'dev');
 });
