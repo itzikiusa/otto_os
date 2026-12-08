@@ -138,6 +138,8 @@ impl FlowAgentExecutor for MockFlowExecutor {
     }
 }
 
+mod multirepo;
+
 /// An in-memory database with the Thread Flow migrations.
 async fn flow_pool() -> sqlx::SqlitePool {
     let pool = SqlitePoolOptions::new()
@@ -4701,6 +4703,7 @@ async fn checks_and_new_run_and_task_fields_round_trip_through_the_store() {
         .change(&id, move |snap, _| {
             snap.run.goal = Some("p95 under 40 ms".into());
             snap.run.pull_requests = vec![FlowPullRequest {
+                repo: String::new(),
                 repo_id: "repo".into(),
                 number: 7,
                 url: "https://example.test/pr/7".into(),

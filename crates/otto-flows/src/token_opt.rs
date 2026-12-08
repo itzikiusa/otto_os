@@ -71,6 +71,84 @@ pub(crate) async fn git_root(cwd: &Path) -> Result<Option<String>> {
     Ok(Some(root.strip_suffix('\n').unwrap_or(&root).to_string()))
 }
 
+/// The Git repositories side by side under `cwd` (itself outside Git), as
+/// folders relative to it: at most three levels down, never inside a
+/// repository, a hidden or build folder, or `skip` (Otto's worktrees).
+pub(crate) async fn nested_roots(cwd: &Path, skip: &Path) -> Result<Vec<String>> {
+    let mut roots = Vec::new();
+    let mut level = vec![cwd.to_path_buf()];
+    for _ in 0..3 {
+        let mut next = Vec::new();
+        for dir in level {
+            let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
+                continue;
+            };
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let path = entry.path();
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with('.')
+                    || matches!(&*name, "node_modules" | "target" | "vendor")
+                    || path.starts_with(skip)
+                    || !entry.file_type().await.is_ok_and(|t| t.is_dir())
+                {
+                    continue;
+                }
+                if tokio::fs::symlink_metadata(path.join(".git"))
+                    .await
+                    .is_err()
+                {
+                    next.push(path);
+                } else if git_root(&path).await?.as_deref() == path.to_str()
+                    && let Ok(rel) = path.strip_prefix(cwd)
+                {
+                    roots.push(rel.to_string_lossy().into_owned());
+                }
+            }
+        }
+        level = next;
+    }
+    roots.sort();
+    Ok(roots)
+}
+
+/// Copy the regular files of `cwd` that lie outside the repositories at
+/// `rels` into `mirror`, read-only, along the folders that lead to them.
+pub(crate) async fn copy_loose(cwd: &Path, mirror: &Path, rels: &[&str]) -> Result<()> {
+    let internal = |e: std::io::Error| Error::Internal(format!("copying the flow folder: {e}"));
+    let mut dirs = vec![String::new()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(mut entries) = tokio::fs::read_dir(cwd.join(&dir)).await else {
+            continue;
+        };
+        while let Some(entry) = entries.next_entry().await.map_err(internal)? {
+            let rel = Path::new(&dir).join(entry.file_name());
+            let rel = rel.to_string_lossy();
+            let kind = entry.file_type().await.map_err(internal)?;
+            let target = mirror.join(&*rel);
+            if kind.is_dir() && rels.iter().any(|r| r.starts_with(&format!("{rel}/"))) {
+                dirs.push(rel.into_owned());
+            } else if kind.is_file() && !target.exists() {
+                tokio::fs::create_dir_all(target.parent().unwrap_or(mirror))
+                    .await
+                    .map_err(internal)?;
+                tokio::fs::copy(entry.path(), &target)
+                    .await
+                    .map_err(internal)?;
+                let mut mode = tokio::fs::metadata(&target)
+                    .await
+                    .map_err(internal)?
+                    .permissions();
+                mode.set_readonly(true);
+                tokio::fs::set_permissions(&target, mode)
+                    .await
+                    .map_err(internal)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Bound retained output even for repositories with very large path lists or diffs.
 async fn git_prefix(cwd: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>> {
     let subcommand = args
@@ -240,6 +318,31 @@ pub(crate) async fn build_context_digest(cwd: &str, git_cwd: Option<&str>) -> Re
             push_digest(&mut digest, "repo_tree", &name);
         }
     }
+    Ok(digest)
+}
+
+/// The digest of a folder holding several repositories (`(folder, root)`):
+/// its own entries, then each repository's manifests and folders as paths
+/// from the flow folder, and `repos` with each one's branch.
+pub(crate) async fn build_multi_digest(cwd: &str, repos: &[(&str, &str)]) -> Result<Value> {
+    let mut digest = build_context_digest(cwd, None).await?;
+    let mut listed = Vec::new();
+    for (rel, root) in repos {
+        let folder = Path::new(cwd).join(rel);
+        let one = build_context_digest(&folder.to_string_lossy(), Some(root)).await?;
+        listed.push(json!({"folder": rel, "branch": one["branch"]}));
+        for field in ["manifests", "dirs"] {
+            for item in one[field]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                push_digest(&mut digest, field, &format!("{rel}/{item}"));
+            }
+        }
+    }
+    digest["repos"] = json!(listed);
     Ok(digest)
 }
 

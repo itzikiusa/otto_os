@@ -227,6 +227,8 @@ export interface ReviewScore {
 }
 
 export interface FlowPullRequest {
+  /** The repository's folder in a run over several repositories; absent when the flow folder is inside the repository. */
+  repo?: string;
   repo_id: Id;
   number: number;
   url: string;
@@ -244,10 +246,15 @@ export interface FlowPullRequestReq {
   draft?: boolean;
   /** The HEAD the preview showed; creation is refused (409) when it moved. */
   head?: string;
+  /** The repository's folder in a run over several repositories (required there). */
+  repo?: string;
 }
 
 /** What a run's pull request would hold; nothing is sent for it. */
 export interface FlowPullRequestPreview {
+  /** The repository's folder (`""` when the flow folder is inside it) and every repository the run wrote to. */
+  repo?: string;
+  repos?: string[];
   /** null when the folder's repository is not registered in Otto. */
   repo_id: Id | null;
   repository: string | null;

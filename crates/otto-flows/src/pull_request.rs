@@ -9,13 +9,14 @@ use chrono::Utc;
 use otto_core::{Error, Result, api::CreatePrReq, domain::User};
 
 use crate::api::FlowsCtx;
-use crate::engine::{FINAL_TREE, RepoCheckpoint, WRITTEN_BLOBS};
+use crate::engine::{FINAL_TREE, RepoCheckpoint, at, split_stamp, written_blobs};
 use crate::token_opt::{apply_patch, blobs, clip, git, remove_worktree};
 use crate::types::*;
 
 struct Plan {
     preview: FlowPullRequestPreview,
     run: ThreadFlowRun,
+    rel: String,
     root: PathBuf,
     base: String,
     end: String,
@@ -34,32 +35,51 @@ pub(crate) async fn preview(
 async fn plan(ctx: &dyn FlowsCtx, user: &User, id: &str, req: &FlowPullRequestReq) -> Result<Plan> {
     let store = &ctx.flows().store;
     let snap = store.snapshot(id).await?;
-    let repo: Option<RepoCheckpoint> = store
+    let repo: RepoCheckpoint = store
         .checkpoint(id, "repo")
         .await?
         .map(serde_json::from_value)
-        .transpose()?;
-    let Some(RepoCheckpoint {
-        root: Some(root),
-        baseline: Some(base),
-        clean_head,
-        ..
-    }) = repo
-    else {
+        .transpose()?
+        .unwrap_or_default();
+    if repo.repos.is_empty() {
         return Err(Error::Conflict(
             "this flow did not run in a Git repository".into(),
         ));
+    }
+    // The repositories the run wrote to, each with what it wrote there.
+    let mut wrote = BTreeMap::new();
+    for rel in repo.repos.keys() {
+        if let Some(written) = store.checkpoint(id, &written_blobs(rel)).await? {
+            wrote.insert(
+                rel.clone(),
+                serde_json::from_value::<BTreeMap<String, String>>(written)?,
+            );
+        }
+    }
+    let rel = req.repo.clone().unwrap_or_default();
+    let Some(state) = repo.repos.get(&rel) else {
+        return Err(Error::Invalid(format!(
+            "name the repository of this pull request, one of: {}",
+            repo.repos.keys().cloned().collect::<Vec<_>>().join(", ")
+        )));
     };
-    let root = PathBuf::from(root);
+    let (root, base, clean_head) = (
+        PathBuf::from(&state.root),
+        state.baseline.clone(),
+        &state.clean_head,
+    );
     // Never the live checkout: it holds whatever else changed since.
     let Some(end) = store.checkpoint(id, FINAL_TREE).await? else {
         return Err(Error::Conflict("this run has no recorded end tree".into()));
     };
     let end: String = serde_json::from_value(end)?;
+    let Some(end) = split_stamp(&end).remove(&rel) else {
+        return Err(Error::Conflict("this run has no recorded end tree".into()));
+    };
     // Only what the run's integrations wrote, never other edits in the checkout.
-    let written: BTreeMap<String, String> = match store.checkpoint(id, WRITTEN_BLOBS).await? {
-        Some(written) => serde_json::from_value(written)?,
-        None if snap.tasks.iter().any(|t| t.status == TaskStatus::Done) => {
+    let written: BTreeMap<String, String> = match wrote.get(&rel) {
+        Some(written) => written.clone(),
+        None if rel.is_empty() && snap.tasks.iter().any(|t| t.status == TaskStatus::Done) => {
             return Err(Error::Conflict(
                 "this run's tasks landed before Otto recorded the files they wrote".into(),
             ));
@@ -72,7 +92,7 @@ async fn plan(ctx: &dyn FlowsCtx, user: &User, id: &str, req: &FlowPullRequestRe
     // already differed from HEAD, or when its end is not what the run last
     // wrote there (the person edited it afterwards, or the run built on
     // their edit).
-    let mut blocked = match &clean_head {
+    let mut blocked = match clean_head {
         Some(head) => changed(&root, head, &base, &files).await?,
         None => Vec::new(),
     };
@@ -101,6 +121,11 @@ async fn plan(ctx: &dyn FlowsCtx, user: &User, id: &str, req: &FlowPullRequestRe
         .trim()
         .to_string();
     let preview = FlowPullRequestPreview {
+        repo: rel.clone(),
+        repos: (wrote.iter())
+            .filter(|(_, written)| !written.is_empty())
+            .map(|(rel, _)| rel.clone())
+            .collect(),
         repo_id: found.as_ref().map(|r| r.id.clone()),
         repository: found.map(|r| r.name),
         target_missing: ahead.is_none(),
@@ -118,6 +143,7 @@ async fn plan(ctx: &dyn FlowsCtx, user: &User, id: &str, req: &FlowPullRequestRe
     Ok(Plan {
         preview,
         run: snap.run,
+        rel,
         root,
         base,
         end,
@@ -134,6 +160,7 @@ pub(crate) async fn create(
     let Plan {
         preview: p,
         run,
+        rel,
         root,
         base,
         end,
@@ -142,8 +169,12 @@ pub(crate) async fn create(
     if run.status != RunStatus::Completed {
         return refuse("only a finished flow can open a pull request".into());
     }
-    if !run.pull_requests.is_empty() {
-        return refuse("this flow already has a pull request".into());
+    if run.pull_requests.iter().any(|pr| pr.repo == rel) {
+        return refuse(if rel.is_empty() {
+            "this flow already has a pull request".into()
+        } else {
+            format!("this flow already has a pull request for {rel}")
+        });
     }
     let Some(repo_id) = p.repo_id.clone() else {
         return refuse("the folder's repository is not registered in Otto".into());
@@ -166,7 +197,7 @@ pub(crate) async fn create(
             clip(&p.blocked_files.join(", "), 1000)
         ));
     }
-    let path = ctx.flows().worktrees.join(id).join("pull-request");
+    let path = at(&ctx.flows().worktrees.join(id).join("pull-request"), &rel);
     let checkout = path
         .to_str()
         .ok_or_else(|| Error::Internal("worktree path is not UTF-8".into()))?;
@@ -225,6 +256,7 @@ pub(crate) async fn create(
     }
     let (number, url) = opened?;
     let row = FlowPullRequest {
+        repo: rel,
         repo_id,
         number,
         url,

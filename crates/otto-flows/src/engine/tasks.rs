@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use super::agents::{Call, wait_for_human};
 use super::{
-    CheckDraft, PlannedTask, QuestionDraft, Report, Stage, StageChoice, StageChoices, TaskDraft,
+    CheckDraft, PlannedTask, QuestionDraft, Report, Stage, StageChoice, StageChoices, TaskDraft, at,
 };
 use crate::service::{checkpoint, skills_passed};
 use crate::token_opt::{
@@ -71,6 +71,19 @@ impl Stage<'_> {
             "Every task needs precise, disjoint ownership (no trailing slash or leading './', e.g. 'crates/foo' or 'src/app.ts'; for read-only multi-repo scope outside this checkout, use '~/repo-name')."
         } else {
             "Every task needs precise, disjoint ownership with paths relative to this folder (no '~/' or absolute paths, no trailing slash or leading './', e.g. 'crates/foo' or 'src/app.ts')."
+        };
+        let repos: Vec<String> = match self.repo.multi() {
+            true => self.repo.repos.keys().cloned().collect(),
+            false => Vec::new(),
+        };
+        let path_rule = if repos.is_empty() {
+            path_rule.to_string()
+        } else {
+            format!(
+                "{path_rule} This folder holds several repositories side by side: {}. Each task works in exactly one: set repo on the task to its folder, and every owned file lies under it (e.g. '{}/src'). Files in this folder outside them are read-only. Name the checks that span services; they run with every repository side by side.",
+                repos.join(", "),
+                repos[0]
+            )
         };
         let skills = if self.run.skills.is_empty() {
             "none selected".to_string()
@@ -153,7 +166,7 @@ impl Stage<'_> {
                 ..
             } = receipt.report;
             let problem = self.checklist_problem(&checklist);
-            match valid_drafts(tasks, allow_empty_paths, allow_external_paths) {
+            match valid_drafts(tasks, allow_empty_paths, allow_external_paths, &repos) {
                 Ok(tasks) if problem.is_none() || attempt == 1 => {
                     blueprint = Some((
                         tasks,
@@ -222,7 +235,9 @@ impl Stage<'_> {
                     let mut task = self.task(s.tasks.len() + 1, planned.task);
                     task.context = task_context(&planned.read_first, &planned.notes);
                     task.bet = planned.bet.as_ref().map(super::moonshot::bet_draft);
-                    task.group = planned.group.trim().to_string();
+                    if !planned.group.trim().is_empty() {
+                        task.group = planned.group.trim().to_string();
+                    }
                     ids.push(task.id.clone());
                     for index in planned.checks.iter().filter_map(|i| i.trim().parse::<usize>().ok()) {
                         // A link to a check that does not exist is dropped.
@@ -631,6 +646,11 @@ impl Stage<'_> {
                 .flatten()
             })
             .collect();
+        // With several repositories a task is grouped by its own by default.
+        let group = (self.repo.holding(&draft.owned_files))
+            .filter(|_| self.repo.multi())
+            .map(|(rel, _)| rel.to_string())
+            .unwrap_or_default();
         ThreadFlowTask {
             id: new_id(),
             run_id: self.run.id.clone(),
@@ -652,7 +672,7 @@ impl Stage<'_> {
             updated_at: now,
             context: String::new(),
             bet: None,
-            group: String::new(),
+            group,
         }
     }
 
@@ -741,7 +761,7 @@ impl Stage<'_> {
         review: bool,
         reviews_later: bool,
     ) -> Result<bool> {
-        let worktrees = if self.repo.root.is_some() {
+        let worktrees = if !self.repo.repos.is_empty() {
             self.run.config.max_worktrees
         } else {
             1
@@ -797,7 +817,11 @@ impl Stage<'_> {
             return Ok(true);
         }
         let key = format!("task-{}-{}", task.id, task.fix_attempts);
+        let repo = self.repo.holding(&task.owned_files);
+        let rel = repo.map_or("", |(rel, _)| rel);
         let (worktree, cwd, baseline) = self.checkout(&task, &key).await?;
+        // The task's repository worktree inside its checkout.
+        let worker = worktree.as_deref().map(|path| at(path, rel));
         let mut prompt = slice_brief(self.run, &task, &flow_checks);
         if let Some(notes) = &task.review_notes {
             prompt.push_str(&format!(
@@ -880,9 +904,12 @@ impl Stage<'_> {
         // A bet is measured now and integrated later, only if it wins.
         if task.bet.is_some()
             && self.measures_bets()
-            && let (Some(root), Some(worker)) = (self.repo.root.as_deref(), worktree.as_deref())
+            && let (Some((_, repo)), Some(worker)) = (repo, worker.as_deref())
         {
-            let Some(measured) = self.measure_bet(&key, Path::new(root), worker).await? else {
+            let Some(measured) = self
+                .measure_bet(&key, Path::new(&repo.root), worker)
+                .await?
+            else {
                 return Ok(false);
             };
             self.edit_task(id, |row| {
@@ -913,8 +940,8 @@ impl Stage<'_> {
                 Some(passed) => review_later && passed,
             }
         };
-        let _integrate = match self.repo.root.as_deref() {
-            Some(root) => Some(self.service.integrate(root).await),
+        let _integrate = match repo {
+            Some((_, repo)) => Some(self.service.integrate(&repo.root).await),
             None => None,
         };
         let latest = self.service.store.snapshot(&self.run.id).await?;
@@ -928,16 +955,18 @@ impl Stage<'_> {
         {
             return Ok(true);
         }
-        if let (Some(root), Some(worker), Some(base)) = (
-            self.repo.root.as_deref(),
+        if let (Some((_, repo)), Some(path), Some(worker), Some(base)) = (
+            repo,
             worktree.as_deref(),
+            worker.as_deref(),
             baseline.as_deref(),
         ) {
+            let root = repo.root.as_str();
             // A private index and atomic git apply preserve the user's existing
             // staging area. Apply while holding the checkout's integration lock
             // so disjoint workers cannot race Git's worktree validation.
             if self.prior(&format!("{key}-integrated")).await?.is_none() {
-                if let Some(expected) = &self.repo.head_ref
+                if let Some(expected) = &repo.head_ref
                     && crate::token_opt::head_ref(Path::new(root)).await? != *expected
                 {
                     return Err(Error::Conflict(
@@ -948,7 +977,7 @@ impl Stage<'_> {
                     Path::new(root),
                     worker,
                     base,
-                    &self.repo_paths(&task.owned_files),
+                    &self.repo_paths(rel, &task.owned_files),
                 )
                 .await
                 {
@@ -962,7 +991,7 @@ impl Stage<'_> {
                             self.mark(&format!("{key}-checkout-ready"), serde_json::Value::Null)
                                 .await?;
                             self.mark(&repair_key, serde_json::Value::Null).await?;
-                            self.service.remove_checkout(Path::new(root), worker).await;
+                            self.remove_workspace(path).await;
                             let note = format!(
                                 "Previous integration failed: {}. Keep all edits strictly inside your owned_files.",
                                 err.public_message()
@@ -976,7 +1005,7 @@ impl Stage<'_> {
                         return Err(err);
                     }
                 };
-                self.integrated(&key, base, integrated).await?;
+                self.integrated(&key, rel, base, integrated).await?;
             }
         }
         self.edit_task(id, |row| {
@@ -989,8 +1018,8 @@ impl Stage<'_> {
             row.review_notes = Some(receipt.report.summary);
         })
         .await?;
-        if let (Some(root), Some(path)) = (self.repo.root.as_deref(), worktree.as_deref()) {
-            self.service.remove_checkout(Path::new(root), path).await;
+        if let Some(path) = worktree.as_deref() {
+            self.remove_workspace(path).await;
         }
         Ok(true)
     }
@@ -1001,13 +1030,16 @@ impl Stage<'_> {
         task: &ThreadFlowTask,
         key: &str,
     ) -> Result<(Option<PathBuf>, Option<PathBuf>, Option<String>)> {
-        let Some(root) = self.repo.root.as_deref() else {
+        let Some((rel, repo)) = self.repo.holding(&task.owned_files) else {
             return Ok((None, None, None));
         };
+        let root = repo.root.as_str();
         // Store the private tree identity before creating or touching the
         // worktree. On resume the same checkout is retained for the same
-        // attempt. A new fix attempt gets fresh source.
+        // attempt. A new fix attempt gets fresh source. With several
+        // repositories the worktree sits at the repository's folder.
         let path = self.service.worktrees.join(&self.run.id).join(key);
+        let worker = at(&path, rel);
         let checkpoint_key = format!("{key}-base");
         let baseline = if let Some(value) = self.prior(&checkpoint_key).await? {
             serde_json::from_value(value)?
@@ -1022,21 +1054,21 @@ impl Stage<'_> {
         // Half-done edits of an attempt that never reported would leak into
         // the retry: start it from the base again.
         let abandoned = ready_ok
-            && path.is_dir()
+            && worker.is_dir()
             && self.prior(key).await?.is_none_or(|v| v.is_null())
-            && tree(&path).await? != baseline;
+            && tree(&worker).await? != baseline;
         if abandoned {
-            self.service.remove_checkout(Path::new(root), &path).await;
+            self.remove_workspace(&path).await;
         }
-        if abandoned || !ready_ok || !path.is_dir() {
-            prepare_worktree(Path::new(root), &path, &baseline).await?;
+        if abandoned || !ready_ok || !worker.is_dir() {
+            prepare_worktree(Path::new(root), &worker, &baseline).await?;
             self.mark(&ready, json!(true)).await?;
         }
         self.edit_task(&task.id, |row| {
             row.worktree_path = Some(path.to_string_lossy().into_owned())
         })
         .await?;
-        let cwd = self.subdir(&path);
+        let cwd = self.task_cwd(&path, rel);
         Ok((Some(path), Some(cwd), Some(baseline)))
     }
 
@@ -1085,12 +1117,16 @@ impl Stage<'_> {
             // What this attempt wrote into the checkout (a fix task may
             // change any file in the flow folder).
             let attempt = format!("task-{}-{}", task.id, task.fix_attempts);
+            let rel = self
+                .repo
+                .holding(&task.owned_files)
+                .map_or("", |(rel, _)| rel);
             let changed = match (
                 self.prior(&format!("{attempt}-base")).await?,
                 self.prior(&format!("{attempt}-integrated")).await?,
             ) {
                 (Some(Value::String(base)), Some(Value::String(end))) => {
-                    diff_stat(Path::new(&self.run.cwd), &base, &end).await?
+                    diff_stat(&at(Path::new(&self.run.cwd), rel), &base, &end).await?
                 }
                 _ => String::new(),
             };
@@ -1199,10 +1235,13 @@ fn merge_checks(task: &mut ThreadFlowTask, checks: Vec<SkillCheckResult>) {
     }
 }
 
+/// `repos`: the repositories' folders when the flow folder holds several;
+/// each task then works in one of them, named or found from its files.
 pub(super) fn valid_drafts(
     mut drafts: Vec<PlannedTask>,
     allow_empty_paths: bool,
     allow_external_paths: bool,
+    repos: &[String],
 ) -> Result<Vec<PlannedTask>> {
     if drafts.len() > 100 {
         return Err(Error::Invalid(
@@ -1210,7 +1249,8 @@ pub(super) fn valid_drafts(
         ));
     }
     let mut prior: Vec<String> = Vec::new();
-    for task in drafts.iter_mut().map(|planned| &mut planned.task) {
+    for planned in &mut drafts {
+        let task = &mut planned.task;
         let mut normalized = Vec::with_capacity(task.owned_files.len());
         for raw in &task.owned_files {
             let clean = normalize_owned_path(raw);
@@ -1240,6 +1280,36 @@ pub(super) fn valid_drafts(
             }
         }
         prior.extend(task.owned_files.iter().cloned());
+        if repos.is_empty() {
+            continue;
+        }
+        let inside = |repo: &String| {
+            (task.owned_files.iter()).all(|f| is_owned(f, std::slice::from_ref(repo)))
+        };
+        let named = planned.repo.trim().trim_end_matches('/').to_string();
+        let repo = if named.is_empty() {
+            repos
+                .iter()
+                .find(|r| inside(r))
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            named
+        };
+        if !repos.contains(&repo) {
+            return Err(Error::Invalid(format!(
+                "task '{}' needs repo, one of: {}",
+                task.title.trim(),
+                repos.join(", ")
+            )));
+        }
+        if !inside(&repo) {
+            return Err(Error::Invalid(format!(
+                "task '{}' owns files outside its repository '{repo}': a task works in one repository",
+                task.title.trim()
+            )));
+        }
+        planned.repo = repo;
     }
     Ok(drafts)
 }

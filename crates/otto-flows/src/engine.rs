@@ -84,6 +84,9 @@ pub(crate) struct PlannedTask {
     pub(crate) bet: Option<Value>,
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) group: String,
+    /// The repository's folder, when the flow folder holds several.
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) repo: String,
 }
 
 /// A blueprint's word on one preset check: the tasks it concerns, or why it
@@ -251,14 +254,159 @@ struct Receipt {
     commands: Vec<crate::executor::ObservedCommand>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub(crate) struct RepoCheckpoint {
-    pub(crate) root: Option<String>,
-    pub(crate) baseline: Option<String>,
+/// One repository of a run: its root and the trees the run started from.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub(crate) struct Repo {
+    pub(crate) root: String,
+    pub(crate) baseline: String,
     #[serde(default)]
     pub(crate) clean_head: Option<String>,
     #[serde(default)]
-    head_ref: Option<String>,
+    pub(crate) head_ref: Option<String>,
+}
+
+/// The run's repositories by folder relative to the flow folder: `""` alone
+/// when the flow folder is inside one (stored in the shape single-repository
+/// builds wrote), several side by side, none outside Git.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(from = "RepoWire", into = "RepoWire")]
+pub(crate) struct RepoCheckpoint {
+    pub(crate) repos: BTreeMap<String, Repo>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+enum RepoWire {
+    Many {
+        repos: BTreeMap<String, Repo>,
+    },
+    One {
+        root: Option<String>,
+        baseline: Option<String>,
+        #[serde(default)]
+        clean_head: Option<String>,
+        #[serde(default)]
+        head_ref: Option<String>,
+    },
+}
+
+impl From<RepoWire> for RepoCheckpoint {
+    fn from(wire: RepoWire) -> Self {
+        let repos = match wire {
+            RepoWire::Many { repos } => repos,
+            RepoWire::One {
+                root,
+                baseline,
+                clean_head,
+                head_ref,
+            } => (root.zip(baseline).into_iter())
+                .map(|(root, baseline)| {
+                    let repo = Repo {
+                        root,
+                        baseline,
+                        clean_head: clean_head.clone(),
+                        head_ref: head_ref.clone(),
+                    };
+                    (String::new(), repo)
+                })
+                .collect(),
+        };
+        Self { repos }
+    }
+}
+
+impl From<RepoCheckpoint> for RepoWire {
+    fn from(checkpoint: RepoCheckpoint) -> Self {
+        if checkpoint.multi() {
+            return Self::Many {
+                repos: checkpoint.repos,
+            };
+        }
+        let one = checkpoint.repos.into_values().next();
+        Self::One {
+            root: one.as_ref().map(|r| r.root.clone()),
+            baseline: one.as_ref().map(|r| r.baseline.clone()),
+            clean_head: one.as_ref().and_then(|r| r.clean_head.clone()),
+            head_ref: one.and_then(|r| r.head_ref),
+        }
+    }
+}
+
+impl RepoCheckpoint {
+    /// The repository holding the flow folder.
+    pub(crate) fn one(&self) -> Option<&Repo> {
+        self.repos.get("")
+    }
+
+    /// Several repositories side by side under the flow folder.
+    pub(crate) fn multi(&self) -> bool {
+        !self.repos.is_empty() && self.one().is_none()
+    }
+
+    /// The trees the run started from, as one stamp.
+    pub(crate) fn baseline(&self) -> Option<String> {
+        (!self.repos.is_empty()).then(|| {
+            join_stamp(
+                self.repos
+                    .iter()
+                    .map(|(rel, r)| (rel.as_str(), r.baseline.as_str())),
+            )
+        })
+    }
+
+    /// The repository that holds every one of `files` (flow-relative).
+    pub(crate) fn holding(&self, files: &[String]) -> Option<(&str, &Repo)> {
+        if let Some(one) = self.one() {
+            return Some(("", one));
+        }
+        (self.repos.iter())
+            .find(|(rel, _)| {
+                !files.is_empty() && files.iter().all(|f| is_owned(f, std::slice::from_ref(rel)))
+            })
+            .map(|(rel, repo)| (rel.as_str(), repo))
+    }
+}
+
+/// Trees by repository folder as one stamp: a lone repository's bare tree
+/// id, else one `folder=tree` line per repository.
+pub(crate) fn join_stamp<'a>(trees: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+    let trees: Vec<_> = trees.into_iter().collect();
+    match trees.as_slice() {
+        [("", tree)] => (*tree).to_string(),
+        _ => (trees.iter().map(|(rel, tree)| format!("{rel}={tree}")))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+/// A stamp's tree per repository folder.
+pub(crate) fn split_stamp(stamp: &str) -> BTreeMap<String, String> {
+    (stamp.lines())
+        .map(|line| match line.rsplit_once('=') {
+            Some((rel, tree)) => (rel.to_string(), tree.to_string()),
+            None => (String::new(), line.to_string()),
+        })
+        .collect()
+}
+
+/// A stamp short enough to name a folder or a job: a bare tree id as it is.
+pub(crate) fn stamp_tag(stamp: &str) -> String {
+    use sha2::{Digest, Sha256};
+    if !stamp.contains('=') {
+        return stamp.to_string();
+    }
+    (Sha256::digest(stamp.as_bytes()).iter().take(20))
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// `rel` inside `path` (`path` itself for `""`).
+pub(crate) fn at(path: &Path, rel: &str) -> PathBuf {
+    if rel.is_empty() {
+        path.to_path_buf()
+    } else {
+        path.join(rel)
+    }
 }
 
 pub(crate) async fn drive(
@@ -402,34 +550,50 @@ async fn prepare(
     let root = git_root(&cwd).await?;
     if let Some(check) = service.store.checkpoint(&run.id, "repo").await? {
         let saved: RepoCheckpoint = serde_json::from_value(check)?;
-        if saved.root != root {
+        if saved.one().map(|r| &r.root) != root.as_ref() {
             return Err(Error::Conflict(
                 "the Git checkout root changed after admission".into(),
             ));
         }
         return Ok(saved);
     }
-    let (clean_head, baseline, head_ref) = if let Some(root) = &root {
-        let path = Path::new(root);
-        let (head, snapshot, head_ref) = tokio::try_join!(
+    // Outside a repository, the repositories side by side under the folder.
+    let roots: Vec<(String, String)> = match root {
+        Some(root) => vec![(String::new(), root)],
+        None => (crate::token_opt::nested_roots(&cwd, &service.worktrees)
+            .await?
+            .into_iter())
+        .map(|rel| {
+            let root = cwd.join(&rel).to_string_lossy().into_owned();
+            (rel, root)
+        })
+        .collect(),
+    };
+    let mut repo = RepoCheckpoint::default();
+    for (rel, root) in roots {
+        let path = Path::new(&root);
+        let (head, baseline, head_ref) = tokio::try_join!(
             crate::token_opt::head_tree(path),
             tree(path),
             crate::token_opt::head_ref(path)
         )?;
-        (Some(head), Some(snapshot), Some(head_ref))
-    } else {
-        (None, None, None)
-    };
-    let digest = if run.config.shared_context_digest {
-        Some(build_context_digest(&run.cwd, root.as_deref()).await?)
-    } else {
+        let state = Repo {
+            root,
+            baseline,
+            clean_head: Some(head),
+            head_ref: Some(head_ref),
+        };
+        repo.repos.insert(rel, state);
+    }
+    let digest = if !run.config.shared_context_digest {
         None
-    };
-    let repo = RepoCheckpoint {
-        root,
-        baseline,
-        clean_head,
-        head_ref,
+    } else if repo.multi() {
+        let repos: Vec<_> = (repo.repos.iter())
+            .map(|(rel, r)| (rel.as_str(), r.root.as_str()))
+            .collect();
+        Some(crate::token_opt::build_multi_digest(&run.cwd, &repos).await?)
+    } else {
+        Some(build_context_digest(&run.cwd, repo.one().map(|r| r.root.as_str())).await?)
     };
     service
         .store
@@ -581,7 +745,7 @@ impl Stage<'_> {
         let needs_shell = self.spec.kind == StepKind::Scan
             && !self.run.config.read_only
             && self.spec.key != "security_scan";
-        let concurrency = if needs_shell && self.repo.root.is_none() {
+        let concurrency = if needs_shell && self.repo.repos.is_empty() {
             1
         } else {
             self.parallel_agents()
@@ -596,13 +760,10 @@ impl Stage<'_> {
         let replies = stream::iter(planners.into_iter().enumerate().map(
             |(n, assignment)| async move {
                 let key = format!("planner-{n}");
-                let isolated_cwd = if needs_shell
-                    && let (Some(root), Some(stamp)) =
-                        (self.repo.root.as_deref(), self.repo.baseline.as_deref())
-                {
+                let isolated_cwd = if needs_shell && let Some(stamp) = self.repo.baseline() {
                     let path = scan_path(n);
                     if !path.is_dir() {
-                        crate::token_opt::prepare_worktree(Path::new(root), &path, stamp).await?;
+                        self.workspace(&path, &stamp).await?;
                     }
                     Some(self.subdir(&path))
                 } else {
@@ -617,7 +778,7 @@ impl Stage<'_> {
                     ));
                 // In a Git repo, require an isolated worktree before granting
                 // shell/write access so measurements never mutate the live tree.
-                if needs_shell && (isolated_cwd.is_some() || self.repo.root.is_none()) {
+                if needs_shell && (isolated_cwd.is_some() || self.repo.repos.is_empty()) {
                     call = call.write().isolated(isolated_cwd.as_deref());
                 }
                 self.call(call).await
@@ -632,11 +793,11 @@ impl Stage<'_> {
             return Ok(None);
         }
         // Every planner reply is checkpointed, so the scan checkouts are done.
-        if needs_shell && let Some(root) = self.repo.root.as_deref() {
+        if needs_shell && !self.repo.repos.is_empty() {
             for n in 0..planner_count {
                 let path = scan_path(n);
                 if path.is_dir() {
-                    self.service.remove_checkout(Path::new(root), &path).await;
+                    self.remove_workspace(&path).await;
                 }
             }
         }
@@ -668,7 +829,7 @@ impl Stage<'_> {
                 .store
                 .change(&self.run.id, |snap, out| {
                     if self.live(snap) {
-                        if let Some(tree) = &self.repo.baseline {
+                        if let Some(tree) = self.repo.baseline() {
                             checkpoint(out, "review:1:tree", tree);
                         }
                         for r in replies {
@@ -741,9 +902,8 @@ impl Stage<'_> {
     /// The flow folder relative to the Git root (empty at the root).
     fn rel(&self) -> &Path {
         self.repo
-            .root
-            .as_deref()
-            .and_then(|root| Path::new(&self.run.cwd).strip_prefix(root).ok())
+            .one()
+            .and_then(|one| Path::new(&self.run.cwd).strip_prefix(&one.root).ok())
             .unwrap_or(Path::new(""))
     }
 
@@ -758,11 +918,116 @@ impl Stage<'_> {
         }
     }
 
+    /// Who a fix for work on `owned` file lists owns: the flow folder (`.`),
+    /// or with several repositories each repository holding one of the
+    /// lists (every repository when none does). A fix owns one repository.
+    fn fix_owners<'b>(&self, owned: impl IntoIterator<Item = &'b [String]>) -> Vec<String> {
+        if !self.repo.multi() {
+            return vec![".".into()];
+        }
+        let mut rels: Vec<String> = (owned.into_iter())
+            .filter_map(|files| self.repo.holding(files).map(|(rel, _)| rel.to_string()))
+            .collect();
+        rels.sort();
+        rels.dedup();
+        if rels.is_empty() {
+            rels = self.repo.repos.keys().cloned().collect();
+        }
+        rels
+    }
+
+    /// The agent's folder in task checkout `path` of repository `rel`: the
+    /// flow folder, which with several repositories is the checkout itself.
+    fn task_cwd(&self, path: &Path, rel: &str) -> PathBuf {
+        if rel.is_empty() {
+            self.subdir(path)
+        } else {
+            path.to_path_buf()
+        }
+    }
+
     /// Task ownership (relative to the flow folder) as repository paths. A
     /// path an agent already wrote from the repository root (`ui/src/app.ts`
     /// in a `ui` flow) is kept, never prefixed twice.
-    fn repo_paths(&self, files: &[String]) -> Vec<String> {
-        repo_paths(&self.rel().to_string_lossy(), files)
+    fn repo_paths(&self, repo: &str, files: &[String]) -> Vec<String> {
+        if repo.is_empty() {
+            return repo_paths(&self.rel().to_string_lossy(), files);
+        }
+        (files.iter())
+            .map(|file| match file.strip_prefix(repo) {
+                Some("") => ".".to_string(),
+                Some(rest) if rest.starts_with('/') => rest[1..].to_string(),
+                _ => file.clone(),
+            })
+            .collect()
+    }
+
+    /// The run's current trees as one stamp (`None` outside Git). With
+    /// several repositories it is taken holding all their integration locks,
+    /// in root order, so no integration lands between two trees.
+    async fn stamp(&self) -> Result<Option<String>> {
+        if let Some(one) = self.repo.one() {
+            return Ok(Some(tree(Path::new(&one.root)).await?));
+        }
+        if self.repo.repos.is_empty() {
+            return Ok(None);
+        }
+        let mut roots: Vec<&str> = self.repo.repos.values().map(|r| r.root.as_str()).collect();
+        roots.sort_unstable();
+        let mut locks = Vec::new();
+        for root in roots {
+            locks.push(self.service.integrate(root).await);
+        }
+        let trees = futures_util::future::try_join_all(
+            (self.repo.repos.values()).map(|r| tree(Path::new(&r.root))),
+        )
+        .await?;
+        Ok(Some(join_stamp(
+            (self.repo.repos.keys().map(String::as_str)).zip(trees.iter().map(String::as_str)),
+        )))
+    }
+
+    /// The current stamp with repository `rel` at `tree`.
+    async fn stamp_with(&self, rel: &str, tree: String) -> Result<String> {
+        if !self.repo.multi() {
+            return Ok(tree);
+        }
+        let mut trees = split_stamp(&self.stamp().await?.unwrap_or_default());
+        trees.insert(rel.to_string(), tree);
+        Ok(join_stamp(
+            trees.iter().map(|(r, t)| (r.as_str(), t.as_str())),
+        ))
+    }
+
+    /// Check `stamp` out at `path`: the repository's worktree, or with
+    /// several repositories a copy of the flow folder's layout, one worktree
+    /// per repository, and the loose files beside them read-only.
+    async fn workspace(&self, path: &Path, stamp: &str) -> Result<()> {
+        if let Some(one) = self.repo.one() {
+            return crate::token_opt::prepare_worktree(Path::new(&one.root), path, stamp).await;
+        }
+        for (rel, tree) in split_stamp(stamp) {
+            if let Some(repo) = self.repo.repos.get(&rel) {
+                crate::token_opt::prepare_worktree(Path::new(&repo.root), &at(path, &rel), &tree)
+                    .await?;
+            }
+        }
+        let rels: Vec<&str> = self.repo.repos.keys().map(String::as_str).collect();
+        crate::token_opt::copy_loose(Path::new(&self.run.cwd), path, &rels).await
+    }
+
+    async fn remove_workspace(&self, path: &Path) {
+        self.service.remove_workspace(self.repo, path).await;
+    }
+
+    /// Whether tracked files in checkout `path` differ from `stamp`.
+    async fn tracked_changed(&self, path: &Path, stamp: &str) -> Result<bool> {
+        for (rel, tree) in split_stamp(stamp) {
+            if crate::token_opt::tracked_changed(&at(path, &rel), &tree).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Earlier steps of `kind` exist and every one of them was skipped.
@@ -827,16 +1092,15 @@ impl Stage<'_> {
         ) + &bets;
         let final_isolated = if self.run.config.capture_before_after
             && !self.run.config.read_only
-            && let Some(root) = self.repo.root.as_deref()
-            && let Ok(stamp) = crate::token_opt::tree(Path::new(root)).await
+            && let Ok(Some(stamp)) = self.stamp().await
         {
             let path = self
                 .service
                 .worktrees
                 .join(&self.run.id)
-                .join(format!("final-measure-{stamp}"));
+                .join(format!("final-measure-{}", stamp_tag(&stamp)));
             if !path.is_dir() {
-                crate::token_opt::prepare_worktree(Path::new(root), &path, &stamp).await?;
+                self.workspace(&path, &stamp).await?;
             }
             Some(self.subdir(&path))
         } else {
@@ -846,7 +1110,7 @@ impl Stage<'_> {
             .heavy(self.run.config.capture_before_after);
         if self.run.config.capture_before_after
             && !self.run.config.read_only
-            && (final_isolated.is_some() || self.repo.root.is_none())
+            && (final_isolated.is_some() || self.repo.repos.is_empty())
         {
             final_call = final_call.write().isolated(final_isolated.as_deref());
         }
@@ -855,9 +1119,9 @@ impl Stage<'_> {
         };
         let summary = receipt.report.summary;
         // The pull request carries this tree: the run's work as it ended.
-        let end = match self.repo.root.as_deref() {
-            Some(root) if !self.run.config.read_only => Some(tree(Path::new(root)).await?),
-            _ => None,
+        let end = match self.run.config.read_only {
+            false => self.stamp().await?,
+            true => None,
         };
         // Measured checks come first; the agent's rows add what they lack.
         let mut comparison = measured;
@@ -906,19 +1170,21 @@ impl Stage<'_> {
     async fn integrated(
         &self,
         key: &str,
+        rel: &str,
         base: &str,
         (end, paths): (String, Vec<String>),
     ) -> Result<()> {
+        let written_key = written_blobs(rel);
         let mut written: BTreeMap<String, String> = self
             .service
             .store
-            .checkpoint(&self.run.id, WRITTEN_BLOBS)
+            .checkpoint(&self.run.id, &written_key)
             .await?
             .map(serde_json::from_value)
             .transpose()?
             .unwrap_or_default();
-        if let (Some(root), Some(start)) = (&self.repo.root, &self.repo.baseline) {
-            let root = Path::new(root);
+        if let Some(repo) = self.repo.repos.get(rel) {
+            let (root, start) = (Path::new(&repo.root), &repo.baseline);
             let (start, before, after) = tokio::try_join!(
                 blobs(root, start, &paths),
                 blobs(root, base, &paths),
@@ -938,7 +1204,7 @@ impl Stage<'_> {
             .change(&self.run.id, |snap, out| {
                 if self.live(snap) {
                     checkpoint(out, &key, &end);
-                    checkpoint(out, WRITTEN_BLOBS, &written);
+                    checkpoint(out, &written_key, &written);
                 }
                 Ok(())
             })
@@ -976,6 +1242,14 @@ pub(crate) const FINAL_TREE: &str = "final-tree";
 /// The checkpoint of the repository paths the run's integrations wrote,
 /// each with the blob the run last left there (`""` when it deleted it).
 pub(crate) const WRITTEN_BLOBS: &str = "written-blobs";
+/// The written-blobs checkpoint of repository `rel`.
+pub(crate) fn written_blobs(rel: &str) -> String {
+    if rel.is_empty() {
+        WRITTEN_BLOBS.into()
+    } else {
+        format!("{WRITTEN_BLOBS}:{rel}")
+    }
+}
 /// A written path's blob when the run built on the person's edit of it.
 pub(crate) const MIXED: &str = "mixed";
 

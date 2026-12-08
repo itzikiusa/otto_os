@@ -12,6 +12,7 @@ use otto_state::DbPool;
 use serde_json::json;
 use tokio::sync::{Mutex, OnceCell, broadcast};
 
+use crate::engine::RepoCheckpoint;
 use crate::executor::{FlowAgentExecutor, RuntimeFlowExecutor};
 use crate::heavy_lock::{AcquireHeavyLockReq, HeavyLockLease, HeavyLockManager, HeavyLockStatus};
 use crate::presets;
@@ -286,6 +287,17 @@ impl FlowsService {
         if preset.id == "pr-review-readonly" {
             config.read_only = true;
         }
+        if (config.keep_only_measured_wins || config.explore_on_miss)
+            && crate::token_opt::git_root(&cwd).await?.is_none()
+        {
+            let roots = crate::token_opt::nested_roots(&cwd, &self.worktrees).await?;
+            if !roots.is_empty() {
+                return Err(Error::Invalid(format!(
+                    "a Moonshot measures one repository; start it inside one of: {}",
+                    roots.join(", ")
+                )));
+            }
+        }
         let mut resolved = HashMap::new();
         for role in [
             &mut config.roles.planner,
@@ -513,6 +525,25 @@ impl FlowsService {
         }
     }
 
+    /// Remove checkout `path` of a run in `repo`: its worktree, or each
+    /// repository's worktree in it and then the folder with its loose files.
+    pub(crate) async fn remove_workspace(&self, repo: &RepoCheckpoint, path: &Path) {
+        if let Some(one) = repo.one() {
+            return self.remove_checkout(Path::new(&one.root), path).await;
+        }
+        for (rel, state) in &repo.repos {
+            let worktree = path.join(rel);
+            if worktree.is_dir() {
+                self.remove_checkout(Path::new(&state.root), &worktree)
+                    .await;
+            }
+        }
+        // A failed Git cleanup stays registered and visible for diagnosis.
+        if repo.repos.keys().all(|rel| !path.join(rel).exists()) {
+            let _ = tokio::fs::remove_dir_all(path).await;
+        }
+    }
+
     async fn cleanup_worktrees(&self, id: &str) -> Result<()> {
         let directory = self.worktrees.join(id);
         let mut entries = match tokio::fs::read_dir(&directory).await {
@@ -520,21 +551,20 @@ impl FlowsService {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(Error::Internal(error.to_string())),
         };
-        let repo = self.store.checkpoint(id, "repo").await?;
-        let Some(root) = repo
-            .as_ref()
-            .and_then(|r| r["root"].as_str())
-            .map(Path::new)
-        else {
-            return Ok(());
+        let repo: RepoCheckpoint = match self.store.checkpoint(id, "repo").await? {
+            Some(repo) => serde_json::from_value(repo)?,
+            None => return Ok(()),
         };
+        if repo.repos.is_empty() {
+            return Ok(());
+        }
         while let Some(entry) = entries
             .next_entry()
             .await
             .map_err(|e| Error::Internal(e.to_string()))?
         {
             if entry.file_type().await.is_ok_and(|kind| kind.is_dir()) {
-                self.remove_checkout(root, &entry.path()).await;
+                self.remove_workspace(&repo, &entry.path()).await;
             }
         }
         // Remove the run's empty container. A failed Git cleanup leaves the

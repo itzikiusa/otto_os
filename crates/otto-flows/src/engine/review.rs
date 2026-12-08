@@ -7,12 +7,11 @@ use otto_core::{Error, Id, Result};
 use serde_json::json;
 
 use super::{
-    GateCheck, QuestionDraft, Stage, TaskDraft, Verification, agents::Call, sanitize_llm_finding,
+    GateCheck, QuestionDraft, Stage, TaskDraft, Verification, agents::Call, at,
+    sanitize_llm_finding, split_stamp, stamp_tag,
 };
 use crate::service::{checkpoint, record_finding};
-use crate::token_opt::{
-    clip, delta_review, diff_stat, owned_path, prepare_worktree, tracked_changed, tree,
-};
+use crate::token_opt::{clip, delta_review, diff_stat, owned_path};
 use crate::types::*;
 
 /// The checkpoint of build-gate checks that already failed on the working
@@ -40,11 +39,7 @@ pub(super) enum GateOutcome {
 
 impl Stage<'_> {
     pub(super) async fn gate(&self, key: &str) -> Result<GateOutcome> {
-        let stamp = if let Some(root) = self.repo.root.as_deref() {
-            Some(tree(Path::new(root)).await?)
-        } else {
-            None
-        };
+        let stamp = self.stamp().await?;
         let existing = self
             .service
             .store
@@ -53,23 +48,22 @@ impl Stage<'_> {
         if stamp.is_some() && existing == Some(json!(stamp)) {
             return Ok(GateOutcome::Passed);
         }
-        let checkout: Option<PathBuf> =
-            if let (Some(root), Some(stamp)) = (self.repo.root.as_deref(), stamp.as_deref()) {
-                let path = self
-                    .service
-                    .worktrees
-                    .join(&self.run.id)
-                    .join(format!("gate-{stamp}"));
-                // Always start each unverified gate attempt from a clean worktree of
-                // `stamp` and never reuse a stale receipt from a discarded checkout.
-                if path.is_dir() {
-                    self.service.remove_checkout(Path::new(root), &path).await;
-                }
-                prepare_worktree(Path::new(root), &path, stamp).await?;
-                Some(path)
-            } else {
-                None
-            };
+        let checkout: Option<PathBuf> = if let Some(stamp) = stamp.as_deref() {
+            let path = self
+                .service
+                .worktrees
+                .join(&self.run.id)
+                .join(format!("gate-{}", stamp_tag(stamp)));
+            // Always start each unverified gate attempt from a clean worktree of
+            // `stamp` and never reuse a stale receipt from a discarded checkout.
+            if path.is_dir() {
+                self.remove_workspace(&path).await;
+            }
+            self.workspace(&path, stamp).await?;
+            Some(path)
+        } else {
+            None
+        };
         // The agent works in the flow's folder inside the checkout.
         let gate_cwd = checkout.as_deref().map(|path| self.subdir(path));
         // A read-only flow outside a Git checkout cannot spawn a shell-enabled
@@ -93,9 +87,10 @@ impl Stage<'_> {
             "its exit status, and concise output. Include at least one executed check on the current working copy. ",
             "Report failures of the current working copy as passed:false."
         );
-        let gate_job = stamp
-            .as_ref()
-            .map_or_else(|| key.to_string(), |stamp| format!("{key}-{stamp}"));
+        let gate_job = stamp.as_ref().map_or_else(
+            || key.to_string(),
+            |stamp| format!("{key}-{}", stamp_tag(stamp)),
+        );
         // Never reuse a cached worker receipt from a previously discarded gate checkout;
         // a validated pass already returned above via the `build-gate` tree checkpoint.
         self.mark(&gate_job, serde_json::Value::Null).await?;
@@ -136,8 +131,8 @@ impl Stage<'_> {
             // Clear the cached gate receipt and discard the checkout so Continue / retry
             // runs fresh against a clean worktree of `stamp`.
             self.mark(&gate_job, serde_json::Value::Null).await?;
-            if let (Some(root), Some(path)) = (self.repo.root.as_deref(), checkout.as_deref()) {
-                self.service.remove_checkout(Path::new(root), path).await;
+            if let Some(path) = checkout.as_deref() {
+                self.remove_workspace(path).await;
             }
             let reason = clip(&reason, 2000).to_string();
             if !self.untouched(stamp.as_deref()).await? {
@@ -173,16 +168,12 @@ impl Stage<'_> {
         }
         // Only tracked source counts: builds legitimately leave untracked output.
         if let (Some(checkout), Some(stamp)) = (&checkout, &stamp)
-            && tracked_changed(checkout, stamp).await?
+            && self.tracked_changed(checkout, stamp).await?
         {
             // Clear the cached receipt and remove the dirty checkout so
             // Continue re-runs the gate in a fresh worktree of `stamp`.
             self.mark(&gate_job, serde_json::Value::Null).await?;
-            if let Some(root) = self.repo.root.as_deref() {
-                self.service
-                    .remove_checkout(Path::new(root), checkout)
-                    .await;
-            }
+            self.remove_workspace(checkout).await;
             return Err(Error::Conflict(
                 "build gate changed source in its isolated checkout".into(),
             ));
@@ -196,8 +187,8 @@ impl Stage<'_> {
                 Ok(())
             })
             .await?;
-        if let (Some(root), Some(path)) = (self.repo.root.as_deref(), checkout.as_deref()) {
-            self.service.remove_checkout(Path::new(root), path).await;
+        if let Some(path) = checkout.as_deref() {
+            self.remove_workspace(path).await;
         }
         let excused: Vec<_> = failing.iter().filter(|key| known.contains(key)).collect();
         if !excused.is_empty() {
@@ -215,7 +206,7 @@ impl Stage<'_> {
         if self.run.config.read_only {
             return Ok(true);
         }
-        if stamp.is_none() || stamp != self.repo.baseline.as_deref() {
+        if stamp.is_none() || stamp != self.repo.baseline().as_deref() {
             return Ok(false);
         }
         let snap = self.service.store.snapshot(&self.run.id).await?;
@@ -252,15 +243,10 @@ impl Stage<'_> {
         let mut saved = 0;
         let mut review_tree = None;
         // Delta re-reviews need Git trees; outside a checkout every round is a full review.
-        let delta_only = self.run.config.delta_only_rereviews
-            && round > 1
-            && self.repo.root.is_some()
-            && self.repo.baseline.is_some();
-        if let (Some(root), Some(base)) = (self.repo.root.as_deref(), self.repo.baseline.as_deref())
-        {
-            let root = Path::new(root);
+        let delta_only =
+            self.run.config.delta_only_rereviews && round > 1 && !self.repo.repos.is_empty();
+        if let Some(current) = self.stamp().await? {
             let folder = Path::new(&self.run.cwd);
-            let current = tree(root).await?;
             if need_gate
                 && self
                     .service
@@ -287,12 +273,36 @@ impl Stage<'_> {
                             "the preceding review has no source checkpoint for delta review".into(),
                         )
                     })?;
-                (scope, saved) = delta_review(folder, prior, &current, base).await?;
-            } else if let Some(head) = self.repo.clean_head.as_deref() {
-                let stat = diff_stat(folder, head, &current).await?;
-                if !stat.trim().is_empty() {
-                    scope.push_str("\nWorking-copy changes against HEAD (git diff --stat):\n");
-                    scope.push_str(&stat);
+                let (prior, now) = (split_stamp(prior), split_stamp(&current));
+                let mut scopes = Vec::new();
+                for (rel, repo) in &self.repo.repos {
+                    let (Some(prior), Some(now)) = (prior.get(rel), now.get(rel)) else {
+                        continue;
+                    };
+                    let (part, part_saved) =
+                        delta_review(&at(folder, rel), prior, now, &repo.baseline).await?;
+                    saved += part_saved;
+                    scopes.push(if rel.is_empty() {
+                        part
+                    } else {
+                        format!("In {rel} (paths below are inside it):\n{part}")
+                    });
+                }
+                scope = scopes.join("\n\n");
+            } else {
+                let now = split_stamp(&current);
+                for (rel, repo) in &self.repo.repos {
+                    let (Some(head), Some(now)) = (repo.clean_head.as_deref(), now.get(rel)) else {
+                        continue;
+                    };
+                    let stat = diff_stat(&at(folder, rel), head, now).await?;
+                    if !stat.trim().is_empty() {
+                        scope.push_str("\nWorking-copy changes against HEAD (git diff --stat):\n");
+                        if !rel.is_empty() {
+                            scope.push_str(&format!("In {rel}:\n"));
+                        }
+                        scope.push_str(&stat);
+                    }
                 }
             }
             review_tree = Some(current);
@@ -357,8 +367,8 @@ impl Stage<'_> {
         if receipts.iter().any(|(_, r)| r.is_none()) {
             return Ok(false);
         }
-        if let (Some(root), Some(expected)) = (&self.repo.root, &review_tree)
-            && tree(Path::new(root)).await? != *expected
+        if let Some(expected) = &review_tree
+            && self.stamp().await?.as_ref() != Some(expected)
         {
             return Err(Error::Conflict("the checkout changed during review".into()));
         }
@@ -451,7 +461,7 @@ impl Stage<'_> {
                         Call::new(AgentRole::Skeptic, &job, &prompt).delta(
                             round > 1
                                 && self.run.config.delta_only_rereviews
-                                && self.repo.root.is_some(),
+                                && !self.repo.repos.is_empty(),
                         ),
                     )
                     .await?
@@ -894,7 +904,10 @@ impl Stage<'_> {
                         TaskDraft {
                             title: fix_title("Fix review findings", &folder),
                             description,
-                            owned_files: vec![".".into()],
+                            owned_files: vec![
+                                self.fix_owners([std::slice::from_ref(&folder)])
+                                    .swap_remove(0),
+                            ],
                         },
                     );
                     for index in indexes {

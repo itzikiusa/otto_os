@@ -592,6 +592,10 @@ pub struct ReviewScore {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlowPullRequest {
+    /// The repository's folder in the flow folder; empty when the flow
+    /// folder is inside the repository.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub repo: String,
     pub repo_id: Id,
     pub number: u64,
     pub url: String,
@@ -606,6 +610,8 @@ pub struct FlowPullRequest {
 #[serde(default)]
 pub struct FlowPullRequestReq {
     pub dry_run: bool,
+    /// The repository's folder in a run over several repositories.
+    pub repo: Option<String>,
     pub title: Option<String>,
     pub description: Option<String>,
     pub target_branch: Option<String>,
@@ -619,6 +625,12 @@ pub struct FlowPullRequestReq {
 /// person's uncommitted edits when the run started and refuse creation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlowPullRequestPreview {
+    /// The repository this pull request is for (its folder; empty when the
+    /// flow folder is inside it) and every repository the run wrote to.
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default)]
+    pub repos: Vec<String>,
     pub repo_id: Option<Id>,
     pub repository: Option<String>,
     pub target_branch: String,

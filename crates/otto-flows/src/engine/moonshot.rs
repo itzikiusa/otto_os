@@ -146,7 +146,7 @@ fn replan_prompt(target: &ThreadFlowCheck, ledger: &[Value]) -> String {
 impl Stage<'_> {
     /// Bets reach the checkout only measured.
     pub(super) fn measures_bets(&self) -> bool {
-        self.run.config.keep_only_measured_wins && self.repo.root.is_some()
+        self.run.config.keep_only_measured_wins && self.repo.one().is_some()
     }
 
     /// A detached checkout of `stamp` under the run's worktrees.
@@ -170,7 +170,8 @@ impl Stage<'_> {
 
     async fn measure_baseline(&self) -> Result<bool> {
         let snap = self.service.store.snapshot(&self.run.id).await?;
-        let (Some(root), Some(target)) = (self.repo.root.as_deref(), target(&snap)) else {
+        let (Some(root), Some(target)) = (self.repo.one().map(|r| r.root.as_str()), target(&snap))
+        else {
             return Ok(true);
         };
         if target.metric.as_ref().is_some_and(|m| m.best.is_some()) {
@@ -230,9 +231,10 @@ impl Stage<'_> {
     /// in a scratch checkout, measured again, and kept only if that still
     /// gains on the best so far.
     async fn settle_bets(&self, ids: &[Id]) -> Result<bool> {
-        let Some(root_str) = self.repo.root.as_deref() else {
+        let Some(one) = self.repo.one() else {
             return Ok(true);
         };
+        let root_str = one.root.as_str();
         let root = Path::new(root_str);
         let snap = self.service.store.snapshot(&self.run.id).await?;
         let target = target(&snap).cloned();
@@ -271,7 +273,7 @@ impl Stage<'_> {
                 serde_json::from_value(self.prior(&format!("{key}-base")).await?.ok_or_else(
                     || Error::Conflict(format!("bet {} has no base tree", bet.seq)),
                 )?)?;
-            let paths = self.repo_paths(&bet.owned_files);
+            let paths = self.repo_paths("", &bet.owned_files);
             let alone = bet.bet.as_ref().and_then(|b| b.measured);
             let integrated = self.prior(&format!("{key}-integrated")).await?.is_some();
             let winner = integrated || gains(start, alone, direction, min);
@@ -301,7 +303,7 @@ impl Stage<'_> {
             let mut refused = None;
             if keep && !integrated {
                 let _integrate = self.service.integrate(root_str).await;
-                if let Some(expected) = &self.repo.head_ref
+                if let Some(expected) = &one.head_ref
                     && head_ref(root).await? != *expected
                 {
                     return Err(Error::Conflict(
@@ -310,7 +312,7 @@ impl Stage<'_> {
                 }
                 // A bet that cannot land (say it wrote outside its files) is discarded.
                 match apply_slice(root, &worker, &base, &paths).await {
-                    Ok(integrated) => self.integrated(&key, &base, integrated).await?,
+                    Ok(integrated) => self.integrated(&key, "", &base, integrated).await?,
                     Err(err) => {
                         keep = false;
                         refused = Some(err.public_message());
@@ -405,7 +407,7 @@ impl Stage<'_> {
                 return Ok(false);
             };
             // Bets that overlap or name bad paths are not built.
-            let drafts = valid_drafts(receipt.report.tasks, false, false).unwrap_or_default();
+            let drafts = valid_drafts(receipt.report.tasks, false, false, &[]).unwrap_or_default();
             let ids = self
                 .service
                 .store

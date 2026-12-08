@@ -13,10 +13,10 @@ use super::agents::{Call, wait_for_human};
 use super::moonshot;
 use super::review::{command_matches_any_evidence_in, fix_title};
 use super::tasks::{MAX_TASK_FIXES, REVERT_CHECK};
-use super::{GateCheck, Stage, TaskDraft};
+use super::{GateCheck, Stage, TaskDraft, at};
 use crate::executor::ObservedCommand;
 use crate::service::{checkpoint, record_evidence};
-use crate::token_opt::{clip, prepare_worktree, tree};
+use crate::token_opt::{clip, is_owned, tree};
 use crate::types::*;
 
 /// Where a verifier writes evidence files, inside its folder.
@@ -220,13 +220,11 @@ impl Stage<'_> {
         snap: &FlowRunSnapshot,
     ) -> Result<bool> {
         let tag = &scope.tag;
-        let root = self.repo.root.as_deref().map(Path::new);
-        let stamp = match (&scope.stamp, root) {
-            (Some(stamp), _) => Some(stamp.clone()),
-            (None, Some(root)) => Some(tree(root).await?),
-            (None, None) => None,
+        let stamp = match &scope.stamp {
+            Some(stamp) => Some(stamp.clone()),
+            None => self.stamp().await?,
         };
-        let checkout = if let (Some(root), Some(stamp)) = (root, stamp.as_deref()) {
+        let checkout = if let Some(stamp) = stamp.as_deref() {
             let path = self
                 .service
                 .worktrees
@@ -234,7 +232,7 @@ impl Stage<'_> {
                 .join(format!("verify-{}-{tag}", self.step.step_order));
             // Kept across a restart: a saved receipt's evidence files live here.
             if !path.is_dir() {
-                prepare_worktree(root, &path, stamp).await?;
+                self.workspace(&path, stamp).await?;
             }
             Some(path)
         } else {
@@ -383,8 +381,8 @@ impl Stage<'_> {
                 Ok(true)
             })
             .await?;
-        if recorded && let (Some(root), Some(path)) = (root, checkout.as_deref()) {
-            self.service.remove_checkout(root, path).await;
+        if recorded && let Some(path) = checkout.as_deref() {
+            self.remove_workspace(path).await;
         } else if recorded && checkout.is_none() {
             // No checkout to remove: the verifier wrote into the flow folder.
             let _ = tokio::fs::remove_dir_all(folder.join(EVIDENCE_DIR)).await;
@@ -403,14 +401,19 @@ impl Stage<'_> {
         task: &ThreadFlowTask,
         key: &str,
         role: AgentRole,
-        worker: Option<&Path>,
+        checkout: Option<&Path>,
         base: Option<&str>,
         session: Option<Id>,
     ) -> Result<Option<bool>> {
         let own = |c: &ThreadFlowCheck| {
             c.kind != CheckKind::Human && c.task_ids == std::slice::from_ref(&task.id)
         };
-        let cwd = worker.map(|w| self.subdir(w));
+        let rel = self
+            .repo
+            .holding(&task.owned_files)
+            .map_or("", |(rel, _)| rel);
+        let worker = checkout.map(|path| at(path, rel));
+        let cwd = checkout.map(|path| self.task_cwd(path, rel));
         for n in 0..=MAX_TASK_FIXES {
             let tag = format!("{key}-checks-{n}");
             // The rows sent, kept so a restart sends the same ones.
@@ -455,8 +458,8 @@ impl Stage<'_> {
                         .await?
                         .is_none()
                     {
-                        let stamp = match worker {
-                            Some(worker) => Some(tree(worker).await?),
+                        let stamp = match worker.as_deref() {
+                            Some(worker) => Some(self.stamp_with(rel, tree(worker).await?).await?),
                             None => None,
                         };
                         let scope = Scope {
@@ -482,7 +485,11 @@ impl Stage<'_> {
                 }
             };
             if failed.is_empty() {
-                return Ok(Box::pin(self.revert_checks(&tag, &sent, base))
+                let base = match base {
+                    Some(base) => Some(self.stamp_with(rel, base.to_string()).await?),
+                    None => None,
+                };
+                return Ok(Box::pin(self.revert_checks(&tag, &sent, base.as_deref()))
                     .await?
                     .then_some(true));
             }
@@ -592,10 +599,8 @@ impl Stage<'_> {
             false,
             &[],
         );
-        if let Some(root) = self.repo.root.as_deref() {
-            self.service
-                .remove_checkout(Path::new(root), checkout)
-                .await;
+        if !self.repo.repos.is_empty() {
+            self.remove_workspace(checkout).await;
         }
         Ok(Some(verdict.value))
     }
@@ -745,35 +750,42 @@ impl Stage<'_> {
         review: bool,
     ) -> Result<bool> {
         let key = format!("check-fixes-{round}");
-        let root = self.repo.root.as_deref().map(Path::new);
         let tasks: Vec<Id> = if let Some(prior) = self.prior(&key).await? {
             serde_json::from_value(prior)?
         } else {
-            let before = match root {
-                Some(root) => Some(tree(root).await?),
-                None => None,
-            };
+            let before = self.stamp().await?;
             self.service
                 .store
                 .change(&self.run.id, |snap, out| {
                     if !self.live(snap) {
                         return Ok(Vec::new());
                     }
-                    // Checks are batched by the files of their build tasks.
-                    let mut groups: BTreeMap<Vec<String>, Vec<Id>> = BTreeMap::new();
+                    // Checks are batched by the files of their build tasks,
+                    // one batch per repository they concern.
+                    let mut groups: BTreeMap<(String, Vec<String>), Vec<Id>> = BTreeMap::new();
                     for c in &fixable {
-                        let mut files: Vec<String> = snap
-                            .tasks
-                            .iter()
+                        let linked: Vec<_> = (snap.tasks.iter())
                             .filter(|t| c.task_ids.contains(&t.id))
-                            .flat_map(|t| t.owned_files.iter().filter(|f| *f != ".").cloned())
                             .collect();
-                        files.sort();
-                        files.dedup();
-                        groups.entry(files).or_default().push(c.id.clone());
+                        let owners =
+                            self.fix_owners(linked.iter().map(|t| t.owned_files.as_slice()));
+                        for owner in owners {
+                            let mut files: Vec<String> = (linked.iter())
+                                .flat_map(|t| t.owned_files.iter())
+                                .filter(|f| {
+                                    *f != "."
+                                        && (owner == "."
+                                            || is_owned(f, std::slice::from_ref(&owner)))
+                                })
+                                .cloned()
+                                .collect();
+                            files.sort();
+                            files.dedup();
+                            groups.entry((owner, files)).or_default().push(c.id.clone());
+                        }
                     }
                     let mut tasks = Vec::new();
-                    for (files, ids) in groups {
+                    for ((owner, files), ids) in groups {
                         let description = ids
                             .iter()
                             .filter_map(|id| snap.checks.iter().find(|c| &c.id == id))
@@ -785,7 +797,7 @@ impl Stage<'_> {
                             TaskDraft {
                                 title: fix_title("Fix failing checks", &files.join(", ")),
                                 description,
-                                owned_files: vec![".".into()],
+                                owned_files: vec![owner],
                             },
                         );
                         for c in snap.checks.iter_mut().filter(|c| ids.contains(&c.id)) {
@@ -816,8 +828,8 @@ impl Stage<'_> {
             return Ok(false);
         }
         let before = self.prior(&format!("{key}-tree")).await?;
-        let unchanged = match root {
-            Some(root) => before == Some(json!(tree(root).await?)),
+        let unchanged = match self.stamp().await? {
+            Some(now) => before == Some(json!(now)),
             None => false,
         };
         let agent_checks: Vec<_> = fixable
