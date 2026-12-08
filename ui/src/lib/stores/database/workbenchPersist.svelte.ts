@@ -8,7 +8,8 @@ import { auth } from '../auth.svelte';
 import type { Connection, Id } from '../../api/types';
 import { ws } from '../workspace.svelte';
 import { toasts } from '../../toast.svelte';
-import { hydrateEditorHistory } from '../../editor-history';
+import { PERSIST_MAX_BYTES, hydrateEditorHistory } from '../../editor-history';
+import { tabLabel } from './statement';
 import { PENDING_SQL_MAX, blankTab, isDbKind, isViewMode, normalizeVars, orderPinnedFirst } from './model';
 import type { DbMainTab, DbSideTab, QueryTab, ViewMode } from './model';
 import type { DatabaseStore } from '../database.svelte';
@@ -106,8 +107,9 @@ export class DbWorkbenchPersistStore {
     if (!state) return;
     const key = this.tabsKey(connId);
     let json: string;
+    let payload: { tabs: { statement: string; name?: string }[] };
     try {
-      json = JSON.stringify({
+      payload = {
           tabs: state.tabs.map((t) => ({
             uid: t.uid,
             name: t.name,
@@ -140,7 +142,8 @@ export class DbWorkbenchPersistStore {
           })),
           activeTab: state.activeTab,
           activeDb: state.activeDb,
-      });
+      } as typeof payload;
+      json = JSON.stringify(payload);
     } catch {
       return;
     }
@@ -156,9 +159,20 @@ export class DbWorkbenchPersistStore {
       }
     } catch (e) {
       if (!isQuotaError(e)) return; // storage unavailable — non-fatal
-      // Over the origin quota (large drafts across connections): keep the
-      // drafts in sessionStorage so at least a reload restores them, and say
-      // so ONCE instead of silently dropping every later write.
+      // Over the origin quota: first drop only the oversized drafts (the
+      // editor-history cap) so every other tab still survives a restart.
+      const big = payload.tabs.map((t, i) => (t.statement.length > PERSIST_MAX_BYTES ? tabLabel(t, i) : '')).filter(Boolean);
+      let slim = false;
+      if (big.length) {
+        try {
+          localStorage.setItem(key, JSON.stringify({ ...payload, tabs: payload.tabs.map((t) => (t.statement.length > PERSIST_MAX_BYTES ? { ...t, statement: '', tooLarge: true } : t)) }));
+          slim = true;
+        } catch {
+          /* still over quota */
+        }
+      }
+      // Keep the full drafts in sessionStorage so at least a reload restores
+      // them, and say so ONCE instead of silently dropping every later write.
       let kept = false;
       try {
         sessionStorage.setItem(key, json);
@@ -171,7 +185,9 @@ export class DbWorkbenchPersistStore {
         this.tabsQuotaWarned = true;
         toasts.warn(
           'Query drafts are too large to save',
-          kept
+          slim
+            ? `${big.join(', ')} ${big.length > 1 ? 'are' : 'is'} too large to keep across a restart — save ${big.length > 1 ? 'them' : 'it'}.`
+            : kept
             ? 'Browser storage is full — open tabs survive a reload but not a restart. Save important queries.'
             : 'Browser storage is full — open query tabs will not survive a reload. Save important queries.',
         );
@@ -201,6 +217,7 @@ export class DbWorkbenchPersistStore {
           uid?: unknown;
           name?: string;
           statement?: string;
+          tooLarge?: boolean;
           vars?: unknown;
           savedQueryId?: string;
           pending?: {
@@ -223,7 +240,7 @@ export class DbWorkbenchPersistStore {
       };
       const seenUids = new Set<string>();
       const tabs = (p.tabs ?? []).map((t) => ({
-        ...blankTab(t.statement ?? ''),
+        ...blankTab(t.tooLarge ? '-- This query was over 512 KB and was not kept across the restart.\n' : t.statement ?? ''),
         // Keep the persisted uid (its undo history is keyed on it); a missing
         // or duplicated one (older payload, copied tab) gets a fresh uid.
         ...(typeof t.uid === 'string' && t.uid && !seenUids.has(t.uid)
