@@ -726,6 +726,8 @@ export class EditFlow {
   /** `undo`: the statement that puts the loaded values back (C-286) — offered for copying, never run by itself. */
   reviewSql: { title: string; sql: string; diff?: DiffLine[]; target?: ReviewTargetInfo; undo?: string } | null = $state(null);
   runningReview: boolean = $state(false);
+  /** Drafts already written, shown until the refresh lands (see runReview). */
+  applied: ReadonlySet<RowPatch> | null = null;
   private reviewCovers: ReadonlyMap<number, RowPatch> | null = null;
   private reviewStmtRows: { sql: string; rows: readonly number[] } | null = null;
   reviewError: string | null = $state(null);
@@ -841,16 +843,25 @@ export class EditFlow {
       }
       if (miss?.multi.length) toasts.warn('An edit changed more than one row', `${plural(miss.multi.length, 'UPDATE')} matched several rows — the key may not be unique.`);
       const rec = reconcileReviewDrafts(this.engine, this.reviewStmtRows?.sql, this.reviewStmtRows?.rows, sql);
-      this.clearCoveredDrafts(rec.appliedRows ?? undefined, true);
+      const clear = () => this.clearCoveredDrafts(rec.appliedRows ?? undefined, true);
       if (rec.keptRows > 0) {
         toasts.info('Kept un-applied edits', `${plural(rec.keptRows, 'edited row')} stayed pending because its SQL was modified or removed.`);
       }
       this.reviewSql = null;
       if (database.tab?.id !== tabId || database.selectedConnId !== connId) {
+        clear();
         toasts.info('Applied in another tab', 'Re-run that tab to see the change.');
         return;
       }
-      await database.runQuery(this.statement ?? undefined, scope, { transient: true, keepOffset: true });
+      // C-292: the written drafts stay on screen until the re-query's rows replace them (no flash of
+      // the old value); the carry to the new result leaves them out, and they are cleared after it.
+      this.applied = new Set([...(this.reviewCovers ?? [])].filter(([r]) => !rec.appliedRows || rec.appliedRows.has(r)).map(([, p]) => p));
+      try {
+        await database.runQuery(this.statement ?? undefined, scope, { transient: true, keepOffset: true });
+      } finally {
+        this.applied = null;
+        clear();
+      }
     } catch (e) {
       toastError('Couldn’t run the statement', e);
       // keep the modal open so the user can fix the SQL and retry

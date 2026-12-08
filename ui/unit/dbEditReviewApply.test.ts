@@ -11,7 +11,7 @@ const reviewReconcile = loadSource(new URL('../src/modules/database/review-recon
 type Built = { title: string; sql: string; diff: unknown[]; stmtRows: number[] };
 function setup(
   write: (sql: string) => unknown,
-  opts: { tabMoves?: boolean; engine?: string; rows?: number; buildUpdate?: (rows: { rowIdx: number }[]) => Built } = {},
+  opts: { during?: () => void; tabMoves?: boolean; engine?: string; rows?: number; buildUpdate?: (rows: { rowIdx: number }[]) => Built } = {},
 ) {
   const toasts: string[] = [];
   const reruns: unknown[] = [];
@@ -26,7 +26,7 @@ function setup(
       if (opts.tabMoves) database.tab = { id: 'tab-2' };
       return r;
     },
-    runQuery: async (...a: unknown[]) => { reruns.push(a); return null; },
+    runQuery: async (...a: unknown[]) => { reruns.push(a); await opts.during?.(); return null; },
   };
   const adapter = {
     buildUpdate: opts.buildUpdate ?? ((rows: { rowIdx: number }[]) => ({ title: 'Review UPDATE', sql: `UPDATE t SET -- rows ${rows.map((r) => r.rowIdx).join(',')}`, diff: [], stmtRows: rows.map((r) => r.rowIdx) })),
@@ -233,4 +233,15 @@ test('delete review carries an INSERT undo for SELECT * only', () => {
     h.flow.deleteRows([0, 1]);
     assert.equal(h.flow.reviewSql?.undo, want, statement);
   }
+});
+
+// C-292: the applied value stays on the cell while the refresh runs.
+test('written drafts stay shown during the refresh and are cleared after it', async () => {
+  let seen: unknown[] = [];
+  const h = setup(() => ({ columns: [], rows: [], affected_rows: 2 }), { during: () => { seen = [h.flow.pending.size, h.flow.applied?.size]; } });
+  h.flow.reviewPending();
+  await h.flow.runReview();
+  assert.deepEqual(seen, [2, 2], 'both drafts still on screen, marked applied');
+  assert.equal(h.flow.pending.size, 0);
+  assert.equal(h.flow.applied, null);
 });
