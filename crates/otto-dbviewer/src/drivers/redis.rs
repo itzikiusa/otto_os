@@ -1870,7 +1870,9 @@ fn command_is_read_only(parts: &[Vec<u8>]) -> bool {
             Some("GET") => parts[2..].iter().all(|p| {
                 let p = String::from_utf8_lossy(p).to_ascii_lowercase();
                 !p.contains(['[', '\\'])
-                    && !REDIS_SECRET_CONFIGS.iter().any(|s| glob_matches(p.as_bytes(), s.as_bytes()))
+                    && !REDIS_SECRET_CONFIGS
+                        .iter()
+                        .any(|s| glob_matches(p.as_bytes(), s.as_bytes()))
             }),
             Some("HELP") => true,
             _ => false,
@@ -2514,7 +2516,10 @@ mod tests {
             split_args("MSET a 1 #b 2"),
             vec!["MSET", "a", "1", "#b", "2"]
         );
-        assert_eq!(split_args("SET color #ff0000"), vec!["SET", "color", "#ff0000"]);
+        assert_eq!(
+            split_args("SET color #ff0000"),
+            vec!["SET", "color", "#ff0000"]
+        );
         assert_eq!(
             split_args(r##"HSET user#1 tag "#vip""##),
             vec!["HSET", "user#1", "tag", "#vip"]
@@ -2630,7 +2635,10 @@ mod tests {
             assert_eq!(path.get("kdb"), Some("0"));
             assert_eq!(path.to_id(), id);
         }
-        assert_eq!(NodePath::parse("kdb:2/ns:http://x").get("ns"), Some("http://x"));
+        assert_eq!(
+            NodePath::parse("kdb:2/ns:http://x").get("ns"),
+            Some("http://x")
+        );
         // A non-UTF-8 key is shown in the console's quoted form and addresses its exact bytes.
         let raw = b"\xac\xed\x00\x05t\"q\\:x".to_vec();
         let shown = key_text(raw.clone());

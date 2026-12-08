@@ -223,6 +223,16 @@ fn mongosh_error_text_scrubs_the_connection_uri() {
     assert_eq!(scrubbed.matches("<connection uri>").count(), 2);
 }
 
+/// An import cell with an invalid typed value fails naming its column instead of becoming null.
+#[test]
+fn import_row_with_an_invalid_typed_value_is_an_error() {
+    let cols = vec!["a".to_string(), "d".to_string()];
+    let err = row_to_doc(&cols, &[json!(1), json!({"$date": "nope"})]).unwrap_err();
+    assert!(err.to_string().contains("column d"), "{err}");
+    let ok = row_to_doc(&cols, &[json!(1)]).unwrap();
+    assert_eq!(ok, doc! {"a": 1, "d": Bson::Null});
+}
+
 /// A conn_string names its own path database (here `frb`); a script run with another
 /// database selected in the tree must run against the selected one, not the URI's.
 #[test]

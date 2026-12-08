@@ -19,7 +19,7 @@ use mongodb::bson::{
 };
 use mongodb::options::{ClientOptions, Compressor, Credential, ServerAddress, Socks5Proxy};
 use mongodb::{action::Action, Client, Collection};
-use otto_core::Result;
+use otto_core::{Error, Result};
 use serde_json::{json, Map, Value};
 
 use crate::driver::Driver;
@@ -786,8 +786,19 @@ impl Driver for MongoDriver {
         let batch = batch_size.clamp(1, 5000);
         let mut inserted = 0u64;
         let mut batches = 0u64;
-        for chunk in rows.chunks(batch) {
-            let docs: Vec<Document> = chunk.iter().map(|row| row_to_doc(columns, row)).collect();
+        for (c, chunk) in rows.chunks(batch).enumerate() {
+            let docs = chunk
+                .iter()
+                .enumerate()
+                .map(|(i, row)| {
+                    row_to_doc(columns, row).map_err(|e| match e {
+                        Error::Invalid(m) => {
+                            types::invalid(format!("row {}, {m}", c * batch + i + 1))
+                        }
+                        other => other,
+                    })
+                })
+                .collect::<Result<Vec<Document>>>()?;
             if docs.is_empty() {
                 continue;
             }
@@ -3658,15 +3669,19 @@ fn resolve_db(cfg: &ResolvedConfig, node: Option<&str>) -> Result<String> {
 
 /// Build a BSON document from a parsed import row: each column → its coerced
 /// value mapped to BSON (numbers/bools/null preserved). A missing/short cell
-/// becomes null.
-fn row_to_doc(columns: &[String], row: &[Value]) -> Document {
+/// becomes null; an invalid typed value (`{"$date": "nope"}`) is an error naming
+/// its column, never a silent null.
+fn row_to_doc(columns: &[String], row: &[Value]) -> Result<Document> {
     let mut doc = Document::new();
     for (i, col) in columns.iter().enumerate() {
         let v = row.get(i).cloned().unwrap_or(Value::Null);
-        let bson = json_to_bson(&v).unwrap_or(Bson::Null);
+        let bson = json_to_bson(&v).map_err(|e| match e {
+            Error::Invalid(m) => types::invalid(format!("column {col}: {m}")),
+            other => other,
+        })?;
         doc.insert(col.clone(), bson);
     }
-    doc
+    Ok(doc)
 }
 
 /// Build a `QueryResult` for a write op (no rows, just affected count + note).
