@@ -183,12 +183,13 @@
 
     {#if !loading && !loadFailed}
       <form id="rp-add-{repoId}" class="rp-add" aria-label="Add remote" onsubmit={(e) => { e.preventDefault(); void addRemote(); }}>
-        <input class="rp-in name" aria-label="Remote name" placeholder="Name (upstream)" bind:value={form.name} />
-        <input class="rp-in" aria-label="Fetch URL" placeholder="https://github.com/owner/repo.git" bind:value={form.url} oninput={() => (check = null)} />
-        <input class="rp-in" aria-label="Push URL (optional)" placeholder="Push URL (optional)" bind:value={form.push} />
+        <input class="rp-in name" dir="ltr" aria-label="Remote name" placeholder="Name (upstream)" bind:value={form.name} />
+        <input class="rp-in" dir="ltr" aria-label="Fetch URL" placeholder="https://github.com/owner/repo.git" bind:value={form.url} oninput={() => (check = null)} />
+        <input class="rp-in" dir="ltr" aria-label="Push URL (optional)" placeholder="Push URL (optional)" bind:value={form.push} />
         <button type="button" class="btn small" disabled={!form.url.trim() || check === 'busy'} onclick={testUrl}>{check === 'busy' ? 'Testing…' : 'Test'}</button>
         {#if check && check !== 'busy'}
-          <span class="rp-check" class:ok={check.result === 'reachable'} role="status">{CHECK_TEXT[check.result] ?? 'Couldn’t connect'}{check.result !== 'reachable' && check.message ? ` — ${check.message}` : ''}</span>
+          {@const said = `${CHECK_TEXT[check.result] ?? 'Couldn’t connect'}${check.result !== 'reachable' && check.message ? ` — ${check.message}` : ''}`}
+          <span class="rp-check" class:ok={check.result === 'reachable'} use:announceShown={said}>{said}</span>
         {/if}
       </form>
     {/if}
@@ -259,7 +260,7 @@
   .rp-in {
     flex: 1 1 12rem;
     min-width: 0;
-    padding: 5px 8px;
+    padding: 6px 8px;
     color: var(--text);
     background: var(--surface);
     border: 1px solid var(--border);
@@ -272,7 +273,7 @@
   .rp-check {
     flex-basis: 100%;
     font-size: var(--fs-xs);
-    color: var(--warning, var(--danger));
+    color: var(--warning);
     overflow-wrap: anywhere;
   }
   .rp-check.ok {
