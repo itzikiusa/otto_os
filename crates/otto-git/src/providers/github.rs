@@ -1651,15 +1651,28 @@ impl super::GitProvider for Github {
             .await
         {
             Ok(v) => Ok(varr(&v, &[]).iter().map(repo_from).collect()),
-            Err(_) => {
-                // 404 → try as a user namespace.
-                let user_url = format!("/users/{namespace}/repos?per_page=50&sort=updated");
+            // Only a 404 means "not an org": a rate limit is not a missing user.
+            Err(Error::NotFound(_)) => {
+                // `/users/{u}/repos` is public repos only, even for the token's
+                // own account; its private ones come from `/user/repos`.
+                let me = self
+                    .http
+                    .get_cached_json(self.req(reqwest::Method::GET, "/user"))
+                    .await
+                    .map(|u| vstr(&u, &["login"]))
+                    .unwrap_or_default();
+                let user_url = if me.eq_ignore_ascii_case(namespace) {
+                    "/user/repos?affiliation=owner&per_page=50&sort=updated".to_string()
+                } else {
+                    format!("/users/{namespace}/repos?per_page=50&sort=updated")
+                };
                 let v = self
                     .http
                     .json(self.req(reqwest::Method::GET, &user_url))
                     .await?;
                 Ok(varr(&v, &[]).iter().map(repo_from).collect())
             }
+            Err(e) => Err(e),
         }
     }
 

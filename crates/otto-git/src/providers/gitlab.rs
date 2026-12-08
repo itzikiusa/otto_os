@@ -1223,7 +1223,7 @@ impl super::GitProvider for Gitlab {
 
         let encoded_ns = urlencoding::encode(namespace).into_owned();
         let mut base_path =
-            format!("/groups/{encoded_ns}/projects?per_page=50&order_by=last_activity_at");
+            format!("/groups/{encoded_ns}/projects?per_page=50&order_by=last_activity_at&include_subgroups=true");
         if let Some(q) = query {
             if !q.is_empty() {
                 base_path.push_str(&format!("&search={}", percent_encode_query(q)));
@@ -1235,8 +1235,8 @@ impl super::GitProvider for Gitlab {
             .await
         {
             Ok(v) => Ok(varr(&v, &[]).iter().map(repo_from).collect()),
-            Err(_) => {
-                // 404 → try as a user namespace.
+            // Only a 404 means "not a group": a rate limit is not a missing user.
+            Err(otto_core::Error::NotFound(_)) => {
                 let mut user_path = format!("/users/{encoded_ns}/projects?per_page=50");
                 if let Some(q) = query {
                     if !q.is_empty() {
@@ -1249,6 +1249,7 @@ impl super::GitProvider for Gitlab {
                     .await?;
                 Ok(varr(&v, &[]).iter().map(repo_from).collect())
             }
+            Err(e) => Err(e),
         }
     }
 

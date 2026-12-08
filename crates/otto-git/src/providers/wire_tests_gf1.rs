@@ -327,3 +327,43 @@ async fn approvals_are_pinned_to_the_read_head() {
     let err = bb.approve_pinned(&rr("gf1-pin"), 9, Some("abc1234")).await.unwrap_err();
     assert!(matches!(err, otto_core::Error::Conflict(_)), "{err}");
 }
+
+/// G-373: the token's own namespace lists its private repos (`/user/repos`),
+/// GitLab groups include subgroups, and a rate limit is not retried as a
+/// user namespace.
+#[tokio::test]
+async fn repo_picker_reaches_private_repos_and_subgroups() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/orgs/octo/repos"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({ "message": "Not Found" })))
+        .mount(&server)
+        .await;
+    ok_json(&server, "GET", "/user", json!({ "login": "Octo" })).await;
+    ok_json(&server, "GET", "/user/repos", json!([{ "full_name": "octo/secret", "name": "secret", "private": true }])).await;
+    let gh = super::github::Github::with_base("tok".into(), server.uri());
+    let repos = gh.list_repos("octo", None).await.unwrap();
+    assert_eq!((repos[0].full_name.as_str(), repos[0].private), ("octo/secret", true));
+
+    Mock::given(method("GET"))
+        .and(path("/api/v4/groups/acme/projects"))
+        .and(query_param("include_subgroups", "true"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{ "path_with_namespace": "acme/team/app", "name": "app" }])))
+        .mount(&server)
+        .await;
+    let gl = super::gitlab::Gitlab::new("tok".into(), Some(server.uri()));
+    assert_eq!(gl.list_repos("acme", None).await.unwrap()[0].full_name, "acme/team/app");
+
+    Mock::given(method("GET"))
+        .and(path("/api/v4/groups/busy/projects"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "120").set_body_json(json!({ "message": "slow down" })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/users/busy/projects"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(0)
+        .mount(&server)
+        .await;
+    assert!(gl.list_repos("busy", None).await.is_err());
+}
