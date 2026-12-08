@@ -79,6 +79,9 @@ impl Stage<'_> {
             clip(&json!(findings).to_string(), 10000),
         );
         let mut blueprint = None;
+        // The first reply, when only its checklist was wrong: the fallback
+        // if the repair returns invalid tasks.
+        let mut first = None;
         let mut repair_error: Option<String> = None;
         for attempt in 0..2 {
             let call_key = if attempt == 0 {
@@ -111,9 +114,9 @@ impl Stage<'_> {
                 stages,
                 ..
             } = receipt.report;
-            let has_checks = checklist.iter().any(|c| !c.title.trim().is_empty());
+            let problem = self.checklist_problem(&checklist);
             match valid_drafts(tasks, allow_empty_paths, allow_external_paths) {
-                Ok(tasks) if has_checks || attempt == 1 => {
+                Ok(tasks) if problem.is_none() || attempt == 1 => {
                     blueprint = Some((tasks, checklist, goal, stages.unwrap_or_default()));
                     break;
                 }
@@ -122,14 +125,30 @@ impl Stage<'_> {
                     // a retry or Continue runs fresh instead of replaying it.
                     self.mark(call_key, serde_json::Value::Null).await?;
                     match outcome {
-                        Err(err) if attempt == 1 => return Err(err),
+                        Err(err) if attempt == 1 => match first.take() {
+                            Some(kept) => blueprint = Some(kept),
+                            None => return Err(err),
+                        },
                         Err(err) => repair_error = Some(err.public_message()),
-                        Ok(_) => repair_error = Some("the checklist has no checks".into()),
+                        Ok(tasks) => {
+                            repair_error = problem;
+                            first = Some((tasks, checklist, goal, stages.unwrap_or_default()));
+                        }
                     }
                 }
             }
         }
         let (tasks, checklist, goal, stages) = blueprint.unwrap_or_default();
+        if self.run.config.explore_on_miss
+            && !checklist.iter().any(|c| {
+                self.check(c.clone(), Vec::new(), 0)
+                    .is_some_and(|c| c.kind == CheckKind::Metric)
+            })
+        {
+            return Err(Error::Invalid(
+                "the plan has no metric check with a measuring command and a numeric target, so there is nothing to explore toward".into(),
+            ));
+        }
         let summary = self
             .service
             .store
@@ -152,10 +171,14 @@ impl Stage<'_> {
                     }
                     s.tasks.push(task);
                 }
-                let (mut added, mut refused) = (0, 0);
+                let (mut added, mut refused, mut dropped) = (0, 0, 0);
                 for (draft, task_ids) in checklist.into_iter().zip(links) {
+                    if draft.title.trim().is_empty() {
+                        continue;
+                    }
                     let seq = s.checks.iter().map(|c| c.seq).max().unwrap_or(0) + 1;
                     let Some(check) = self.check(draft, task_ids, seq) else {
+                        dropped += 1;
                         continue;
                     };
                     if s.checks.len() >= MAX_CHECKS {
@@ -174,6 +197,11 @@ impl Stage<'_> {
                     summary.push_str(&format!(
                         "\n{refused} checks over the limit of {} were refused.",
                         MAX_CHECKS
+                    ));
+                }
+                if dropped > 0 {
+                    summary.push_str(&format!(
+                        "\n{dropped} metric checks without a measuring command or a numeric target were dropped."
                     ));
                 }
                 if added == 0 {
@@ -292,9 +320,17 @@ impl Stage<'_> {
         let metric = draft
             .metric
             .and_then(|m| serde_json::from_value::<CheckMetric>(m).ok());
-        if draft.title.trim().is_empty() || (kind == CheckKind::Metric && metric.is_none()) {
+        let command = draft.command.filter(|c| !c.trim().is_empty());
+        if draft.title.trim().is_empty()
+            || (kind == CheckKind::Metric && (metric.is_none() || command.is_none()))
+        {
             return None;
         }
+        // Without a command an agent reads the code instead.
+        let kind = match kind {
+            CheckKind::Command | CheckKind::Api if command.is_none() => CheckKind::Inspect,
+            kind => kind,
+        };
         let source = draft
             .skill
             .filter(|skill| self.run.skills.contains(skill))
@@ -308,7 +344,7 @@ impl Stage<'_> {
             detail: draft.detail,
             kind,
             priority,
-            command: draft.command.filter(|c| !c.trim().is_empty()),
+            command,
             how: draft.how,
             expect: draft.expect,
             metric,
@@ -329,6 +365,48 @@ impl Stage<'_> {
             created_at: now,
             updated_at: now,
         })
+    }
+
+    /// Why the blueprint's checklist needs a repair turn, if it does.
+    fn checklist_problem(&self, checklist: &[CheckDraft]) -> Option<String> {
+        let titled: Vec<_> = checklist
+            .iter()
+            .filter(|c| !c.title.trim().is_empty())
+            .collect();
+        if titled.is_empty() {
+            return Some("the checklist has no checks".into());
+        }
+        let mut problems: Vec<String> = titled
+            .iter()
+            .filter_map(|c| {
+                let built = self.check((*c).clone(), Vec::new(), 0);
+                let kind = c.kind.trim().to_ascii_lowercase();
+                let missing = match built {
+                    None => {
+                        "a measuring command and a metric {name, target: number, unit, direction}"
+                    }
+                    Some(b)
+                        if b.kind == CheckKind::Inspect
+                            && matches!(kind.as_str(), "command" | "api") =>
+                    {
+                        "a command"
+                    }
+                    Some(_) => return None,
+                };
+                Some(format!(
+                    "check '{}' ({kind}) lacks {missing}",
+                    clip(c.title.trim(), 80)
+                ))
+            })
+            .collect();
+        if self.run.config.explore_on_miss
+            && !titled
+                .iter()
+                .any(|c| c.kind.trim().eq_ignore_ascii_case("metric"))
+        {
+            problems.push("a Moonshot needs one metric check as its target".into());
+        }
+        (!problems.is_empty()).then(|| problems.join("; "))
     }
 
     pub(super) fn task(&self, seq: usize, draft: TaskDraft) -> ThreadFlowTask {

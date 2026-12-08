@@ -2933,6 +2933,11 @@ async fn every_builtin_preset_completes_end_to_end_in_git_repo() {
                 "review_fix_iterations": 1
             })),
         };
+        let mut req = req;
+        if preset.config.explore_on_miss {
+            // This plan has no metric target; the Moonshot tests cover exploring.
+            req.config_override.as_mut().unwrap()["explore_on_miss"] = json!(false);
+        }
         let started = svc.start("w".into(), "u".into(), req).await.unwrap();
         let done = until(&svc, &started.run.id, RunStatus::Completed).await;
         assert_eq!(
@@ -4585,7 +4590,7 @@ fn add_req(title: &str, kind: CheckKind) -> AddFlowCheckReq {
         detail: String::new(),
         kind,
         priority: CheckPriority::Low,
-        command: None,
+        command: Some("cargo test".into()),
         how: String::new(),
         expect: String::new(),
         metric: None,
@@ -4743,6 +4748,21 @@ async fn check_edits_and_status_follow_the_rules() {
     bad.task_ids = vec!["no-such-task".into()];
     assert!(matches!(
         svc.add_check(&id, bad).await,
+        Err(Error::Invalid(_))
+    ));
+    // A command, api or metric check needs the command that decides it.
+    bad = add_req("Lint passes", CheckKind::Api);
+    bad.command = Some("  ".into());
+    assert!(matches!(
+        svc.add_check(&id, bad).await,
+        Err(Error::Invalid(_))
+    ));
+    let cleared = UpdateFlowCheckReq {
+        command: Some(None),
+        ..Default::default()
+    };
+    assert!(matches!(
+        svc.update_check(&id, &check.id, "u", cleared).await,
         Err(Error::Invalid(_))
     ));
     // A stuck check with triage and a decision.
@@ -4950,7 +4970,25 @@ async fn check_decisions_apply_only_where_allowed() {
 }
 
 #[tokio::test]
-async fn the_last_check_decision_resumes_a_waiting_run() {
+async fn the_last_check_decision_or_edit_resumes_a_waiting_run() {
+    let skip = UpdateFlowCheckReq {
+        decision: Some(CheckDecisionKind::Skip),
+        ..Default::default()
+    };
+    let done = resume_with(skip).await;
+    assert_eq!(done.checks[0].status, CheckStatus::Skipped);
+    // An edit reopens the check: nothing needs the person any more.
+    let edit = UpdateFlowCheckReq {
+        command: Some(Some("cargo test --all".into())),
+        ..Default::default()
+    };
+    let done = resume_with(edit).await;
+    assert_eq!(done.checks[0].status, CheckStatus::Pending);
+}
+
+/// A run held by a question and one check that needs a decision: answer
+/// the question, then apply `req` to the check and wait for completion.
+async fn resume_with(req: UpdateFlowCheckReq) -> FlowRunSnapshot {
     let executor = MockFlowExecutor::new(|_, n| {
         if n == 1 {
             json!({"questions":[{"question":"Which branch?"}]})
@@ -4996,19 +5034,8 @@ async fn the_last_check_decision_resumes_a_waiting_run() {
         RunStatus::WaitingInput,
         "a check still needs the person"
     );
-    svc.update_check(
-        id,
-        &cid,
-        "u",
-        UpdateFlowCheckReq {
-            decision: Some(CheckDecisionKind::Skip),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let done = until(&svc, id, RunStatus::Completed).await;
-    assert_eq!(done.checks[0].status, CheckStatus::Skipped);
+    svc.update_check(id, &cid, "u", req).await.unwrap();
+    until(&svc, id, RunStatus::Completed).await
 }
 
 #[tokio::test]
@@ -5587,6 +5614,160 @@ async fn verifier_claims_pass_only_on_observed_commands_and_measurements() {
         calls.iter().filter(|t| t.role == AgentRole::Fixer).count(),
         0
     );
+}
+
+#[tokio::test]
+async fn a_check_passes_only_on_its_own_command_and_a_failed_measurement_counts_nothing() {
+    let checklist = json!([
+        {"title":"Balance API holds","kind":"api","command":"assert-balance"},
+        {"title":"p95 meets its target","kind":"metric","command":"bench p95",
+            "metric":{"name":"p95","target":40.0,"unit":"ms","direction":"lower"}},
+    ]);
+    let executor = checklist_executor(
+        plan(checklist, true, json!({})),
+        Arc::new(|turn, n, ids, _| {
+            let rows = ids
+                .iter()
+                .map(|id| json!({"id":id,"passed":true,"command":"true","evidence":"ok"}))
+                .collect();
+            // The verifier ran a command of its own choosing, and the harness
+            // printed a number before it failed.
+            let ran = vec![
+                observed("true", 0, ""),
+                observed(
+                    "bench p95",
+                    1,
+                    "OTTO_METRIC p95=10
+panicked",
+                ),
+            ];
+            verifier_output(turn, n, rows, ran)
+        }),
+    );
+    let (svc, id, _fs) = start_checklist_run(executor, json!({"verify_fix_rounds":1})).await;
+    let waiting = until(&svc, &id, RunStatus::WaitingInput).await;
+    let (api, metric) = (&waiting.checks[0], &waiting.checks[1]);
+    let last = |c: &ThreadFlowCheck| c.evidence.last().unwrap().clone();
+    assert_eq!(api.status, CheckStatus::NeedsDecision);
+    assert!(
+        last(api).summary.contains("matches `assert-balance`"),
+        "{}",
+        last(api).summary
+    );
+    assert_eq!(metric.status, CheckStatus::NeedsDecision);
+    assert_eq!(last(metric).value, None);
+    assert_eq!(metric.metric.as_ref().unwrap().best, None);
+    assert_eq!(
+        last(metric).summary,
+        "No measurement: the measuring command failed."
+    );
+}
+
+#[tokio::test]
+async fn checks_without_their_command_get_a_repair_then_are_read_or_dropped() {
+    let executor = MockFlowExecutor::new(|turn, _| match turn.role {
+        AgentRole::Planner => json!({"summary":"plan","tasks":[],"checklist":[
+            {"title":"Tests pass","kind":"command"},
+            {"title":"API holds","kind":"api","command":"  "},
+            {"title":"p95 is fast","kind":"metric","command":"bench",
+                "metric":{"name":"p95","target":"40ms","unit":"ms","direction":"lower"}},
+            {"title":"Docs say so","kind":"inspect"},
+        ]}),
+        _ => json!({"summary":"done"}),
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let req = request(
+        fs.path(),
+        vec![
+            step("tasks", StepKind::TaskList),
+            step("summary", StepKind::FinalSummary),
+        ],
+        json!({}),
+    );
+    let run = svc.start("w".into(), "u".into(), req).await.unwrap();
+    let done = until(&svc, &run.run.id, RunStatus::Completed).await;
+    let kinds: Vec<_> = done
+        .checks
+        .iter()
+        .map(|c| (c.title.as_str(), c.kind))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("Tests pass", CheckKind::Inspect),
+            ("API holds", CheckKind::Inspect),
+            ("Docs say so", CheckKind::Inspect),
+        ]
+    );
+    let board = done.steps[0].output_summary.as_deref().unwrap();
+    assert!(
+        board.contains("1 metric checks without a measuring command"),
+        "{board}"
+    );
+    let calls = executor.calls.lock().unwrap();
+    let planner: Vec<_> = calls
+        .iter()
+        .filter(|t| t.role == AgentRole::Planner)
+        .collect();
+    assert_eq!(planner.len(), 2);
+    for lack in [
+        "'Tests pass' (command) lacks a command",
+        "'API holds' (api) lacks a command",
+        "'p95 is fast' (metric) lacks a measuring command",
+    ] {
+        assert!(planner[1].prompt.contains(lack), "{lack}");
+    }
+}
+
+#[tokio::test]
+async fn a_moonshot_without_a_measurable_target_fails_its_blueprint() {
+    let executor = MockFlowExecutor::new(|turn, _| match turn.role {
+        AgentRole::Planner => json!({"summary":"plan","tasks":[],"checklist":[
+            {"title":"p95 is fast","kind":"metric","command":"bench",
+                "metric":{"name":"p95","target":"40ms","unit":"ms","direction":"lower"}},
+        ]}),
+        _ => json!({"summary":"done"}),
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let req = request(
+        fs.path(),
+        vec![
+            step("tasks", StepKind::TaskList),
+            step("summary", StepKind::FinalSummary),
+        ],
+        json!({"explore_on_miss":true,"keep_only_measured_wins":true}),
+    );
+    let run = svc.start("w".into(), "u".into(), req).await.unwrap();
+    let failed = until(&svc, &run.run.id, RunStatus::Failed).await;
+    let error = failed.run.error_message.unwrap_or_default();
+    assert!(error.contains("no metric check"), "{error}");
+}
+
+#[tokio::test]
+async fn a_repair_with_invalid_tasks_keeps_the_first_blueprint() {
+    let executor = MockFlowExecutor::new(|turn, n| match turn.role {
+        // The first blueprint has valid tasks and no checks; its repair
+        // returns overlapping tasks.
+        AgentRole::Planner if n == 1 => json!({"summary":"plan","checklist":[],
+            "stages":{"build":false},"tasks":[{"title":"A","owned_files":["a.txt"]}]}),
+        AgentRole::Planner => json!({"summary":"plan","checklist":[{"title":"Docs say so"}],
+            "tasks":[{"title":"A","owned_files":["src"]},{"title":"B","owned_files":["src/b.rs"]}]}),
+        _ => json!({"summary":"done"}),
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let req = request(
+        fs.path(),
+        vec![
+            step("tasks", StepKind::TaskList),
+            step("summary", StepKind::FinalSummary),
+        ],
+        json!({}),
+    );
+    let run = svc.start("w".into(), "u".into(), req).await.unwrap();
+    let done = until(&svc, &run.run.id, RunStatus::Completed).await;
+    let titles: Vec<_> = done.tasks.iter().map(|t| t.title.as_str()).collect();
+    assert_eq!(titles, ["A"]);
+    assert!(done.checks.is_empty());
 }
 
 #[tokio::test]
@@ -6798,6 +6979,29 @@ async fn moonshot_bets_are_measured_and_only_combined_wins_are_kept() {
     assert!(
         why.starts_with("Reached 1.67x of the baseline (best 60ms, target 50ms)."),
         "{why}"
+    );
+}
+
+#[tokio::test]
+async fn a_winning_bet_that_cannot_land_is_discarded_not_fatal() {
+    // Bet A owns b.txt but writes a.txt: it wins alone and cannot be applied.
+    let executor = moonshot_executor(
+        moonshot_plan(50.0, json!([bet("Bet A", "b.txt")])),
+        Vec::new(),
+    );
+    let (svc, id, repo, _fs) = start_moonshot(executor, true).await;
+    let waiting = until(&svc, &id, RunStatus::WaitingInput).await;
+    let task = waiting.tasks.iter().find(|t| t.title == "Bet A").unwrap();
+    let bet = task.bet.as_ref().unwrap();
+    assert_eq!((task.status, bet.kept), (TaskStatus::Skipped, Some(false)));
+    assert!(
+        bet.note.starts_with("Discarded: it could not be applied"),
+        "{}",
+        bet.note
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+        "base\n"
     );
 }
 

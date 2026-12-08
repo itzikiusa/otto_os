@@ -1230,8 +1230,9 @@ impl FlowsService {
                 check.updated_at = now;
                 let check = check.clone();
                 validate_check(snap, &check)?;
-                // A not-relevant mark can release Summary's wait as a decision does.
-                Ok((check, (decided || req_status) && resume_waiting(snap)))
+                // A not-relevant mark or an edit that reopens the check can
+                // release the wait as a decision does.
+                Ok((check, (decided || req_status || edited) && resume_waiting(snap)))
             })
             .await?;
         if resume {
@@ -1656,6 +1657,15 @@ fn validate_check(snap: &FlowRunSnapshot, check: &ThreadFlowCheck) -> Result<()>
     }
     if check.kind == CheckKind::Metric && check.metric.is_none() {
         return Err(Error::Invalid("a metric check needs its metric".into()));
+    }
+    if matches!(
+        check.kind,
+        CheckKind::Command | CheckKind::Api | CheckKind::Metric
+    ) && check.command.as_deref().is_none_or(|c| c.trim().is_empty())
+    {
+        return Err(Error::Invalid(
+            "a command, api or metric check needs the command that decides it".into(),
+        ));
     }
     if check
         .task_ids

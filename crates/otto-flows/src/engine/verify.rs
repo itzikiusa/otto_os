@@ -142,6 +142,10 @@ impl Stage<'_> {
                                     && c.evidence.last().is_none_or(|e| e.at < fixed)
                                 {
                                     c.status = CheckStatus::Pending;
+                                    // Fresh rounds, as a recheck grants.
+                                    c.rounds_allowed = c
+                                        .rounds_allowed
+                                        .max(c.attempts + self.run.config.verify_fix_rounds);
                                     c.updated_at = Utc::now();
                                 }
                             }
@@ -762,7 +766,7 @@ fn verifier_prompt(batch: &[ThreadFlowCheck]) -> String {
     format!(
         "VERIFY THESE CHECKS ON THE CURRENT WORKING COPY ONLY. Do NOT modify source files. Run every command as its own command from your working directory (an optional leading `cd <folder> &&` is fine; no pipes, `;`, `&&` chains or `||`), so its exit code is attested.\n\
          - command: run its command exactly as given; the exit code is the verdict.\n\
-         - api: run one command whose exit code asserts the stated fields (a script in the repository, or the request and then a separate asserting command); report the asserting command.\n\
+         - api: run its command exactly as given; its exit code asserts the stated fields.\n\
          - metric: run its measuring command; it must print a final line `OTTO_METRIC <name>=<number>`. The measured value is read from the output, never from your reply.\n\
          - ui: capture what `how` describes with what the repository can run, save the images under `{EVIDENCE_DIR}/<check id>/` in your working directory, and list their file names in files.\n\
          - inspect: read the code and confirm or refute the statement; cite path:line in evidence.\n\
@@ -807,14 +811,10 @@ fn judge(
     let note = clip(reply.evidence.trim(), 2_000).to_string();
     match check.kind {
         CheckKind::Command | CheckKind::Api | CheckKind::Metric => {
-            let target = check
-                .command
-                .as_deref()
-                .filter(|_| check.kind != CheckKind::Api)
-                .unwrap_or(&reply.command)
-                .trim();
+            // Only the check's own command counts, never one the verifier chose.
+            let target = check.command.as_deref().unwrap_or_default().trim();
             if target.is_empty() {
-                return fail("The verifier named no command.".into());
+                return fail("The check has no command to run.".into());
             }
             let Some(ran) = observed.iter().rev().find(|o| {
                 command_matches_any_evidence_in(
@@ -850,12 +850,15 @@ fn judge(
                 .as_ref()
                 .filter(|_| check.kind == CheckKind::Metric)
             {
-                verdict.value = metric_value(&verdict.output_tail, &metric.name);
+                // A failed command's output measures nothing.
+                verdict.value =
+                    metric_value(&verdict.output_tail, &metric.name).filter(|_| ran.passed);
                 verdict.passed &= verdict.value.is_some_and(|value| match metric.direction {
                     MetricDirection::Lower => value <= metric.target,
                     MetricDirection::Higher => value >= metric.target,
                 });
                 verdict.summary = match verdict.value {
+                    None if !ran.passed => "No measurement: the measuring command failed.".into(),
                     None => format!(
                         "No measurement: the output has no OTTO_METRIC {}=<number> line.",
                         metric.name

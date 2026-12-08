@@ -297,8 +297,9 @@ impl Stage<'_> {
                 Ok(Some(value)) => *value,
                 _ => alone,
             };
-            let keep =
+            let mut keep =
                 integrated || (winner && combined.is_ok() && gains(best, value, direction, min));
+            let mut refused = None;
             if keep && !integrated {
                 let _integrate = self.service.integrate(root_str).await;
                 if let Some(expected) = &self.repo.head_ref
@@ -308,10 +309,20 @@ impl Stage<'_> {
                         "the caller's Git branch or HEAD changed during this flow".into(),
                     ));
                 }
-                apply_slice(root, &worker, &base, &paths).await?;
-                self.mark(&format!("{key}-integrated"), json!(true)).await?;
+                // A bet that cannot land (say it wrote outside its files) is discarded.
+                match apply_slice(root, &worker, &base, &paths).await {
+                    Ok(_) => self.mark(&format!("{key}-integrated"), json!(true)).await?,
+                    Err(err) => {
+                        keep = false;
+                        refused = Some(err.public_message());
+                    }
+                }
             }
             let note = match (&combined, keep) {
+                _ if refused.is_some() => format!(
+                    "Discarded: it could not be applied to the checkout ({}).",
+                    refused.as_deref().unwrap_or_default()
+                ),
                 (Err(err), _) => {
                     format!("Discarded: it could not be combined with the earlier wins ({err}).")
                 }
