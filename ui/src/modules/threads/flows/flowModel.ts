@@ -145,6 +145,18 @@ export const FLOW_ROLES: readonly { role: FlowRole; label: string }[] = [
   { role: 'summarizer', label: 'Summarizer' },
 ];
 
+const ROLE_LABEL: Record<string, string> = { conductor: 'Conductor', scanner: 'Scanner', ...Object.fromEntries(FLOW_ROLES.map((r) => [r.role, r.label])) };
+/** The checklist verifier runs as a skeptic agent; its jobs (`Verify · verifier-…`,
+ *  `triage-…`, a metric's `baseline-…` / `…-measure` / `…-combined`) say it is the verifier. */
+export function isVerifierAgent(a: { role: string; label: string }): boolean {
+  const job = a.label.split(' · ').slice(1).join(' · ');
+  return a.role === 'skeptic' && /^(verifier|triage|baseline)-|-(measure|combined)$/.test(job);
+}
+/** An agent's role as people read it: "Verifier" for the checklist verifier, not "Skeptic". */
+export function agentRole(a: { role: string; label: string }): string {
+  return isVerifierAgent(a) ? 'Verifier' : (ROLE_LABEL[a.role] ?? a.role.replace(/_/g, ' '));
+}
+
 const ICONS: Record<string, IconName> = {
   sparkle: 'sparkle', zap: 'zap', pr: 'pr', check: 'check', bug: 'bug', split: 'split',
   shield: 'shield', repeat: 'refresh', book: 'book', rocket: 'send', target: 'target',
