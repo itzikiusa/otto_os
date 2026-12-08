@@ -48,6 +48,25 @@ export function rangeTsv(
   return lines.join('\n');
 }
 
+/** Where a navigation key moves the cursor from `cur` (`fresh`: no cursor
+ *  yet, so the first arrow lands on the first row / column) in an `nRows` ×
+ *  `nCols` grid, before clamping; null for any other key. ⌘/Ctrl + an arrow
+ *  jumps to that edge, ⌘/Ctrl + Home / End to the first / last cell. */
+export function navTarget(key: string, mod: boolean, cur: GridPos, fresh: boolean, nRows: number, nCols: number, page: number): GridPos | null {
+  const [lastR, lastC] = [nRows - 1, nCols - 1];
+  switch (key) {
+    case 'ArrowDown': return { r: mod ? lastR : fresh ? 0 : cur.r + 1, c: cur.c };
+    case 'ArrowUp': return { r: mod ? 0 : cur.r - 1, c: cur.c };
+    case 'ArrowRight': return { r: cur.r, c: mod ? lastC : fresh ? 0 : cur.c + 1 };
+    case 'ArrowLeft': return { r: cur.r, c: mod ? 0 : cur.c - 1 };
+    case 'Home': return { r: mod ? 0 : cur.r, c: 0 };
+    case 'End': return { r: mod ? lastR : cur.r, c: lastC };
+    case 'PageDown': return { r: cur.r + page, c: cur.c };
+    case 'PageUp': return { r: cur.r - page, c: cur.c };
+  }
+  return null;
+}
+
 /** The cell `step` (±1) away from `at` in reading order (wrapping across rows
  *  of an `nRows` × `nCols` grid) that passes `ok`; null past either end. */
 export function nextCell(at: GridPos, step: 1 | -1, nRows: number, nCols: number, ok: (p: GridPos) => boolean): GridPos | null {

@@ -119,3 +119,36 @@ test('rerunning the same result columns preserves the grid scroll position', asy
   expect(generation).toBe(2);
   await expect.poll(() => grid.evaluate((el, before) => Math.abs(el.scrollTop - before), settledScrollTop)).toBeLessThanOrEqual(2);
 });
+
+async function openRows(page: import('@playwright/test').Page, n: number, columns = [{ name: 'id', type_hint: 'BIGINT' }, { name: 'status', type_hint: 'VARCHAR(20)' }], row = (i: number): unknown[] => [i + 1, `s${i + 1}`]) {
+  const { ctx, base } = await apiCtx();
+  const workspaceId = await seedWorkspace(ctx, base);
+  const name = `grid-${n}-${Date.now()}`;
+  let connId: string;
+  try { connId = await seedMockDbConnection(ctx, base, workspaceId, name); } finally { await ctx.dispose(); }
+  await mockDbRoutes(page, connId);
+  await page.route(new RegExp(`/connections/${connId}/db/query$`), (route) => route.fulfill({ json: {
+    columns, rows: Array.from({ length: n }, (_, i) => row(i)), stats: { row_count: n, duration_ms: 1 }, truncated: false,
+  } }));
+  await page.addInitScript((id) => { localStorage.setItem('otto_workspace', id); localStorage.setItem('otto_rail_expanded', '0'); }, workspaceId);
+  await page.goto('/#/database');
+  await page.locator('.conn-list .tr-title', { hasText: name }).click();
+  const editor = page.locator('.qe-edit .cm-content');
+  await editor.click();
+  await page.keyboard.press('ControlOrMeta+A');
+  await page.keyboard.insertText('SELECT 1');
+  await page.locator('.btn.small.primary', { hasText: 'Run' }).first().click();
+  await expect(page.locator('.grid tbody .cell').first()).toBeVisible();
+}
+
+// C-209: ⌘End on a 5,000-row result scrolls the last row into view.
+test('⌘End and ⌘Home jump to the last and first cell of a long result', async ({ page }, info) => {
+  test.skip(info.project.name !== 'desktop-browser', 'desktop-browser only');
+  await openRows(page, 5000);
+  await page.locator('.grid tbody .cell').first().click();
+  await page.keyboard.press('ControlOrMeta+End');
+  await expect(page.locator('.grid tbody td.kbd-focus')).toHaveText('s5000');
+  await expect(page.locator('.grid tbody .cell', { hasText: /^5000$/ })).toBeInViewport();
+  await page.keyboard.press('ControlOrMeta+ArrowUp');
+  await expect(page.locator('.grid tbody td.kbd-focus')).toHaveText('s1');
+});

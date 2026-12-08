@@ -22,8 +22,8 @@
   import { CELL_MAX, cellDisplay, cellStr, clip, copyWithToast, isComplex, previewJson } from './results-format';
   import { registerFindProvider } from '../../lib/findProviders';
   import { autoWidthCh, columnKind, columnZone, edgeAt, MIN_CH, moveColumn, rowNumberWidthCh, visibleOrder, withHidden, type ColumnKind } from './grid-format';
-  import { buildCell, hpadCell, sameSig, widthStyle } from './grid-cells';
-  import { cellRange, nextCell, paintFocus, paintRange, rangeTsv, type GridPos } from './grid-range';
+  import { buildCell, editorCell, hpadCell, sameSig, widthStyle } from './grid-cells';
+  import { cellRange, navTarget, nextCell, paintFocus, paintRange, rangeTsv, type GridPos } from './grid-range';
   import { layoutOf, layoutState, readLayout, writeLayout } from './grid-layout';
 
   interface Props {
@@ -673,7 +673,7 @@
           const ci = order[pos];
           const td =
             ci === editCol
-              ? editorCell(ci, pos)
+              ? editorCell(flow, ci, pos, widthStyle(widthFor(ci)), (r, step) => editNextCell(r, ci, step), focusEditor)
               : buildCell(row[ci], idx, ci, pos, {
                   kind: kindsNow[ci],
                   editable: editableNow[ci],
@@ -723,33 +723,6 @@
     HTMLTableRowElement,
     { sig: unknown[]; cells: Map<number, HTMLTableCellElement>; pads: HTMLTableCellElement[]; pending: boolean }
   >();
-  /** The open inline editor (the old `bind:value` + `use:focusEditor` input). */
-  function editorCell(ci: number, pos: number): HTMLTableCellElement {
-    const td = document.createElement('td');
-    td.className = 'cell editing';
-    td.dataset.p = String(pos);
-    td.setAttribute('style', widthStyle(widthFor(ci)));
-    const input = document.createElement('input');
-    input.className = 'cell-input mono';
-    input.value = flow.editing?.value ?? '';
-    input.addEventListener('input', () => {
-      if (flow.editing) flow.editing.value = input.value;
-    });
-    const mine = flow.editing;
-    input.addEventListener('keydown', (e) => {
-      if (e.key === 'Tab' && mine) {
-        e.preventDefault();
-        flow.commitEdit();
-        editNextCell(mine.rowIdx, ci, e.shiftKey ? -1 : 1);
-      } else flow.onEditKeydown(e);
-    });
-    // Only this cell's edit: after Tab the next cell's editor is already open.
-    input.addEventListener('blur', () => { if (flow.editing?.rowIdx === mine?.rowIdx && flow.editing?.colIdx === ci) flow.commitEdit(); });
-    td.append(input);
-    focusEditor(input);
-    return td;
-  }
-
   /** Keep a row's cell widths in step with auto widths / drag-resizes. */
   const rowWidths: Attachment<HTMLTableRowElement> = (tr) => {
     const styles = widthStyles;
@@ -835,16 +808,8 @@
       ensureColVisible(focusCell.c);
       e.preventDefault();
     };
-    switch (e.key) {
-      case 'ArrowDown': setFocus(focusCell ? cur.r + 1 : 0, cur.c); return;
-      case 'ArrowUp': setFocus(cur.r - 1, cur.c); return;
-      case 'ArrowRight': setFocus(cur.r, focusCell ? cur.c + 1 : 0); return;
-      case 'ArrowLeft': setFocus(cur.r, cur.c - 1); return;
-      case 'Home': setFocus(cur.r, 0); return;
-      case 'End': setFocus(cur.r, nCols - 1); return;
-      case 'PageDown': setFocus(cur.r + page, cur.c); return;
-      case 'PageUp': setFocus(cur.r - page, cur.c); return;
-    }
+    const to = navTarget(e.key, e.metaKey || e.ctrlKey, cur, !focusCell, nRows, nCols, page);
+    if (to) return setFocus(to.r, to.c);
     if (!focusCell) return;
     const entry = viewRows[focusCell.r];
     if (!entry) return;
