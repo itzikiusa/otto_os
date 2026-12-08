@@ -140,6 +140,7 @@ function branchMenuItems(b: Record<string, unknown>, worktreeBranch?: string, co
     '../../../lib/diff/gitBridge.svelte': { gitBridge: { openFileTool: (r: unknown) => calls.push(['openFileTool', r]) } },
     '../../../lib/stores/git.svelte': { git: { allRepos: [{ id: 'r1', remote_url: 'git@github.com:o/r.git', forge: 'github' }], repos: [] } },
     '../../../lib/external': { openExternal: () => {} },
+    '../../../lib/api/git': { fullMessage: (d: { subject: string }) => d.subject, gitApi: { commitDetail: async () => ({ subject: '', body: '' }) } },
     '../forgeLinks': loadSource(new URL('../src/modules/git/forgeLinks.ts', import.meta.url), {}),
   });
   const wt = new Map(worktreeBranch ? [[worktreeBranch, { path: '/wt', branch: worktreeBranch }]] : []);
