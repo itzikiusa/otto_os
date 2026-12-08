@@ -58,6 +58,7 @@ export function parseExplicitLimit(sql: string): number | null {
 export const BOUNDARY_KW = [
   'group by', 'order by', 'having', 'limit', 'window', 'qualify',
   'union all', 'union', 'into', 'settings', 'format',
+  'offset', 'fetch', 'for update', 'for share', 'except', 'intersect',
 ];
 export const SCAN_KW = ['from', 'where', 'prewhere', ...BOUNDARY_KW];
 
