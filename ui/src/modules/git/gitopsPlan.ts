@@ -239,3 +239,25 @@ export function resultLine(r: BranchDeleteResult): string {
   if (r.error) done.push(r.needs_force ? 'not fully merged — needs force' : r.error);
   return done.join(' · ');
 }
+
+/** G-272: one key per rebase-plan action on a focused row — p pick, e edit,
+ *  s squash, f fixup — and Alt+↑/↓ to move the row. Null for any other key
+ *  (and for a modified letter, so ⌘S etc. keep their meaning). */
+export function planRowKey(e: { key: string; altKey: boolean; metaKey: boolean; ctrlKey: boolean }): { action: 'pick' | 'edit' | 'squash' | 'fixup' } | { move: -1 | 1 } | null {
+  if (e.metaKey || e.ctrlKey) return null;
+  if (e.altKey) return e.key === 'ArrowUp' ? { move: -1 } : e.key === 'ArrowDown' ? { move: 1 } : null;
+  const action = ({ p: 'pick', e: 'edit', s: 'squash', f: 'fixup' } as const)[e.key.toLowerCase() as 'p'];
+  return action ? { action } : null;
+}
+
+/** G-216: a local branch with no commit in `days` days (its tip time; 0 /
+ *  absent from an older daemon is never stale). */
+export function isStale(b: RefBranch, nowSec: number, days = 90): boolean {
+  return !b.remote && (b.tip_time ?? 0) > 0 && nowSec - (b.tip_time ?? 0) > days * 86_400;
+}
+
+/** G-216: the stale branches "Select stale" may tick — unmerged ones stay
+ *  for an explicit tick, since deleting them drops commits. */
+export function staleQuickPick(rows: RefBranch[], nowSec: number): RefBranch[] {
+  return rows.filter((b) => isStale(b, nowSec) && !isUnmerged(b));
+}

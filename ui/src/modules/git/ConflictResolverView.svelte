@@ -7,7 +7,8 @@
   // and Complete (enabled once every file is resolved). Leaving the view
   // (abort/complete) is reported via `onleave`.
   import { onDestroy } from 'svelte';
-  import type { GitOpInProgress, MergeConflictStatus } from '../../lib/api/types';
+  import type { GitOpInProgress, MergeConflictStatus, RepoStatusResp } from '../../lib/api/types';
+  import { api } from '../../lib/api/client';
   import { toastError } from '../../lib/toastError';
   import { announceShown } from '../../lib/announce.svelte';
   import { git } from '../../lib/stores/git.svelte';
@@ -23,7 +24,7 @@
   import SideRow from '../../lib/components/side/SideRow.svelte';
   import ConflictFilePane from './ConflictFilePane.svelte';
   import { gitPhoneMenu } from './gitPhoneMenu.svelte';
-  import { canCompleteOperation } from './operationState';
+  import { canCompleteOperation, conflictChoices, conflictSides, dropConflictChoices, pauseText, sideLabel } from './operationState';
 
   interface Props {
     repoId: string;
@@ -61,10 +62,11 @@
   let pending = $state<string[]>([]);
   let resolved = $state<Set<string>>(new Set());
   let selected = $state<string | null>(null);
-  /** Preserve partial per-hunk choices when switching between conflicted files. */
-  const choicesByFile = new Map<string, (string[] | null)[]>();
+  /** Partial per-hunk choices per file: kept across file switches and across
+   *  leaving the resolver for another tab (G-263), per operation stop. */
+  let choicesByFile = $state.raw(new Map<string, (string[] | null)[]>());
 
-  let busy = $state<'' | 'abort' | 'complete'>('');
+  let busy = $state<'' | 'abort' | 'complete' | 'skip'>('');
 
   // Phone: a picked file is pushed over the list (ListDetail ignores it elsewhere).
   let phoneOpen = $state(false);
@@ -102,7 +104,8 @@
         op = s.op ?? null;
         // Prefer the daemon's authoritative list; fall back to the seed.
         const files = s.conflicted_files;
-        choicesByFile.clear();
+        choicesByFile = conflictChoices(id, `${s.op}\0${s.source}\0${s.step?.sha}`);
+        for (const f of [...choicesByFile.keys()]) if (!files.includes(f)) choicesByFile.delete(f);
         pending = [...files];
         resolved = new Set();
         selected = files[0] ?? null;
@@ -129,11 +132,10 @@
   });
 
   const sourceLabel = $derived(status?.source ?? initialSource);
-  // A/B side labels for the hunk pickers: A = the checked-out branch (ours),
-  // B = the branch being merged in (theirs). Best-effort — plain OURS/THEIRS
-  // when the repo status / merge source isn't known.
-  const oursLabel = $derived(status?.ours ?? git.statusById[repoId]?.branch ?? 'OURS');
-  const theirsLabel = $derived(sourceLabel ?? 'THEIRS');
+  // A/B sides named by what they are (G-261): during a rebase git's "ours" is
+  // the base being rebased onto and "theirs" the person's own commit.
+  const sides = $derived(conflictSides(op, git.statusById[repoId]?.branch, sourceLabel, status?.ours, status?.step));
+  const pause = $derived(pauseText(status?.step));
   const allFiles = $derived([...pending]);
   const allResolved = $derived(canCompleteOperation(op, allFiles, resolved));
 
@@ -190,6 +192,7 @@
     busy = 'abort';
     try {
       const s = await git.abortMerge(repoId);
+      dropConflictChoices(repoId);
       if (git.primary?.id === repoId) git.primaryStatus = s;
       toasts.info(`${label[0].toUpperCase()}${label.slice(1)} aborted`);
       onleave();
@@ -225,8 +228,10 @@
         pending = [];
         resolved = new Set();
         selected = null;
+        reloadKey++;
         toasts.info('Operation paused', result.note ?? 'Amend the current commit, then continue.');
       } else {
+        dropConflictChoices(repoId);
         const done = opName ?? 'merge';
         toasts.success(`${done[0].toUpperCase()}${done.slice(1)} completed`, result.commit ? result.commit.slice(0, 8) : undefined);
         onleave();
@@ -234,6 +239,43 @@
     } catch (e) {
       await reconcile();
       toastError(`Couldn’t complete the ${opName ?? 'merge'}`, e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  /** G-260: bring a resolved file's conflict back (`checkout -m`) to resolve it again. */
+  async function reopen(path: string): Promise<void> {
+    const ok = await confirmer.ask(`${path} goes back to its conflict markers and your resolution of it is lost.`, { title: 'Reopen conflict?', confirmLabel: 'Reopen', danger: true });
+    if (!ok) return;
+    try {
+      const s = await api.post<RepoStatusResp>(`/repos/${repoId}/conflict/restore`, { path });
+      if (git.primary?.id === repoId) git.primaryStatus = s;
+      const next = new Set(resolved);
+      next.delete(path);
+      resolved = next;
+    } catch (e) {
+      toastError('Couldn’t reopen the conflict', e);
+    }
+  }
+
+  /** G-264: skip the rebase's current commit here, not only in Recovery tools. */
+  async function skip(): Promise<void> {
+    if (busy) return;
+    const ok = await confirmer.ask('Skip the current commit and discard all uncommitted changes in this worktree?', { title: 'Skip commit', confirmLabel: 'Skip', danger: true });
+    if (!ok) return;
+    busy = 'skip';
+    try {
+      const s = await api.post<RepoStatusResp>(`/repos/${repoId}/rebase/skip`, {});
+      if (git.primary?.id === repoId) git.primaryStatus = s;
+      if (s.op_in_progress) reloadKey++;
+      else {
+        dropConflictChoices(repoId);
+        toasts.success('Rebase completed');
+        onleave();
+      }
+    } catch (e) {
+      toastError('Couldn’t skip the commit', e);
     } finally {
       busy = '';
     }
@@ -275,23 +317,27 @@
         </ListPane>
       {/snippet}
       <div class="file-detail">
-        {#if allFiles.length === 0}
+        {#if allFiles.length === 0 && pause}
+          <EmptyState variant="page" icon="merge" title={pause.title} body={pause.body} />
+        {:else if allFiles.length === 0}
           <EmptyState variant="page" icon="merge" title="No conflicted files" body="Nothing is left to resolve: finish or abort below." />
         {:else if selected && isResolved(selected)}
           <!-- Re-opening a resolved file: the daemon no longer serves it as a
                conflict (409), so a load error with a Retry that always fails
                was all this pane could show. -->
           <div class="detail-empty dim" use:announceShown={`${baseName(selected)} is resolved.`}>
-            <Icon name="check" size={14} />
-            <span>{baseName(selected)} is resolved.</span>
+            <span><Icon name="check" size={14} /> {baseName(selected)} is resolved.</span>
+            <button class="btn small" disabled={busy !== ''} onclick={() => selected && reopen(selected)}>Reopen conflict…</button>
           </div>
         {:else if selected}
           {#key selected}
             <ConflictFilePane
               {repoId}
               path={selected}
-              {oursLabel}
-              {theirsLabel}
+              oursLabel={sideLabel(sides.ours)}
+              theirsLabel={sideLabel(sides.theirs)}
+              oursName={sides.ours.name}
+              theirsName={sides.theirs.name}
               initialChoices={choicesByFile.get(selected) ?? null}
               onchoiceschange={(c) => {
                 if (selected) choicesByFile.set(selected, c);
@@ -313,6 +359,9 @@
       <button class="btn danger" disabled={busy !== ''} onclick={abort}>
         {busy === 'abort' ? 'Aborting…' : `Abort ${opName}`}
       </button>
+    {/if}
+    {#if op === 'rebase'}
+      <button class="btn" disabled={busy !== ''} onclick={skip}>{busy === 'skip' ? 'Skipping…' : 'Skip commit…'}</button>
     {/if}
     <span class="grow"></span>
     {#if !allResolved && allFiles.length > 0}
@@ -358,7 +407,9 @@
   }
   .detail-empty {
     display: grid;
-    place-items: center;
+    place-content: center;
+    justify-items: center;
+    gap: 10px;
     height: 100%;
     font-size: var(--fs-s);
   }

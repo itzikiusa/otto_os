@@ -30,6 +30,9 @@
     /** Side labels for the A/B pickers (checked-out branch vs merge source). */
     oursLabel?: string;
     theirsLabel?: string;
+    /** Short side names for the quick-pick pills (G-261). */
+    oursName?: string;
+    theirsName?: string;
     /** Previously saved per-hunk choices for this file (preserved across file switches). */
     initialChoices?: (string[] | null)[] | null;
     /** Report per-hunk choice updates up so switching files doesn't lose partial work. */
@@ -42,6 +45,8 @@
     path,
     oursLabel = 'OURS',
     theirsLabel = 'THEIRS',
+    oursName,
+    theirsName,
     initialChoices = null,
     onchoiceschange,
     onresolved,
@@ -292,6 +297,17 @@
     }
   }
 
+  /** G-254: put git's conflict markers back (`checkout -m`), over hand edits. */
+  async function restoreMarkers(): Promise<void> {
+    if (!await confirmer.ask(`Your edits to ${path} are replaced by git’s conflict markers.`, { title: 'Restore conflict markers?', confirmLabel: 'Restore', danger: true })) return;
+    try {
+      await api.post(`/repos/${repoId}/conflict/restore`, { path });
+      reloadKey++;
+    } catch (e) {
+      toastError('Couldn’t restore the conflict', e);
+    }
+  }
+
   async function reloadFromDisk(skipConfirm = false): Promise<void> {
     if (!skipConfirm && choices.some((c) => c !== null)) {
       const ok = await confirmer.ask('Reload from disk and discard your conflict choices for this file?', {
@@ -430,6 +446,8 @@
                 {path}
                 {oursLabel}
                 {theirsLabel}
+                {oursName}
+                {theirsName}
                 fileCrlf={crlfFile}
                 initialChoice={choices[ord] ?? null}
                 onresolve={(lines) => setChoice(ord, lines)}
@@ -443,7 +461,16 @@
               title="Deleted on {file.ours_present ? theirsLabel : oursLabel}"
               body="Take the version from {file.ours_present ? oursLabel : theirsLabel} or delete the file above." />
           {:else if file.worktree_present}
-            <EmptyState variant="panel" icon="file" title="No conflict markers" body="Mark this file resolved to continue." />
+            <EmptyState variant="panel" icon="file" title="No conflict markers" body="Mark this file resolved to continue, or restore git’s conflict markers to pick again." />
+            <!-- G-254: the sides as git's index holds them, though the markers are gone. -->
+            <div class="stages">
+              {#if file.stages}
+                {#each [['Base', file.stages.base], [oursLabel, file.stages.ours], [theirsLabel, file.stages.theirs]] as [label, text] (label)}
+                  <details><summary>{label}</summary><pre class="context mono">{text ?? '(absent, binary or over 1 MiB)'}</pre></details>
+                {/each}
+              {/if}
+              <button class="btn small" disabled={saving} onclick={restoreMarkers}>Restore conflict markers…</button>
+            </div>
           {:else}
             <EmptyState variant="panel" icon="file" title="Deleted in the working tree" body="Take a side or delete the file above." />
           {/if}
@@ -744,4 +771,19 @@
     }
   }
   .stale-warn { color: var(--warning); font-size: var(--fs-xs); font-weight: 500; white-space: nowrap; }
+  .stages {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+    padding: 0 12px 12px;
+  }
+  .stages details {
+    align-self: stretch;
+  }
+  .stages summary {
+    cursor: pointer;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
 </style>

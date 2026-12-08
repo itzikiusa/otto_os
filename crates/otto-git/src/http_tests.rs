@@ -2664,3 +2664,186 @@ async fn a_dropped_write_still_bumps_the_status_generation() {
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     assert!(crate::status_cache::generation(id) > before);
 }
+
+/// G-139: "Undo last commit" is a soft reset to the parent that keeps the
+/// changes staged, refused once the commit is on a remote and when HEAD moved.
+#[tokio::test]
+async fn undo_last_commit_keeps_changes_and_refuses_published_or_moved_heads() {
+    use super::history_routes::{repo_reset, ResetReq};
+    let (_pool, ctx, user, ws) = fixture().await;
+    let dir = init_git_repo().await;
+    let sh = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("spawn git");
+        assert!(out.status.success(), "git {args:?} failed");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    sh(&["config", "user.email", "otto@test.local"]);
+    sh(&["config", "user.name", "Otto Test"]);
+    sh(&["config", "commit.gpgsign", "false"]);
+    std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+    sh(&["add", "-A"]);
+    sh(&["commit", "-q", "-m", "first"]);
+    let first = sh(&["rev-parse", "HEAD"]);
+    std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+    sh(&["commit", "-q", "-am", "second"]);
+    let second = sh(&["rev-parse", "HEAD"]);
+    let repo = ctx
+        .store
+        .create_repo(NewRepo {
+            workspace_id: ws.clone(),
+            name: "undo2".into(),
+            path: dir.to_string_lossy().into_owned(),
+            remote_url: None,
+            provider: None,
+            git_account_id: None,
+        })
+        .await
+        .unwrap();
+    let undo = |expected: &str| {
+        let req: ResetReq = serde_json::from_value(serde_json::json!({
+            "sha": format!("{expected}~1"), "mode": "soft", "expected_head": expected, "unpublished_only": true,
+        }))
+        .unwrap();
+        repo_reset(
+            State(dyn_ctx(&ctx)),
+            Extension(auth(&user, false)),
+            Path(repo.id.clone()),
+            Json(req),
+        )
+    };
+
+    // A stale expected head is refused and moves nothing.
+    assert!(
+        undo(&first).await.is_err(),
+        "stale expected_head must be refused"
+    );
+    assert_eq!(sh(&["rev-parse", "HEAD"]), second);
+
+    // Published: a remote-tracking ref containing HEAD → 409, nothing moved.
+    sh(&["update-ref", "refs/remotes/origin/main", &second]);
+    let err = undo(&second)
+        .await
+        .expect_err("published commit must be refused");
+    assert!(format!("{err:?}").contains("origin/main"), "{err:?}");
+    assert_eq!(sh(&["rev-parse", "HEAD"]), second);
+
+    // Unpublished: HEAD goes back to the parent, the change stays staged.
+    sh(&["update-ref", "-d", "refs/remotes/origin/main"]);
+    let r = undo(&second).await.unwrap().0;
+    assert_eq!(r.old_head, second);
+    assert_eq!(sh(&["rev-parse", "HEAD"]), first);
+    assert_eq!(sh(&["diff", "--cached", "--name-only"]), "a.txt");
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "two\n");
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+/// G-260: a file resolved through the resolver can be re-opened: the
+/// restore route brings its conflict back from the index.
+#[tokio::test]
+async fn a_resolved_conflict_can_be_reopened() {
+    use super::history_routes::{repo_conflict_restore, RestoreConflictReq};
+    let (_pool, ctx, user, ws) = fixture().await;
+    let dir = init_git_repo().await;
+    let sh = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("spawn git")
+    };
+    for kv in [
+        ["user.email", "otto@test.local"],
+        ["user.name", "Otto Test"],
+        ["commit.gpgsign", "false"],
+    ] {
+        sh(&["config", kv[0], kv[1]]);
+    }
+    std::fs::write(dir.join("a.txt"), "base\n").unwrap();
+    sh(&["add", "-A"]);
+    sh(&["commit", "-q", "-m", "base"]);
+    sh(&["checkout", "-q", "-b", "feature"]);
+    std::fs::write(dir.join("a.txt"), "feature\n").unwrap();
+    sh(&["commit", "-q", "-am", "feature"]);
+    sh(&["checkout", "-q", "-"]);
+    std::fs::write(dir.join("a.txt"), "main\n").unwrap();
+    sh(&["commit", "-q", "-am", "main"]);
+    assert!(
+        !sh(&["merge", "feature"]).status.success(),
+        "the merge must conflict"
+    );
+    let repo = ctx
+        .store
+        .create_repo(NewRepo {
+            workspace_id: ws.clone(),
+            name: "reopen".into(),
+            path: dir.to_string_lossy().into_owned(),
+            remote_url: None,
+            provider: None,
+            git_account_id: None,
+        })
+        .await
+        .unwrap();
+    let body: ResolveConflictBody =
+        serde_json::from_value(serde_json::json!({ "path": "a.txt", "content": "mine\n" }))
+            .unwrap();
+    let _ = repo_conflict_resolve(
+        State(dyn_ctx(&ctx)),
+        Extension(auth(&user, false)),
+        Path(repo.id.clone()),
+        Json(body),
+    )
+    .await
+    .unwrap();
+    let git = LocalGit::new(&dir);
+    assert!(git
+        .merge_status()
+        .await
+        .unwrap()
+        .conflicted_files
+        .is_empty());
+
+    let req: RestoreConflictReq =
+        serde_json::from_value(serde_json::json!({ "path": "a.txt" })).unwrap();
+    let _ = repo_conflict_restore(
+        State(dyn_ctx(&ctx)),
+        Extension(auth(&user, false)),
+        Path(repo.id.clone()),
+        Json(req),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        git.merge_status().await.unwrap().conflicted_files,
+        vec!["a.txt".to_string()]
+    );
+    let file = git.conflict_file("a.txt").await.unwrap();
+    assert!(
+        file.segments
+            .iter()
+            .any(|s| matches!(s, otto_core::api::ConflictSegment::Conflict { .. })),
+        "the conflict is back: {:?}",
+        file.segments
+    );
+    // G-254: markers deleted by hand on a still-conflicted file come back too.
+    std::fs::write(dir.join("a.txt"), "hand edit\n").unwrap();
+    let req: RestoreConflictReq =
+        serde_json::from_value(serde_json::json!({ "path": "a.txt" })).unwrap();
+    let _ = repo_conflict_restore(
+        State(dyn_ctx(&ctx)),
+        Extension(auth(&user, false)),
+        Path(repo.id.clone()),
+        Json(req),
+    )
+    .await
+    .unwrap();
+    let text = std::fs::read_to_string(dir.join("a.txt")).unwrap();
+    assert!(
+        text.contains("<<<<<<<") && text.contains("feature"),
+        "{text}"
+    );
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}

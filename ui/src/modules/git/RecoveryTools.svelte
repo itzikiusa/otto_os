@@ -2,7 +2,7 @@
   import { announceShown } from '../../lib/announce.svelte';
   import { announce } from '../../lib/announce.svelte';
   import { plural } from '../../lib/plural';
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, onDestroy, tick } from 'svelte';
   import { api } from '../../lib/api/client';
   import { copyWithToast } from '../../lib/clipboard';
   import type { GitRecoveryEntry, GitInteractivePlan, GitBisectState, RepoStatusResp, MergeResult, RefsResp } from '../../lib/api/types';
@@ -13,6 +13,8 @@
   import Modal from '../../lib/components/Modal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { gitBridge, type RecoveryMode } from '../../lib/diff/gitBridge.svelte';
+  import { rebasePublishedNote } from './operationState';
+  import { planRowKey } from './gitopsPlan';
 
   let { repoId, initialMode = 'history', initialOnto, onclose, onresolve }: {
     repoId: string; initialMode?: RecoveryMode; initialOnto?: string;
@@ -133,10 +135,26 @@
     [commits[index], commits[other]] = [commits[other], commits[index]];
     plan = { ...plan, commits };
   }
+  /** G-272: on a row's action menu p/e/s/f set the action, Alt+↑/↓ move the row (focus follows). */
+  async function planKey(e: KeyboardEvent, index: number): Promise<void> {
+    if (!plan || busy) return;
+    const k = planRowKey(e);
+    if (!k) return;
+    e.preventDefault();
+    if ('action' in k) {
+      if (index > 0 || (k.action !== 'squash' && k.action !== 'fixup')) plan.commits[index].action = k.action;
+      return;
+    }
+    move(index, k.move);
+    await tick();
+    document.querySelector<HTMLElement>(`[data-plan-row="${index + k.move}"] select`)?.focus();
+  }
   async function startRebase(): Promise<void> {
     if (!plan) return;
     const snapshot = $state.snapshot(plan);
-    const yes = await confirmer.ask(`Replay ${plural(snapshot.commits.length, 'commit')} in the displayed order onto ${snapshot.onto_sha.slice(0, 10)}? This rewrites local history.`, {
+    const st = git.statusById[id];
+    const published = st ? rebasePublishedNote(snapshot.commits.length, st.upstream, st.ahead) : '';
+    const yes = await confirmer.ask(`Replay ${plural(snapshot.commits.length, 'commit')} in the displayed order onto ${snapshot.onto_sha.slice(0, 10)}? This rewrites local history.${published}`, {
       title: 'Start interactive rebase', confirmLabel: 'Start rebase', danger: true,
     });
     if (!yes || !alive) return;
@@ -237,9 +255,9 @@
           <p>{plural(plan.commits.length, 'commit')} · current {plan.head_sha.slice(0, 10)} → onto {plan.onto_sha.slice(0, 10)}</p>
           <div class="scroll">
             {#each plan.commits as commit, index (commit.sha)}
-              <div class="entry">
+              <div class="entry" data-plan-row={index}>
                 <span>{index + 1}</span>
-                <select aria-label="Action for {commit.subject}" bind:value={commit.action} disabled={busy}>
+                <select aria-label="Action for {commit.subject}" title="p pick · e edit · s squash · f fixup · ⌥↑/⌥↓ move" bind:value={commit.action} disabled={busy} onkeydown={(e) => planKey(e, index)}>
                   <option value="pick">Pick</option><option value="edit">Edit</option><option value="squash" disabled={index === 0}>Squash</option><option value="fixup" disabled={index === 0}>Fixup (keep the previous message)</option><option value="drop">Drop</option>
                 </select>
                 <div><code>{commit.sha.slice(0, 10)}</code><p>{commit.subject}</p></div>

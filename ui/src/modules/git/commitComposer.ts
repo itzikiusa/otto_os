@@ -11,9 +11,10 @@
 // Kept apart from the git store on purpose: this is composer state, not
 // repo/fetch state.
 
-import { postNdjsonStream } from '../../lib/api/client';
+import { api, postNdjsonStream } from '../../lib/api/client';
+import { toasts } from '../../lib/toast.svelte';
 import { onWipEnd } from '../../lib/wipEnd';
-import type { DraftCommitMessageResp, DraftCommitStreamLine } from '../../lib/api/types';
+import type { DraftCommitMessageResp, DraftCommitStreamLine, RepoStatusResp, ResetResp } from '../../lib/api/types';
 
 export interface ComposerText {
   subject: string;
@@ -180,4 +181,13 @@ export function watchComposer(repoId: string): () => void {
     if (n <= 0) watchers.delete(repoId);
     else watchers.set(repoId, n);
   };
+}
+
+/** G-139: Undo of a commit just made — a soft reset to its parent that keeps
+ *  the changes staged; the daemon refuses (409) once the commit is on a
+ *  remote or when HEAD moved since. */
+export async function undoCommit(repoId: string, sha: string): Promise<RepoStatusResp> {
+  const r = await api.post<ResetResp>(`/repos/${repoId}/reset`, { sha: `${sha}~1`, mode: 'soft', expected_head: sha, unpublished_only: true });
+  toasts.info('Commit undone', 'Its changes are staged again.');
+  return r.status;
 }

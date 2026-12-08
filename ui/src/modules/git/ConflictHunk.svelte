@@ -25,6 +25,9 @@
     /** Side labels — the checked-out branch vs the merge source. */
     oursLabel?: string;
     theirsLabel?: string;
+    /** Short side names on the quick-pick pills (G-261); "Ours"/"Theirs" when absent. */
+    oursName?: string;
+    theirsName?: string;
     /** The whole file's CRLF verdict (`fileIsCrlf`). A hunk with empty or
      *  single LF-less sides can't tell on its own (S15-308). */
     fileCrlf?: boolean;
@@ -42,6 +45,8 @@
     root = '',
     oursLabel = 'OURS',
     theirsLabel = 'THEIRS',
+    oursName = 'Ours',
+    theirsName = 'Theirs',
     fileCrlf,
     initialChoice = null,
     onresolve,
@@ -264,7 +269,7 @@
           aria-pressed={presetActive === 'ours'}
           onclick={() => pickPreset('ours')}
           title="Keep {oursLabel} (A) for conflict {index}"
-        >Ours</button>
+        >{oursName}</button>
         <button
           type="button"
           class="preset-pill theirs"
@@ -272,7 +277,7 @@
           aria-pressed={presetActive === 'theirs'}
           onclick={() => pickPreset('theirs')}
           title="Keep {theirsLabel} (B) for conflict {index}"
-        >Theirs</button>
+        >{theirsName}</button>
         <button
           type="button"
           class="preset-pill both"
@@ -431,6 +436,10 @@
     padding: 1px 8px;
     cursor: pointer;
     transition: background var(--dur-fast), color var(--dur-fast), border-color var(--dur-fast);
+    max-inline-size: 16ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .preset-pill:hover {
     color: var(--text);

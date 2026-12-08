@@ -795,6 +795,19 @@ mod tests {
         assert!(local.op_in_progress().await.is_none());
     }
     #[tokio::test]
+    async fn rebase_plan_fixup_folds_a_commit_and_keeps_the_previous_message() {
+        let (dir, local) = fixture();
+        let mut plan = local.interactive_plan("HEAD~2").await.unwrap();
+        let kept = plan.commits[0].subject.clone();
+        plan.commits[1].action = RebaseAction::Fixup;
+        local.start_interactive_rebase(plan.clone()).await.unwrap();
+        assert_eq!(git(dir.path(), &["rev-list", "--count", "HEAD"]), "4");
+        assert_eq!(git(dir.path(), &["log", "-1", "--format=%B"]).trim(), kept);
+        let mut first = local.interactive_plan("HEAD~2").await.unwrap();
+        first.commits[0].action = RebaseAction::Fixup;
+        assert!(local.start_interactive_rebase(first).await.is_err());
+    }
+    #[tokio::test]
     async fn interactive_edit_can_continue_and_abort() {
         let (dir, local) = fixture();
         let old = git(dir.path(), &["rev-parse", "HEAD"]);

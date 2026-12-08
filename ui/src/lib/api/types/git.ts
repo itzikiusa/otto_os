@@ -440,10 +440,14 @@ export interface RemoteInfo {
 }
 
 export interface RemoteOpReq {
-  op: 'add' | 'set_url' | 'remove';
+  op: 'add' | 'set_url' | 'set_push_url' | 'rename' | 'remove';
   name: string;
   url?: string;
+  /** `op: "rename"` only (G-206). */
+  new_name?: string;
 }
+/** POST /repos/{id}/remote-check (G-207). */
+export interface RemoteCheckResp { result: 'reachable' | 'auth' | 'not_found' | 'unreachable' | 'error'; message: string }
 
 export interface RefBranch {
   name: string;

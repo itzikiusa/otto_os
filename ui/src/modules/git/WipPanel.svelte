@@ -37,7 +37,7 @@
   import { openWipFileMenu, openWipFolderMenu } from './wip/wipMenus';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
-  import { cancelDraft, draftInFlight, draftText, liveDraftText, onDraftText, readComposer, startDraft, streamCommitDraft, takePendingDraft, watchComposer, writeComposer } from './commitComposer';
+  import { cancelDraft, draftInFlight, draftText, liveDraftText, onDraftText, readComposer, startDraft, streamCommitDraft, takePendingDraft, undoCommit, watchComposer, writeComposer } from './commitComposer';
   import { formatPushTargetLabel, runPush } from './pushFlow';
 
   interface Props {
@@ -764,7 +764,7 @@
       const message = submittedSubject.trim() + (submittedBody.trim() ? `\n\n${submittedBody.trim()}` : '');
       if (virtualAll) await git.stage(repoId, inStaged.map((c) => c.path));
       const r = await git.commit(repoId, { message, amend, sign: signCfg || signOn ? signOn : undefined });
-      toasts.success('Committed', r.sha.slice(0, 8));
+      toasts.push('success', 'Committed', r.sha.slice(0, 8), 10_000, amend ? {} : { action: { label: 'Undo', run: async () => { onstatus(await undoCommit(repoId, r.sha)); if (!subject.trim() && !body.trim()) [subject, body] = [submittedSubject, submittedBody]; } } });
       if (subject === submittedSubject) subject = '';
       if (body === submittedBody) body = '';
       draftedAt = null;

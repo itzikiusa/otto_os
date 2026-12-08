@@ -8,6 +8,7 @@
 
 import { api, ApiError, isDirtyGitRefusal } from '../../../lib/api/client';
 import { worktreeName, worktreeRemovePlan } from '../gitopsPlan';
+import { rebasePublishedNote } from '../operationState';
 import type { CommitInfo, MergePreview, RebasePreview, RefBranch, Repo, RepoStatusResp, ResetResp, StashInfo, SubmoduleInfo, WorktreeInfo } from '../../../lib/api/types';
 import { toasts } from '../../../lib/toast.svelte';
 import { confirmer } from '../../../lib/confirm.svelte';
@@ -622,8 +623,10 @@ export function createGraphActions(h: GraphActionsHost) {
     } catch {
       // Preview is advisory — a repo whose daemon predates it still rebases.
     }
+    const st = git.statusById[h.repoId];
+    const published = typeof commits === 'number' && st ? rebasePublishedNote(commits, st.upstream, st.ahead) : '';
     const ok = await confirmer.ask(
-      `Rebase \`${currentBranch}\` onto \`${onto}\`? ${typeof commits === 'number' ? plural(commits, 'commit') : '? commits'} will be replayed; conflicts open the resolver.${risk} Uncommitted changes are stashed and restored afterwards.`,
+      `Rebase \`${currentBranch}\` onto \`${onto}\`? ${typeof commits === 'number' ? plural(commits, 'commit') : '? commits'} will be replayed; conflicts open the resolver.${risk}${published} Uncommitted changes are stashed and restored afterwards.`,
       { title: 'Rebase', confirmLabel: 'Rebase', danger: false },
     );
     if (ok) await mutate('/rebase', { onto, auto_stash: true }, 'Rebased', onto);
