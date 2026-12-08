@@ -378,10 +378,12 @@ impl Stage<'_> {
     fn answers(&self, job: &Call<'_>, snap: &FlowRunSnapshot) -> Vec<serde_json::Value> {
         snap.questions
             .iter()
+            // This thread's own answers, and every answer the person gave in the run.
             .filter(|q| {
-                q.step_key.as_deref() == Some(self.step.step_key.as_str())
+                (q.step_key.as_deref() == Some(self.step.step_key.as_str())
                     && q.task_id.as_ref() == job.task
-                    && q.status != QuestionStatus::Open
+                    && q.status != QuestionStatus::Open)
+                    || q.status == QuestionStatus::AnsweredUser
             })
             .map(|q| json!({"question": q.question, "answer": q.answer, "status": q.status}))
             .collect()

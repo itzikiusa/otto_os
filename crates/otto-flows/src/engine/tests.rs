@@ -383,6 +383,8 @@ async fn waits_for_user_then_resumes_and_broadcasts_the_persisted_rows() {
     assert!(calls[1].prompt.contains("Answers to your clarifications"));
     assert!(calls[2].thread.is_none());
     assert!(calls[2].prompt.contains("Otto Thread Flow |"));
+    // A later step still sees the person's answer.
+    assert!(calls[2].prompt.contains("strictly checked"));
 }
 
 #[tokio::test]
