@@ -16,7 +16,9 @@ import {
   type Condition,
   type Dialect,
   type GroupItem,
+  type JoinSpec,
   type JoinType,
+  type RawCondition,
   type Op,
   type OrderItem,
   type SelectItem,
@@ -34,6 +36,7 @@ function norm(q: BuilderQuery): unknown {
   const at = new Map(q.select.map((s, i) => [s.id, i]));
   const group = (g: CondGroup): unknown => ({
     conj: g.conj,
+    not: g.not || undefined,
     items: g.items.map((it) => (it.kind === 'group' ? group(it) : { ...it, id: undefined })),
   });
   return JSON.parse(
@@ -41,7 +44,7 @@ function norm(q: BuilderQuery): unknown {
       ...q,
       types: undefined,
       from: q.from && { ...q.from, schema: q.from.schema ?? null },
-      joins: q.joins.map((j) => ({ ...j, table: { ...j.table, schema: j.table.schema ?? null } })),
+      joins: q.joins.map((j) => ({ ...j, table: { ...j.table, schema: j.table.schema ?? null }, on: j.on && group(j.on), using: j.using ?? undefined })),
       select: q.select.map((s) => ({ ...s, id: undefined, as: s.as?.trim() || undefined })),
       where: group(q.where),
       having: group(q.having),
@@ -68,7 +71,7 @@ interface Golden {
 function offered(q: BuilderQuery): boolean {
   const fns = new Set(aggregatesFor(q.dialect).map((a) => a.fn));
   const used: AggFn[] = q.select.flatMap((s) => (s.kind === 'aggregate' ? [s.fn] : []));
-  const walk = (g: CondGroup): void => g.items.forEach((it) => (it.kind === 'group' ? walk(it) : it.target.fn && used.push(it.target.fn)));
+  const walk = (g: CondGroup): void => g.items.forEach((it) => (it.kind === 'group' ? walk(it) : it.kind === 'cond' && it.target.fn && used.push(it.target.fn)));
   walk(q.having);
   return used.every((f) => fns.has(f)) && !(q.dialect === 'mysql' && q.joins.some((j) => j.type === 'FULL'));
 }
@@ -164,11 +167,22 @@ function randomModel(rnd: () => number, d: Dialect): { q: BuilderQuery; tableTyp
   const refsOf = (s: (typeof sources)[number]): ColRef[] => Object.keys(tableTypes[s.table]).map((column) => ({ alias: s.alias, column }));
   const allRefs = sources.flatMap(refsOf);
   const kindOf = (r: ColRef) => valueKind(types[`${r.alias}.${r.column}`]);
-  const joins = sources.slice(1).map((s, i) => {
+  // ON: column pairs (any comparison), sometimes a value or a verbatim predicate; or CROSS, or USING.
+  const joins: JoinSpec[] = sources.slice(1).map((s, i) => {
     const scope = sources.slice(0, i + 1).flatMap(refsOf);
     const mine = refsOf(s);
-    const on = Array.from({ length: 1 + Math.floor(rnd() * 2) }, () => ({ left: pick(scope), right: pick(mine) }));
-    return { type: pick<JoinType>(d === 'mysql' ? ['INNER', 'LEFT', 'RIGHT'] : ['INNER', 'LEFT', 'RIGHT', 'FULL']), table: s, on };
+    const type = pick<JoinType>(d === 'mysql' ? ['INNER', 'LEFT', 'RIGHT', 'CROSS'] : ['INNER', 'LEFT', 'RIGHT', 'FULL', 'CROSS']);
+    if (type === 'CROSS') return { type, table: s, on: null };
+    if (chance(0.15)) return { type, table: s, on: null, using: [pick(mine).column] };
+    const items: (Condition | RawCondition)[] = Array.from({ length: 1 + Math.floor(rnd() * 2) }, () => ({
+      kind: 'cond' as const,
+      id: id('c'),
+      target: { ref: pick(scope) },
+      op: pick<Op>(['=', '=', '<', '>=', '!=']),
+      right: pick(mine),
+    }));
+    if (chance(0.2)) items.push({ kind: 'raw', id: id('r'), sql: `length(${quoteIdent(d, s.alias)}.${quoteIdent(d, pick(mine).column)}) > 2` });
+    return { type, table: s, on: { kind: 'group', id: id('g'), conj: 'AND', items } };
   });
   const aggs = aggregatesFor(d).map((a) => a.fn);
   // SELECT: plain columns, aggregates (each (fn, ref) once), expressions; output names never clash with a column.
@@ -195,8 +209,14 @@ function randomModel(rnd: () => number, d: Dialect): { q: BuilderQuery; tableTyp
   }
   if (joins.length && chance(0.15)) select.push({ kind: 'column', id: id('s'), ref: { alias: pick(sources).alias, column: '*' } });
   const value = (r: ColRef): string => (kindOf(r) === 'number' && chance(0.85) ? pick(NUMS) : text());
-  const cond = (having: boolean): Condition => {
+  const qcol = (r: ColRef): string => (joins.length ? `${quoteIdent(d, r.alias)}.${quoteIdent(d, r.column)}` : quoteIdent(d, r.column));
+  const cond = (having: boolean): Condition | RawCondition => {
     const ref = pick(allRefs);
+    if (!having && chance(0.08)) {
+      // Verbatim predicates, written as the parser renders them.
+      return { kind: 'raw', id: id('r'), sql: pick([`lower(${qcol(ref)}) = 'x'`, `${qcol(ref)} + 1 > 2`, `length(${qcol(ref)}) BETWEEN 1 AND 5`, `${qcol(ref)} = ''`]) };
+    }
+    if (!having && chance(0.08)) return { kind: 'cond', id: id('c'), target: { ref }, op: pick<Op>(['=', '<', '>=']), right: pick(allRefs) };
     if (having) {
       const fn = pick<AggFn>(['COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'COUNT_DISTINCT']);
       const target = fn === 'COUNT' && chance(0.5) ? { ref: { alias: sources[0].alias, column: '*' }, fn } : { ref, fn };
@@ -222,11 +242,15 @@ function randomModel(rnd: () => number, d: Dialect): { q: BuilderQuery; tableTyp
   // A canonical tree: nested groups alternate AND/OR and hold two or more items.
   const tree = (conj: 'AND' | 'OR', depth: number, having: boolean, min: number): CondGroup => {
     const n = min + Math.floor(rnd() * 3);
-    const items: (Condition | CondGroup)[] = [];
+    const items: (Condition | RawCondition | CondGroup)[] = [];
     for (let i = 0; i < n; i++) {
       items.push(depth < 2 && n > 1 && chance(0.25) ? tree(conj === 'AND' ? 'OR' : 'AND', depth + 1, having, 2) : cond(having));
     }
-    return { kind: 'group', id: id('g'), conj: items.length > 1 ? conj : 'AND', items };
+    // NOT ( … ), also around a single condition.
+    if (depth < 2 && !having && chance(0.15)) items.push({ kind: 'group', id: id('g'), conj: 'AND', not: true, items: [cond(false)] });
+    const g: CondGroup = { kind: 'group', id: id('g'), conj: items.length > 1 ? conj : 'AND', items };
+    if (depth > 0 && items.length && chance(0.15)) g.not = true;
+    return g;
   };
   const where = tree(chance(0.5) ? 'AND' : 'OR', 0, false, 0);
   const having = chance(0.3) ? tree('AND', 1, true, 1) : tree('AND', 0, true, 0);

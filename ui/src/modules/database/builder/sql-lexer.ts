@@ -3,19 +3,28 @@
 
 import type { Dialect } from './model.ts';
 
-export type Tok =
+/** `at`/`end`: the token's span in the source, so verbatim parts keep their exact text. */
+export type Tok = (
   | { t: 'id'; v: string; quoted: boolean }
   | { t: 'str'; v: string }
   | { t: 'num'; v: string }
   | { t: 'op'; v: string }
-  | { t: 'eof'; v: '' };
+  | { t: 'eof'; v: '' }
+) & { at?: number; end?: number };
 
 /** Comments are skipped, or kept as `--` op tokens when `keepComments` (openMode). */
 export function tokenize(sql: string, dialect: Dialect, keepComments = false): Tok[] {
   const out: Tok[] = [];
   let i = 0;
   const n = sql.length;
+  let start = 0;
+  let mark = 0;
+  const stamp = (): void => {
+    for (; mark < out.length; mark++) Object.assign(out[mark], { at: start, end: i });
+  };
   while (i < n) {
+    stamp();
+    start = i;
     const ch = sql[i];
     if (/\s/.test(ch)) {
       i++;
@@ -33,7 +42,8 @@ export function tokenize(sql: string, dialect: Dialect, keepComments = false): T
       continue;
     }
     let closed = false;
-    if (ch === "'") {
+    // MySQL reads "…" as a string (no ANSI_QUOTES); elsewhere it is a name.
+    if (ch === "'" || (ch === '"' && dialect === 'mysql')) {
       let v = '';
       i++;
       while (i < n) {
@@ -44,9 +54,9 @@ export function tokenize(sql: string, dialect: Dialect, keepComments = false): T
           i += 2;
           continue;
         }
-        if (c === "'") {
-          if (sql[i + 1] === "'") {
-            v += "'";
+        if (c === ch) {
+          if (sql[i + 1] === ch) {
+            v += ch;
             i += 2;
             continue;
           }
@@ -108,7 +118,8 @@ export function tokenize(sql: string, dialect: Dialect, keepComments = false): T
     }
     throw new Error(`unexpected character “${ch}”`);
   }
-  out.push({ t: 'eof', v: '' });
+  stamp();
+  out.push({ t: 'eof', v: '', at: n, end: n });
   return out;
 }
 

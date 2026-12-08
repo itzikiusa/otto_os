@@ -107,3 +107,25 @@ SELECT region, STRING_AGG(status::text, ', ') AS s FROM orders GROUP BY region
 SELECT * FROM orders OFFSET 5
 -- ====
 SELECT COUNT(DISTINCT customer_id) AS buyers FROM orders
+-- ====
+SELECT * FROM orders WHERE lower(status) = 'paid'
+-- ====
+SELECT * FROM orders WHERE total > tax
+-- ====
+SELECT * FROM orders WHERE NOT (status = 'a')
+-- ====
+SELECT * FROM orders WHERE created_at > now()
+-- ====
+SELECT * FROM orders WHERE is_gift IS NOT TRUE
+-- ====
+SELECT * FROM orders WHERE is_gift IS NOT FALSE
+-- ====
+SELECT * FROM orders WHERE status = ''
+-- ====
+SELECT * FROM orders WHERE status LIKE ''
+-- ====
+SELECT * FROM orders o CROSS JOIN customers c
+-- ====
+SELECT * FROM orders WHERE status IS NOT DISTINCT FROM 'a'
+-- ====
+SELECT * FROM orders WHERE status = E'a\\nb'
