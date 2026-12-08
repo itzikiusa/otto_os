@@ -191,6 +191,7 @@ async fn db_assist_query_needs_the_assist_key_and_stays_read_only() {
             provider: "claude".into(),
             user_id: root.id.clone(),
             node: None,
+            poll: None,
         },
     );
     let url = format!("{}/db-assist/aid-1/query", f.origin);

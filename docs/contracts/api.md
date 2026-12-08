@@ -1745,14 +1745,14 @@ are workspace-scoped WS events (see `ws.md`).
 | POST /connections/{id}/db/assist | ws editor (Connections:Edit) | `{ question, mode?("nl"\|"ask"\|"investigate"), node?, provider?, result_context?, assist_id?, workspace_id? }` | `{ assist_id, session_id, sql, note }` — runs ONE agent turn. First call mints the assist (dir + key + session); pass the returned `assist_id` to RESUME the conversation. `provider` is sticky after the first turn. `workspace_id` only needed for global connections. |
 | POST /connections/{id}/db/assist/{aid}/summary | ws editor (Connections:Edit) | — | `{ markdown }` — resumes the session, asks it to write `SUMMARY.md`, returns it (the UI downloads it). |
 | DELETE /connections/{id}/db/assist/{aid} | ws editor (Connections:Edit) | — | `{ ok: true }` — kills the session, removes the working dir, drops the registry entry (close = discard). |
-| POST /db-assist/{aid}/query | **assist-key** (`x-assist-key` header; NOT a user bearer — public route, like `/ingest/*`) | `{ sql }` | `{ columns[], rows[][], error? }` — the `q` tool's backend. Runs the SQL READ-ONLY against the assist's connection (writes/DDL refused → `error`; rows capped at 200). A rejected statement or engine error is returned in `error` (not an HTTP error) so the agent can correct course. |
+| POST /db-assist/{aid}/query | **assist-key** (`x-assist-key` header; NOT a user bearer — public route, like `/ingest/*`) | `{ sql }` | `{ columns[], rows[][], truncated, error? }` — the `q` tool's backend. Runs the SQL READ-ONLY against the assist's connection (writes/DDL refused → `error`; rows capped at 200, `truncated: true` when more exist). A rejected statement or engine error is returned in `error` (not an HTTP error) so the agent can correct course. |
 
 The per-assist record (dir, key, session id, connection, workspace, provider, node)
 lives in an in-memory registry on the daemon — ephemeral by design (discarded on
-close or restart). `mode`: `nl` produces a runnable query; `ask` answers a free-form
+close or restart; working dirs left by a restart are removed at startup). `mode`: `nl` produces a runnable query; `ask` answers a free-form
 question; `investigate` is additionally seeded with the current statement + a sample
 of its result (`result_context` → `RESULT.md`). The relevant per-engine DB skill
-(`db-mysql` / `db-redis` / `db-mongodb` / `db-clickhouse`) is injected into the
+(`db-mysql` / `db-postgres` / `db-redis` / `db-mongodb` / `db-clickhouse`) is injected into the
 prompt when installed (no-op otherwise).
 
 ## DB Explorer — saved queries, dashboards, widgets
