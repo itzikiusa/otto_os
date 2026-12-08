@@ -123,6 +123,7 @@ impl ServerCtx {
             manager.clone(),
             &data_dir,
         );
+        let db_assist = crate::db_assist::new_registry(&data_dir);
         ServerCtx::new(ServerCtxInner {
             scratches_home,
             authenticator: Arc::new(authenticator),
@@ -148,7 +149,7 @@ impl ServerCtx {
                 secrets.clone(),
                 otto_state::DbExplorerRepo::new(pool.clone()),
             )),
-            db_assist: crate::db_assist::new_registry(),
+            db_assist,
             transcript_cache: Default::default(),
             brokers,
             // MCP Control Plane: outbound MCP client + governance pipeline.

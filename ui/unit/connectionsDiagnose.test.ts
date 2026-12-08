@@ -82,9 +82,28 @@ test('the checks are local and read-only, and never log in or write known_hosts'
   assert.match(verbose, /PreferredAuthentications=none/);
   assert.match(verbose, /StrictHostKeyChecking=yes/);
   for (const c of checks) assert.doesNotMatch(c, /\b(rm|sed -i|ssh-keygen -R|cat [^~]*id_)/);
+  // C-619: one host's settings (ssh -G), never the whole SSH config file.
+  for (const c of [...checks, ...d.diagnoseChecks(dbConn)]) assert.doesNotMatch(c, /\.ssh\/config/);
   // A direct DB connection: name resolution and the port only.
   const direct: string[] = d.diagnoseChecks({ kind: 'postgres', params: { host: 'pg.internal', port: 5432 } });
   assert.deepEqual(JSON.parse(JSON.stringify(direct)), ['dscacheutil -q host -a name pg.internal', 'dig +short pg.internal', 'nc -vz -w 5 pg.internal 5432']);
+});
+
+test('a host, user or jump host that starts with a dash gets no checks (C-561)', () => {
+  for (const params of [
+    { ...sshConn.params, host: '-oProxyCommand=touch /tmp/pwn' },
+    { ...sshConn.params, user: '-oProxyCommand=x' },
+    { ...sshConn.params, jump: '-oProxyCommand=x' },
+  ]) {
+    const conn = { ...sshConn, params };
+    assert.deepEqual(JSON.parse(JSON.stringify(d.diagnoseChecks(conn))), []);
+    assert.match(d.diagnoseConsent(conn), /starts with “-”.*no checks will run/);
+  }
+  const tunnel = { ...dbConn, params: { ...dbConn.params, ssh: { ...dbConn.params.ssh, host: '-oProxyCommand=x' } } };
+  assert.deepEqual(JSON.parse(JSON.stringify(d.diagnoseChecks(tunnel))), []);
+  assert.deepEqual(JSON.parse(JSON.stringify(d.diagnoseChecks({ kind: 'postgres', params: { host: '-x', port: 5432 } }))), []);
+  // Normal hosts are unchanged.
+  assert.ok(d.diagnoseChecks(sshConn).length > 0);
 });
 
 test('the consent says plainly what runs where and what it will not do', () => {

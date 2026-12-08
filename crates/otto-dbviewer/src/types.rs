@@ -1468,6 +1468,11 @@ fn sql_is_write_for(engine: Engine, statement: &str) -> bool {
         Engine::Clickhouse => SqlDialect::Clickhouse,
         Engine::Redis | Engine::Mongodb => SqlDialect::Generic,
     };
+    // MySQL runs the body of an executable comment (`/*!50000 DROP … */`,
+    // MariaDB `/*M! … */`) while the splitter sees only a comment.
+    if engine == Engine::Mysql && mysql_executable_comment(statement) {
+        return true;
+    }
     let spans = split_statements(statement, dialect);
     if spans.iter().any(|span| {
         !sql_first_keyword_is_read(&span.text) && !gate_engine_extra_read(engine, &span.text)
@@ -1485,6 +1490,12 @@ fn sql_is_write_for(engine: Engine, statement: &str) -> bool {
     false
 }
 
+/// True when `statement` holds a MySQL/MariaDB executable comment, whose
+/// body the server runs as code.
+fn mysql_executable_comment(statement: &str) -> bool {
+    statement.contains("/*!") || statement.contains("/*M!")
+}
+
 /// True when a user SQL statement can leave state on its SESSION — a default
 /// database or `search_path`, session variables, an open transaction, locks,
 /// temporary tables, prepared statements, a changed role. The MySQL and
@@ -1493,6 +1504,9 @@ fn sql_is_write_for(engine: Engine, statement: &str) -> bool {
 /// (unrelated) request — another tab, a widget, an agent — would inherit it.
 /// Conservative: routines (`CALL`, `DO`) may do any of these.
 pub(crate) fn sql_leaves_session_state(statement: &str) -> bool {
+    if mysql_executable_comment(statement) {
+        return true;
+    }
     let kw = sql_first_keyword(statement);
     if matches!(
         kw.as_str(),
@@ -2797,6 +2811,9 @@ mod tests {
             (Engine::Postgres, "EXPLAIN ANALYZE DELETE FROM t"),
             (Engine::Postgres, "EXPLAIN (ANALYZE) SELECT * FROM t"),
             (Engine::Mysql, "EXPLAIN ANALYZE DELETE FROM t"),
+            (Engine::Mysql, "/*!50000 DROP TABLE t */"),
+            (Engine::Mysql, "/*M!100100 DROP TABLE t */"),
+            (Engine::Mysql, "SELECT 1 /*!50000 INTO OUTFILE '/tmp/x' */"),
         ] {
             assert!(statement_is_write(engine, sql), "{engine:?}: {sql}");
         }
@@ -2836,6 +2853,7 @@ mod tests {
             "EXECUTE prepared_statement",
             "COMMIT AND CHAIN",
             "ROLLBACK AND CHAIN",
+            "/*!50000 SET autocommit=0 */",
         ] {
             assert!(sql_leaves_session_state(sql), "{sql}");
         }

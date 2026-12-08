@@ -786,6 +786,19 @@ async fn search_objects(
     Ok(Json(ctx.db().search_objects(&id, &user.id, &req).await?).into_response())
 }
 
+/// An agent's object detail lands in a transcript, so its real data (the
+/// Mongo sample document, the Redis value preview in `extra`) is masked as
+/// agent query rows are; a person sees it raw.
+fn mask_for_agent(
+    mut detail: crate::types::ObjectDetail,
+    agent: bool,
+) -> crate::types::ObjectDetail {
+    if agent {
+        detail.extra = otto_core::redact::redact_data_json(&detail.extra).value;
+    }
+    detail
+}
+
 async fn object_detail(
     State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
@@ -858,7 +871,7 @@ async fn object_detail(
                 )
                 .await;
             }
-            Ok(Json(detail).into_response())
+            Ok(Json(mask_for_agent(detail, track)).into_response())
         }
         Err(e) => {
             if let Some((aid, started)) = activity_id {
@@ -1109,6 +1122,37 @@ struct McpQueryReq {
     node: Option<String>,
 }
 
+/// JSON budget of one agent query response, well under the MCP bridge's
+/// 1 MiB body cap (crates/ottod/src/mcp_tools.rs `MAX_BODY_BYTES`), which
+/// otherwise rejects a wide result outright.
+const MCP_RESULT_BYTES: usize = 256 * 1024;
+
+/// Drop the rows past [`MCP_RESULT_BYTES`] (shared by every result set),
+/// flagged `truncated_reason: bytes` with what to do about it.
+fn fit_agent_budget(res: &mut crate::types::QueryResult) {
+    fn cut(set: &mut crate::types::QueryResult, budget: &mut crate::types::ByteBudget) {
+        let total = set.rows.len();
+        let keep = set
+            .rows
+            .iter()
+            .take_while(|row| budget.charge_row(serde_json::to_string(row).map_or(0, |s| s.len())))
+            .count();
+        if keep < total {
+            set.rows.truncate(keep);
+            set.truncated = true;
+            set.truncated_reason = Some(crate::types::TruncatedReason::Bytes);
+            set.message.get_or_insert_with(|| {
+                format!("Showing {keep} of {total} rows (response size limit): select fewer columns or add LIMIT.")
+            });
+        }
+    }
+    let mut budget = crate::types::ByteBudget::new(MCP_RESULT_BYTES);
+    cut(res, &mut budget);
+    for set in &mut res.more_results {
+        cut(set, &mut budget);
+    }
+}
+
 /// Read-only DB query for an agent over MCP (used by `ottod mcp-tools`). Gated at
 /// `Viewer` (read-only; global connections: root only). Writes/DDL are refused by
 /// [`DbViewerService::run_read_only`] **before** any driver call, independent of
@@ -1151,7 +1195,8 @@ async fn mcp_query(
         ..Default::default()
     };
     match ctx.db().run_read_only(&id, &user.id, &qreq).await {
-        Ok(res) => {
+        Ok(mut res) => {
+            fit_agent_budget(&mut res);
             let (row_count, duration_ms, columns, rows_preview) = query_result_preview(&res);
             ctx.on_mcp_activity(
                 auth_ctx,
@@ -1918,17 +1963,39 @@ async fn nl_to_sql(
         node: req.node.clone(),
     };
 
-    let outcome = crate::nl::drive_nl_to_sql(
+    let draft = crate::nl::drive_nl_to_sql(
         engine,
         &req.question,
         &summary,
         drafter.as_ref(),
         &validator,
         req.max_attempts.unwrap_or(3),
-    )
-    .await?;
+    );
+    let outcome = draft_within(draft, !summary.trim().is_empty(), NL_TO_SQL_DEADLINE).await?;
 
     Ok(Json(outcome).into_response())
+}
+
+/// Wall-clock cap on one NL-to-SQL request (every draft and validation): the
+/// drafter's own watchdog only catches a model that stops making progress.
+const NL_TO_SQL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Run `draft` within `deadline`, and warn when it ran without the schema.
+async fn draft_within(
+    draft: impl std::future::Future<Output = otto_core::Result<crate::nl::NlToSqlOutcome>>,
+    schema_known: bool,
+    deadline: std::time::Duration,
+) -> otto_core::Result<crate::nl::NlToSqlOutcome> {
+    let mut outcome = tokio::time::timeout(deadline, draft).await.map_err(|_| {
+        Error::Upstream(format!("NL-to-SQL gave up after {} s", deadline.as_secs()))
+    })??;
+    if !schema_known {
+        outcome.warnings.push(
+            "The schema could not be read, so table and column names were guessed: check them."
+                .into(),
+        );
+    }
+    Ok(outcome)
 }
 
 async fn completion(
@@ -2839,5 +2906,70 @@ mod tests {
             None,
             "root short-circuits"
         );
+    }
+
+    /// An agent never sees the real data in an object's sample (C-606).
+    #[test]
+    fn agent_object_detail_masks_the_sample() {
+        use crate::types::{NodeKind, ObjectDetail};
+        let mut detail = ObjectDetail::new("users", NodeKind::Collection);
+        detail.extra = serde_json::json!({"sample": {"password": "x", "plan": "pro"}});
+        let agent = super::mask_for_agent(detail.clone(), true);
+        assert_eq!(agent.extra["sample"]["password"], "[redacted]");
+        assert_eq!(agent.extra["sample"]["plan"], "pro");
+        let person = super::mask_for_agent(detail, false);
+        assert_eq!(person.extra["sample"]["password"], "x");
+    }
+
+    /// A wide agent result is cut to the budget instead of failing at the
+    /// bridge; a narrow one is untouched (C-609).
+    #[test]
+    fn agent_results_fit_the_byte_budget() {
+        use crate::types::{QueryResult, TruncatedReason};
+        let mut wide = QueryResult::empty();
+        wide.rows = vec![vec![serde_json::json!("x".repeat(10 * 1024))]; 200];
+        super::fit_agent_budget(&mut wide);
+        assert!(wide.rows.len() < 200 && !wide.rows.is_empty());
+        assert!(wide.truncated);
+        assert_eq!(wide.truncated_reason, Some(TruncatedReason::Bytes));
+        assert!(serde_json::to_vec(&wide).unwrap().len() < 1024 * 1024);
+        assert!(wide.message.unwrap().contains("add LIMIT"));
+        let mut narrow = QueryResult::empty();
+        narrow.rows = vec![vec![serde_json::json!(1)]; 200];
+        narrow.truncated = true;
+        super::fit_agent_budget(&mut narrow);
+        assert_eq!(narrow.rows.len(), 200);
+        assert_eq!(narrow.truncated_reason, None);
+    }
+
+    /// NL-to-SQL has a wall-clock cap and says when it ran without the
+    /// schema (C-615).
+    #[tokio::test]
+    async fn nl_to_sql_is_bounded_and_warns_without_schema() {
+        use std::time::Duration;
+        let hung = std::future::pending::<otto_core::Result<crate::nl::NlToSqlOutcome>>();
+        let err = super::draft_within(hung, true, Duration::from_millis(20))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("gave up"), "{err}");
+        let done = |sql: &str| crate::nl::NlToSqlOutcome {
+            sql: sql.into(),
+            plan: String::new(),
+            attempts: 1,
+            warnings: vec![],
+        };
+        let blind = super::draft_within(
+            async { Ok(done("SELECT 1")) },
+            false,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert!(blind.warnings[0].contains("schema could not be read"));
+        let seen =
+            super::draft_within(async { Ok(done("SELECT 1")) }, true, Duration::from_secs(1))
+                .await
+                .unwrap();
+        assert!(seen.warnings.is_empty());
     }
 }
