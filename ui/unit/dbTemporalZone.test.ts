@@ -25,8 +25,9 @@ test('ClickHouse uses the zone named in the type, else the session zone', () => 
   assert.equal(columnZone('clickhouse', 'String'), null);
 });
 
-test('Postgres: TIMESTAMPTZ is UTC with its offset, TIMESTAMP has no zone', () => {
-  assert.equal(columnZone('postgres', 'TIMESTAMPTZ')?.label, 'UTC');
+test('Postgres: TIMESTAMPTZ is in the session zone, TIMESTAMP has no zone', () => {
+  assert.equal(columnZone('postgres', 'TIMESTAMPTZ')?.label, 'server zone');
+  assert.equal(columnZone('postgres', 'TIMESTAMPTZ', 'America/New_York')?.label, 'America/New_York');
   assert.equal(columnZone('postgres', 'TIMESTAMP')?.label, 'no zone');
 });
 

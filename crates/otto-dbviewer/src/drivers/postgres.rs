@@ -343,18 +343,23 @@ impl Driver for PostgresDriver {
              AND n.nspname NOT IN ('pg_catalog','information_schema') \
              AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%'",
         );
-        if !req.all_schemas() {
+        // A typed `schema.name` names its schema, so it searches past the scope.
+        let (schema_pattern, pattern) = super::sql_common::search_patterns(&req.q);
+        let scoped = !req.all_schemas() && schema_pattern.is_none();
+        if scoped {
             sql.push_str(" AND n.nspname = $3");
         }
+        if schema_pattern.is_some() {
+            sql.push_str(" AND n.nspname ILIKE $3");
+        }
         sql.push_str(" ORDER BY n.nspname, c.relname LIMIT $2");
-        let pattern = format!("%{}%", req.q);
         let q = sqlx::query_as::<_, (String, String, String)>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&pattern)
             .bind((limit + 1) as i64);
-        let q = if req.all_schemas() {
-            q
-        } else {
-            q.bind(req.schema.clone().unwrap_or_default())
+        let q = match schema_pattern {
+            Some(p) => q.bind(p),
+            None if scoped => q.bind(req.schema.clone().unwrap_or_default()),
+            None => q,
         };
         let rows = q.fetch_all(&pool).await.map_err(types::upstream)?;
 
@@ -871,7 +876,7 @@ impl Driver for PostgresDriver {
             )
         } else {
             (
-                run_write(&pool, statement, active_schema, token).await,
+                run_write(&pool, statement, max_rows, active_schema, token).await,
                 None,
             )
         };
@@ -1042,7 +1047,7 @@ impl Driver for PostgresDriver {
             .await
             .map_err(types::upstream)?;
 
-        let mut rows = sqlx::query(sqlx::AssertSqlSafe(statement)).fetch(&mut *conn);
+        let mut rows = sqlx::raw_sql(sqlx::AssertSqlSafe(statement)).fetch(&mut *conn);
         let mut sink = ExportSink::for_writer(w, format);
         let mut header_written = false;
         let mut decoders: Vec<PgCell> = Vec::new();
@@ -1768,9 +1773,16 @@ fn format_table_ddl(
     out
 }
 
-/// `SET search_path TO "<schema>"` — the Postgres analogue of MySQL's `USE`.
+/// The selected schema put in FRONT of the role/database default path — the
+/// Postgres analogue of MySQL's `USE`. Replacing the whole path cut `public`
+/// and extension schemas (`citext`, PostGIS, `uuid_generate_v4()`) out of a
+/// schema-scoped tab (C-026).
 fn set_search_path_sql(schema: &str) -> String {
-    format!("SET search_path TO {}", quote_ident(schema))
+    format!(
+        "RESET search_path; SELECT set_config('search_path', \
+         concat_ws(', ', '{}', nullif(current_setting('search_path'), '')), false)",
+        quote_ident(schema).replace('\'', "''")
+    )
 }
 
 /// Capture the backend PID (`pg_backend_pid()`) so a concurrent cancel can
@@ -1877,14 +1889,25 @@ async fn run_read(
     if types::sql_leaves_session_state(statement) {
         conn.close_on_drop();
     }
-    let out = exec_read_conn(
+    let out = match exec_read_conn(
         &mut conn,
         statement,
         max_rows,
         server_bounded,
         &mut types::ByteBudget::default(),
     )
-    .await?;
+    .await
+    {
+        Ok(out) => out,
+        Err(e) => {
+            // A failed run (most often the timeout itself) must not leave its
+            // cap on the pooled session for exports and catalog reads (C-097).
+            if timeout_ms.is_some() {
+                reset_timeout_in_background(conn);
+            }
+            return Err(e);
+        }
+    };
     if out.unread {
         // Rows left on the wire: discard the session (no RESET — it would
         // drain them first; a closed session takes its timeout with it). A
@@ -1902,6 +1925,7 @@ async fn run_read(
 async fn run_write(
     pool: &sqlx::PgPool,
     statement: &str,
+    max_rows: usize,
     active_schema: Option<&str>,
     token: &CancelToken,
 ) -> Result<QueryResult> {
@@ -1911,7 +1935,13 @@ async fn run_write(
     if types::sql_leaves_session_state(statement) {
         conn.close_on_drop();
     }
-    exec_write_conn(&mut conn, statement).await
+    exec_write_conn(
+        &mut conn,
+        statement,
+        max_rows,
+        &mut types::ByteBudget::default(),
+    )
+    .await
 }
 
 /// Execute a true multi-statement batch (>1 statement) on ONE shared session, in
@@ -1958,7 +1988,7 @@ async fn run_batch(
                 out.result
             })
         } else {
-            exec_write_conn(&mut conn, stmt).await
+            exec_write_conn(&mut conn, stmt, max_rows, &mut budget).await
         };
         match outcome {
             Ok(mut r) => {
@@ -2001,9 +2031,9 @@ struct ReadOut {
 ///   the probe row was the last, only CommandComplete/ReadyForQuery remain — so
 ///   the pooled session survives the default "open table" view and every page
 ///   (DB2-01; it used to be closed, and the next Run reconnected).
-/// - Ad-hoc SQL runs as an unnamed statement (`persistent(false)`): it no
-///   longer fills the per-session statement cache and evicts the tree /
-///   completion statements that ARE reused (DB2-02).
+/// - Ad-hoc SQL runs over the simple-query protocol (`raw_sql`): no prepared
+///   statement fills the per-session cache (DB2-02), and every cell arrives as
+///   the server's own text, in the session time zone (C-028, see [`pg_cell`]).
 /// - Each column's decoder is picked once from its type ([`PgCell`]).
 /// - The budget is charged per row from the RAW wire sizes
 ///   ([`raw_row_json_len`]), before decoding.
@@ -2019,9 +2049,7 @@ async fn exec_read_conn(
 ) -> Result<ReadOut> {
     use futures_util::TryStreamExt as _;
 
-    let mut stream = sqlx::query(sqlx::AssertSqlSafe(statement))
-        .persistent(false)
-        .fetch(&mut *conn);
+    let mut stream = sqlx::raw_sql(sqlx::AssertSqlSafe(statement)).fetch(&mut *conn);
     let mut columns: Vec<Column> = Vec::new();
     let mut decoders: std::sync::Arc<[PgCell]> = std::sync::Arc::from(Vec::new());
     let mut chunk: Vec<PgRow> = Vec::with_capacity(DECODE_CHUNK);
@@ -2210,6 +2238,7 @@ enum PgCell {
     Date,
     Time,
     Uuid,
+    Bytea,
     Cascade,
 }
 
@@ -2230,6 +2259,7 @@ fn pg_cell_decoder(type_name: &str) -> PgCell {
         "DATE" => PgCell::Date,
         "TIME" => PgCell::Time,
         "UUID" => PgCell::Uuid,
+        "BYTEA" => PgCell::Bytea,
         _ => PgCell::Cascade,
     }
 }
@@ -2253,6 +2283,21 @@ fn pg_cell(
     fn text<T: ToString>(v: Option<T>) -> Value {
         v.map(|t| Value::String(t.to_string()))
             .unwrap_or(Value::Null)
+    }
+    // Simple-query rows carry the server's own text (C-028): numbers, booleans
+    // and json keep their JSON type, bytea stays base64, and every other type
+    // (timestamptz in the session zone, 'infinity', oid, ranges, arrays…) reads
+    // exactly as Postgres prints it.
+    if let Ok(raw) = row.try_get_raw(idx) {
+        use PgCell::*;
+        if raw.format() == sqlx::postgres::PgValueFormat::Text
+            && !matches!(
+                dec,
+                Int2 | Int4 | Int8 | Bool | Float4 | Float8 | Json | Bytea
+            )
+        {
+            return raw_cell_fallback(Ok(raw), limit, cells_truncated);
+        }
     }
     let hit = match dec {
         PgCell::Int2 => row
@@ -2300,18 +2345,61 @@ fn pg_cell(
         PgCell::Date => row.try_get::<Option<NaiveDate>, _>(idx).map(text).ok(),
         PgCell::Time => row.try_get::<Option<NaiveTime>, _>(idx).map(text).ok(),
         PgCell::Uuid => row.try_get::<Option<Uuid>, _>(idx).map(text).ok(),
+        PgCell::Bytea => row
+            .try_get::<Option<Vec<u8>>, _>(idx)
+            .map(|v| {
+                v.map(|b| types::cap_bytes_b64_limited(&b, limit, cells_truncated))
+                    .unwrap_or(Value::Null)
+            })
+            .ok(),
         PgCell::Cascade => None,
     };
     hit.unwrap_or_else(|| pg_value_to_json(row, idx, limit, cells_truncated))
 }
 
-async fn exec_write_conn(conn: &mut sqlx::PgConnection, statement: &str) -> Result<QueryResult> {
-    let res = sqlx::query(sqlx::AssertSqlSafe(statement))
-        .execute(&mut *conn)
-        .await
-        .map_err(types::upstream)?;
-    let affected = res.rows_affected();
-    let mut result = QueryResult::message(format!("{affected} row(s) affected"));
+/// Run a statement the read classifier did not take. `… RETURNING`, `CALL`
+/// with OUT parameters and `(SELECT …) UNION …` return rows: they are kept
+/// (capped by `max_rows` and the response `budget`) beside the affected
+/// count (C-027). Every row is read to the end — stopping early would abort
+/// the write. Simple-query protocol, so no named statement is left behind.
+async fn exec_write_conn(
+    conn: &mut sqlx::PgConnection,
+    statement: &str,
+    max_rows: usize,
+    budget: &mut types::ByteBudget,
+) -> Result<QueryResult> {
+    use futures_util::TryStreamExt as _;
+    let mut stream = sqlx::raw_sql(sqlx::AssertSqlSafe(statement)).fetch_many(&mut *conn);
+    let (mut result, mut decoders, mut kept) = (QueryResult::empty(), Vec::new(), Vec::new());
+    let mut affected = 0;
+    while let Some(step) = stream.try_next().await.map_err(types::upstream)? {
+        match step {
+            sqlx::Either::Left(done) => affected += done.rows_affected(),
+            sqlx::Either::Right(row) => {
+                if decoders.is_empty() {
+                    for col in row.columns() {
+                        result
+                            .columns
+                            .push(Column::typed(col.name(), col.type_info().name()));
+                        decoders.push(pg_cell_decoder(col.type_info().name()));
+                    }
+                }
+                if kept.len() >= max_rows {
+                    result.truncated = true;
+                } else if !budget.charge_row(raw_row_json_len(&row, &decoders)) {
+                    result.truncated = true;
+                    result.truncated_reason = Some(types::TruncatedReason::Bytes);
+                } else {
+                    kept.push(row);
+                }
+            }
+        }
+    }
+    if result.columns.is_empty() {
+        result = QueryResult::message(format!("{affected} row(s) affected"));
+    } else {
+        (result.rows, result.cells_truncated) = decode_pg_rows(&kept, &decoders);
+    }
     result.rows_affected = Some(affected);
     Ok(result)
 }
@@ -2918,10 +3006,10 @@ mod tests {
             ("DATE", PgCell::Date),
             ("TIME", PgCell::Time),
             ("UUID", PgCell::Uuid),
-            // Arrays, intervals, money, inet, bytea, enums… keep the cascade.
+            ("BYTEA", PgCell::Bytea),
+            // Arrays, intervals, money, inet, enums… keep the cascade.
             ("INT4[]", PgCell::Cascade),
             ("INTERVAL", PgCell::Cascade),
-            ("BYTEA", PgCell::Cascade),
             ("mood", PgCell::Cascade),
         ] {
             assert_eq!(pg_cell_decoder(name), want, "{name}");
@@ -2994,8 +3082,9 @@ mod tests {
         assert_eq!(quote_ident("plain"), "\"plain\"");
         assert_eq!(quote_ident("we\"ird"), "\"we\"\"ird\"");
         assert_eq!(
-            set_search_path_sql("public"),
-            "SET search_path TO \"public\""
+            set_search_path_sql("we'ird"),
+            "RESET search_path; SELECT set_config('search_path', \
+             concat_ws(', ', '\"we''ird\"', nullif(current_setting('search_path'), '')), false)"
         );
     }
 
@@ -3006,7 +3095,10 @@ mod tests {
     fn session_setup_is_always_explicit() {
         assert_eq!(
             session_setup_sql(Some("shop"), Some(5000)),
-            "SET search_path TO \"shop\"; SET statement_timeout = 5000; SELECT pg_backend_pid()"
+            format!(
+                "{}; SET statement_timeout = 5000; SELECT pg_backend_pid()",
+                set_search_path_sql("shop")
+            )
         );
         assert_eq!(
             session_setup_sql(None, None),
@@ -3022,13 +3114,16 @@ mod tests {
     fn per_run_setup_is_one_round_trip() {
         for (schema, timeout) in [(Some("s"), Some(10)), (None, None), (Some("a"), None)] {
             let sql = session_setup_sql(schema, timeout);
-            // One script; the pid is its only row-returning statement, last.
+            // One script; the pid is its last row-returning statement.
             assert!(sql.ends_with("; SELECT pg_backend_pid()"), "{sql}");
-            assert_eq!(sql.matches("SELECT").count(), 1, "{sql}");
+            assert_eq!(sql.matches("pg_backend_pid").count(), 1, "{sql}");
         }
         assert_eq!(
             governed_begin_sql(Some("shop"), Some(250)),
-            "BEGIN READ ONLY; SET search_path TO \"shop\"; SET LOCAL statement_timeout = 250"
+            format!(
+                "BEGIN READ ONLY; {}; SET LOCAL statement_timeout = 250",
+                set_search_path_sql("shop")
+            )
         );
         assert_eq!(
             governed_begin_sql(None, Some(0)),

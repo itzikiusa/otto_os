@@ -692,3 +692,160 @@ async fn postgres_streaming_export_does_not_truncate_2_mib_cells() {
         vec![0xab; 2_097_152],
     );
 }
+
+/// Every type reads as the server prints it (C-028) — 'infinity' timestamps
+/// no longer panic the decoder (C-024) — and timestamptz follows the session
+/// zone; bytea stays base64, numbers and booleans keep their JSON type.
+#[tokio::test]
+#[ignore]
+async fn postgres_types_render_as_the_server_prints_them() {
+    if gated() {
+        return;
+    }
+    let d = PostgresDriver::default();
+    let res = d
+        .run(
+            &cfg(),
+            &query(
+                "SELECT 'infinity'::timestamptz, '-infinity'::timestamp, 'infinity'::date, \
+                 16384::oid, 'pg_class'::regclass, int4range(1,5), ARRAY[1.5,2.25]::numeric[], \
+                 '12:00+02'::timetz, point(1,2), decode('abcd','hex'), 7::int8, true",
+            ),
+        )
+        .await
+        .expect("run");
+    assert_eq!(
+        res.rows[0],
+        vec![
+            json!("infinity"),
+            json!("-infinity"),
+            json!("infinity"),
+            json!("16384"),
+            json!("pg_class"),
+            json!("[1,5)"),
+            json!("{1.5,2.25}"),
+            json!("12:00:00+02"),
+            json!("(1,2)"),
+            json!("q80="),
+            json!(7),
+            json!(true),
+        ]
+    );
+    let mut ny = cfg();
+    ny.params = json!({ "timezone": "America/New_York" });
+    let res = d
+        .run(&ny, &query("SELECT '2024-01-15 12:00:00+00'::timestamptz"))
+        .await
+        .expect("run");
+    assert_eq!(res.rows[0][0], json!("2024-01-15 07:00:00-05"));
+}
+
+/// RETURNING / parenthesised SELECT rows come back with the affected count
+/// instead of only "N row(s) affected" (C-027).
+#[tokio::test]
+#[ignore]
+async fn postgres_returning_rows_reach_the_grid() {
+    if gated() {
+        return;
+    }
+    let d = PostgresDriver::default();
+    let res = d
+        .run(
+            &cfg(),
+            &query(
+                "CREATE TEMP TABLE otto_ret (id int, name text); \
+                 INSERT INTO otto_ret VALUES (1, 'a') RETURNING id, name",
+            ),
+        )
+        .await
+        .expect("run");
+    let ins = &res.more_results[0];
+    assert_eq!(ins.columns.len(), 2);
+    assert_eq!(ins.rows, vec![vec![json!(1), json!("a")]]);
+    assert_eq!(ins.rows_affected, Some(1));
+    let res = d
+        .run(&cfg(), &query("(SELECT 1) UNION (SELECT 2) ORDER BY 1"))
+        .await
+        .expect("run");
+    assert_eq!(res.rows, vec![vec![json!(1)], vec![json!(2)]]);
+}
+
+/// A schema-scoped tab still resolves objects in `public` (C-026).
+#[tokio::test]
+#[ignore]
+async fn postgres_schema_scope_keeps_public_on_the_path() {
+    if gated() {
+        return;
+    }
+    let d = PostgresDriver::default();
+    let scoped = |stmt: &str| QueryRequest {
+        node: Some("db:reporting".into()),
+        ..query(stmt)
+    };
+    let res = d
+        .run(&cfg(), &scoped("SHOW search_path"))
+        .await
+        .expect("run");
+    let path = res.rows[0][0].as_str().unwrap().to_string();
+    assert!(
+        path.starts_with("reporting") || path.starts_with("\"reporting\""),
+        "{path}"
+    );
+    assert!(path.contains("public"), "{path}");
+    d.run(&cfg(), &scoped("SELECT count(*) FROM customers"))
+        .await
+        .expect("a public table resolves from a schema-scoped tab");
+}
+
+/// A run that fails on its tab timeout leaves no statement_timeout on the
+/// pooled session for the next export (C-097).
+#[tokio::test]
+#[ignore]
+async fn postgres_failed_timed_run_clears_its_timeout() {
+    if gated() {
+        return;
+    }
+    let d = PostgresDriver::default();
+    let timed = QueryRequest {
+        timeout_ms: Some(200),
+        ..query("SELECT pg_sleep(2)")
+    };
+    assert!(d.run(&cfg(), &timed).await.is_err());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    d.export_to_writer(
+        &cfg(),
+        "SELECT pg_sleep(0.6)",
+        None,
+        otto_dbviewer::export::ExportFormat::CsvWithNames,
+        None,
+        otto_dbviewer::export::ExportWriter::Direct(Box::new(std::io::sink())),
+    )
+    .await
+    .expect("the export runs without the earlier tab timeout");
+}
+
+/// A qualified search (`schema.name`) filters by both parts and searches
+/// past a schema scope that names another schema (C-315).
+#[tokio::test]
+#[ignore]
+async fn postgres_search_accepts_qualified_names() {
+    if gated() {
+        return;
+    }
+    let req = otto_dbviewer::types::ObjectSearchReq {
+        q: "reporting.daily".into(),
+        schema: Some("public".into()),
+        scope: "schema".into(),
+        ..Default::default()
+    };
+    let res = PostgresDriver::default()
+        .search_objects(&cfg(), &req)
+        .await
+        .expect("search");
+    let hits: Vec<_> = res
+        .hits
+        .iter()
+        .map(|h| (h.schema.as_str(), h.name.as_str()))
+        .collect();
+    assert_eq!(hits, vec![("reporting", "daily_sales")]);
+}

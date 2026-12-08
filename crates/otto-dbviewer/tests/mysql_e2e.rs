@@ -1373,3 +1373,36 @@ async fn mysql_dropped_sessions_fail_as_io_and_a_fresh_pool_answers() {
         d.object_detail(&cfg, &path).await.unwrap();
     }
 }
+
+/// A qualified search (`db.name`) filters by both parts (C-315).
+#[tokio::test]
+#[ignore]
+async fn mysql_search_accepts_qualified_names() {
+    if std::env::var("OTTO_DBV_E2E").is_err() {
+        return;
+    }
+    let req = otto_dbviewer::types::ObjectSearchReq {
+        q: "shopdb.customer".into(),
+        scope: "all".into(),
+        ..Default::default()
+    };
+    let res = MysqlDriver::default()
+        .search_objects(&cfg(), &req)
+        .await
+        .expect("search");
+    assert!(!res.hits.is_empty());
+    assert!(res
+        .hits
+        .iter()
+        .all(|h| h.schema == "shopdb" && h.name.contains("customer")));
+    let miss = otto_dbviewer::types::ObjectSearchReq {
+        q: "nosuchdb.customer".into(),
+        scope: "all".into(),
+        ..Default::default()
+    };
+    let res = MysqlDriver::default()
+        .search_objects(&cfg(), &miss)
+        .await
+        .expect("search");
+    assert!(res.hits.is_empty());
+}

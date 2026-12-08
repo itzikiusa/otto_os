@@ -489,6 +489,33 @@ async fn clickhouse_parity_native_strict_readonly_profile() {
             let error = driver.run(&cfg, &query("SELECT 1")).await.unwrap_err();
             assert!(error.to_string().contains("timezone"), "{error}");
         }
+        // HTTP (C-030): the profile refuses Otto's request settings, so the
+        // statement is resent with none — reads, 64-bit ints and the row cap
+        // still work, and the profile stays readonly=1.
+        for enforced in [false, true] {
+            let mut cfg = parity_cfg(false);
+            cfg.user = Some(user.clone());
+            cfg.password = None;
+            cfg.params["__read_only_execution"] = json!(enforced);
+            let result = driver
+                .run(
+                    &cfg,
+                    &query("SELECT toUInt8(getSetting('readonly')) AS mode, toUInt64(18446744073709551615)"),
+                )
+                .await?;
+            assert_eq!(result.rows[0], vec![json!(1), json!("18446744073709551615")]);
+            let capped = driver
+                .run(
+                    &cfg,
+                    &QueryRequest {
+                        max_rows: Some(100),
+                        ..query("SELECT number FROM numbers(10000)")
+                    },
+                )
+                .await?;
+            assert_eq!(capped.rows.len(), 100);
+            assert!(capped.truncated);
+        }
         Ok::<(), otto_core::Error>(())
     }
     .await;

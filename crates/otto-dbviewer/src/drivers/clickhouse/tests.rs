@@ -276,6 +276,11 @@ fn value_scalars_to_json() {
     assert_eq!(value_to_json(&V::UInt64(5)), json!("5"));
     assert_eq!(value_to_json(&V::Float64(1.5)), json!(1.5));
     assert_eq!(value_to_json(&V::String(b"hello".to_vec())), json!("hello"));
+    // Decimals keep their leading zeros and sign (C-025).
+    assert_eq!(value_to_json(&V::Decimal32(4, 12)), json!("0.0012"));
+    assert_eq!(value_to_json(&V::Decimal64(4, -500)), json!("-0.0500"));
+    assert_eq!(value_to_json(&V::Decimal128(0, 7)), json!("7"));
+    assert_eq!(value_to_json(&V::Decimal32(2, -12345)), json!("-123.45"));
     // 128-bit ints render as strings (out of f64/i64 range safely).
     assert_eq!(
         value_to_json(&V::Int128(170141183460469231731687303715884105727i128)),
@@ -562,6 +567,7 @@ fn test_conn(addr: std::net::SocketAddr) -> Conn {
         timeout_secs: None,
         readonly: false,
         readonly_refused: Arc::new(AtomicBool::new(false)),
+        settings_refused: Arc::new(AtomicBool::new(false)),
         result_row_cap: None,
     }
 }
@@ -855,10 +861,10 @@ async fn forged_readonly_refusal_never_disables_the_barrier() {
 #[test]
 fn readonly_memo_is_shared_per_cache_key() {
     let d = ClickhouseDriver::default();
-    let a = d.readonly_memo("k1");
+    let a = memo(&d.readonly_refused, "k1");
     a.store(true, Ordering::Relaxed);
-    assert!(d.readonly_memo("k1").load(Ordering::Relaxed));
-    assert!(!d.readonly_memo("k2").load(Ordering::Relaxed));
+    assert!(memo(&d.readonly_refused, "k1").load(Ordering::Relaxed));
+    assert!(!memo(&d.readonly_refused, "k2").load(Ordering::Relaxed));
 }
 
 #[tokio::test]
@@ -1033,4 +1039,123 @@ async fn metadata_queries_skip_map_arrays_probe_and_schema_root_captures_version
         1,
         "user run() must negotiate map_arrays once"
     );
+}
+
+/// C-079 + C-098: a write without a tab timeout carries no
+/// `max_execution_time` (a killed INSERT … SELECT keeps its written blocks);
+/// a read keeps the 55 s default and asks the server to cancel it when Otto
+/// hangs up; a tab timeout still bounds a write.
+#[tokio::test]
+async fn writes_get_no_default_server_timeout_and_reads_cancel_on_hang_up() {
+    let (addr, seen) = fake_ch(|_, _, sock| async move { reply(sock, "200 OK", "").await }).await;
+    let mut conn = test_conn(addr);
+    conn.post("INSERT INTO t SELECT * FROM s".into())
+        .await
+        .unwrap();
+    conn.post("SELECT 1".into()).await.unwrap();
+    conn.timeout_secs = Some(7);
+    conn.post("OPTIMIZE TABLE t FINAL".into()).await.unwrap();
+    let seen = seen.lock().unwrap();
+    let (write, read, bounded) = (&seen[0].0, &seen[1].0, &seen[2].0);
+    assert!(!write.contains("max_execution_time"), "{write}");
+    assert!(
+        !write.contains("cancel_http_readonly_queries_on_client_close"),
+        "{write}"
+    );
+    assert!(read.contains("max_execution_time=55"), "{read}");
+    assert!(
+        read.contains("cancel_http_readonly_queries_on_client_close=1"),
+        "{read}"
+    );
+    assert!(bounded.contains("max_execution_time=7"), "{bounded}");
+}
+
+/// C-030: a `readonly=1` profile refuses every changed setting; the
+/// statement is sent again with none (keeping `database` and `query_id`),
+/// and later requests skip the doomed first attempt.
+#[tokio::test]
+async fn refused_request_settings_are_dropped_and_remembered() {
+    let (addr, seen) = fake_ch(|target, _b, sock| async move {
+        if target.contains("output_format_json_quote_64bit_integers") {
+            reply(
+                sock,
+                "500 Internal Server Error",
+                "Code: 164. DB::Exception: Cannot modify 'output_format_json_quote_64bit_integers' setting in readonly mode. (READONLY)",
+            )
+            .await
+        } else {
+            reply(sock, "200 OK", "1\n").await
+        }
+    })
+    .await;
+    let mut conn = test_conn(addr);
+    conn.database = Some("shop".into());
+    assert_eq!(conn.post("SELECT 1".into()).await.unwrap(), "1\n");
+    assert!(conn.settings_refused.load(Ordering::Relaxed));
+    assert_eq!(conn.post("SELECT 2".into()).await.unwrap(), "1\n");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    for (target, _) in &seen[1..] {
+        assert!(!target.contains("max_execution_time"), "{target}");
+        assert!(
+            target.contains("database=shop") && target.contains("query_id=otto-q1"),
+            "{target}"
+        );
+    }
+}
+
+/// C-084: Stop on a read-only HTTP connection sends its KILL without
+/// `readonly=2` (ClickHouse refuses KILL in readonly mode).
+#[tokio::test]
+async fn http_stop_kill_never_carries_readonly() {
+    let (addr, seen) = fake_ch(|_, _, sock| async move { reply(sock, "200 OK", "").await }).await;
+    let mut cfg = base_cfg(addr.port());
+    cfg.host = addr.ip().to_string();
+    cfg.params = json!({"transport": "http", "__read_only_execution": true});
+    let driver = ClickhouseDriver::default();
+    driver.client(&cfg).await.unwrap();
+    driver
+        .cancel(&cfg, &QueryHandle::ClickhouseQueryId("q-7".into()))
+        .await
+        .unwrap();
+    let seen = seen.lock().unwrap();
+    let (target, body) = seen
+        .iter()
+        .find(|(_, b)| b.starts_with("KILL QUERY"))
+        .expect("KILL sent");
+    assert_eq!(body, "KILL QUERY WHERE query_id = 'q-7'");
+    assert!(
+        !target.split(['?', '&']).any(|p| p.starts_with("readonly=")),
+        "{target}"
+    );
+}
+
+/// C-402: a 200 reply whose body ends in a server exception is a failed
+/// export, not a file of data with an error line at the end.
+#[tokio::test]
+async fn http_export_ending_in_a_server_exception_fails() {
+    let (addr, _seen) = fake_ch(|_, _, sock| async move {
+        reply(
+            sock,
+            "200 OK",
+            "id,name\n1,a\n2,b\nCode: 241. DB::Exception: Memory limit (total) exceeded. (MEMORY_LIMIT_EXCEEDED)\n",
+        )
+        .await
+    })
+    .await;
+    let mut cfg = base_cfg(addr.port());
+    cfg.host = addr.ip().to_string();
+    cfg.params = json!({"transport": "http"});
+    let err = ClickhouseDriver::default()
+        .export_to_writer(
+            &cfg,
+            "SELECT id, name FROM t",
+            None,
+            crate::export::ExportFormat::CsvWithNames,
+            None,
+            crate::export::ExportWriter::Direct(Box::new(std::io::sink())),
+        )
+        .await
+        .expect_err("a truncated export must fail");
+    assert!(err.to_string().contains("Code: 241"), "{err}");
 }

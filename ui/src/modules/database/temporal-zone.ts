@@ -6,7 +6,8 @@
 //   - ClickHouse DateTime / DateTime64: the column's own zone when the type
 //     names one (`DateTime('Europe/Berlin')`), else the session_timezone
 //     setting (the parameter, default UTC).
-//   - Postgres TIMESTAMPTZ: an instant, rendered as UTC with its offset.
+//   - Postgres TIMESTAMPTZ: an instant, printed by the server in the session
+//     TimeZone (the parameter, else the server's own) with its offset.
 //   - MySQL DATETIME, Postgres TIMESTAMP, ClickHouse Date: wall-clock values
 //     with no zone at all — saying "UTC" there would be wrong.
 // The grid header shows the zone next to the type and says how it was chosen.
@@ -49,7 +50,11 @@ export function columnZone(
     return null;
   }
   if (engine === 'postgres') {
-    if (upper === 'TIMESTAMPTZ') return { label: 'UTC', note: 'An instant, shown in UTC with its offset; Otto does not convert it.' };
+    if (upper === 'TIMESTAMPTZ') {
+      return tzParam
+        ? shownIn(session, why)
+        : { label: 'server zone', note: 'An instant, shown with its offset in the server’s time zone; set Time zone on the connection to change it. Otto does not convert it.' };
+    }
     if (upper === 'TIMESTAMP') return NO_ZONE;
     return null;
   }
