@@ -85,6 +85,10 @@ export interface ResolveConflictReq {
   path: string;
   content: string;
   side?: 'ours' | 'theirs' | 'keep' | 'delete';
+  /** `worktree_fingerprint` from `GET /conflict`: refuses (409) a file rewritten since. */
+  expected_fingerprint?: string;
+  /** `side:"keep"` of a file that still holds `<<<<<<<`/`>>>>>>>` lines on purpose. */
+  allow_markers?: boolean;
 }
 
 /** `GET /repos/{id}/head/remotes` — remote-tracking refs containing HEAD. */

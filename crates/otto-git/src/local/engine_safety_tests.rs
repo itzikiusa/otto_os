@@ -133,3 +133,33 @@ async fn merge_preview_that_could_not_tell_says_so() {
     let clean = LocalGit::new(&dir).merge_preview("b", "main").await.unwrap();
     assert_eq!(clean.unknown, None);
 }
+
+/// G-262: "Keep working file" refuses a file still holding conflict markers
+/// (unless asked to) and every side refuses a stale fingerprint.
+#[tokio::test]
+async fn keep_refuses_leftover_markers_and_sides_check_staleness() {
+    let (_tmp, dir) = repo();
+    sh(&dir, &["checkout", "-qb", "b"]);
+    std::fs::write(dir.join("a.txt"), "theirs\n").unwrap();
+    sh(&dir, &["commit", "-qam", "theirs"]);
+    sh(&dir, &["checkout", "-q", "main"]);
+    std::fs::write(dir.join("a.txt"), "ours\n").unwrap();
+    sh(&dir, &["commit", "-qam", "ours"]);
+    let git = LocalGit::new(&dir);
+    let _ = git.run(&["merge", "b"]).await;
+    let (_, fp) = git.conflict_file_with_fingerprint("a.txt").await.unwrap();
+
+    let err = git.resolve_take_side("a.txt", "keep", None, false).await.unwrap_err();
+    assert!(matches!(&err, Error::Conflict(m) if m.contains("line 1")), "{err:?}");
+    std::fs::write(dir.join("a.txt"), "edited in the IDE\n").unwrap();
+    let err = git
+        .resolve_take_side("a.txt", "ours", fp.as_deref(), false)
+        .await
+        .unwrap_err();
+    assert!(matches!(&err, Error::Conflict(m) if m.contains("changed on disk")), "{err:?}");
+    assert_eq!(git.conflicted_paths().await.unwrap(), vec!["a.txt"]);
+
+    std::fs::write(dir.join("a.txt"), "docs: a line starts with\n<<<<<<< like this\n").unwrap();
+    git.resolve_take_side("a.txt", "keep", None, true).await.unwrap();
+    assert!(git.conflicted_paths().await.unwrap().is_empty());
+}

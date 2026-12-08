@@ -3440,6 +3440,9 @@ struct ResolveConflictBody {
     inner: ResolveConflictReq,
     #[serde(default)]
     expected_fingerprint: Option<String>,
+    /// "keep" a file that still holds conflict markers on purpose.
+    #[serde(default)]
+    allow_markers: bool,
 }
 
 async fn repo_conflict(
@@ -3472,7 +3475,15 @@ async fn repo_conflict_resolve(
     let _g = lock.lock().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     match req.inner.side.as_deref() {
-        Some(side) => git.resolve_take_side(&req.inner.path, side).await?,
+        Some(side) => {
+            git.resolve_take_side(
+                &req.inner.path,
+                side,
+                req.expected_fingerprint.as_deref(),
+                req.allow_markers,
+            )
+            .await?
+        }
         None => {
             git.write_resolution_checked(
                 &req.inner.path,

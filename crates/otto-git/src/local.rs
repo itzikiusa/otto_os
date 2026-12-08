@@ -4737,8 +4737,43 @@ impl LocalGit {
 
     /// Explicit whole-file actions preserve binary bytes and represent deletion
     /// as removal, never as an empty replacement file.
-    pub async fn resolve_take_side(&self, path: &str, side: &str) -> Result<()> {
+    ///
+    /// G-262: `expected_fingerprint` (from `GET /conflict`) refuses a file
+    /// rewritten since the view loaded, and "keep" refuses a file that still
+    /// holds `<<<<<<<` / `>>>>>>>` lines unless `allow_markers` (a file that
+    /// documents markers).
+    pub async fn resolve_take_side(
+        &self,
+        path: &str,
+        side: &str,
+        expected_fingerprint: Option<&str>,
+        allow_markers: bool,
+    ) -> Result<()> {
         let (ours, theirs) = self.conflict_sides(path).await?;
+        let check_markers = side == "keep" && !allow_markers;
+        let expected = expected_fingerprint.filter(|s| !s.is_empty());
+        if check_markers || expected.is_some() {
+            let abs = self.confined_worktree_file(path, false).await?;
+            let (present, bytes) = match tokio::fs::read(&abs).await {
+                Ok(b) => (true, b),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, Vec::new()),
+                Err(e) => return Err(Error::Internal(format!("read {path}: {e}"))),
+            };
+            if expected.is_some_and(|e| e != Self::hash_worktree_bytes(present, &bytes)) {
+                return Err(Error::Conflict(format!(
+                    "{path} changed on disk since this conflict view opened — reload before resolving"
+                )));
+            }
+            let marker = String::from_utf8_lossy(&bytes)
+                .lines()
+                .position(|l| l.starts_with("<<<<<<<") || l.starts_with(">>>>>>>"));
+            if let Some(n) = marker.filter(|_| check_markers) {
+                return Err(Error::Conflict(format!(
+                    "{path} still holds conflict markers (line {}) — fix them, or mark it resolved anyway",
+                    n + 1
+                )));
+            }
+        }
         let delete = match side {
             "ours" => !ours,
             "theirs" => !theirs,

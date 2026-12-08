@@ -90,7 +90,7 @@ async fn binary_and_marker_free_conflicts_preserve_exact_bytes() {
         if side == "keep" {
             std::fs::write(dir.join("blob"), b"manual resolution").unwrap();
         }
-        git.resolve_take_side("blob", side).await.unwrap();
+        git.resolve_take_side("blob", side, None, false).await.unwrap();
         if side == "delete" {
             assert!(!dir.join("blob").exists());
         } else {
@@ -103,7 +103,7 @@ async fn binary_and_marker_free_conflicts_preserve_exact_bytes() {
         }
         assert!(git.conflicted_paths().await.unwrap().is_empty());
         assert!(
-            git.resolve_take_side("blob", "delete").await.is_err(),
+            git.resolve_take_side("blob", "delete", None, false).await.is_err(),
             "stale action cannot delete a resolved file"
         );
     }
@@ -197,7 +197,7 @@ async fn resolve_deleted_side_removes_file_and_index_conflict() {
     write(&dir, "deleted.txt", "changed\n");
     sh_git(&dir, &["commit", "-am", "test: modify"]);
     let _ = git.run(&["merge", "remove"]).await;
-    git.resolve_take_side("deleted.txt", "theirs")
+    git.resolve_take_side("deleted.txt", "theirs", None, false)
         .await
         .unwrap();
     assert!(!dir.join("deleted.txt").exists());

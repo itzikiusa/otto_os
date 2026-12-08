@@ -6604,7 +6604,7 @@ unmerged paths even after reopening the UI.
 Conflict reads add `ours_present`, `theirs_present`, `worktree_present`, and
 `trailing_newline` booleans. A missing file on a conflicted path returns a valid
 segmented response rather than 404; index stages distinguish a deleted side from an
-empty file. `POST /conflict/resolve` additionally accepts `side:"keep"|"delete"`.
+empty file. `POST /conflict/resolve` additionally accepts `side:"keep"|"delete"`. Every `side` honours an optional `expected_fingerprint` (409 when the file changed since `GET /conflict`), and `side:"keep"` is refused (409, names the line) while the file still holds `<<<<<<<`/`>>>>>>>` lines unless `allow_markers:true`.
 `ours`/`theirs` with an absent index stage resolves as a deletion; binary sides are
 checked out byte-for-byte. All whole-side actions require an actually unmerged path
 (409 if already resolved). Keep stages existing working bytes; Delete removes the
