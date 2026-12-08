@@ -268,6 +268,17 @@ export interface QueryTab {
    */
   agent?: QueryTabAgent | null;
   /**
+   * How the tab edits its statement: as text, or on the visual builder's canvas
+   * (visual-builder.md 2.1). Absent = 'sql'. Persisted.
+   */
+  mode?: 'sql' | 'visual';
+  /**
+   * The visual builder's canvas (builder/canvas-model.ts `BuilderDoc`; opaque
+   * here). `sql` is the text it last matched: when the statement differs the
+   * doc is stale and Visual re-reads the statement instead. Persisted.
+   */
+  builder?: { v: 1; sql: string } | null;
+  /**
    * Stable identity of this tab across reloads (`id` is renumbered on every
    * restore). Keys the editor's per-tab undo history (lib/editor-history.ts)
    * so ⌘Z survives a remount and a reload. Persisted with the tab.
@@ -418,7 +429,8 @@ export function orderPinnedFirst(
   return { tabs: ordered, activeTab };
 }
 
-/** Main-pane tabs of the DB page. */
+/** Main-pane tabs of the DB page. 'builder' is the old Builder view's name:
+ *  `setMainTab` turns it into the query tab's Visual mode (C-491). */
 export type DbMainTab = 'query' | 'builder' | 'structure' | 'diagram' | 'dashboards';
 /** Sidebar tab switch. `connections` is the global connection picker; the
  *  others are per-connection views of the active connection. */

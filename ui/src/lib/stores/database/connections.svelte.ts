@@ -555,8 +555,7 @@ export class DbConnectionsStore {
     let activeDb = restored?.activeDb ?? null;
     // Redis: default the active keyspace to the first DB (as loadSchemaRoot).
     if (!activeDb) activeDb = root.find((n) => n.kind === 'keyspace')?.id ?? null;
-    let mainTab: DbMainTab = view?.main ?? 'query';
-    if (mainTab === 'builder' && !caps.joins) mainTab = 'query';
+    const mainTab: DbMainTab = view?.main ?? 'query';
     return {
       capabilities: caps,
       testResult: null,
@@ -767,8 +766,7 @@ export class DbConnectionsStore {
     // connection is still scoped (otherwise Mongo/SQL error on an unscoped run).
     this.db.activeDb = restored?.activeDb ?? null;
     // Restore this connection's persisted main/side view (which pane it showed);
-    // fall back to the query editor + schema tree. loadCapabilities re-validates
-    // 'builder' against the engine below.
+    // fall back to the query editor + schema tree.
     const view = this.db.persist.restoreView(id);
     this.db.mainTab = view?.main ?? 'query';
     this.db.sideTab = view?.side ?? 'schema';
@@ -789,7 +787,6 @@ export class DbConnectionsStore {
           const { caps, root, latencyMs } = await inflightWarm.fetch;
           if (!this.db.epochs.live(id, epoch) || this.db.selectedConnId !== id) return;
           this.db.capabilities = caps;
-          if (this.db.mainTab === 'builder' && !this.db.supportsBuilder) this.db.mainTab = 'query';
           this.db.schemaRoot = root;
           if (!this.db.activeDb) {
             const ks = root.find((n) => n.kind === 'keyspace');
@@ -831,8 +828,6 @@ export class DbConnectionsStore {
       // foreground — `capabilities` is a singleton view of the SELECTED conn.
       if (!this.db.epochs.live(id, epoch) || this.db.selectedConnId !== id) return;
       this.db.capabilities = caps;
-      // A non-SQL engine can't use the visual JOIN builder; keep main tab valid.
-      if (this.db.mainTab === 'builder' && !this.db.supportsBuilder) this.db.mainTab = 'query';
     } catch (e) {
       if (!this.db.epochs.live(id, epoch)) return; // no toast for a closed tab
       toastError('Couldn’t load DB capabilities', e);

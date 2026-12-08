@@ -20,6 +20,7 @@
   // Dialogs & on-demand panels: off the workbench's first paint.
   const MultiRunLazy = lazyComponent(() => import('./MultiRunDialog.svelte'));
   const PlanViewLazy = lazyComponent(() => import('./PlanView.svelte'));
+  const QueryBuilderLazy = lazyComponent(() => import('./QueryBuilder.svelte'));
   const VarsPromptLazy = lazyComponent(() => import('./VarsPrompt.svelte'));
   import { dbHandoff, prefillVarType } from './handoff.svelte';
   import { databaseAccessChild } from '../../lib/access-options';
@@ -59,6 +60,7 @@
   import { paneResizer } from '../../lib/paneResizer';
 
   const tab = $derived(database.tab);
+  const visual = $derived(tab.mode === 'visual' && database.supportsBuilder); // the builder edits the statement
 
   // The result view the grid renders, resolved here (not in ResultsGrid, which
   // is also mounted without a tab): the tab's own pick → the auto-Vertical
@@ -361,7 +363,7 @@
     ctxMenu.show(e, [
       { label: t.pinned ? 'Unpin tab' : 'Pin tab', icon: 'pin', action: () => database.togglePinTab(i) },
       { label: 'Rename', icon: 'edit', action: () => startRename(i, t) },
-      ...(database.supportsBuilder ? [{ label: 'Open in Builder', icon: 'layers' as const, disabled: !t.statement.trim(), action: () => database.openInBuilder(t.statement) }] : []),
+      ...(database.supportsBuilder ? [{ label: 'Open in Builder', icon: 'layers' as const, disabled: t.mode === 'visual', action: () => { database.switchTab(i); database.setTabMode('visual', i); } }] : []),
       { separator: true },
       { label: 'Close', icon: 'x', disabled: !!t.pinned, action: () => void closeTabAt(i) },
       { label: `Close others${keeps}`, disabled: others === 0, action: () => void closeOthersAt(i) },
@@ -595,7 +597,7 @@
     if (!stmt.trim()) return void toasts.info('No statement at the cursor', 'Put the cursor in a statement, or use Run all.');
     execBase(stmt);
   }
-  const currentStatement = (): string => editorSel.text.trim() ? editorSel.text : statementAtCursor(tab.statement, editorSel.cursor, splitMode);
+  const currentStatement = (): string => visual ? tab.statement : editorSel.text.trim() ? editorSel.text : statementAtCursor(tab.statement, editorSel.cursor, splitMode);
 
   // Run the WHOLE buffer as one multi-statement batch (the backend splits it and
   // returns one result set per statement — the grid shows a result switcher).
@@ -690,6 +692,7 @@
       return defaultEditorH(true);
     }
   }
+  const minEditorH = $derived(visual ? Math.min(440, maxEditorH()) : 100); // room for canvas + clauses
   function maxEditorH(): number {
     const vh = typeof window !== 'undefined' ? window.innerHeight : 1000;
     return Math.max(180, vh - 260);
@@ -739,7 +742,7 @@
       if (raf) return;
       raf = requestAnimationFrame(() => {
         raf = 0;
-        editorH = Math.max(100, Math.min(maxEditorH(), startH + (pendingY - startY)));
+        editorH = Math.max(minEditorH, Math.min(maxEditorH(), startH + (pendingY - startY)));
       });
     };
     const onUp = (): void => {
@@ -903,6 +906,7 @@
     );
     return [...lead, ...items.slice(0, -5), { separator: true }, ...edit, ...items.slice(-5)];
   }
+  $effect(() => { if (visual) untrack(() => { editorSel = { text: '', cursor: 0 }; hasSelection = false; }); }); // a hidden selection must not narrow Run
   const runLabel = $derived(
     hasSelection ? 'Run selection' : isMongoshScript ? 'Run script' : stmtCount > 1 ? 'Run statement' : 'Run',
   );
@@ -1410,7 +1414,10 @@
       <span class="qe-acc-title ellipsis">{editorOpen ? 'Editor' : (tab.statement.trim().split('\n')[0] || 'Editor')}</span>
     </button>
   {/if}
-  <div class="qe-edit" class:qe-collapsed={viewport.isPhone && !editorOpen} style="height: {editorH}px" bind:this={editHostEl}>
+  <div class="qe-edit" class:visual class:qe-collapsed={viewport.isPhone && !editorOpen} style="height: {Math.max(editorH, minEditorH)}px" bind:this={editHostEl}>
+    {#if visual}{#key tab.uid}<LazyMount lazy={QueryBuilderLazy} what="the visual builder" variant="panel" props={{ tab, onsql: () => database.setTabMode('sql') }} />{/key}{/if}
+    <!-- Kept mounted (hidden) in Visual mode, so ⌘Z in SQL mode reaches the builder's text. -->
+    <div class="qe-cm" hidden={visual}>
     <CodeEditor
       path={editorPath}
       content={tab.statement}
@@ -1434,6 +1441,7 @@
       onsubmit={run}
       onselect={(s) => { editorSel = s; hasSelection = s.text.trim().length > 0; }} {runMark}
     />
+    </div>
   </div>
 
   <!-- A focusable separator is the ARIA window-splitter widget (paneResizer adds ↑/↓, Home/End). -->
@@ -1446,7 +1454,7 @@
     title="Drag or use ↑/↓ to resize · double-click or Enter to expand"
     onpointerdown={startResize}
     ondblclick={toggleExpand}
-    use:paneResizer={{ value: editorH, min: 100, max: maxEditorH(), orientation: 'horizontal', onChange: setEditorH, onReset: toggleExpand, text: (v) => `Editor ${Math.round(v)} pixels tall` }}
+    use:paneResizer={{ value: editorH, min: minEditorH, max: maxEditorH(), orientation: 'horizontal', onChange: setEditorH, onReset: toggleExpand, text: (v) => `Editor ${Math.round(v)} pixels tall` }}
   ><span class="qe-grip"></span></div>
 
   {#if viewport.isPhone}
@@ -1885,6 +1893,7 @@
     border-radius: 0;
     overflow: hidden;
   }
+  .qe-cm { height: 100%; }
   /* Draggable divider between editor and results. */
   .qe-splitter {
     flex: 0 0 auto;
@@ -1955,6 +1964,7 @@
     .qe-edit {
       height: 200px !important;
     }
+    .qe-edit.visual { height: 70vh !important; }
     .qe-tab {
       height: 44px;
       font-size: var(--fs-m);

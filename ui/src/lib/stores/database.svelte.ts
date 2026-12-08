@@ -288,15 +288,10 @@ export class DatabaseStore {
 
   // ── UI tabs ────────────────────────────────────────────────────────────────
   mainTab: DbMainTab = $state('query');
-  /** A statement handed to the Builder ("Open in Builder" on a query tab): the
-   *  builder parses it into its model on mount and clears this. Scoped to the
-   *  connection it came from so a switch can't import it into another server. */
-  builderImport: { connId: Id; sql: string } | null = $state(null);
-  /** Send a statement to the Builder tab (round trip from the editor). */
-  openInBuilder(sql: string): void {
-    if (!this.selectedConnId || !this.supportsBuilder) return;
-    this.builderImport = { connId: this.selectedConnId, sql };
-    this.setMainTab('builder');
+  /** SQL text or the visual builder for a query tab (the active one by default). */
+  setTabMode(mode: 'sql' | 'visual', i = this.activeTab): void {
+    if (this.tabs[i]) this.tabs[i].mode = mode;
+    this.persist.persistTabs();
   }
   // Default to the connection picker — it's the global view shown before any
   // connection is open. Opening a connection switches to 'schema' (see
@@ -803,6 +798,7 @@ export class DatabaseStore {
 
   /** Switch the main pane view for the active connection (persisted per conn). */
   setMainTab(t: DbMainTab): void {
+    if (t === 'builder') { this.setTabMode('visual'); t = 'query'; } // the old Builder view (agents still ask for it)
     this.mainTab = t;
     this.persist.persistView();
   }

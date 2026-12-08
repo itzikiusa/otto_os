@@ -63,6 +63,18 @@ export interface Clauses {
   joinOn?: Record<string, CondGroup>;
 }
 
+/** What a query tab keeps of its canvas (QueryTab.builder): the cards, joins
+ *  and clauses as drawn, the palette's database, and the tab text it matched
+ *  (`sql` ≠ the tab's statement ⇒ stale; Visual re-reads the statement). */
+export interface BuilderDoc {
+  v: 1;
+  tables: CardTable[];
+  edges: CanvasEdge[];
+  clauses: Clauses;
+  db: string;
+  sql: string;
+}
+
 /** LEFT ↔ RIGHT. */
 export const flipJoin = (t: JoinType): JoinType => (t === 'LEFT' ? 'RIGHT' : t === 'RIGHT' ? 'LEFT' : t);
 

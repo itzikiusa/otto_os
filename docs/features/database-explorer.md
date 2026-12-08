@@ -32,7 +32,8 @@ labelled with its connection, with a connection filter; a connection the user
 cannot read is skipped and counted. Opening a row switches to its connection
 and opens the statement in a new tab — it never runs (`HistoryAll.svelte`,
 `history-all.ts`). The main area is a tab strip —
-**Query · Builder · Structure · Diagram · Dashboards** — over the active view.
+**Query · Structure · Diagram · Dashboards** — over the active view; a query
+tab is edited as **SQL** or **Visual** (the switch beside Run, §6).
 The workbench **restores itself on reload** (open connection tabs, the selected
 connection, each connection's active view, its open query tabs — pinned ones
 first — and the **result view** each tab was left in come back), and a
@@ -1348,8 +1349,15 @@ connections refuse every write (§13) on top of these.
 
 ## 6. Visual query builder
 
-The **Builder** tab (`QueryBuilder.svelte`; MySQL, PostgreSQL and ClickHouse)
-builds a full `SELECT` without typing SQL — joins, filters, grouping,
+**Visual** — the **SQL · Visual** switch beside Run in the workbench header —
+is the query tab's second editor (`QueryBuilder.svelte`; MySQL, PostgreSQL and
+ClickHouse). One tab holds one statement: every change on the canvas rewrites
+the tab's text, opening a statement never touches it, and **Run** / **Query
+plan** run the generated statement in this tab. The canvas (cards, positions,
+joins, clauses) is kept with the tab, survives switching back and forth and a
+reload; editing the SQL by hand makes it stale, and the next switch re-reads the
+text. ⌘Z / ⇧⌘Z (and Edit ▸ Undo) step through canvas changes when focus is not
+in a text field. It builds a full `SELECT` without typing SQL — joins, filters, grouping,
 aggregates, having, sort and paging — and shows the exact statement it will
 run, live, in the engine's dialect. MongoDB has its own stage builder instead:
 **Aggregate pipeline…** in the results toolbar's ⋯ menu (`$match` / `$project`
@@ -1392,9 +1400,8 @@ run, live, in the engine's dialect. MongoDB has its own stage builder instead:
   with its dialect. Problems the server would reject are listed above it in
   words — a column selected but neither grouped nor aggregated (with a **Group
   by it** fix), `SELECT *` with `GROUP BY`, a duplicate output name, `SUM` of a
-  text column, `OFFSET` without `ORDER BY`; **Run** stays disabled while there
-  is an error. **Open in editor** puts the SQL in a new query tab to keep
-  editing by hand (not run); **Run** runs it in a new tab.
+  text column, `OFFSET` without `ORDER BY`. **SQL** shows the same statement in
+  the text editor.
 
 **Safety.** The SQL comes from one pure module (`builder/sql-builder.ts`):
 identifiers are quoted per dialect (backticks on MySQL/ClickHouse, double
@@ -1406,7 +1413,7 @@ column — is quoted. The only text passed through verbatim is an **expression**
 column, which is raw SQL by design. Unit tests (`unit/dbQueryBuilder.test.ts`)
 cover each dialect, including injection attempts.
 
-**Round trip.** Right-click a query tab → **Open in Builder** parses its
+**Round trip.** Switching to Visual (or right-click a query tab → **Open in Builder**) parses its
 `SELECT` back into the builder (cards, joins, columns, filters, group/having,
 sort, limit). It reads everything the builder writes plus the common
 hand-written subset; anything else — `UNION`, sub-queries, CTEs, functions in

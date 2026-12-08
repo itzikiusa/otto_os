@@ -135,6 +135,8 @@ export class DbWorkbenchPersistStore {
             pinned: t.pinned || undefined,
             // An agent-opened tab keeps its attribution chip across a reload.
             agent: t.agent ?? undefined,
+            mode: t.mode === 'visual' ? 'visual' : undefined,
+            builder: t.builder ?? undefined,
           })),
           activeTab: state.activeTab,
           activeDb: state.activeDb,
@@ -213,6 +215,8 @@ export class DbWorkbenchPersistStore {
           viewMode?: unknown;
           pinned?: unknown;
           agent?: { session_id?: unknown; label?: unknown } | null;
+          mode?: unknown;
+          builder?: { v?: unknown; sql?: unknown } | null;
         }[];
         activeTab?: number;
         activeDb?: string | null;
@@ -255,8 +259,11 @@ export class DbWorkbenchPersistStore {
           t.agent && typeof t.agent.session_id === 'string' && typeof t.agent.label === 'string'
             ? { session_id: t.agent.session_id, label: t.agent.label }
             : null,
+        mode: t.mode === 'visual' ? ('visual' as const) : undefined,
+        builder: t.builder?.v === 1 && typeof t.builder.sql === 'string' ? (t.builder as { v: 1; sql: string }) : null,
       }));
       if (!tabs.length) return null;
+      this.migrateBuilderView(connId, tabs[Math.min(Math.max(0, p.activeTab ?? 0), tabs.length - 1)]);
       // Pinned tabs are never dropped and always lead the strip.
       const ordered = orderPinnedFirst(
         tabs,
@@ -325,6 +332,21 @@ export class DbWorkbenchPersistStore {
     }
   }
 
+  /** The old Builder view (`main: 'builder'`) reopens as the active query tab
+   *  in Visual mode, once: the stored view becomes 'query'. */
+  private migrateBuilderView(connId: Id, active: QueryTab | undefined): void {
+    const key = this.viewKey(connId);
+    try {
+      const raw = localStorage.getItem(key);
+      const p = raw ? (JSON.parse(raw) as { main?: unknown }) : null;
+      if (p?.main !== 'builder') return;
+      if (active) active.mode = 'visual';
+      localStorage.setItem(key, JSON.stringify({ ...p, main: 'query' }));
+    } catch {
+      /* non-fatal */
+    }
+  }
+
   /** Read a connection's persisted main/side view (validated to the known tab
    *  ids) and remembered result view (validated, else null). Returns null when
    *  absent/invalid so the caller falls back to defaults. */
@@ -338,7 +360,7 @@ export class DbWorkbenchPersistStore {
     if (!raw) return null;
     try {
       const p = JSON.parse(raw) as { main?: string; side?: string; view?: unknown };
-      const mains: DbMainTab[] = ['query', 'builder', 'structure', 'diagram', 'dashboards'];
+      const mains: DbMainTab[] = ['query', 'structure', 'diagram', 'dashboards'];
       const sides: DbSideTab[] = ['schema', 'saved', 'history'];
       const main = mains.includes(p.main as DbMainTab) ? (p.main as DbMainTab) : 'query';
       const side = sides.includes(p.side as DbSideTab) ? (p.side as DbSideTab) : 'schema';
