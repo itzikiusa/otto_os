@@ -264,7 +264,29 @@ impl Stage<'_> {
         let mut verdicts = Vec::new();
         for (chunk, batch) in batches(&pending).iter().enumerate() {
             let key = format!("verifier-{tag}-{chunk}-{}", digest(batch)?);
-            let prompt = verifier_prompt(batch);
+            // An api check's service listens on a port the daemon chose free
+            // for this turn, and the tool runs only against it: never a
+            // person's dev server or an earlier round's service.
+            let apis: Vec<&ThreadFlowCheck> = batch.iter().filter(|c| !c.requests.is_empty()).collect();
+            let port = if apis.is_empty() {
+                None
+            } else {
+                let port = std::net::TcpListener::bind("127.0.0.1:0")
+                    .and_then(|l| l.local_addr())
+                    .map_err(|e| otto_core::Error::Internal(format!("no free port: {e}")))?
+                    .port();
+                self.service
+                    .store
+                    .change(&self.run.id, |_, out| {
+                        for c in &apis {
+                            checkpoint(out, &crate::api_checks::api_port_key(&c.id), port);
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                Some(port)
+            };
+            let prompt = verifier_prompt(batch, port);
             let mut call = Call::new(AgentRole::Skeptic, &key, &prompt)
                 .assignment(self.verifier())
                 .heavy(batch.iter().any(|c| c.kind != CheckKind::Inspect))
@@ -593,7 +615,7 @@ impl Stage<'_> {
         check: &ThreadFlowCheck,
     ) -> Result<Option<Option<f64>>> {
         let cwd = self.subdir(checkout);
-        let prompt = verifier_prompt(std::slice::from_ref(check));
+        let prompt = verifier_prompt(std::slice::from_ref(check), None);
         let call = Call::new(AgentRole::Skeptic, key, &prompt)
             .assignment(self.verifier())
             .heavy(true)
@@ -1061,19 +1083,20 @@ fn digest(checks: &[ThreadFlowCheck]) -> Result<String> {
     Ok(hash.iter().take(8).map(|b| format!("{b:02x}")).collect())
 }
 
-fn verifier_prompt(batch: &[ThreadFlowCheck]) -> String {
+fn verifier_prompt(batch: &[ThreadFlowCheck], port: Option<u16>) -> String {
     let rows: Vec<_> = batch
         .iter()
         .map(|c| {
             json!({"id": c.id, "title": c.title, "detail": c.detail, "kind": c.kind,
             "command": c.command, "how": c.how, "expect": c.expect, "metric": c.metric,
-            "requests": c.requests.iter().map(|r| format!("{} {}", r.method, r.url)).collect::<Vec<_>>()})
+            "requests": c.requests.iter().map(|r| format!("{} {}", r.method, r.url)).collect::<Vec<_>>(),
+            "port": port.filter(|_| !c.requests.is_empty())})
         })
         .collect();
     format!(
         "VERIFY THESE CHECKS ON THE CURRENT WORKING COPY ONLY. Do NOT modify source files. Run each distinct command once, as its own command from your working directory (an optional leading `cd <folder> &&` is fine; no pipes, `;`, `&&` chains or `||`), so its exit code is attested.\n\
          - command: run its command exactly as given; the exit code is the verdict.\n\
-         - api with requests: Otto runs the requests, not you. Start the service in your working directory as `how` says (in the background), wait until it answers, call otto_run_flow_api_check with the check id and its loopback base_url (http://127.0.0.1:<port>), then stop the service. If it cannot start, say why in evidence.\n\
+         - api with requests: Otto runs the requests, not you. Start the service in your working directory as `how` says (in the background), listening on the check's `port` (Otto chose it free for this turn and runs the requests only there), wait until it answers, call otto_run_flow_api_check with the check id and base_url http://127.0.0.1:<port>, then stop the service. If it cannot start, say why in evidence.\n\
          - api without requests: run its command exactly as given; its exit code asserts the stated fields.\n\
          - metric: run its measuring command; it must print a final line `OTTO_METRIC <name>=<number>`. The measured value is read from the output, never from your reply.\n\
          - ui: capture what `how` describes with the repository's own tooling when it has any, and save the images under `{EVIDENCE_DIR}/<check id>/` in your working directory. Whenever the thing judged is a web page, also save there a self-contained HTML snapshot of the page in the state being judged (inline CSS, images as data URIs, no external requests, no script needed to render; at most 2 MB). List every file name in files.\n\

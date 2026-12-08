@@ -5797,6 +5797,11 @@ fn preset_checks_are_validated_like_a_persons_check() {
     assert!(crate::presets::validate(&config).is_err());
     planned.requests[0].assertions =
         serde_json::from_value(json!([{"kind":"status","op":"eq","value":200}])).unwrap();
+    // Only on {{base_url}}: the port the daemon chose for the turn.
+    let mut elsewhere = planned.clone();
+    elsewhere.requests[0].url = "http://127.0.0.1:3000/health".into();
+    config.checks = vec![elsewhere];
+    assert!(crate::presets::validate(&config).is_err());
     config.checks = vec![planned];
     crate::presets::validate(&config).unwrap();
     config.checks = vec![check("inspect", None); 101];
@@ -8617,12 +8622,16 @@ impl FlowAgentExecutor for ApiToolExecutor {
             tokio::spawn(async move {
                 let ctx = ApiCtx::new(svc.clone());
                 for id in ids {
+                    // The port the daemon chose for this turn.
+                    let run = svc.store.run_for_check(&id).await.unwrap();
+                    let key = crate::api_checks::api_port_key(&id);
+                    let port = svc.store.checkpoint(&run, &key).await.unwrap().unwrap();
                     svc.run_api_check(
                         &*ctx,
                         &flow_user(),
                         session.as_ref(),
                         &id,
-                        "http://127.0.0.1:8080",
+                        &format!("http://127.0.0.1:{port}"),
                     )
                     .await
                     .unwrap();
@@ -8808,7 +8817,8 @@ async fn an_api_check_passes_only_on_the_daemons_own_run_of_this_round() {
         (api.run_id.as_str(), api.automation_id.as_str()),
         ("api-run-1", "automation-1")
     );
-    assert_eq!(api.steps[0].url, "http://127.0.0.1:8080/health");
+    let port = api.steps[0].url.trim_start_matches("http://127.0.0.1:");
+    assert!(port.ends_with("/health") && port != "8080/health", "{port}");
     assert_eq!(api.steps[0].status, Some(200));
     assert_eq!(
         api.steps[0].response_excerpt.as_deref(),
@@ -8936,6 +8946,22 @@ async fn the_api_check_tool_serves_only_the_runs_own_workers_on_loopback() {
     assert!(
         matches!(remote, Err(Error::Invalid(ref m)) if m.contains("loopback")),
         "{remote:?}"
+    );
+    // Only on the port the daemon chose for the check's verifier turn.
+    let unassigned = call(Some("own-worker"), check.id.clone(), "http://127.0.0.1:8080").await;
+    assert!(matches!(unassigned, Err(Error::Conflict(_))), "{unassigned:?}");
+    let port_key = crate::api_checks::api_port_key(&check.id);
+    svc.store
+        .change(&id, |_, out| {
+            checkpoint(out, &port_key, 8080);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let elsewhere = call(Some("own-worker"), check.id.clone(), "http://127.0.0.1:3000").await;
+    assert!(
+        matches!(elsewhere, Err(Error::Invalid(ref m)) if m.contains("port 8080")),
+        "{elsewhere:?}"
     );
     let ran = call(
         Some("own-worker"),

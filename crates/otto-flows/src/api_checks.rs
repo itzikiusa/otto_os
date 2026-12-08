@@ -14,6 +14,19 @@ pub(crate) fn api_run_key(cid: &str) -> String {
     format!("api-run:{cid}")
 }
 
+/// The checkpoint holding the port the daemon chose for check `cid`'s
+/// service in its latest verifier turn.
+pub(crate) fn api_port_key(cid: &str) -> String {
+    format!("api-port:{cid}")
+}
+
+/// `base_url`'s explicit port.
+fn port_of(base_url: &str) -> Option<u16> {
+    let rest = base_url.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    authority.rsplit_once(':')?.1.parse().ok()
+}
+
 /// `http(s)://127.0.0.1|localhost|[::1][:port][/…]`, with no userinfo.
 pub(crate) fn is_loopback(base_url: &str) -> bool {
     let Some(rest) = base_url
@@ -70,6 +83,22 @@ impl FlowsService {
                  service in your working copy and pass the address it listens on"
                     .into(),
             ));
+        }
+        let port = self.store.checkpoint(&run_id, &api_port_key(cid)).await?;
+        let port = port.and_then(|v| v.as_u64());
+        match port {
+            None => {
+                return Err(Error::Conflict(
+                    "this check has no verification turn yet: only its verifier runs it".into(),
+                ));
+            }
+            Some(port) if port_of(base_url).map(u64::from) != Some(port) => {
+                return Err(Error::Invalid(format!(
+                    "base_url must be http://127.0.0.1:{port}, the port Otto chose for this \
+                     check's turn: start the service listening on port {port} and call again"
+                )));
+            }
+            Some(_) => {}
         }
         // The check's own automation, never one found by name; the
         // collection is named per run, so two runs never share request rows.
@@ -149,6 +178,10 @@ mod tests {
         ] {
             assert!(is_loopback(ok), "{ok}");
         }
+        assert_eq!(port_of("http://127.0.0.1:8080/x"), Some(8080));
+        assert_eq!(port_of("https://[::1]:8443"), Some(8443));
+        assert_eq!(port_of("http://[::1]/"), None);
+        assert_eq!(port_of("http://localhost"), None);
         for refused in [
             "http://10.0.0.5:8080",
             "http://example.com",
