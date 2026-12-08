@@ -311,13 +311,14 @@ export function createGraphSelection(h: GraphSelectionHost) {
         toasts.error('Not in this graph', `${label} points at a commit that isn’t reachable here.`);
         return;
       }
-      const c = h.bySha.get(sha);
+      // An abbreviated sha (pasted into search) names its loaded commit.
+      const c = h.bySha.get(sha) ?? h.commits.find((x) => x.sha.startsWith(sha.toLowerCase()));
       if (!c) return;
       // Selecting is synchronous (highlight + detail header); the diff pane
       // loads on its own, deferred for a branch row whose double-click is a
       // checkout. Never await a diff before the graph moves.
       if (selectedSha !== c.sha) selectCommit(c, opts);
-      h.scrollToCommit(sha);
+      h.scrollToCommit(c.sha);
     } finally {
       if (revealBusy === label) revealBusy = '';
     }

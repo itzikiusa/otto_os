@@ -29,6 +29,9 @@
   /** Search the AUTHOR instead of the subject. */
   let byAuthor = $state(false);
   let results = $state<CommitInfo[]>([]);
+  /** The last page came back full: older matches exist (no 200-hit stop). */
+  let moreHits = $state(false);
+  let loadingMoreHits = $state(false);
   let searching = $state(false);
   /** The query `results` belong to ('' = no active search). */
   let ran = $state('');
@@ -134,11 +137,12 @@
     searchError = null;
     try {
       const rows = await api.get<CommitInfo[]>(
-        `/repos/${repoId}/log?all=${scope !== 'head'}&limit=200&${field}=${encodeURIComponent(term)}`,
+        searchUrl(field, term, 0),
         ac.signal,
       );
       if (ac !== inflight) return; // a newer query already won
       results = rows;
+      moreHits = rows.length >= PAGE_HITS;
       ran = term;
       ranByAuthor = modeAuthor;
       searchError = null;
@@ -155,6 +159,32 @@
         searching = false;
         inflight = null;
       }
+    }
+  }
+
+  const PAGE_HITS = 200;
+  const searchUrl = (field: string, term: string, skip: number): string =>
+    `/repos/${repoId}/log?all=${scope !== 'head'}&limit=${PAGE_HITS}&skip=${skip}&${field}=${encodeURIComponent(term)}`;
+
+  /** A pasted commit sha (7–64 hex) jumps straight to that commit (G-335). */
+  const SHA_RE = /^[0-9a-f]{7,64}$/i;
+
+  /** The next 200 matches of the settled query, appended. */
+  async function loadMoreHits(): Promise<void> {
+    if (!queryComplete || loadingMoreHits) return;
+    const term = ran;
+    const field = ranByAuthor ? 'author' : 'grep';
+    loadingMoreHits = true;
+    try {
+      const rows = await api.get<CommitInfo[]>(searchUrl(field, term, results.length));
+      if (term !== ran) return;
+      const seen = new Set(results.map((c) => c.sha));
+      results = results.concat(rows.filter((c) => !seen.has(c.sha)));
+      moreHits = rows.length >= PAGE_HITS;
+    } catch (e) {
+      searchError = loadErrorText(e);
+    } finally {
+      loadingMoreHits = false;
     }
   }
 
@@ -204,7 +234,11 @@
     } else if (e.key === 'Enter') {
       const term = q.trim();
       if (!term) return;
-      if (queryComplete && results.length > 0) {
+      if (!byAuthor && SHA_RE.test(term)) {
+        e.preventDefault();
+        listOpen = false;
+        gitBridge.focusCommit(repoId, term.toLowerCase());
+      } else if (queryComplete && results.length > 0) {
         e.preventDefault();
         const target = (activeSha ? results.find((c) => c.sha === activeSha) : null) ?? results[0];
         if (target) pick(target);
@@ -238,7 +272,7 @@
         aria-expanded={listOpen && results.length > 0}
         aria-controls={listId}
         aria-activedescendant={listOpen && activeIndex >= 0 ? `${listId}-opt-${activeIndex}` : undefined}
-        placeholder={byAuthor ? 'Search commits by author — ⌘F' : 'Search commit messages — ⌘F'}
+        placeholder={byAuthor ? 'Search commits by author — ⌘F' : 'Search messages, or paste a SHA — ⌘F'}
         aria-label={byAuthor ? 'Search commits by author' : 'Search commit messages'}
         spellcheck="false"
       />
@@ -281,10 +315,13 @@
           <span title={searchError}>Search failed</span>
           <button type="button" class="gsb-link" onclick={() => void run(q.trim() || ran)}>Retry</button><!-- ui-guards: allow -->
         {:else}
-          <!-- The daemon caps a search at 200 hits — say so rather than
-               implying those are ALL the matches. -->
-          <Badge><span class="num">{results.length >= 200 ? '200+ matches' : `${results.length} match${results.length === 1 ? '' : 'es'}`}</span></Badge>
+          <!-- A search reads 200 hits a page: a full page says "N+" and
+               offers the next page instead of implying those are ALL. -->
+          <Badge><span class="num">{moreHits ? `${results.length}+ matches` : `${results.length} match${results.length === 1 ? '' : 'es'}`}</span></Badge>
           <span class="gsb-query" title={ran}>for "{ran}"</span>
+          {#if moreHits}
+            <button type="button" class="gsb-link" disabled={loadingMoreHits} onclick={() => void loadMoreHits()}>{loadingMoreHits ? 'Loading…' : 'Load more'}</button><!-- ui-guards: allow -->
+          {/if}
         {/if}
         <button type="button" class="gsb-link" onclick={clear}>Clear</button>
       </div>

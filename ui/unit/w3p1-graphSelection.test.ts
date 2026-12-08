@@ -211,3 +211,11 @@ test('G-180: a history read that failed is not reported as "Not in this graph"',
   assert.doesNotMatch(s2.toasts[0], /Not in this graph/);
   assert.equal(s2.sel.revealBusy, '');
 });
+
+test('G-335: revealing an abbreviated sha selects and scrolls to the full commit', async () => {
+  // The daemon's `until` walk accepts a prefix; the fixture's says "loaded".
+  const { sel, log } = selection({ loaded: () => true });
+  await sel.revealSha('S12', 's12');
+  assert.equal(sel.selectedSha, 's12');
+  assert.ok(log.includes('scroll s12'), log.join(', '));
+});

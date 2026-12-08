@@ -326,12 +326,21 @@ export function createGraphData(h: GraphDataHost) {
     }
   }
 
+  /** The full sha of a loaded commit `sha` names — the sha itself or an
+   *  abbreviated one (a sha pasted from CI or a ticket, G-335). */
+  function heldSha(sha: string): string | null {
+    if (seenShas.has(sha)) return sha;
+    if (sha.length >= 40) return null;
+    const s = sha.toLowerCase();
+    return (commits.find((c) => c.sha.startsWith(s)) ?? pendingPages.find((c) => c.sha.startsWith(s)))?.sha ?? null;
+  }
+
   /** Page forward until `sha` is loaded (or history runs out). Used when a ref
    *  the user clicked points at a commit older than everything loaded so far.
    *  null: the walk failed or kept being superseded by reloads — nothing is
    *  known about the commit, so the caller must not call it unreachable. */
   async function loadUntil(sha: string): Promise<boolean | null> {
-    if (seenShas.has(sha)) return true;
+    if (heldSha(sha)) return true;
     batching++;
     let retries = 2;
     try {
@@ -343,13 +352,13 @@ export function createGraphData(h: GraphDataHost) {
           if (pageMiss === 'superseded' && retries-- > 0) continue;
           break;
         }
-        if (seenShas.has(sha)) break;
+        if (heldSha(sha)) break;
       }
     } finally {
       batching--;
       if (batching === 0) flushPending();
     }
-    return seenShas.has(sha) || (pageMiss ? null : false);
+    return heldSha(sha) !== null || (pageMiss ? null : false);
   }
 
   /** Settles when the current repo's first load (or cache revalidation) is
@@ -801,6 +810,7 @@ export function createGraphData(h: GraphDataHost) {
     set submodules(v: SubmoduleInfo[]) { submodules = v; },
     /** Is `sha` in the loaded history (a batched page counts)? */
     has(sha: string): boolean { return seenShas.has(sha); },
+    heldSha,
     noteBackgroundRead,
     loadMore,
     loadRefs,

@@ -99,3 +99,31 @@ test('G-160: "Current branch" scope reads history without --all, is remembered, 
   await d.setScope('all');
   assert.equal(urls.at(-1), '/repos/r1/log?all=true&limit=200&skip=0');
 });
+
+test('G-335: a walk to an abbreviated sha finds its commit, and the jump selects the full sha', async () => {
+  const urls: string[] = [];
+  const full = 'abcdef0123456789abcdef0123456789abcdef01';
+  const row = (sha: string, i: number) => ({ sha, short_sha: sha.slice(0, 7), subject: sha, author: 'a', date: '', refs: [], parents: [], i });
+  const src = loadSource(git('graph/graphData.svelte.ts'), {
+    svelte: { untrack: (fn: () => unknown) => fn() },
+    '../../../lib/api/client': { api: { get: async (url: string) => {
+      urls.push(url);
+      return [...Array.from({ length: 4999 }, (_, i) => row(`c${i}`, i)), row(full, 4999)];
+    } } },
+    '../../../lib/toast.svelte': { toasts: {} },
+    '../../../lib/toastError': { toastError() {} },
+    '../../../lib/stores/git.svelte': { git: { refsRev: {} } },
+    '../../../lib/api/gitOverview': { readOverview: () => Promise.reject(new Error('none')) },
+    '../../../lib/diff/gitBridge.svelte': { gitBridge: {} },
+    '../graph-cache': { graphCache: { get: () => null, set() {} } },
+    '../graph-splice': { spliceHistory: () => null },
+    '../ref-menus': loadSource(git('ref-menus.ts'), {}),
+    './graphSync.svelte': { createGraphSync: () => ({}) },
+  });
+  const d = src.createGraphData({ repoId: 'r1', onstatus() {}, graphVisible: () => true });
+  assert.equal(await d.loadUntil('ABCDEF0'), true);
+  assert.equal(urls.length, 1);
+  assert.match(urls[0], /until=ABCDEF0/);
+  assert.equal(d.heldSha('abcdef0'), full);
+  assert.equal(d.heldSha('abcdef9'), null);
+});
