@@ -262,6 +262,41 @@ impl Stage<'_> {
             .collect();
         let folder = cwd.clone().unwrap_or_else(|| PathBuf::from(&self.run.cwd));
         let mut verdicts = Vec::new();
+        let mut pending = pending;
+        if scope.revert {
+            // A command naming a file the change added cannot fail "without
+            // the change" in a way that says anything about the test.
+            pending.retain(|c| {
+                let command = c.command.as_deref().unwrap_or_default();
+                let (dir, rest) = match command.split_once("&&") {
+                    Some((cd, rest)) if cd.trim_start().starts_with("cd ") => {
+                        (command_folder(command).unwrap_or_default(), rest)
+                    }
+                    _ => (String::new(), command),
+                };
+                let added = (rest.split_whitespace())
+                    .map(|t| t.split("::").next().unwrap_or(t))
+                    .find(|t| t.contains('/') && !t.starts_with('-') && !folder.join(&dir).join(t).exists());
+                let Some(path) = added else {
+                    return true;
+                };
+                let summary = format!(
+                    "Not applicable: `{path}` does not exist without the change; the test was added by this task."
+                );
+                let verdict = Verdict {
+                    passed: false,
+                    kind: EvidenceKind::Command,
+                    summary,
+                    command: None,
+                    exit_code: None,
+                    output_tail: String::new(),
+                    value: None,
+                    api: None,
+                };
+                verdicts.push((c.clone(), verdict, Vec::new(), None));
+                false
+            });
+        }
         for (chunk, batch) in batches(&pending).iter().enumerate() {
             let key = format!("verifier-{tag}-{chunk}-{}", digest(batch)?);
             // An api check's service listens on a port the daemon chose free

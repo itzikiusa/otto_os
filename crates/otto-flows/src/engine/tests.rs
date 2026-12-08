@@ -7070,6 +7070,28 @@ async fn checks_sharing_a_command_are_verified_in_one_turn() {
 }
 
 #[tokio::test]
+async fn a_flagged_test_the_task_added_is_not_run_with_the_change_reverted() {
+    let how = format!("Run it. {}", super::tasks::REVERT_CHECK);
+    let checklist = json!([{"title":"New case passes","kind":"command","priority":"high",
+        "command":"pytest tests/test_new.py","how":how}]);
+    // Run on the base tree, the missing file would fail it: a false "yes".
+    let executor = checklist_executor(
+        plan(checklist, true, json!({})),
+        Arc::new(|turn, n, ids, count| {
+            let rows = ids.iter().map(|id| json!({"id":id,"passed":true})).collect();
+            let exit = i32::from(count == 2);
+            let ran = observed("pytest tests/test_new.py", exit, "out");
+            verifier_output(turn, n, rows, vec![ran])
+        }),
+    );
+    let (svc, id, _fs) = start_checklist_run(executor.clone(), json!({})).await;
+    let done = until(&svc, &id, RunStatus::Completed).await;
+    let summary = &done.checks[0].evidence[1].summary;
+    assert!(summary.contains("Not applicable"), "{summary}");
+    assert!(!summary.contains(": yes"), "{summary}");
+}
+
+#[tokio::test]
 async fn a_flagged_test_is_confirmed_to_fail_with_the_change_reverted() {
     let how = format!("Run it. {}", super::tasks::REVERT_CHECK);
     let checklist = json!([{"title":"Tests pass","kind":"command","priority":"high",
