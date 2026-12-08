@@ -114,7 +114,7 @@ impl Driver for Stub {
             });
         }
         if s.contains("@@SESSION.sql_mode") {
-            return Ok(rows(vec![vec![json!(self.sql_mode)]]));
+            return Ok(rows(vec![vec![json!(self.sql_mode), json!(1_048_576)]]));
         }
         // Table `g`: `total` is generated, Postgres `id` is GENERATED ALWAYS.
         if s.contains("to_regclass('\"g\"')") {
@@ -409,6 +409,45 @@ async fn mysql_import_follows_no_backslash_escapes() {
             "{mode}: {ins:?}"
         );
     }
+}
+
+/// C-406: a batch closes before it passes 90 % of max_allowed_packet (1 MiB
+/// here), and a row that alone is larger fails with its row number.
+#[tokio::test]
+async fn mysql_import_batches_stay_under_max_allowed_packet() {
+    let (fx, stub, conn) = setup(Engine::Mysql, ConnectionKind::Mysql).await;
+    let wide = "w".repeat(600_000);
+    let body = format!("id,v\n1,{wide}\n2,{wide}\n3,{wide}\n");
+    let (res, _) = import_with(
+        &fx,
+        &conn,
+        Engine::Mysql,
+        body.as_bytes(),
+        "t",
+        Default::default(),
+    )
+    .await;
+    assert_eq!(res.unwrap().rows, 3);
+    let ins = inserts(&stub);
+    assert_eq!(ins.len(), 3, "one row per statement");
+    assert!(ins.iter().all(|s| s.len() <= 1_048_576 / 10 * 9));
+
+    let huge = "h".repeat(1_000_000);
+    let body = format!("id,v\n1,a\n2,{huge}\n");
+    let (res, _) = import_with(
+        &fx,
+        &conn,
+        Engine::Mysql,
+        body.as_bytes(),
+        "t",
+        Default::default(),
+    )
+    .await;
+    let err = res.unwrap_err().to_string();
+    assert!(
+        err.contains("file row 3 is larger than the server's max_allowed_packet"),
+        "{err}"
+    );
 }
 
 /// C-414: progress after each batch, with the running totals.
