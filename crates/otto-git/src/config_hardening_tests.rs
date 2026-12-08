@@ -454,3 +454,24 @@ async fn a_missing_git_binary_is_a_typed_error() {
         "{err:?}"
     );
 }
+
+/// G-138: a pre-commit hook's whole report reaches the person as a 409.
+#[tokio::test]
+async fn a_failing_hook_returns_its_whole_output() {
+    let (_tmp, repo) = repo();
+    let hook = repo.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nfor i in $(seq 1 30); do echo \"lint error $i\"; done\nexit 1\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(repo.join("f.txt"), "x").unwrap();
+    sh(&repo, &["add", "f.txt"]);
+    let git = LocalGit::new(&repo);
+    for err in [
+        git.commit_signed("c", false, None).await.unwrap_err(),
+        git.commit("c", false).await.unwrap_err(),
+    ] {
+        let otto_core::Error::Conflict(m) = &err else { panic!("{err:?}") };
+        assert!(m.contains("lint error 1\n") && m.contains("lint error 30"), "{m}");
+    }
+}

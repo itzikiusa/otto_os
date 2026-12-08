@@ -21,7 +21,9 @@ mod labels;
 mod status;
 pub(crate) use askpass::AskPass;
 use diff_flags::note_renames;
-pub(crate) use errors::{is_missing_remote_ref, push_err, unborn_or_err, upstream_err};
+pub(crate) use errors::{
+    is_missing_remote_ref, local_write_err, push_err, unborn_or_err, upstream_err,
+};
 pub use errors::{PUSH_LEASE_REFUSED, PUSH_REJECTED};
 
 /// Result of a pull that may have merged with conflicts. `conflicted_files` is
@@ -4148,7 +4150,7 @@ impl LocalGit {
     pub(crate) async fn run_locked(&self, args: &[&str]) -> Result<()> {
         let (ok, out, err, code) = self.run_raw_retry_lock(args).await?;
         if !ok {
-            let e = upstream_err(&err, &out, code);
+            let e = local_write_err(&err, &out, code, verb_of(args));
             tracing::warn!(
                 repo = %self.repo_path.display(),
                 verb = verb_of(args),

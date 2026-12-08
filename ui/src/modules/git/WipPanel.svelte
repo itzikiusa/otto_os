@@ -114,7 +114,7 @@
    *  — an explicit `sign` overrides the config without writing it. */
   let signOn = $state(false);
   let signCfg = $state<CommitConfig | null>(null);
-  let committing = $state(false);
+  let committing = $state(false), commitError = $state<string | null>(null);
   let drafting = $state(false);
   /** When the agent's message landed — drives the byline above the fields. */
   let draftedAt = $state<number | null>(null);
@@ -767,14 +767,14 @@
       toasts.success('Committed', r.sha.slice(0, 8));
       if (subject === submittedSubject) subject = '';
       if (body === submittedBody) body = '';
-      draftedAt = null;
+      draftedAt = commitError = null;
       amend = false;
       onstatus(r.status);
       selectedPath = null;
       if (push && r.status.branch) pushed = { branch: r.status.branch, upstream: r.status.upstream };
       oncommitted(r.sha);
     } catch (e) {
-      toastError('Couldn’t commit the changes', e);
+      toasts.error('Couldn’t commit the changes', (commitError = loadErrorText(e)).split('\n')[0]);
     } finally {
       committing = false;
     }
@@ -822,7 +822,7 @@
   <WipComposer
     bind:subject bind:body bind:amend bind:signOn
     {amendSubject} {amendPublished} {drafting} {draftElapsed} {draftable} {draftedAt} draftPreview={previewShown ? draftPreview : ''} {draftError}
-    {committing} {canCommit} {commitHint} stagedCount={inStaged.length} totalCount={status.changes.length + hiddenUntracked} {pushTo} {signCfg} {signError} {repoId}
+    {committing} {canCommit} {commitHint} stagedCount={inStaged.length} totalCount={status.changes.length + hiddenUntracked} {pushTo} {signCfg} {signError} {repoId} {commitError} ondismisserror={() => (commitError = null)}
     onkey={commitKey} ondraft={draftMessage} onstopdraft={stopDraft} oncommit={(push) => void commit(push)}
     onoptions={() => (signCfg || signCfgLoading ? undefined : loadSignCfg(repoId))}
   />

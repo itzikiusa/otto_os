@@ -157,6 +157,36 @@ pub(crate) fn push_err(stderr: &str, stdout: &str, code: Option<i32>) -> Error {
     upstream_err(stderr, stdout, code)
 }
 
+/// A failed LOCAL write (commit, merge…): when git's message matches nothing
+/// known — typically a hook that refused — the person gets git's whole
+/// output (the last [`WRITE_ERR_LINES`] lines) as a 409, not one line under
+/// a 502 (G-138).
+pub(crate) fn local_write_err(stderr: &str, stdout: &str, code: Option<i32>, verb: &str) -> Error {
+    match upstream_err(stderr, stdout, code) {
+        Error::Upstream(_) => {
+            let lines: Vec<&str> = stderr
+                .lines()
+                .chain(stdout.lines())
+                .filter(|l| !l.trim().is_empty())
+                .collect();
+            let cut = lines.len().saturating_sub(WRITE_ERR_LINES);
+            let more = match cut {
+                0 => String::new(),
+                n => format!("… {n} earlier lines not shown\n"),
+            };
+            Error::Conflict(format!(
+                "git {verb} failed (exit {}):\n{more}{}",
+                code.map_or_else(|| "?".to_string(), |c| c.to_string()),
+                lines[cut..].join("\n")
+            ))
+        }
+        e => e,
+    }
+}
+
+/// Lines of output [`local_write_err`] keeps (a lint hook's report).
+const WRITE_ERR_LINES: usize = 200;
+
 /// A one-line next step for a remote op that failed on CREDENTIALS, appended
 /// to the error so "fatal: Authentication failed for …" says where to fix it.
 /// `None` for anything that isn't recognisably an auth failure.
