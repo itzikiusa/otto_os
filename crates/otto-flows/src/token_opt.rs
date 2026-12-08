@@ -656,6 +656,27 @@ pub(crate) async fn diff_stat(cwd: &Path, from: &str, to: &str) -> Result<String
     Ok(String::from_utf8_lossy(&stat).into_owned())
 }
 
+/// The blob of each of `paths` in `tree`; a path the tree lacks is absent.
+pub(crate) async fn blobs(
+    root: &Path,
+    tree: &str,
+    paths: &[String],
+) -> Result<std::collections::HashMap<String, String>> {
+    if paths.is_empty() {
+        return Ok(Default::default());
+    }
+    let mut args = vec!["ls-tree", "-r", "-z", tree, "--"];
+    args.extend(paths.iter().map(String::as_str));
+    let out = git(root, &args).await?;
+    Ok(String::from_utf8_lossy(&out)
+        .split_terminator('\0')
+        .filter_map(|row| {
+            let (meta, path) = row.split_once('\t')?;
+            Some((path.to_string(), meta.rsplit(' ').next()?.to_string()))
+        })
+        .collect())
+}
+
 pub(crate) async fn apply_slice(
     cwd: &Path,
     worker: &Path,

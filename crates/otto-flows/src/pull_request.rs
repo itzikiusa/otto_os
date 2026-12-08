@@ -2,14 +2,15 @@
 //! branch cut from the checkout's HEAD in a temporary worktree. The
 //! person's checkout is never committed in or switched.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use otto_core::{Error, Result, api::CreatePrReq, domain::User};
 
 use crate::api::FlowsCtx;
-use crate::engine::{FINAL_TREE, RepoCheckpoint, WRITTEN_PATHS};
-use crate::token_opt::{apply_patch, clip, git, remove_worktree};
+use crate::engine::{FINAL_TREE, RepoCheckpoint, WRITTEN_BLOBS};
+use crate::token_opt::{apply_patch, blobs, clip, git, remove_worktree};
 use crate::types::*;
 
 struct Plan {
@@ -56,19 +57,34 @@ async fn plan(ctx: &dyn FlowsCtx, user: &User, id: &str, req: &FlowPullRequestRe
     };
     let end: String = serde_json::from_value(end)?;
     // Only what the run's integrations wrote, never other edits in the checkout.
-    let written: Vec<String> = store
-        .checkpoint(id, WRITTEN_PATHS)
-        .await?
-        .map(serde_json::from_value)
-        .transpose()?
-        .unwrap_or_default();
-    let files = changed(&root, &base, &end, &written).await?;
-    // A changed file whose start already differed from HEAD mixes the
-    // person's uncommitted edits with the run's.
-    let blocked = match &clean_head {
+    let written: BTreeMap<String, String> = match store.checkpoint(id, WRITTEN_BLOBS).await? {
+        Some(written) => serde_json::from_value(written)?,
+        None if snap.tasks.iter().any(|t| t.status == TaskStatus::Done) => {
+            return Err(Error::Conflict(
+                "this run's tasks landed before Otto recorded the files they wrote".into(),
+            ));
+        }
+        None => BTreeMap::new(),
+    };
+    let paths: Vec<String> = written.keys().cloned().collect();
+    let files = changed(&root, &base, &end, &paths).await?;
+    // A changed file mixes the person's edits with the run's when its start
+    // already differed from HEAD, or when its end is not what the run last
+    // wrote there (the person edited it afterwards, or the run built on
+    // their edit).
+    let mut blocked = match &clean_head {
         Some(head) => changed(&root, head, &base, &files).await?,
         None => Vec::new(),
     };
+    let ended = blobs(&root, &end, &files).await?;
+    blocked.extend(
+        files
+            .iter()
+            .filter(|f| written.get(*f) != Some(&ended.get(*f).cloned().unwrap_or_default()))
+            .cloned(),
+    );
+    blocked.sort();
+    blocked.dedup();
     let found = ctx.flow_repo(user, &root).await?;
     let given = |v: &Option<String>| {
         v.as_deref()
@@ -146,7 +162,7 @@ pub(crate) async fn create(
     }
     if !p.blocked_files.is_empty() {
         return refuse(format!(
-            "these files had uncommitted edits before the flow started; commit your own work first: {}",
+            "these files mix your own edits with the flow's; open the pull request by hand: {}",
             clip(&p.blocked_files.join(", "), 1000)
         ));
     }

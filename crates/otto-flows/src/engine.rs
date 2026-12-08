@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -7,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::service::{FlowsService, checkpoint};
-use crate::token_opt::{build_context_digest, clip, git_root, is_owned, tree};
+use crate::token_opt::{blobs, build_context_digest, clip, git_root, is_owned, tree};
 use crate::types::*;
 
 mod agents;
@@ -859,27 +860,46 @@ impl Stage<'_> {
             .await
     }
 
-    /// Mark task `key` integrated, adding the paths it wrote into the
-    /// checkout to the run's record, which its pull request carries.
-    async fn integrated(&self, key: &str, (end, paths): (String, Vec<String>)) -> Result<()> {
-        let mut written: Vec<String> = self
+    /// Mark task `key` (started from tree `base`) integrated, recording for
+    /// each path it wrote into the checkout the blob it left there, or
+    /// [`MIXED`] when it built on content that was neither the run's start
+    /// nor the run's own last write: the person's edit.
+    async fn integrated(
+        &self,
+        key: &str,
+        base: &str,
+        (end, paths): (String, Vec<String>),
+    ) -> Result<()> {
+        let mut written: BTreeMap<String, String> = self
             .service
             .store
-            .checkpoint(&self.run.id, WRITTEN_PATHS)
+            .checkpoint(&self.run.id, WRITTEN_BLOBS)
             .await?
             .map(serde_json::from_value)
             .transpose()?
             .unwrap_or_default();
-        written.extend(paths);
-        written.sort();
-        written.dedup();
+        if let (Some(root), Some(start)) = (&self.repo.root, &self.repo.baseline) {
+            let root = Path::new(root);
+            let (start, before, after) = tokio::try_join!(
+                blobs(root, start, &paths),
+                blobs(root, base, &paths),
+                blobs(root, &end, &paths)
+            )?;
+            for path in paths {
+                let blob = |m: &HashMap<String, String>| m.get(&path).cloned().unwrap_or_default();
+                let ours =
+                    blob(&before) == blob(&start) || written.get(&path) == Some(&blob(&before));
+                let left = if ours { blob(&after) } else { MIXED.into() };
+                written.insert(path, left);
+            }
+        }
         let key = self.key(&format!("{key}-integrated"));
         self.service
             .store
             .change(&self.run.id, |snap, out| {
                 if self.live(snap) {
                     checkpoint(out, &key, &end);
-                    checkpoint(out, WRITTEN_PATHS, &written);
+                    checkpoint(out, WRITTEN_BLOBS, &written);
                 }
                 Ok(())
             })
@@ -914,8 +934,11 @@ impl Stage<'_> {
 
 /// The checkpoint of the tree a run ended on, which its pull request carries.
 pub(crate) const FINAL_TREE: &str = "final-tree";
-/// The checkpoint of the repository paths the run's integrations wrote.
-pub(crate) const WRITTEN_PATHS: &str = "written-paths";
+/// The checkpoint of the repository paths the run's integrations wrote,
+/// each with the blob the run last left there (`""` when it deleted it).
+pub(crate) const WRITTEN_BLOBS: &str = "written-blobs";
+/// A written path's blob when the run built on the person's edit of it.
+pub(crate) const MIXED: &str = "mixed";
 
 /// Before and after of every metric check that measured a value.
 fn measured(checks: &[ThreadFlowCheck]) -> Vec<ComparisonMetric> {

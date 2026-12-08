@@ -82,7 +82,7 @@
 
         {#if blocked.length > 0}
           <div class="fpr-blocked" data-testid="flow-pr-blocked">
-            <p><Icon name="warning" size={13} /> {plural(blocked.length, 'file')} already had your uncommitted edits when the flow started, mixed now with the flow’s. Commit your own work first, or open the pull request by hand.</p>
+            <p><Icon name="warning" size={13} /> {plural(blocked.length, 'file')} mix your own edits, made before or during the flow, with the flow’s. Open the pull request by hand.</p>
             <ul class="fpr-files">{#each blocked as f (f)}<li class="mono">{f}</li>{/each}</ul>
           </div>
         {/if}

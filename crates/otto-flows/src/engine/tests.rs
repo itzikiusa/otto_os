@@ -6531,6 +6531,9 @@ async fn review_fixes_run_one_at_a_time_and_may_write_their_tests() {
                         "test/a_test.rs",
                         &format!("{}assert!(true);\n", before.unwrap_or_default()),
                     );
+                    // It builds on the person's edit of b.txt.
+                    let theirs = std::fs::read_to_string(turn.cwd.join("b.txt")).unwrap();
+                    write("b.txt", &format!("{theirs}fixed\n"));
                     json!({"summary":"Changed test/a_test.rs."})
                 }
                 _ => json!({"summary":"report","findings":[]}),
@@ -6593,10 +6596,33 @@ async fn review_fixes_run_one_at_a_time_and_may_write_their_tests() {
     );
     assert_eq!(
         std::fs::read_to_string(repo.join("b.txt")).unwrap(),
-        "person edit\n"
+        "person edit\nfixed\n"
     );
-    let written = svc.store.checkpoint(&id, WRITTEN_PATHS).await.unwrap();
-    assert_eq!(written, Some(json!(["src/a.rs", "test/a_test.rs"])));
+    let written: BTreeMap<String, String> = serde_json::from_value(
+        svc.store
+            .checkpoint(&id, WRITTEN_BLOBS)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        written.keys().collect::<Vec<_>>(),
+        ["b.txt", "src/a.rs", "test/a_test.rs"]
+    );
+    // b.txt holds the person's edit under the fix: kept out of the PR.
+    let ctx = Arc::new(PrCtx(
+        svc,
+        Arc::new(AnyRole),
+        Mutex::default(),
+        Default::default(),
+    ));
+    let (_, preview) = post_pr(ctx, &id, json!({"dry_run":true})).await;
+    assert_eq!(
+        preview["files"],
+        json!(["b.txt", "src/a.rs", "test/a_test.rs"])
+    );
+    assert_eq!(preview["blocked_files"], json!(["b.txt"]));
 }
 
 #[tokio::test]
@@ -6924,6 +6950,51 @@ async fn a_file_dirty_before_the_run_blocks_its_pull_request() {
             .run
             .pull_requests
             .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_file_the_person_edited_after_the_run_wrote_it_blocks_the_pull_request() {
+    let (svc, id, _fs, repo) = finished_run_with_remote(&["a.txt", "docs/a.md"]).await;
+    let ctx = Arc::new(PrCtx(
+        svc.clone(),
+        Arc::new(AnyRole),
+        Mutex::default(),
+        Default::default(),
+    ));
+    std::fs::write(repo.join("a.txt"), "done by the flow\nand by me\n").unwrap();
+    let end = crate::token_opt::tree(&repo).await.unwrap();
+    svc.store
+        .change(&id, |_, out| {
+            checkpoint(out, FINAL_TREE, &end);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (_, preview) = post_pr(ctx.clone(), &id, json!({"dry_run":true})).await;
+    assert_eq!(preview["files"], json!(["a.txt", "docs/a.md"]));
+    assert_eq!(preview["blocked_files"], json!(["a.txt"]));
+    let (status, error) = post_pr(ctx.clone(), &id, json!({})).await;
+    assert_eq!(status, axum::http::StatusCode::CONFLICT);
+    assert!(
+        error["message"].as_str().unwrap().contains("a.txt"),
+        "{error}"
+    );
+    assert!(ctx.2.lock().unwrap().is_empty());
+    // A run whose tasks landed with no record of what they wrote is refused.
+    sqlx::query("DELETE FROM thread_flow_events WHERE kind = 'checkpoint' AND json_extract(payload_json, '$.key') = ?")
+        .bind(WRITTEN_BLOBS)
+        .execute(svc.store.pool.writer())
+        .await
+        .unwrap();
+    let (status, error) = post_pr(ctx, &id, json!({"dry_run":true})).await;
+    assert_eq!(status, axum::http::StatusCode::CONFLICT);
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("before Otto recorded"),
+        "{error}"
     );
 }
 
