@@ -87,6 +87,10 @@ export interface ConflictFile {
   path: string;
   is_binary: boolean;
   segments: ConflictSegment[];
+  /** The sides as git's index holds them (base/ours/theirs), independent of the
+   *  markers in the working file (G-254). A side is null when absent, binary or
+   *  over 1 MiB; the whole field is absent on older daemons. */
+  stages?: { base: string | null; ours: string | null; theirs: string | null };
 }
 
 /** `POST /repos/{id}/conflict/resolve` — send `content` (the rebuilt file), or

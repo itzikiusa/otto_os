@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::{FixedOffset, TimeZone};
 use git2::{BranchType, ObjectType, Oid, Repository, Sort, TreeWalkMode, TreeWalkResult};
-use otto_core::api::{CommitInfo, OpStep, RefBranch, RefTag, RefsResp, StashInfo, WorktreeInfo};
+use otto_core::api::{
+    CommitInfo, ConflictStages, OpStep, RefBranch, RefTag, RefsResp, StashInfo, WorktreeInfo,
+};
 use otto_core::{Error, Result};
 
 use crate::local::{is_full_oid, off_runtime, LocalGit, ResolvedBase};
@@ -385,6 +387,38 @@ pub(crate) async fn rebase_step(root: PathBuf, conflicted: bool) -> Option<OpSte
             sha,
             subject,
             reason: reason.to_string(),
+        })
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// A conflicted path's index stages as text (G-254), read with libgit2 so the
+/// sides survive hand-edited or deleted markers. `None` when `path` is not
+/// conflicted.
+pub(crate) async fn conflict_stages(root: PathBuf, path: String) -> Option<ConflictStages> {
+    const CAP: usize = 1 << 20;
+    off_runtime(usize::MAX, move || {
+        let repo = Repository::open(&root).ok()?;
+        let index = repo.index().ok()?;
+        let c = index.conflicts().ok()?.flatten().find(|c| {
+            [&c.ancestor, &c.our, &c.their]
+                .into_iter()
+                .flatten()
+                .any(|e| e.path == path.as_bytes())
+        })?;
+        let text = |e: &Option<git2::IndexEntry>| {
+            let blob = repo.find_blob(e.as_ref()?.id).ok()?;
+            let bytes = blob.content();
+            (bytes.len() <= CAP && !bytes.contains(&0))
+                .then(|| std::str::from_utf8(bytes).ok().map(str::to_string))
+                .flatten()
+        };
+        Some(ConflictStages {
+            base: text(&c.ancestor),
+            ours: text(&c.our),
+            theirs: text(&c.their),
         })
     })
     .await
@@ -2072,6 +2106,40 @@ mod tests {
         assert!(super::rebase_step(tmp.path().to_path_buf(), false)
             .await
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn conflict_sides_come_from_the_index_not_the_markers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("repo");
+        git(tmp.path(), &["init", "-q", "-b", "main", "repo"]);
+        std::fs::write(dir.join("f"), "base\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-qm", "base"]);
+        git(&dir, &["switch", "-qc", "feat"]);
+        std::fs::write(dir.join("f"), "theirs\n").unwrap();
+        git(&dir, &["commit", "-qam", "feat"]);
+        git(&dir, &["switch", "-q", "main"]);
+        std::fs::write(dir.join("f"), "ours\n").unwrap();
+        git(&dir, &["commit", "-qam", "main"]);
+        let merge = std::process::Command::new("git")
+            .current_dir(&dir)
+            .args(["-c", "merge.conflictStyle=zdiff3", "merge", "feat"])
+            .output()
+            .unwrap();
+        assert!(!merge.status.success(), "conflicts");
+        // The person deletes the markers by hand.
+        std::fs::write(dir.join("f"), "hand edit\n").unwrap();
+
+        let cf = crate::local::LocalGit::new(&dir)
+            .conflict_file("f")
+            .await
+            .unwrap();
+        let s = cf.stages.expect("three sides from the index");
+        assert_eq!(s.base.as_deref(), Some("base\n"));
+        assert_eq!(s.ours.as_deref(), Some("ours\n"));
+        assert_eq!(s.theirs.as_deref(), Some("theirs\n"));
+        assert!(super::conflict_stages(dir, "other".into()).await.is_none());
     }
 
     #[tokio::test]

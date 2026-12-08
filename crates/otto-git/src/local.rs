@@ -4701,6 +4701,7 @@ impl LocalGit {
                 } else {
                     crate::parse::parse_conflict_segments(&String::from_utf8_lossy(&bytes))
                 },
+                stages: crate::plumbing::conflict_stages(self.repo_path.clone(), path.into()).await,
             },
             fingerprint,
         ))

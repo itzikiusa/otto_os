@@ -751,6 +751,19 @@ pub struct ConflictFile {
     pub path: String,
     pub is_binary: bool,
     pub segments: Vec<ConflictSegment>,
+    /// The three sides as git's index holds them (stage 1 base, 2 ours,
+    /// 3 theirs), independent of the markers in the working file (G-254).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stages: Option<ConflictStages>,
+}
+
+/// One conflicted path's index stages as text. A side is `None` when that
+/// stage is absent (added/deleted on one side), binary or over 1 MiB.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ConflictStages {
+    pub base: Option<String>,
+    pub ours: Option<String>,
+    pub theirs: Option<String>,
 }
 
 /// `POST /repos/{id}/conflict/resolve` — resolve one conflicted file and stage
