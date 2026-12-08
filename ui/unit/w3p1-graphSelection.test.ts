@@ -219,3 +219,20 @@ test('G-335: revealing an abbreviated sha selects and scrolls to the full commit
   assert.equal(sel.selectedSha, 's12');
   assert.ok(log.includes('scroll s12'), log.join(', '));
 });
+
+test('G-546: paging keys move a viewport at a time, Home/End reach the ends, other keys are ignored', () => {
+  const { vp } = viewport(3000);
+  // 640 px at 32 px rows: 20 rows, one kept for context.
+  assert.equal(vp.keyTarget('PageDown', 0), 19);
+  assert.equal(vp.keyTarget('PageDown', 2995), 2999);
+  assert.equal(vp.keyTarget('PageUp', 10), 0);
+  assert.equal(vp.keyTarget('Home', 1500), 0);
+  assert.equal(vp.keyTarget('End', 3), 2999);
+  assert.equal(vp.keyTarget('ArrowDown', -1), 0);
+  assert.equal(vp.keyTarget('ArrowUp', 0), -1);
+  assert.equal(vp.keyTarget('Enter', 3), null);
+  // 300th commit from the top in 16 PageDowns.
+  let at = 0;
+  for (let i = 0; i < 16; i++) at = vp.keyTarget('PageDown', at)!;
+  assert.ok(at >= 299, String(at));
+});

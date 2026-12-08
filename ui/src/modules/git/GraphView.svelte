@@ -145,11 +145,14 @@
     initialSelection: cachedUi ? { selectedSha: cachedUi.selectedSha, wipSelected: cachedUi.wipSelected } : undefined,
     onselectionchange: (s) => graphCache.patchUi(repoId, s),
   });
+  /** One Tab stop in the list (G-546): the selected row, else the first rendered one. */
+  const tabSha = $derived(
+    vp.visibleRows.some((r) => r.commit.sha === sel.selectedSha) ? sel.selectedSha : vp.visibleRows[0]?.commit.sha,
+  );
   function moveGraphSelection(e: KeyboardEvent, sha: string | null): void {
-    const step = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0;
-    if (!step || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+    const next = vp.keyTarget(e.key, vp.rowIndex(sha));
+    if (next === null || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
     e.preventDefault();
-    const next = vp.rowIndex(sha) + step;
     const commit = vp.laneRows[next]?.commit;
     if (commit) {
       if (commit.sha !== sel.selectedSha) sel.selectCommit(commit, { quiet: detailSheet });
@@ -521,7 +524,7 @@
       {/if}
     </div>
 
-    <button use:rowMenu class="graph-select" title={row.commit.subject} aria-label={row.commit.subject} aria-pressed={isSelected} onclick={() => sel.selectCommit(row.commit)} onkeydown={(e) => moveGraphSelection(e, row.commit.sha)} oncontextmenu={(e) => commitMenu(e, row.commit)}>
+    <button use:rowMenu class="graph-select" tabindex={row.commit.sha === tabSha ? 0 : -1} title={row.commit.subject} aria-label={row.commit.subject} aria-pressed={isSelected} onclick={() => sel.selectCommit(row.commit)} onkeydown={(e) => moveGraphSelection(e, row.commit.sha)} oncontextmenu={(e) => commitMenu(e, row.commit)}>
     <svg class="gutter" width={svgW} height={rowH} style="flex-shrink: 0; width: {svgW}px;">
       <!-- Lane lines (behind the node). Each segment gets an invisible WIDE
            companion stroke carrying the <title>: the real line is 1.5px, far

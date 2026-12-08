@@ -233,7 +233,22 @@ export function createGraphViewport(h: GraphViewportHost) {
     (target ?? el).focus({ preventScroll: true });
   }
 
+  /** The row a navigation key moves to from row `from` (-1 = the WIP row);
+   *  null for any other key (G-546: paging keys beside the arrows). */
+  function keyTarget(key: string, from: number): number | null {
+    const last = laneRows.length - 1;
+    const page = Math.max(1, Math.floor((panelEl?.clientHeight ?? 0) / rowH) - 1);
+    if (key === 'ArrowDown') return from + 1;
+    if (key === 'ArrowUp') return from - 1;
+    if (key === 'PageDown') return Math.min(last, from + page);
+    if (key === 'PageUp') return Math.max(0, from - page);
+    if (key === 'Home') return 0;
+    if (key === 'End') return last;
+    return null;
+  }
+
   return {
+    keyTarget,
     get panelEl() { return panelEl; },
     set panelEl(v: HTMLDivElement | null) { panelEl = v; },
     get topSpacerEl() { return topSpacerEl; },
