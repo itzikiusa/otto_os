@@ -319,8 +319,8 @@ test('Visual is a mode of the query tab: switches and a reload keep text and can
     await page.screenshot({ path: `${shots}/visual-mode-${s}.png` });
   }
   await page.emulateMedia({ colorScheme: 'light' });
+  await page.getByTestId('qb-tables-toggle').click(); // closed first: as a sheet it would cover the canvas
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.keyboard.press('Escape'); // the table sheet would cover the canvas
   await expect(page.getByRole('dialog', { name: 'Tables' })).toHaveCount(0);
   await page.screenshot({ path: `${shots}/visual-mode-390.png` });
 });
