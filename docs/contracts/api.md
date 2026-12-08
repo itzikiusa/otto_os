@@ -7710,6 +7710,7 @@ gives every user implicit membership.
 | PATCH | `/thread-flows/{run_id}/tasks/{tid}` | `{status?, review_notes?, skill_checks?}`. Returns the task. |
 | POST | `/thread-flows/{run_id}/checks` | `AddFlowCheckReq`. Returns `201` and the check (source `user`). |
 | PATCH | `/thread-flows/{run_id}/checks/{cid}` | `UpdateFlowCheckReq`. Returns the check. |
+| GET | `/thread-flows/{run_id}/checks/{cid}/evidence/{round}/{name}` | Agents View. One evidence file the verifier produced for that check and round (a name listed in that round's `CheckEvidence.files`): PNG, JPEG, GIF, WebP, JSON or text, at most 5 MB, served with its content type and `nosniff`. `404` for any other name. Files are kept with the run. |
 | POST | `/thread-flows/{run_id}/findings` | `ReportFlowFindingReq`. Returns the finding with fingerprint and dedup disposition. |
 | PATCH | `/thread-flows/{run_id}/findings/{fid}` | `{status, verifier_note?, assigned_task_id?, duplicate_of?}`. Returns the finding. |
 | POST | `/thread-flows/heavy-lock/acquire` | `{run_id, agent_id, command_label, timeout_secs?}`. Returns `{lease_id, wait_secs}`. |

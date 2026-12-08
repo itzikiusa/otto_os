@@ -142,7 +142,7 @@ impl Stage<'_> {
         // only carry what changed; separate counters bound each kind.
         let mut thread = job.thread.clone();
         let mut follow_up: Option<FollowUp> = None;
-        let mut prior_commands: Vec<String> = Vec::new();
+        let mut prior_commands = Vec::new();
         let (mut format_retries, mut clarifications, mut transient) = (0, 0, 0);
         loop {
             let Some(snap) = self.when_runnable().await? else {
@@ -167,7 +167,7 @@ impl Stage<'_> {
             let Some(mut output) = self.execute(&job, prompt, snap, thread.clone()).await? else {
                 return Ok(None);
             };
-            prior_commands.append(&mut output.completed_commands);
+            prior_commands.append(&mut output.commands);
             if output.session_id.is_some() {
                 thread.clone_from(&output.session_id);
             }
@@ -264,7 +264,12 @@ impl Stage<'_> {
             let receipt = Receipt {
                 report,
                 session: output.session_id,
-                completed_commands: prior_commands,
+                completed_commands: prior_commands
+                    .iter()
+                    .filter(|c| c.passed)
+                    .map(|c| c.command.clone())
+                    .collect(),
+                commands: prior_commands,
             };
             let saved = self
                 .service

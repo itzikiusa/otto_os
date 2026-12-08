@@ -398,6 +398,7 @@ fn private_excludes() -> Vec<String> {
             "*.key",
             "*.p12",
             "[.]DS_Store",
+            "[.]otto-flow-evidence/**",
         ])
         .map(|path| format!(":(exclude,glob)**/{path}"))
         .collect()
@@ -406,6 +407,7 @@ fn private_excludes() -> Vec<String> {
 fn private_artifact(path: &str) -> bool {
     let leaf = path.rsplit('/').next().unwrap_or_default();
     leaf == ".env"
+        || path.split('/').any(|part| part == ".otto-flow-evidence")
         || leaf.starts_with(".env.")
         || leaf == ".DS_Store"
         || Path::new(leaf)

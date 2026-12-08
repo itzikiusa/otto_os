@@ -27,6 +27,8 @@ pub struct FlowsService {
     pub(crate) executor: Arc<dyn FlowAgentExecutor>,
     pub(crate) lock: Arc<HeavyLockManager>,
     pub(crate) worktrees: PathBuf,
+    /// Copied verification evidence: `<run>/<check>/<round>/<file>`.
+    pub(crate) evidence: PathBuf,
     presets_seeded: OnceCell<()>,
     ready: OnceCell<()>,
     jobs: Mutex<HashMap<Id, CancelSignal>>,
@@ -49,6 +51,7 @@ impl FlowsService {
             store: Store::new(pool, events),
             executor,
             lock: Arc::default(),
+            evidence: worktrees.with_file_name("thread-flow-evidence"),
             worktrees,
             presets_seeded: OnceCell::new(),
             ready: OnceCell::new(),
@@ -183,6 +186,16 @@ impl FlowsService {
                 // Retry cleanup for Completed/Cancelled runs and garbage-collect
                 // abandoned Failed runs' worktrees older than 7 days so disk
                 // space cannot grow unbounded.
+                // Evidence goes with its run.
+                if let Ok(mut dirs) = tokio::fs::read_dir(&self.evidence).await {
+                    while let Ok(Some(dir)) = dirs.next_entry().await {
+                        if let Some(id) = dir.file_name().to_str()
+                            && matches!(self.store.run(id).await, Err(Error::NotFound(_)))
+                        {
+                            let _ = tokio::fs::remove_dir_all(dir.path()).await;
+                        }
+                    }
+                }
                 let gc_cutoff = Utc::now() - chrono::Duration::days(7);
                 if let Ok(mut dirs) = tokio::fs::read_dir(&self.worktrees).await {
                     while let Ok(Some(dir)) = dirs.next_entry().await {
@@ -1104,6 +1117,7 @@ impl FlowsService {
         actor: &str,
         req: UpdateFlowCheckReq,
     ) -> Result<ThreadFlowCheck> {
+        let req_status = req.status.is_some();
         let (check, resume) = self
             .store
             .change(id, |snap, _| {
@@ -1209,13 +1223,43 @@ impl FlowsService {
                 check.updated_at = now;
                 let check = check.clone();
                 validate_check(snap, &check)?;
-                Ok((check, decided && resume_waiting(snap)))
+                // A not-relevant mark can release Summary's wait as a decision does.
+                Ok((check, (decided || req_status) && resume_waiting(snap)))
             })
             .await?;
         if resume {
             self.launch(id).await;
         }
         Ok(check)
+    }
+
+    pub(crate) fn evidence_dir(&self, run: &str, check: &str, round: u32) -> PathBuf {
+        self.evidence.join(run).join(check).join(round.to_string())
+    }
+
+    /// One copied evidence file of a check and its content type.
+    pub async fn evidence_file(
+        &self,
+        id: &str,
+        cid: &str,
+        round: u32,
+        name: &str,
+    ) -> Result<(Vec<u8>, &'static str)> {
+        let snap = self.store.snapshot(id).await?;
+        let known = snap.checks.iter().any(|c| {
+            c.id == cid
+                && c.evidence
+                    .iter()
+                    .any(|e| e.round == round && e.files.iter().any(|f| f == name))
+        });
+        let kind = crate::engine::evidence_type(name);
+        let (true, Some(kind)) = (known, kind) else {
+            return Err(Error::NotFound("evidence file".into()));
+        };
+        let bytes = tokio::fs::read(self.evidence_dir(id, cid, round).join(name))
+            .await
+            .map_err(|_| Error::NotFound("evidence file".into()))?;
+        Ok((bytes, kind))
     }
 
     pub async fn report_finding(
@@ -1573,12 +1617,19 @@ pub(crate) fn blocking_questions(snap: &FlowRunSnapshot) -> bool {
 /// Move a waiting run back to running once nothing needs the person: no
 /// blocking question open and no check waiting for a decision.
 fn resume_waiting(snap: &mut FlowRunSnapshot) -> bool {
+    // Summary waits until every human check has its verdict.
+    let at_summary = snap
+        .steps
+        .iter()
+        .find(|step| Some(&step.id) == snap.run.current_step_id.as_ref())
+        .and_then(|step| snap.run.config.steps.get(step.step_order))
+        .is_some_and(|spec| spec.kind == StepKind::FinalSummary);
     let resume = snap.run.status == RunStatus::WaitingInput
         && !blocking_questions(snap)
-        && !snap
-            .checks
-            .iter()
-            .any(|c| c.status == CheckStatus::NeedsDecision);
+        && !snap.checks.iter().any(|c| {
+            c.status == CheckStatus::NeedsDecision
+                || (at_summary && c.kind == CheckKind::Human && c.status == CheckStatus::Pending)
+        });
     if resume {
         snap.run.status = RunStatus::Running;
         if let Some(step) = snap

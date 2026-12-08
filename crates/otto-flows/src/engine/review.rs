@@ -204,7 +204,7 @@ impl Stage<'_> {
 
     /// A flow whose working copy still matches its starting snapshot and
     /// that has completed no task. A read-only flow never changes it.
-    async fn untouched(&self, stamp: Option<&str>) -> Result<bool> {
+    pub(super) async fn untouched(&self, stamp: Option<&str>) -> Result<bool> {
         if self.run.config.read_only {
             return Ok(true);
         }
@@ -642,7 +642,7 @@ impl Stage<'_> {
             .await
     }
 
-    async fn fix_batch(&self, tasks: Vec<ThreadFlowTask>) -> Result<bool> {
+    pub(super) async fn fix_batch(&self, tasks: Vec<ThreadFlowTask>) -> Result<bool> {
         let capacity = if self.repo.root.is_some() && self.run.config.max_worktrees > 1 {
             self.run.config.max_worktrees.min(self.parallel_agents())
         } else {

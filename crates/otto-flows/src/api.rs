@@ -50,6 +50,10 @@ pub fn api_router(ctx: Arc<dyn FlowsCtx>) -> Router {
         .route("/thread-flows/{run_id}/tasks/{tid}", patch(update_task))
         .route("/thread-flows/{run_id}/checks", post(add_check))
         .route("/thread-flows/{run_id}/checks/{cid}", patch(update_check))
+        .route(
+            "/thread-flows/{run_id}/checks/{cid}/evidence/{round}/{name}",
+            get(evidence_file),
+        )
         .route("/thread-flows/{run_id}/findings", post(report_finding))
         .route(
             "/thread-flows/{run_id}/findings/{fid}",
@@ -498,6 +502,37 @@ async fn update_check(
             .update_check(&run, &check, &user.id, req)
             .await?,
     ))
+}
+
+async fn evidence_file(
+    State(ctx): State<Arc<dyn FlowsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Path((run, check, round, name)): Path<(Id, Id, u32, String)>,
+    Query(scope): Query<WorkspaceQuery>,
+) -> ApiResult<Response> {
+    scoped_run_access(
+        &*ctx,
+        &user,
+        auth.as_deref(),
+        &run,
+        WorkspaceRole::Viewer,
+        scope.workspace_id.as_ref(),
+    )
+    .await?;
+    let (bytes, kind) = ctx
+        .flows()
+        .evidence_file(&run, &check, round, &name)
+        .await?;
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, kind),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (axum::http::header::CACHE_CONTROL, "private, max-age=3600"),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 async fn report_finding(

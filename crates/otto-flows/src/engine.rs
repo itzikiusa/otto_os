@@ -13,6 +13,9 @@ use crate::types::*;
 mod agents;
 mod review;
 mod tasks;
+mod verify;
+
+pub(crate) use verify::evidence_type;
 
 fn null_as_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
 where
@@ -48,6 +51,8 @@ pub(crate) struct Report {
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) checklist: Vec<CheckDraft>,
     pub(crate) stages: Option<StageChoices>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) triage: Vec<TriageDraft>,
 }
 
 /// A blueprint task: the task plus what its worker should know.
@@ -150,12 +155,34 @@ pub(crate) struct QuestionDraft {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct GateCheck {
+    /// A checklist check's id (verifier replies); empty for gate checks.
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) id: String,
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) command: String,
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) passed: bool,
-    #[serde(deserialize_with = "null_as_default")]
+    #[serde(alias = "note", deserialize_with = "null_as_default")]
     pub(crate) evidence: String,
+    /// Evidence files under `.otto-flow-evidence/<check id>/`.
+    #[serde(deserialize_with = "crate::types::lenient_strings")]
+    pub(crate) files: Vec<String>,
+}
+
+/// A triage row for a stuck check.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct TriageDraft {
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) id: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) why: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) to_fix: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) effort: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) risk: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -177,6 +204,9 @@ struct Receipt {
     session: Option<Id>,
     #[serde(default)]
     completed_commands: Vec<String>,
+    /// Every command observed, with exit code and output (verifier turns).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    commands: Vec<crate::executor::ObservedCommand>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -448,17 +478,37 @@ impl Stage<'_> {
                 Ok(self.verify(round, &format!("verify-{round}")).await?.then(|| format!("Review round {round} verified.")))
             }
             FixLoop => self.fix_loop().await,
-            FinalSummary => self.final_summary().await,
-            VerifyGate => match self.gate("gate").await? {
-                review::GateOutcome::Passed => Ok(Some("Build/test gate passed.".into())),
-                review::GateOutcome::SkippedNoCheckout => Ok(Some(
-                    "Build/test gate skipped (read-only flow outside a Git checkout).".into(),
-                )),
-                review::GateOutcome::PreExisting(reason) => Ok(Some(format!(
-                    "Build/test gate: checks already fail on the working copy this flow started from; continuing. {reason}"
-                ))),
-                review::GateOutcome::Cancelled => Ok(None),
-            },
+            FinalSummary => {
+                if !Box::pin(self.checklist_settled()).await? {
+                    return Ok(None);
+                }
+                self.final_summary().await
+            }
+            VerifyGate => Box::pin(self.verify_gate()).await,
+        }
+    }
+
+    /// The checklist loop when the run has checks, else the build gate.
+    async fn verify_gate(&self) -> Result<Option<String>> {
+        if !self
+            .service
+            .store
+            .snapshot(&self.run.id)
+            .await?
+            .checks
+            .is_empty()
+        {
+            return Box::pin(self.verify_checks()).await;
+        }
+        match self.gate("gate").await? {
+            review::GateOutcome::Passed => Ok(Some("Build/test gate passed.".into())),
+            review::GateOutcome::SkippedNoCheckout => Ok(Some(
+                "Build/test gate skipped (read-only flow outside a Git checkout).".into(),
+            )),
+            review::GateOutcome::PreExisting(reason) => Ok(Some(format!(
+                "Build/test gate: checks already fail on the working copy this flow started from; continuing. {reason}"
+            ))),
+            review::GateOutcome::Cancelled => Ok(None),
         }
     }
 
@@ -876,6 +926,7 @@ fn has_report_keys(v: &Value) -> bool {
             "goal",
             "checklist",
             "stages",
+            "triage",
         ]
         .iter()
         .any(|k| obj.contains_key(*k))
