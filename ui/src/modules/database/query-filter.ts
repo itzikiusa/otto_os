@@ -124,15 +124,12 @@ export function applySqlFilter(
 
 // ── Mongo find-filter splicing ───────────────────────────────────────────────
 
-/** JSON for a Mongo value. `_id` + 24-hex string → `{"$oid": …}` (matches the
- *  edit adapter's `mongoIdFilterFor` in edit-mongo.ts); everything else →
- *  strict JSON. */
-export function mongoValueJson(col: string, v: unknown): string {
+/** JSON for a Mongo value, as the result carries it: a real ObjectId arrives
+ *  as `{"$oid": …}` and a 24-hex STRING stays a string (C-206), like the edit
+ *  adapter's `mongoIdFilterFor` in edit-mongo.ts. */
+export function mongoValueJson(v: unknown): string {
   if (v === undefined) return 'null';
   if (typeof v === 'bigint') return String(v); // JSON.stringify throws on bigint
-  if (col === '_id' && typeof v === 'string' && /^[a-f0-9]{24}$/i.test(v)) {
-    return `{"$oid": ${JSON.stringify(v)}}`;
-  }
   try {
     return JSON.stringify(v);
   } catch {
@@ -143,7 +140,7 @@ export function mongoValueJson(col: string, v: unknown): string {
 /** `"col": <json>` — a single field for a Mongo find filter (keys JSON-quoted;
  *  the daemon's tolerant Mongo parser accepts that). */
 export function mongoCondition(col: string, v: unknown): string {
-  return `${JSON.stringify(col)}: ${mongoValueJson(col, v)}`;
+  return `${JSON.stringify(col)}: ${mongoValueJson(v)}`;
 }
 
 /** Advance past a JS string literal starting at `i` (a quote). */
