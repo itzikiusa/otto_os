@@ -2849,10 +2849,11 @@ impl LocalGit {
                 .verify_commit_ref(&format!("refs/remotes/{remote}"))
                 .await
             {
-                self.run(&["checkout", "-b", branch, "--track", &remote])
+                self.run(&["checkout", "--no-overwrite-ignore", "-b", branch, "--track", &remote])
                     .await?;
             } else {
-                self.run(&["checkout", "-b", branch]).await?;
+                self.run(&["checkout", "--no-overwrite-ignore", "-b", branch])
+                    .await?;
             }
         } else {
             // The trailing `--` makes `branch` a REVISION, never a path: a bare
@@ -2861,7 +2862,9 @@ impl LocalGit {
             // docs" in the UI, the user's uncommitted edits gone. With `--` git
             // refuses ("invalid reference: docs"). Tags/SHAs still detach and
             // an origin-only name still DWIM-creates its tracking branch.
-            self.run(&["checkout", "--end-of-options", branch, "--"])
+            // `--no-overwrite-ignore` everywhere here: an ignored `.env` that
+            // the target tracks is refused, never silently replaced.
+            self.run(&["checkout", "--no-overwrite-ignore", "--end-of-options", branch, "--"])
                 .await?;
         }
         Ok(())
@@ -3719,7 +3722,7 @@ impl LocalGit {
                 .await
         {
             let args: &[&str] = if checkout {
-                &["checkout", "-b", name, "--track", &remote]
+                &["checkout", "--no-overwrite-ignore", "-b", name, "--track", &remote]
             } else {
                 &["branch", "--track", "--end-of-options", name, &remote]
             };
@@ -3727,7 +3730,7 @@ impl LocalGit {
             return Ok(());
         }
         let mut args: Vec<&str> = if checkout {
-            vec!["checkout", "-b", name, "--end-of-options"]
+            vec!["checkout", "--no-overwrite-ignore", "-b", name, "--end-of-options"]
         } else {
             vec!["branch", "--end-of-options", name]
         };
@@ -4379,6 +4382,41 @@ impl LocalGit {
         }
     }
 
+    /// G-013: a real merge silently replaces an IGNORED file that `source`
+    /// adds (`--no-overwrite-ignore` only guards fast-forwards). Refuse when
+    /// one is on disk, naming it.
+    async fn refuse_ignored_in_the_way(&self, source: &str) -> Result<()> {
+        let added = self
+            .exec_text(&GitCmd::read(&[
+                "diff",
+                "--name-only",
+                "-z",
+                "--no-renames",
+                "--diff-filter=A",
+                &format!("HEAD...{source}"),
+            ]))
+            .await?;
+        let stdin: Vec<u8> = nul_records(&added)
+            .filter(|p| self.repo_path.join(p).exists())
+            .flat_map(|p| p.bytes().chain([0]))
+            .collect();
+        if stdin.is_empty() {
+            return Ok(());
+        }
+        let (_, out, ..) = self
+            .exec(&GitCmd::read(&["check-ignore", "-z", "--stdin"]), Some(&stdin))
+            .await?;
+        let out = String::from_utf8_lossy(&out);
+        let ignored: Vec<&str> = nul_records(&out).collect();
+        if ignored.is_empty() {
+            return Ok(());
+        }
+        Err(Error::Conflict(format!(
+            "the merge would overwrite ignored files: {} — move them aside first",
+            ignored.join(", ")
+        )))
+    }
+
     /// [`Self::merge_branch`] after the dirty-tree decision. `stash` is the
     /// auto-stash taken for this merge: popped (by SHA) after a clean merge,
     /// kept with a note on conflicts. An `Err` pops nothing — the caller
@@ -4443,6 +4481,7 @@ impl LocalGit {
                 ]
             }
         };
+        self.refuse_ignored_in_the_way(source).await?;
         let envs = vec![("GIT_TERMINAL_PROMPT".to_string(), "0".to_string())];
         let (success, stdout, stderr, code) = self.run_raw(&args, &envs).await?;
         let combined = format!("{stdout}\n{stderr}");

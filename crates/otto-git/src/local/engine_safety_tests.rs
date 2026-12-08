@@ -70,3 +70,37 @@ async fn a_root_without_git_never_acts_on_the_enclosing_repo() {
         "edited by the person\n"
     );
 }
+
+/// G-013: an ignored `.env` that the other branch tracks is never silently
+/// replaced by a branch switch or a merge.
+#[tokio::test]
+async fn switch_and_merge_refuse_to_overwrite_an_ignored_file() {
+    let (_tmp, dir) = repo();
+    sh(&dir, &["checkout", "-qb", "b"]);
+    std::fs::write(dir.join(".env"), "TOKEN=from-branch\n").unwrap();
+    sh(&dir, &["add", ".env"]);
+    sh(&dir, &["commit", "-qm", "track .env"]);
+    sh(&dir, &["checkout", "-q", "main"]);
+    std::fs::write(dir.join(".gitignore"), ".env\n").unwrap();
+    sh(&dir, &["add", ".gitignore"]);
+    sh(&dir, &["commit", "-qm", "ignore .env"]);
+    std::fs::write(dir.join(".env"), "TOKEN=mine\n").unwrap();
+    let git = LocalGit::new(&dir);
+
+    let err = git.checkout("b", false).await.unwrap_err();
+    assert!(
+        matches!(&err, Error::Conflict(m) if m.contains(".env")),
+        "{err:?}"
+    );
+    let head = sh(&dir, &["rev-parse", "HEAD"]);
+    let err = git
+        .merge_branch("b", "main", LocalMergeStrategy::MergeCommit, false)
+        .await
+        .unwrap_err();
+    assert!(matches!(&err, Error::Conflict(_)), "{err:?}");
+    assert_eq!(sh(&dir, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".env")).unwrap(),
+        "TOKEN=mine\n"
+    );
+}
