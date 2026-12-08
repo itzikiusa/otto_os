@@ -63,7 +63,7 @@
   import { tsvLine } from './grid-range';
   import { exactIntTie } from './sort-keys';
   import SortChip from './SortChip.svelte';
-  import { serverSortSql } from './server-sort';
+  import { bufferIsRan, serverSortSql } from './server-sort';
   import { carryOrDrop, carryScope, parkOpenEditors, restorePending } from './pending-carry';
   import { hiddenCols } from './hidden-cols.svelte';
   import { tableLayoutKey } from './grid-layout';
@@ -1806,7 +1806,8 @@
         props={{
           statement,
           columns: result.columns.map((c) => c.name),
-          onrun: (q: string) => { database.setStatementFromCellFilter(q); void database.runQuery(); },
+          // The buffer holds more than the find on screen: run the rewrite without replacing it (C-205).
+          onrun: (q: string) => { if (bufferIsRan(database.tab?.statement, statement)) { database.setStatementFromCellFilter(q); void database.runQuery(); } else void database.runQuery(q, undefined, { transient: true }); },
         }}
       />
     {/if}

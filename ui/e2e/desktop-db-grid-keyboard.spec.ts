@@ -214,3 +214,37 @@ test('a binary image cell previews and saves its original bytes', async ({ page 
   const { size } = await (await import('node:fs/promises')).stat((await download.path())!);
   expect(size).toBe(1024);
 });
+
+// C-205: the Mongo filter bar runs its rewrite without replacing a buffer that holds more than the find on screen.
+test('the Mongo filter bar leaves the rest of the editor buffer alone', async ({ page }, info) => {
+  test.skip(info.project.name !== 'desktop-browser', 'desktop-browser only');
+  const { ctx, base } = await apiCtx();
+  const workspaceId = await seedWorkspace(ctx, base);
+  const name = `grid-mongo-${Date.now()}`;
+  let connId: string;
+  try { connId = await seedMockDbConnection(ctx, base, workspaceId, name); } finally { await ctx.dispose(); }
+  await mockDbRoutes(page, connId);
+  const seen: string[] = [];
+  await page.route(new RegExp(`/connections/${connId}/db/capabilities$`), (route) => route.fulfill({ json: {
+    engine: 'mongodb', sql: false, joins: false, transactions: false, multi_statement: false, cancel: true, explain: true, default_port: 27017, schema_levels: ['database', 'collection'], query_language: 'mongo',
+  } }));
+  await page.route(new RegExp(`/connections/${connId}/db/query$`), (route) => {
+    seen.push(route.request().postDataJSON().statement);
+    return route.fulfill({ json: { columns: [{ name: '_id' }, { name: 'status' }], rows: [[1, 'open']], stats: { row_count: 1, duration_ms: 1 }, truncated: false } });
+  });
+  await page.addInitScript((id) => { localStorage.setItem('otto_workspace', id); localStorage.setItem('otto_rail_expanded', '0'); }, workspaceId);
+  await page.goto('/#/database');
+  await page.locator('.conn-list .tr-title', { hasText: name }).click();
+  const editor = page.locator('.qe-edit .cm-content');
+  await editor.click();
+  await page.keyboard.press('ControlOrMeta+A');
+  await page.keyboard.insertText('db.a.find({});\ndb.b.find({})');
+  await page.locator('.btn.small.primary', { hasText: 'Run' }).first().click();
+  await expect.poll(() => seen.at(-1)).toBe('db.b.find({})');
+  const box = page.getByLabel('Mongo filter object');
+  await box.fill('{ "status": "open" }');
+  await box.press('Enter');
+  await expect.poll(() => seen.at(-1)).toContain('db.b.find({ "status": "open" })');
+  await expect(editor).toContainText('db.a.find({});');
+  await expect(editor).toContainText('db.b.find({})');
+});
