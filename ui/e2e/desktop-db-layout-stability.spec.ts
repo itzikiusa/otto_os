@@ -141,7 +141,7 @@ test('grid: filter row, row detail, numeric alignment and NULL styling', async (
   // Filter row: `status` = refunded narrows the view client-side.
   await page.getByRole('button', { name: 'Filter row' }).click();
   await page.getByLabel('Filter status').fill('=refunded');
-  await expect(page.locator('.grid-foot')).toContainText('of 240 rows');
+  await expect(page.locator('.grid-foot')).toContainText(/^\s*\d+ shown from rows 1–240/);
   const statuses = await page
     .locator('.grid tbody tr:not(.spacer)')
     .evaluateAll((trs) => trs.map((tr) => tr.querySelectorAll('td')[3]?.textContent?.trim()));
