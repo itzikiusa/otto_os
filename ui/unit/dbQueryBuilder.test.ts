@@ -5,6 +5,7 @@ import {
   emptyGroup,
   emptyQuery,
   escapeLike,
+  findTable,
   literal,
   mergeGroupBy,
   opsFor,
@@ -371,4 +372,112 @@ test('parse: what the builder cannot hold is refused with a reason', () => {
     assert.equal(r.query.select[0].as, 'full_name');
     assert.match(buildSelect(r.query), /CONCAT\(first, ' ', last\) AS `full_name`, `id`/);
   }
+});
+
+// ── C-476: forms the parser refused to rewrite, and ordinals / name case ────
+
+test('parse: IS NOT TRUE / IS NOT FALSE are refused, never rewritten to IS FALSE / IS TRUE (#155)', () => {
+  for (const d of DIALECTS) {
+    for (const w of ['TRUE', 'FALSE', 'true']) {
+      const r = parseSelect(`SELECT * FROM t WHERE a IS NOT ${w}`, d);
+      assert.equal(r.ok, false, `${d} IS NOT ${w}`);
+      if (!r.ok) assert.match(r.error, /IS NOT (TRUE|FALSE)” is beyond what the builder can edit/);
+    }
+    assert.ok(parseSelect('SELECT * FROM t WHERE a IS TRUE AND b IS FALSE', d).ok, d);
+  }
+});
+
+test('parse: ClickHouse FINAL and ANY/ALL/ASOF/GLOBAL joins are refused, not read as aliases (#156)', () => {
+  for (const sql of [
+    'SELECT * FROM events FINAL',
+    'SELECT * FROM events FINAL WHERE id = 1',
+    'SELECT * FROM events SAMPLE 0.1',
+    'SELECT * FROM a ANY LEFT JOIN b ON a.id = b.id',
+    'SELECT * FROM a ALL INNER JOIN b ON a.id = b.id',
+    'SELECT * FROM a ASOF JOIN b ON a.id = b.id',
+    'SELECT * FROM a GLOBAL JOIN b ON a.id = b.id',
+    'SELECT * FROM a AS x GLOBAL INNER JOIN b ON x.id = b.id',
+    'SELECT * FROM a ARRAY JOIN tags',
+  ]) {
+    const r = parseSelect(sql, 'clickhouse');
+    assert.equal(r.ok, false, sql);
+  }
+  const r = parseSelect('SELECT * FROM events FINAL', 'clickhouse');
+  if (!r.ok) assert.match(r.error, /“FINAL” is beyond what the builder can edit/);
+  // A real alias still parses.
+  const ok = parseSelect('SELECT e.id FROM events e', 'clickhouse');
+  assert.ok(ok.ok && ok.query.from?.alias === 'e');
+});
+
+test('parse: = TRUE stays a comparison on MySQL/Postgres (x = 1 is not x IS TRUE); ClickHouse = true is IS TRUE', () => {
+  for (const d of ['mysql', 'postgres'] as const) {
+    const r = parseSelect('SELECT * FROM orders WHERE is_gift = TRUE AND x != false', d);
+    assert.ok(r.ok, d);
+    if (!r.ok) continue;
+    const [a, b] = r.query.where.items as Condition[];
+    assert.deepEqual([a.op, a.value, b.op, b.value], ['=', 'true', '!=', 'false'], d);
+    r.query.types = { 'orders.is_gift': 'boolean', 'orders.x': 'boolean' };
+    assert.match(buildSelect(r.query), d === 'mysql' ? /WHERE `is_gift` = TRUE\n  AND `x` <> FALSE/ : /WHERE "is_gift" = TRUE/);
+  }
+  const ch = parseSelect('SELECT * FROM t WHERE a = true', 'clickhouse');
+  assert.ok(ch.ok && (ch.query.where.items[0] as Condition).op === 'IS_TRUE');
+});
+
+test('parse: GROUP BY / ORDER BY ordinals point at the output columns (#166)', () => {
+  const r = parseSelect('SELECT status, COUNT(*) AS n FROM t GROUP BY 1 ORDER BY 2 DESC', 'mysql');
+  assert.ok(r.ok, r.ok ? '' : r.error);
+  if (!r.ok) return;
+  assert.deepEqual(r.query.groupBy, [{ kind: 'ordinal', n: 1 }]);
+  assert.deepEqual(r.query.orderBy[0].target, { kind: 'select', id: r.query.select[1].id });
+  const sql = buildSelect(r.query);
+  assert.match(sql, /GROUP BY 1\nORDER BY `n` DESC;$/);
+  assert.deepEqual(validate(r.query), [], 'the ordinal groups status');
+  for (const bad of [
+    'SELECT status FROM t GROUP BY 2',
+    'SELECT status FROM t GROUP BY 0',
+    'SELECT * FROM t GROUP BY 1',
+    'SELECT *, status FROM t ORDER BY 2',
+    'SELECT t.*, status FROM t ORDER BY 2',
+    'SELECT status FROM t ORDER BY 1.5',
+  ]) {
+    assert.equal(parseSelect(bad, 'mysql').ok, false, bad);
+  }
+});
+
+test('validate: a GROUP BY ordinal that points at an aggregate or past the list is an error', () => {
+  const q = ordersQuery('postgres');
+  q.select = [
+    { kind: 'column', id: 'a', ref: col('region') },
+    { kind: 'aggregate', id: 'b', fn: 'COUNT', ref: null },
+  ];
+  q.groupBy = [{ kind: 'ordinal', n: 2 }];
+  assert.match(validate(q).map((i) => i.message).join('\n'), /GROUP BY 2 doesn’t point at a column/);
+  q.groupBy = [{ kind: 'ordinal', n: 1 }];
+  assert.deepEqual(validate(q), []);
+  assert.deepEqual(suggestGroupBy(q), []);
+  assert.deepEqual(mergeGroupBy(q.groupBy, [col('status')]), [{ kind: 'ordinal', n: 1 }, col('status')]);
+});
+
+test('parse: unquoted names fold to lower case on Postgres only; quoted names are kept (#164)', () => {
+  const pg = parseSelect('SELECT Status, COUNT(*) AS Total FROM Shop.Orders O ORDER BY Total', 'postgres');
+  assert.ok(pg.ok, pg.ok ? '' : pg.error);
+  if (pg.ok) {
+    assert.deepEqual(pg.query.from, { alias: 'o', schema: 'shop', table: 'orders' });
+    assert.deepEqual((pg.query.select[0] as { ref: unknown }).ref, { alias: 'o', column: 'status' });
+    assert.equal(pg.query.select[1].as, 'total');
+    assert.equal(pg.query.orderBy[0].target.kind, 'select');
+  }
+  const quoted = parseSelect('SELECT "Status" FROM "Orders"', 'postgres');
+  assert.ok(quoted.ok && quoted.query.from?.table === 'Orders');
+  const my = parseSelect('SELECT Status FROM Orders', 'mysql');
+  assert.ok(my.ok && my.query.from?.table === 'Orders');
+});
+
+test('findTable: MySQL falls back to the one case-insensitive match; Postgres and ClickHouse are exact (#164)', () => {
+  const list = [{ label: 'orders' }, { label: 'Users' }, { label: 'users' }];
+  assert.equal(findTable(list, 'Orders', 'mysql'), list[0]);
+  assert.equal(findTable(list, 'users', 'mysql'), list[2], 'an exact hit wins');
+  assert.equal(findTable(list, 'USERS', 'mysql'), undefined, 'two case-insensitive hits: ambiguous');
+  assert.equal(findTable(list, 'Orders', 'postgres'), undefined);
+  assert.equal(findTable(list, 'Orders', 'clickhouse'), undefined);
 });

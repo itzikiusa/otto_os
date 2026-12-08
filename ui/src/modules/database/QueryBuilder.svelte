@@ -60,6 +60,7 @@
     parseSelect,
     splitList,
     suggestGroupBy,
+    findTable,
     mergeGroupBy,
     validate,
     valueKind,
@@ -68,6 +69,7 @@
     type CondGroup,
     type Condition,
     type Dialect,
+    type GroupItem,
     type JoinType,
     type Op,
     type OrderItem,
@@ -396,6 +398,8 @@
 
   // ── Columns on cards ↔ SELECT items ─────────────────────────────────────────
   const refKey = (r: ColRef): string => `${r.alias}.${r.column}`;
+  /** A GROUP BY chip's key and label: `alias.column`, or the ordinal as written. */
+  const groupKey = (g: GroupItem): string => ('kind' in g ? String(g.n) : refKey(g));
   function parseKey(k: string): ColRef {
     const i = k.indexOf('.');
     return { alias: k.slice(0, i), column: k.slice(i + 1) };
@@ -546,7 +550,7 @@
 
   // ── GROUP BY / ORDER BY ─────────────────────────────────────────────────────
   function addGroupBy(key: string): void {
-    if (!key || clauses.groupBy.some((r) => refKey(r) === key)) return;
+    if (!key || clauses.groupBy.some((r) => groupKey(r) === key)) return;
     clauses.groupBy = [...clauses.groupBy, parseKey(key)];
   }
   function removeGroupBy(i: number): void {
@@ -861,7 +865,7 @@
           importError = `Couldn’t load the tables of ${want || 'this database'}. ${loadErrorText(e)}`;
           return;
         }
-        const hit = list.find((t) => t.label === s.table);
+        const hit = findTable(list, s.table, dialect);
         if (!hit) {
           importError = `Table “${s.table}” was not found in ${want || 'this database'}.`;
           return;
@@ -1152,8 +1156,8 @@
               <p class="sec-hint">No grouping. Adding an aggregate groups by the other selected columns.</p>
             {:else}
               <div class="chips">
-                {#each clauses.groupBy as r, i (refKey(r))}
-                  <span class="chip mono">{refKey(r)}<button class="chip-x" onclick={() => removeGroupBy(i)} aria-label="Remove {refKey(r)} from GROUP BY" title="Remove"><Icon name="x" size={12} /></button></span>
+                {#each clauses.groupBy as r, i (groupKey(r))}
+                  <span class="chip mono">{groupKey(r)}<button class="chip-x" onclick={() => removeGroupBy(i)} aria-label="Remove {groupKey(r)} from GROUP BY" title="Remove"><Icon name="x" size={12} /></button></span>
                 {/each}
               </div>
             {/if}

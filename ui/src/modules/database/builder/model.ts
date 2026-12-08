@@ -98,6 +98,9 @@ export interface OrderItem {
   nulls: 'default' | 'first' | 'last';
 }
 
+/** A GROUP BY item: a column, or the n-th output column as written (`GROUP BY 1`). */
+export type GroupItem = ColRef | { kind: 'ordinal'; n: number };
+
 export interface BuilderQuery {
   dialect: Dialect;
   distinct: boolean;
@@ -105,7 +108,7 @@ export interface BuilderQuery {
   joins: JoinSpec[];
   select: SelectItem[];
   where: CondGroup;
-  groupBy: ColRef[];
+  groupBy: GroupItem[];
   having: CondGroup;
   orderBy: OrderItem[];
   limit: number | null;
