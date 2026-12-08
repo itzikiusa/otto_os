@@ -221,7 +221,7 @@
       if (fTemplate) p['command_template'] = fTemplate;
     } else {
       if (fHost)                       p['host'] = fHost;
-      if (fPort !== '')                p['port'] = Number(fPort);
+      if (fPort != null && fPort !== '') p['port'] = Number(fPort);
       if (fUser)                       p['user'] = fUser;
       if (hasDatabaseField.has(kind) && fDb) p['db'] = fDb;
     }
@@ -254,7 +254,7 @@
       const ssh: Record<string, unknown> = { ...(existing?.params?.ssh as Record<string, unknown> ?? {}), host: tunHost.trim() };
       for (const key of ['port', 'user', 'identity_file', 'proxy_jump']) delete ssh[key];
       if (tunJump.trim()) ssh['proxy_jump'] = tunJump.trim();
-      if (tunPort !== '') ssh['port'] = Number(tunPort);
+      if (tunPort != null && tunPort !== '') ssh['port'] = Number(tunPort);
       if (tunUser)        ssh['user'] = tunUser;
       if (tunIdentity)    ssh['identity_file'] = tunIdentity;
       p['ssh'] = ssh;
