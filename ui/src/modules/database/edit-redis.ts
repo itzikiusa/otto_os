@@ -241,7 +241,8 @@ function cellCommands(
         const name = text(pending[rowIdx - 1]?.[0]);
         if (hash) return { stmts: [add(`HSET ${key} ${redisQuote(name)} ${redisString(after)}`)], diff: line(name) };
         if (!isScore(after)) return { stmts: [note(rowIdx, `"${after}" is not a numeric score`)], diff: line(name) };
-        return { stmts: [add(`ZADD ${key} ${after.trim()} ${redisQuote(name)}`)], diff: line(name) };
+        // XX CH: update only a member that still exists (one popped meanwhile is not re-created) and reply 1 / 0 (C-287).
+        return { stmts: [add(`ZADD ${key} XX CH ${after.trim()} ${redisQuote(name)}`)], diff: line(name) };
       }
       // A field / member row — a rename: remove the old name, re-add with the
       // value / score from the row below (absent only when the row cap cut the
