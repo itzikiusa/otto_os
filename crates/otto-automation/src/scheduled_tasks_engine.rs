@@ -1733,6 +1733,16 @@ fn plan_cwd(sandbox: &str, base_dir_present: bool) -> CwdPlan {
 }
 
 /// Provision a fresh, task-scoped worktree before launching isolated work.
+/// The commit a task worktree is cut from: the repository's default branch,
+/// not whatever the person has checked out right now (G-308); the checked-out
+/// branch when there is no local default branch.
+async fn worktree_base(git: &otto_git::LocalGit) -> String {
+    match git.default_branch().await {
+        Some(b) if git.rev_parse(&b).await.is_ok() => b,
+        _ => git.current_branch().await.unwrap_or_else(|_| "HEAD".into()),
+    }
+}
+
 async fn make_worktree(
     ctx: &dyn AutomationCtx,
     task: &ScheduledTask,
@@ -1749,7 +1759,7 @@ async fn make_worktree(
         .strip_prefix(&repo_root)
         .map_err(|e| Error::Invalid(format!("working folder is outside its repository: {e}")))?;
     let git = otto_git::LocalGit::new(&repo_root);
-    let base = git.current_branch().await.unwrap_or_else(|_| "HEAD".into());
+    let base = worktree_base(&git).await;
     let stamp = Utc::now().format("%Y%m%dT%H%M%SZ");
     let branch = format!("otto/scheduled/{}/{stamp}", task.id);
     let worktrees_dir = task_data_dir(ctx, &task.id).join("worktrees");
@@ -1933,6 +1943,28 @@ async fn deliver(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// G-308: a task worktree starts at the default branch even while the
+    /// person has a feature branch checked out.
+    #[tokio::test]
+    async fn task_worktree_base_is_the_default_branch_not_the_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+                .arg(tmp.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(ok.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        git(&["checkout", "-qb", "feat/x"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "half-done"]);
+        let repo = otto_git::LocalGit::new(tmp.path().to_str().unwrap());
+        assert_eq!(worktree_base(&repo).await, "main");
+    }
 
     #[tokio::test]
     async fn conversion_refuses_a_destination_it_cannot_preserve() {
