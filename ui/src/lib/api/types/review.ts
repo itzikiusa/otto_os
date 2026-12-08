@@ -265,7 +265,7 @@ export interface MergeReadiness {
   last_updated?: string | null;
   // A1 additions from the /merge-readiness endpoint:
   total_findings?: number | null;
-  /** Aggregated CI state: "success" | "failure" | "pending" | "none" */
+  /** Aggregated CI state: "success" | "failure" | "pending" | "none" | "unknown" (unreadable) */
   ci_status?: string | null;
   /** Number of human approvals on the PR. */
   approvals?: number | null;

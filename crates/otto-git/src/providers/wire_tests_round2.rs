@@ -34,42 +34,49 @@ fn gh_pr(number: u64, reviewers: serde_json::Value) -> serde_json::Value {
 }
 
 #[tokio::test]
-async fn github_review_requested_keeps_only_rows_that_name_the_account() {
+/// G-361: one search request returns exactly the PRs asking this account
+/// (or one of its teams); the open-PR list is never paged through.
+async fn github_review_requested_comes_from_one_search() {
     let server = MockServer::start().await;
     ok_json(&server, "GET", "/user", json!({ "login": "me", "id": 7 })).await;
+    Mock::given(method("GET"))
+        .and(path("/search/issues"))
+        .and(query_param(
+            "q",
+            "is:pr is:open review-requested:@me repo:acme/app",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": 2, "items": [{ "number": 1 }, { "number": 4 }],
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // A team request: the row names no person, still asks you.
     ok_json(
         &server,
         "GET",
-        "/repos/acme/app/pulls",
-        json!([
-            gh_pr(1, json!([{ "login": "me", "id": 7 }])),
-            gh_pr(2, json!([{ "login": "bob", "id": 2 }])),
-            gh_pr(3, json!([])),
-        ]),
+        "/repos/acme/app/pulls/1",
+        gh_pr(1, json!([{ "login": "me", "id": 7 }])),
     )
     .await;
-    let gh = super::github::Github::with_base("tok".into(), server.uri());
-    let page = gh.list_review_requested(&rr("acme"), 1, 50).await.unwrap();
-    let numbers: Vec<u64> = page.items.iter().map(|p| p.number).collect();
-    assert_eq!(numbers, vec![1]);
-    assert!(!page.has_more);
-}
-
-#[tokio::test]
-async fn github_review_requested_without_an_identity_is_a_conflict() {
-    let server = MockServer::start().await;
+    ok_json(
+        &server,
+        "GET",
+        "/repos/acme/app/pulls/4",
+        gh_pr(4, json!([])),
+    )
+    .await;
     Mock::given(method("GET"))
-        .and(path("/user"))
-        .respond_with(ResponseTemplate::new(404))
+        .and(path("/repos/acme/app/pulls"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(0)
         .mount(&server)
         .await;
-    ok_json(&server, "GET", "/repos/acme/app/pulls", json!([])).await;
     let gh = super::github::Github::with_base("tok".into(), server.uri());
-    let err = gh
-        .list_review_requested(&rr("acme"), 1, 50)
-        .await
-        .expect_err("no identity, no list");
-    assert!(matches!(err, otto_core::Error::Conflict(_)), "{err}");
+    let page = gh.list_review_requested(&rr("acme"), 1, 50).await.unwrap();
+    let rows: Vec<(u64, bool)> = page.items.iter().map(|p| (p.number, p.asks_me)).collect();
+    assert_eq!(rows, vec![(1, true), (4, true)]);
+    assert!(!page.has_more);
 }
 
 #[tokio::test]

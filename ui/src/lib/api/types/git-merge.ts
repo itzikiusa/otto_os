@@ -389,6 +389,7 @@ export interface PrCheck {
 }
 
 export interface PrChecksResp {
+  /** `state`: 'success' | 'failure' | 'pending' | 'none' (no CI) | 'unknown' (the forge could not be read). */
   ci: { state: string; total: number; passed: number; failed: number; url: string | null };
   checks: PrCheck[];
 }

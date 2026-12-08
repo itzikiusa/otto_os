@@ -93,7 +93,9 @@ impl Github {
                 .json(&merge_json(method, expected_head_sha)))
             .await
             .map_err(super::pinned_merge_err)?;
-        if !head_ref.is_empty() {
+        if let Some(why) = self.keep_branch_reason(r, &head_ref).await {
+            tracing::warn!(pr = number, branch = %head_ref, "merged; source branch kept: {why}");
+        } else if !head_ref.is_empty() {
             let path = format!(
                 "/repos/{}/{}/git/refs/heads/{}",
                 r.owner,
@@ -113,6 +115,26 @@ impl Github {
             }
         }
         Ok(())
+    }
+
+    /// Why the merged source `branch` must stay: an open PR is based on it
+    /// (a ref deleted through the API closes that PR; GitHub retargets only
+    /// for its own auto-delete), or that could not be checked.
+    async fn keep_branch_reason(&self, r: &RemoteRef, branch: &str) -> Option<String> {
+        if branch.is_empty() {
+            return None;
+        }
+        let path = format!(
+            "{}?base={}&state=open&per_page=1",
+            Self::prs_path(r),
+            urlencoding::encode(branch)
+        );
+        match self.http.json(self.req(reqwest::Method::GET, &path)).await {
+            Ok(v) => varr(&v, &[])
+                .first()
+                .map(|p| format!("open PR #{} is based on it", super::vu64(p, &["number"]))),
+            Err(e) => Some(format!("could not check for PRs based on it: {e}")),
+        }
     }
 
     pub fn new(token: String) -> Self {
@@ -387,13 +409,13 @@ impl Github {
     }
 
     /// Fetch GitHub check-run status for the HEAD commit of `number` and
-    /// aggregate it into a [`CiStatus`]. Returns `CiStatus::none()` on any
+    /// aggregate it into a [`CiStatus`]. Returns `CiStatus::unknown()` on a
     /// provider error so a CI probe never fails the whole PR fetch.
     pub async fn fetch_ci_status(&self, r: &RemoteRef, number: u64) -> CiStatus {
         // First get the head sha from the PR.
         let pr = match self.pr_raw(r, number).await {
             Ok(v) => v,
-            Err(_) => return CiStatus::none(),
+            Err(_) => return CiStatus::unknown(),
         };
         self.fetch_ci_status_for_sha(r, &vstr(&pr, &["head", "sha"]))
             .await
@@ -414,10 +436,18 @@ impl Github {
             self.status_rows(r, sha, true),
         );
         if runs.is_err() && statuses.is_err() {
-            return CiStatus::none();
+            return CiStatus::unknown();
         }
+        // One source refused (a token without "Checks: read" 403s check-runs):
+        // the other alone must never read green.
+        let unread = match (&runs, &statuses) {
+            (Err(_), _) => Some(unread_row("check runs")),
+            (_, Err(_)) => Some(unread_row("commit statuses")),
+            _ => None,
+        };
         let mut rows = runs.unwrap_or_default();
         rows.extend(statuses.unwrap_or_default());
+        rows.extend(unread);
         ci_from_checks(&rows)
     }
 }
@@ -500,6 +530,17 @@ pub(crate) fn checks_from_check_run_pages(pages: &[Value]) -> Vec<PrCheck> {
         });
     }
     rows
+}
+
+/// A pending row standing in for a CI source the token could not read.
+fn unread_row(what: &str) -> PrCheck {
+    PrCheck {
+        name: format!("{what} (not read)"),
+        state: "pending".into(),
+        url: None,
+        started_at: None,
+        completed_at: None,
+    }
 }
 
 /// Fold per-check rows ([`checks_from_check_runs`] + [`checks_from_statuses`])
@@ -1422,13 +1463,23 @@ impl super::GitProvider for Github {
     }
 
     async fn approve(&self, r: &RemoteRef, number: u64) -> Result<()> {
+        self.approve_pinned(r, number, None).await
+    }
+
+    /// `commit_id` records the approval on the commit the reviewer read, not
+    /// on a head the author pushed since.
+    async fn approve_pinned(&self, r: &RemoteRef, number: u64, pin: Option<&str>) -> Result<()> {
+        let mut body = json!({ "event": "APPROVE" });
+        if let Some(sha) = pin.map(str::trim).filter(|s| !s.is_empty()) {
+            body["commit_id"] = json!(sha);
+        }
         self.http
             .ok(self
                 .req(
                     reqwest::Method::POST,
                     &format!("{}/{number}/reviews", Self::prs_path(r)),
                 )
-                .json(&json!({ "event": "APPROVE" })))
+                .json(&body))
             .await
     }
 
@@ -1561,6 +1612,10 @@ impl super::GitProvider for Github {
             .map_err(|e| otto_core::Error::Upstream(format!("github: bad json: {e}")))?;
         Ok(super::TokenCheck {
             login: vstr(&v, &["login"]),
+            warning: super::write_scope_warning(
+                otto_core::domain::GitProviderKind::Github,
+                &scopes,
+            ),
             scopes,
         })
     }
@@ -1600,15 +1655,28 @@ impl super::GitProvider for Github {
             .await
         {
             Ok(v) => Ok(varr(&v, &[]).iter().map(repo_from).collect()),
-            Err(_) => {
-                // 404 → try as a user namespace.
-                let user_url = format!("/users/{namespace}/repos?per_page=50&sort=updated");
+            // Only a 404 means "not an org": a rate limit is not a missing user.
+            Err(Error::NotFound(_)) => {
+                // `/users/{u}/repos` is public repos only, even for the token's
+                // own account; its private ones come from `/user/repos`.
+                let me = self
+                    .http
+                    .get_cached_json(self.req(reqwest::Method::GET, "/user"))
+                    .await
+                    .map(|u| vstr(&u, &["login"]))
+                    .unwrap_or_default();
+                let user_url = if me.eq_ignore_ascii_case(namespace) {
+                    "/user/repos?affiliation=owner&per_page=50&sort=updated".to_string()
+                } else {
+                    format!("/users/{namespace}/repos?per_page=50&sort=updated")
+                };
                 let v = self
                     .http
                     .json(self.req(reqwest::Method::GET, &user_url))
                     .await?;
                 Ok(varr(&v, &[]).iter().map(repo_from).collect())
             }
+            Err(e) => Err(e),
         }
     }
 
@@ -1633,7 +1701,7 @@ impl super::GitProvider for Github {
         match statuses {
             Ok(v) => rows.extend(v),
             Err(e) if rows.is_empty() => return Err(e),
-            Err(_) => {}
+            Err(_) => rows.push(unread_row("commit statuses")),
         }
         Ok(rows)
     }
@@ -1747,6 +1815,29 @@ impl Github {
             let mut pc = comment_from(&v, Some(path.clone()), Some(line));
             pc.side = Some(c.side.unwrap_or_default());
             return Ok(pc);
+        }
+        // A file comment (path, no line) stays on the file: `subject_type: file`.
+        if let Some(path) = c.path.as_deref().filter(|p| !p.is_empty()) {
+            let commit_id = match c.commit_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(sha) => sha.to_string(),
+                None => vstr(&self.pr_raw(r, number).await?, &["head", "sha"]),
+            };
+            let v = self
+                .http
+                .json(
+                    self.req(
+                        reqwest::Method::POST,
+                        &format!("{}/{number}/comments", Self::prs_path(r)),
+                    )
+                    .json(&json!({
+                        "body": c.body,
+                        "commit_id": commit_id,
+                        "path": path,
+                        "subject_type": "file",
+                    })),
+                )
+                .await?;
+            return Ok(comment_from(&v, Some(path.to_string()), None));
         }
         // General comment → issue comment.
         let v = self

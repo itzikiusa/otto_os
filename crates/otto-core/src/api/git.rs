@@ -1155,7 +1155,7 @@ pub struct TestGitAccountReq {
 
 /// Result of a git-account connection test. Auth/provider failures come back
 /// as `ok: false` + `error` (HTTP 200) so the form can render them inline.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GitAccountTestResp {
     pub ok: bool,
     /// Login the provider authenticated us as (when `ok`).
@@ -1167,6 +1167,10 @@ pub struct GitAccountTestResp {
     pub scopes: Vec<String>,
     #[serde(default)]
     pub error: Option<String>,
+    /// Set when `ok` but the scopes show the token cannot write (no `repo`
+    /// on a classic GitHub token, no `api` on GitLab).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// `POST /repos/{id}/prs/{number}/request-changes`
@@ -1296,6 +1300,24 @@ pub enum MergeStrategy {
     Merge,
     Squash,
     Rebase,
+}
+
+/// `POST /repos/{id}/prs/{number}/approve?expected_head_sha=` — the head the
+/// reviewer read; a head pushed since is refused (see `approve_pinned`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ApprovePrQuery {
+    #[serde(default)]
+    pub expected_head_sha: Option<String>,
+}
+
+impl ApprovePrQuery {
+    /// The pin, trimmed; blank ⇒ unpinned.
+    pub fn head(&self) -> Option<&str> {
+        self.expected_head_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

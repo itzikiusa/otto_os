@@ -973,9 +973,8 @@ async fn delete_account(
 // Connection test (Test button on the git-account form)
 // ---------------------------------------------------------------------------
 
-/// Map a `verify_token` outcome to the wire response. Auth/provider failures
-/// come back `ok: false` + error text under HTTP 200 so the form renders them
-/// inline instead of tripping generic error toasts.
+/// A `verify_token` outcome as the wire response: failures come back `ok: false`
+/// + error text under HTTP 200, so the form renders them inline (no toast).
 fn test_resp(r: Result<crate::providers::TokenCheck>) -> GitAccountTestResp {
     match r {
         Ok(t) => GitAccountTestResp {
@@ -983,12 +982,12 @@ fn test_resp(r: Result<crate::providers::TokenCheck>) -> GitAccountTestResp {
             login: Some(t.login),
             scopes: t.scopes,
             error: None,
+            warning: t.warning,
         },
         Err(e) => GitAccountTestResp {
             ok: false,
-            login: None,
-            scopes: Vec::new(),
             error: Some(e.to_string()),
+            ..Default::default()
         },
     }
 }
@@ -3935,10 +3934,11 @@ async fn pr_approve(
     State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((id, number)): Path<(Id, u64)>,
+    Query(pin): Query<otto_core::api::ApprovePrQuery>,
 ) -> ApiResult<StatusCode> {
     let (repo, _) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     let (provider, remote) = provider_ctx(&s, &user, &repo).await?;
-    provider.approve(&remote, number).await?;
+    provider.approve_pinned(&remote, number, pin.head()).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -13,6 +13,8 @@ pub mod identity;
 #[cfg(test)]
 mod wire_tests;
 #[cfg(test)]
+mod wire_tests_gf1;
+#[cfg(test)]
 mod wire_tests_review;
 #[cfg(test)]
 mod wire_tests_round2;
@@ -82,6 +84,26 @@ pub struct PrCheck {
 pub struct TokenCheck {
     pub login: String,
     pub scopes: Vec<String>,
+    /// See [`write_scope_warning`].
+    pub warning: Option<String>,
+}
+
+/// "Test connection" passed a token that can read but not write, and the
+/// first comment or approval then failed: name the missing write scope.
+/// Empty `scopes` (fine-grained / OAuth tokens) says nothing either way.
+pub(crate) fn write_scope_warning(kind: GitProviderKind, scopes: &[String]) -> Option<String> {
+    let has = |s: &str| scopes.iter().any(|x| x == s);
+    match kind {
+        GitProviderKind::Github if !scopes.is_empty() && !has("repo") => Some(
+            "this token has no `repo` scope: comments, approvals and merges on private \
+             repositories will be refused",
+        ),
+        GitProviderKind::Gitlab if !scopes.is_empty() && !has("api") => {
+            Some("this token has no `api` scope: GitLab refuses comments, approvals and merges")
+        }
+        _ => None,
+    }
+    .map(str::to_string)
 }
 
 /// One page of a provider's PR list. `has_more` is the provider's OWN next-page
@@ -288,6 +310,22 @@ pub trait GitProvider: Send + Sync {
             check_head(pr.summary.head_sha.as_deref(), want)?;
         }
         self.merge(r, number, strategy, delete_source_branch).await
+    }
+    /// [`Self::approve`] tied to the head the reviewer read: with
+    /// `expected_head_sha` set, a head pushed since is a 409 "PR changed —
+    /// re-check" (or, on GitHub, the review is recorded on the read commit).
+    /// This default compares the PR's head first.
+    async fn approve_pinned(
+        &self,
+        r: &RemoteRef,
+        number: u64,
+        expected_head_sha: Option<&str>,
+    ) -> Result<()> {
+        if let Some(want) = expected_head_sha.map(str::trim).filter(|s| !s.is_empty()) {
+            let pr = self.get_pr(r, number).await?;
+            check_head(pr.summary.head_sha.as_deref(), want)?;
+        }
+        self.approve(r, number).await
     }
     async fn decline(&self, r: &RemoteRef, number: u64) -> Result<()>;
     async fn request_changes(&self, r: &RemoteRef, number: u64, body: Option<&str>) -> Result<()>;
