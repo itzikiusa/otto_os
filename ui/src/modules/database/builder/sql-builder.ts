@@ -28,6 +28,7 @@ import type {
   Op,
   CondTarget,
   Condition,
+  RawCondition,
   CondGroup,
   GroupItem,
   OrderTarget,
@@ -206,6 +207,8 @@ export function aggSql(q: BuilderQuery, fn: AggFn, ref: ColRef | null): string {
 }
 
 function tableSql(q: BuilderQuery, t: SourceTable): string {
+  // A verbatim source: newlines keep a trailing `--` comment inside the parentheses.
+  if (t.sql !== undefined) return `(\n${t.sql}\n) AS ${quoteIdent(q.dialect, t.alias)}`;
   const name = t.schema ? `${quoteIdent(q.dialect, t.schema)}.${quoteIdent(q.dialect, t.table)}` : quoteIdent(q.dialect, t.table);
   // The alias is only spelled when it differs from the table name.
   return t.alias && t.alias !== t.table ? `${name} AS ${quoteIdent(q.dialect, t.alias)}` : name;
@@ -225,9 +228,12 @@ function selectItemSql(q: BuilderQuery, it: SelectItem): string {
   return `${it.sql.trim()}${alias}`;
 }
 
+/** Comparisons, the only operators a column can stand on the right of. */
+export const CMP = new Set<Op>(['=', '!=', '<', '<=', '>', '>=']);
+
 function condIsComplete(c: Condition): boolean {
   const a = OPS[c.op].arity;
-  if (a === 0) return true;
+  if (a === 0 || (c.right && CMP.has(c.op))) return true;
   // An empty value is a half-typed row, not "= ''" — NULL / empty-string
   // checks are explicit operators (IS NULL) or a quoted value.
   if (a === 1) return (c.value ?? '') !== '';
@@ -245,6 +251,7 @@ function condSql(q: BuilderQuery, c: Condition): string | null {
       : valueKind(typeOf(q, c.target.ref));
   const lit = (v: string): string => literal(q.dialect, v, kind);
   const v = c.value ?? '';
+  if (c.right && CMP.has(c.op)) return `${lhs} ${c.op === '!=' ? '<>' : c.op} ${colSql(q, c.right)}`;
   switch (c.op) {
     case 'IS_NULL':
       return `${lhs} IS NULL`;
@@ -282,17 +289,43 @@ function condSql(q: BuilderQuery, c: Condition): string | null {
   }
 }
 
-/** Render a condition group; nested groups are parenthesized. Empty or
- *  incomplete members are skipped (a half-typed row never breaks the SQL). */
-export function groupSql(q: BuilderQuery, g: CondGroup, nested = false): string | null {
-  const parts: string[] = [];
+/** A typed raw predicate with a top-level AND/OR (BETWEEN's AND aside) needs
+ *  parentheses beside other conditions; an unreadable one always gets them. */
+function looseRaw(sql: string, dialect: Dialect): boolean {
+  try {
+    let depth = 0;
+    let between = false;
+    for (const t of tokenize(sql, dialect)) {
+      if (t.t === 'op' && t.v === '(') depth++;
+      else if (t.t === 'op' && t.v === ')') depth--;
+      else if (depth === 0 && t.t === 'id' && !t.quoted) {
+        const w = t.v.toLowerCase();
+        if (w === 'between') between = true;
+        else if (w === 'and' && between) between = false;
+        else if (w === 'and' || w === 'or') return true;
+      }
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/** Render a condition group; nested groups are parenthesized, NOT groups are
+ *  `NOT (…)`. Empty or incomplete members are skipped (a half-typed row never
+ *  breaks the SQL). `sep` goes before each top-level conjunction. */
+export function groupSql(q: BuilderQuery, g: CondGroup, nested = false, sep = '\n  '): string | null {
+  const parts: { s: string; raw: boolean }[] = [];
   for (const it of g.items) {
-    const s = it.kind === 'cond' ? condSql(q, it) : groupSql(q, it, true);
-    if (s) parts.push(s);
+    const s = it.kind === 'cond' ? condSql(q, it) : it.kind === 'raw' ? it.sql.trim() || null : groupSql(q, it, true);
+    if (s) parts.push({ s, raw: it.kind === 'raw' });
   }
   if (!parts.length) return null;
-  if (parts.length === 1) return parts[0];
-  const joined = parts.join(nested ? ` ${g.conj} ` : `\n  ${g.conj} `);
+  const many = parts.length > 1;
+  const texts = parts.map((p) => (many && p.raw && looseRaw(p.s, q.dialect) ? `(${p.s})` : p.s));
+  if (g.not) return `NOT (${texts.join(` ${g.conj} `)})`;
+  if (!many) return texts[0];
+  const joined = texts.join(nested ? ` ${g.conj} ` : `${sep}${g.conj} `);
   return nested ? `(${joined})` : joined;
 }
 
@@ -328,11 +361,12 @@ export function buildSelect(q: BuilderQuery): string {
   lines.push(list.length > 3 ? `${head}\n  ${list.join(',\n  ')}` : `${head}${list.join(', ')}`);
   lines.push(`FROM ${tableSql(q, q.from)}`);
   for (const j of q.joins) {
-    const on = j.on
-      .map((p) => `${colSqlQ(q, p.left)} = ${colSqlQ(q, p.right)}`)
-      .join(' AND ');
+    const t = tableSql(q, j.table);
     const kw = j.type === 'FULL' ? 'FULL OUTER JOIN' : `${j.type} JOIN`;
-    lines.push(on ? `${kw} ${tableSql(q, j.table)} ON ${on}` : `CROSS JOIN ${tableSql(q, j.table)}`);
+    const on = j.on && groupSql(q, j.on, false, ' ');
+    if (j.type !== 'CROSS' && j.using?.length) lines.push(`${kw} ${t} USING (${j.using.map((c) => quoteIdent(q.dialect, c)).join(', ')})`);
+    else if (j.type !== 'CROSS' && on) lines.push(`${kw} ${t} ON ${on}`);
+    else lines.push(`CROSS JOIN ${t}`);
   }
   const where = groupSql(q, q.where);
   if (where) lines.push(`WHERE ${where}`);
@@ -348,11 +382,6 @@ export function buildSelect(q: BuilderQuery): string {
     lines.push(q.dialect === 'mysql' ? `LIMIT 18446744073709551615 OFFSET ${Math.floor(q.offset)}` : `OFFSET ${Math.floor(q.offset)}`);
   }
   return `${lines.join('\n')};`;
-}
-
-/** JOIN ON sides are always qualified (both tables are in scope). */
-function colSqlQ(q: BuilderQuery, ref: ColRef): string {
-  return `${quoteIdent(q.dialect, ref.alias)}.${quoteIdent(q.dialect, ref.column)}`;
 }
 
 // ── Validation ───────────────────────────────────────────────────────────────
@@ -394,6 +423,23 @@ export function mergeGroupBy(groupBy: readonly GroupItem[], refs: readonly ColRe
 export function validate(q: BuilderQuery): Issue[] {
   const out: Issue[] = [];
   if (!q.from) return out;
+  if (q.dialect === 'mysql' && q.joins.some((j) => j.type === 'FULL')) {
+    out.push({ level: 'error', message: 'MySQL has no FULL OUTER JOIN — pick another join type.' });
+  }
+  // A number column compared with text: Postgres/ClickHouse reject it at run time, MySQL coerces it to 0.
+  const typed = (g: CondGroup): void => {
+    for (const it of g.items) {
+      if (it.kind === 'group') typed(it);
+      else if (it.kind === 'cond' && !it.right) {
+        const numeric = it.target.fn ? it.target.fn !== 'MIN' && it.target.fn !== 'MAX' : valueKind(typeOf(q, it.target.ref)) === 'number';
+        const arity = OPS[it.op].arity;
+        const vals = arity === 'list' ? (it.values ?? []) : arity === 2 ? [it.value ?? '', it.value2 ?? ''] : arity === 1 ? [it.value ?? ''] : [];
+        const bad = numeric && (it.target.fn || typeOf(q, it.target.ref)) ? vals.find((v) => v.trim() !== '' && !NUM_RE.test(v.trim())) : undefined;
+        if (bad !== undefined) out.push({ level: 'warn', message: `${it.target.fn ? `${it.target.fn}(${it.target.ref.column})` : it.target.ref.column} is a number, but “${bad}” is not — it is sent as text.` });
+      }
+    }
+  };
+  [q.where, q.having, ...q.joins.flatMap((j) => (j.on ? [j.on] : []))].forEach(typed);
   const aggregated = q.select.some((s) => s.kind === 'aggregate') || q.groupBy.length > 0;
   if (aggregated) {
     const grouped = new Set(groupedRefs(q).map(refKey));
@@ -492,6 +538,14 @@ function stringAggTail(p: Parser, fn: AggFn): void {
   if (p.eatOp(',')) p.next();
 }
 
+/** An unquoted word that reads as a value, not a column: quoting it (as the
+ *  generator quotes every name) would turn it into a column reference. */
+function valueWord(t: Tok, dialect: Dialect): boolean {
+  if (t.t !== 'id' || t.quoted) return false;
+  const w = t.v.toLowerCase();
+  return /^(null|true|false|default|current_date|current_time|current_timestamp|current_user|session_user|localtime|localtimestamp)$/.test(w) || (dialect === 'postgres' && w === 'user');
+}
+
 function isAggStart(p: Parser): AggFn | null {
   const t = p.peek();
   if (t.t !== 'id' || t.quoted || !p.isOp('(', 1)) return null;
@@ -525,6 +579,8 @@ export function parseSelect(sql: string, dialect: Dialect): ParseResult {
     return { ok: false, error: loadErrorText(e) };
   }
   const p = new Parser(toks, dialect);
+  /** A part kept as written: the exact source text of its tokens. */
+  const verbatim = (ts: Tok[]): string => sql.slice(ts[0].at, ts[ts.length - 1].end);
   const q = emptyQuery(dialect);
   q.limit = null;
   try {
@@ -569,37 +625,6 @@ export function parseSelect(sql: string, dialect: Dialect): ParseResult {
     q.from = tableRef();
     if (p.isOp('(') || p.isOp(',')) throw new Error('sub-queries and comma joins are not supported');
     const aliases = new Set([q.from.alias]);
-    // JOINs
-    for (;;) {
-      let type: JoinType | null = null;
-      if (p.eatKw('join')) type = 'INNER';
-      else if (p.isKw('inner') && p.isKw('join', 1)) {
-        p.i += 2;
-        type = 'INNER';
-      } else if ((p.isKw('left') || p.isKw('right') || p.isKw('full')) && (p.isKw('join', 1) || (p.isKw('outer', 1) && p.isKw('join', 2)))) {
-        const w = p.ident().toUpperCase() as JoinType;
-        p.eatKw('outer');
-        p.expectKw('join');
-        type = w;
-      } else break;
-      const table = tableRef();
-      if (aliases.has(table.alias)) throw new Error(`duplicate table alias “${table.alias}”`);
-      aliases.add(table.alias);
-      p.expectKw('on');
-      const on: { left: ColRef; right: ColRef }[] = [];
-      do {
-        const a = p.dotted();
-        p.expectOp('=');
-        const b = p.dotted();
-        if (a.length < 2 || b.length < 2) throw new Error('JOIN conditions must name table.column on both sides');
-        const l = { alias: a[a.length - 2], column: a[a.length - 1] };
-        const r = { alias: b[b.length - 2], column: b[b.length - 1] };
-        // Keep `left` on the side that was already in scope.
-        if (r.alias !== table.alias && l.alias === table.alias) on.push({ left: r, right: l });
-        else on.push({ left: l, right: r });
-      } while (p.eatKw('and'));
-      q.joins.push({ type, table, on });
-    }
     const resolve = (parts: string[]): ColRef => {
       if (parts.length === 1) {
         if (q.joins.length) throw new Error(`“${parts[0]}” is ambiguous — qualify it with a table`);
@@ -614,76 +639,6 @@ export function parseSelect(sql: string, dialect: Dialect): ParseResult {
       }
       return { alias, column: parts[parts.length - 1] };
     };
-    // Resolve the deferred select list now that aliases are known.
-    const saved = p.i;
-    for (const r of rawItems) {
-      const sub = new Parser(toks.slice(r.start, r.end).concat([{ t: 'eof', v: '' }]), dialect);
-      const id = nid('s');
-      const aliasOf = (): string | undefined => {
-        if (sub.eatKw('as')) return sub.ident();
-        const t = sub.peek();
-        if (t.t === 'id' && sub.peek(1).t === 'eof') return sub.ident();
-        return undefined;
-      };
-      if (sub.isOp('*') && sub.peek(1).t === 'eof') continue; // SELECT *
-      const fn = isAggStart(sub);
-      if (fn) {
-        sub.i += 2;
-        let f: AggFn = fn;
-        let ref: ColRef | null = null;
-        if (sub.eatKw('distinct')) {
-          if (fn !== 'COUNT') throw new Error(`${fn}(DISTINCT …) is not supported`);
-          f = 'COUNT_DISTINCT';
-        }
-        if (sub.eatOp('*')) ref = null;
-        else ref = resolve(sub.dotted());
-        stringAggTail(sub, fn);
-        if (sub.eatOp(')')) {
-          const as = aliasOf();
-          if (sub.peek().t === 'eof') {
-            q.select.push({ kind: 'aggregate', id, fn: f, ref, as });
-            continue;
-          }
-        }
-      } else {
-        const t0 = sub.peek();
-        if (t0.t === 'id') {
-          const at = sub.i;
-          try {
-            const parts = sub.dotted();
-            const as = aliasOf();
-            if (sub.peek().t === 'eof') {
-              const ref = resolve(parts);
-              q.select.push({ kind: 'column', id, ref, as });
-              continue;
-            }
-          } catch {
-            /* not a plain column — fall through to an expression */
-          }
-          sub.i = at;
-        }
-      }
-      // Anything else is kept verbatim as an expression item (+ trailing alias).
-      const slice = toks.slice(r.start, r.end);
-      let as: string | undefined;
-      let body = slice;
-      const last = slice[slice.length - 1];
-      const beforeLast = slice[slice.length - 2];
-      if (last?.t === 'id' && beforeLast?.t === 'id' && !beforeLast.quoted && beforeLast.v.toLowerCase() === 'as') {
-        as = fold(last, dialect);
-        body = slice.slice(0, -2);
-      }
-      q.select.push({ kind: 'expr', id, sql: renderTokens(body, dialect), as });
-    }
-    p.i = saved;
-    /** `GROUP BY 2` / `ORDER BY 2`: the n-th output column, when every one was parsed (not `*`). */
-    const ordinal = (): number => {
-      const n = Number(p.next().v);
-      const star = q.select.length !== rawItems.length || q.select.some((s) => s.kind === 'column' && s.ref.column === '*');
-      if (!Number.isInteger(n) || n < 1 || n > q.select.length || star) throw new Error(`position ${n} is not a column of the output`);
-      return n;
-    };
-
     const valueTok = (): string => {
       const t = p.next();
       if (t.t === 'str' || t.t === 'num') return t.v;
@@ -703,7 +658,7 @@ export function parseSelect(sql: string, dialect: Dialect): ParseResult {
         p.expectOp(')');
         target = { ref, fn: f };
       } else {
-        if (p.peek().t !== 'id') throw new Error('expected a column');
+        if (p.peek().t !== 'id' || valueWord(p.peek(), dialect)) throw new Error('expected a column');
         target = { ref: resolve(p.dotted()) };
       }
       const id = nid('c');
@@ -746,14 +701,46 @@ export function parseSelect(sql: string, dialect: Dialect): ParseResult {
         const b = p.ident().toLowerCase() === 'true';
         if (op === '=' || op === '!=') return { kind: 'cond', id, target, op: (op === '=') === b ? 'IS_TRUE' : 'IS_FALSE' };
       }
+      // A column on the right (`a.x >= b.y`); TRUE/FALSE stay values.
+      // Only a qualified or quoted name: a bare word may be CURRENT_DATE and the like.
+      const r0 = p.peek();
+      if (r0.t === 'id' && !valueWord(r0, dialect) && (r0.quoted || p.isOp('.', 1))) return { kind: 'cond', id, target, op, right: resolve(p.dotted()) };
       return { kind: 'cond', id, target, op, value: valueTok() };
+    };
+    /** Where a predicate may end: AND/OR, `)`, the next clause or the end
+     *  (LEFT( / RIGHT( are the string functions). */
+    const STOP = /^(and|or|fetch|where|group|having|order|limit|offset|join|inner|left|right|full|cross|natural|straight_join|union|intersect|except|window|qualify|settings|format|for|into)$/i;
+    const atEnd = (): boolean => {
+      const t = p.peek();
+      return t.t === 'eof' || (t.t === 'op' && (t.v === ')' || t.v === ';')) || (t.t === 'id' && !t.quoted && STOP.test(t.v) && !(/^(left|right)$/i.test(t.v) && p.isOp('(', 1)));
+    };
+    /** A predicate the model cannot type, kept verbatim from `start` (#157).
+     *  Sub-queries stay text-only (stage 2 layers). */
+    const rawPredicate = (start: number): RawCondition => {
+      p.i = start;
+      let depth = 0;
+      let between = false;
+      for (;;) {
+        const t = p.peek();
+        if (t.t === 'id' && !t.quoted && t.v.toLowerCase() === 'select') throw new Error('sub-queries are beyond what the builder can edit');
+        if (depth === 0 && atEnd() && !(between && p.isKw('and'))) break;
+        if (t.t === 'op' && t.v === '(') depth++;
+        else if (t.t === 'op' && t.v === ')') depth--;
+        else if (depth === 0 && t.t === 'id' && !t.quoted) {
+          if (p.isKw('between')) between = true;
+          else if (p.isKw('and')) between = false;
+        }
+        p.i++;
+      }
+      if (p.i === start) throw new Error('expected a condition');
+      return { kind: 'raw', id: nid('r'), sql: verbatim(p.toks.slice(start, p.i)) };
     };
     const orExpr = (allowAgg: boolean): CondGroup => {
       const g: CondGroup = { kind: 'group', id: nid('g'), conj: 'OR', items: [andExpr(allowAgg)] };
       while (p.eatKw('or')) g.items.push(andExpr(allowAgg));
       return flatten(g);
     };
-    const andExpr = (allowAgg: boolean): Condition | CondGroup => {
+    const andExpr = (allowAgg: boolean): Condition | RawCondition | CondGroup => {
       const g: CondGroup = { kind: 'group', id: nid('g'), conj: 'AND', items: [primary(allowAgg)] };
       while (p.isKw('and')) {
         p.i++;
@@ -761,18 +748,129 @@ export function parseSelect(sql: string, dialect: Dialect): ParseResult {
       }
       return g.items.length === 1 ? g.items[0] : g;
     };
-    const primary = (allowAgg: boolean): Condition | CondGroup => {
-      if (p.eatOp('(')) {
-        const g = orExpr(allowAgg);
-        p.expectOp(')');
-        return g;
+    const primary = (allowAgg: boolean): Condition | RawCondition | CondGroup => {
+      const start = p.i;
+      try {
+        const not = p.isKw('not') && p.isOp('(', 1);
+        if (not) p.i++;
+        if (p.eatOp('(')) {
+          const g = orExpr(allowAgg);
+          p.expectOp(')');
+          if (!atEnd()) throw new Error('not a group');
+          if (!not) return g;
+          const inner = g.items.length === 1 && g.items[0].kind === 'group' && !g.items[0].not ? g.items[0] : g;
+          return { ...inner, conj: inner.items.length > 1 ? inner.conj : 'AND', not: true };
+        }
+        const c = predicate(allowAgg);
+        // The model reads an empty value as a half-typed row and leaves it out,
+        // so `= ''` stays verbatim.
+        if (!condIsComplete(c) || !atEnd()) throw new Error('not a typed predicate');
+        return c;
+      } catch {
+        return rawPredicate(start);
       }
-      if (p.isKw('not')) throw new Error('NOT (…) groups are not supported');
-      const c = predicate(allowAgg);
-      // The model reads an empty value as a half-typed row and leaves it out.
-      if (!condIsComplete(c)) throw new Error('a comparison with an empty value is beyond what the builder can edit');
-      return c;
     };
+    // JOINs
+    for (;;) {
+      let type: JoinType | null = null;
+      if (p.eatKw('join')) type = 'INNER';
+      else if ((p.isKw('inner') || p.isKw('cross')) && p.isKw('join', 1)) {
+        type = p.ident().toUpperCase() as JoinType;
+        p.i++;
+      } else if ((p.isKw('left') || p.isKw('right') || p.isKw('full')) && (p.isKw('join', 1) || (p.isKw('outer', 1) && p.isKw('join', 2)))) {
+        const w = p.ident().toUpperCase() as JoinType;
+        p.eatKw('outer');
+        p.expectKw('join');
+        type = w;
+      } else break;
+      const table = tableRef();
+      if (aliases.has(table.alias)) throw new Error(`duplicate table alias “${table.alias}”`);
+      aliases.add(table.alias);
+      // Pushed first so an unqualified name in ON reads as ambiguous.
+      const j: JoinSpec = { type, table, on: null };
+      q.joins.push(j);
+      if (type === 'CROSS') continue;
+      if (p.eatKw('using')) {
+        p.expectOp('(');
+        j.using = [];
+        do j.using.push(p.ident());
+        while (p.eatOp(','));
+        p.expectOp(')');
+      } else {
+        p.expectKw('on');
+        j.on = asTopGroup(orExpr(false));
+      }
+    }
+    // Resolve the deferred select list now that aliases are known.
+    const saved = p.i;
+    for (const r of rawItems) {
+      const sub = new Parser(toks.slice(r.start, r.end).concat([{ t: 'eof', v: '' }]), dialect);
+      const id = nid('s');
+      const aliasOf = (): string | undefined => {
+        if (sub.eatKw('as')) return sub.ident();
+        const t = sub.peek();
+        if (t.t === 'id' && sub.peek(1).t === 'eof') return sub.ident();
+        return undefined;
+      };
+      if (sub.isOp('*') && sub.peek(1).t === 'eof') continue; // SELECT *
+      const fn = isAggStart(sub);
+      if (fn) {
+        sub.i += 2;
+        let f: AggFn = fn;
+        let ref: ColRef | null = null;
+        if (sub.eatKw('distinct')) {
+          if (fn !== 'COUNT') throw new Error(`${fn}(DISTINCT …) is not supported`);
+          f = 'COUNT_DISTINCT';
+        }
+        if (sub.eatOp('*')) ref = null;
+        else ref = resolve(sub.dotted());
+        stringAggTail(sub, fn);
+        if (sub.eatOp(')')) {
+          const as = aliasOf();
+          if (sub.peek().t === 'eof') {
+            q.select.push({ kind: 'aggregate', id, fn: f, ref, as });
+            continue;
+          }
+        }
+      } else {
+        const t0 = sub.peek();
+        if (t0.t === 'id' && !valueWord(t0, dialect)) {
+          const at = sub.i;
+          try {
+            const parts = sub.dotted();
+            const as = aliasOf();
+            if (sub.peek().t === 'eof') {
+              const ref = resolve(parts);
+              q.select.push({ kind: 'column', id, ref, as });
+              continue;
+            }
+          } catch {
+            /* not a plain column — fall through to an expression */
+          }
+          sub.i = at;
+        }
+      }
+      // Anything else is kept verbatim as an expression item (+ trailing alias).
+      const slice = toks.slice(r.start, r.end);
+      let as: string | undefined;
+      let body = slice;
+      const last = slice[slice.length - 1];
+      const beforeLast = slice[slice.length - 2];
+      if (last?.t === 'id' && beforeLast?.t === 'id' && !beforeLast.quoted && beforeLast.v.toLowerCase() === 'as') {
+        as = fold(last, dialect);
+        body = slice.slice(0, -2);
+      }
+      q.select.push({ kind: 'expr', id, sql: verbatim(body), as });
+    }
+    p.i = saved;
+    /** `GROUP BY 2` / `ORDER BY 2`: the n-th output column, when every one was parsed (not `*`). */
+    const ordinal = (): number => {
+      const n = Number(p.next().v);
+      const star = q.select.length !== rawItems.length || q.select.some((s) => s.kind === 'column' && s.ref.column === '*');
+      if (!Number.isInteger(n) || n < 1 || n > q.select.length || star) throw new Error(`position ${n} is not a column of the output`);
+      return n;
+    };
+
     if (p.eatKw('where')) q.where = asTopGroup(orExpr(false));
     if (p.isKw('group') && p.isKw('by', 1)) {
       p.i += 2;
@@ -872,7 +970,8 @@ export function parseSelect(sql: string, dialect: Dialect): ParseResult {
       throw new Error(`“${t.v}” is beyond what the builder can edit`);
     }
   } catch (e) {
-    return { ok: false, error: loadErrorText(e) };
+    const at = p.peek().at ?? 0;
+    return { ok: false, error: `${loadErrorText(e)} (line ${sql.slice(0, at).split('\n').length})` };
   }
   return { ok: true, query: q };
 }
@@ -888,7 +987,7 @@ export type OpenMode =
 const KEYWORDS = new Set([
   'select', 'distinct', 'from', 'where', 'group', 'by', 'having', 'order', 'limit', 'offset', 'join',
   'inner', 'left', 'right', 'full', 'outer', 'cross', 'on', 'and', 'or', 'not', 'is', 'null', 'true',
-  'false', 'in', 'between', 'like', 'asc', 'desc', 'nulls', 'first', 'last', 'count', 'sum', 'avg',
+  'false', 'in', 'between', 'like', 'asc', 'desc', 'nulls', 'first', 'last', 'count', 'sum', 'avg', 'using',
   'min', 'max', 'group_concat', 'string_agg',
 ]);
 
@@ -932,8 +1031,34 @@ export function openMode(sql: string, dialect: Dialect, tableTypes: Record<strin
     for (const [col, type] of Object.entries(tableTypes[s.table] ?? {})) q.types[`${s.alias}.${col}`] = type;
   }
   const g = buildSelect(q);
-  const same = normalTokens(tokenize(g, dialect), dialect).join('\u0000') === normalTokens(toks, dialect).join('\u0000');
-  return same ? { mode: 'editable', query: q } : { mode: 'read-only', query: q, sql: g };
+  return sameTokens(g, sql, dialect) ? { mode: 'editable', query: q } : { mode: 'read-only', query: q, sql: g };
+}
+
+/** The tokens openMode compares (normalised), or null when the text does not lex. */
+export function tokensOf(sql: string, dialect: Dialect): string[] | null {
+  try {
+    return normalTokens(tokenize(sql, dialect), dialect);
+  } catch {
+    return null;
+  }
+}
+
+/** Whether two statements are the same up to what openMode ignores. */
+export function sameTokens(a: string, b: string, dialect: Dialect): boolean {
+  const x = tokensOf(a, dialect);
+  return !!x && x.join('\u0000') === tokensOf(b, dialect)?.join('\u0000');
+}
+
+/** One SELECT (or WITH … SELECT) statement — what "Use as a source" can wrap. */
+export function isSingleQuery(sql: string, dialect: Dialect): boolean {
+  try {
+    const toks = tokenize(sql, dialect).filter((t) => t.t !== 'eof');
+    const semi = toks.findIndex((t) => t.t === 'op' && t.v === ';');
+    const first = toks[0];
+    return first?.t === 'id' && /^(select|with)$/i.test(first.v) && (semi < 0 || semi === toks.length - 1);
+  } catch {
+    return false;
+  }
 }
 
 /** Map a LIKE pattern back onto contains / starts / ends when it is one. */
@@ -968,11 +1093,11 @@ function likeToOp(pat: string, not: boolean): Pick<Condition, 'op' | 'value'> {
   return { op: not ? 'NOT_LIKE' : 'LIKE', value: pat };
 }
 
-/** Merge same-conjunction children into their parent (a OR (b OR c) → a OR b OR c). */
+/** Merge same-conjunction children into their parent (a OR (b OR c) → a OR b OR c); NOT groups stay. */
 function flatten(g: CondGroup): CondGroup {
-  const items: (Condition | CondGroup)[] = [];
+  const items: (Condition | RawCondition | CondGroup)[] = [];
   for (const it of g.items) {
-    if (it.kind === 'group' && it.conj === g.conj) items.push(...flatten(it).items);
+    if (it.kind === 'group' && it.conj === g.conj && !it.not) items.push(...flatten(it).items);
     else items.push(it.kind === 'group' ? flatten(it) : it);
   }
   return { ...g, items };
@@ -986,21 +1111,4 @@ function asTopGroup(g: CondGroup): CondGroup {
     return { kind: 'group', id: g.id, conj: 'AND', items: [only] };
   }
   return g;
-}
-
-function renderTokens(toks: Tok[], dialect: Dialect): string {
-  let out = '';
-  let prev: Tok | null = null;
-  for (const t of toks) {
-    const text =
-      t.t === 'str' ? stringLiteral(dialect, t.v) : t.t === 'id' && t.quoted ? quoteIdent(dialect, t.v) : t.v;
-    const tight =
-      prev === null ||
-      (t.t === 'op' && (t.v === ')' || t.v === ',' || t.v === '.' || t.v === '::')) ||
-      (prev.t === 'op' && (prev.v === '(' || prev.v === '.' || prev.v === '::')) ||
-      (t.t === 'op' && t.v === '(' && prev.t === 'id');
-    out += (tight ? '' : ' ') + text;
-    prev = t;
-  }
-  return out;
 }

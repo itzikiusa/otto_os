@@ -26,15 +26,19 @@ export interface SourceTable {
   alias: string;
   schema?: string | null;
   table: string;
+  /** "Use as a source": a statement kept verbatim as a derived table (never parsed). */
+  sql?: string;
 }
 
-export type JoinType = 'INNER' | 'LEFT' | 'RIGHT' | 'FULL';
+export type JoinType = 'INNER' | 'LEFT' | 'RIGHT' | 'FULL' | 'CROSS';
 
 export interface JoinSpec {
   type: JoinType;
   table: SourceTable;
-  /** Equality pairs, ANDed. `left` is on an already-joined table. */
-  on: { left: ColRef; right: ColRef }[];
+  /** Any predicate tree; null for CROSS and for USING. */
+  on: CondGroup | null;
+  /** `USING (a, b)`, generated back as USING. */
+  using?: string[] | null;
 }
 
 export type SelectItem =
@@ -64,6 +68,10 @@ export type Op =
   | 'IS_TRUE'
   | 'IS_FALSE';
 
+// The design's Operand (3.1, stage 1): `target` is the left column operand,
+// `value`/`value2` the typed value operands, `values` the IN list and `right` a
+// column on the right of a comparison. Stage 2 adds sub-query operands.
+
 /** A predicate's left-hand side: a column, or (HAVING) an aggregate of one. */
 export interface CondTarget {
   ref: ColRef;
@@ -80,13 +88,24 @@ export interface Condition {
   value2?: string;
   /** Items for IN / NOT IN. */
   values?: string[];
+  /** A comparison's right side is this column, not a value (`a.x >= b.y`). */
+  right?: ColRef;
+}
+
+/** A predicate kept verbatim (`created_at > now() - interval 7 day`). */
+export interface RawCondition {
+  kind: 'raw';
+  id: string;
+  sql: string;
 }
 
 export interface CondGroup {
   kind: 'group';
   id: string;
   conj: 'AND' | 'OR';
-  items: (Condition | CondGroup)[];
+  /** NOT ( … ). */
+  not?: boolean;
+  items: (Condition | RawCondition | CondGroup)[];
 }
 
 export type OrderTarget = { kind: 'column'; ref: ColRef } | { kind: 'select'; id: string };

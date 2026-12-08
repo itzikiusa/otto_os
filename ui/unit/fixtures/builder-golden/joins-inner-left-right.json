@@ -14,18 +14,28 @@
           "schema": null,
           "table": "customers"
         },
-        "on": [
-          {
-            "left": {
-              "alias": "o",
-              "column": "customer_id"
-            },
-            "right": {
-              "alias": "c",
-              "column": "id"
+        "on": {
+          "kind": "group",
+          "id": "on1",
+          "conj": "AND",
+          "items": [
+            {
+              "kind": "cond",
+              "id": "j2",
+              "target": {
+                "ref": {
+                  "alias": "o",
+                  "column": "customer_id"
+                }
+              },
+              "op": "=",
+              "right": {
+                "alias": "c",
+                "column": "id"
+              }
             }
-          }
-        ]
+          ]
+        }
       },
       {
         "type": "LEFT",
@@ -34,28 +44,43 @@
           "schema": null,
           "table": "regions"
         },
-        "on": [
-          {
-            "left": {
-              "alias": "c",
-              "column": "region_id"
+        "on": {
+          "kind": "group",
+          "id": "on3",
+          "conj": "AND",
+          "items": [
+            {
+              "kind": "cond",
+              "id": "j4",
+              "target": {
+                "ref": {
+                  "alias": "c",
+                  "column": "region_id"
+                }
+              },
+              "op": "=",
+              "right": {
+                "alias": "regions",
+                "column": "id"
+              }
             },
-            "right": {
-              "alias": "regions",
-              "column": "id"
+            {
+              "kind": "cond",
+              "id": "j5",
+              "target": {
+                "ref": {
+                  "alias": "o",
+                  "column": "region"
+                }
+              },
+              "op": "=",
+              "right": {
+                "alias": "regions",
+                "column": "code"
+              }
             }
-          },
-          {
-            "left": {
-              "alias": "o",
-              "column": "region"
-            },
-            "right": {
-              "alias": "regions",
-              "column": "code"
-            }
-          }
-        ]
+          ]
+        }
       },
       {
         "type": "RIGHT",
@@ -64,18 +89,28 @@
           "schema": null,
           "table": "orders"
         },
-        "on": [
-          {
-            "left": {
-              "alias": "o",
-              "column": "id"
-            },
-            "right": {
-              "alias": "o2",
-              "column": "id"
+        "on": {
+          "kind": "group",
+          "id": "on6",
+          "conj": "AND",
+          "items": [
+            {
+              "kind": "cond",
+              "id": "j7",
+              "target": {
+                "ref": {
+                  "alias": "o",
+                  "column": "id"
+                }
+              },
+              "op": "=",
+              "right": {
+                "alias": "o2",
+                "column": "id"
+              }
             }
-          }
-        ]
+          ]
+        }
       }
     ],
     "select": [

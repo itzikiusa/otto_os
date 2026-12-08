@@ -199,10 +199,15 @@ test('joins qualify every column; multi-column ON; aliases only when they differ
     {
       type: 'LEFT',
       table: { alias: 'customers', schema: 'public', table: 'customers' },
-      on: [
-        { left: col('customer_id', 'o'), right: col('id', 'customers') },
-        { left: col('region', 'o'), right: col('region', 'customers') },
-      ],
+      on: {
+        kind: 'group',
+        id: 'on',
+        conj: 'AND',
+        items: [
+          cond({ target: { ref: col('customer_id', 'o') }, op: '=', right: col('id', 'customers') }),
+          cond({ target: { ref: col('region', 'o') }, op: '=', right: col('region', 'customers') }),
+        ],
+      },
     },
   ];
   q.select = [
@@ -343,7 +348,8 @@ test('parse: hand-written SQL the builder can hold', () => {
   if (!r.ok) return;
   assert.equal(r.query.from?.alias, 'o');
   assert.equal(r.query.joins[0].table.alias, 'c');
-  assert.deepEqual(r.query.joins[0].on[0], { left: col('customer_id', 'o'), right: col('id', 'c') });
+  // ON is kept as written (no side swap), so the text reopens unchanged.
+  assert.deepEqual({ ...r.query.joins[0].on?.items[0], id: '' }, { kind: 'cond', id: '', target: { ref: col('id', 'c') }, op: '=', right: col('customer_id', 'o') });
   assert.equal(r.query.where.conj, 'AND');
   assert.equal(r.query.where.items[1].kind, 'group');
   assert.equal(r.query.groupBy.length, 1);
@@ -357,9 +363,9 @@ test('parse: what the builder cannot hold is refused with a reason', () => {
   for (const sql of [
     'SELECT * FROM a UNION SELECT * FROM b',
     'SELECT * FROM (SELECT 1) t',
-    'SELECT * FROM t WHERE lower(name) = 1',
+    'SELECT * FROM t WHERE id IN (SELECT 1)',
     'WITH x AS (SELECT 1) SELECT * FROM x',
-    'SELECT id FROM a JOIN b ON a.id = b.id WHERE id = 1',
+    'SELECT * FROM a JOIN b',
   ]) {
     const r = parseSelect(sql, 'mysql');
     assert.equal(r.ok, false, sql);
@@ -376,12 +382,12 @@ test('parse: what the builder cannot hold is refused with a reason', () => {
 
 // ── C-476: forms the parser refused to rewrite, and ordinals / name case ────
 
-test('parse: IS NOT TRUE / IS NOT FALSE are refused, never rewritten to IS FALSE / IS TRUE (#155)', () => {
+test('parse: IS NOT TRUE / IS NOT FALSE stay verbatim, never rewritten to IS FALSE / IS TRUE (#155)', () => {
   for (const d of DIALECTS) {
     for (const w of ['TRUE', 'FALSE', 'true']) {
       const r = parseSelect(`SELECT * FROM t WHERE a IS NOT ${w}`, d);
-      assert.equal(r.ok, false, `${d} IS NOT ${w}`);
-      if (!r.ok) assert.match(r.error, /IS NOT (TRUE|FALSE)” is beyond what the builder can edit/);
+      assert.ok(r.ok, `${d} IS NOT ${w}`);
+      if (r.ok) assert.deepEqual({ ...r.query.where.items[0], id: '' }, { kind: 'raw', id: '', sql: `a IS NOT ${w}` });
     }
     assert.ok(parseSelect('SELECT * FROM t WHERE a IS TRUE AND b IS FALSE', d).ok, d);
   }
@@ -503,4 +509,87 @@ test('round trip: what the property test found — aggregate NULLS emulation, ST
   }
   const back = parseSelect(buildSelect(my), 'mysql');
   assert.ok(back.ok && back.query.limit === null && (back.query.where.items[0] as Condition).op === 'CONTAINS');
+});
+
+// ── C-481 / C-482: joins and filters beyond equality pairs ──────────────────
+
+const roundTrip = (sql: string, d: Dialect): string => {
+  const r = parseSelect(sql, d);
+  assert.ok(r.ok, `${d}: ${r.ok ? '' : r.error}\n${sql}`);
+  return r.ok ? buildSelect(r.query) : '';
+};
+
+test('joins: an ON tree with a range pair and a constant round-trips on every dialect (#313)', () => {
+  for (const d of DIALECTS) {
+    const q = (n: string) => quoteIdent(d, n);
+    const sql = `SELECT *\nFROM ${q('a')}\nLEFT JOIN ${q('b')} ON ${q('a')}.${q('x')} >= ${q('b')}.${q('y')} AND ${q('b')}.${q('kind')} = 'k';`;
+    assert.equal(roundTrip(sql, d), sql, d);
+    const r = parseSelect(sql, d);
+    if (r.ok) assert.deepEqual(r.query.joins[0].on?.items.map((it) => (it.kind === 'cond' ? [it.op, it.right?.column ?? it.value] : it.kind)), [['>=', 'y'], ['=', 'k']]);
+  }
+});
+
+test('joins: CROSS JOIN and USING are read and written back as such (#314)', () => {
+  for (const d of DIALECTS) {
+    const q = (n: string) => quoteIdent(d, n);
+    const sql = `SELECT *\nFROM ${q('a')}\nCROSS JOIN ${q('b')}\nINNER JOIN ${q('c')} USING (${q('id')}, ${q('k')});`;
+    assert.equal(roundTrip(sql, d), sql, d);
+    const r = parseSelect(sql, d);
+    if (r.ok) {
+      assert.deepEqual(r.query.joins.map((j) => [j.type, j.on, j.using ?? null]), [['CROSS', null, null], ['INNER', null, ['id', 'k']]]);
+    }
+  }
+});
+
+test('validate: FULL JOIN is an error on MySQL only (#153)', () => {
+  for (const d of DIALECTS) {
+    const q = ordersQuery(d);
+    q.joins = [{ type: 'FULL', table: { alias: 'c', table: 'customers' }, on: { kind: 'group', id: 'g', conj: 'AND', items: [cond({ target: { ref: col('customer_id') }, op: '=', right: col('id', 'c') })] } }];
+    assert.equal(validate(q).some((i) => i.level === 'error' && /FULL OUTER JOIN/.test(i.message)), d === 'mysql', d);
+  }
+});
+
+test('filters: NOT groups and verbatim predicates round-trip; a typed OR gets parentheses beside siblings (#317, #157)', () => {
+  for (const d of DIALECTS) {
+    const q = (n: string) => quoteIdent(d, n);
+    for (const where of [
+      `NOT (${q('status')} = 'a' OR ${q('region')} > 'b')`,
+      `NOT (${q('status')} = 'a')`,
+      `${q('created_at')} > now() - INTERVAL 7 DAY\n  AND NOT (lower(${q('status')}) = 'x')`,
+    ]) {
+      const sql = `SELECT *\nFROM ${q('orders')}\nWHERE ${where};`;
+      assert.equal(roundTrip(sql, d), sql, `${d}: ${where}`);
+    }
+  }
+  const q = ordersQuery('mysql');
+  q.where.items.push({ kind: 'raw', id: 'r1', sql: "status = 'a' OR status = 'b'" }, cond({ target: { ref: col('total') }, op: '>', value: '1' }));
+  assert.match(buildSelect(q), /WHERE \(status = 'a' OR status = 'b'\)\n  AND `total` > 1\n/);
+  q.where.items = [{ kind: 'raw', id: 'r2', sql: "status BETWEEN 'a' AND 'b'" }, cond({ target: { ref: col('total') }, op: '>', value: '1' })];
+  assert.match(buildSelect(q), /WHERE status BETWEEN 'a' AND 'b'\n  AND/, 'BETWEEN … AND needs no parentheses');
+});
+
+test('filters: verbatim parts keep their exact text; value words never become quoted columns', () => {
+  const pg = parseSelect("SELECT data->>'k' AS k FROM t WHERE data->>'k' = 'v' AND created_at > current_date", 'postgres');
+  assert.ok(pg.ok);
+  if (pg.ok) {
+    assert.deepEqual(pg.query.where.items.map((it) => (it.kind === 'raw' ? it.sql : it.kind)), ["data->>'k' = 'v'", 'created_at > current_date']);
+    assert.equal(pg.query.select[0].kind === 'expr' && pg.query.select[0].sql, "data->>'k'");
+  }
+  // CURRENT_DATE and the like are values: quoting them would make them a column.
+  const vw = parseSelect("SELECT current_date FROM t WHERE current_date > '2020-01-01'", 'mysql');
+  assert.ok(vw.ok && !buildSelect(vw.query).includes('`current_date`'));
+  // MySQL reads "…" as a string, not a name.
+  const my = parseSelect('SELECT * FROM t WHERE name = "bob"', 'mysql');
+  assert.ok(my.ok && buildSelect(my.query).includes("WHERE `name` = 'bob'"));
+  // A column on the right only when qualified or quoted.
+  const cmp = parseSelect('SELECT * FROM t WHERE t.a > t.b', 'mysql');
+  assert.ok(cmp.ok && buildSelect(cmp.query).includes('WHERE `a` > `b`'));
+});
+
+test('validate: a number column compared with text is flagged (#165)', () => {
+  const q = ordersQuery('postgres');
+  q.where.items.push(cond({ target: { ref: col('total') }, op: '=', value: 'abc' }), cond({ target: { ref: col('id') }, op: 'IN', values: ['1', '2'] }));
+  q.having.items.push(cond({ target: { ref: col('id', 'orders'), fn: 'COUNT' }, op: '>', value: 'x' }));
+  const warns = validate(q).filter((i) => /is a number/.test(i.message)).map((i) => i.message);
+  assert.deepEqual(warns, ['total is a number, but “abc” is not — it is sent as text.', 'COUNT(id) is a number, but “x” is not — it is sent as text.']);
 });

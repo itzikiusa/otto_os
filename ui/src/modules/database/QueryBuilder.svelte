@@ -44,20 +44,27 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import Modal from '../../lib/components/Modal.svelte';
+  import JoinForm from './builder/JoinForm.svelte';
+  import OpenNotice from './builder/OpenNotice.svelte';
+  import { canvasGeometry, CARD_W, ROW_H } from './builder/canvas-geometry';
+  import { highlightSql } from './builder/sql-highlight';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { copyTextOrThrow } from '../../lib/clipboard';
   import { database } from '../../lib/stores/database.svelte';
-  import type { ObjectDetail } from '../../lib/api/types';
+  import { api } from '../../lib/api/client';
+  import type { ObjectDetail, QueryResult } from '../../lib/api/types';
   import {
+    CMP,
     OPS,
     aggregatesFor,
     buildSelect,
     defaultAggAlias,
     emptyGroup,
     nid,
+    openMode,
     opsFor,
-    parseSelect,
+    sameTokens,
     splitList,
     suggestGroupBy,
     findTable,
@@ -76,8 +83,12 @@
     type SelectItem,
   } from './builder/sql-builder';
   import {
+    autoJoins,
     dropAlias,
     fkSuggestions,
+    fromJoins,
+    asFrom,
+    setJoinType,
     parseKey,
     renameAlias,
     toQuery,
@@ -88,14 +99,8 @@
     type Clauses,
   } from './builder/canvas-model';
 
-  const JOIN_TYPES: JoinType[] = ['INNER', 'LEFT', 'RIGHT', 'FULL'];
 
   // ── Card geometry (constants → anchor math is exact, no measurement) ───────
-  const CARD_W = 236;
-  const HEADER_H = 30;
-  const ROW_H = 22;
-  const BODY_PAD = 4;
-  const BODY_MAX_H = 264; // matches .node-body max-height (≈12 columns, then scroll)
 
   const dialect = $derived<Dialect | null>(
     ((e) => (e === 'mysql' || e === 'postgres' || e === 'clickhouse' ? e : null))(
@@ -103,6 +108,9 @@
     ),
   );
   const aggs = $derived(aggregatesFor(dialect ?? 'mysql'));
+  /** Join types an edge can take: MySQL has no FULL OUTER JOIN (#153). */
+  const joinTypes = $derived<JoinType[]>(dialect === 'mysql' ? ['INNER', 'LEFT', 'RIGHT'] : ['INNER', 'LEFT', 'RIGHT', 'FULL']);
+  const CMP_OPS: Op[] = ['=', '!=', '<', '<=', '>', '>='];
 
   function emptyClauses(): Clauses {
     return {
@@ -368,16 +376,48 @@
     // A table dropped onto an empty builder is a "look at this table" — start
     // from all of its rows; joined tables start with nothing selected.
     if (first) clauses.select = [];
-    // Offer FK joins automatically only when exactly one suggestion exists
-    // for the new card: unambiguous and what the user nearly always wants.
-    const mine = fkSuggestions(tables, edges).filter((s) => s.fromUid === uid || s.toUid === uid);
-    if (!first && mine.length === 1) applySuggestion(mine[0]);
+    // FK joins at once (INNER), one per placed table it has exactly one FK
+    // with; two FKs to one table stay as suggestions under the canvas.
+    const made = first ? [] : autoJoins(tables, edges, uid).flatMap(applySuggestion);
+    if (made.length) {
+      const ids = new Set(made.map((e) => e.id));
+      const label = made.map((e) => `${aliasOf(e.fromUid)}.${e.fromCol} = ${aliasOf(e.toUid)}.${e.toCol}`).join(', ');
+      toasts.push('success', 'Joined on a foreign key', label, 6000, { action: { label: 'Undo', run: () => void (edges = edges.filter((e) => !ids.has(e.id))) } });
+    }
+  }
+  const aliasOf = (uid: string): string => tables.find((t) => t.uid === uid)?.alias ?? '';
+  /** The card ⋯ menu: FROM table, related tables, CROSS join, join condition, remove. */
+  async function cardMenu(e: MouseEvent, t: CardTable, ti: number): Promise<void> {
+    const el = e.currentTarget as HTMLElement;
+    const related = await relatedTables(t);
+    ctxMenu.showAt(el, [
+      { label: 'Use as FROM table', disabled: ti === 0, action: () => ({ tables, joinOn: clauses.joinOn } = asFrom(tables, clauses.joinOn, t.uid, nid('g'))) },
+      { label: 'Add related table', disabled: !related.length, children: related.map((r) => ({ label: r.label, action: () => void addTable(r) })) },
+      { separator: true },
+      { label: 'Join condition…', disabled: ti === 0 || unreached.some((u) => u.uid === t.uid), action: () => openOnEditor(t.uid) },
+      { label: 'Cross join (no condition)', disabled: ti === 0, checked: t.joinType === 'CROSS', action: () => (tables = tables.map((x) => (x.uid === t.uid ? { ...x, joinType: x.joinType === 'CROSS' ? undefined : 'CROSS' } : x))) },
+      { separator: true },
+      { label: 'Remove table', icon: 'trash', action: () => removeTable(t.uid) },
+    ]);
+  }
+  /** FK neighbours of a card both ways: its own FKs, and the tables whose FKs point at it (schema graph, once per database). */
+  const graphCache = new Map<string, Promise<{ from: string; to: string }[]>>();
+  async function relatedTables(t: CardTable): Promise<{ label: string; path: string }[]> {
+    const key = t.db;
+    if (!graphCache.has(key)) {
+      graphCache.set(key, database.fetchSchemaGraph(t.db, 200).then((g) => (g?.edges ?? []).map((x) => ({ from: x.from_table, to: x.to_table })), () => []));
+    }
+    const graph = await (graphCache.get(key) as Promise<{ from: string; to: string }[]>);
+    const names = new Set([...t.fks.map((f) => f.ref_table), ...graph.filter((x) => x.to === t.table).map((x) => x.from), ...graph.filter((x) => x.from === t.table).map((x) => x.to)]);
+    names.delete(t.table);
+    return paletteTables.filter((p) => names.has(p.label)).map((p) => ({ label: p.label, path: p.path }));
   }
   function removeTable(uid: string): void {
     const gone = tables.find((t) => t.uid === uid);
     tables = tables.filter((t) => t.uid !== uid);
     edges = edges.filter((e) => e.fromUid !== uid && e.toUid !== uid);
     if (gone) clauses = dropAlias(clauses, gone.alias);
+    if (clauses.joinOn?.[uid]) delete clauses.joinOn[uid];
   }
   function setAlias(uid: string, raw: string): void {
     const clean = raw.replace(/[^A-Za-z0-9_]/g, '_');
@@ -395,6 +435,8 @@
     edges = [];
     clauses = emptyClauses();
     importError = null;
+    rewrite = null;
+    textOnly = null;
   }
 
   // ── Columns on cards ↔ SELECT items ─────────────────────────────────────────
@@ -484,6 +526,22 @@
   function addCond(g: CondGroup, having: boolean): void {
     const c = newCond(having);
     if (c) g.items.push(c);
+  }
+  /** A verbatim predicate (`created_at > now() - interval 7 day`, #157). */
+  function addRaw(g: CondGroup): void {
+    g.items.push({ kind: 'raw', id: nid('r'), sql: '' });
+  }
+  /** Compare with another column instead of a value (and back). */
+  function toggleRight(c: Condition): void {
+    if (c.right) delete c.right;
+    else {
+      const r = firstRef();
+      if (r) c.right = r;
+    }
+  }
+  function setOp(c: Condition, op: Op): void {
+    c.op = op;
+    if (!CMP.has(op)) delete c.right;
   }
   function addGroup(g: CondGroup, having: boolean): void {
     const inner = emptyGroup(g.conj === 'AND' ? 'OR' : 'AND');
@@ -650,138 +708,63 @@
     pending = null;
     pendingPt = null;
   }
-  function colIndex(t: CardTable, col: string): number {
-    return Math.max(0, (t.columns ?? []).findIndex((c) => c.name === col));
-  }
-  function visibleBodyH(t: CardTable): number {
-    const measured = bodyHeight.get(t.uid);
-    if (measured && measured > 0) return measured;
-    return Math.min(BODY_MAX_H, (t.columns?.length ?? 1) * ROW_H + BODY_PAD * 2);
-  }
-  function handleY(t: CardTable, col: string): number {
-    const bodyTop = cardY(t) + HEADER_H;
-    const y = bodyTop + BODY_PAD + colIndex(t, col) * ROW_H + ROW_H / 2 - (bodyScroll.get(t.uid) ?? 0);
-    return Math.min(bodyTop + Math.max(2, visibleBodyH(t) - 2), Math.max(bodyTop + 2, y));
-  }
-  function isClamped(t: CardTable, col: string): boolean {
-    const c = BODY_PAD + colIndex(t, col) * ROW_H + ROW_H / 2 - (bodyScroll.get(t.uid) ?? 0);
-    return c < 0 || c > visibleBodyH(t);
-  }
-  const handleX = (t: CardTable, side: 'l' | 'r'): number => (side === 'l' ? cardX(t) : cardX(t) + CARD_W);
-  const sideFacing = (t: CardTable, otherX: number): 'l' | 'r' => (otherX < cardX(t) + CARD_W / 2 ? 'l' : 'r');
-  function bezier(x1: number, y1: number, s1: 'l' | 'r', x2: number, y2: number, s2: 'l' | 'r'): string {
-    const k = Math.max(40, Math.abs(x2 - x1) / 2);
-    const c1x = s1 === 'r' ? x1 + k : x1 - k;
-    const c2x = s2 === 'r' ? x2 + k : x2 - k;
-    return `M ${x1} ${y1} C ${c1x} ${y1}, ${c2x} ${y2}, ${x2} ${y2}`;
-  }
-  const contentSize = $derived.by(() => {
-    let w = 700;
-    let h = 260;
-    for (const t of tables) {
-      w = Math.max(w, cardX(t) + CARD_W + 60);
-      h = Math.max(h, cardY(t) + HEADER_H + BODY_PAD * 2 + Math.min(BODY_MAX_H, (t.columns?.length ?? 1) * ROW_H) + 60);
-    }
-    return { w, h };
-  });
-  const edgePaths = $derived.by(() => {
-    const byUid = new Map(tables.map((t) => [t.uid, t]));
-    return edges
-      .map((e) => {
-        const a = byUid.get(e.fromUid);
-        const b = byUid.get(e.toUid);
-        if (!a || !b) return null;
-        const sa = sideFacing(a, cardX(b) + CARD_W / 2);
-        const sb = sideFacing(b, cardX(a) + CARD_W / 2);
-        const x1 = handleX(a, sa);
-        const y1 = handleY(a, e.fromCol);
-        const x2 = handleX(b, sb);
-        const y2 = handleY(b, e.toCol);
-        return {
-          id: e.id,
-          type: e.type,
-          d: bezier(x1, y1, sa, x2, y2, sb),
-          mx: (x1 + x2) / 2,
-          my: (y1 + y2) / 2,
-          offscreen: isClamped(a, e.fromCol) || isClamped(b, e.toCol),
-          label: `${a.alias}.${e.fromCol} = ${b.alias}.${e.toCol}`,
-        };
-      })
-      .filter((p): p is NonNullable<typeof p> => p !== null);
-  });
+  const geo = canvasGeometry(cardX, cardY, bodyHeight, bodyScroll);
+  const contentSize = $derived(geo.contentSize(tables));
+  const edgePaths = $derived(geo.edgePaths(tables, edges));
   const pendingPath = $derived.by(() => {
-    if (!pending || !pendingPt) return null;
-    const t = tables.find((x) => x.uid === pending!.fromUid);
-    if (!t) return null;
-    const x1 = handleX(t, pending.side);
-    return bezier(x1, handleY(t, pending.fromCol), pending.side, pendingPt.x, pendingPt.y, pendingPt.x < x1 ? 'l' : 'r');
+    const t = pending && pendingPt ? tables.find((x) => x.uid === pending!.fromUid) : undefined;
+    return t && pending && pendingPt ? geo.pendingPath(t, pending.side, pending.fromCol, pendingPt) : null;
   });
   const suggestions = $derived(fkSuggestions(tables, edges));
-  function applySuggestion(s: { fromUid: string; toUid: string; pairs: [string, string][] }): void {
-    edges = [
-      ...edges,
-      ...s.pairs.map(([a, b]): CanvasEdge => ({ id: nid('edge'), fromUid: s.fromUid, fromCol: a, toUid: s.toUid, toCol: b, type: 'INNER' })),
-    ];
-  }
-  // ── "Add join…": the keyboard path to the column-to-column drag ────────────
-  // A small form (left table.column, right table.column, join type) that adds
-  // the same edge a drag would — no pointer needed.
-  let joinOpen = $state(false);
-  let jLeft = $state('');
-  let jLeftCol = $state('');
-  let jRight = $state('');
-  let jRightCol = $state('');
-  let jType = $state<JoinType>('INNER');
-  let joinError = $state<string | null>(null);
-  const jLeftT = $derived(tables.find((t) => t.uid === jLeft));
-  const jRightT = $derived(tables.find((t) => t.uid === jRight));
-  function firstCol(t: CardTable | undefined, prefer?: string): string {
-    const cols = t?.columns ?? [];
-    return (prefer && cols.find((c) => c.name === prefer)?.name) || cols[0]?.name || '';
-  }
-  function openJoinForm(): void {
-    const left = tables[0];
-    // Default the right side to a table that is not joined yet, if any.
-    const right = unreached[0] ?? tables.find((t) => t.uid !== left?.uid);
-    jLeft = left?.uid ?? '';
-    jRight = right?.uid ?? '';
-    jLeftCol = firstCol(left, left?.pk[0]);
-    jRightCol = firstCol(right, jLeftCol);
-    jType = 'INNER';
-    joinError = null;
-    joinOpen = true;
-  }
-  function addJoin(): void {
-    if (!jLeft || !jRight || !jLeftCol || !jRightCol) return;
-    if (jLeft === jRight) {
-      joinError = 'Pick two different tables.';
-      return;
-    }
-    const dup = edges.some(
-      (e) =>
-        (e.fromUid === jLeft && e.fromCol === jLeftCol && e.toUid === jRight && e.toCol === jRightCol) ||
-        (e.fromUid === jRight && e.fromCol === jRightCol && e.toUid === jLeft && e.toCol === jLeftCol),
+  function applySuggestion(s: { fromUid: string; toUid: string; pairs: [string, string][] }): CanvasEdge[] {
+    // Drawn from the card placed first, so ON reads `orders.customer_id = customers.id`.
+    const at = (uid: string): number => tables.findIndex((t) => t.uid === uid);
+    const fwd = at(s.fromUid) < at(s.toUid);
+    const made = s.pairs.map(([a, b]): CanvasEdge =>
+      fwd ? { id: nid('edge'), fromUid: s.fromUid, fromCol: a, toUid: s.toUid, toCol: b, type: 'INNER' } : { id: nid('edge'), fromUid: s.toUid, fromCol: b, toUid: s.fromUid, toCol: a, type: 'INNER' },
     );
-    if (dup) {
-      joinError = 'These columns are already joined.';
-      return;
-    }
-    edges = [...edges, { id: nid('edge'), fromUid: jLeft, fromCol: jLeftCol, toUid: jRight, toCol: jRightCol, type: jType }];
-    joinOpen = false;
+    edges = [...edges, ...made];
+    return made;
   }
+  // "Add join…" (builder/JoinForm.svelte): the keyboard path to the drag.
+  let joinOpen = $state(false);
 
   function edgeMenu(e: MouseEvent, id: string): void {
     const edge = edges.find((x) => x.id === id);
     if (!edge) return;
     ctxMenu.show(e, [
-      ...JOIN_TYPES.map((t) => ({
+      ...joinTypes.map((t) => ({
         label: `${t === 'FULL' ? 'FULL OUTER' : t} JOIN`,
         checked: edge.type === t,
-        action: () => (edges = edges.map((x) => (x.id === id ? { ...x, type: t } : x))),
+        // Every edge between the same two cards (a composite key) follows (#163).
+        action: () => (edges = setJoinType(edges, id, t)),
       })),
       { separator: true },
+      { label: 'Edit condition…', action: () => openOnEditor((reach.get(edge.fromUid) ?? 0) > (reach.get(edge.toUid) ?? 0) ? edge.fromUid : edge.toUid) },
       { label: 'Remove join', icon: 'trash', action: () => (edges = edges.filter((x) => x.id !== id)) },
     ]);
+  }
+
+  // ── The ON condition of one joined card: its drawn pairs (operator) plus
+  //    extra conditions, edited like Filters (#313) ─────────────────────────
+  /** Reach order of each card (the FROM card is 0), so an edge belongs to the later card's JOIN. */
+  const reach = $derived.by(() => {
+    const order = new Map<string, number>();
+    if (tables[0]) order.set(tables[0].uid, 0);
+    walkCanvas(tables, edges, clauses.joinOn).joins.forEach((j, i) => {
+      const t = tables.find((x) => x.alias === j.table.alias);
+      if (t) order.set(t.uid, i + 1);
+    });
+    return order;
+  });
+  let onFor = $state<string | null>(null);
+  const onCard = $derived(tables.find((t) => t.uid === onFor));
+  const onPairs = $derived(
+    onFor ? edges.filter((e) => (e.fromUid === onFor || e.toUid === onFor) && (reach.get(e.fromUid === onFor ? e.toUid : e.fromUid) ?? 99) < (reach.get(onFor as string) ?? 0)) : [],
+  );
+  function openOnEditor(uid: string): void {
+    clauses.joinOn = { ...(clauses.joinOn ?? {}), [uid]: clauses.joinOn?.[uid] ?? emptyGroup('AND') };
+    onFor = uid;
   }
 
   // ── Generated SQL ───────────────────────────────────────────────────────────
@@ -791,22 +774,7 @@
   const issues = $derived(query ? validate(query) : []);
   const hasErrors = $derived(issues.some((i) => i.level === 'error'));
 
-  /** Cheap SQL highlighter for the preview (keywords, strings, names, numbers). */
-  const KW = /^(SELECT|DISTINCT|FROM|WHERE|AND|OR|NOT|IN|IS|NULL|LIKE|BETWEEN|GROUP|BY|HAVING|ORDER|ASC|DESC|NULLS|FIRST|LAST|LIMIT|OFFSET|AS|ON|INNER|LEFT|RIGHT|FULL|OUTER|CROSS|JOIN|TRUE|FALSE|COUNT|SUM|AVG|MIN|MAX|GROUP_CONCAT|STRING_AGG|uniqExact|uniq|groupArray)$/;
-  const sqlTokens = $derived.by(() => {
-    const out: { t: string; c: string }[] = [];
-    const re = /('(?:[^'\\]|\\.|'')*')|(`(?:[^`]|``)*`|"(?:[^"]|"")*")|(\b\d+(?:\.\d+)?\b)|([A-Za-z_][A-Za-z0-9_]*)|(\s+|.)/g;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(sql))) {
-      if (m[1]) out.push({ t: m[1], c: 'str' });
-      else if (m[2]) out.push({ t: m[2], c: 'id' });
-      else if (m[3]) out.push({ t: m[3], c: 'num' });
-      else if (m[4]) out.push({ t: m[4], c: KW.test(m[4]) ? 'kw' : '' });
-      else out.push({ t: m[5], c: '' });
-    }
-    return out;
-  });
-
+  const sqlTokens = $derived(highlightSql(sql));
   const canRun = $derived(
     !!database.selectedConnId &&
       resourceAccess.can('connection', database.selectedConnId, 'db_query', 'database', 'edit', databaseAccessChild(selectedDb || database.activeDb)),
@@ -829,6 +797,10 @@
   }
 
   // ── Round trip: a statement handed over from a query tab ─────────────────────
+  // Never rewritten silently (visual-builder.md 2.6): a statement opens editable
+  // only when the canvas writes it back to the same tokens; otherwise the diagram
+  // is read-only until "Edit visually (rewrites the SQL)", and one the builder
+  // cannot draw stays text-only.
   $effect(() => {
     const imp = database.builderImport;
     if (!imp || !dialect || restoredFor !== connKey) return;
@@ -836,15 +808,21 @@
     database.builderImport = null;
     void importSql(imp.sql);
   });
+  /** The opened statement and what the canvas would write instead (read-only while set). */
+  let rewrite = $state<{ before: string; after: string } | null>(null);
+  /** A statement the builder does not draw, with the reason. */
+  let textOnly = $state<{ sql: string; why: string } | null>(null);
   async function importSql(text: string): Promise<void> {
     if (!dialect) return;
-    const r = parseSelect(text, dialect);
-    if (!r.ok) {
-      importError = `This statement can’t be edited in the builder: ${r.error}.`;
+    rewrite = null;
+    textOnly = null;
+    importError = null;
+    const r = openMode(text, dialect);
+    if (r.mode === 'text-only') {
+      textOnly = { sql: text, why: r.error };
       return;
     }
     importing = true;
-    importError = null;
     try {
       if (!databases.length) databases = await database.listBuilderDatabases();
       const q = r.query;
@@ -867,30 +845,10 @@
           return;
         }
         const detail = await database.fetchObject(hit.path);
-        cards.push(
-          cardFrom(detail, {
-            uid: nid('tbl'),
-            db: s.schema ?? '',
-            table: s.table,
-            alias: s.alias,
-            path: hit.path,
-            x: 24 + i * (CARD_W + 64),
-            y: 20 + (i % 2) * 24,
-          }),
-        );
+        cards.push(cardFrom(detail, { uid: nid('tbl'), db: s.schema ?? '', table: s.table, alias: s.alias, path: hit.path, x: 24 + i * (CARD_W + 64), y: 20 + (i % 2) * 24 }));
       }
-      const uidOf = new Map(cards.map((c) => [c.alias, c.uid]));
-      const newEdges: CanvasEdge[] = [];
-      for (const j of q.joins) {
-        for (const p of j.on) {
-          const a = uidOf.get(p.left.alias);
-          const b = uidOf.get(p.right.alias);
-          if (a && b) newEdges.push({ id: nid('edge'), fromUid: a, fromCol: p.left.column, toUid: b, toCol: p.right.column, type: j.type });
-        }
-      }
-      tables = cards;
-      edges = newEdges;
-      clauses = {
+      const built = fromJoins(q.joins, cards, () => nid('edge'));
+      const next: Clauses = {
         distinct: q.distinct,
         select: q.select,
         where: q.where,
@@ -899,16 +857,44 @@
         orderBy: q.orderBy,
         limit: q.limit,
         offset: q.offset,
+        joinOn: built.joinOn,
       };
-      toasts.success('Opened in Builder', 'The statement is now editable visually.');
+      tables = built.cards;
+      edges = built.edges;
+      clauses = next;
+      const written = buildSelect(toQuery(dialect, built.cards, built.edges, next));
+      if (sameTokens(written, text, dialect)) toasts.success('Opened in Builder', 'The statement is now editable visually.');
+      else rewrite = { before: text, after: written };
     } finally {
       importing = false;
+    }
+  }
+  /** "Use as a source" (#316): the statement verbatim as derived table q; its
+   *  columns come from a LIMIT 0 run (read-only). The inner text is never touched. */
+  async function useAsSource(): Promise<void> {
+    const id = database.selectedConnId;
+    if (!textOnly || !id) return;
+    const inner = textOnly.sql.trim().replace(/;\s*$/, '');
+    textOnly = null;
+    clearCanvas();
+    const uid = nid('tbl');
+    tables = [{ uid, db: '', table: 'q', alias: 'q', path: '', columns: null, pk: [], fks: [], x: 24, y: 20, sql: inner }];
+    try {
+      const res = await api.post<QueryResult>(`${database.connBase(id)}/query`, {
+        statement: `SELECT * FROM (\n${inner}\n) AS q LIMIT 0`,
+        node: database.activeDb || null,
+        max_rows: 1,
+        read_only: true,
+      });
+      tables = tables.map((t) => (t.uid === uid ? { ...t, columns: res.columns.map((c) => ({ name: c.name, type: c.type_hint ?? '' })) } : t));
+    } catch (e) {
+      tables = tables.map((t) => (t.uid === uid ? { ...t, columns: [] } : t));
+      importError = `Couldn’t read the columns of the query. ${loadErrorText(e)}`;
     }
   }
   // Spoken at the state edge through the shell's always-mounted announcer: a
   // live region inserted together with its text is not read (WebKit/VoiceOver).
   $effect(() => { if (importError) announce(importError, { assertive: true }); });
-  $effect(() => { if (joinError) announce(joinError, { assertive: true }); });
 </script>
 
 {#if !database.supportsBuilder || !dialect}
@@ -920,8 +906,9 @@
 {:else}
   <div class="builder">
     <div class="main" bind:this={mainEl}>
+      <OpenNotice {dialect} {textOnly} {rewrite} oneditsql={() => database.setMainTab('query')} onsource={() => void useAsSource()} ondismiss={() => (textOnly = null)} oneditvisually={() => (rewrite = null)} />
       <!-- ── Canvas ──────────────────────────────────────────────────────── -->
-      <div class="canvas" style={canvasH ? `flex: 0 0 ${canvasH}px` : ''}>
+      <div class="canvas" style={canvasH ? `flex: 0 0 ${canvasH}px` : ''} inert={!!rewrite}>
         <button class="btn small qb-tables-toggle" aria-pressed={paletteOpen} onclick={() => (paletteOpen = !paletteOpen)} title="Add tables to the canvas (⌥⌘B)" data-testid="qb-tables-toggle">
           <Icon name="grid" size={12} /> Tables
         </button>
@@ -989,7 +976,10 @@
                     spellcheck="false"
                   />
                   <span class="node-src mono" title="{t.db ? `${t.db}.` : ''}{t.table}">{t.alias !== t.table ? t.table : ''}</span>
-                  {#if ti === 0}<span class="node-base" title="The first table is the FROM table">FROM</span>{/if}
+                  {#if ti === 0}<span class="node-base" title="The first table is the FROM table">FROM</span>{:else if t.joinType === 'CROSS'}<span class="node-base" title="Cross join: every row with every row">CROSS</span>{/if}
+                  <button class="icon-btn" aria-label="More for {t.alias}" title="More" aria-haspopup="menu" onpointerdown={(e) => e.stopPropagation()} onclick={(e) => void cardMenu(e, t, ti)}>
+                    <Icon name="more" size={12} />
+                  </button>
                   <button class="icon-btn node-x" aria-label="Remove {t.alias} from the canvas" title="Remove table" onpointerdown={(e) => e.stopPropagation()} onclick={() => removeTable(t.uid)}>
                     <Icon name="x" size={12} />
                   </button>
@@ -1032,7 +1022,7 @@
         {/if}
         {#if tables.length > 1}
           <div class="canvas-bar">
-            <button class="btn small" onclick={openJoinForm} title="Join two columns without dragging">
+            <button class="btn small" onclick={() => (joinOpen = true)} title="Join two columns without dragging">
               <Icon name="merge" size={12} />Add join…
             </button>
             {#if unreached.length}
@@ -1050,6 +1040,7 @@
       <!-- A focusable separator is the ARIA window-splitter widget (paneResizer sets its tabIndex and value, and adds ↑/↓, Home/End). -->
       <div
         class="split"
+        inert={!!rewrite}
         role="separator"
         aria-orientation="horizontal"
         aria-label="Resize canvas"
@@ -1061,7 +1052,7 @@
       </div>
 
       <!-- ── Designer: clauses + SQL ─────────────────────────────────────── -->
-      <div class="designer">
+      <div class="designer" inert={!!rewrite}>
         <div class="clauses" class:disabled={tables.length === 0}>
           {#if importError}
             <div class="notice err">
@@ -1121,6 +1112,7 @@
               <span class="grow"></span>
               <button class="btn small ghost" data-qb-add="cond-{clauses.where.id}" onclick={() => addCond(clauses.where, false)} disabled={!colOptions.length}><Icon name="plus" size={12} />Condition</button>
               <button class="btn small ghost" onclick={() => addGroup(clauses.where, false)} disabled={!colOptions.length}><Icon name="plus" size={12} />Group</button>
+              <button class="btn small ghost" onclick={() => addRaw(clauses.where)} disabled={!colOptions.length} title="A condition written in SQL, kept as typed"><Icon name="function" size={12} />Expression</button>
             </header>
             {#if clauses.where.items.length === 0}
               <p class="sec-hint">No filters — every row.</p>
@@ -1166,6 +1158,7 @@
               <span class="sec-count">{countConds(clauses.having) || ''}</span>
               <span class="grow"></span>
               <button class="btn small ghost" data-qb-add="cond-{clauses.having.id}" onclick={() => addCond(clauses.having, true)} disabled={!colOptions.length}><Icon name="plus" size={12} />Condition</button>
+              <button class="btn small ghost" onclick={() => addRaw(clauses.having)} disabled={!colOptions.length} title="A condition written in SQL, kept as typed"><Icon name="function" size={12} />Expression</button>
             </header>
             {#if clauses.having.items.length === 0}
               <p class="sec-hint">Filter the groups, e.g. COUNT(*) &gt; 10.</p>
@@ -1295,7 +1288,7 @@
           </button>
         {/if}
       {/snippet}
-      <div class="palette">
+      <div class="palette" inert={!!rewrite}>
         {#if databases.length > 1 || (databases[0]?.name ?? '') !== ''}
           <button type="button" class="btn small ghost db-select" aria-haspopup="menu" aria-label="Database: {dbLabel}" title="Pick the database" onclick={pickDb}>{dbLabel}<Icon name="chevronDown" size={12} /></button>
         {/if}
@@ -1335,49 +1328,38 @@
   </div>
 
   {#if joinOpen}
-    <Modal title="Add join" width={440} onclose={() => (joinOpen = false)}>
-      <div class="join-form">
-        <div class="join-side">
-          <div class="field">
-            <label for="qb-join-lt">Left table</label>
-            <select id="qb-join-lt" class="input" bind:value={jLeft} onchange={() => { jLeftCol = firstCol(jLeftT); joinError = null; }}>
-              {#each tables as t (t.uid)}<option value={t.uid}>{t.alias}</option>{/each}
+    <JoinForm {tables} {edges} {unreached} {joinTypes} onclose={() => (joinOpen = false)}
+      onedge={(e) => { edges = [...edges, e]; joinOpen = false; }}
+      oncross={(uid) => { tables = tables.map((t) => (t.uid === uid ? { ...t, joinType: 'CROSS' } : t)); joinOpen = false; }} />
+  {/if}
+
+  {#if onCard && clauses.joinOn?.[onCard.uid]}
+    {@const og = clauses.joinOn[onCard.uid]}
+    <Modal title="Join condition — {onCard.alias}" width={600} onclose={() => (onFor = null)}>
+      <div class="on-form">
+        {#each onPairs as e (e.id)}
+          <div class="qb-row">
+            <span class="mono on-col">{aliasOf(e.fromUid)}.{e.fromCol}</span>
+            <select class="input op" value={e.op ?? '='} onchange={(ev) => { const op = ev.currentTarget.value as Op; edges = edges.map((x) => (x.id === e.id ? { ...x, op, using: op === '=' ? x.using : false } : x)); }} aria-label="Operator for {aliasOf(e.fromUid)}.{e.fromCol}">
+              {#each CMP_OPS as op (op)}<option value={op}>{OPS[op].label}</option>{/each}
             </select>
+            <span class="mono on-col">{aliasOf(e.toUid)}.{e.toCol}</span>
           </div>
-          <div class="field">
-            <label for="qb-join-lc">Left column</label>
-            <select id="qb-join-lc" class="input mono" bind:value={jLeftCol} disabled={!jLeftT?.columns} onchange={() => (joinError = null)}>
-              {#if !jLeftT?.columns}<option value="">Loading columns…</option>{/if}
-              {#each jLeftT?.columns ?? [] as c (c.name)}<option value={c.name}>{c.name}</option>{/each}
-            </select>
-          </div>
-        </div>
-        <div class="join-side">
-          <div class="field">
-            <label for="qb-join-rt">Right table</label>
-            <select id="qb-join-rt" class="input" bind:value={jRight} onchange={() => { jRightCol = firstCol(jRightT, jLeftCol); joinError = null; }}>
-              {#each tables as t (t.uid)}<option value={t.uid}>{t.alias}</option>{/each}
-            </select>
-          </div>
-          <div class="field">
-            <label for="qb-join-rc">Right column</label>
-            <select id="qb-join-rc" class="input mono" bind:value={jRightCol} disabled={!jRightT?.columns} onchange={() => (joinError = null)}>
-              {#if !jRightT?.columns}<option value="">Loading columns…</option>{/if}
-              {#each jRightT?.columns ?? [] as c (c.name)}<option value={c.name}>{c.name}</option>{/each}
-            </select>
-          </div>
-        </div>
-        <div class="field">
-          <label for="qb-join-type">Join type</label>
-          <select id="qb-join-type" class="input" bind:value={jType}>
-            {#each JOIN_TYPES as t (t)}<option value={t}>{t === 'FULL' ? 'FULL OUTER' : t} JOIN</option>{/each}
-          </select>
-        </div>
-        {#if joinError}<p class="join-err">{joinError}</p>{/if}
+        {/each}
+        <header class="sec-head">
+          <span class="section-title">{onPairs.length ? 'And also' : 'On'}</span>
+          <span class="grow"></span>
+          <button class="btn small ghost" data-qb-add="cond-{og.id}" onclick={() => addCond(og, false)} disabled={!colOptions.length}><Icon name="plus" size={12} />Condition</button>
+          <button class="btn small ghost" onclick={() => addRaw(og)}><Icon name="function" size={12} />Expression</button>
+        </header>
+        {#if og.items.length}
+          {@render groupEditor(og, 0, false)}
+        {:else if !onPairs.length}
+          <p class="sec-hint">No condition — this joins as CROSS JOIN.</p>
+        {/if}
       </div>
       {#snippet footer()}
-        <button class="btn" onclick={() => (joinOpen = false)}>Cancel</button>
-        <button class="btn primary" onclick={addJoin} disabled={!jLeftCol || !jRightCol}>Add join</button>
+        <button class="btn primary" onclick={() => (onFor = null)}>Done</button>
       {/snippet}
     </Modal>
   {/if}
@@ -1385,13 +1367,16 @@
 
 {#snippet groupEditor(g: CondGroup, depth: number, having: boolean)}
   <div class="cgroup" class:nested={depth > 0}>
-    {#if g.items.length > 1 || depth > 0}
+    {#if g.items.length > 0 || depth > 0}
       <div class="cg-head">
-        <div class="segmented conj" role="group" aria-label="Combine conditions with">
-          <button class:active={g.conj === 'AND'} aria-pressed={g.conj === 'AND'} onclick={() => (g.conj = 'AND')} title="All must match">AND</button>
-          <button class:active={g.conj === 'OR'} aria-pressed={g.conj === 'OR'} onclick={() => (g.conj = 'OR')} title="Any may match">OR</button>
-        </div>
-        <span class="cg-hint">{g.conj === 'AND' ? 'all of' : 'any of'}</span>
+        <button class="btn small ghost not" class:active={g.not} aria-pressed={!!g.not} onclick={() => (g.not = !g.not)} title="NOT: match rows where this is false">NOT</button>
+        {#if g.items.length > 1 || depth > 0}
+          <div class="segmented conj" role="group" aria-label="Combine conditions with">
+            <button class:active={g.conj === 'AND'} aria-pressed={g.conj === 'AND'} onclick={() => (g.conj = 'AND')} title="All must match">AND</button>
+            <button class:active={g.conj === 'OR'} aria-pressed={g.conj === 'OR'} onclick={() => (g.conj = 'OR')} title="Any may match">OR</button>
+          </div>
+          <span class="cg-hint">{g.conj === 'AND' ? 'all of' : 'any of'}</span>
+        {/if}
         {#if depth > 0}
           <span class="grow"></span>
           <button class="btn small ghost" data-qb-add="cond-{g.id}" onclick={() => addCond(g, having)}><Icon name="plus" size={12} />Condition</button>
@@ -1403,6 +1388,11 @@
         <div class="cg-item">
           {@render groupEditor(it, depth + 1, having)}
           <button class="icon-btn cg-x" data-qb-remove="cond-{g.id}" onclick={(e) => void removeRow(e, () => removeAt(g, i))} aria-label="Remove condition group {i + 1}" title="Remove group"><Icon name="x" size={12} /></button>
+        </div>
+      {:else if it.kind === 'raw'}
+        <div class="qb-row cond">
+          <input dir="ltr" class="input mono val" bind:value={it.sql} placeholder={dialect === 'postgres' ? "created_at > now() - interval '7 days'" : 'created_at > now() - INTERVAL 7 DAY'} aria-label="SQL condition" title="Kept exactly as typed" spellcheck="false" />
+          <button class="icon-btn" data-qb-remove="cond-{g.id}" onclick={(e) => void removeRow(e, () => removeAt(g, i))} aria-label="Remove expression {i + 1}" title="Remove condition"><Icon name="x" size={12} /></button>
         </div>
       {:else}
         {@const k = condKind(it)}
@@ -1417,10 +1407,17 @@
             {#if having && (it.target.fn ?? 'COUNT') === 'COUNT'}<option value="*">* (rows)</option>{/if}
             {#each colOptions as o (o.key)}<option value={o.key}>{o.key}</option>{/each}
           </select>
-          <select class="input op" value={it.op} onchange={(e) => (it.op = e.currentTarget.value as Op)} aria-label="Operator">
+          <select class="input op" value={it.op} onchange={(e) => setOp(it, e.currentTarget.value as Op)} aria-label="Operator">
             {#each opsFor(k) as op (op)}<option value={op}>{OPS[op].label}</option>{/each}
           </select>
-          {#if ar === 1}
+          {#if CMP.has(it.op) && !having}
+            <button class="icon-btn" aria-pressed={!!it.right} onclick={() => toggleRight(it)} aria-label={it.right ? 'Compare to a value' : 'Compare to a field'} title={it.right ? 'Compare to a value' : 'Compare to another field'}><Icon name="swap" size={12} /></button>
+          {/if}
+          {#if it.right}
+            <select class="input col" value={refKey(it.right)} onchange={(e) => (it.right = parseKey(e.currentTarget.value))} aria-label="Right-hand field">
+              {#each colOptions as o (o.key)}<option value={o.key}>{o.key}</option>{/each}
+            </select>
+          {:else if ar === 1}
             <input dir="ltr" class="input mono val" bind:value={it.value} placeholder={placeholderFor(k)} aria-label="Value" spellcheck="false" />
           {:else if ar === 2}
             <input dir="ltr" class="input mono val half" bind:value={it.value} placeholder={placeholderFor(k)} aria-label="From" spellcheck="false" />
@@ -1459,6 +1456,22 @@
     inset-block-start: 8px;
     inset-inline-end: 8px;
     z-index: 3;
+  }
+
+  .cg-head .not.active {
+    color: var(--accent-text);
+    border-color: var(--accent);
+  }
+  .on-form {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .on-col {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   /* ── Palette ── */
@@ -1775,20 +1788,6 @@
     transform: translate(-50%, -50%);
     max-width: 360px;
     pointer-events: none;
-  }
-  .join-form {
-    display: flex;
-    flex-direction: column;
-  }
-  .join-side {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 12px;
-  }
-  .join-err {
-    margin: 0;
-    color: var(--danger);
-    font-size: var(--fs-s);
   }
   .canvas-bar {
     position: absolute;
