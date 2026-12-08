@@ -646,6 +646,60 @@ check that names it; the verifier runs each distinct command once per round).
   with the reason shown, and the person can reopen it. The blueprint cannot
   edit or delete a preset check.
 
+## The verification ladder (added 2026-12-08, the owner's list)
+
+The owner gave the list the planner must verify from. It is a ladder: use the
+highest rung that can decide the thing; agent judgment is the last rung,
+"only for things no tool above can decide".
+
+1. **Codebase shape** (the right thing is the easy thing): types that make
+   illegal states unrepresentable; refactoring to deep modules and clear
+   boundaries; codemods that edit the syntax tree for repo-wide changes;
+   deleting dead code and legacy APIs so agents cannot copy the wrong pattern.
+2. **Static analysis** (before anything runs): type checking, custom lint
+   rules, formatters; architecture, import-boundary and dependency rules;
+   dead-code and unused-export detection.
+3. **Testing** (behaviour on examples): integration and end-to-end tests
+   over unit tests; snapshot and golden tests; property-based testing and
+   fuzzing; model-based, differential and contract tests; mutation testing,
+   which checks the tests would catch a bug.
+4. **Formal methods** (behaviour on all inputs): model checking (TLA+),
+   proof assistants, SMT solvers, design by contract.
+5. **Runtime** (what actually happens): runtime verification, assertions,
+   invariants; deterministic simulation, record and replay; observability
+   and tracing, feature flags, canary releases.
+6. **The feedback loop** (what makes the above usable by agents): CI gates,
+   hermetic and reproducible builds, sandboxed environments; fast test loops,
+   evals.
+7. **Agent judgment**: rules, skills, prompts and code review.
+
+How the flow uses it:
+
+- **Understand** inventories which rungs the repository already has (type
+  checker, linters and their rules, boundary checks, test kinds, property or
+  mutation tooling, contracts, runtime assertions, CI gates) and how each is
+  run. The inventory goes to the blueprint.
+- **Blueprint.** For everything that must hold, the planner walks the ladder
+  from the top and writes the check on the highest rung the repository
+  supports, or can gain cheaply as part of this change. Rung 1 items are
+  usually tasks, not checks (change the types so the bad state cannot be
+  written; delete the legacy path); a task may also add the means of
+  verification (a property test, a lint rule, a contract test) when the
+  change warrants it. Formal methods are proposed only where the repository
+  already uses them or the problem is a protocol or invariant that examples
+  cannot cover.
+- Every check records its rung: `method` is one of `shape`, `static`,
+  `test`, `formal`, `runtime`, `loop`, `judgment`. A `judgment`
+  check states why no tool can decide it.
+- The **coverage turn** also challenges the rungs: a `judgment` check that a
+  tool could decide is replaced by one that does, and tests that would pass
+  with the change reverted are flagged (mutation testing where the
+  repository has it; otherwise the verifier reverts the change in its
+  scratch worktree and confirms the test fails, for high-priority checks).
+- The Checklist shows the rung on each check and the mix in its header; the
+  Summary reports how much of the change was decided by tools and how much by
+  judgment.
+
 ## Compatibility
 
 - Running and finished runs keep their stored configuration and step rows.
