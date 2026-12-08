@@ -471,6 +471,37 @@ impl LocalGit {
         })
     }
 
+    /// Potential secrets on the staged side, checked before a commit (G-007).
+    pub async fn refuse_staged_secrets(&self) -> Result<()> {
+        let patch = self
+            .run_read(&[
+                "diff",
+                "--cached",
+                "--unified=0",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+            ])
+            .await?;
+        let (mut found, mut seen) = (Vec::new(), HashSet::new());
+        scan_patch_for_secrets(&patch, None, &mut found, &mut seen);
+        if found.is_empty() {
+            return Ok(());
+        }
+        let list: Vec<String> = found
+            .iter()
+            .take(5)
+            .map(|f| format!("{}:{}", f.path, f.line.unwrap_or(0)))
+            .collect();
+        Err(Error::Conflict(format!(
+            "commit refused: {} potential secret(s) in the staged changes ({}) — unstage them, or commit anyway",
+            found.len(),
+            list.join(", ")
+        )))
+    }
+
     /// The binding half of the check (G-009): refuse a push whose outgoing
     /// commits carry a potential secret. Agents and automation always pass
     /// through it; a person's push skips it only after the confirm listed the

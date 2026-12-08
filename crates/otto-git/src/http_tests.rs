@@ -1342,6 +1342,76 @@ async fn dropped_auto_stash_checkout_still_restores_the_work() {
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
 
+/// G-007: a commit whose staged changes hold a potential secret is a 409
+/// naming path:line (never the value); "Commit anyway" commits.
+#[tokio::test]
+async fn commit_route_refuses_a_staged_secret_until_allowed() {
+    let (_pool, ctx, user, ws) = fixture().await;
+    let dir = init_git_repo().await;
+    let sh = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("spawn git");
+        assert!(out.status.success(), "git {args:?} failed");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    sh(&["config", "user.email", "otto@test.local"]);
+    sh(&["config", "user.name", "Otto Test"]);
+    sh(&["config", "commit.gpgsign", "false"]);
+    sh(&["config", "diff.mnemonicPrefix", "true"]);
+    std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+    sh(&["add", "-A"]);
+    sh(&["commit", "-q", "-m", "init"]);
+    let key = format!("AKIA{}", "Z".repeat(16));
+    std::fs::write(
+        dir.join("aws.env.txt"),
+        format!("x\naws_access_key_id = {key}\n"),
+    )
+    .unwrap();
+    sh(&["add", "-A"]);
+    let repo = ctx
+        .store
+        .create_repo(NewRepo {
+            workspace_id: ws.clone(),
+            name: "secret-commit".into(),
+            path: dir.to_string_lossy().into_owned(),
+            remote_url: None,
+            provider: None,
+            git_account_id: None,
+        })
+        .await
+        .unwrap();
+    let commit = |allow: bool| {
+        repo_commit(
+            State(dyn_ctx(&ctx)),
+            Extension(auth(&user, false)),
+            Path(repo.id.clone()),
+            Json(CommitReq {
+                message: "add config".into(),
+                amend: false,
+                sign: None,
+                allow_secrets: allow,
+            }),
+        )
+    };
+    let msg = format!("{:?}", commit(false).await.unwrap_err());
+    assert!(
+        msg.contains("commit refused") && msg.contains("aws.env.txt:2"),
+        "{msg}"
+    );
+    assert!(!msg.contains(&key));
+    assert_eq!(
+        sh(&["rev-list", "--count", "HEAD"]),
+        "1",
+        "nothing committed"
+    );
+    commit(true).await.unwrap();
+    assert_eq!(sh(&["rev-list", "--count", "HEAD"]), "2");
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
 /// G-009: the push route refuses a potential secret in the outgoing commits
 /// unless the person acknowledged the safety check; nothing reaches the remote.
 #[tokio::test]

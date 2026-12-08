@@ -411,9 +411,7 @@ export interface PushReq {
   force_with_lease?: boolean;
   /** Required for force: source/destination captured before the original push. */
   expected_target?: PushTarget;
-  /** The person saw the push safety check (and chose Push anyway on findings).
-   *  Absent, a push with a potential secret in its outgoing commits is a 409. */
-  preflight_ack?: boolean;
+  /** Safety check seen (Push anyway on findings); absent → a potential secret is a 409. */ preflight_ack?: boolean;
 }
 
 /** Local-only snapshot from `GET /repos/{id}/push-target`; URLs stay secret. */
@@ -799,6 +797,7 @@ export interface CommitReq {
   amend: boolean;
   /** `true` → `-S`, `false` → `--no-gpg-sign`, absent → repo config. */
   sign?: boolean | null;
+  /** "Commit anyway" past a potential secret in the staged changes (else 409). */ allow_secrets?: boolean;
 }
 
 export interface CheckoutReq {

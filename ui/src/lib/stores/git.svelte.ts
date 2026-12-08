@@ -3,6 +3,7 @@
 // the Git module manages its own deeper state on top).
 
 import { api } from '../api/client';
+import { postCommit } from '../gitCommitAnyway';
 import { isBroadNonProjectRootClient } from '../fileUri';
 import { latestOnly } from '../latest';
 import { wipEnded } from '../wipEnd';
@@ -732,12 +733,9 @@ class GitStore {
     repoId: Id,
     opts: { message: string; amend?: boolean; sign?: boolean },
   ): Promise<{ sha: string; status: RepoStatusResp }> {
-    const body: { message: string; amend: boolean; sign?: boolean } = {
-      message: opts.message,
-      amend: opts.amend ?? false,
-    };
+    const body: { message: string; amend: boolean; sign?: boolean } = { message: opts.message, amend: opts.amend ?? false };
     if (opts.sign !== undefined) body.sign = opts.sign;
-    const r = await api.post<{ sha: string }>(`/repos/${repoId}/commit`, body);
+    const r = await postCommit(repoId, body);
     wipEnded(repoId);
     const status = await gitApi.status(repoId).catch((e: unknown) => ({ ...this.statusById[repoId], status_error: String(e) }) as RepoStatusResp); // G-035: it landed
     this.setStatus(repoId, status); this.bumpRefs(repoId);

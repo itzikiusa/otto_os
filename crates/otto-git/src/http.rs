@@ -2581,6 +2581,9 @@ async fn repo_commit(
     let lock = repo_lock(&id);
     let _g = lock.lock().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
+    if !req.allow_secrets {
+        git.refuse_staged_secrets().await?;
+    }
     let sha = git.commit_signed(&req.message, req.amend, req.sign).await?;
     Ok(Json(serde_json::json!({ "sha": sha })))
 }

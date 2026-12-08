@@ -556,6 +556,10 @@ pub struct CommitReq {
     /// default per commit without writing config.
     #[serde(default)]
     pub sign: Option<bool>,
+    /// Commit even though the staged changes hold a potential secret (the
+    /// person chose "Commit anyway"); absent, that is a 409 (G-007).
+    #[serde(default)]
+    pub allow_secrets: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
