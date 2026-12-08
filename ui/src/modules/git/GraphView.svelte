@@ -145,10 +145,7 @@
     initialSelection: cachedUi ? { selectedSha: cachedUi.selectedSha, wipSelected: cachedUi.wipSelected } : undefined,
     onselectionchange: (s) => graphCache.patchUi(repoId, s),
   });
-  /** One Tab stop in the list (G-546): the selected row, else the first rendered one. */
-  const tabSha = $derived(
-    vp.visibleRows.some((r) => r.commit.sha === sel.selectedSha) ? sel.selectedSha : vp.visibleRows[0]?.commit.sha,
-  );
+  const tabSha = $derived(vp.tabStop(sel.selectedSha)); // G-546: one Tab stop in the list
   function moveGraphSelection(e: KeyboardEvent, sha: string | null): void {
     const next = vp.keyTarget(e.key, vp.rowIndex(sha));
     if (next === null || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;

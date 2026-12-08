@@ -247,8 +247,13 @@ export function createGraphViewport(h: GraphViewportHost) {
     return null;
   }
 
+  /** The list's one Tab stop: the selected row, else the first rendered one. */
+  const tabStop = (selected: string | null): string | undefined =>
+    visibleRows.some((r) => r.commit.sha === selected) ? selected! : visibleRows[0]?.commit.sha;
+
   return {
     keyTarget,
+    tabStop,
     get panelEl() { return panelEl; },
     set panelEl(v: HTMLDivElement | null) { panelEl = v; },
     get topSpacerEl() { return topSpacerEl; },
