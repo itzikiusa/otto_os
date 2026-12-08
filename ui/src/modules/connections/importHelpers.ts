@@ -11,6 +11,7 @@ import type {
   ParsedConnection,
 } from '../../lib/api/types';
 import { hostOf, sectionPath } from './connectionRows.ts';
+import { PROD_NAME_RE } from './connection-warnings.ts';
 
 export type ImportRowAction = 'create' | 'update' | 'skip';
 
@@ -71,9 +72,6 @@ export function summarizeParams(kind: ConnectionKind | null, raw: Record<string,
   const base = host ? `${user}${host}${port}${db}` : '';
   return via && base ? `${via} → ${base}` : base || via;
 }
-
-/** A name, host or URI that reads as production (the connection form uses it too). */
-export const PROD_NAME_RE = /(?:^|[\s._/-])(prod|production|prd|live)(?:$|[\s._/-])/i;
 
 /** The environment an imported row starts with: Production when its name or endpoint reads as prod, else Dev. */
 export function defaultImportEnvironment(c: ParsedConnection): Environment {

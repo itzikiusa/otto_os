@@ -7,8 +7,7 @@
   import { announce } from '../../lib/announce.svelte';
   import PemField from './PemField.svelte';
   import TunnelFields from './TunnelFields.svelte';
-  import { argvWarningFor } from './connection-warnings';
-  import { PROD_NAME_RE } from './importHelpers';
+  import { argvWarningFor, PROD_NAME_RE } from './connection-warnings';
   import { parseConnectionUri } from './connectionUri';
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';
@@ -340,10 +339,7 @@
   // Prod-name heuristic: suggest marking as Production if name/host looks like prod.
   let dismissedProdSuggest = $state(false);
   const suggestProd = $derived(
-    auth.isRoot &&
-      environment !== 'prod' &&
-      !dismissedProdSuggest &&
-      PROD_NAME_RE.test(`${name} ${fHost} ${fConnString}`),
+    auth.isRoot && environment !== 'prod' && !dismissedProdSuggest && PROD_NAME_RE.test(`${name} ${fHost} ${fConnString}`),
   );
   // Keep enabled SSH tunnel gated by tunnel host so we never silently test or save direct!
   const tunnelMissingHost = $derived(tlsKinds.has(kind) && tunnelOpen && !tunHost.trim());
@@ -396,10 +392,8 @@
    *  that were never tested. */
   let testedSig = '';
   const formSig = $derived(JSON.stringify([kind, buildParams(), secret, tunnelOpen, tunHost]));
-  // What the form held when it opened: anything typed since asks before Esc / ✕ / backdrop discard it.
-  // (The kind is left out: picking one on a new form is not typing.)
-  const dirtySig = $derived(JSON.stringify([buildParams(), secret, name]));
-  const openedSig = untrack(() => dirtySig);
+  const dirtySig = $derived(JSON.stringify([buildParams(), secret, name])); // no kind: picking one is not typing
+  const openedSig = untrack(() => dirtySig); // typed since opening → Esc / ✕ / backdrop ask first
   $effect(() => {
     const sig = formSig;
     untrack(() => {

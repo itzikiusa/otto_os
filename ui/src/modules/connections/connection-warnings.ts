@@ -7,6 +7,9 @@
 
 export type ArgvExposure = 'mongodb' | 'other' | null;
 
+/** A name, host or URI that reads as production (the form's suggestion, the import's default). */
+export const PROD_NAME_RE = /(?:^|[\s._/-])(prod|production|prd|live)(?:$|[\s._/-])/i;
+
 export function argvExposure(kind: string, connString: string, _hasSecret: boolean): ArgvExposure {
   if (kind === 'mongodb') {
     // `{secret}` is the stored password spliced in; `user:pw@` an inline one.
