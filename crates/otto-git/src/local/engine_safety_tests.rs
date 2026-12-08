@@ -266,3 +266,23 @@ async fn failed_git_logs_never_carry_the_commit_message() {
     assert!(log.contains("git failed"), "the failure is logged: {log}");
     assert!(!log.contains(canary), "{log}");
 }
+
+/// G-031: a remote that accepts and never answers ends as a stall well under
+/// the wall-clock backstop.
+#[tokio::test]
+async fn a_silent_remote_fails_as_a_stall() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _hold = std::thread::spawn(move || {
+        let held: Vec<_> = listener.incoming().take(4).collect();
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        drop(held);
+    });
+    let (_tmp, dir) = repo();
+    let url = format!("http://127.0.0.1:{port}/r.git");
+    sh(&dir, &["remote", "add", "origin", &url]);
+    let started = std::time::Instant::now();
+    let err = LocalGit::new(&dir).run_automation(&["fetch", "origin"], true).await.unwrap_err();
+    assert!(started.elapsed() < std::time::Duration::from_secs(40), "{:?}", started.elapsed());
+    assert!(err.to_string().contains("connection stalled"), "{err}");
+}

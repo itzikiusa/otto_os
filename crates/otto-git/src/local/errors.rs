@@ -202,6 +202,12 @@ pub(crate) fn upstream_err(stderr: &str, stdout: &str, code: Option<i32>) -> Err
         }
         return Error::Conflict(pick.to_string());
     }
+    if full.contains("Operation too slow") {
+        return Error::Upstream(format!(
+            "connection stalled: the remote sent nothing for {}s (network or VPN down?)",
+            super::stall_secs()
+        ));
+    }
     let hint = auth_hint(&full.to_ascii_lowercase())
         .map(|h| format!(" — {h}"))
         .unwrap_or_default();

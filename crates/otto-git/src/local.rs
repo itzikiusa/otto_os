@@ -154,11 +154,20 @@ fn local_budget_secs() -> u64 {
     *V.get_or_init(|| env_secs("OTTO_GIT_TIMEOUT_SECS", 30))
 }
 
-/// Same for remote spawns (`OTTO_GIT_REMOTE_TIMEOUT_SECS`, default 180 s) —
-/// a fetch over a slow VPN legitimately takes minutes.
+/// Same for remote spawns (`OTTO_GIT_REMOTE_TIMEOUT_SECS`, default 900 s) —
+/// only a backstop now: a dead HTTP transfer ends at [`stall_secs`], so a
+/// slow but live fetch over a VPN may take its minutes (G-031).
 fn remote_budget_secs() -> u64 {
     static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *V.get_or_init(|| env_secs("OTTO_GIT_REMOTE_TIMEOUT_SECS", 180))
+    *V.get_or_init(|| env_secs("OTTO_GIT_REMOTE_TIMEOUT_SECS", 900))
+}
+
+/// An HTTP(S) transfer under 1 KB/s for this long is stalled and git ends it
+/// (`OTTO_GIT_STALL_SECS`, default 30) — the bound for a remote that accepts
+/// and never answers.
+pub(crate) fn stall_secs() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_secs("OTTO_GIT_STALL_SECS", 30))
 }
 
 pub(crate) fn env_secs(key: &str, default: u64) -> u64 {
@@ -1029,6 +1038,8 @@ impl LocalGit {
             // (`local_refusal`, "CONFLICT", "has no upstream branch", …) matches
             // git's English wording, which a non-English LANG silently breaks.
             .env("LC_ALL", "C")
+            .env("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
+            .env("GIT_HTTP_LOW_SPEED_TIME", stall_secs().to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
