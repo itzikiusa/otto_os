@@ -1407,7 +1407,7 @@ async fn commit_route_refuses_a_staged_secret_until_allowed() {
         "1",
         "nothing committed"
     );
-    commit(true).await.unwrap();
+    let _ = commit(true).await.unwrap();
     assert_eq!(sh(&["rev-list", "--count", "HEAD"]), "2");
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
@@ -1481,7 +1481,7 @@ async fn push_route_refuses_a_secret_without_the_acknowledgement() {
         before,
         "nothing was pushed"
     );
-    push(true).await.unwrap();
+    let _ = push(true).await.unwrap();
     assert_eq!(
         sh(&remote, &["rev-parse", "main"]),
         sh(&dir, &["rev-parse", "HEAD"])

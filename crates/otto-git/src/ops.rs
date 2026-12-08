@@ -75,6 +75,11 @@ pub enum RemoteOp {
     Remove,
 }
 
+/// `<git dir>/otto-autostash`: `<stash sha>\n<branch it came from>` (G-257).
+const PARKED_AUTOSTASH: &str = "otto-autostash";
+pub(crate) const PARKED_NOTE: &str = "The operation stopped with conflicts. Your uncommitted \
+     changes are stashed and come back when you resolve and commit, or abort.";
+
 /// The repo's commit-signing configuration, so the WIP composer can pre-set its
 /// toggle instead of guessing.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -259,14 +264,11 @@ impl LocalGit {
                 let note = self.pop_after_merge(&sha).await;
                 Ok((out, note))
             }
-            Ok(out) => Ok((
-                out,
-                Some(
-                    "The pull stopped with conflicts. Your uncommitted changes stay stashed — \
-                     resolve the conflicts and commit, then restore them from `git stash list`."
-                        .into(),
-                ),
-            )),
+            Ok(out) => {
+                let origin = self.head_label().await.unwrap_or_default();
+                self.park_autostash(&sha, &origin).await;
+                Ok((out, Some(PARKED_NOTE.into())))
+            }
             Err(e) => {
                 // The refused pull never touched the tree — restore it (by
                 // SHA), or say where the changes are if that fails.
@@ -274,6 +276,34 @@ impl LocalGit {
                 Err(self.restore_autostash(e, &sha, &origin).await)
             }
         }
+    }
+
+    /// Remember an auto-stash parked because its pull or merge stopped on
+    /// conflicts, so merge/commit or merge/abort brings it back (G-257).
+    pub(crate) async fn park_autostash(&self, sha: &str, origin: &str) {
+        if let Some(gd) = self.git_dir().await {
+            let _ = tokio::fs::write(gd.join(PARKED_AUTOSTASH), format!("{sha}\n{origin}")).await;
+        }
+    }
+
+    /// Restore a parked auto-stash once the stopped operation ended: after an
+    /// abort, back on the branch it was taken from. A conflicting or failed
+    /// restore keeps the stash and says so.
+    pub(crate) async fn restore_parked(&self, abort: bool) -> Option<String> {
+        let path = self.git_dir().await?.join(PARKED_AUTOSTASH);
+        let text = tokio::fs::read_to_string(&path).await.ok()?;
+        let _ = tokio::fs::remove_file(&path).await;
+        let (sha, origin) = text.split_once('\n')?;
+        if abort && self.head_label().await.as_deref() != Some(origin) {
+            if let Err(e) = self.checkout(origin, false).await {
+                return Some(format!(
+                    "couldn't switch back to {origin} ({e}) — your uncommitted changes stay in \
+                     `git stash list` (stash {})",
+                    &sha[..sha.len().min(12)]
+                ));
+            }
+        }
+        self.pop_after_merge(sha).await
     }
 
     /// `git remote -v` → one entry per remote, userinfo stripped.
@@ -959,6 +989,47 @@ mod tests {
                 .is_err(),
             "sign:None must not silently disable signing"
         );
+    }
+
+    /// G-257: work auto-stashed for a merge that stopped on conflicts comes
+    /// back after merge/commit, and after merge/abort.
+    #[tokio::test]
+    async fn parked_autostash_returns_after_commit_and_after_abort() {
+        for abort in [false, true] {
+            let (_tmp, dir) = repo();
+            write(&dir, "notes.txt", "base\n");
+            sh_git(&dir, &["add", "notes.txt"]);
+            sh_git(&dir, &["commit", "-qm", "notes"]);
+            sh_git(&dir, &["checkout", "-q", "-b", "feat"]);
+            write(&dir, "a.txt", "feat\n");
+            sh_git(&dir, &["commit", "-qam", "feat"]);
+            sh_git(&dir, &["checkout", "-q", "-"]);
+            write(&dir, "a.txt", "main\n");
+            sh_git(&dir, &["commit", "-qam", "main"]);
+            write(&dir, "notes.txt", "my work\n");
+            let git = LocalGit::new(&dir);
+            let target = git.current_branch().await.unwrap();
+            let r = git
+                .merge_branch("feat", &target, LocalMergeStrategy::MergeCommit, true)
+                .await
+                .unwrap();
+            assert_eq!(r.status, "conflicts");
+            let parked = std::fs::read_to_string(dir.join("notes.txt")).unwrap();
+            assert_eq!(parked, "base\n", "parked while conflicted");
+            if abort {
+                git.merge_abort().await.unwrap();
+            } else {
+                write(&dir, "a.txt", "both\n");
+                sh_git(&dir, &["add", "a.txt"]);
+                let done = git.merge_commit(None).await.unwrap();
+                assert!(done.note.is_some_and(|n| n.contains("restored")));
+            }
+            assert_eq!(
+                std::fs::read_to_string(dir.join("notes.txt")).unwrap(),
+                "my work\n",
+                "abort={abort}"
+            );
+        }
     }
 
     /// G-140: commit-config says who commits, and set_identity writes it to

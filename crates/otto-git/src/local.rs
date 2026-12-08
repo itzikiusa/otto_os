@@ -4514,6 +4514,11 @@ impl LocalGit {
             .merge_branch_inner(source, target, strategy, Some(&sha))
             .await
         {
+            Ok(mut r) if r.status == "conflicts" => {
+                self.park_autostash(&sha, &origin).await;
+                r.note = Some(crate::ops::PARKED_NOTE.into());
+                Ok(r)
+            }
             Ok(r) => Ok(r),
             Err(e) => Err(self.restore_autostash(e, &sha, &origin).await),
         }
@@ -5095,12 +5100,13 @@ impl LocalGit {
             });
         }
         let commit = self.run(&["rev-parse", "HEAD"]).await?.trim().to_string();
+        let note = self.restore_parked(false).await;
         Ok(MergeResult {
             status: "merged".into(),
             commit: Some(commit),
             conflicted_files: Vec::new(),
             repo_status: self.status().await?,
-            note: None,
+            note,
         })
     }
 
@@ -5150,6 +5156,7 @@ impl LocalGit {
                 }
             }
         }
+        self.restore_parked(true).await;
         self.status().await
     }
 
