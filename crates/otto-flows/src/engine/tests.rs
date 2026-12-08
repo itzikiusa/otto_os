@@ -4757,6 +4757,22 @@ async fn check_edits_and_status_follow_the_rules() {
         svc.update_check(&id, &check.id, "u", cleared).await,
         Err(Error::Invalid(_))
     ));
+    // A check stored before the command rule still takes a status.
+    let set_command = |command: Option<String>| {
+        svc.store.change(&id, move |snap, _| {
+            snap.checks[0].command = command;
+            Ok(())
+        })
+    };
+    set_command(None).await.unwrap();
+    for to in [CheckStatus::NotRelevant, CheckStatus::Pending] {
+        let req = UpdateFlowCheckReq {
+            status: Some(to),
+            ..Default::default()
+        };
+        svc.update_check(&id, &check.id, "u", req).await.unwrap();
+    }
+    set_command(check.command.clone()).await.unwrap();
     // A stuck check with triage and a decision.
     svc.store
         .change(&id, |snap, _| {

@@ -1087,7 +1087,7 @@ impl FlowsService {
                     created_at: now,
                     updated_at: now,
                 };
-                validate_check(snap, &check)?;
+                validate_check(snap, &check, true)?;
                 snap.checks.push(check.clone());
                 Ok(check)
             })
@@ -1143,6 +1143,8 @@ impl FlowsService {
                     || req.how.is_some()
                     || req.expect.is_some()
                     || req.metric.is_some();
+                // A check stored before the command rule still takes decisions.
+                let commanded = req.kind.is_some() || req.command.is_some();
                 macro_rules! set {
                     ($($field:ident),+) => { $(if let Some(v) = req.$field { check.$field = v; })+ };
                 }
@@ -1229,7 +1231,7 @@ impl FlowsService {
                 }
                 check.updated_at = now;
                 let check = check.clone();
-                validate_check(snap, &check)?;
+                validate_check(snap, &check, commanded)?;
                 // A not-relevant mark or an edit that reopens the check can
                 // release the wait as a decision does.
                 Ok((check, (decided || req_status || edited) && resume_waiting(snap)))
@@ -1651,17 +1653,21 @@ fn resume_waiting(snap: &mut FlowRunSnapshot) -> bool {
     resume
 }
 
-fn validate_check(snap: &FlowRunSnapshot, check: &ThreadFlowCheck) -> Result<()> {
+/// `commanded`: whether the command rule applies (a new check, or an edit
+/// of its kind or command).
+fn validate_check(snap: &FlowRunSnapshot, check: &ThreadFlowCheck, commanded: bool) -> Result<()> {
     if check.title.trim().is_empty() {
         return Err(Error::Invalid("a check needs a title".into()));
     }
     if check.kind == CheckKind::Metric && check.metric.is_none() {
         return Err(Error::Invalid("a metric check needs its metric".into()));
     }
-    if matches!(
-        check.kind,
-        CheckKind::Command | CheckKind::Api | CheckKind::Metric
-    ) && check.command.as_deref().is_none_or(|c| c.trim().is_empty())
+    if commanded
+        && matches!(
+            check.kind,
+            CheckKind::Command | CheckKind::Api | CheckKind::Metric
+        )
+        && check.command.as_deref().is_none_or(|c| c.trim().is_empty())
     {
         return Err(Error::Invalid(
             "a command, api or metric check needs the command that decides it".into(),
