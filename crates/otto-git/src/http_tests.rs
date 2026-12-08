@@ -2468,5 +2468,22 @@ async fn a_resolved_conflict_can_be_reopened() {
         "the conflict is back: {:?}",
         file.segments
     );
+    // G-254: markers deleted by hand on a still-conflicted file come back too.
+    std::fs::write(dir.join("a.txt"), "hand edit\n").unwrap();
+    let req: RestoreConflictReq =
+        serde_json::from_value(serde_json::json!({ "path": "a.txt" })).unwrap();
+    let _ = repo_conflict_restore(
+        State(dyn_ctx(&ctx)),
+        Extension(auth(&user, false)),
+        Path(repo.id.clone()),
+        Json(req),
+    )
+    .await
+    .unwrap();
+    let text = std::fs::read_to_string(dir.join("a.txt")).unwrap();
+    assert!(
+        text.contains("<<<<<<<") && text.contains("feature"),
+        "{text}"
+    );
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
