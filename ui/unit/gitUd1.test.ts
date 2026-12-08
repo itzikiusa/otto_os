@@ -110,3 +110,9 @@ test('G-120: "Copy as patch" text applies with git apply --check', () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('G-550: a changed-file row is named with its status, counts, comments and state', () => {
+  const { fileRowLabel } = loadSource(src('lib/diff/diff-model.ts'), {});
+  assert.equal(fileRowLabel('src/vip-program.routes.ts', 'Modified', 8, 3, 2, true), 'src/vip-program.routes.ts, modified, 8 added, 3 removed, 2 comments, viewed');
+  assert.equal(fileRowLabel('a.ts', null, 1, 0, 0, false, true), 'a.ts, 1 added, 0 removed, selected');
+});
