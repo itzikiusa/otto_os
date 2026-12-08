@@ -2970,8 +2970,14 @@ fn previews_cut_on_characters_and_say_how_much_is_hidden() {
     );
     assert!(card.ends_with(&whole) && !card.contains("more characters"));
     // An agent's database write is approved on its whole statement (C-603).
-    let stmt = format!("{}; DELETE FROM orders", "INSERT INTO t VALUES (1);".repeat(60));
-    let card = dangerous_detail("otto.query_db", &json!({"connection_id": "c", "statement": stmt}));
+    let stmt = format!(
+        "{}; DELETE FROM orders",
+        "INSERT INTO t VALUES (1);".repeat(60)
+    );
+    let card = dangerous_detail(
+        "otto.query_db",
+        &json!({"connection_id": "c", "statement": stmt}),
+    );
     assert!(card.ends_with("; DELETE FROM orders"), "{card}");
     // No team named: the card says the default team is used.
     let card = dangerous_detail(
