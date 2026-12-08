@@ -513,3 +513,14 @@ export function editedIndexCreate(
     ? `-- This index has an expression key part the builder cannot carry: add it back below.\n${plain()}`
     : plain();
 }
+
+const TYPES: Record<'mysql' | 'postgres' | 'clickhouse', string[]> = {
+  mysql: ['INT', 'BIGINT', 'BIGINT UNSIGNED', 'TINYINT(1)', 'SMALLINT', 'DECIMAL(10,2)', 'DOUBLE', 'VARCHAR(255)', 'CHAR(36)', 'TEXT', 'LONGTEXT', 'JSON', 'DATE', 'DATETIME', 'TIMESTAMP', 'TIME', 'BLOB', "ENUM('a','b')"],
+  postgres: ['integer', 'bigint', 'smallint', 'numeric(10,2)', 'double precision', 'boolean', 'varchar(255)', 'text', 'uuid', 'jsonb', 'date', 'timestamp', 'timestamptz', 'time', 'interval', 'bytea', 'inet', 'text[]'],
+  clickhouse: ['UInt8', 'UInt32', 'UInt64', 'Int32', 'Int64', 'Float64', 'Decimal(18,4)', 'Bool', 'String', 'FixedString(16)', 'UUID', 'Date', 'DateTime', "DateTime64(3, 'UTC')", 'Nullable(String)', 'LowCardinality(String)', 'Array(String)', 'Map(String, String)', 'JSON'],
+};
+
+/** The engine's common column types for the designer's type picker (a
+ *  suggestion list: any typed form such as `varchar(80)` stays valid). */
+export const engineTypes = (engine: EngineLike): string[] =>
+  TYPES[engine === 'postgres' || engine === 'clickhouse' ? engine : 'mysql'];

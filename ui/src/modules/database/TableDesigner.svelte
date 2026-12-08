@@ -15,6 +15,7 @@
   import {
     designerProblem,
     designerSql,
+    engineTypes,
     idRow,
     isGenerated,
     newRow,
@@ -114,7 +115,7 @@
         {@const genTitle = gen ? 'Generated column — only its name can be changed here' : undefined}
         <div class="td-row" class:dropped={r.drop}>
           <input dir="ltr" aria-label="Column name" class="mono" bind:value={r.name} placeholder="name" spellcheck="false" />
-          <input dir="ltr" aria-label="Column type" class="mono" bind:value={r.type} placeholder="type" spellcheck="false" readonly={gen} title={genTitle} />
+          <input dir="ltr" aria-label="Column type" class="mono" list="td-types" bind:value={r.type} placeholder="type" spellcheck="false" readonly={gen} title={genTitle} />
           <span class="ctr">
             <input
               type="checkbox"
@@ -156,6 +157,7 @@
         </div>
       {/each}
       <button class="td-add" onclick={addColumn}><Icon name="plus" size={12} />Add column</button>
+      <datalist id="td-types">{#each engineTypes(engine) as t (t)}<option value={t}></option>{/each}</datalist>
     </div>
 
     {#if isClickhouse}

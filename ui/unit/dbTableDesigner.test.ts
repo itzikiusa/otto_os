@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { DbColumnDef } from '../src/lib/api/types.ts';
-import { designerProblem, designerSql, idRow, indexEditSql, newRow, isGenerated, pgIndexFromDef, pgIndexHasExtras, rowsFromColumns, seedDefault, type DesignerRow } from '../src/modules/database/table-designer-sql.ts';
+import { designerProblem, designerSql, engineTypes, idRow, indexEditSql, newRow, isGenerated, pgIndexFromDef, pgIndexHasExtras, rowsFromColumns, seedDefault, type DesignerRow } from '../src/modules/database/table-designer-sql.ts';
 
 // The Table Designer's ALTER generators against real `information_schema` /
 // catalog shapes (S16-302): MySQL reports defaults UNQUOTED, and its
@@ -215,4 +215,16 @@ test('CREATE TABLE per engine from the designer (C-367)', () => {
     'CREATE TABLE `shop`.`users` (\n  `id` UInt64,\n  `email` String\n)\nENGINE = MergeTree\nORDER BY (`id`);',
   );
   assert.equal(designerSql({ engine: 'mysql', tableRef: 't', columns: [], rows: [newRow()], indexes: [], fks: [], create: true }), '', 'no named column, nothing to create');
+});
+
+test('the type picker lists each engine’s types (C-370)', () => {
+  assert.ok(engineTypes('mysql').includes('VARCHAR(255)'));
+  assert.ok(engineTypes('postgres').includes('jsonb'));
+  assert.ok(engineTypes('clickhouse').includes('LowCardinality(String)'));
+  assert.ok(!engineTypes('postgres').some((t) => /unsigned|UInt/i.test(t)), 'no foreign types');
+  // Every suggested integer type passes the auto-increment rule; the others do not.
+  for (const e of ['mysql', 'postgres'] as const) {
+    assert.equal(designerProblem([{ ...newRow(), type: engineTypes(e)[0], autoInc: true }]), null);
+    assert.notEqual(designerProblem([{ ...newRow(), type: engineTypes(e).find((t) => /text/i.test(t))!, autoInc: true }]), null);
+  }
 });
