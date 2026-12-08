@@ -23,7 +23,7 @@
 <script lang="ts">
   // CodeMirror 6 editor with LSP, multi-cursor, 1-click gutter breakpoints, 6 IDE color schemes & durable ⌘Z undo.
   import { onDestroy, untrack } from 'svelte';
-  import { EditorView, lineNumbers, keymap, drawSelection, placeholder as cmPlaceholder } from '@codemirror/view';
+  import { EditorView, lineNumbers, keymap, drawSelection, placeholder as cmPlaceholder, hoverTooltip, type HoverTooltipSource } from '@codemirror/view';
   import { EditorSelection, EditorState, Compartment, Prec, type Text, type StateEffect, type Extension } from '@codemirror/state';
   import { defaultKeymap, selectAll } from '@codemirror/commands';
   import { registerLiveParker, PERSIST_MAX_BYTES } from '../editor-history';
@@ -57,7 +57,7 @@
   const themeCompartment = new Compartment(), securityCompartment = new Compartment(), coverageCompartment = new Compartment();
   interface Props {
     path: string; content: string; root: string; language?: string; readOnly?: boolean;
-    onchange?: (value: string) => void; completionSource?: CompletionSource | null;
+    onchange?: (value: string) => void; completionSource?: CompletionSource | null; hover?: HoverTooltipSource | null;
     autoTriggerGate?: ((state: EditorState, pos: number) => boolean) | null;
     minimal?: boolean; onsubmit?: () => void; onselect?: (s: { text: string; cursor: number }) => void;
     gotoLine?: number | null; gotoCol?: number | null; findOwner?: boolean; placeholder?: string;
@@ -89,7 +89,7 @@
   }
 
   let {
-    path, content, root, language, readOnly = true, onchange, completionSource = null, autoTriggerGate = null,
+    path, content, root, language, readOnly = true, onchange, completionSource = null, autoTriggerGate = null, hover = null,
     minimal = false, onsubmit, onselect, gotoLine = null, gotoCol = null, findOwner = true, placeholder = '',
     wrap = false, keepStates = false, historyKey = null, oncopy = null, lsp = false, sqlDialect = 'standard',
     highlightLineLimit = 0, ideMode = false, mdAssist = false, connectionId = null, projectFolders = [], savedContent = null, gitBaseContent = undefined,
@@ -497,7 +497,7 @@
       ideCompartment.of(buildIdeExtIfLoaded(filePath)),
       ideDepsCompartment.of(ideMode && isIdeManifestPath(filePath) ? coldGutters.deps : []),
       drawSelection(),
-      readOnlyCompartment.of(readOnlyExt(readOnly, hk)), completionCompartment.of(completionExt()),
+      readOnlyCompartment.of(readOnlyExt(readOnly, hk)), completionCompartment.of(completionExt()), ...(hover ? [hoverTooltip(hover)] : []),
       placeholderCompartment.of(placeholderExt((appliedPlaceholder = placeholder))),
       wrapCompartment.of(wrapExt((appliedWrap = wrap || Boolean(ideMode && idePrefs?.wordWrap)))),
       placeholderEditorTheme, search({ top: false }),

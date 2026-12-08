@@ -378,7 +378,7 @@ export function analyzeStatement(
       const p = i > 0 ? sql.charCodeAt(i - 1) : -1;
       let e = i + 2;
       while (e < n && isWord(sql.charCodeAt(e))) e++;
-      if (!(isWord(p) || p === 58 || p === 125)) add(sql.slice(i + 1, e));
+      if (!(isWord(p) || p === 58 || p === 125 || p === 34 || p === 39 || p === 96 || p === 91)) add(sql.slice(i + 1, e));
     } else if (c === 123 && !line) {
       if (c2 === 123) {
         // {{name}}
@@ -503,9 +503,10 @@ function matchVars(sql: string, mode: SplitMode = 'sql'): VarMatch[] {
   while ((m = VAR_COLON.exec(sql))) {
     // Only a STANDALONE `:name` is a variable. Skip when preceded by a word char,
     // ':' or '}', so Postgres `::casts` and redis keys (`user:123`,
-    // `user:profile`, `{tag}:field`) are never mistaken for variables.
+    // `user:profile`, `{tag}:field`) are never mistaken for variables; nor
+    // after a closing quote (compact JSON `{"active":true}`) or `[` (`arr[:n]`).
     const prev = m.index > 0 ? sql[m.index - 1] : '';
-    if (/[A-Za-z0-9_:}]/.test(prev)) continue;
+    if (/[A-Za-z0-9_:}"'`[]/.test(prev)) continue;
     if (mask[m.index]) out.push({ name: m[1], start: m.index, end: m.index + m[0].length });
   }
   // `{name}` / `{{name}}` variables don't apply to redis (line mode): `{...}`

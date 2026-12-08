@@ -145,8 +145,8 @@
     if (!c || database.activePane !== null) return [];
     const query = database.mainTab === 'query' ? (editorBar.cur?.menu(null) ?? []) : [];
     return [
-      ...VIEWS.filter((v) => v.show()).map((v) => ({ label: v.label, checked: database.mainTab === v.id, action: () => database.setMainTab(v.id) })),
-      { separator: true },
+      // The views are header tabs on a desktop (C-128); a narrower header has no room, so there they stay here.
+      ...(viewport.isMobile ? [...VIEWS.filter((v) => v.show()).map((v) => ({ label: v.label, checked: database.mainTab === v.id, action: () => database.setMainTab(v.id) })), { separator: true }] : []),
       ...query,
       { label: comparePin.value ? 'Clear comparison' : 'Compare results', icon: 'columns', title: 'Keep loaded results beside the current query', action: toggleCompare },
       { separator: true },
@@ -538,7 +538,8 @@
 <!-- Three rows of chrome: this header (what is open · its state in words ·
      Tables · History · ⋯ · Run), the query tabs, the editor; then the
      results. The back button goes to the connection list. -->
-<PageHeader title={workbenchTitle} more={headerMenu}>
+{#snippet viewTabs()}<Tabs size="s" label="Workbench view" tabs={VIEWS.filter((v) => v.show())} value={database.mainTab} onchange={(id) => database.setMainTab(id)} />{/snippet}
+<PageHeader title={workbenchTitle} more={headerMenu} tabs={viewport.isDesktop && database.selectedConn && database.activePane === null ? viewTabs : undefined}>
   {#snippet leading()}
     <!-- A phone's lead is the list's Back (or ☰); All connections is under ⋯ there. -->
     {#if !viewport.navDrawer}

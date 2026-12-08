@@ -196,6 +196,8 @@ export interface QueryTab {
    * the active database since. Transient, like `ran_statement`.
    */
   ran_node: string | null;
+  /** Auto-refresh period in seconds (query settings, C-214). Transient. */
+  refreshEvery?: number | null;
   running: boolean;
   error: string | null;
   /**

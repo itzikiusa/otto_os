@@ -4,8 +4,10 @@
 // must run the connection's SQL dialect (`lib/sql-dialects.ts`), or MySQL `\'`
 // escapes and `#` comments invert the string/code boundaries.
 
+import { snippetCompletion, type Completion } from '@codemirror/autocomplete';
 import { ensureSyntaxTree, syntaxTree } from '@codemirror/language';
 import type { EditorState } from '@codemirror/state';
+import type { DbCompletionItem, DbCompletionKind } from '../../lib/api/types';
 
 // Literal / comment syntax nodes (lang-sql, lang-javascript, the redis stream
 // tokens).
@@ -31,4 +33,32 @@ export function isInertAt(state: EditorState, pos: number, mongo: boolean): bool
     return false;
   }
   return true;
+}
+
+// Server completion kinds → CodeMirror completion "type" (drives the icon).
+const CM_TYPE: Partial<Record<DbCompletionKind, string>> = {
+  keyword: 'keyword', function: 'function', table: 'class', view: 'class', collection: 'class',
+  column: 'property', field: 'property', database: 'namespace', command: 'method', operator: 'operator',
+};
+
+/** Server completion items as CodeMirror options. Index columns/fields and
+ *  in-scope tables carry a higher score, so they sort above plain columns /
+ *  keywords among matching options. */
+export function toCompletions(items: readonly DbCompletionItem[]): Completion[] {
+  return items.map((it) => ({
+    label: it.label,
+    type: CM_TYPE[it.kind] ?? 'variable',
+    detail: it.detail ?? undefined,
+    apply: it.insert_text ?? undefined,
+    boost: it.score ?? undefined,
+  }));
+}
+
+const SNIPPETS = 'snippets/';
+/** User snippets (C-134): a saved query named "snippets/sel" is offered when
+ *  "sel" is typed and expands to its text, Tab moving through ${1:stops}. */
+export function snippetCompletions(saved: readonly { name: string; statement: string }[]): Completion[] {
+  return saved
+    .filter((q) => q.name.startsWith(SNIPPETS) && q.name.length > SNIPPETS.length)
+    .map((q) => snippetCompletion(q.statement, { label: q.name.slice(SNIPPETS.length), type: 'text', detail: 'snippet', boost: 99 }));
 }

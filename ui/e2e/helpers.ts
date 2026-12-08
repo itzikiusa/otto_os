@@ -49,6 +49,9 @@ export type PageId = (typeof PAGES)[number];
 /** The DB workbench's view (Query / Builder / Structure / Diagram / Dashboards)
  *  lives in the header's ⋯ (a non-Query view shows as a chip that returns). */
 export async function setDbView(page: Page, view: string): Promise<void> {
+  // The views are header tabs; a narrower header keeps them under ⋯ (C-128).
+  const tab = page.getByTestId('page-header').getByRole('tab', { name: view, exact: true });
+  if (await tab.isVisible()) return tab.click();
   await page.getByTestId('page-header').getByRole('button', { name: 'More actions' }).click();
   await page.getByRole('menuitemcheckbox', { name: view, exact: true }).click();
 }

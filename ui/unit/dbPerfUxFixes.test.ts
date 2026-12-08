@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { buildAllHistoryPath } from '../src/modules/database/history-all.ts';
 import { buildCloseConnPrompt } from '../src/modules/database/conn-close-prompt.ts';
-import { closedTabCount, discardConfirmPrompt, popClosedTab, pushClosedTabs } from '../src/modules/database/queryTabClose.ts';
+import { closedTabCount, discardConfirmPrompt, moveTab, popClosedTab, pushClosedTabs } from '../src/modules/database/queryTabClose.ts';
 import { reconcileReviewDrafts } from '../src/modules/database/review-reconcile.ts';
 import { partitionSelectedForDelete } from '../src/modules/database/delete-guard-pure.ts';
 import {
@@ -190,4 +190,18 @@ test('the reopen-closed-tab stack is per connection and capped at ten (C-127)', 
   pushClosedTabs('dev-c127', Array.from({ length: 12 }, (_, i) => tab(`t${i}`)));
   assert.equal(closedTabCount('dev-c127'), 10);
   assert.equal(popClosedTab('dev-c127')?.name, 't11', 'most recent first');
+});
+
+test('moving a query tab reorders the strip, keeps the active tab and pinned tabs in front (C-146)', () => {
+  const tab = (name: string, pinned = false) => ({ name, pinned }) as never;
+  const switched: number[] = [];
+  const db = { tabs: [tab('P', true), tab('a'), tab('b'), tab('c')], activeTab: 1, switchTab: (i: number) => switched.push(i) };
+  moveTab(db, 3, 1);
+  assert.deepEqual(db.tabs.map((t: { name: string }) => t.name), ['P', 'c', 'a', 'b']);
+  assert.equal(db.activeTab, 2, 'tab "a" is still the active one');
+  assert.deepEqual(switched, [2], 'switchTab persists the new order');
+  moveTab(db, 1, 0);
+  assert.deepEqual(db.tabs.map((t: { name: string }) => t.name), ['P', 'c', 'a', 'b'], 'an unpinned tab cannot pass a pinned one');
+  moveTab(db, 3, 4);
+  assert.equal(switched.length, 2, 'out of range: no move');
 });

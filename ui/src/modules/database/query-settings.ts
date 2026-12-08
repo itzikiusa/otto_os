@@ -8,6 +8,9 @@ import type { MenuItem } from '../../lib/contextmenu.svelte';
 import { unpersistEditorState } from '../../lib/editor-history';
 import { database, DEFAULT_ROW_LIMIT, ROW_LIMIT_ALL, TAB_HISTORY_PREFIX } from '../../lib/stores/database.svelte';
 import { runSafety } from '../../lib/stores/database/runSafety.svelte';
+import type { QueryTab } from '../../lib/stores/database/model';
+import { toasts } from '../../lib/toast.svelte';
+import { pollWhileVisible, type Poller } from '../../lib/poll';
 
 // The editor's run path imports its pre-run confirms from here, next to the
 // setting that turns the destructive-statement one off.
@@ -61,12 +64,13 @@ export async function editTimeout(): Promise<void> {
 }
 
 /** "limit 500 · timeout 30s · masked" — empty when every setting is default. */
-export function settingsSummary(rowLimit: number, tab: { timeout_ms?: number | null; mask?: boolean }): string {
+export function settingsSummary(rowLimit: number, tab: { timeout_ms?: number | null; mask?: boolean; refreshEvery?: number | null }): string {
   const limit = ROW_LIMIT_OPTS.find((o) => o.value === rowLimit)?.label ?? String(rowLimit);
   return [
     rowLimit !== DEFAULT_ROW_LIMIT ? `limit ${limit}` : '',
     tab.timeout_ms ? `timeout ${fmtTimeout(tab.timeout_ms)}` : '',
     tab.mask ? 'masked' : '',
+    tab.refreshEvery ? `refresh ${tab.refreshEvery}s` : '',
   ]
     .filter(Boolean)
     .join(' · ');
@@ -95,5 +99,43 @@ export function settingsMenuItems(): MenuItem[] {
       title: 'Safety: ask before DELETE / UPDATE without WHERE, DROP, TRUNCATE or ALTER TABLE … DROP on any connection (this device). Prod connections always take the typed confirm; Read-only ones refuse writes.',
       action: () => void toggleConfirmDestructive(),
     },
+    { separator: true },
+    { label: 'Refresh the result every — read-only, stops on an error', disabled: true },
+    ...REFRESH_OPTS.map(([sec, label]) => ({ label, checked: (tab.refreshEvery ?? 0) === sec, disabled: sec > 0 && !tab.ran_statement, action: () => setRefresh(sec) })),
   ];
+}
+
+// ── Auto-refresh (C-214): the result on screen re-runs every N s, read-only ──
+const REFRESH_OPTS = [[0, 'Off'], [5, '5 s'], [30, '30 s'], [60, '1 min']] as const;
+const lastRefresh = new WeakMap<object, number>();
+let refreshPoll: Poller | null = null;
+
+/** One tick's decision. Waits while the page is hidden, the run is busy or the
+ *  grid holds edits; an error (or no result to re-run) ends it. */
+export function refreshStep(
+  t: Pick<QueryTab, 'running' | 'error' | 'ran_statement' | 'refreshEvery'>,
+  env: { hidden: boolean; pendingEdits: number; sinceMs: number },
+): 'run' | 'wait' | 'stop' {
+  if (!t.refreshEvery || t.error || !t.ran_statement) return 'stop';
+  if (env.hidden || t.running || env.pendingEdits > 0 || env.sinceMs < t.refreshEvery * 1000) return 'wait';
+  return 'run';
+}
+
+function refreshTick(): void {
+  const t = database.tab;
+  const step = refreshStep(t, { hidden: document.hidden, pendingEdits: database.livePendingEdits, sinceMs: Date.now() - (lastRefresh.get(t) ?? 0) });
+  if (step === 'stop' && t.refreshEvery) {
+    t.refreshEvery = null;
+    if (t.error) toasts.info('Auto-refresh stopped', 'The query failed.');
+  } else if (step === 'run' && t.ran_statement) {
+    lastRefresh.set(t, Date.now());
+    const maxRows = t.result?.auto_limited;
+    void database.runQuery(t.ran_statement, t.ran_node, { keepOffset: true, transient: true, readOnly: true, ...(maxRows ? { maxRows } : {}) });
+  }
+}
+
+function setRefresh(sec: number): void {
+  database.tab.refreshEvery = sec || null;
+  lastRefresh.set(database.tab, Date.now());
+  if (sec && !refreshPoll) refreshPoll = pollWhileVisible(refreshTick, { ms: 1000, jitter: 0, immediate: false });
 }

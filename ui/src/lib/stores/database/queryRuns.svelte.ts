@@ -66,6 +66,9 @@ export class DbQueryRunsStore {
     this.db = db;
   }
 
+  /** The tab the open plan describes; the panel shows only beside that tab. */
+  planTabUid: string | null = $state(null);
+
   /**
    * In-flight runs, keyed by tab id. Non-reactive (plain Map): lets us cancel a
    * running query (`abortQuery`) without storing a non-serializable controller
@@ -568,6 +571,7 @@ export class DbQueryRunsStore {
     }
     const stmt = this.explainTarget(opts?.statement);
     if (stmt === null) return;
+    const uid = this.db.tab?.uid ?? null;
     try {
       const plan = await api.post<DbQueryPlan>(`${this.db.connBase(id)}/query-plan`, {
         statement: stmt,
@@ -575,8 +579,11 @@ export class DbQueryRunsStore {
       });
       if(accessEpoch!==this.db.accessEpoch)return;
       this.db.conn.touchActivity?.(id);
+      // A plan that lands after the person moved to another tab or connection is dropped.
+      if ((this.db.tab?.uid ?? null) !== uid) return;
       this.db.queryPlan = plan;
       this.db.planOpen = true;
+      this.planTabUid = uid;
     } catch {
       // Engine can't produce a normalized plan (or the endpoint failed) — fall
       // back to the always-available raw EXPLAIN → grid path.

@@ -4,16 +4,26 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
+import { tabLabel } from '../src/lib/stores/database/statement.ts';
 
-function setup() {
+function setup(quota = Infinity) {
   const store = new Map<string, string>();
-  const localStorage = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) };
+  const warns: string[] = [];
+  const localStorage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      if (v.length > quota) throw new DOMException('full', 'QuotaExceededError');
+      store.set(k, v);
+    },
+    removeItem: (k: string) => void store.delete(k),
+  };
   const sessionStorage = { getItem: () => null, setItem() {}, removeItem() {} };
   const { DbWorkbenchPersistStore } = loadSource(new URL('../src/lib/stores/database/workbenchPersist.svelte.ts', import.meta.url), {
     '../auth.svelte': { auth: { isRoot: true, me: null } },
     '../workspace.svelte': { ws: { currentId: null } },
-    '../../toast.svelte': { toasts: { warn() {} } },
-    '../../editor-history': { hydrateEditorHistory: async () => {} },
+    '../../toast.svelte': { toasts: { warn: (_t: string, body: string) => warns.push(body) } },
+    '../../editor-history': { PERSIST_MAX_BYTES: 512 * 1024, hydrateEditorHistory: async () => {} },
+    './statement': { tabLabel },
     './model': {
       PENDING_SQL_MAX: 32_768,
       blankTab: (statement = '') => ({ uid: 'fresh', name: 'Query', statement, vars: {}, pinned: false }),
@@ -24,7 +34,7 @@ function setup() {
     },
   }, { localStorage, sessionStorage });
   const db = { selectedConnId: 'c1', activeTab: 1, activeDb: null, tabs: [] as Record<string, unknown>[], conn: { snapshots: new Map() } };
-  return { persist: new DbWorkbenchPersistStore(db), db, store };
+  return { persist: new DbWorkbenchPersistStore(db), db, store, warns };
 }
 
 const plain = (v: unknown) => JSON.parse(JSON.stringify(v ?? null));
@@ -61,4 +71,19 @@ test('the old Builder view reopens its connection on the active tab in Visual mo
   assert.deepEqual(JSON.parse(store.get('otto_db_view:c1') ?? ''), { main: 'query', side: 'saved' });
   assert.deepEqual(plain(persist.restoreView('c1')), { main: 'query', side: 'saved', view: null });
   assert.equal(persist.restoreTabs('c1').tabs[1].mode, undefined); // migrated: not re-applied
+});
+
+test('over the quota, one oversized draft is dropped and the other tabs still persist (C-143)', () => {
+  const { persist, db, store, warns } = setup(1024 * 1024);
+  db.tabs = [
+    { uid: 'a', name: 'A', statement: 'SELECT 1', vars: {} },
+    { uid: 'b', name: 'Dump', statement: 'x'.repeat(6 * 1024 * 1024), vars: {} },
+    { uid: 'c', name: 'C', statement: 'SELECT 3', vars: {} },
+  ];
+  persist.persistTabsNow();
+  const saved = JSON.parse(store.get('otto_db_tabs:c1') ?? '{}');
+  assert.deepEqual(saved.tabs.map((t: { statement: string }) => t.statement), ['SELECT 1', '', 'SELECT 3']);
+  assert.equal(saved.tabs[1].tooLarge, true);
+  assert.match(warns[0], /Dump is too large to keep across a restart/);
+  assert.match(persist.restoreTabs('c1').tabs[1].statement, /over 512 KB/);
 });

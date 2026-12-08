@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { bufferIsRan, serverSortSql, withServerOrder } from '../src/modules/database/server-sort.ts';
+import { splitStatement } from '../src/lib/stores/database/statement.ts';
 
 // The grid sorts only the loaded rows; on a capped / paged result "Sort on
 // server" re-runs the statement with an ORDER BY — only for a single plain
@@ -79,4 +80,13 @@ test('ORDER BY with 2 and 3 keys; refused shapes stay refused', () => {
   const cols = [{ name: 'id' }, { name: 'name' }, { name: 'name' }];
   assert.equal(serverSortSql('SELECT * FROM t', 'SELECT * FROM t', cols, 0, 'asc', 'mysql', [{ col: 1, dir: 'desc' }]), null, 'a duplicate secondary name');
   assert.equal(serverSortSql('SELECT * FROM t', 'SELECT * FROM t', [{ name: 'id' }, { name: 'n' }], 1, 'desc', 'mysql', [{ col: 0, dir: 'asc' }]), 'SELECT * FROM t\nORDER BY `n` DESC, `id` ASC');
+});
+
+// The WHERE splicer must stop at Postgres paging / locking / set clauses, or a
+// filter chip lands after OFFSET and the statement no longer parses.
+test('splitStatement ends the WHERE body at OFFSET, FETCH, FOR UPDATE/SHARE, EXCEPT, INTERSECT', () => {
+  for (const tail of ['OFFSET 20', 'FETCH FIRST 10 ROWS ONLY', 'FOR UPDATE', 'FOR SHARE', 'EXCEPT SELECT * FROM u', 'INTERSECT SELECT * FROM u']) {
+    assert.deepEqual(splitStatement(`SELECT * FROM t WHERE a = 1 ${tail}`), { head: 'SELECT * FROM t ', whereBody: 'a = 1', tail }, tail);
+    assert.equal(splitStatement(`SELECT * FROM t ${tail}`)?.tail, tail, `no WHERE: ${tail}`);
+  }
 });
