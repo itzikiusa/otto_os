@@ -1973,9 +1973,9 @@ async fn nl_to_sql(
         .drafter()
         .ok_or_else(|| Error::Invalid("NL-to-SQL is not configured on this server".into()))?;
 
-    let summary = ctx
+    let (summary, cut) = ctx
         .db()
-        .schema_summary(&id, &user.id, req.node.as_deref(), 40)
+        .schema_summary(&id, &user.id, req.node.as_deref(), NL_SCHEMA_TABLES)
         .await
         .unwrap_or_default();
 
@@ -1994,10 +1994,17 @@ async fn nl_to_sql(
         &validator,
         req.max_attempts.unwrap_or(3),
     );
-    let outcome = draft_within(draft, !summary.trim().is_empty(), NL_TO_SQL_DEADLINE).await?;
-
+    let mut outcome = draft_within(draft, !summary.trim().is_empty(), NL_TO_SQL_DEADLINE).await?;
+    if cut {
+        outcome.warnings.push(format!(
+            "Only the first {NL_SCHEMA_TABLES} tables were shown to the model: name the table in your question if it isn't among them."
+        ));
+    }
     Ok(Json(outcome).into_response())
 }
+
+/// Tables of the schema summary an NL-to-SQL draft sees.
+const NL_SCHEMA_TABLES: usize = 40;
 
 /// Wall-clock cap on one NL-to-SQL request (every draft and validation): the
 /// drafter's own watchdog only catches a model that stops making progress.
