@@ -495,6 +495,15 @@ export interface ConnectionExportFormat {
   description: string;
   import_instructions: string;
 }
+/** POST /state/connections/export body. */
+export interface ConnectionExportRequest {
+  format: string;
+  scope: 'all' | 'workspaces';
+  workspace_ids?: string[];
+  include_passwords?: boolean;
+  /** Export only these profiles (a selection or a folder's rows); absent = no filter. */
+  connection_ids?: string[];
+}
 export interface ConnectionExportResult {
   format: string;
   total_connections: number;

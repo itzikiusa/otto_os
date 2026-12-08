@@ -6756,6 +6756,13 @@ Or select workspaces explicitly:
 {"format":"nosqlbooster","scope":"workspaces","workspace_ids":["workspace-id"],"include_passwords":true}
 ```
 
+Or export a selection (a tree selection or a folder's rows) with `connection_ids`;
+it narrows the chosen scope and an absent/empty list exports the whole scope:
+
+```json
+{"format":"json","scope":"all","connection_ids":["conn-a","conn-b"]}
+```
+
 `scope` is required. `all` requires an absent/empty `workspace_ids` list and
 includes every saved profile across all workspaces and owners. `workspaces`
 requires 1–1000 existing workspace IDs and includes global profiles plus profiles

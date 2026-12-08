@@ -31,6 +31,9 @@ pub struct ExportRequest {
     pub workspace_ids: Vec<Id>,
     #[serde(default)]
     pub include_passwords: bool,
+    /// Export only these profiles (e.g. a tree selection or a folder's rows); empty = no filter.
+    #[serde(default)]
+    pub connection_ids: Vec<Id>,
 }
 #[derive(Serialize)]
 pub struct FormatsResponse {
@@ -68,10 +71,11 @@ fn validate_scope(req: &ExportRequest) -> ApiResult<()> {
         )),
     }
 }
-fn in_scope(req: &ExportRequest, workspace: Option<&str>) -> bool {
-    req.scope == "all"
-        || workspace.is_none()
-        || workspace.is_some_and(|id| req.workspace_ids.iter().any(|w| w == id))
+fn in_scope(req: &ExportRequest, id: &str, workspace: Option<&str>) -> bool {
+    (req.connection_ids.is_empty() || req.connection_ids.iter().any(|c| c == id))
+        && (req.scope == "all"
+            || workspace.is_none()
+            || workspace.is_some_and(|id| req.workspace_ids.iter().any(|w| w == id)))
 }
 
 pub async fn export_connections(
@@ -108,7 +112,7 @@ pub async fn export_connections(
     let mut profiles = Vec::new();
     let mut bytes = 0;
     for (id, workspace) in rows {
-        if !in_scope(&req, workspace.as_deref()) {
+        if !in_scope(&req, &id, workspace.as_deref()) {
             continue;
         }
         let mut profile = ctx.connections.export_profile(&id, &user.id, false).await?;
@@ -116,7 +120,7 @@ pub async fn export_connections(
         if req.include_passwords && (format.kinds.contains(&"*") || format.kinds.contains(&kind)) {
             profile = ctx.connections.export_profile(&id, &user.id, true).await?;
         }
-        if !in_scope(&req, profile.record["workspace_id"].as_str()) {
+        if !in_scope(&req, &id, profile.record["workspace_id"].as_str()) {
             continue;
         }
         bytes +=
@@ -153,11 +157,12 @@ mod tests {
             scope: "workspaces".into(),
             workspace_ids: vec!["a".into()],
             include_passwords: false,
+            connection_ids: vec![],
         };
         assert!(validate_scope(&req).is_ok());
-        assert!(in_scope(&req, None));
-        assert!(in_scope(&req, Some("a")));
-        assert!(!in_scope(&req, Some("b")));
+        assert!(in_scope(&req, "c", None));
+        assert!(in_scope(&req, "c", Some("a")));
+        assert!(!in_scope(&req, "c", Some("b")));
         assert!(validate_scope(&ExportRequest {
             scope: "all".into(),
             ..req
@@ -174,5 +179,17 @@ mod tests {
             serde_json::json!({"format":"json","scope":"all","passwords":true})
         )
         .is_err());
+    }
+    #[test]
+    fn connection_ids_export_only_the_selected_profiles() {
+        let req: ExportRequest = serde_json::from_value(
+            serde_json::json!({"format":"json","scope":"all","connection_ids":["a"]}),
+        )
+        .unwrap();
+        let picked: Vec<_> = ["a", "b", "c"]
+            .into_iter()
+            .filter(|id| in_scope(&req, id, None))
+            .collect();
+        assert_eq!(picked, ["a"]);
     }
 }
