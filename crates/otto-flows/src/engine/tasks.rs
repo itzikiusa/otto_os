@@ -145,6 +145,10 @@ impl Stage<'_> {
                     .is_some_and(|c| c.kind == CheckKind::Metric)
             })
         {
+            // A Resume or Retry asks again instead of replaying this plan.
+            for key in ["task-list", "task-list-repair"] {
+                self.mark(key, Value::Null).await?;
+            }
             return Err(Error::Invalid(
                 "the plan has no metric check with a measuring command and a numeric target, so there is nothing to explore toward".into(),
             ));

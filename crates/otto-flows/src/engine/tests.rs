@@ -5759,6 +5759,47 @@ async fn a_moonshot_without_a_measurable_target_fails_its_blueprint() {
     assert!(error.contains("no metric check"), "{error}");
 }
 
+/// A plan accepted at once but with no metric check is asked for again on
+/// Resume instead of being replayed.
+#[tokio::test]
+async fn a_moonshot_resumed_after_a_plan_with_no_metric_check_plans_again() {
+    let executor = MockFlowExecutor::new(|turn, _| match turn.role {
+        AgentRole::Planner => json!({"summary":"plan","tasks":[],"checklist":[
+            {"title":"Reads well","kind":"inspect"}]}),
+        _ => json!({"summary":"done"}),
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let req = request(
+        fs.path(),
+        vec![
+            step("tasks", StepKind::TaskList),
+            step("summary", StepKind::FinalSummary),
+        ],
+        json!({"explore_on_miss":true,"keep_only_measured_wins":true}),
+    );
+    let run = svc.start("w".into(), "u".into(), req).await.unwrap();
+    until(&svc, &run.run.id, RunStatus::Failed).await;
+    // Resume asks for the repair again instead of replaying the rejected one.
+    let planned = || {
+        let calls = executor.calls.lock().unwrap();
+        calls
+            .iter()
+            .filter(|t| t.prompt.contains("VALIDATION CORRECTION"))
+            .count()
+    };
+    let before = planned();
+    let resume = ControlFlowReq {
+        action: ControlAction::Resume,
+        step_key: None,
+        reason: None,
+        adopt_reply: false,
+    };
+    let resumed = svc.control(&run.run.id, resume).await.unwrap();
+    assert_ne!(resumed.run.status, RunStatus::Failed);
+    until(&svc, &run.run.id, RunStatus::Failed).await;
+    assert!(planned() > before);
+}
+
 #[tokio::test]
 async fn a_repair_with_invalid_tasks_keeps_the_first_blueprint() {
     let executor = MockFlowExecutor::new(|turn, n| match turn.role {
