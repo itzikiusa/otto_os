@@ -76,12 +76,7 @@ pub(super) fn parse_shorthand(raw: &str) -> Result<ParsedCommand> {
         let max_args = match method.as_str() {
             "find" | "findOne" | "distinct" | "updateOne" | "updateMany" | "replaceOne"
             | "createIndex" => 2,
-            "explain"
-            | "getIndexes"
-            | "getIndices"
-            | "toArray"
-            | "pretty"
-            | "estimatedDocumentCount" => 0,
+            "getIndexes" | "getIndices" | "toArray" | "pretty" | "estimatedDocumentCount" => 0,
             _ => 1,
         };
         let argc = if arg.trim().is_empty() {
@@ -245,8 +240,22 @@ pub(super) fn parse_shorthand(raw: &str) -> Result<ParsedCommand> {
                 cmd.op_kind = Some(MongoOp::GetIndexes);
             }
             "explain" => {
-                // A trailing `.explain()` modifies the preceding find/aggregate.
+                // A trailing `.explain()` modifies the preceding find/aggregate;
+                // an optional verbosity string picks how much the server reports.
                 cmd.explain = true;
+                if !arg.trim().is_empty() {
+                    let v = mongo_parse::parse_value(arg.trim())?;
+                    match v.as_str() {
+                        Some(v @ ("queryPlanner" | "executionStats" | "allPlansExecution")) => {
+                            cmd.explain_verbosity = Some(v.to_string());
+                        }
+                        _ => {
+                            return Err(types::invalid(
+                                "explain verbosity must be queryPlanner, executionStats or allPlansExecution",
+                            ))
+                        }
+                    }
+                }
             }
             "limit" => {
                 let limit = arg

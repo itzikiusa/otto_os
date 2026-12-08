@@ -389,14 +389,22 @@ pub struct NodePath {
 
 impl NodePath {
     pub fn parse(raw: &str) -> NodePath {
-        let segments = raw
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .map(|seg| match seg.split_once(':') {
-                Some((k, v)) => (k.to_string(), v.to_string()),
-                None => (seg.to_string(), String::new()),
-            })
-            .collect();
+        let mut segments = Vec::new();
+        let mut rest = raw;
+        while !rest.is_empty() {
+            // A Redis key or namespace may contain `/`: it runs to the end of the id.
+            let (seg, tail) = match rest.split_once('/') {
+                Some((s, t)) if !s.starts_with("key:") && !s.starts_with("ns:") => (s, t),
+                _ => (rest, ""),
+            };
+            rest = tail;
+            if !seg.is_empty() {
+                segments.push(match seg.split_once(':') {
+                    Some((k, v)) => (k.to_string(), v.to_string()),
+                    None => (seg.to_string(), String::new()),
+                });
+            }
+        }
         NodePath { segments }
     }
 

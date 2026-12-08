@@ -206,6 +206,45 @@ fn mongosh_prelude_json_escapes_the_uri() {
     );
 }
 
+/// A syntax error's code frame echoes the connect prelude; its URI (raw or JSON-escaped)
+/// must never reach the error text.
+#[test]
+fn mongosh_error_text_scrubs_the_connection_uri() {
+    let uri = "mongodb://u:p\"x@h:1/db";
+    let frame = format!(
+        "> 1 | {}let x = ;\nraw {uri}",
+        mongosh_script_prelude(uri, None)
+    );
+    let scrubbed = scrub_uri(&frame, uri);
+    assert!(
+        !scrubbed.contains("p\\\"x") && !scrubbed.contains("mongodb://"),
+        "{scrubbed}"
+    );
+    assert_eq!(scrubbed.matches("<connection uri>").count(), 2);
+}
+
+/// A delimited export's header is the union of the sampled documents, `_id` first.
+#[test]
+fn export_header_is_the_union_of_sampled_documents() {
+    let docs = [
+        doc! {"a": 1},
+        doc! {"a": 2, "b": 3},
+        doc! {"_id": 1, "c": 4, "a": 5},
+    ];
+    assert_eq!(doc_columns(&docs), vec!["_id", "a", "b", "c"]);
+    assert!(doc_columns(&[]).is_empty());
+}
+
+/// An import cell with an invalid typed value fails naming its column instead of becoming null.
+#[test]
+fn import_row_with_an_invalid_typed_value_is_an_error() {
+    let cols = vec!["a".to_string(), "d".to_string()];
+    let err = row_to_doc(&cols, &[json!(1), json!({"$date": "nope"})]).unwrap_err();
+    assert!(err.to_string().contains("column d"), "{err}");
+    let ok = row_to_doc(&cols, &[json!(1)]).unwrap();
+    assert_eq!(ok, doc! {"a": 1, "d": Bson::Null});
+}
+
 /// A conn_string names its own path database (here `frb`); a script run with another
 /// database selected in the tree must run against the selected one, not the URI's.
 #[test]
@@ -1000,7 +1039,8 @@ fn native_parser_never_silently_discards_shell_semantics() {
         "db.c.find({}).countDocuments({})",
         "db.c.count({}).sort({a: 1})",
         "db.c.find({}).aggregate([])",
-        "db.c.find({}).explain('executionStats')",
+        "db.c.find({}).explain('everything')",
+        "db.c.find({}).explain(true)",
         "db.c.createIndex({a:1}, {}, {extra:true})",
     ] {
         assert!(
@@ -1008,6 +1048,68 @@ fn native_parser_never_silently_discards_shell_semantics() {
             "silently accepted: {statement}"
         );
     }
+}
+
+#[test]
+fn shell_constructors_decode_to_their_bson_types() {
+    let parsed = parse_command(
+        "db.c.find({ts: Timestamp(1, 2), b: BinData(0, 'AQI='), k: MinKey(), d: Double(10), at: ISODate('2024-01-02 03:04:05')})",
+    )
+    .unwrap();
+    let f = parsed.filter.unwrap();
+    assert_eq!(
+        f.get("ts"),
+        Some(&Bson::Timestamp(mongodb::bson::Timestamp {
+            time: 1,
+            increment: 2
+        }))
+    );
+    assert!(matches!(f.get("b"), Some(Bson::Binary(b)) if b.bytes == [1, 2]));
+    assert_eq!(f.get("k"), Some(&Bson::MinKey));
+    assert_eq!(f.get("d"), Some(&Bson::Double(10.0)));
+    let at = BsonDateTime::parse_rfc3339_str("2024-01-02T03:04:05Z").unwrap();
+    assert_eq!(f.get("at"), Some(&Bson::DateTime(at)));
+}
+
+/// Completion offers exactly what the native parser runs.
+#[test]
+fn every_completed_method_parses_natively() {
+    for (method, _) in MONGO_METHODS {
+        let args = match *method {
+            "updateOne" | "updateMany" => "{}, {$set: {a: 1}}",
+            "replaceOne" => "{}, {a: 1}",
+            "insertOne" | "createIndex" => "{a: 1}",
+            "insertMany" => "[{a: 1}]",
+            "aggregate" => "[]",
+            "deleteOne" | "deleteMany" => "{a: 1}",
+            "dropIndex" | "distinct" => "'a'",
+            _ => "",
+        };
+        let statement = format!("db.c.{method}({args})");
+        assert!(parse_command(&statement).is_ok(), "{statement}");
+    }
+    for (method, _) in crate::complete::mongo::MONGO_CURSOR_METHODS {
+        let args = match *method {
+            "sort" | "projection" => "{a: 1}",
+            "limit" | "skip" | "maxTimeMS" => "5",
+            _ => "",
+        };
+        let statement = format!("db.c.find({{}}).{method}({args})");
+        assert!(parse_command(&statement).is_ok(), "{statement}");
+    }
+}
+
+#[test]
+fn native_explain_carries_its_verbosity() {
+    let parsed = parse_command(r#"db.c.find({}).explain("executionStats")"#).unwrap();
+    assert!(parsed.explain);
+    assert_eq!(explain_verbosity(&parsed), "executionStats");
+    let parsed = parse_command("db.c.aggregate([]).explain('allPlansExecution')").unwrap();
+    assert_eq!(explain_verbosity(&parsed), "allPlansExecution");
+    assert_eq!(
+        explain_verbosity(&parse_command("db.c.find({}).explain()").unwrap()),
+        "queryPlanner"
+    );
 }
 
 #[test]
