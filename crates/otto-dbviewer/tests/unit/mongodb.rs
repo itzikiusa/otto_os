@@ -1051,6 +1051,27 @@ fn native_parser_never_silently_discards_shell_semantics() {
 }
 
 #[test]
+fn shell_constructors_decode_to_their_bson_types() {
+    let parsed = parse_command(
+        "db.c.find({ts: Timestamp(1, 2), b: BinData(0, 'AQI='), k: MinKey(), d: Double(10), at: ISODate('2024-01-02 03:04:05')})",
+    )
+    .unwrap();
+    let f = parsed.filter.unwrap();
+    assert_eq!(
+        f.get("ts"),
+        Some(&Bson::Timestamp(mongodb::bson::Timestamp {
+            time: 1,
+            increment: 2
+        }))
+    );
+    assert!(matches!(f.get("b"), Some(Bson::Binary(b)) if b.bytes == [1, 2]));
+    assert_eq!(f.get("k"), Some(&Bson::MinKey));
+    assert_eq!(f.get("d"), Some(&Bson::Double(10.0)));
+    let at = BsonDateTime::parse_rfc3339_str("2024-01-02T03:04:05Z").unwrap();
+    assert_eq!(f.get("at"), Some(&Bson::DateTime(at)));
+}
+
+#[test]
 fn native_explain_carries_its_verbosity() {
     let parsed = parse_command(r#"db.c.find({}).explain("executionStats")"#).unwrap();
     assert!(parsed.explain);
