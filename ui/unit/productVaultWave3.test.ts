@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { componentFunctions } from './componentFunctions.ts';
 import { nextStoryAfterDelete } from '../src/modules/product/storySelection.ts';
-import { PanZoom } from '../src/modules/canvas/pointerZoom.ts';
+import { PanZoom } from '../src/lib/canvas/pointerZoom.ts';
 import { parseDesignRoute } from '../src/modules/design-hall/model.ts';
 import type { ProductStory } from '../src/modules/product/types.ts';
 

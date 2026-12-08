@@ -692,7 +692,7 @@
       return defaultEditorH(true);
     }
   }
-  const minEditorH = $derived(visual ? Math.min(440, maxEditorH()) : 100); // room for canvas + clauses
+  const minEditorH = $derived(visual ? Math.min(560, maxEditorH()) : 100); // the canvas gets most of it; clause tabs below
   function maxEditorH(): number {
     const vh = typeof window !== 'undefined' ? window.innerHeight : 1000;
     return Math.max(180, vh - 260);

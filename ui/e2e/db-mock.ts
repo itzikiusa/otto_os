@@ -20,7 +20,7 @@ interface MockCol {
   nullable?: boolean;
   key?: string;
 }
-interface MockTable {
+export interface MockTable {
   name: string;
   kind: 'table' | 'view';
   pk: string[];
@@ -152,6 +152,8 @@ export interface MockOptions {
   objectDelay?: number;
   /** Statements seen by the mocked `query` route, in order. */
   seen?: string[];
+  /** The tables of db `shop` (default MOCK_TABLES): e.g. a 2,000-table schema. */
+  tables?: MockTable[];
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
@@ -250,6 +252,7 @@ function json(route: Route, body: unknown): Promise<void> {
 /** Answer every `/connections/{connId}/db/*` call from the mock schema. */
 export async function mockDbRoutes(page: Page, connId: string, opts: MockOptions = {}): Promise<void> {
   const engine = opts.engine ?? 'mysql';
+  const shop = opts.tables ?? MOCK_TABLES;
   await page.route(new RegExp(`/connections/${connId}/db/`), async (route) => {
     const req = route.request();
     const url = new URL(req.url());
@@ -291,7 +294,7 @@ export async function mockDbRoutes(page: Page, connId: string, opts: MockOptions
           const kind = path.endsWith('views') ? 'view' : 'table';
           return json(
             route,
-            MOCK_TABLES.filter((t) => t.kind === kind).map((t) => ({
+            shop.filter((t) => t.kind === kind).map((t) => ({
               id: tablePath(t),
               label: t.name,
               kind: t.kind,
@@ -300,7 +303,7 @@ export async function mockDbRoutes(page: Page, connId: string, opts: MockOptions
             })),
           );
         }
-        const t = MOCK_TABLES.find((x) => tablePath(x) === path);
+        const t = shop.find((x) => tablePath(x) === path);
         if (t)
           return json(
             route,
@@ -310,7 +313,7 @@ export async function mockDbRoutes(page: Page, connId: string, opts: MockOptions
       }
       case 'object': {
         if (opts.objectDelay) await sleep(opts.objectDelay);
-        const t = MOCK_TABLES.find((x) => tablePath(x) === body.path);
+        const t = shop.find((x) => tablePath(x) === body.path);
         if (!t) return route.fulfill({ status: 404, contentType: 'application/json', body: '{"error":"not found"}' });
         return json(route, detailOf(t));
       }

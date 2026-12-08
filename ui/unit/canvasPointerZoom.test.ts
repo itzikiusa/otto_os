@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { PointerZoom } from '../src/modules/canvas/pointerZoom.ts';
+import { PointerZoom } from '../src/lib/canvas/pointerZoom.ts';
 
 test('pinch keeps the diagram point under the moving midpoint', () => {
   const pointers = new PointerZoom();

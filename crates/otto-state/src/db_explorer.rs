@@ -20,6 +20,9 @@ pub struct SavedQuery {
     pub statement: String,
     pub created_by: Id,
     pub created_at: DateTime<Utc>,
+    /// The visual builder's canvas (opaque to the daemon); None = a text query.
+    #[serde(default)]
+    pub builder: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,6 +126,7 @@ pub struct NewSavedQuery {
     pub name: String,
     pub statement: String,
     pub created_by: Id,
+    pub builder: Option<Value>,
 }
 
 pub struct NewWidget {
@@ -153,6 +157,9 @@ fn row_to_saved(r: &sqlx::sqlite::SqliteRow) -> Result<SavedQuery> {
         statement: r.get("statement"),
         created_by: r.get("created_by"),
         created_at: ts(&r.get::<String, _>("created_at"))?,
+        builder: r
+            .get::<Option<String>, _>("builder_json")
+            .and_then(|s| json(&s).ok()),
     })
 }
 
@@ -219,8 +226,8 @@ impl DbExplorerRepo {
         let now = fmt(Utc::now());
         sqlx::query(
             "INSERT INTO db_saved_queries (id, workspace_id, connection_id, name, statement,
-                                           created_by, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                           created_by, created_at, builder_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&q.workspace_id)
@@ -229,6 +236,7 @@ impl DbExplorerRepo {
         .bind(&q.statement)
         .bind(&q.created_by)
         .bind(&now)
+        .bind(q.builder.as_ref().map(Value::to_string))
         .execute(&self.pool)
         .await
         .map_err(dberr("create saved query"))?;
@@ -244,23 +252,28 @@ impl DbExplorerRepo {
         row_to_saved(&row)
     }
 
-    /// Update a saved query's name and/or statement in place. `None` fields are
-    /// left unchanged (COALESCE keeps the stored value), so a rename and a
-    /// statement update can be sent independently. Returns the updated row.
+    /// Update a saved query's name, statement and/or builder doc in place.
+    /// `None` fields are left unchanged (COALESCE keeps the stored value), so a
+    /// rename and a statement update can be sent independently. A kept doc
+    /// that no longer matches the statement is ignored by the UI. Returns the
+    /// updated row.
     pub async fn update_saved(
         &self,
         id: &Id,
         name: Option<&str>,
         statement: Option<&str>,
+        builder: Option<&Value>,
     ) -> Result<SavedQuery> {
         sqlx::query(
             "UPDATE db_saved_queries
                 SET name = COALESCE(?, name),
-                    statement = COALESCE(?, statement)
+                    statement = COALESCE(?, statement),
+                    builder_json = COALESCE(?, builder_json)
               WHERE id = ?",
         )
         .bind(name)
         .bind(statement)
+        .bind(builder.map(Value::to_string))
         .bind(id)
         .execute(&self.pool)
         .await
@@ -996,6 +1009,60 @@ mod tests {
         assert!(repo.get_history(&"missing".to_string()).await.is_err());
     }
 
+    /// C-489: the builder doc round-trips; a row the preceding build wrote
+    /// (no builder_json in its INSERT) reads as a text query; a statement-only
+    /// update keeps the doc (the UI ignores it once its sql differs).
+    #[tokio::test]
+    async fn saved_query_builder_doc_round_trips_and_old_rows_read_as_text() {
+        let pool = mem_pool().await;
+        let repo = DbExplorerRepo::new(pool.clone());
+        let user = seed_user(&pool, "alice", false).await;
+        let ws_id = seed_workspace(&pool).await;
+        let doc = serde_json::json!({ "v": 1, "sql": "SELECT 1", "tables": [{ "x": 40 }] });
+        let saved = repo
+            .create_saved(NewSavedQuery {
+                workspace_id: ws_id.clone(),
+                connection_id: None,
+                name: "visual".into(),
+                statement: "SELECT 1".into(),
+                created_by: user.clone(),
+                builder: Some(doc.clone()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.get_saved(&saved.id).await.unwrap().builder,
+            Some(doc.clone())
+        );
+        let kept = repo
+            .update_saved(&saved.id, None, Some("SELECT 2"), None)
+            .await
+            .unwrap();
+        assert_eq!(kept.builder, Some(doc));
+        let doc2 = serde_json::json!({ "v": 1, "sql": "SELECT 3" });
+        let next = repo
+            .update_saved(&saved.id, None, Some("SELECT 3"), Some(&doc2))
+            .await
+            .unwrap();
+        assert_eq!(next.builder, Some(doc2));
+
+        // The preceding build's INSERT, verbatim.
+        sqlx::query(
+            "INSERT INTO db_saved_queries (id, workspace_id, connection_id, name, statement,
+                                           created_by, created_at)
+             VALUES ('old', ?, NULL, 'old', 'SELECT 9', ?, ?)",
+        )
+        .bind(&ws_id)
+        .bind(&user)
+        .bind(fmt(Utc::now()))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let old = repo.get_saved(&"old".to_string()).await.unwrap();
+        assert_eq!(old.builder, None);
+        assert!(serde_json::to_value(&old).unwrap()["builder"].is_null());
+    }
+
     // ── Saved-query isolation (#L12) ─────────────────────────────────────────
 
     /// A's saved query is invisible to B's per-user list.
@@ -1015,6 +1082,7 @@ mod tests {
             name: "A query".into(),
             statement: "SELECT * FROM a".into(),
             created_by: user_a.clone(),
+            builder: None,
         })
         .await
         .unwrap();
@@ -1042,13 +1110,14 @@ mod tests {
                 name: "orig".into(),
                 statement: "SELECT 1".into(),
                 created_by: user.clone(),
+                builder: None,
             })
             .await
             .unwrap();
 
         // Rename only — statement unchanged.
         let renamed = repo
-            .update_saved(&saved.id, Some("renamed"), None)
+            .update_saved(&saved.id, Some("renamed"), None, None)
             .await
             .unwrap();
         assert_eq!(renamed.name, "renamed");
@@ -1056,7 +1125,7 @@ mod tests {
 
         // Update statement only — name unchanged.
         let restmt = repo
-            .update_saved(&saved.id, None, Some("SELECT 2"))
+            .update_saved(&saved.id, None, Some("SELECT 2"), None)
             .await
             .unwrap();
         assert_eq!(restmt.name, "renamed");
@@ -1064,7 +1133,7 @@ mod tests {
 
         // Both at once.
         let both = repo
-            .update_saved(&saved.id, Some("final"), Some("SELECT 3"))
+            .update_saved(&saved.id, Some("final"), Some("SELECT 3"), None)
             .await
             .unwrap();
         assert_eq!(both.name, "final");
@@ -1087,6 +1156,7 @@ mod tests {
             name: "A query".into(),
             statement: "SELECT * FROM a".into(),
             created_by: user_a.clone(),
+            builder: None,
         })
         .await
         .unwrap();
@@ -1096,6 +1166,7 @@ mod tests {
             name: "B query".into(),
             statement: "SELECT * FROM b".into(),
             created_by: user_b.clone(),
+            builder: None,
         })
         .await
         .unwrap();
@@ -1122,6 +1193,7 @@ mod tests {
                 name: name.into(),
                 statement: "SELECT 1".into(),
                 created_by: by.clone(),
+                builder: None,
             })
             .await
             .unwrap();

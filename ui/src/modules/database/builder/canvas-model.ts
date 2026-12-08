@@ -34,6 +34,8 @@ export interface CardTable {
   joinType?: JoinType;
   /** "Use as a source": a statement kept verbatim as a derived table. */
   sql?: string;
+  /** "Show selected only": the card lists its selected and joined columns (2.8). */
+  selectedOnly?: boolean;
 }
 
 export interface CanvasEdge {

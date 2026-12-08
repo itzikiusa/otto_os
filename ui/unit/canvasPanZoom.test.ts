@@ -1,7 +1,7 @@
 /// <reference lib="dom" />
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { MAX_SCALE, MIN_SCALE, PanZoom, fitTransform, zoomAt, type Transform } from '../src/modules/canvas/pointerZoom.ts';
+import { MAX_SCALE, MIN_SCALE, PanZoom, fitTransform, zoomAt, type Transform } from '../src/lib/canvas/pointerZoom.ts';
 
 // The shared pan/zoom behind MermaidCanvas + D2Canvas: a fake 400×300 surface
 // at (10, 20) on the page and a plain transform cell standing in for the rune.

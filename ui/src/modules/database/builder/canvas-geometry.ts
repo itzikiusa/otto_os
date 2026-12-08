@@ -46,8 +46,10 @@ export function canvasGeometry(
   cardY: (t: CardTable) => number,
   bodyHeight: { get(uid: string): number | undefined },
   bodyScroll: { get(uid: string): number | undefined },
+  /** The rows a card lists ("Show selected only" hides some). */
+  shown: (t: CardTable) => { name: string }[] = (t) => t.columns ?? [],
 ) {
-  const colIndex = (t: CardTable, col: string): number => Math.max(0, (t.columns ?? []).findIndex((c) => c.name === col));
+  const colIndex = (t: CardTable, col: string): number => Math.max(0, shown(t).findIndex((c) => c.name === col));
   function visibleBodyH(t: CardTable): number {
     const measured = bodyHeight.get(t.uid);
     if (measured && measured > 0) return measured;

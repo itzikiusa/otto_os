@@ -1,4 +1,5 @@
-// Pan / zoom / fit for the diagram previews (MermaidCanvas, D2Canvas). The
+// Pan / zoom / fit for the diagram previews (MermaidCanvas, D2Canvas; the
+// visual query builder uses fitTransform). The
 // canvas keeps the transform in a rune and renders it; everything that moves
 // it — fit, the zoom buttons, wheel/pinch, arrow keys, drag and two-finger
 // pinch — lives here, so the two canvases keep only their rendering code.
