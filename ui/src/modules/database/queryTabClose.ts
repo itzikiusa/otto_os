@@ -1,5 +1,6 @@
-// Pure tab-close discard confirmation copy for QueryEditor: guards both
-// un-applied result-grid edits and unsaved edits to linked saved queries.
+// Pure tab-strip helpers for QueryEditor: the tab-close discard confirmation
+// copy (un-applied grid edits, unsaved saved queries), the reopen stack, and
+// moving a tab.
 import { plural } from '../../lib/plural.ts';
 import { runningNote } from './conn-close-prompt.ts';
 import type { QueryTab } from '../../lib/stores/database/model.ts';
@@ -87,5 +88,33 @@ function discardPrompt(
   return {
     title: 'Discard unsaved changes?',
     body: `${plural(unappliedEdits, 'un-applied change')} in the results and ${savedPart} will be lost.`,
+  };
+}
+
+/** Move query tab `from` to index `to` (drag or the tab menu, C-146); pinned
+ *  tabs stay in front and the active tab stays active. Persists via switchTab. */
+export function moveTab(db: { tabs: QueryTab[]; activeTab: number; switchTab(i: number): void }, from: number, to: number): void {
+  const t = db.tabs[from];
+  const active = db.tabs[db.activeTab];
+  if (!t || from === to || to < 0 || to >= db.tabs.length) return;
+  const next = db.tabs.filter((x) => x !== t);
+  next.splice(to, 0, t);
+  db.tabs = [...next.filter((x) => x.pinned), ...next.filter((x) => !x.pinned)];
+  db.activeTab = Math.max(0, db.tabs.indexOf(active));
+  db.switchTab(db.activeTab);
+}
+
+const TAB_DRAG = 'application/x-otto-db-tab';
+/** Drag-and-drop handlers for query tab `i` (spread onto the tab element). */
+export function tabDrag(i: number, move: (from: number, to: number) => void) {
+  return {
+    ondragstart: (e: DragEvent) => e.dataTransfer?.setData(TAB_DRAG, String(i)),
+    ondragover: (e: DragEvent) => { if (e.dataTransfer?.types.includes(TAB_DRAG)) e.preventDefault(); },
+    ondrop: (e: DragEvent) => {
+      const from = e.dataTransfer?.getData(TAB_DRAG);
+      if (!from) return;
+      e.preventDefault();
+      move(Number(from), i);
+    },
   };
 }

@@ -36,7 +36,7 @@
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { editorBar, type EditorBar } from './workbenchBar.svelte';
   import { confirmRun, settingsMenuItems, settingsSummary as querySettingsSummary, setMask } from './query-settings';
-  import { closedTabCount, discardConfirmPrompt, popClosedTab, pushClosedTabs } from './queryTabClose';
+  import { closedTabCount, discardConfirmPrompt, moveTab, popClosedTab, pushClosedTabs, tabDrag } from './queryTabClose';
   import { clipHistory } from '../../lib/stores/clipHistory.svelte';
   import { parkedEditCount } from '../../lib/database/grid-tab-state';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -363,6 +363,7 @@
     ctxMenu.show(e, [
       { label: t.pinned ? 'Unpin tab' : 'Pin tab', icon: 'pin', action: () => database.togglePinTab(i) },
       { label: 'Rename', icon: 'edit', action: () => startRename(i, t) },
+      ...[['Move left', i - 1], ['Move right', i + 1]].map(([label, to]) => ({ label: label as string, disabled: to === -1 || to === database.tabs.length, action: () => moveTab(database, i, to as number) })),
       ...(database.supportsBuilder ? [{ label: 'Open in Builder', icon: 'layers' as const, disabled: t.mode === 'visual', action: () => { database.switchTab(i); database.setTabMode('visual', i); } }] : []),
       { separator: true },
       { label: 'Close', icon: 'x', disabled: !!t.pinned, action: () => void closeTabAt(i) },
@@ -662,7 +663,6 @@
   // results area up by a third of the window at the exact moment the rows
   // appeared (the "table jumps when I open it" bug); shrinking at Run time
   // lets the results frame (loading skeleton → rows) sit still.
-  // The plan panel belongs to the tab that was explained (C-132).
   const planShown = $derived(database.planOpen && !!database.queryPlan && database.runs.planTabUid === tab?.uid);
   let lastTabId = -1;
   let lastHadResult = false;
@@ -1179,7 +1179,7 @@
         class:active={i === database.activeTab}
         class:agent={!!t.agent}
         class:dirty={isSavedDirty(t) || pendingEdits > 0}
-        data-db-tab-id={t.id}
+        data-db-tab-id={t.id} {...tabDrag(i, (from, to) => moveTab(database, from, to))} draggable={renaming !== i}
         role="presentation"
         onclick={() => database.switchTab(i)}
         onmousedown={(e) => { if (e.button === 1) e.preventDefault(); }}
