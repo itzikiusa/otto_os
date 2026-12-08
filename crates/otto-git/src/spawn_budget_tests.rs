@@ -477,6 +477,144 @@ async fn idle_watched_repos_spawn_nothing() {
     );
 }
 
+/// (user+system CPU of this process, of its waited-for children) so far.
+fn cpu_times() -> (Duration, Duration) {
+    let take = |who| {
+        // SAFETY: getrusage only writes the zeroed struct we hand it.
+        let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(who, &mut u) };
+        let tv = |t: libc::timeval| Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000);
+        tv(u.ru_utime) + tv(u.ru_stime)
+    };
+    (take(libc::RUSAGE_SELF), take(libc::RUSAGE_CHILDREN))
+}
+
+/// This process's resident set now, in MB (`ps`, so no extra dependency).
+fn rss_mb() -> u64 {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u64>()
+        .unwrap_or(0)
+        / 1024
+}
+
+/// Load scenario (G-452): N scripted agents edit and commit in their own
+/// linked worktrees while a person works in the main checkout — status and
+/// the first graph page every 250 ms (what the page re-reads after a change
+/// event), a stage + unstage every second — with the main checkout watched.
+/// Prints one markdown row per N for docs/testing/git-performance.md:
+/// `OTTO_LOAD_SECS=60 cargo test -p otto-git --lib load_scenario -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn load_scenario_agents_commit_while_a_person_works() {
+    let secs: u64 = std::env::var("OTTO_LOAD_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(20);
+    eprintln!("| writers | person status+graph p50 / p95 / max | stage+unstage p95 | change events/min | person git spawns/min (the harness's own reads) | agent commits/min | Otto CPU % | git CPU % (all children) | RSS MB start → end |");
+    eprintln!("|---|---|---|---|---|---|---|---|---|");
+    for writers in [1usize, 5, 10] {
+        let f = Fixture::new();
+        let root = f.repo.parent().unwrap().to_path_buf();
+        let wts: Vec<PathBuf> = (0..writers)
+            .map(|i| {
+                let wt = root.join(format!("agent{i}"));
+                sh(
+                    &f.repo,
+                    &[
+                        "worktree",
+                        "add",
+                        "-q",
+                        "-b",
+                        &format!("agent{i}"),
+                        wt.to_str().unwrap(),
+                    ],
+                );
+                wt
+            })
+            .collect();
+        let (tx, mut rx) = tokio::sync::broadcast::channel(4096);
+        let w = crate::watch::RepoWatchers::new(tx);
+        w.touch(&"main".to_string(), &"w".to_string(), &f.repo, None);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        f.take();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let commits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let threads: Vec<_> = wts
+            .into_iter()
+            .enumerate()
+            .map(|(i, wt)| {
+                let (stop, commits) = (stop.clone(), commits.clone());
+                std::thread::spawn(move || {
+                    let mut n = 0;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        std::fs::write(wt.join(format!("agent{i}.txt")), format!("{n}\n")).unwrap();
+                        sh(&wt, &["add", "-A"]);
+                        sh(&wt, &["commit", "-q", "-m", &format!("agent{i} step {n}")]);
+                        commits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        n += 1;
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                })
+            })
+            .collect();
+        let (rss0, cpu0, t0) = (rss_mb(), cpu_times(), Instant::now());
+        let (mut reads, mut stages, mut events) = (Vec::new(), Vec::new(), 0usize);
+        let mut tick = 0u64;
+        while t0.elapsed() < Duration::from_secs(secs) {
+            while let Ok(ev) = rx.try_recv() {
+                events += matches!(ev, otto_core::event::Event::RepoStatusChanged { .. }) as usize;
+            }
+            let t = Instant::now();
+            f.git.status().await.unwrap();
+            f.git.log(200, 0, true).await.unwrap();
+            reads.push(t.elapsed());
+            if tick % 4 == 0 {
+                std::fs::write(f.repo.join("person.txt"), format!("{tick}\n")).unwrap();
+                let t = Instant::now();
+                f.git.stage(&["person.txt".to_string()]).await.unwrap();
+                f.git.unstage(&["person.txt".to_string()]).await.unwrap();
+                stages.push(t.elapsed());
+            }
+            tick += 1;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for t in threads {
+            t.join().unwrap();
+        }
+        let wall = t0.elapsed();
+        let cpu1 = cpu_times();
+        let per_min = |n: usize| n as f64 * 60.0 / wall.as_secs_f64();
+        let pct = |d: Duration| 100.0 * d.as_secs_f64() / wall.as_secs_f64();
+        let q = |v: &mut Vec<Duration>, p: f64| {
+            v.sort();
+            v.get(((v.len() as f64 * p).ceil() as usize).saturating_sub(1))
+                .copied()
+                .unwrap_or_default()
+        };
+        let spawns = f.take_fg().len();
+        let ms = |d: Duration| d.as_millis();
+        eprintln!(
+            "| {writers} | {} / {} / {} ms | {} ms | {:.0} | {:.0} | {:.0} | {:.0} | {:.0} | {rss0} → {} |",
+            ms(q(&mut reads, 0.5)),
+            ms(q(&mut reads, 0.95)),
+            ms(q(&mut reads, 1.0)),
+            ms(q(&mut stages, 0.95)),
+            per_min(events),
+            per_min(spawns),
+            per_min(commits.load(std::sync::atomic::Ordering::Relaxed)),
+            pct(cpu1.0 - cpu0.0),
+            pct(cpu1.1 - cpu0.1),
+            rss_mb(),
+        );
+    }
+}
+
 /// Large-tree guard: 100k tracked files + 10k untracked, `status()` under a
 /// generous budget and the untracked rows capped. Slow to build (~20 s), so
 /// ignored per PR; `.github/workflows/nightly-bench.yml` runs it nightly.
