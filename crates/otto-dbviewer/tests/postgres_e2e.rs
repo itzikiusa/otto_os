@@ -883,3 +883,38 @@ async fn postgres_search_accepts_qualified_names() {
         .collect();
     assert_eq!(hits, vec![("reporting", "daily_sales")]);
 }
+
+/// Search results come by relevance: names that start with the term, the
+/// shortest first, so an exact match leads and survives the cap (C-316).
+#[tokio::test]
+#[ignore]
+async fn postgres_search_ranks_by_relevance() {
+    if gated() {
+        return;
+    }
+    let d = PostgresDriver::default();
+    let names = ["xc316", "c316_archive", "c316s", "c316"];
+    for n in names {
+        d.run(&cfg(), &query(&format!("DROP TABLE IF EXISTS {n}")))
+            .await
+            .unwrap();
+        d.run(&cfg(), &query(&format!("CREATE TABLE {n} (id int)")))
+            .await
+            .unwrap();
+    }
+    let req = otto_dbviewer::types::ObjectSearchReq {
+        q: "c316".into(),
+        schema: Some("public".into()),
+        scope: "schema".into(),
+        limit: 3,
+        ..Default::default()
+    };
+    let res = d.search_objects(&cfg(), &req).await.expect("search");
+    let hits: Vec<&str> = res.hits.iter().map(|h| h.name.as_str()).collect();
+    for n in names {
+        d.run(&cfg(), &query(&format!("DROP TABLE IF EXISTS {n}")))
+            .await
+            .unwrap();
+    }
+    assert_eq!(hits, ["c316", "c316s", "c316_archive"]);
+}

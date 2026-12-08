@@ -352,7 +352,12 @@ impl Driver for PostgresDriver {
         if schema_pattern.is_some() {
             sql.push_str(" AND n.nspname ILIKE $3");
         }
-        sql.push_str(" ORDER BY n.nspname, c.relname LIMIT $2");
+        // Relevance (C-316): names that start with the term, then the shortest
+        // (an exact match first), so the cap keeps the best hits.
+        sql.push_str(
+            " ORDER BY c.relname ILIKE ltrim($1, '%') DESC, length(c.relname), c.relname, \
+             n.nspname LIMIT $2",
+        );
         let q = sqlx::query_as::<_, (String, String, String)>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&pattern)
             .bind((limit + 1) as i64);

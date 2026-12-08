@@ -1222,3 +1222,94 @@ async fn clickhouse_native_read_survives_dropped_parked_connections() {
             .unwrap();
     }
 }
+
+/// Search results come by relevance: names that start with the term, the
+/// shortest first, so an exact match leads and survives the cap (C-316).
+#[tokio::test]
+#[ignore]
+async fn clickhouse_search_ranks_by_relevance() {
+    if std::env::var("OTTO_DBV_E2E").is_err() {
+        return;
+    }
+    let d = ClickhouseDriver::default();
+    let names = ["xc316", "c316_archive", "c316s", "c316"];
+    for n in names {
+        d.run(
+            &cfg(),
+            &query(&format!("DROP TABLE IF EXISTS analytics.{n}")),
+        )
+        .await
+        .unwrap();
+        d.run(
+            &cfg(),
+            &query(&format!(
+                "CREATE TABLE analytics.{n} (id UInt8) ENGINE = Memory"
+            )),
+        )
+        .await
+        .unwrap();
+    }
+    let req = otto_dbviewer::types::ObjectSearchReq {
+        q: "c316".into(),
+        schema: Some("analytics".into()),
+        scope: "schema".into(),
+        limit: 3,
+        ..Default::default()
+    };
+    let res = d.search_objects(&cfg(), &req).await.expect("search");
+    let hits: Vec<&str> = res.hits.iter().map(|h| h.name.as_str()).collect();
+    for n in names {
+        d.run(
+            &cfg(),
+            &query(&format!("DROP TABLE IF EXISTS analytics.{n}")),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(hits, ["c316", "c316s", "c316_archive"]);
+}
+
+/// Import literals survive the server's escaping rules: the INSERT the import
+/// builds reads back byte for byte (C-715).
+#[tokio::test]
+#[ignore]
+async fn clickhouse_import_literals_read_back_exactly() {
+    if std::env::var("OTTO_DBV_E2E").is_err() {
+        return;
+    }
+    let d = ClickhouseDriver::default();
+    let values = ["a\\b", "it's", "\\n", "\\'", "tab\there", "100%_"];
+    d.run(&cfg(), &query("DROP TABLE IF EXISTS analytics.c715"))
+        .await
+        .unwrap();
+    d.run(
+        &cfg(),
+        &query("CREATE TABLE analytics.c715 (id UInt8, v String) ENGINE = Memory"),
+    )
+    .await
+    .unwrap();
+    let rows: Vec<Vec<serde_json::Value>> = values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| vec![json!(i), json!(v)])
+        .collect();
+    let cols = ["id".to_string(), "v".to_string()];
+    for stmt in otto_dbviewer::import::build_insert_statements(
+        "analytics.c715",
+        &cols,
+        &rows,
+        500,
+        otto_dbviewer::import::SqlFlavor::Clickhouse,
+    ) {
+        d.run(&cfg(), &query(&stmt)).await.unwrap();
+    }
+    let res = d
+        .run(&cfg(), &query("SELECT v FROM analytics.c715 ORDER BY id"))
+        .await
+        .unwrap();
+    d.run(&cfg(), &query("DROP TABLE IF EXISTS analytics.c715"))
+        .await
+        .unwrap();
+    let got: Vec<&str> = res.rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+    assert_eq!(got, values);
+}
