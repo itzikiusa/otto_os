@@ -19,7 +19,7 @@ import { splitModeFor } from '../../lib/database/sql-dialect.ts';
 const TRANSACTIONAL: ReadonlySet<DbEngine> = new Set(['mysql', 'postgres']);
 
 /** A statement that opens / ends / marks a transaction itself. */
-const TX_CONTROL = /(^|;)\s*(begin|start\s+transaction|commit|rollback|end|savepoint|release)\b/i;
+const TX_CONTROL = /^\s*(begin|start\s+transaction|commit|rollback|end|savepoint|release)\b/i;
 
 /**
  * The text to send for a review: on a transactional SQL engine a
@@ -29,7 +29,9 @@ const TX_CONTROL = /(^|;)\s*(begin|start\s+transaction|commit|rollback|end|savep
  * one ran, so a failure can tell "nothing was written" from "the first k were".
  */
 export function reviewBatchSql(engine: DbEngine | null, sql: string): { sql: string; atomic: boolean } {
-  if (!engine || !TRANSACTIONAL.has(engine) || TX_CONTROL.test(sql)) return { sql, atomic: false };
+  if (!engine || !TRANSACTIONAL.has(engine)) return { sql, atomic: false };
+  // Each statement's code with strings blanked: a value like 'done; end' is data.
+  if (codeStatements(sql, splitModeFor(engine)).some((s) => TX_CONTROL.test(s.code))) return { sql, atomic: false };
   if (countStatements(sql, splitModeFor(engine)) < 2) return { sql, atomic: false };
   const body = /;\s*$/.test(sql) ? sql : `${sql};`;
   return { sql: `BEGIN;\n${body}\nCOMMIT;`, atomic: true };
