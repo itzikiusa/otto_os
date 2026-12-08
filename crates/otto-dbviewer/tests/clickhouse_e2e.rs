@@ -1295,7 +1295,7 @@ async fn clickhouse_import_literals_read_back_exactly() {
         .collect();
     let cols = ["id".to_string(), "v".to_string()];
     for stmt in otto_dbviewer::import::build_insert_statements(
-        "analytics.c715",
+        "c715",
         &cols,
         &rows,
         500,

@@ -849,7 +849,7 @@ async fn postgres_tab_timeout_bounds_writes_not_schema_changes() {
         .unwrap();
     d.run(
         &cfg(),
-        &timed("CREATE TABLE c091_slow_ddl AS SELECT pg_sleep(1) AS s"),
+        &timed("CREATE TABLE c091_slow_ddl AS SELECT 1 AS s FROM pg_sleep(1)"),
     )
     .await
     .expect("a schema change runs past the tab timeout");
