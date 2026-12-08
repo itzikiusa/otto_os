@@ -543,8 +543,8 @@
           </path>
         {/if}
       {/each}
-      <!-- Leader line tying this row's ref chip(s) to their node, so a label
-           visibly belongs to ONE lane. Faint: a connector, never a lane. -->
+      {#if row.hiddenLanes}<text x={svgW - 1} y={cy + 3} text-anchor="end" font-size="9" fill="var(--text-dim)"><title>{plural(row.hiddenLanes, 'more lane')} not shown</title>+{row.hiddenLanes}</text>{/if}
+      <!-- Faint leader line tying this row's ref chip(s) to their node. -->
       {#if chips.length > 0 && cx > NODE_R}
         <line x1={0} y1={cy} x2={cx - NODE_R} y2={cy} stroke={row.color} stroke-width="1" opacity="0.45" />
       {/if}
