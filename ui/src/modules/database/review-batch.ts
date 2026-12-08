@@ -114,7 +114,7 @@ export function unmatchedReport(
   const ids = mongoIds.filter((id) => id !== undefined).map((id) => JSON.stringify(id));
   const lead = ids.length
     ? `No document matched _id ${ids.join(', ')}; it may have been changed or deleted.`
-    : `${n === 1 ? 'A statement' : `${n} statements`} did not match any row — the row was deleted or its key changed since this result loaded.`;
+    : `${n === 1 ? 'A statement' : `${n} statements`} did not match any row — the row was deleted or changed since this result loaded.`;
   if (!stmtRows) return { written: null, message: `${lead} Nothing else was rolled back; every draft is kept. Re-run the query to see the current rows.` };
   const missed = new Set(unmatched.map((i) => stmtRows[i]));
   const written = new Set(stmtRows.filter((row) => !missed.has(row)));

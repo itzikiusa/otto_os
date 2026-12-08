@@ -69,7 +69,9 @@ export function typedCellDraft(engine: DbEngine | null, tv: TypedValue): string 
       return boolLiteral(engine, tv.raw === 'true');
     case 'number':
       // Keep integer digits verbatim — `Number()` rounds beyond 2^53.
-      return /^\s*-?\d+\s*$/.test(tv.raw) ? tv.raw.trim() : String(Number(tv.raw));
+      // Keep plain decimal digits verbatim — `Number()` rounds past 2^53 and
+      // past ~17 significant digits (a DECIMAL(38,20)); exponents go through it.
+      return /^\s*-?\d+(\.\d+)?\s*$/.test(tv.raw) ? tv.raw.trim() : String(Number(tv.raw));
     default:
       return tv.raw === '' ? SET_EMPTY : tv.raw;
   }
@@ -136,6 +138,18 @@ export function parseSimpleSelect(sql: string, engine: DbEngine | null = null): 
     : { db: null, table: unquote(match[2]) };
 }
 
+/** `col = <loaded value>` (or `IS NULL`), or null for a value whose shown
+ *  text may not compare equal to what is stored (floats, temporals in a session
+ *  time zone, JSON, binary) — those columns stay last-write-wins. */
+function loadedGuard(ctx: EditCtx, rowIdx: number, ci: number): string | null {
+  const v = ctx.liveRows[rowIdx][ci];
+  const c = ctx.columns[ci];
+  if (v === null || v === undefined) return `${ctx.qid(c.name)} IS NULL`;
+  if (c.binary || isComplex(v) || (typeof v === 'number' && !Number.isInteger(v))) return null;
+  if (/float|double|real|time|date|json|xml|money|geo|point|interval|bit/i.test(c.type_hint ?? '')) return null;
+  return `${ctx.qid(c.name)} = ${valueLiteral(ctx.engine, v, c.type_hint)}`;
+}
+
 /** Display form of a stored value for a diff line. */
 function shown(v: unknown): string {
   return v === null || v === undefined ? 'NULL' : cellStr(v);
@@ -174,7 +188,10 @@ export const sqlAdapter: EditAdapter = {
         .map(([ci, value]) =>
           `${ctx.qid(ctx.columns[ci].name)} = ${sqlLiteral(ctx.engine, value, isNumericCell(ctx.liveRows[rowIdx][ci], ctx.columns[ci].type_hint))}`)
         .join(', ');
-      const where = whereByPk(ctx, rowIdx);
+      // Each edited column must still hold the loaded value: a row changed
+      // since then matches nothing and lands in the "did not match" path,
+      // which keeps the draft instead of overwriting the newer value.
+      const where = [whereByPk(ctx, rowIdx), ...entries.map(([ci]) => loadedGuard(ctx, rowIdx, ci)).filter(Boolean)].join(' AND ');
       stmts.push(`UPDATE ${tableRef(ctx)} SET ${sets} WHERE ${where};`);
       stmtRows.push(rowIdx);
       for (const [ci, value] of entries) {
