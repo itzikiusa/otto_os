@@ -75,6 +75,7 @@ pub(crate) fn playbook(category: PresetCategory, kind: StepKind) -> &'static str
         (Implement, _) => {
             "Read the listed files and their callers first. Finish the task completely, without stubs, placeholders or TODOs, inside your owned files. \
              Run the checks linked to your task and the relevant tests yourself, and report the exact commands and their outcomes. \
+             Your owned files are fixed for this task and nobody can widen them: never ask to edit another file. When the task needs a change outside them, leave it and name it in your report. \
              Not acceptable: unrun code, silenced tests or errors, or edits outside your ownership."
         }
         (TaskReview, _) => {
