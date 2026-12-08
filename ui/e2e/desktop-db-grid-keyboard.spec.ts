@@ -172,3 +172,31 @@ test('pasting TSV parks one draft per cell and ⌘Z takes the whole paste back',
   const review = page.locator('.review-modal .review-sql');
   await expect(review).toHaveValue(/status[\s\S]*'e\nf'[\s\S]*notes[\s\S]*NULL/);
 });
+
+// C-197: a read-only result (a JOIN) still offers row selection for Compare / copy.
+test('a JOIN result offers row selection with Compare and no Delete', async ({ page }, info) => {
+  test.skip(info.project.name !== 'desktop-browser', 'desktop-browser only');
+  await openRows(page, 4, 'SELECT o.id, c.name FROM shop.orders o JOIN shop.customers c ON c.id = o.customer_id', [{ name: 'id', type_hint: 'BIGINT' }, { name: 'name', type_hint: 'TEXT' }]);
+  await page.getByRole('checkbox', { name: 'Select row 1' }).check();
+  await page.getByRole('checkbox', { name: 'Select row 3' }).check();
+  const bar = page.locator('.sel-bar');
+  await expect(bar).toContainText('2 selected');
+  await expect(bar.getByRole('button', { name: /Compare/ })).toBeVisible();
+  await expect(bar.getByRole('button', { name: /Delete/ })).toHaveCount(0);
+});
+
+// C-198: runs of spaces stay visible and a line break shows as a dim ↵.
+test('the grid keeps double spaces and marks line breaks', async ({ page }, info) => {
+  test.skip(info.project.name !== 'desktop-browser', 'desktop-browser only');
+  const vals = ['a b', 'a    b', 'top\nbottom'];
+  await openRows(page, 3, 'SELECT 1', [{ name: 'id', type_hint: 'BIGINT' }, { name: 'v', type_hint: 'TEXT' }], (i) => [i + 1, vals[i]]);
+  const width = async (r: number) => page.locator(`.grid tbody td[data-r="${r}"][data-c="1"]`).evaluate((td) => {
+    const range = document.createRange();
+    range.selectNodeContents(td.firstChild!);
+    return range.getBoundingClientRect().width;
+  });
+  expect(await width(1)).toBeGreaterThan((await width(0)) + 10);
+  const multi = page.locator('.grid tbody td[data-r="2"][data-c="1"]');
+  await expect(multi.locator('.nl-glyph')).toHaveText('↵');
+  await expect(multi).toContainText('top↵bottom');
+});

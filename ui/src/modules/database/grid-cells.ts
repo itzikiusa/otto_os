@@ -57,6 +57,11 @@ function expandButton(): Node {
   return expandProto.cloneNode(false);
 }
 
+/** Text with each line break shown as a dim ↵, so a multi-line value stays one visible line. */
+function withBreaks(s: string): (string | HTMLSpanElement)[] {
+  return s.split(/\r\n|\r|\n/).flatMap((p, i) => (i ? [glyph('↵', 'nl-glyph'), p] : [p]));
+}
+
 function glyph(text: string, cls = 'null-glyph'): HTMLSpanElement {
   const s = document.createElement('span');
   s.className = cls;
@@ -109,11 +114,11 @@ export function buildCell(v: unknown, idx: number, ci: number, pos: number, o: C
       for (const part of highlightParts(text, o.needle)) {
         if (part.hit) {
           const m = document.createElement('mark');
-          m.textContent = part.t;
+          m.append(...withBreaks(part.t));
           td.append(m);
-        } else td.append(part.t);
+        } else td.append(...withBreaks(part.t));
       }
-    } else td.append(text);
+    } else td.append(...withBreaks(text));
     td.append(expandButton());
   }
   if (o.pinLeftCh != null) cls += ' pinned';

@@ -908,7 +908,7 @@
         <th class="rownum" aria-colindex={mini ? undefined : 1}>
           <!-- The checkbox slot is ALWAYS reserved (see the layout-stability note). -->
           <span class="sel-slot">
-            {#if flow.editable}
+            {#if !mini}
               <input
                 class="sel-box"
                 type="checkbox"
@@ -956,7 +956,7 @@
         >
           <td class="rownum" data-find-skip aria-colindex={mini ? undefined : 1}>
             <span class="sel-slot">
-              {#if flow.editable}
+              {#if !mini}
                 <input
                   class="sel-box"
                   type="checkbox"
@@ -1447,6 +1447,9 @@
     letter-spacing: .06em;
   }
   /* Empty string (""): subtly distinct from NULL so "" vs NULL is immediately legible. */
+  /* Plain text keeps its spaces ("a  b" ≠ "a b"); line breaks are a dim ↵ (grid-cells.ts). */
+  .grid :global(.cell[data-k='p']) { white-space: pre; }
+  .grid :global(.nl-glyph) { color: var(--text-dim); }
   .grid :global(.empty-glyph) {
     display: inline-block;
     padding: 0 var(--sp-1);
