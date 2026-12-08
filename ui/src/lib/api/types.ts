@@ -20,6 +20,7 @@ export * from './types/database';
 export * from './types/design';
 export * from './types/design-assist';
 export * from './types/events';
+export * from './types/fs';
 export * from './types/git';
 export * from './types/git-merge';
 export * from './types/git-commit';
