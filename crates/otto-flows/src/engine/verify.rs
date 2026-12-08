@@ -1138,8 +1138,16 @@ fn judge(
         value: None,
         api: None,
     };
-    let Some(reply) = reply else {
-        return fail("The verifier returned no result for this check.".into());
+    // A command decides these kinds; a reply without their row only lacks a note.
+    let commanded = matches!(
+        check.kind,
+        CheckKind::Command | CheckKind::Api | CheckKind::Metric
+    );
+    let missing = GateCheck::default();
+    let reply = match reply {
+        Some(reply) => reply,
+        None if commanded => &missing,
+        None => return fail("The verifier returned no result for this check.".into()),
     };
     let note = clip(reply.evidence.trim(), 2_000).to_string();
     match check.kind {
@@ -1395,8 +1403,28 @@ fn checklist_summary(checks: &[ThreadFlowCheck]) -> String {
 mod tests {
     use super::{cites_line, judge, metric_value};
     use crate::engine::GateCheck;
+    use crate::executor::ObservedCommand;
     use crate::types::{CheckKind, ThreadFlowCheck};
     use serde_json::json;
+
+    #[test]
+    fn a_command_check_without_its_reply_row_is_decided_by_the_command() {
+        let check: ThreadFlowCheck = serde_json::from_value(json!({"id":"c","run_id":"r",
+            "seq":13,"title":"Tests pass","detail":"","kind":"command","priority":"medium",
+            "command":"cargo test","how":"","expect":"","metric":null,"source":"plan",
+            "task_ids":[],"status":"pending","attempts":1,"rounds_allowed":3,
+            "preexisting":false,"evidence":[],"triage":null,"decision":null,
+            "created_at":"2026-12-08T00:00:00Z","updated_at":"2026-12-08T00:00:00Z"}))
+        .unwrap();
+        let ran = |exit: i32| ObservedCommand {
+            command: "cargo test".into(),
+            exit_code: Some(exit),
+            passed: exit == 0,
+            output_tail: Some("ok".into()),
+        };
+        assert!(judge(&check, None, &[ran(0)], None, None, false, &[]).passed);
+        assert!(!judge(&check, None, &[ran(1)], None, None, false, &[]).passed);
+    }
 
     #[test]
     fn a_ui_check_from_the_builders_thread_does_not_pass() {
