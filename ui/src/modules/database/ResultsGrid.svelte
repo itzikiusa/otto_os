@@ -2117,7 +2117,7 @@
       sql: flow.reviewSql.sql,
       diff: flow.reviewSql.diff,
       target: flow.reviewSql.target,
-      error: flow.reviewError,
+      error: flow.reviewError, undoSql: flow.reviewSql.undo,
       running: flow.runningReview,
       onsql: (s: string) => flow.setReviewSql(s),
       onrun: () => void flow.runReview(),

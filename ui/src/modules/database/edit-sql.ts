@@ -202,11 +202,15 @@ export const sqlAdapter: EditAdapter = {
   buildUpdate(rows, ctx) {
     if (ctx.engine === 'clickhouse') return null; // Sorting keys do not enforce row uniqueness.
     const stmts: string[] = [];
+    const undo: string[] = [];
     const stmtRows: number[] = [];
     const diff: DiffLine[] = [];
     for (const { rowIdx, patch } of rows) {
       const entries = [...patch.cells.entries()].sort((a, b) => a[0] - b[0]);
       if (entries.length === 0) continue;
+      // The inverse (C-286): the loaded values back, by the same key (key columns are never edited).
+      const back = entries.map(([ci]) => `${ctx.qid(ctx.columns[ci].name)} = ${valueLiteral(ctx.engine, ctx.liveRows[rowIdx][ci], ctx.columns[ci].type_hint)}`);
+      undo.push(`UPDATE ${tableRef(ctx)} SET ${back.join(', ')} WHERE ${whereByPk(ctx, rowIdx)};`);
       const sets = entries
         .map(([ci, value]) =>
           `${ctx.qid(ctx.columns[ci].name)} = ${sqlLiteral(ctx.engine, value, isNumericCell(ctx.liveRows[rowIdx][ci], ctx.columns[ci].type_hint))}`)
@@ -233,6 +237,7 @@ export const sqlAdapter: EditAdapter = {
       sql: stmts.join('\n'),
       diff,
       stmtRows,
+      undoSql: undo.join('\n'),
     };
   },
 

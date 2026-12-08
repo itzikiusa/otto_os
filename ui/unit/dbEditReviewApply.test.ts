@@ -31,6 +31,8 @@ function setup(
   const adapter = {
     buildUpdate: opts.buildUpdate ?? ((rows: { rowIdx: number }[]) => ({ title: 'Review UPDATE', sql: `UPDATE t SET -- rows ${rows.map((r) => r.rowIdx).join(',')}`, diff: [], stmtRows: rows.map((r) => r.rowIdx) })),
     buildDuplicate: () => ({ title: 'Review INSERT', sql: 'INSERT INTO t VALUES (1)' }),
+    buildDelete: () => ({ title: 'Review DELETE', sql: 'DELETE FROM t' }),
+    buildInsert: (idxs: number[]) => `INSERT ${idxs.join(',')}`,
   };
   const { EditFlow } = loadSource(new URL('../src/modules/database/EditFlow.svelte.ts', import.meta.url), {
     '../../lib/toast.svelte': { toasts: { info: (t: string) => toasts.push(`info:${t}`), success: (t: string) => toasts.push(`success:${t}`), warn: (t: string) => toasts.push(`warn:${t}`), error: (t: string) => toasts.push(`error:${t}`) } },
@@ -221,4 +223,14 @@ test('reviewBatchSql wraps only multi-statement MySQL / Postgres reviews that ma
 test('completedRows: a row split over several statements counts only once all of them ran', () => {
   assert.deepEqual([...reviewBatch.completedRows([0, 0, 1, 2], 1)], []);
   assert.deepEqual([...reviewBatch.completedRows([0, 0, 1, 2], 3)].sort(), [0, 1]);
+});
+
+// C-286: a DELETE's undo is the INSERT of its rows — only when every column was loaded.
+test('delete review carries an INSERT undo for SELECT * only', () => {
+  for (const [statement, want] of [['SELECT * FROM t', 'INSERT 0,1'], ['SELECT id, v FROM t', undefined]] as const) {
+    const h = setup(() => ({}));
+    Object.assign(h.flow, { statement, copyTarget: { db: 'app', table: 't' } });
+    h.flow.deleteRows([0, 1]);
+    assert.equal(h.flow.reviewSql?.undo, want, statement);
+  }
 });

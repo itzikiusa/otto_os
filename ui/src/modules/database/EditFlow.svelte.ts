@@ -698,7 +698,7 @@ export class EditFlow {
       .sort((a, b) => a[0] - b[0])
       .map(([rowIdx, patch]) => ({ rowIdx, patch }));
     const built = adapterFor(this.engine).buildUpdate(rows, ctx);
-    if (built) this.openReview(built.title, built.sql, built.diff, this.pending, built.stmtRows);
+    if (built) this.openReview(built.title, built.sql, built.diff, this.pending, built.stmtRows, built.undoSql);
   }
 
   /** Build an INSERT / insertOne cloning a row (identity omitted so it
@@ -723,7 +723,8 @@ export class EditFlow {
 
   // ── Review-SQL modal (shared by cell edits + row duplication) ──────────────
   // The textarea is the source of truth for what runs.
-  reviewSql: { title: string; sql: string; diff?: DiffLine[]; target?: ReviewTargetInfo } | null = $state(null);
+  /** `undo`: the statement that puts the loaded values back (C-286) — offered for copying, never run by itself. */
+  reviewSql: { title: string; sql: string; diff?: DiffLine[]; target?: ReviewTargetInfo; undo?: string } | null = $state(null);
   runningReview: boolean = $state(false);
   private reviewCovers: ReadonlyMap<number, RowPatch> | null = null;
   private reviewStmtRows: { sql: string; rows: readonly number[] } | null = null;
@@ -735,6 +736,7 @@ export class EditFlow {
     diff?: DiffLine[],
     covers: ReadonlyMap<number, RowPatch> | null = null,
     stmtRows: readonly number[] | null = null,
+    undo?: string | null,
   ): void {
     const conn = database.connections?.find((c) => c.id === this.connectionId) ?? database.selectedConn;
     const target: ReviewTargetInfo = {
@@ -744,7 +746,7 @@ export class EditFlow {
       readOnly: conn?.read_only ?? false,
       scope: this.scopeNode() ?? null,
     };
-    this.reviewSql = { title, sql, diff, target };
+    this.reviewSql = { title, sql, diff, target, undo: undo || undefined };
     this.reviewCovers = covers;
     this.reviewStmtRows = covers && stmtRows ? { sql, rows: stmtRows } : null;
     this.reviewError = null;
@@ -924,7 +926,9 @@ export class EditFlow {
   deleteRows(indices: number[]): void {
     if (!this.result || !this.editable || indices.length === 0) return;
     const built = this.buildDelete(indices);
-    if (built) this.openReview(built.title, built.sql);
+    // Undo of a DELETE = INSERT of the rows — only when the statement loaded every column (`SELECT *`).
+    const undo = built && this.engine !== 'mongodb' && /^\s*select\s+\*\s+from\b/i.test(this.statement ?? '') ? adapterFor(this.engine).buildInsert(indices, this.editCtx()!) : null;
+    if (built) this.openReview(built.title, built.sql, undefined, null, null, undo);
     else toasts.info('Row deletion unavailable', 'These rows cannot be deleted safely from the results editor. You can still edit values.');
   }
   deleteSelected(visibleSet?: ReadonlySet<number>): void {

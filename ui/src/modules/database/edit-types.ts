@@ -92,7 +92,7 @@ export interface EditAdapter {
   buildUpdate(
     rows: { rowIdx: number; patch: RowPatch }[],
     ctx: EditCtx,
-  ): { title: string; sql: string; diff: DiffLine[]; stmtRows: number[] } | null;
+  ): { title: string; sql: string; diff: DiffLine[]; stmtRows: number[]; undoSql?: string } | null;
   buildDelete(idxs: number[], ctx: EditCtx): { title: string; sql: string } | null;
   /** "Copy as INSERT": insert statements for the given rows, every column. */
   buildInsert(idxs: number[], ctx: EditCtx): string | null;
