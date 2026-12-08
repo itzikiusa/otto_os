@@ -215,3 +215,16 @@ async fn a_failed_status_after_a_write_is_not_an_error() {
     let ok = crate::http::status_after_write(&LocalGit::new(&dir)).await;
     assert_eq!((ok.status_error, ok.branch.as_str()), (None, "main"));
 }
+
+/// G-030: verbs that run the repo's hooks get minutes, not the 30 s a
+/// hook-less write keeps.
+#[test]
+fn hook_running_writes_get_their_own_budget() {
+    let local = budget_for(SpawnClass::LocalWrite, "add");
+    for verb in ["commit", "merge", "rebase", "cherry-pick", "revert", "checkout"] {
+        let hooked = budget_for(SpawnClass::LocalWrite, verb);
+        assert!(hooked >= std::time::Duration::from_secs(600), "{verb}: {hooked:?}");
+    }
+    assert!(local < std::time::Duration::from_secs(600), "{local:?}");
+    assert_eq!(budget_for(SpawnClass::LocalRead, "commit"), budget_for(SpawnClass::LocalRead, "log"));
+}

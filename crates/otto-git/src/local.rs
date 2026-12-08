@@ -169,9 +169,19 @@ pub(crate) fn env_secs(key: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-fn budget_for(class: SpawnClass) -> std::time::Duration {
+/// A local write that runs the repo's hooks (commit / merge / rebase /
+/// cherry-pick / revert / am / checkout — [`HOOK_VERBS`]): a pre-commit that
+/// lints and tests legitimately passes 30 s, and the kill left a half-done
+/// operation (G-030). `OTTO_GIT_HOOK_TIMEOUT_SECS` overrides the 10 min.
+fn hook_budget_secs() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_secs("OTTO_GIT_HOOK_TIMEOUT_SECS", 600))
+}
+
+fn budget_for(class: SpawnClass, verb: &str) -> std::time::Duration {
     let secs = match class {
         SpawnClass::Remote => remote_budget_secs(),
+        SpawnClass::LocalWrite if HOOK_VERBS.contains(&verb) => hook_budget_secs(),
         SpawnClass::LocalRead | SpawnClass::LocalWrite => local_budget_secs(),
     };
     std::time::Duration::from_secs(secs)
@@ -1512,7 +1522,9 @@ impl LocalGit {
                 SpawnErr::Io(e) => io_err(e),
             })
         };
-        let budget = self.budget_override.unwrap_or_else(|| budget_for(class));
+        let budget = self
+            .budget_override
+            .unwrap_or_else(|| budget_for(class, verb));
         let secs = budget.as_secs();
         // `None` = the budget ran out.
         let waited = match class {
