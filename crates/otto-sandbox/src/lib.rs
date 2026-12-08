@@ -553,10 +553,11 @@ impl SandboxPolicy {
         // `/tmp/otto-rth-<hash>` / `$TMPDIR/otto-ptyh-<hash>`): connecting to
         // one replays another session's output and types into it, and a file
         // deny does not stop `connect()`. Otto's live OpenSSH ControlMaster
-        // sockets (IDE `/tmp/oi-<pid>-<n>/c.s`, SFTP `$TMPDIR/otto-sftp-*/ctl.sock`)
+        // sockets (IDE `/tmp/oi-<pid>-<n>/c.s`, SFTP `$TMPDIR/otto-sftp-*/ctl.sock`,
+        // tunnel pool `$TMPDIR/omux-<pid>/<hash>-<n>.s`)
         // too: a mux client rides the master's logged-in connection with no
         // credential of its own. One `remote unix-socket` per filter.
-        let socket_dir = "/(otto-(rth|ptyh)-[0-9a-f]+|oi-[0-9]+-[0-9]+|otto-sftp-[^/]+)";
+        let socket_dir = "/(otto-(rth|ptyh)-[0-9a-f]+|oi-[0-9]+-[0-9]+|otto-sftp-[^/]+|omux-[0-9]+)";
         let mut sockets = vec![format!(
             r#"(remote unix-socket (path-regex #"{socket_dir}/[^/]+$"))"#
         )];
@@ -1672,7 +1673,7 @@ mod tests {
             );
         }
         assert!(sbpl[sockets..]
-            .contains(r#"/(otto-(rth|ptyh)-[0-9a-f]+|oi-[0-9]+-[0-9]+|otto-sftp-[^/]+)/[^/]+$"#));
+            .contains(r#"/(otto-(rth|ptyh)-[0-9a-f]+|oi-[0-9]+-[0-9]+|otto-sftp-[^/]+|omux-[0-9]+)/[^/]+$"#));
     }
 
     /// Design-assist turns edit `<data>/design/<artifact>/work/**` in place:
