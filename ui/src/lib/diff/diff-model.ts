@@ -359,6 +359,6 @@ export function filePatch(f: FileDiff): string {
 /** A changed-file row's accessible name: what a sighted reviewer reads off
  *  the row — "a.ts, modified, 8 added, 3 removed, 2 comments, viewed". */
 export function fileRowLabel(path: string, status: string | null, add: number, del: number, comments: number, viewed: boolean, picked = false): string {
-  const parts = [path, status?.toLowerCase(), `${add} added`, `${del} removed`, comments ? `${comments} comment${comments === 1 ? '' : 's'}` : '', viewed ? 'viewed' : '', picked ? 'selected' : ''];
+  const parts = [path, status?.toLowerCase(), `${add} added`, `${del} removed`, comments ? `${comments} ${comments === 1 ? 'comment' : 'comments'}` : '', viewed ? 'viewed' : '', picked ? 'selected' : ''];
   return parts.filter(Boolean).join(', ');
 }

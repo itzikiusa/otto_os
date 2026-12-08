@@ -1060,12 +1060,15 @@
     navFocusIdx = Math.max(0, Math.min(files.length - 1, (curIdx >= 0 ? curIdx : navFocusIdx) + delta));
     void scrollToFile(files[navFocusIdx].path);
   }
+  /** ⌥S: stage (Staged view: unstage) the hunk being read; the scroll stays, so the next hunk moves up. */
+  function stageHunkAtTop(e: KeyboardEvent): void {
+    const h = wip && !wsNoStage && !applying && !(e.target as HTMLElement).closest('input, textarea') ? hunkRowNear(layout, layout.rowAt(view.top + 16)) : null;
+    if (h) { e.preventDefault(); void applyHunk(h.eff, h.hi, h.hunk, wip!.target === 'staged' ? 'unstage' : 'stage'); }
+  }
   function onDiffKeydown(e: KeyboardEvent): void {
     const d = fileNavDelta(e);
     if (d !== 0) { e.preventDefault(); navToFile(d); return; }
-    const h = wip && e.altKey && e.code === 'KeyS' && !wsNoStage && !applying && !(e.target as HTMLElement).closest('input, textarea') ? hunkRowNear(layout, layout.rowAt(view.top + 16)) : null;
-    if (h) { e.preventDefault(); void applyHunk(h.eff, h.hi, h.hunk, wip!.target === 'staged' ? 'unstage' : 'stage'); return; } // ⌥S: the hunk being read
-    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.metaKey || e.ctrlKey || e.altKey) { if (e.altKey && e.code === 'KeyS') stageHunkAtTop(e); return; }
     const cur = () => layout.rowAt(view.top + 16);
     dispatchDiffKeydown(e, {
       prMode, isMobile, canIgnoreWs, currentPath,
