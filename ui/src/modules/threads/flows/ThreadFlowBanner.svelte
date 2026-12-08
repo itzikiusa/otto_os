@@ -7,7 +7,7 @@
   import { threads } from '../threadsStore.svelte';
   import FlowBadge from './FlowBadge.svelte';
   import { controlFlow, flowControlsPending, hasFlowReply } from './flowControls.svelte';
-  import { flowCounts, runIsLive, runMeta, stepMeta, type MonitorTab } from './flowModel';
+  import { checkCounts, flowCounts, runIsLive, runMeta, stagesShown, stepMeta, type MonitorTab } from './flowModel';
   import { openFlowThread } from './flowNav';
   import { phaseAgentThreads } from './flowPhaseThreads';
   import { threadFlows } from './threadFlowsStore.svelte';
@@ -25,6 +25,10 @@
   const snap = $derived(found?.run.root_session_id === sessionId ? found : null);
   const run = $derived(snap?.run ?? null);
   const counts = $derived(snap ? flowCounts(snap) : null);
+  const checks = $derived(snap ? checkCounts(snap.checks ?? []) : null);
+  const stages = $derived(snap ? stagesShown(snap.steps) : null);
+  /** Checks that need a decision and open questions: one alert, landing on the checklist first. */
+  const waiting = $derived((checks?.needsYou ?? 0) + (counts?.openQuestions ?? 0));
   const phaseThreads = $derived(snap ? phaseAgentThreads(snap) : null);
   const current = $derived(
     snap?.steps.find((s) => s.id === run?.current_step_id)
@@ -36,8 +40,8 @@
   const busy = $derived(run ? flowControlsPending.has(run.id) : false);
   let collapsed = $state(untrack(() => viewport.isPhone || viewport.isShort));
 
-  function openMonitor(tab: MonitorTab = 'tasks'): void {
-    if (run) threadFlows.setTab(run.id, tab);
+  function openMonitor(tab?: MonitorTab): void {
+    if (run && tab) threadFlows.setTab(run.id, tab);
     threads.setInspectorTab('flow');
   }
 
@@ -47,6 +51,7 @@
     const step = current;
     const spec = step && target.config.steps.find((s) => s.key === step.step_key);
     const items: MenuItem[] = [];
+    if (checks?.needsYou) items.push({ label: 'Checklist', icon: 'listCheck', hint: String(checks.needsYou), action: () => openMonitor('checklist') });
     if (counts?.openQuestions) items.push({ label: 'Questions', icon: 'help', hint: String(counts.openQuestions), action: () => openMonitor('questions') });
     if (failed && hasFlowReply(target)) {
       items.push({
@@ -72,7 +77,7 @@
       </button>
       <strong class="tfb-name ellipsis" title={run.title}>{run.preset_name}</strong>
       <span class="tfb-counts ellipsis num" data-testid="thread-flow-counts">
-        {counts.done}/{counts.tasks} tasks done · {counts.reviewing} reviewing · {plural(counts.openQuestions, 'open question')}
+        {#if checks?.total}{checks.passed}/{checks.total} checks passed · {/if}{counts.done}/{counts.tasks} tasks done · {counts.reviewing} reviewing · {plural(counts.openQuestions, 'open question')}
       </span>
       {#if run.error_message}
         <button type="button" class="btn small ghost tfb-error" data-testid="thread-flow-error" aria-label="{runMeta(run.status).label}: Open flow details" title={run.error_message} onclick={() => openMonitor('summary')}>
@@ -82,15 +87,15 @@
       {:else}
         <FlowBadge meta={runMeta(run.status)} testid="thread-flow-status" />
       {/if}
-      {#if counts.openQuestions > 0}
+      {#if waiting > 0}
         <button
           type="button"
           class="btn small ghost tfb-alert"
           data-testid="thread-flow-questions-alert"
-          aria-label={plural(counts.openQuestions, 'question waiting for you', 'questions waiting for you')}
-          title={plural(counts.openQuestions, 'question waiting for you', 'questions waiting for you')}
-          onclick={() => openMonitor('questions')}
-        ><Icon name="help" size={12} /><span class="num">{counts.openQuestions}</span></button>
+          aria-label={plural(waiting, 'thing waiting for you', 'things waiting for you')}
+          title={[checks?.needsYou && plural(checks.needsYou, 'check needs', 'checks need') + ' you', counts.openQuestions && plural(counts.openQuestions, 'open question')].filter(Boolean).join(' · ')}
+          onclick={() => openMonitor(checks?.needsYou ? 'checklist' : 'questions')}
+        ><Icon name="help" size={12} /><span class="num">{waiting}</span></button>
       {/if}
       {#if run.status === 'paused'}
         <button type="button" class="icon-btn" disabled={busy} aria-label="Resume flow" title="Resume flow" data-testid="thread-flow-resume" onclick={() => void controlFlow(activeRun, 'resume')}><Icon name="play" size={13} /></button>
@@ -104,13 +109,13 @@
       <button type="button" class="btn small ghost tfb-monitor" aria-label="Open Flow Monitor" title="Open Flow Monitor" data-testid="thread-flow-open-monitor" onclick={() => openMonitor()}>
         <span class="tfb-action-label">Monitor</span><span class="tfb-action-icon"><Icon name="split" size={14} /></span>
       </button>
-      {#if live || failed || counts.openQuestions}
+      {#if live || failed || waiting}
         <button type="button" class="icon-btn" disabled={busy} aria-haspopup="menu" aria-label="More flow actions" title="More flow actions" data-testid="thread-flow-more" onclick={moreMenu}><Icon name="more" size={13} /></button>
       {/if}
     </div>
     {#if !collapsed}
       <ol class="tfb-steps" aria-label="Phases">
-        {#each snap.steps as s (s.id)}
+        {#each stages?.shown ?? [] as s (s.id)}
           {@const sid = phaseThreads?.get(s.id)}
           {@const sm = stepMeta(s.status)}
           <li>
@@ -121,10 +126,21 @@
               title="{s.title} · {sm.label} · {sid ? 'Open thread' : 'Open in Monitor'}"
               onclick={() => sid ? void openFlowThread(sid) : openMonitor('agents')}
             >
-              <span class="ellipsis">{s.title}</span><FlowBadge meta={sm} />
+              <span class="ellipsis">{s.title}{s.iteration > 0 && (s.status === 'running' || s.status === 'waiting_input') ? ` · round ${s.iteration}` : ''}</span><FlowBadge meta={sm} />
             </button>
           </li>
         {/each}
+        {#if stages?.dropped.length}
+          <li>
+            <button
+              type="button"
+              class="btn small ghost tfb-step"
+              data-testid="thread-flow-stages-dropped"
+              title={stages.dropped.map((s) => `${s.title}: ${s.output_summary || 'skipped'}`).join('\n')}
+              onclick={() => openMonitor('agents')}
+            >{stages.dropped.length} not needed</button>
+          </li>
+        {/if}
       </ol>
     {/if}
   </section>

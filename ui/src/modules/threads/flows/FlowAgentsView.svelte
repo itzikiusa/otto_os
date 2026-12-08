@@ -6,21 +6,22 @@
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import FlowAgentCard from './FlowAgentCard.svelte';
   import FlowBadge from './FlowBadge.svelte';
-  import { durationLabel, stepMeta } from './flowModel';
+  import { durationLabel, stagesShown, stepMeta } from './flowModel';
 
   let { snap }: { snap: FlowRunSnapshot } = $props();
   const LIVE = new Set(['running', 'waiting_lock', 'waiting_input', 'stalled', 'queued']);
+  const stages = $derived(stagesShown(snap.steps));
   const agents = $derived(
     [...snap.agents].sort((a, b) => Number(LIVE.has(b.status)) - Number(LIVE.has(a.status)) || a.started_at.localeCompare(b.started_at)),
   );
 </script>
 
-{#if snap.steps.length > 0}
+{#if stages.shown.length > 0}
   <h4 class="fav-h">Steps</h4>
   <ol class="fav-steps" data-testid="flow-steps">
-    {#each snap.steps as s (s.id)}
+    {#each stages.shown as s (s.id)}
       <li class="fav-step" class:now={s.id === snap.run.current_step_id}>
-        <span class="fav-step-title ellipsis" title={s.title}>{s.title}</span>
+        <span class="fav-step-title ellipsis" title={s.title}>{s.title}{s.iteration > 0 ? ` · round ${s.iteration}` : ''}</span>
         {#if s.active_secs > 0}<span class="fav-dim">{durationLabel(s.active_secs)}</span>{/if}
         <FlowBadge meta={stepMeta(s.status)} testid="flow-step-status-{s.step_key}" />
         {#if s.output_summary}
@@ -32,6 +33,14 @@
       </li>
     {/each}
   </ol>
+{/if}
+{#if stages.dropped.length > 0}
+  <details class="fav-dropped" data-testid="flow-steps-dropped">
+    <summary>{stages.dropped.length} not needed</summary>
+    <ul>
+      {#each stages.dropped as s (s.id)}<li dir="auto"><strong>{s.title}</strong>{s.output_summary ? ` — ${s.output_summary}` : ''}</li>{/each}
+    </ul>
+  </details>
 {/if}
 
 <h4 class="fav-h">Agents</h4>
@@ -108,6 +117,20 @@
     max-block-size: 240px;
     overflow-y: auto;
     color: var(--text);
+  }
+  .fav-dropped {
+    margin: -6px 0 12px;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
+  .fav-dropped summary {
+    cursor: pointer;
+    padding: 2px 6px;
+  }
+  .fav-dropped ul {
+    margin: 2px 0 0;
+    padding-inline-start: 24px;
+    overflow-wrap: anywhere;
   }
   .fav-agents {
     list-style: none;

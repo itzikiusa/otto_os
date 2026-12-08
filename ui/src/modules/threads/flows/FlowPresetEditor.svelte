@@ -17,6 +17,7 @@
   const CATEGORIES: FlowCategory[] = ['feature', 'performance', 'review', 'testing', 'debugging', 'refactor', 'security', 'docs', 'release', 'custom'];
   const TOGGLES = [
     ['delegate_questions_to_ai', 'Let AI answer clarifying questions', 'The conductor answers instead of pausing for you'],
+    ['pause_after_planning', 'Pause after planning', 'Wait after the plan so you can review the checklist before code changes'],
     ['use_heavy_lock', 'Queue heavy builds & tests', 'One shared lock; waiting time extends the agent’s budget'],
     ['require_build_gate_before_review', 'Build gate before review', 'Reviews start only on a green build'],
     ['delta_only_rereviews', 'Delta-only re-reviews', 'Round 2+ reviews only what changed (saves tokens)'],
@@ -48,7 +49,7 @@
     draft.shortcut = normalizeShortcut(chord);
   }
 
-  type NumKey = 'max_parallel_agents' | 'max_worktrees' | 'review_fix_iterations' | 'min_free_disk_gb' | 'max_ram_percent' | 'default_step_budget_secs';
+  type NumKey = 'max_parallel_agents' | 'max_worktrees' | 'review_fix_iterations' | 'verify_fix_rounds' | 'min_free_disk_gb' | 'max_ram_percent' | 'default_step_budget_secs';
   type Box = Event & { currentTarget: HTMLInputElement };
   /** A number box: an in-range keystroke edits the draft at once (Save and the
    *  unsaved-changes prompt see it); leaving the box clamps what is left and
@@ -118,6 +119,7 @@
           <label class="fpe-field"><span>Parallel agents</span><input class="input" type="number" min="1" max="12" value={c.max_parallel_agents} oninput={(e) => num(e, 'max_parallel_agents', 1, 12)} onblur={(e) => num(e, 'max_parallel_agents', 1, 12)} data-testid="flow-edit-parallel" /></label>
           <label class="fpe-field"><span>Worktrees</span><input class="input" type="number" min="1" max="12" value={c.max_worktrees} oninput={(e) => num(e, 'max_worktrees', 1, 12)} onblur={(e) => num(e, 'max_worktrees', 1, 12)} /></label>
           <label class="fpe-field"><span>Review + fix rounds</span><input class="input" type="number" min="0" max="10" value={c.review_fix_iterations} oninput={(e) => num(e, 'review_fix_iterations', 0, 10)} onblur={(e) => num(e, 'review_fix_iterations', 0, 10)} /></label>
+          <label class="fpe-field" title="Fix rounds a failing check gets before it needs your decision"><span>Verify fix rounds</span><input class="input" type="number" min="1" max="10" value={c.verify_fix_rounds} oninput={(e) => num(e, 'verify_fix_rounds', 1, 10)} onblur={(e) => num(e, 'verify_fix_rounds', 1, 10)} data-testid="flow-edit-verify-rounds" /></label>
           <label class="fpe-field">
             <span>Sessions</span>
             <select class="input" bind:value={draft.config.session_mode}>

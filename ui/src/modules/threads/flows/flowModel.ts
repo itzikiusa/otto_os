@@ -8,12 +8,16 @@ import type {
   FlowPreset,
   FlowPresetConfig,
   FlowQuestionStatus,
+  FlowCheckPriority,
+  FlowCheckStatus,
   FlowRole,
   FlowRunSnapshot,
   FlowRunStatus,
   FlowStepStatus,
   FlowTaskStatus,
+  ThreadFlowCheck,
   ThreadFlowRun,
+  ThreadFlowStep,
 } from '../../../lib/api/types';
 import type { IconName } from '../../../lib/components/Icon.svelte';
 import type { ComposerSlashCommand } from '../../../lib/slashActions';
@@ -93,6 +97,21 @@ export const QUESTION_STATUS: Record<FlowQuestionStatus, StatusMeta> = {
   dismissed: { label: 'Dismissed', tone: 'muted' },
 };
 
+export const CHECK_STATUS: Record<FlowCheckStatus, StatusMeta> = {
+  pending: { label: 'Not checked yet', tone: 'neutral' },
+  passed: { label: 'Passed', tone: 'success' },
+  failed: { label: 'Failing', tone: 'danger' },
+  needs_decision: { label: 'Needs you', tone: 'warning' },
+  skipped: { label: 'Skipped', tone: 'muted' },
+  not_relevant: { label: 'Not relevant', tone: 'muted' },
+};
+
+export const PRIORITY: Record<FlowCheckPriority, StatusMeta> = {
+  high: { label: 'High', tone: 'danger' },
+  medium: { label: 'Med', tone: 'warning' },
+  low: { label: 'Low', tone: 'neutral' },
+};
+
 const meta = <K extends string>(map: Record<K, StatusMeta>, k: string): StatusMeta =>
   (map as Record<string, StatusMeta>)[k] ?? { label: k.replace(/_/g, ' '), tone: 'neutral' };
 export const taskMeta = (s: string): StatusMeta => meta(TASK_STATUS, s);
@@ -102,6 +121,8 @@ export const agentMeta = (s: string): StatusMeta => meta(AGENT_STATUS, s);
 export const runMeta = (s: string): StatusMeta => meta(RUN_STATUS, s);
 export const stepMeta = (s: string): StatusMeta => meta(STEP_STATUS, s);
 export const questionMeta = (s: string): StatusMeta => meta(QUESTION_STATUS, s);
+export const checkMeta = (s: string): StatusMeta => meta(CHECK_STATUS, s);
+export const priorityMeta = (s: string): StatusMeta => meta(PRIORITY, s);
 
 /** A run that can still change (the banner shows controls for it). */
 export function runIsLive(status: FlowRunStatus): boolean {
@@ -115,6 +136,7 @@ export const FLOW_ROLES: readonly { role: FlowRole; label: string }[] = [
   { role: 'task_reviewer', label: 'Task reviewer' },
   { role: 'lens_reviewer', label: 'Lens reviewer' },
   { role: 'skeptic', label: 'Skeptic' },
+  { role: 'verifier', label: 'Verifier' },
   { role: 'fixer', label: 'Fixer' },
   { role: 'summarizer', label: 'Summarizer' },
 ];
@@ -398,13 +420,14 @@ export interface QuickConfig {
   max_worktrees: number;
   review_fix_iterations: number;
   delegate_questions_to_ai: boolean;
+  pause_after_planning: boolean;
 }
-const KNOBS = ['max_parallel_agents', 'max_worktrees', 'review_fix_iterations', 'delegate_questions_to_ai'] as const;
+const KNOBS = ['max_parallel_agents', 'max_worktrees', 'review_fix_iterations', 'delegate_questions_to_ai', 'pause_after_planning'] as const;
 
 /** The strip's values for a freshly picked preset. */
 export function quickFrom(c: FlowPresetConfig): QuickConfig {
-  const { max_parallel_agents, max_worktrees, review_fix_iterations, delegate_questions_to_ai } = c;
-  return { skills: c.skills.join(', '), links: '', max_parallel_agents, max_worktrees, review_fix_iterations, delegate_questions_to_ai };
+  const { max_parallel_agents, max_worktrees, review_fix_iterations, delegate_questions_to_ai, pause_after_planning } = c;
+  return { skills: c.skills.join(', '), links: '', max_parallel_agents, max_worktrees, review_fix_iterations, delegate_questions_to_ai, pause_after_planning };
 }
 
 /** What the quick-launch strip changes, as a `config_override` (only the
@@ -466,17 +489,71 @@ export function clampInt(v: unknown, min: number, max: number, fallback: number)
 // ── Flow Monitor alerts ──────────────────────────────────────────────────
 
 /** The Flow Monitor's views (kept per run). */
-export type MonitorTab = 'tasks' | 'agents' | 'questions' | 'review' | 'summary';
+export type MonitorTab = 'checklist' | 'tasks' | 'agents' | 'questions' | 'review' | 'summary';
 
-/** What the Flow Monitor's tabs flag: open questions, findings posted since
- *  the Review tab was last looked at (`seen` = the count then), and whether
- *  the run has ended (the Summary is ready). */
-export function monitorAlerts(s: FlowRunSnapshot, seen: number | undefined): { questions: number; newFindings: number; ended: boolean } {
+/** The view a run opens on until one is picked: its checklist while it runs
+ *  (a run without checks, as older runs are, opens on Tasks). */
+export function defaultMonitorTab(s: FlowRunSnapshot | null | undefined): MonitorTab {
+  return s && runIsLive(s.run.status) && s.checks?.length ? 'checklist' : 'tasks';
+}
+
+/** What the Flow Monitor's tabs flag: checks waiting for the person, open
+ *  questions, findings posted since the Review tab was last looked at
+ *  (`seen` = the count then), and whether the run has ended (the Summary is ready). */
+export function monitorAlerts(s: FlowRunSnapshot, seen: number | undefined): { checks: number; questions: number; newFindings: number; ended: boolean } {
   return {
+    checks: (s.checks ?? []).filter(needsYou).length,
     questions: s.questions.filter((q) => q.status === 'open').length,
     newFindings: Math.max(0, s.findings.length - (seen ?? 0)),
     ended: !runIsLive(s.run.status),
   };
+}
+
+// ── Checklist ────────────────────────────────────────────────────────────
+
+/** Stuck on a decision, or a human check nobody has answered yet. */
+export const needsYou = (c: ThreadFlowCheck): boolean =>
+  c.status === 'needs_decision' || (c.kind === 'human' && c.status === 'pending' && !c.decision);
+
+const RANK: Record<string, number> = { high: 0, medium: 1, low: 2 };
+const byPriority = (a: ThreadFlowCheck, b: ThreadFlowCheck): number => (RANK[a.priority] ?? 3) - (RANK[b.priority] ?? 3) || a.seq - b.seq;
+
+export interface CheckGroups {
+  needsYou: ThreadFlowCheck[];
+  failing: ThreadFlowCheck[];
+  pending: ThreadFlowCheck[];
+  passed: ThreadFlowCheck[];
+  /** Skipped or not relevant. */
+  closed: ThreadFlowCheck[];
+}
+/** The Checklist tab's groups, each high → low priority, then in plan order. */
+export function checkGroups(checks: readonly ThreadFlowCheck[]): CheckGroups {
+  const g: CheckGroups = { needsYou: [], failing: [], pending: [], passed: [], closed: [] };
+  for (const c of [...checks].sort(byPriority)) {
+    if (needsYou(c)) g.needsYou.push(c);
+    else if (c.status === 'failed') g.failing.push(c);
+    else if (c.status === 'passed') g.passed.push(c);
+    else if (c.status === 'skipped' || c.status === 'not_relevant') g.closed.push(c);
+    else g.pending.push(c);
+  }
+  return g;
+}
+
+export function checkCounts(checks: readonly ThreadFlowCheck[]): Record<keyof CheckGroups | 'total', number> {
+  const g = checkGroups(checks);
+  return { total: checks.length, needsYou: g.needsYou.length, failing: g.failing.length, pending: g.pending.length, passed: g.passed.length, closed: g.closed.length };
+}
+
+/** Where a check's evidence file is served (`GET …/evidence/{round}/{name}`). */
+export function evidencePath(c: Pick<ThreadFlowCheck, 'run_id' | 'id'>, round: number, name: string): string {
+  const e = encodeURIComponent;
+  return `/thread-flows/${e(c.run_id)}/checks/${e(c.id)}/evidence/${round}/${e(name)}`;
+}
+
+/** The stages a run shows: the ones it runs, and the ones its plan dropped
+ *  (skipped, the reason in `output_summary`) for an "N not needed" disclosure. */
+export function stagesShown(steps: readonly ThreadFlowStep[]): { shown: ThreadFlowStep[]; dropped: ThreadFlowStep[] } {
+  return { shown: steps.filter((s) => s.status !== 'skipped'), dropped: steps.filter((s) => s.status === 'skipped') };
 }
 
 export type Trend = 'improved' | 'unchanged' | 'regressed';

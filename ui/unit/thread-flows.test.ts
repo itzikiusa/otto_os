@@ -497,12 +497,61 @@ test('store + monitorAlerts: live tab alerts and thread isolation', async () => 
   emit({ run_id: 'run-A', root_session_id: 'A', kind: 'finding', payload: { id: 'fa', title: 'Leak', severity: 'minor', status: 'unverified' } });
   const a = model.monitorAlerts(store.snapshotFor('A'), store.seenFindings['run-A']);
   const b = model.monitorAlerts(store.snapshotFor('B'), store.seenFindings['run-B']);
-  assert.deepEqual(plainOf(a), { questions: 0, newFindings: 1, ended: false }, "B's question never shows on A");
-  assert.deepEqual(plainOf(b), { questions: 1, newFindings: 0, ended: false });
+  assert.deepEqual(plainOf(a), { checks: 0, questions: 0, newFindings: 1, ended: false }, "B's question never shows on A");
+  assert.deepEqual(plainOf(b), { checks: 0, questions: 1, newFindings: 0, ended: false });
   store.markFindingsSeen('run-A', 1);
   assert.equal(model.monitorAlerts(store.snapshotFor('A'), store.seenFindings['run-A']).newFindings, 0, 'looking at Review clears it');
   emit({ run_id: 'run-A', root_session_id: 'A', kind: 'run', payload: { status: 'completed' } });
   assert.equal(model.monitorAlerts(store.snapshotFor('A'), 1).ended, true);
+});
+
+function check(id: string, seq: number, extra: Record<string, unknown> = {}) {
+  return { id, run_id: 'run1', seq, title: id, detail: '', kind: 'command', priority: 'medium', command: 'cargo test', how: '', expect: '', metric: null, source: 'plan', task_ids: [], status: 'pending', attempts: 0, rounds_allowed: 3, preexisting: false, evidence: [], triage: null, decision: null, created_at: 't', updated_at: 't', ...extra };
+}
+
+test('checkGroups: grouped by what each check needs, high → low priority, then plan order', () => {
+  const checks = [
+    check('p-low', 1, { priority: 'low' }),
+    check('p-high', 5, { priority: 'high' }),
+    check('p-high-early', 2, { priority: 'high' }),
+    check('stuck', 3, { status: 'needs_decision', priority: 'low' }),
+    check('human', 4, { kind: 'human', priority: 'high' }),
+    check('human-answered', 6, { kind: 'human', decision: { decision: 'fails', note: 'x', by: 'u', at: 't' } }),
+    check('fail', 7, { status: 'failed' }),
+    check('ok', 8, { status: 'passed' }),
+    check('skip', 9, { status: 'skipped' }),
+    check('nr', 10, { status: 'not_relevant', priority: 'high' }),
+  ];
+  const ids = (g: { id: string }[]) => plainOf(g.map((c) => c.id));
+  const g = model.checkGroups(checks);
+  assert.deepEqual(ids(g.needsYou), ['human', 'stuck'], 'an unanswered human check needs you from the start; priority orders the group');
+  assert.deepEqual(ids(g.pending), ['p-high-early', 'p-high', 'human-answered', 'p-low']);
+  assert.deepEqual(ids(g.failing), ['fail']);
+  assert.deepEqual(ids(g.passed), ['ok']);
+  assert.deepEqual(ids(g.closed), ['nr', 'skip']);
+  assert.deepEqual(plainOf(model.checkCounts(checks)), { total: 10, needsYou: 2, failing: 1, pending: 4, passed: 1, closed: 2 });
+  assert.deepEqual(plainOf(model.checkCounts([])), { total: 0, needsYou: 0, failing: 0, pending: 0, passed: 0, closed: 0 });
+});
+
+test('stagesShown: skipped stages are "not needed", the rest keep their order', () => {
+  const step = (id: string, status: string, output_summary: string | null = null) => ({ id, step_key: id, title: id, step_order: 0, status, output_summary, iteration: 0 });
+  const r = model.stagesShown([step('plan', 'completed'), step('build', 'skipped', 'Read-only'), step('verify', 'running'), step('review', 'skipped', 'Docs only'), step('summary', 'pending')]);
+  assert.deepEqual(plainOf(r.shown.map((s: { id: string }) => s.id)), ['plan', 'verify', 'summary']);
+  assert.deepEqual(plainOf(r.dropped.map((s: { output_summary: string }) => s.output_summary)), ['Read-only', 'Docs only']);
+});
+
+test('monitorAlerts + default tab: a stuck check and an unanswered human check need you; a live run with checks opens on the checklist', () => {
+  const s = snapshot();
+  assert.equal(model.defaultMonitorTab(s), 'tasks', 'no checks (older runs): Tasks');
+  s.checks = [check('a', 1, { status: 'needs_decision' }), check('b', 2, { kind: 'human' }), check('c', 3, { status: 'failed' }), check('d', 4, { kind: 'human', status: 'skipped' })] as never;
+  assert.equal(model.monitorAlerts(s, 0).checks, 2);
+  assert.equal(model.defaultMonitorTab(s), 'checklist');
+  s.run.status = 'completed';
+  assert.equal(model.defaultMonitorTab(s), 'tasks');
+});
+
+test('evidencePath encodes every part', () => {
+  assert.equal(model.evidencePath({ run_id: 'r 1', id: 'c/1' }, 2, 'shot a.png'), '/thread-flows/r%201/checks/c%2F1/evidence/2/shot%20a.png');
 });
 
 test('comparisonTrend: improved / unchanged / regressed', () => {

@@ -53,7 +53,7 @@
   let busy = $state(false);
   let mounted = true;
   let modal = $state<{ id: string | null } | null>(null);
-  let quick = $state<QuickConfig>({ skills: '', links: '', max_parallel_agents: 3, max_worktrees: 3, review_fix_iterations: 2, delegate_questions_to_ai: false });
+  let quick = $state<QuickConfig>({ skills: '', links: '', max_parallel_agents: 3, max_worktrees: 3, review_fix_iterations: 2, delegate_questions_to_ai: false, pause_after_planning: false });
   /** The preset config `quick` was filled from (a save of the preset resyncs it). */
   let quickBase: FlowPresetConfig | null = null;
 
