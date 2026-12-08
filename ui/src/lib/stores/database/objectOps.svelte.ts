@@ -23,6 +23,13 @@ export function renameTableSql(engine: EngineLike, ref: string, schema: string |
   return `RENAME TABLE ${ref} TO ${qualifiedName(engine, schema, name)};`;
 }
 
+/** The tree's table browse: `SELECT * FROM <ref>`, ordered by the primary key
+ *  on MySQL / PostgreSQL so offset pages never repeat or skip rows (C-192). */
+export function browseSql(engine: EngineLike, ref: string, pk: readonly string[] = []): string {
+  const order = (engine === 'mysql' || engine === 'postgres') && pk.length ? ` ORDER BY ${pk.map((c) => quoteIdent(engine, c)).join(', ')}` : '';
+  return `SELECT * FROM ${ref}${order}`;
+}
+
 /** Copy a table's structure (indexes, defaults, constraints where the engine
  *  copies them), with the row copy as a commented line to opt into. */
 export function duplicateTableSql(engine: EngineLike, ref: string, schema: string | null, name: string): string {
@@ -343,7 +350,15 @@ export class DbObjectOpsStore {
   async selectRows(node: SchemaNode): Promise<void> {
     const r = this.tableRefFromNode(node);
     if (!r) return;
-    await this.openInNewTab(`SELECT * FROM ${r.ref}`, { run: true, name: r.table });
+    await this.openInNewTab(await this.browse(node, r.ref), { run: true, name: r.table });
+  }
+
+  /** `browseSql` with the table's key (cached detail, else one silent fetch). */
+  private async browse(node: SchemaNode, ref: string): Promise<string> {
+    const engine = this.db.selectedConn?.kind, id = this.db.selectedConnId;
+    const keyed = node.kind === 'table' && id && (engine === 'mysql' || engine === 'postgres');
+    const pk = keyed ? (await this.loadObjectDetail(id, node.id).catch(() => null))?.primary_key : [];
+    return browseSql(engine, ref, pk ?? []);
   }
 
   /** One click on a table in the tree: its rows — in the tab that already
@@ -351,8 +366,8 @@ export class DbObjectOpsStore {
   async previewRows(node: SchemaNode): Promise<void> {
     const r = this.tableRefFromNode(node);
     if (!r) return;
-    const sql = `SELECT * FROM ${r.ref}`;
-    const i = this.db.tabs.findIndex((t) => t.statement === sql);
+    const sql = await this.browse(node, r.ref);
+    const i = this.db.tabs.findIndex((t) => t.statement === sql || t.statement === `SELECT * FROM ${r.ref}`);
     if (i >= 0) {
       this.db.setMainTab('query');
       this.db.switchTab(i);

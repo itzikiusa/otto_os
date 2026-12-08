@@ -60,7 +60,9 @@ export function bufferIsRan(buffer: string | null | undefined, ran: string | nul
 
 /** The rewrite for "Sort on server", only when the editor still holds exactly
  *  the statement on screen (so nothing else in the buffer is replaced) and
- *  every sort column's name is unique in the result. */
+ *  every sort column's name is unique in the result. The edit target's key
+ *  columns (`pk`) follow as a tie-breaker, so offset pages over tied values
+ *  neither repeat nor skip rows (C-191). */
 export function serverSortSql(
   buffer: string | null | undefined,
   ran: string | null | undefined,
@@ -69,9 +71,12 @@ export function serverSortSql(
   dir: 'asc' | 'desc',
   engine: EngineLike,
   then: readonly { col: number; dir: 'asc' | 'desc' }[] = [],
+  pk: readonly string[] = [],
 ): string | null {
   if (!ran || !bufferIsRan(buffer, ran)) return null;
   const names = [col, ...then.map((k) => k.col)].map((c) => columns[c]?.name);
   if (names.some((n) => !n || columns.filter((c) => c.name === n).length !== 1)) return null;
-  return withServerOrder(ran, names[0]!, dir, engine, then.map((k, i) => ({ name: names[i + 1]!, dir: k.dir })));
+  const ties = pk.filter((k) => !names.includes(k)).map((name) => ({ name, dir }));
+  const more = then.map((k, i) => ({ name: names[i + 1]!, dir: k.dir }));
+  return withServerOrder(ran, names[0]!, dir, engine, [...more, ...ties]) ?? withServerOrder(ran, names[0]!, dir, engine, more);
 }

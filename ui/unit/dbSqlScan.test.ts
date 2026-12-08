@@ -4,6 +4,8 @@ import {
   analyzeStatement,
   countStatements,
   extractVars,
+  isSingleRead,
+  statementLine,
   looksLikeMongoshScript,
   stmtPreview,
   statementAtCursor, runMarkRange,
@@ -190,4 +192,23 @@ test('compact JSON keys are not variables; placeholders still are', () => {
   assert.deepEqual(extractVars(find), []);
   assert.deepEqual(analyzeStatement(find).vars, []);
   assert.deepEqual(extractVars('SELECT * FROM t WHERE a=:id AND b IN (:ids)'), ['id', 'ids']);
+});
+
+// C-082: the released-result Re-run must never repeat a batch or a write.
+test('isSingleRead: one read statement only', () => {
+  assert.equal(isSingleRead('SELECT * FROM t'), true);
+  assert.equal(isSingleRead('-- note\nSELECT 1;'), true);
+  assert.equal(isSingleRead("INSERT INTO t VALUES (1); SELECT * FROM t"), false);
+  assert.equal(isSingleRead('SELECT 1; SELECT 2'), false);
+  assert.equal(isSingleRead('UPDATE t SET a = 1'), false);
+});
+
+// Messages → editor: the line a batch statement starts on in the buffer.
+test('statementLine finds the i-th statement, repeats included', () => {
+  const buf = '-- setup\nSELECT 1;\nSELECT 1;\n\nUPDATE t SET a = 2;';
+  assert.equal(statementLine(buf, buf, 0), 2);
+  assert.equal(statementLine(buf, buf, 1), 3, 'the second of two equal statements');
+  assert.equal(statementLine(buf, buf, 2), 5);
+  assert.equal(statementLine('SELECT 9', buf, 0), null, 'the buffer moved on');
+  assert.equal(statementLine(buf, buf, 7), null);
 });

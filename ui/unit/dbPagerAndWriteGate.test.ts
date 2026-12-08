@@ -24,7 +24,8 @@ function withSrcKeys(m: Record<string, unknown>): Record<string, unknown> {
 
 class ApiError extends Error {}
 
-function setup(opts: { typed?: string | null; fastTimers?: boolean } = {}) {
+function setup(opts: { typed?: string | null; fastTimers?: boolean; ask?: boolean } = {}) {
+  const asked: string[] = [];
   const noop = () => {};
   const toasts: string[] = [];
   const prompts: { message: string; title: string }[] = [];
@@ -76,7 +77,7 @@ function setup(opts: { typed?: string | null; fastTimers?: boolean } = {}) {
       './resource-access.svelte': { resourceAccess: { subscribe: noop } },
       '../confirm.svelte': {
         confirmer: {
-          ask: async () => true,
+          ask: async (message: string) => { asked.push(message); return opts.ask ?? true; },
           promptText: async (message: string, o: { title: string }) => {
             prompts.push({ message, title: o.title });
             return opts.typed ?? null;
@@ -139,7 +140,7 @@ function setup(opts: { typed?: string | null; fastTimers?: boolean } = {}) {
   t.ran_node = null;
   t.offset = 0;
   return {
-    db, t, toasts, prompts, queries, posts,
+    db, t, toasts, prompts, queries, posts, asked,
     setNext: (fn: () => Promise<unknown>) => (nextQuery = fn),
     setPlan: (fn: () => Promise<unknown>) => (nextPlan = fn),
     setStatus: (fn: () => Promise<unknown>) => (nextStatus = fn),
@@ -276,4 +277,34 @@ test('a plan belongs to its tab, and one that lands after a tab switch is droppe
   await run;
   assert.equal(h.db.planOpen, false, 'a late plan does not pop open over the other tab');
   assert.equal(h.db.queryPlan, null);
+});
+
+// C-276: the pager asks before un-applied edits on this page are dropped; Stay sends nothing.
+test('paging away from un-applied edits asks first', async () => {
+  const stay = setup({ ask: false });
+  stay.db.livePendingEdits = 2;
+  assert.equal(await stay.db.runPage(1), null);
+  assert.equal(stay.asked.length, 1);
+  assert.equal(stay.queries.length, 0, 'Stay sends no query');
+  assert.equal(stay.t.offset, 0);
+  const go = setup();
+  go.db.livePendingEdits = 1;
+  go.setNext(async () => ({ columns: ['id'], rows: [[51]], auto_limited: 50 }));
+  assert.ok(await go.db.runPage(1));
+  assert.equal(go.queries.length, 1);
+  const agent = setup({ ask: false });
+  agent.db.livePendingEdits = 1;
+  await agent.db.runPage(1, { readOnly: true });
+  assert.equal(agent.asked.length, 0, 'an agent page command is not a person at the pager');
+});
+
+// C-217: jump to page 40 asks for offset 39 × page size, without the next-page cursor.
+test('a page jump requests its offset and no keyset cursor', async () => {
+  const h = setup();
+  h.t.result = { ...h.t.result, next_cursor: 'c1' };
+  h.setNext(async () => ({ columns: ['id'], rows: [[1951]], auto_limited: 50 }));
+  await h.db.runPage(39);
+  assert.equal(h.queries[0].offset, 39 * 50);
+  assert.equal(h.queries[0].cursor, undefined);
+  assert.equal(h.t.offset, 39 * 50);
 });

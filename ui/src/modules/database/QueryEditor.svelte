@@ -59,6 +59,7 @@
   import { loadErrorText } from '../../lib/loadError';
   import { api } from '../../lib/api/client';
   import { paneResizer } from '../../lib/paneResizer';
+  import { openTableAtPoint } from './sql-table-link';
 
   const tab = $derived(database.tab);
   const visual = $derived(tab.mode === 'visual' && database.supportsBuilder); // the builder edits the statement
@@ -997,7 +998,7 @@
       return;
     }
     // ⌘S saves linked saved query in place; unlinked ⌘S or ⇧⌘S opens the Save bar.
-    if (cmd && !e.altKey && e.code === 'KeyS') {
+    if (cmd && !e.altKey && e.code === 'KeyS' && !(database.livePendingEdits > 0 && document.activeElement?.closest('[data-grid-frame]'))) { // in the grid with edits, GridView reviews them (C-291)
       e.preventDefault();
       if (!canEdit || !hasStatement) return;
       if (!e.shiftKey && savedLinked) void saveInPlace(); else void openSave();
@@ -1392,7 +1393,7 @@
       <span class="qe-acc-title ellipsis">{editorOpen ? 'Editor' : (tab.statement.trim().split('\n')[0] || 'Editor')}</span>
     </button>
   {/if}
-  <div class="qe-edit" class:visual class:qe-collapsed={viewport.isPhone && !editorOpen} style="height: {Math.max(editorH, minEditorH)}px" bind:this={editHostEl}>
+  <div class="qe-edit" class:visual class:qe-collapsed={viewport.isPhone && !editorOpen} style="height: {Math.max(editorH, minEditorH)}px" bind:this={editHostEl} onmousedowncapture={openTableAtPoint}>
     {#if visual}{#key tab.uid}<LazyMount lazy={QueryBuilderLazy} what="the visual builder" variant="panel" props={{ tab, onsql: () => database.setTabMode('sql') }} />{/key}{/if}
     <!-- Kept mounted (hidden) in Visual mode, so ⌘Z in SQL mode reaches the builder's text. -->
     <div class="qe-cm" hidden={visual}>
@@ -1467,7 +1468,7 @@
         {viewMode}
         {viewReason}
         tabPick={tab.viewMode ?? null}
-        onviewmode={(m) => database.setViewMode(m)}
+        onviewmode={(m) => database.setViewMode(m)} onrevealline={(l) => codeEditor?.goToLine(l)}
       />
     {/if}
   </div>

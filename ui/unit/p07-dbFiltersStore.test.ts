@@ -103,3 +103,17 @@ test('a hand edit of the WHERE after a chip is kept when another chip is added',
   assert.equal(g.f.filters.length, 1, 'chips the user did not touch stay chips');
   assert.match(g.tab.statement, /`a` IN \(1, 2\)/);
 });
+
+// C-195: a typed condition joins the WHERE the server filters on, quoted per engine.
+test('a raw server filter joins the WHERE beside the chips, per engine', () => {
+  const my = setup('SELECT * FROM t WHERE a > 1');
+  my.f.addRawFilter("status = 'paid' OR status = 'new'");
+  my.f.addQuickFilter('b', 'x', 'include');
+  assert.match(my.tab.statement, /WHERE \(a > 1\) AND \(status = 'paid' OR status = 'new'\) AND `b` = 'x'/);
+  const pg = setup('SELECT * FROM t LIMIT 5', 'postgres');
+  pg.f.addRawFilter('  n >= 2 ');
+  pg.f.addQuickFilter('b', 'x', 'include');
+  assert.match(pg.tab.statement, /WHERE \(n >= 2\) AND "b" = 'x'\s+LIMIT 5/);
+  pg.f.addRawFilter('   ');
+  assert.equal(pg.f.filters.length, 2, 'a blank condition adds nothing');
+});

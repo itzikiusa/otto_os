@@ -129,19 +129,25 @@ export function editKey(
 
 /** Parse a simple SELECT … FROM <table>. Returns {db, table} or null. */
 export function parseSimpleSelect(sql: string, engine: DbEngine | null = null): { db: string | null; table: string } | null {
-  const s = sql.trim().replace(/;\s*$/, '');
+  // Comments go (strings and quoted names kept as written, C-263); string
+  // bodies are blanked for the keyword test, so `'a--b'` or `-- JOIN` count for nothing.
+  const lit = backslashEscapes(engine) ? "'(?:[^'\\\\]|\\\\.|'')*'" : "'(?:[^']|'')*'";
+  const s = sql
+    .replace(new RegExp(`(${lit}|"(?:[^"]|"")*"|\`(?:[^\`]|\`\`)*\`)|--[^\\n]*|/\\*[\\s\\S]*?\\*/`, 'g'), (_m, q) => q ?? ' ')
+    .trim().replace(/;\s*$/, '');
   // This is a deliberately small grammar, not a general SQL parser. Editing
   // requires a proven base-column name for BOTH SET and the primary-key WHERE.
-  // Aliases, expressions, comments and table modifiers remain read-only.
-  if (/;|--|\/\*|\bjoin\b|\bgroup\s+by\b|\bunion\b|\bdistinct\b|\bhaving\b/i.test(s)) return null;
+  // Aliases, expressions and table modifiers remain read-only.
+  if (/;|\bjoin\b|\bgroup\s+by\b|\bunion\b|\bdistinct\b|\bhaving\b/i.test(s.replace(new RegExp(lit, 'g'), "''"))) return null;
+  // A quoted name holds any character but its quote, which it doubles (C-285).
   const ident = engine === 'postgres'
-    ? '(?:[A-Za-z_$][\\w$]*|"[\\w$]+")'
-    : '(?:[A-Za-z_$][\\w$]*|`[\\w$]+`|"[\\w$]+")';
+    ? '(?:[A-Za-z_$][\\w$]*|"(?:[^"]|"")+")'
+    : '(?:[A-Za-z_$][\\w$]*|`(?:[^`]|``)+`|"(?:[^"]|"")+")';
   const match = s.match(new RegExp(`^select\\s+(.+?)\\s+from\\s+(${ident})(?:\\s*\\.\\s*(${ident}))?(?=\\s|$)([\\s\\S]*)$`, 'i'));
   if (!match) return null;
   const unquote = (v: string) => engine === 'postgres' && !v.startsWith('"')
     ? v.toLowerCase()
-    : v.replace(/^[`"]|[`"]$/g, '');
+    : /^[`"]/.test(v) ? v.slice(1, -1).replaceAll(v[0] + v[0], v[0]) : v;
   const projection = match[1].trim();
   // MySQL's default mode treats "id" as a string literal, whose result
   // column is also named id. Only PostgreSQL proves identifier semantics.

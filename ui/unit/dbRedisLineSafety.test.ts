@@ -168,3 +168,14 @@ test('a sorted-set score edit is ZADD XX CH and the review shows the loaded scor
   assert.equal(built.sql, 'ZADD z XX CH 15 m');
   assert.deepEqual([built.diff[0].before, built.diff[0].after], ['12.5', '15']);
 });
+
+// C-294: New key… prepares one creating command per type; a key with a line break is refused.
+test('newKeyCommand per type, never over an existing string', () => {
+  assert.equal(mod.newKeyCommand('string', 'user:1'), 'SET user:1 "value" NX');
+  assert.equal(mod.newKeyCommand('hash', 'my key'), 'HSETNX "my key" "field" "value"');
+  assert.equal(mod.newKeyCommand('list', 'q'), 'RPUSH q "value"');
+  assert.equal(mod.newKeyCommand('set', 's'), 'SADD s "member"');
+  assert.equal(mod.newKeyCommand('zset', 'z'), 'ZADD z NX 0 "member"');
+  assert.equal(mod.newKeyCommand('string', 'x\nFLUSHALL'), null);
+  assert.equal(mod.newKeyCommand('set', ''), null);
+});

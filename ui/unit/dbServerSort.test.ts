@@ -90,3 +90,11 @@ test('splitStatement ends the WHERE body at OFFSET, FETCH, FOR UPDATE/SHARE, EXC
     assert.equal(splitStatement(`SELECT * FROM t ${tail}`)?.tail, tail, `no WHERE: ${tail}`);
   }
 });
+
+// C-191: the edit target's key breaks ties so offset pages never repeat or skip rows.
+test('serverSortSql appends the primary key as a tie-breaker', () => {
+  const cols = [{ name: 'id' }, { name: 'status' }];
+  assert.equal(serverSortSql('SELECT * FROM t', 'SELECT * FROM t', cols, 1, 'desc', 'mysql', [], ['id']), 'SELECT * FROM t\nORDER BY `status` DESC, `id` DESC');
+  assert.equal(serverSortSql('SELECT * FROM t', 'SELECT * FROM t', cols, 0, 'asc', 'mysql', [], ['id']), 'SELECT * FROM t\nORDER BY `id` ASC', 'sorting on the key adds nothing');
+  assert.equal(serverSortSql('SELECT * FROM t', 'SELECT * FROM t', cols, 1, 'asc', 'mysql', [], ['a b']), 'SELECT * FROM t\nORDER BY `status` ASC', 'an unusual key name drops only the tie-breaker');
+});

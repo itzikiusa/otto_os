@@ -31,7 +31,7 @@ import type {
   RunOutcome,
 } from './model';
 import { parseExplicitLimit } from './statement';
-import { countStatements, isDdl } from '../../database/sql-util';
+import { countStatements, isDdl, isSingleRead } from '../../database/sql-util';
 import { splitModeFor } from '../../database/sql-dialect';
 import type { DatabaseStore } from '../database.svelte';
 
@@ -40,6 +40,7 @@ export type QueryRunsHost = Pick<
   DatabaseStore,
   | 'accessEpoch'
   | 'activeDb'
+  | 'livePendingEdits'
   | 'activePane'
   | 'activeTab'
   | 'capabilities'
@@ -132,6 +133,8 @@ export class DbQueryRunsStore {
   rerunReleased(): Promise<QueryResult | null> {
     const t = this.db.tab;
     if (!t?.result || !isReleased(t.result) || !t.ran_statement) return Promise.resolve(null);
+    // A batch or a write repeats its writes without a question: run it again from the editor (C-082).
+    if (!isSingleRead(t.ran_statement, splitModeFor(this.db.selectedConn?.kind))) return Promise.resolve(null);
     return this.runQuery(t.ran_statement, t.ran_node, {
       keepOffset: true,
       transient: true,
@@ -376,14 +379,15 @@ export class DbQueryRunsStore {
   }
 
   /**
-   * Page the active tab's auto-limited result by `delta` pages (±1). The page
+   * Page the active tab's auto-limited result by `delta` pages (±1, or a jump). The page
    * size is the server's applied LIMIT (`auto_limited`); re-runs the same
    * statement with the new row offset (server appends OFFSET / Mongo skip).
    * "Next" on a keyset-eligible Mongo find also echoes the page's `next_cursor`
    * back as `cursor`, so the server pages by `_id > cursor` instead of `skip`;
    * "Prev" stays offset-based. No-op when the current result wasn't auto-paginated.
+   * The person's own pager asks first when this page holds un-applied edits (C-276).
    */
-  runPage(
+  async runPage(
     delta: number,
     extra?: Pick<
       NonNullable<Parameters<DatabaseStore['runQuery']>[2]>,
@@ -394,12 +398,15 @@ export class DbQueryRunsStore {
     const pageSize = t?.result?.auto_limited ?? 0;
     // No known producing statement (a re-attached run from an older marker):
     // never fall back to re-running the whole editor buffer.
-    if (!t || pageSize <= 0 || !t.ran_statement) return Promise.resolve(null);
+    if (!t || pageSize <= 0 || !t.ran_statement) return null;
+    if (Math.max(0, t.offset + delta * pageSize) === t.offset) return null;
+    const edits = extra ? 0 : this.db.livePendingEdits;
+    if (edits > 0 && !(await confirmer.ask(`${edits === 1 ? 'An un-applied change' : `${edits} un-applied changes`} on this page will be lost: the next page is a new result.`, { title: 'Discard changes?', confirmLabel: 'Discard', danger: true }))) return null;
+    if (this.db.tab !== t) return null; // the tab changed while asking
     const next = Math.max(0, t.offset + delta * pageSize);
-    if (next === t.offset) return Promise.resolve(null);
     // The cursor belongs to the page the user is LEAVING — read it before the
-    // re-run replaces `t.result`.
-    const cursor = delta > 0 ? (t.result?.next_cursor ?? undefined) : undefined;
+    // re-run replaces `t.result`. It points at the very next page only.
+    const cursor = delta === 1 ? (t.result?.next_cursor ?? undefined) : undefined;
     const prev = t.offset;
     t.offset = next;
     // How the run ended — the caller's object when it passed one (an agent

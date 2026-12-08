@@ -68,6 +68,16 @@ export class DbFiltersStore {
     this.applyFilters();
   }
 
+  /** A hand-written condition (`status = 'paid'`) as a raw chip: part of the
+   *  WHERE the server filters on when the tab runs (C-195). */
+  addRawFilter(text: string): void {
+    const t = this.host.activeTab();
+    if (!t || !text.trim()) return;
+    this.absorbExistingWhere(t);
+    t.filters.push({ kind: 'raw', text: text.trim() });
+    this.applyFilters();
+  }
+
   /** Add an empty (value-less) filter on a column, to be filled in the bar. */
   addColumnFilter(column: string): void {
     const t = this.host.activeTab();

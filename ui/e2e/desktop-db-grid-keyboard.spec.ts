@@ -281,8 +281,8 @@ test('Messages lists every statement of a batch and opens one', async ({ page },
   await page.goto('/#/database');
   await page.locator('.conn-list .tr-title', { hasText: name }).click();
   await page.locator('.qe-edit .cm-content').click();
-  await page.keyboard.insertText('SELECT 1; SELECT 2');
-  await page.locator('.btn.small.primary', { hasText: 'Run' }).first().click();
+  await page.keyboard.insertText('SELECT 1;\nSELECT 2;\nSELECT 3;\nSELECT 4;\nSELECT 5');
+  await page.keyboard.press('ControlOrMeta+Shift+Enter');
   await expect(page.locator('.rg-switch .rg-seg')).toHaveText([/active users/, /orders/, /accounts/, /Result 4/, /missing/, 'Messages']);
   await page.getByRole('tab', { name: 'Messages' }).click();
   const lines = page.locator('.rg-msgs .rg-msg');
@@ -293,6 +293,12 @@ test('Messages lists every statement of a batch and opens one', async ({ page },
   await lines.nth(1).click();
   await expect(page.locator('.rg-msgs')).toHaveCount(0);
   await expect(page.locator('.rg-switch .rg-seg').nth(1)).toHaveAttribute('aria-selected', 'true');
+  // The clicked line's statement is shown in the editor: the cursor sits at its start.
+  await page.getByRole('tab', { name: 'Messages' }).click();
+  await lines.nth(3).click();
+  await expect.poll(() => page.evaluate(() => { const n = document.getSelection()?.anchorNode; return (n instanceof Element ? n : n?.parentElement)?.closest('.cm-line')?.textContent; })).toBe('SELECT 4;');
+  await page.keyboard.type('X');
+  await expect(page.locator('.qe-edit .cm-content')).toContainText('XSELECT 4;');
 });
 
 // C-211: Go to column scrolls a far-right column of a 120-column result into view.

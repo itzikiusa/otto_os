@@ -44,7 +44,9 @@
   import { auth } from '../../lib/stores/auth.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
-  import { obviousWriteVerb } from '../../lib/database/sql-dialect';
+  import { obviousWriteVerb, splitModeFor } from '../../lib/database/sql-dialect';
+  import { isSingleRead, statementLine } from '../../lib/database/sql-util';
+  import { confirmer } from '../../lib/confirm.svelte';
   import { buildFilteredQuery, type FilterMode } from './query-filter';
   import { chipsMatch, compileChip, type CompiledChip } from '../../lib/database/filter-chips';
   import { databaseAccessChild } from '../../lib/access-options';
@@ -173,9 +175,12 @@
      * rather than a button that would stop some OTHER query in the explorer.
      */
     oncancel?: () => void;
+    /** Messages: a statement's line clicked → show it in the editor. */
+    onrevealline?: (line: number) => void;
   }
   let {
     result: resultProp,
+    onrevealline,
     error = null,
     mini = false,
     statement,
@@ -330,6 +335,7 @@
       search: searchInput,
       sortCol,
       sortDir,
+      sortThen,
       colFilters: colFiltersInput,
       pending: parkOpenEditors(flow), // a half-typed cell / viewer edit survives the switch
     };
@@ -355,7 +361,7 @@
       const saved = key ? takeGridState<RowPatch>(key) : null;
       if (saved && saved.colKey === colKey) {
         setSearch(saved.search);
-        [sortCol, sortDir, sortThen] = [saved.sortCol, saved.sortDir, []];
+        [sortCol, sortDir, sortThen] = [saved.sortCol, saved.sortDir, saved.sortThen ?? []];
         setColFilters(saved.colFilters);
         filterRow = Object.values(saved.colFilters).some((v) => v.trim() !== '');
         detailIdx = null; expansion = newExpansionState();
@@ -400,6 +406,7 @@
 
   // Engine behind this result (drives dialect for inline edits).
   const engine = $derived(hosted ? (database.capabilities?.engine ?? null) : null);
+  const rerunSafe = $derived(!!statement && isSingleRead(statement, splitModeFor(engine))); // C-082
   // A plain table view keeps its column layout per table (grid-layout.ts);
   // anything else per tab. `hiddenNow` names only columns this result has.
   const layoutKey = $derived(hosted ? tableLayoutKey(connectionId, statement, engine, ranNode) : null);
@@ -1386,6 +1393,11 @@
     ];
     setTimeout(() => ctxMenu.showAt(btn, items, { filter: true, filterPlaceholder: 'Find a column…' }));
   }
+  /** C-195: a typed condition joins the tab's WHERE (a removable chip) and the server re-runs it. */
+  async function serverFilter(): Promise<void> {
+    const c = await confirmer.promptText("A condition for the WHERE clause, e.g. status = 'paid'", { title: 'Filter on the server', confirmLabel: 'Filter' });
+    if (c?.trim()) { database.chips.addRawFilter(c); void database.runQuery(); }
+  }
   function moreMenu(e: MouseEvent): void { // a phone keeps the view switch + filter in the toolbar, the rest here
     const btn = e.currentTarget as HTMLElement | null;
     const items: MenuItem[] = viewport.isPhone ? [...(mode === 'grid' ? [{ label: 'Filter row', icon: 'filter', checked: filterRow, action: toggleFilterRow }, { label: 'Row detail', icon: 'info', checked: showDetail, action: toggleDetail }] : []), ...(flow.insert.target ? [{ label: engine === 'mongodb' ? 'Insert document' : 'Add row', icon: 'plus', action: () => void flow.insert.open() }] : []), { separator: true }, ...exportItems(), { separator: true }] : [];
@@ -1412,6 +1424,7 @@
     }
     if (mode === 'grid') items.push({ label: 'Go to column…', icon: 'search', action: () => columnsMenu(btn, true) });
     if (hosted && hideScope) items.push({ label: hiddenNow.length ? `Columns… (${hiddenNow.length} hidden)` : 'Columns…', icon: 'columns', action: () => columnsMenu(btn, false) });
+    if (hosted && database.capabilities?.sql && engine !== 'mongodb' && bufferIsRan(database.tab?.statement, statement)) items.push({ label: 'Filter on the server…', icon: 'filter', action: () => void serverFilter() });
     items.push({ label: 'Find in results', icon: 'search', hint: '⌘F', action: () => findInPage.show() }, { separator: true });
     items.push({ label: 'Send to running agent…', icon: 'send', action: sendToRunningAgent });
     // Same gate as the editor's Ask AI buttons: the DB Assistant runs an agent.
@@ -1564,7 +1577,7 @@
 {#if showMessages && resultSets.length > 1}
   <ol class="rg-msgs" aria-label="Messages">
     {#each resultSets as rs, i (i)}
-      <li><button class="rg-msg" class:err={rs.errored} onclick={() => { resultIdx = i; showMessages = false; }}>
+      <li><button class="rg-msg" class:err={rs.errored} onclick={() => { resultIdx = i; showMessages = false; const l = statementLine(database.tab?.statement ?? '', statement ?? '', i, splitModeFor(engine)); if (l) onrevealline?.(l); }}>
         <strong>{resultSetLabel(rs.statement, i)}</strong>
         <span class="mono rg-msg-stmt">{rs.statement}</span>
         <span class="rg-seg-meta">{rs.errored ? 'failed' : rs.columns.length > 0 ? plural(rs.stats.row_count, 'row') : rs.rows_affected != null ? `${rs.rows_affected.toLocaleString()} affected` : 'ok'} · {rs.stats.duration_ms.toLocaleString()} ms</span>
@@ -1601,8 +1614,8 @@
       <EmptyState
         icon="refresh"
         title="Result released to save memory"
-        body={`${releasedRows(resultProp).toLocaleString()} rows were dropped while this tab was in the background. Re-run the query to bring them back.`}
-        actionLabel={hosted && statement ? 'Re-run' : undefined}
+        body={`${releasedRows(resultProp).toLocaleString()} rows were dropped while this tab was in the background. ${rerunSafe ? 'Re-run the query to bring them back.' : 'It ran a batch or a write: run it again from the editor.'}`}
+        actionLabel={hosted && rerunSafe ? 'Re-run' : undefined}
         actionIcon="play"
         onaction={() => void database.rerunReleased()}
       />
@@ -1761,7 +1774,8 @@
           {/if}
         {/each}
         <button class="fb-clear" onclick={() => database.clearFilters()} title="Clear all filters">Clear all</button>
-        <span class="fb-hint">filtering loaded rows — press Run to re-query the server</span>
+        {#if bufferIsRan(database.tab?.statement, statement)}<span class="fb-hint">filtered on the server</span>
+        {:else}<span class="fb-hint">{result.truncated || hasNextPage || offset > 0 ? 'in loaded rows' : 'in these rows'}</span><button class="fb-clear" onclick={() => void database.runQuery()}>Filter on server</button>{/if}
       </div>
     {/if}
 
@@ -1928,7 +1942,7 @@
           <!-- A capped / paged result sorts only its loaded rows: the chip says so and offers an ORDER BY re-run. -->
           <SortChip name={sortKeys.map((k) => result.columns[k.col]?.name).join(', ')} dir={sortDir} loaded={result.truncated || (showPager && (hasNextPage || offset > 0)) ? liveRows.length : null}
             scopeLabel={ranNode}
-            serverSql={serverSortSql(database.tab?.statement, statement, result.columns, sortCol, sortDir, engine, sortThen)} onclear={() => setSort(null)}
+            serverSql={serverSortSql(database.tab?.statement, statement, result.columns, sortCol, sortDir, engine, sortThen, flow.editPkCols)} onclear={() => setSort(null)}
             onserver={(q) => {
               if (connectionId && database.selectedConnId !== connectionId) { toasts.info('Connection changed', 'Switch back to that connection before re-sorting on the server.'); return; }
               setSort(null); database.setStatementFromCellFilter(q); void database.runQuery(undefined, ranNode);
@@ -1961,6 +1975,8 @@
           <span class="dot">·</span>
           <span class="pager">
             <button class="pg-btn" disabled={offset <= 0} onclick={() => database.runPage(-1)} title="Previous page" aria-label="Previous page"><Icon name="chevronLeft" size={12} />Prev</button>
+            <input dir="ltr" class="pg-num mono" inputmode="numeric" size="3" value={Math.floor(offset / pageSize) + 1} aria-label="Page" title="Page: type a number, then Enter"
+              onkeydown={(e) => { const p = Number.parseInt(e.currentTarget.value, 10); if (e.key === 'Enter' && p >= 1) void (e.preventDefault(), database.runPage(p - 1 - Math.floor(offset / pageSize))); }} />
             <span class="pg-range mono">rows {pageFrom.toLocaleString()}–{pageTo.toLocaleString()}</span>
             <button class="pg-btn" disabled={!hasNextPage} onclick={() => database.runPage(1)} title="Next page" aria-label="Next page">Next<Icon name="chevronRight" size={12} /></button>
             {#if !hasOrderBy}<span class="pg-unordered" title="Without an ORDER BY, row order can shift between pages">unordered</span>{/if}
@@ -2223,6 +2239,15 @@
   .pg-btn:disabled {
     opacity: var(--disabled-opacity);
     cursor: default;
+  }
+  .pg-num {
+    width: 4ch;
+    font-size: var(--fs-xs);
+    text-align: center;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    background: var(--surface-2);
+    color: var(--text);
   }
   .pg-range {
     font-size: var(--fs-xs);

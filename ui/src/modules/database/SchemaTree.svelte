@@ -18,6 +18,8 @@
   import type { DbNodeKind, ObjectHit, SchemaNode } from '../../lib/api/types';
   import { copyWithToast } from '../../lib/clipboard';
   import { quoteIdent } from '../../lib/database/sql-dialect';
+  import { confirmer } from '../../lib/confirm.svelte';
+  import { newKeyCommand } from './edit-redis';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
 
@@ -455,6 +457,16 @@
     }
   }
 
+  /** C-294: pick a type, name the key, review its command in a new tab. */
+  function newKeyMenu(e: MouseEvent | KeyboardEvent, node: SchemaNode): void {
+    const pick = async (type: 'string' | 'hash' | 'list' | 'set' | 'zset', label: string): Promise<void> => {
+      const cmd = newKeyCommand(type, (await confirmer.promptText('Key name', { title: `New ${label} key`, confirmLabel: 'Create' }))?.trim() ?? '');
+      if (cmd) void database.openInNewTab(cmd, { name: 'New key', node: node.id });
+    };
+    const types = [['string', 'String'], ['hash', 'Hash'], ['list', 'List'], ['set', 'Set'], ['zset', 'Sorted set']] as const;
+    setTimeout(() => ctxMenu.show(e, types.map(([t, label]) => ({ label, action: () => void pick(t, label.toLowerCase()) }))));
+  }
+
   function showMenu(e: MouseEvent | KeyboardEvent, node: SchemaNode): void {
     const isObject = OBJECT_KINDS.has(node.kind);
     const isSqlTable =
@@ -485,10 +497,8 @@
     if (newIn) items.push({ separator: true });
 
     // Redis keyspace (db0/db1/…): the active DB commands run against.
-    if (node.kind === 'keyspace' && database.activeDb !== node.id) {
-      items.push({ label: 'Set as active database', icon: 'db', action: () => database.setActiveDb(node.id) });
-      items.push({ separator: true });
-    }
+    if (node.kind === 'keyspace' && database.activeDb !== node.id) items.push({ label: 'Set as active database', icon: 'db', action: () => database.setActiveDb(node.id) });
+    if (node.kind === 'keyspace') items.push({ label: 'New key…', icon: 'plus', action: () => newKeyMenu(e, node) }, { separator: true });
 
     // Redis key: read its value with the TYPE-correct command (GET only works on
     // strings; a hash needs HGETALL, a list LRANGE, …). This is the reliable way

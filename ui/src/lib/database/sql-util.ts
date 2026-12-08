@@ -8,7 +8,7 @@
 // variables" without touching the server. Kept dependency-free + pure so they're
 // trivially testable and reusable.
 
-import { escapeSqlText, pgSpanEnd, type SplitMode } from './sql-dialect.ts';
+import { escapeSqlText, obviousWriteVerb, pgSpanEnd, type SplitMode } from './sql-dialect.ts';
 
 export type { SplitMode } from './sql-dialect.ts';
 
@@ -247,6 +247,22 @@ function hasMysqlDelimiter(sql: string, mode: SplitMode): boolean {
 export function countStatements(sql: string, mode: SplitMode = 'sql'): number {
   if (hasMysqlDelimiter(sql, mode)) return 1;
   return segments(sql, mode).filter((s) => stripTrailingSemi(sql.slice(s.from, s.to))).length;
+}
+
+/** One statement that is not an obvious write: safe to repeat without a
+ *  question, as the released-result "Re-run" does (C-082). */
+export function isSingleRead(sql: string, mode: SplitMode = 'sql'): boolean {
+  return countStatements(sql, mode) === 1 && !obviousWriteVerb(sql);
+}
+
+/** The 1-based line where statement `i` of the batch `ran` starts in the
+ *  editor `buffer`, or null once the buffer no longer holds it (Messages). */
+export function statementLine(buffer: string, ran: string, i: number, mode: SplitMode = 'sql'): number | null {
+  const parts = codeStatements(ran, mode);
+  if (!parts[i]) return null;
+  let at = -1;
+  for (const s of parts.slice(0, i + 1)) if ((at = buffer.indexOf(s.text.slice(s.code.search(/\S/)).trim(), at + 1)) < 0) return null;
+  return buffer.slice(0, at).split('\n').length;
 }
 
 /** Each statement that holds code, as written (`text`) and with its strings,
