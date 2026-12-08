@@ -104,7 +104,11 @@ function splitCtes(s: string): { bodies: string[]; main: string } {
 
 /** Classify a single SQL statement body (after CTE stripping). */
 function classifySqlCore(s: string): RiskKind | null {
-  const where = /\bwhere\b/.test(s);
+  // A WHERE inside a subquery (`SET x = (SELECT … WHERE …)`) is not the
+  // statement's own: drop parenthesised spans, innermost first.
+  let own = s;
+  for (let prev = ''; prev !== own; ) [prev, own] = [own, own.replace(/\([^()]*\)/g, ' ')];
+  const where = /\bwhere\b/.test(own);
   if (/^delete\b/.test(s)) return where ? null : 'delete-all';
   if (/^update\b/.test(s)) return where ? null : 'update-all';
   if (/^drop\b/.test(s)) return 'drop';

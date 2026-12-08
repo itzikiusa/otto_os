@@ -16,6 +16,15 @@ test('DELETE / UPDATE without a WHERE are destructive; with any WHERE they are n
   assert.deepEqual(kinds('UPDATE users\nSET active = 0\nwhere id IN (1, 2)'), []);
 });
 
+test('a WHERE inside a subquery does not count as the statement\'s own (C-002)', () => {
+  assert.deepEqual(
+    kinds('UPDATE orders SET total = (SELECT sum(p) FROM items WHERE items.order_id = orders.id)'),
+    ['update-all'],
+  );
+  assert.deepEqual(kinds('DELETE FROM t WHERE (id IN (SELECT id FROM s WHERE x = 1))'), []);
+  assert.deepEqual(kinds('DELETE FROM t WHERE id IN (SELECT id FROM s WHERE x = 1)'), []);
+});
+
 test('DROP, TRUNCATE and ALTER TABLE … DROP are destructive', () => {
   assert.deepEqual(kinds('DROP TABLE tmp'), ['drop']);
   assert.deepEqual(kinds('drop database shop'), ['drop']);
