@@ -2,7 +2,7 @@
   import { announceShown } from '../../lib/announce.svelte';
   import { announce } from '../../lib/announce.svelte';
   import { plural } from '../../lib/plural';
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, onDestroy, tick } from 'svelte';
   import { api } from '../../lib/api/client';
   import { copyWithToast } from '../../lib/clipboard';
   import type { GitRecoveryEntry, GitInteractivePlan, GitBisectState, RepoStatusResp, MergeResult, RefsResp } from '../../lib/api/types';
@@ -13,6 +13,8 @@
   import Modal from '../../lib/components/Modal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { gitBridge, type RecoveryMode } from '../../lib/diff/gitBridge.svelte';
+  import { rebasePublishedNote } from './operationState';
+  import { planRowKey } from './gitopsPlan';
 
   let { repoId, initialMode = 'history', initialOnto, onclose, onresolve }: {
     repoId: string; initialMode?: RecoveryMode; initialOnto?: string;
@@ -131,10 +133,26 @@
     [commits[index], commits[other]] = [commits[other], commits[index]];
     plan = { ...plan, commits };
   }
+  /** G-272: p/e/s/f set the focused row's action, Alt+↑/↓ move it (focus follows). */
+  async function planKey(e: KeyboardEvent, index: number): Promise<void> {
+    if (!plan || busy || e.target !== e.currentTarget) return;
+    const k = planRowKey(e);
+    if (!k) return;
+    e.preventDefault();
+    if ('action' in k) {
+      if (index > 0 || (k.action !== 'squash' && k.action !== 'fixup')) plan.commits[index].action = k.action;
+      return;
+    }
+    move(index, k.move);
+    await tick();
+    (document.querySelector(`[data-plan-row="${index + k.move}"]`) as HTMLElement | null)?.focus();
+  }
   async function startRebase(): Promise<void> {
     if (!plan) return;
     const snapshot = $state.snapshot(plan);
-    const yes = await confirmer.ask(`Replay ${plural(snapshot.commits.length, 'commit')} in the displayed order onto ${snapshot.onto_sha.slice(0, 10)}? This rewrites local history.`, {
+    const st = git.statusById[id];
+    const published = st ? rebasePublishedNote(snapshot.commits.length, st.upstream, st.ahead) : '';
+    const yes = await confirmer.ask(`Replay ${plural(snapshot.commits.length, 'commit')} in the displayed order onto ${snapshot.onto_sha.slice(0, 10)}? This rewrites local history.${published}`, {
       title: 'Start interactive rebase', confirmLabel: 'Start rebase', danger: true,
     });
     if (!yes || !alive) return;
@@ -235,10 +253,11 @@
           <p>{plural(plan.commits.length, 'commit')} · current {plan.head_sha.slice(0, 10)} → onto {plan.onto_sha.slice(0, 10)}</p>
           <div class="scroll">
             {#each plan.commits as commit, index (commit.sha)}
-              <div class="entry">
+              <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+              <div class="entry plan-row" role="group" aria-label="{index + 1}. {commit.subject}" tabindex="0" data-plan-row={index} title="p pick · e edit · s squash · f fixup · ⌥↑/⌥↓ move" onkeydown={(e) => planKey(e, index)}>
                 <span>{index + 1}</span>
                 <select aria-label="Action for {commit.subject}" bind:value={commit.action} disabled={busy}>
-                  <option value="pick">Pick</option><option value="edit">Edit</option><option value="squash" disabled={index === 0}>Squash</option>
+                  <option value="pick">Pick</option><option value="edit">Edit</option><option value="squash" disabled={index === 0}>Squash</option><option value="fixup" disabled={index === 0}>Fixup</option>
                 </select>
                 <div><code>{commit.sha.slice(0, 10)}</code><p>{commit.subject}</p></div>
                 <button
@@ -253,8 +272,8 @@
               </div>
             {/each}
           </div>
-          {#if plan.commits[0]?.action === 'squash'}<p class="error">The first commit must be Pick or Edit.</p>{/if}
-          <button class="btn primary" disabled={busy || plan.commits.length === 0 || plan.commits[0]?.action === 'squash'} onclick={startRebase}>Start rebase…</button>
+          {#if plan.commits[0]?.action === 'squash' || plan.commits[0]?.action === 'fixup'}<p class="error">The first commit must be Pick or Edit.</p>{/if}
+          <button class="btn primary" disabled={busy || plan.commits.length === 0 || plan.commits[0]?.action === 'squash' || plan.commits[0]?.action === 'fixup'} onclick={startRebase}>Start rebase…</button>
         {/if}
       {/if}
     {:else}
@@ -302,5 +321,6 @@
   code { font-size: var(--fs-xs); overflow-wrap: anywhere; }
   pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 25vh; overflow: auto; }
   .error { color: var(--danger); }
+  .plan-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
   @media (max-width: 640px) { .entry { flex-wrap: wrap; } .entry > div { flex-basis: 55%; } }
 </style>

@@ -27,6 +27,8 @@ pub struct RecoveryEntry {
 pub enum RebaseAction {
     Pick,
     Squash,
+    /// Squash, dropping this commit's message (G-272).
+    Fixup,
     Edit,
 }
 impl RebaseAction {
@@ -34,6 +36,7 @@ impl RebaseAction {
         match self {
             Self::Pick => "pick",
             Self::Squash => "squash",
+            Self::Fixup => "fixup",
             Self::Edit => "edit",
         }
     }
@@ -205,7 +208,10 @@ impl LocalGit {
                 "the plan must contain every previewed commit exactly once".into(),
             ));
         }
-        if plan.commits[0].action == RebaseAction::Squash {
+        if matches!(
+            plan.commits[0].action,
+            RebaseAction::Squash | RebaseAction::Fixup
+        ) {
             return Err(Error::Invalid(
                 "the first commit cannot squash into a previous commit".into(),
             ));
@@ -604,6 +610,19 @@ mod tests {
         assert_eq!(git(dir.path(), &["rev-list", "--count", "HEAD"]), "4");
         assert!(local.start_interactive_rebase(plan).await.is_err());
         assert!(local.op_in_progress().await.is_none());
+    }
+    #[tokio::test]
+    async fn rebase_plan_fixup_folds_a_commit_and_keeps_the_previous_message() {
+        let (dir, local) = fixture();
+        let mut plan = local.interactive_plan("HEAD~2").await.unwrap();
+        let kept = plan.commits[0].subject.clone();
+        plan.commits[1].action = RebaseAction::Fixup;
+        local.start_interactive_rebase(plan.clone()).await.unwrap();
+        assert_eq!(git(dir.path(), &["rev-list", "--count", "HEAD"]), "4");
+        assert_eq!(git(dir.path(), &["log", "-1", "--format=%B"]).trim(), kept);
+        let mut first = local.interactive_plan("HEAD~2").await.unwrap();
+        first.commits[0].action = RebaseAction::Fixup;
+        assert!(local.start_interactive_rebase(first).await.is_err());
     }
     #[tokio::test]
     async fn interactive_edit_can_continue_and_abort() {

@@ -14,6 +14,9 @@ import {
   worktreeFacts,
   worktreeRemovePlan,
   worktreeSummary,
+  planRowKey,
+  isStale,
+  staleQuickPick,
 } from '../src/modules/git/gitopsPlan.ts';
 
 const wt = (over: Partial<WorktreeInfo> = {}): WorktreeInfo => ({
@@ -149,4 +152,29 @@ test('stash helpers: age, title and per-file patch split', () => {
   assert.deepEqual(parts.map((p) => p.path), ['a.txt', 'dir/u.txt']);
   assert.ok(parts[1].text.startsWith('diff --git a/dir/u.txt'));
   assert.deepEqual(splitPatch(''), []);
+});
+
+test('G-272: one key per rebase-plan action and Alt+arrows move the row', () => {
+  const k = (key: string, mods: Partial<{ altKey: boolean; metaKey: boolean; ctrlKey: boolean }> = {}) =>
+    planRowKey({ key, altKey: false, metaKey: false, ctrlKey: false, ...mods });
+  assert.deepEqual(k('p'), { action: 'pick' });
+  assert.deepEqual(k('e'), { action: 'edit' });
+  assert.deepEqual(k('s'), { action: 'squash' });
+  assert.deepEqual(k('F'), { action: 'fixup' });
+  assert.deepEqual(k('ArrowUp', { altKey: true }), { move: -1 });
+  assert.deepEqual(k('ArrowDown', { altKey: true }), { move: 1 });
+  assert.equal(k('ArrowDown'), null);
+  assert.equal(k('s', { metaKey: true }), null);
+  assert.equal(k('d'), null);
+});
+
+test('G-216: stale branches by tip time; unmerged ones need an explicit tick', () => {
+  const now = 1_800_000_000;
+  const day = 86_400;
+  const b = (name: string, ageDays: number, merged: boolean): RefBranch =>
+    ({ name, remote: false, upstream: null, merged_into_base: merged, tip_time: ageDays < 0 ? 0 : now - ageDays * day }) as unknown as RefBranch;
+  const rows = [b('old-merged', 120, true), b('old-unmerged', 120, false), b('fresh', 10, true), b('no-date', -1, true)];
+  assert.deepEqual(rows.filter((r) => isStale(r, now)).map((r) => r.name), ['old-merged', 'old-unmerged']);
+  assert.deepEqual(staleQuickPick(rows, now).map((r) => r.name), ['old-merged']);
+  assert.equal(isStale({ ...rows[0], remote: true } as RefBranch, now), false);
 });

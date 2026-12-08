@@ -412,7 +412,7 @@ export type ChangeDetail = {change:DatabaseChange;attempts:ChangeAttempt[];histo
 
 // Git recovery tools (otto-git/recovery.rs).
 export interface GitRecoveryEntry { sha: string; selector: string; subject: string }
-export interface GitPlanCommit { sha: string; subject: string; action: 'pick' | 'squash' | 'edit' }
+export interface GitPlanCommit { sha: string; subject: string; action: 'pick' | 'squash' | 'fixup' | 'edit' }
 export interface GitInteractivePlan { head_sha: string; onto_sha: string; base_sha: string; commits: GitPlanCommit[] }
 export interface GitBisectState {
   active: boolean; current_sha: string; current_subject: string;

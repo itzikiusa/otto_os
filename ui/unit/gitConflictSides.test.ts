@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { conflictChoices, conflictSides, dropConflictChoices, pauseText, sideLabel } from '../src/modules/git/operationState.ts';
+import { conflictChoices, conflictSides, dropConflictChoices, pauseText, rebasePublishedNote, sideLabel } from '../src/modules/git/operationState.ts';
 
 test('G-261: sides are named by what they are for each operation', () => {
   const merge = conflictSides('merge', 'main', 'feature');
@@ -42,4 +42,14 @@ test('G-266: a paused rebase with nothing to resolve says why it stopped', () =>
   const stop = pauseText({ reason: 'stop' })!;
   assert.equal(stop.title, 'The rebase is paused');
   assert.doesNotMatch(stop.body, /[Aa]mend/);
+});
+
+test('G-274: the rebase confirm names commits already on the upstream', () => {
+  assert.equal(rebasePublishedNote(3, 'origin/main', 3), '');
+  assert.equal(rebasePublishedNote(3, 'origin/main', 5), '');
+  assert.equal(rebasePublishedNote(3, null, 0), '');
+  assert.equal(rebasePublishedNote(3, 'origin/main', 1), ' 2 of them are already on origin/main: pushing afterwards needs a force push.');
+  assert.equal(rebasePublishedNote(3, 'origin/main', 2), ' 1 of them is already on origin/main: pushing afterwards needs a force push.');
+  assert.equal(rebasePublishedNote(3, 'origin/main', 0), ' All of them are already on origin/main: pushing afterwards needs a force push.');
+  assert.equal(rebasePublishedNote(1, 'origin/main', 0), ' It is already on origin/main: pushing afterwards needs a force push.');
 });

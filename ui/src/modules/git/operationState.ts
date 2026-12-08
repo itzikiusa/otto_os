@@ -71,3 +71,13 @@ export function pauseText(step: { reason: string; sha?: string | null; subject?:
     return { title: `Stopped to edit commit${which}`, body: 'Amend it from the WIP row in History, then continue the rebase.' };
   return { title: `The rebase is paused${which ? ` at${which}` : ''}`, body: 'Nothing is left to resolve here. Continue the rebase, skip this commit or abort.' };
 }
+
+/** G-274: the rebase confirm's warning when planned commits are already on
+ *  the upstream. History is linear here, so the commits `ahead` does not
+ *  count are the oldest of the `count` replayed and are on `upstream`. */
+export function rebasePublishedNote(count: number, upstream: string | null | undefined, ahead: number): string {
+  const published = upstream ? Math.max(0, Math.min(count, count - ahead)) : 0;
+  if (published === 0) return '';
+  const who = published === count ? (count === 1 ? 'It is' : 'All of them are') : `${published} of them ${published === 1 ? 'is' : 'are'}`;
+  return ` ${who} already on ${upstream}: pushing afterwards needs a force push.`;
+}
