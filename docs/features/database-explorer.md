@@ -1575,7 +1575,7 @@ labels shown in the dialog:
 |---|---|---|
 | `csv` (default) | CSV | comma-separated, **no header**, RFC-4180 quoting |
 | `csv_with_names` | CSV (with header) | CSV with a header row |
-| `tsv` | TSV | tab-separated, no header (tabs/newlines → spaces) |
+| `tsv` | TSV | tab-separated, no header (tab, newline, CR and `\` written as the TabSeparated escapes `\t` `\n` `\r` `\\`; import reads them back) |
 | `tsv_with_names` | TSV (with header) | TSV with a header row |
 | `json` | JSON (array) | one JSON array of row objects |
 | `ndjson` | NDJSON | one JSON object per line |
@@ -1616,7 +1616,12 @@ result.
 - **Formats.** `csv` / `tsv` take the **first row as the header** (column names);
   `ndjson` (one JSON object per line) and `json` (an array of objects) carry keys
   per record — columns are the **union of keys** in first-seen order, and a
-  missing key becomes `NULL`.
+  missing key becomes `NULL`. In CSV/TSV an **unquoted empty cell is `NULL`**
+  (what the export writes for NULL) and a quoted `""` is an empty string; a
+  leading UTF-8 BOM is ignored; TSV reads the `\t` `\n` `\r` `\\` escapes.
+  JSON numbers too long for a double keep their digits (sent as text, which the
+  engine converts to the column's numeric type). For MongoDB, digit strings a
+  number would change (`007`, `+972…`, 20-digit ids) stay text.
 - **Batched INSERTs.** Rows are parsed and inserted as
   `INSERT INTO <table> (cols) VALUES (…),(…)` of `batch_size` rows each, with
   engine-aware quoting (identifiers and string literals escape `'` **and `\`**

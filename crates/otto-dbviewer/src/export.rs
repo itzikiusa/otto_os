@@ -366,12 +366,15 @@ fn write_escaped_str(out: &mut Vec<u8>, s: &str, format: ExportFormat) {
                 out.push(b'"');
             }
         }
+        // TabSeparated escapes, as ClickHouse writes them; the import reads them back.
         ExportFormat::Tsv | ExportFormat::TsvWithNames => {
             for &b in s.as_bytes() {
-                if matches!(b, b'\t' | b'\n' | b'\r') {
-                    out.push(b' ');
-                } else {
-                    out.push(b);
+                match b {
+                    b'\t' => out.extend_from_slice(b"\\t"),
+                    b'\n' => out.extend_from_slice(b"\\n"),
+                    b'\r' => out.extend_from_slice(b"\\r"),
+                    b'\\' => out.extend_from_slice(b"\\\\"),
+                    _ => out.push(b),
                 }
             }
         }
@@ -950,15 +953,22 @@ mod tests {
     // --- TSV ------------------------------------------------------------------
 
     #[test]
-    fn tsv_no_header_replaces_control_chars() {
+    fn tsv_no_header_escapes_control_chars() {
         let (out, counts) = render(
             ExportFormat::Tsv,
             &cols(&["a", "b"]),
-            &[vec![json!("with\ttab"), json!("with\nnewline")]],
+            &[vec![json!("a\tb\nc"), json!("C:\\x\r")]],
         );
-        // TSV has no quoting: tabs/newlines collapse to spaces so structure holds.
-        assert_eq!(out, "with tab\twith newline\n");
+        // TSV has no quoting: TabSeparated escapes keep the row on one line.
+        assert_eq!(out, "a\\tb\\nc\tC:\\\\x\\r\n");
         assert_eq!(counts.rows, 1);
+        // And the import reads the original values back.
+        let back = crate::import::parse_rows(
+            crate::import::ImportFormat::Tsv,
+            format!("a\tb\n{out}").as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(back.rows, vec![vec![json!("a\tb\nc"), json!("C:\\x\r")]]);
     }
 
     #[test]
