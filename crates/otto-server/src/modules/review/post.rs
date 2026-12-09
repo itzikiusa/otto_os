@@ -98,6 +98,7 @@ pub(crate) async fn post_review_comment(
         side: None,
         old_line: None,
         commit_id: None,
+        old_path: None,
     };
     let err = match provider.comment(&remote, pr_number, &req).await {
         Ok(_) => return Ok(()),
@@ -117,6 +118,7 @@ pub(crate) async fn post_review_comment(
         side: None,
         old_line: None,
         commit_id: None,
+        old_path: None,
     };
     match provider.comment(&remote, pr_number, &general).await {
         Ok(_) => Ok(()),

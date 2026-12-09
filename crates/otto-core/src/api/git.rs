@@ -1281,6 +1281,10 @@ pub struct NewPrCommentReq {
     /// (GitHub); ignored by forges that don't need it.
     #[serde(default)]
     pub commit_id: Option<String>,
+    /// A renamed file's origin path (default `path`). GitLab matches an
+    /// inline note by the (old_path, new_path) pair.
+    #[serde(default)]
+    pub old_path: Option<String>,
 }
 
 /// `PATCH /repos/{id}/prs/{number}/comments/{cid}` — replace a comment's
