@@ -28,10 +28,13 @@
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { pageNav } from '../../lib/components/side/pageNav.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
-  import EmptyState from '../../lib/components/EmptyState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
-  import CustomizeViewButton, { customizeViewItems, type ViewCustomization } from '../../lib/components/CustomizeViewButton.svelte';
+  import type { ViewCustomization } from '../../lib/components/CustomizeViewButton.svelte';
+  // Off page:git's first load (bundle budget): Customize view and the empty states are rarely used.
+  let customize = $state<typeof import('../../lib/components/CustomizeViewButton.svelte') | null>(null);
+  void import('../../lib/components/CustomizeViewButton.svelte').then((m) => (customize = m));
+  const EmptyStateLazy = lazyComponent(() => import('../../lib/components/EmptyState.svelte'));
   import Tabs, { type TabItem } from '../../lib/components/Tabs.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -388,7 +391,7 @@
           ...(repoView?.moreMenuItems() ?? []),
           ...(pushed ? gitPhoneMenu.items() : []),
         ] : []),
-        ...(phoneMenuOnly ? [{ label: 'Customize view', icon: 'sliders', children: customizeViewItems(customization) }] : []),
+        ...(phoneMenuOnly && customize ? [{ label: 'Customize view', icon: 'sliders', children: customize.customizeViewItems(customization) }] : []),
       ] : undefined}
     >
       {#snippet titleContent()}
@@ -407,7 +410,7 @@
       {#snippet actions()}
         {#if !phoneMenuOnly}
           {@render repoToolbar('header')}
-          <CustomizeViewButton {...customization} />
+          {#if customize}<customize.default {...customization} />{/if}
         {/if}
       {/snippet}
     </PageHeader>
@@ -422,14 +425,7 @@
 
     {#if notFound}
       <PageBody>
-        <EmptyState
-          variant="page"
-          icon="branch"
-          title="Repository not found"
-          body="This link names a repository that isn’t registered — it may have been removed."
-          actionLabel="Show repositories"
-          onaction={() => router.go('git')}
-        />
+        <LazyMount lazy={EmptyStateLazy} what="this page" quiet props={{ variant: 'page', icon: 'branch', title: 'Repository not found', body: 'This link names a repository that isn’t registered — it may have been removed.', actionLabel: 'Show repositories', onaction: () => router.go('git') }} />
       </PageBody>
     {:else if focusView}
       <PageBody fill padded={false}>
@@ -469,15 +465,7 @@
           onretry={() => void retryRepos()}
         >
           {#snippet emptyView()}
-            <EmptyState
-              variant="page"
-              icon="branch"
-              title="No repositories yet"
-              body="Register an existing local repo or clone one from GitHub, Bitbucket or GitLab."
-              actionLabel="Add repository"
-              actionIcon="plus"
-              onaction={() => (addOpen = true)}
-            />
+            <LazyMount lazy={EmptyStateLazy} what="this page" quiet props={{ variant: 'page', icon: 'branch', title: 'No repositories yet', body: 'Register an existing local repo or clone one from GitHub, Bitbucket or GitLab.', actionLabel: 'Add repository', actionIcon: 'plus', onaction: () => (addOpen = true) }} />
           {/snippet}
           <LazyMount lazy={GitLandingLazy} what="repositories" variant="page" props={{ onopen: openRepo }} />
         </LoadState>
