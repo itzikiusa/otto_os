@@ -176,3 +176,11 @@ test('browseSql orders by the primary key on MySQL and PostgreSQL only', () => {
   assert.equal(browseSql('clickhouse', '`o`', ['id']), 'SELECT * FROM `o`');
   assert.equal(browseSql('mysql', '`o`', []), 'SELECT * FROM `o`');
 });
+
+// C-261: the tree's read command quotes a key the daemon would split differently.
+test('redisReadCommand quotes keys holding a single quote', () => {
+  const { host } = setup();
+  assert.equal(host.objects.redisReadCommand('hash', "user:o'brien"), 'HGETALL "user:o\'brien"');
+  assert.equal(host.objects.redisReadCommand('string', "'tmp'"), 'GET "\'tmp\'"');
+  assert.equal(host.objects.redisReadCommand('string', 'plain:key'), 'GET plain:key');
+});

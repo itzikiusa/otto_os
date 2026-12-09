@@ -179,3 +179,12 @@ test('newKeyCommand per type, never over an existing string', () => {
   assert.equal(mod.newKeyCommand('string', 'x\nFLUSHALL'), null);
   assert.equal(mod.newKeyCommand('set', ''), null);
 });
+
+// C-261: the daemon opens a quoted span on `'`, so a bare `user:o'brien` fails
+// with "unclosed quote" and a bare `'tmp'` reads as the key tmp.
+test('redisQuote double-quotes names holding a single quote', () => {
+  assert.equal(mod.redisQuote("user:o'brien"), '"user:o\'brien"');
+  assert.equal(mod.redisQuote("'tmp'"), '"\'tmp\'"');
+  assert.equal(mod.redisQuote('#tmp'), '#tmp'); // `#` mid-line is an ordinary character
+  for (const name of ["user:o'brien", "'tmp'", '#tmp']) assert.deepEqual([...mod.splitArgs(`GET ${mod.redisQuote(name)}`)], ['GET', name]);
+});

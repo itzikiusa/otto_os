@@ -320,7 +320,7 @@ export class DbObjectOpsStore {
    *  in the node's `detail`). GET only works on strings — hashes need HGETALL,
    *  lists LRANGE, etc. (using GET on a hash is what returned `(nil)`). */
   redisReadCommand(type: string | undefined, key: string): string {
-    const k = /\s|"/.test(key) ? `"${key.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"` : key;
+    const k = key === '' || /[\s"'\\]/.test(key) ? `"${key.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"` : key;
     switch ((type ?? '').toLowerCase()) {
       case 'hash':
         return `HGETALL ${k}`;
