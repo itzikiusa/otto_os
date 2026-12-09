@@ -191,6 +191,33 @@ const WRITE_ERR_LINES: usize = 200;
 /// to the error so "fatal: Authentication failed for …" says where to fix it.
 /// `None` for anything that isn't recognisably an auth failure.
 fn auth_hint(full_lc: &str) -> Option<&'static str> {
+    // Causes git's message names exactly (G-036): each gets its own next step
+    // instead of the generic "check the token".
+    const CAUSES: [(&str, &str); 5] = [
+        (
+            "saml sso",
+            "the organization enforces SAML single sign-on — authorize the token for it on the forge (token settings → Configure SSO), then retry",
+        ),
+        (
+            "without `workflow` scope",
+            "the token lacks the workflow scope needed to change .github/workflows — add it in the forge's token settings, then retry",
+        ),
+        (
+            "protected branch hook declined",
+            "the branch is protected on the remote — push to another branch and open a pull request",
+        ),
+        (
+            "write access to repository not granted",
+            "the account can read this repository but not write to it — ask for write access or push to a fork",
+        ),
+        (
+            "the requested url returned error: 403",
+            "the remote refused the account (no write access, or the token lacks a scope) — check the repository's git account token: Settings → Git Accounts",
+        ),
+    ];
+    if let Some((_, hint)) = CAUSES.iter().find(|(m, _)| full_lc.contains(m)) {
+        return Some(hint);
+    }
     const HTTPS: [&str; 5] = [
         "authentication failed",
         "could not read username",
@@ -319,6 +346,22 @@ mod tests {
         ] {
             let err = upstream_err(stderr, "", Some(128));
             assert!(matches!(&err, Error::Conflict(m) if m.contains(next)), "{stderr}: {err:?}");
+        }
+    }
+
+    /// G-036: forge refusals with a named cause get that cause's next step.
+    #[test]
+    fn named_remote_refusals_get_their_own_next_step() {
+        for (stderr, want) in [
+            ("remote: The 'acme' organization has enabled or enforced SAML SSO. To access\nfatal: unable to access", "SAML"),
+            ("! [remote rejected] main -> main (refusing to allow a Personal Access Token to create or update workflow `.github/workflows/ci.yml` without `workflow` scope)", "workflow scope"),
+            ("remote: error: GH006: Protected branch update failed\n! [remote rejected] main -> main (protected branch hook declined)", "protected"),
+            ("remote: Write access to repository not granted.\nfatal: unable to access", "write access"),
+            ("fatal: unable to access 'https://x/r.git/': The requested URL returned error: 403", "no write access"),
+            ("fatal: Authentication failed for 'https://x/r.git/'", "Git Accounts"),
+        ] {
+            let err = upstream_err(stderr, "", Some(128)).to_string();
+            assert!(err.contains(want), "{stderr}: {err}");
         }
     }
 
