@@ -1178,6 +1178,10 @@ pub struct Capabilities {
     pub schema_levels: Vec<String>,
     /// Hint for the editor language mode: "sql" | "redis" | "mongo".
     pub query_language: String,
+    /// MySQL only: the connection's session runs with `NO_BACKSLASH_ESCAPES`, so
+    /// a literal must not double `\` (C-269). Absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_backslash_escapes: Option<bool>,
 }
 
 // --- Query plan (structured EXPLAIN) ----------------------------------------

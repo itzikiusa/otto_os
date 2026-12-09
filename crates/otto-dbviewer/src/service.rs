@@ -1272,7 +1272,27 @@ impl DbViewerService {
                 conn.kind.as_str()
             ))
         })?;
-        Ok(self.registry.get(engine).capabilities())
+        let mut caps = self.registry.get(engine).capabilities();
+        if engine == Engine::Mysql {
+            caps.no_backslash_escapes = self.mysql_no_backslash_escapes(conn_id, user_id).await;
+        }
+        Ok(caps)
+    }
+
+    /// Whether the MySQL session runs with `NO_BACKSLASH_ESCAPES` (C-269), so
+    /// the UI's literals stop doubling `\`. Best effort: None when the server
+    /// cannot be asked within 3 s.
+    async fn mysql_no_backslash_escapes(&self, conn_id: &Id, user_id: &Id) -> Option<bool> {
+        let child = crate::access::child(None);
+        let r = self.resolve(conn_id, user_id, child.as_deref(), "discover").await.ok()?;
+        let req = crate::types::QueryRequest {
+            statement: "SELECT @@SESSION.sql_mode".into(),
+            ..Default::default()
+        };
+        let run = r.with_lifecycle(r.driver.run(&r.config, &req));
+        let result = tokio::time::timeout(Duration::from_secs(3), run).await.ok()?.ok()?;
+        let mode = result.rows.first()?.first()?.as_str()?;
+        Some(crate::drivers::mysql::sql_mode_has_no_backslash_escapes(mode))
     }
 
     async fn resolve(

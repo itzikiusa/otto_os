@@ -976,6 +976,21 @@ async fn mysql_timeout_covers_lowercase_commands_and_batches() {
     }
 }
 
+/// C-269: the capabilities probe reads `@@SESSION.sql_mode` as text.
+#[tokio::test]
+#[ignore = "requires an isolated SQL fixture (OTTO_DBV_E2E)"]
+async fn mysql_session_sql_mode_reads_as_text() {
+    if std::env::var("OTTO_DBV_E2E").is_err() {
+        return;
+    }
+    let r = MysqlDriver::default()
+        .run(&cfg(), &query("SELECT @@SESSION.sql_mode"))
+        .await
+        .unwrap();
+    let mode = r.rows[0][0].as_str().expect("sql_mode is a string");
+    assert!(!otto_dbviewer::drivers::mysql::sql_mode_has_no_backslash_escapes(mode), "{mode}");
+}
+
 /// C-086: after a timed-out migration the user can tell what was applied.
 #[tokio::test]
 #[ignore = "requires an isolated SQL fixture (OTTO_DBV_E2E)"]

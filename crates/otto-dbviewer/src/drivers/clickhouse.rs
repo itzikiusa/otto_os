@@ -2679,6 +2679,7 @@ impl Driver for ClickhouseDriver {
             default_port: 8123,
             schema_levels: vec!["Database".into(), "Table".into(), "Column".into()],
             query_language: "sql".into(),
+            no_backslash_escapes: None,
         }
     }
 

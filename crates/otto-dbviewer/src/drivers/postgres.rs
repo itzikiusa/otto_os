@@ -108,6 +108,7 @@ impl Driver for PostgresDriver {
             // shape mirrors MySQL's Database→Table→Column.
             schema_levels: vec!["Schema".into(), "Table".into(), "Column".into()],
             query_language: "sql".into(),
+            no_backslash_escapes: None,
         }
     }
 

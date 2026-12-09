@@ -135,6 +135,7 @@ impl Driver for MongoDriver {
             default_port: 27017,
             schema_levels: vec!["Database".into(), "Collection".into(), "Field".into()],
             query_language: "mongo".into(),
+            no_backslash_escapes: None,
         }
     }
 

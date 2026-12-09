@@ -102,6 +102,7 @@ impl Driver for MysqlDriver {
             default_port: 3306,
             schema_levels: vec!["Database".into(), "Table".into(), "Column".into()],
             query_language: "sql".into(),
+            no_backslash_escapes: None,
         }
     }
 
@@ -2546,6 +2547,12 @@ impl Drop for SessionGuard {
     }
 }
 
+/// Whether a `@@sql_mode` value turns backslash escapes off (C-269).
+pub fn sql_mode_has_no_backslash_escapes(mode: &str) -> bool {
+    mode.split(',')
+        .any(|m| m.trim().eq_ignore_ascii_case("NO_BACKSLASH_ESCAPES"))
+}
+
 /// Execute on one physical session, parsing each next statement using the
 /// server's current SQL mode. SET/CALL/EXECUTE may change escaping mid-batch.
 #[allow(clippy::too_many_arguments)]
@@ -3712,6 +3719,14 @@ async fn governed_read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sql_mode_flag_is_read_from_the_mode_list() {
+        assert!(sql_mode_has_no_backslash_escapes("STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES"));
+        assert!(sql_mode_has_no_backslash_escapes("no_backslash_escapes"));
+        assert!(!sql_mode_has_no_backslash_escapes("STRICT_TRANS_TABLES,ANSI_QUOTES"));
+        assert!(!sql_mode_has_no_backslash_escapes(""));
+    }
 
     #[test]
     fn local_infile_detection_and_filename_escaping() {

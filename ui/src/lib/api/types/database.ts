@@ -561,6 +561,9 @@ export interface DbCapabilities {
   default_port: number;
   schema_levels: string[];
   query_language: 'sql' | 'redis' | 'mongo';
+  /** MySQL only: the session runs with `NO_BACKSLASH_ESCAPES`, so literals keep
+   *  `\` single. Absent when unknown (older daemons, other engines). */
+  no_backslash_escapes?: boolean;
 }
 
 export interface DbTestResult {

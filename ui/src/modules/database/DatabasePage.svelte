@@ -42,6 +42,7 @@
   import { copyWithToast } from '../../lib/clipboard';
   import { databaseAccessChild } from '../../lib/access-options';
   import { database, engineGlyph, type DbMainTab, type DbSideTab, type SshTab } from '../../lib/stores/database.svelte';
+  import { useMysqlNoBackslash } from '../../lib/database/sql-dialect';
   import { orderedWorkbenchTabs, workbenchTabCloseMenuItems, type WorkbenchTabRef } from '../../lib/database/workbenchTabs';
   import Tabs, { type TabItem } from '../../lib/components/Tabs.svelte';
   import { brokers } from '../../lib/stores/brokers.svelte';
@@ -56,6 +57,8 @@
   import { router } from '../../lib/router.svelte';
   import { registry } from '../../lib/commands.svelte';
   import type { BrokerCluster, Connection } from '../../lib/api/types';
+  // Literals follow the selected MySQL session's NO_BACKSLASH_ESCAPES (C-269).
+  useMysqlNoBackslash(() => database.capabilities?.no_backslash_escapes === true);
 
   // Secondary views and SSH/Kafka/SFTP panes load on first open (common views prefetch on idle).
   const StructureLazy = lazyComponent(() => import('./StructureView.svelte'));

@@ -30,11 +30,19 @@ export function qualifiedName(engine: EngineLike, schema: string | null | undefi
   return schema ? `${quoteIdent(engine, schema)}.${quoteIdent(engine, table)}` : quoteIdent(engine, table);
 }
 
+/** Whether the selected MySQL connection runs with `NO_BACKSLASH_ESCAPES`
+ *  (its capabilities say so, C-269). The database store registers the source. */
+let mysqlNoBackslash: () => boolean = () => false;
+export function useMysqlNoBackslash(source: () => boolean): void {
+  mysqlNoBackslash = source;
+}
+
 /** MySQL (default modes) and ClickHouse treat `\` as an escape character
  *  inside a string literal; Postgres standard strings
- *  (`standard_conforming_strings`, on by default) do not. */
+ *  (`standard_conforming_strings`, on by default) and a MySQL session with
+ *  `NO_BACKSLASH_ESCAPES` do not. */
 export function backslashEscapes(engine: EngineLike): boolean {
-  return engine === 'mysql' || engine === 'clickhouse';
+  return (engine === 'mysql' && !mysqlNoBackslash()) || engine === 'clickhouse';
 }
 
 /** Escape the INNER text of a single-quoted literal: `'` doubled always, `\`

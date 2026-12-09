@@ -100,6 +100,7 @@ impl Driver for RedisDriver {
             default_port: 6379,
             schema_levels: vec!["Database".into(), "Namespace".into(), "Key".into()],
             query_language: "redis".into(),
+            no_backslash_escapes: None,
         }
     }
 
