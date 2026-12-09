@@ -364,12 +364,13 @@ impl otto_flows::FlowsCtx for ServerCtx {
 }
 
 /// The Security Review's daemon side for otto-flows (which keeps no
-/// otto-security dependency). The deterministic checks and agent test cases
-/// (`review::checks::run`, `review::cases::run_cases`) are T4's: until they
-/// land here, the trait's defaults note that none ran and refuse cases.
+/// otto-security dependency): the job (D1–D10) and the agents' test cases run
+/// in otto-ide's `http::security_targets`, through the daemon's one client.
 pub struct SecurityReviewHost {
     pub pool: otto_state::DbPool,
     pub data_dir: std::path::PathBuf,
+    pub ide: Arc<otto_ide::IdeEngine>,
+    pub secrets: Arc<dyn otto_core::secrets::SecretStore>,
 }
 
 impl SecurityReviewHost {
@@ -387,7 +388,8 @@ impl SecurityReviewHost {
 
 type SecTarget = otto_ide::otto_security::review::targets::SecurityTarget;
 type SecProfile = otto_ide::otto_security::review::profiles::SecurityProfile;
-use otto_flows::{types::ThreadFlowRun, SecurityRunConfig};
+use otto_flows::{security::ScanReport, types::ThreadFlowRun, SecurityRunConfig};
+use otto_ide::http::security_targets::review_job;
 
 #[async_trait::async_trait]
 impl otto_flows::SecurityHost for SecurityReviewHost {
@@ -407,6 +409,37 @@ impl otto_flows::SecurityHost for SecurityReviewHost {
     ) -> otto_core::Result<serde_json::Value> {
         let loaded = self.load(&run.workspace_id, cfg).await?;
         Ok(otto_ide::http::security_targets::agent_view(&loaded))
+    }
+
+    async fn scan(
+        &self,
+        run: &ThreadFlowRun,
+        cfg: &SecurityRunConfig,
+        cancel: &otto_core::cancel_signal::CancelSignal,
+    ) -> otto_core::Result<ScanReport> {
+        let loaded = self.load(&run.workspace_id, cfg).await?;
+        let repos = if cfg.repos.is_empty() {
+            vec![run.cwd.clone()]
+        } else {
+            cfg.repos.clone()
+        };
+        let roots: Vec<_> = repos.into_iter().map(std::path::PathBuf::from).collect();
+        let client = self.ide.review_client(&self.pool, &self.secrets);
+        let (scans, checks) = (&self.ide.security, &cfg.checks);
+        let job = review_job(scans, &client, &run.id, &loaded, checks, &roots, cancel).await;
+        Ok(serde_json::from_value(job)?)
+    }
+
+    async fn run_cases(
+        &self,
+        run: &ThreadFlowRun,
+        cfg: &SecurityRunConfig,
+        caller: &otto_core::Id,
+        cases: serde_json::Value,
+    ) -> otto_core::Result<serde_json::Value> {
+        let loaded = self.load(&run.workspace_id, cfg).await?;
+        let client = self.ide.review_client(&self.pool, &self.secrets);
+        otto_ide::http::security_targets::run_cases(&client, &run.id, caller, &loaded, cases).await
     }
 
     async fn request(&self, run: &otto_core::Id, id: &str) -> otto_core::Result<serde_json::Value> {

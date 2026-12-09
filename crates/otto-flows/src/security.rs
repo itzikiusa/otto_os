@@ -82,6 +82,7 @@ pub enum Verdict {
 
 /// A finding of the daemon's checks, with the verdict its rule allows
 /// ("confirmed by Otto") and its meta (severity, CWE, target, request ids).
+#[derive(Deserialize)]
 pub struct JobFinding {
     pub finding: ReportFlowFindingReq,
     pub verdict: Option<Verdict>,
@@ -89,7 +90,8 @@ pub struct JobFinding {
 }
 
 /// What the deterministic job returns.
-#[derive(Default)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 pub struct ScanReport {
     pub findings: Vec<JobFinding>,
     /// One line per check: ran, skipped and why (the report's Coverage).

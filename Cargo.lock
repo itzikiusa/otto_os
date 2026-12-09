@@ -5059,6 +5059,7 @@ dependencies = [
  "otto-review",
  "otto-rooms",
  "otto-sandbox",
+ "otto-security",
  "otto-sessions",
  "otto-simulators",
  "otto-skills",
