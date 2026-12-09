@@ -63,3 +63,15 @@ test('the arrows move on from the checkbox where focus lands after a stage', () 
   assert.ok(press(rows[0].kids[0], 'ArrowDown'));
   assert.equal(rows[1].kids[1].focused, true);
 });
+
+test('/ focuses the Changes filter when the list shows one (G-095)', () => {
+  const filter = el('wp-filter');
+  const rows = [row('a.ts')];
+  const panel = el('wip-panel', {}, [filter, el('wp-scroll', {}, [el('wp-section', { 'data-wp-section': 'unstaged' }, rows)])]);
+  let onKey!: (e: unknown) => void;
+  (globalThis as any).getComputedStyle = () => ({ direction: 'ltr' });
+  const host = { ...dom(panel.kids[1]), addEventListener: (_: string, f: (e: unknown) => void) => (onKey = f), removeEventListener: () => {} };
+  wipRowNav(() => false, () => {})(host as never);
+  onKey({ key: '/', target: dom(rows[0].kids[1]), preventDefault() {} });
+  assert.equal(filter.focused, true);
+});

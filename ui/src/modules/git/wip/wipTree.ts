@@ -148,6 +148,12 @@ export function wipCountInputs(
   };
 }
 
+/** The Changes filter (G-095): a path substring, or a kind word ("untracked", "deleted"). */
+export function filterChanges(changes: FileChange[], q: string): FileChange[] {
+  const s = q.trim().toLowerCase();
+  return s ? changes.filter((c) => c.path.toLowerCase().includes(s) || KIND_WORD[c.kind].toLowerCase() === s) : changes;
+}
+
 /** The status once staging (or unstaging) `paths` lands, shown before the
  *  daemon answers (G-088); its reply (or the old status, on failure) replaces it. */
 export function optimisticStage<S extends { changes: FileChange[] }>(s: S, paths: readonly string[], stage: boolean): S {

@@ -12,6 +12,8 @@ export function wipRowNav(diffOpen: () => boolean, open: (section: Section, path
     const onKey = (e: KeyboardEvent): void => {
       if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
       const t = e.target as HTMLElement | null;
+      const filter = e.key === '/' ? el.closest('.wip-panel')?.querySelector<HTMLElement>('.wp-filter') : null;
+      if (filter) { e.preventDefault(); filter.focus(); return; } // G-095
       const row = t?.closest?.<HTMLElement>('.wp-file, .wp-folder');
       const cur = t?.closest?.<HTMLElement>('[data-wp-nav]') ?? row?.querySelector<HTMLElement>('[data-wp-nav]');
       if (!cur) return;

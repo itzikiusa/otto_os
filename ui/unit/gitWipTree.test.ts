@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  buildTree, discardConfirm, listRows, wipCountInputs, splitPath, treeRows, type TFolder,
+  buildTree, discardConfirm, filterChanges, listRows, wipCountInputs, splitPath, treeRows, type TFolder,
 } from '../src/modules/git/wip/wipTree.ts';
 import type { FileChange } from '../src/lib/api/types';
 
@@ -76,4 +76,11 @@ test('staging another hunk of a partial file re-reads the staged +/− (G-099)',
   const before = wipCountInputs('r', [], staged, 0, 'main', 0, 0).stagedKey;
   assert.notEqual(wipCountInputs('r', [], staged, 0, 'main', 0, 1).stagedKey, before, 'same paths, the index moved');
   assert.equal(wipCountInputs('r', [], staged, 5, 'main', 0, 0).stagedKey, before, 'a worktree edit leaves the staged side alone');
+});
+
+test('the Changes filter matches a path substring or a kind word (G-095)', () => {
+  const list = [ch('src/test/a.ts'), ch('src/b.ts'), ch('notes.txt', 'untracked'), ch('old.ts', 'deleted')];
+  assert.deepEqual(filterChanges(list, ' TEST ').map((c) => c.path), ['src/test/a.ts']);
+  assert.deepEqual(filterChanges(list, 'untracked').map((c) => c.path), ['notes.txt']);
+  assert.equal(filterChanges(list, ''), list, 'no filter: the same list');
 });

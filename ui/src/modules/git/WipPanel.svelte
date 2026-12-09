@@ -31,7 +31,7 @@
   import { wipRowNav } from './wip/wipRowNav';
   import { wipLineCounts } from './wip/wipLineCounts.svelte';
   import {
-    AUTO_COLLAPSE_FILES, KIND_WORD, bucketChanges, conflictWord, buildTree, discardConfirm, optimisticStage, listRows, splitCommitMessage, splitPath, treeRows, wipCountInputs,
+    AUTO_COLLAPSE_FILES, KIND_WORD, bucketChanges, conflictWord, buildTree, discardConfirm, filterChanges, optimisticStage, listRows, splitCommitMessage, splitPath, treeRows, wipCountInputs,
     type LineCounts, type Row, type TFolder, type WipSection as Section,
   } from './wip/wipTree';
   import { openWipFileMenu, openWipFolderMenu } from './wip/wipMenus';
@@ -76,6 +76,9 @@
   const inStaged = $derived(virtualAll ? [...unstaged, ...untracked] : staged);
   const inUnstaged = $derived(virtualAll ? [] : unstaged);
   const inUntracked = $derived(virtualAll ? [] : untracked);
+  // The Changes filter (G-095, past 20 files): what the lists show; bulk actions take the shown rows, commit takes all.
+  let filter = $state('');
+  const [vStaged, vUnstaged, vUntracked] = $derived([inStaged, inUnstaged, inUntracked].map((l) => filterChanges(l, filter)));
   // The daemon caps untracked rows (a non-ignored build dir can hold 200k):
   // say how many were left out instead of pretending the list is complete.
   const hiddenUntracked = $derived(
@@ -472,12 +475,12 @@
   }
   // Separate tree construction/sorting from collapse projection so folder toggles
   // only walk visible rows instead of rebuilding and re-sorting the tree.
-  const unstagedTree = $derived(treeView ? buildTree(inUnstaged) : []);
-  const untrackedTree = $derived(treeView ? buildTree(inUntracked) : []);
-  const stagedTree = $derived(treeView ? buildTree(inStaged) : []);
-  const unstagedList = $derived(!treeView ? listRows(inUnstaged) : []);
-  const untrackedList = $derived(!treeView ? listRows(inUntracked) : []);
-  const stagedList = $derived(!treeView ? listRows(inStaged) : []);
+  const unstagedTree = $derived(treeView ? buildTree(vUnstaged) : []);
+  const untrackedTree = $derived(treeView ? buildTree(vUntracked) : []);
+  const stagedTree = $derived(treeView ? buildTree(vStaged) : []);
+  const unstagedList = $derived(!treeView ? listRows(vUnstaged) : []);
+  const untrackedList = $derived(!treeView ? listRows(vUntracked) : []);
+  const stagedList = $derived(!treeView ? listRows(vStaged) : []);
   const unstagedRows = $derived(treeView ? treeRows(unstagedTree, (n) => isCollapsed(`unstaged:${n.path}`, n)) : unstagedList);
   const untrackedRows = $derived(treeView ? treeRows(untrackedTree, (n) => isCollapsed(`untracked:${n.path}`, n)) : untrackedList);
   const stagedRows = $derived(treeView ? treeRows(stagedTree, (n) => isCollapsed(`staged:${n.path}`, n)) : stagedList);
@@ -810,7 +813,7 @@
   />
   <!-- The Changes badge counts the files and the Included header carries the
        +/− totals; the row holds only what it can do here (never a lone icon). -->
-  {#if !includeAll || inUnstaged.length + inUntracked.length > 0 || folders > 1 || onclose}
+  {#if !includeAll || inUnstaged.length + inUntracked.length > 0 || folders > 1 || onclose || status.changes.length > 20}
   <div class="wp-head">
     {#if !includeAll}<span class="wp-count">{plural(status.changes.length, 'file')} changed</span>{/if}
     {#if totals && !includeAll}
@@ -819,14 +822,15 @@
         <span class="wp-del">−{totals.deleted.toLocaleString()}</span>
       </span>
     {/if}
+    {#if status.changes.length > 20}<input class="wp-filter" type="search" placeholder="Filter" aria-label="Filter changed files by path or kind (untracked, deleted…)" aria-keyshortcuts="/" bind:value={filter} onkeydown={(e) => { if (e.key === 'Escape') filter = ''; }} />{/if}
     <span class="grow"></span>
     {#if inUnstaged.length + inUntracked.length > 0}
       <button
         type="button"
         class="btn ghost small wp-stage-all"
         title="Include every changed and new file in the commit"
-        onclick={() => void stagePaths([...unstaged, ...untracked].map((c) => c.path), true)}
-      >Include all</button>
+        onclick={() => void stagePaths([...vUnstaged, ...vUntracked].map((c) => c.path), true)}
+      >{filter.trim() ? 'Include shown' : 'Include all'}</button>
     {/if}
     <!-- Grouping helps only when the changes span folders. -->
     {#if folders > 1}<button type="button" class="btn ghost small wp-view-btn" aria-pressed={treeView} onclick={toggleView} title={treeView ? 'Show the files as one list' : 'Group the files by folder'}>By folder</button>{/if}
@@ -864,12 +868,12 @@
       {/if}
 
       <!-- Checked = in the commit (staged); uncheck to leave a file out. -->
-      {@render section('staged', 'Included', inStaged, stagedRows, stagedWin, 'Nothing included yet — check a file below.', virtualAll ? counts.unstaged : counts.staged)}
+      {@render section('staged', 'Included', vStaged, stagedRows, stagedWin, filter.trim() ? 'No matching files.' : 'Nothing included yet — check a file below.', virtualAll ? counts.unstaged : counts.staged)}
       {#if inUnstaged.length > 0}
-        {@render section('unstaged', 'Not included', inUnstaged, unstagedRows, unstagedWin, 'Everything is included.', counts.unstaged)}
+        {@render section('unstaged', 'Not included', vUnstaged, unstagedRows, unstagedWin, filter.trim() ? 'No matching files.' : 'Everything is included.', counts.unstaged)}
       {/if}
       {#if inUntracked.length > 0 || (hiddenUntracked > 0 && !virtualAll)}
-        {@render section('untracked', 'New files, not included', inUntracked, untrackedRows, untrackedWin, 'No new files shown.', null)}
+        {@render section('untracked', 'New files, not included', vUntracked, untrackedRows, untrackedWin, filter.trim() ? 'No matching files.' : 'No new files shown.', null)}
       {/if}
     </div>
 
@@ -925,6 +929,7 @@
   .wp-add { color: var(--success); }
   .wp-del { color: var(--danger); }
   .wp-stage-all { flex-shrink: 0; }
+  .wp-filter { flex: 0 1 180px; min-width: 80px; height: 24px; font-size: var(--fs-s); }
   .wp-view-btn[aria-pressed='true'] {
     color: var(--accent-text);
     background: var(--accent-soft);
