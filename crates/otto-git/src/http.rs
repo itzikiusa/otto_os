@@ -2982,7 +2982,9 @@ async fn repo_branch_delete(
     let lock = repo_lock(&id);
     let _g = lock.lock().await;
     let (repo, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
-    if want_local {
+    // A retry after the remote half failed finds the local branch gone: go
+    // on to the remote step (G-043).
+    if want_local && !(want_remote && !git.branch_exists(name).await) {
         // Never delete the checked-out branch — git refuses, and a half-done
         // local+remote delete is worse. Reject up front with a clear message.
         if git.current_branch().await? == name {

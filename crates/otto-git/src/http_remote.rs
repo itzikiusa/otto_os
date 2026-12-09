@@ -202,7 +202,12 @@ pub(super) async fn repo_tag_delete(
     let lock = repo_lock(&id);
     let _g = lock.lock().await;
     let (repo, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
-    git.delete_tag(name).await?;
+    // A retry after the remote half failed finds the local tag gone: go on
+    // to the remote step instead of failing on it again (G-043).
+    let local = git.rev_parse(&format!("refs/tags/{name}")).await.is_ok();
+    if local || !req.remote.unwrap_or(false) {
+        git.delete_tag(name).await?;
+    }
     if req.remote.unwrap_or(false) {
         drop(_g); // the network leg holds only the network lock (G-042)
         let lock = remote_lock(&id);

@@ -2781,3 +2781,58 @@ async fn pull_fetches_outside_the_repo_lock() {
     let _ = tokio::fs::remove_dir_all(&root).await;
     let _ = tokio::fs::remove_dir_all(&clone).await;
 }
+
+/// G-043: after the remote half of "delete locally and on the remote"
+/// failed, the same request again reaches the remote step instead of
+/// failing on the local tag / branch that is already gone.
+#[tokio::test]
+async fn a_retried_local_and_remote_delete_reaches_the_remote() {
+    let (_pool, ctx, user, ws) = fixture().await;
+    let dir = init_git_repo().await;
+    assert!(std::process::Command::new("git")
+        .current_dir(&dir)
+        .args(["remote", "add", "origin", "/nonexistent/otto-remote.git"])
+        .status()
+        .unwrap()
+        .success());
+    let repo = ctx
+        .store
+        .create_repo(NewRepo {
+            workspace_id: ws,
+            name: "retry-delete".into(),
+            path: dir.to_string_lossy().into_owned(),
+            remote_url: None,
+            provider: None,
+            git_account_id: None,
+        })
+        .await
+        .unwrap();
+    let tag = repo_tag_delete(
+        State(dyn_ctx(&ctx)),
+        Extension(auth(&user, false)),
+        Path(repo.id.clone()),
+        Json(DeleteTagReq { name: "gone".into(), remote: Some(true), remote_name: None }),
+    )
+    .await
+    .unwrap_err();
+    let branch = repo_branch_delete(
+        State(dyn_ctx(&ctx)),
+        Extension(auth(&user, false)),
+        Path(repo.id.clone()),
+        Json(DeleteBranchReq {
+            name: "gone".into(),
+            remote: Some(true),
+            local: None,
+            force: None,
+            remote_name: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    for err in [tag, branch] {
+        let msg = format!("{:?}", err.0);
+        assert!(msg.contains("otto-remote") || msg.contains("repository"), "{msg}");
+        assert!(!msg.contains("not found"), "{msg}");
+    }
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
