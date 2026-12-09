@@ -52,6 +52,7 @@ class ConfirmStore {
   /** The prompt's input is masked (`promptText({ secret: true })`). */
   secret = $state(false);
   checkboxChecked = $state(false);
+  private promptBox: { label: string; checked: boolean } | null = null;
   private resolver: ((v: boolean | string | null) => void) | null = null;
   private choiceResolver: ((v: { value: string | null; remember: boolean }) => void) | null = null;
 
@@ -97,6 +98,8 @@ class ConfirmStore {
       allowEmpty?: boolean;
       /** Mask the typed value (a secret). */
       secret?: boolean;
+      /** A checkbox under the field; its `checked` is written back on OK. */
+      checkbox?: { label: string; checked: boolean };
     },
   ): Promise<string | null> {
     this.supersede();
@@ -114,6 +117,9 @@ class ConfirmStore {
     this.mustMatch = opts?.mustMatch ?? '';
     this.allowEmpty = opts?.allowEmpty ?? false;
     this.secret = opts?.secret ?? false;
+    this.promptBox = opts?.checkbox ?? null;
+    this.checkboxLabel = this.promptBox?.label ?? '';
+    this.checkboxChecked = this.promptBox?.checked ?? false;
     this.inputError = '';
     this.open = true;
     return new Promise<string | null>((resolve) => {
@@ -175,6 +181,8 @@ class ConfirmStore {
     }
     const allowEmpty = this.allowEmpty;
     this.allowEmpty = false;
+    if (this.promptBox) this.promptBox.checked = this.checkboxChecked;
+    this.promptBox = null;
     this.inputError = '';
     this.validate = null;
     this.open = false;

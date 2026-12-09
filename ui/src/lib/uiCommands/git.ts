@@ -6,9 +6,10 @@
 //
 // Risk (docs/contracts/ui-commands.json): status, diff and fetch are `read`
 // (fetch only moves remote-tracking refs); stage, commit and pull change the
-// working tree or the branch — `local_write`, an attributed confirm the user
-// may remember for this repo for the session; push is `outward` and ALWAYS
-// confirms (where, how many commits, who sees them).
+// working tree or the branch — `local_write`, an attributed confirm; the user
+// may remember stage and plain commit for this repo and branch for the session,
+// amend and pull always ask (G-420); push is `outward` and ALWAYS confirms
+// (where, how many commits, who sees them).
 
 import { registerUiCommands, registerUiState, UiCommandError, type UiCommandCtx } from '../uiCommands';
 import { git } from '../stores/git.svelte';
@@ -217,7 +218,7 @@ registerUiCommands('git', {
       what: `${verb} ${plural(paths.length, 'file')}:\n${list}`,
       where: `${repo.name} (${s.branch})`,
       verb,
-      connId: `git:${repo.id}`,
+      connId: `git:${repo.id}:${s.branch}`, // G-420: the remembered grant is as narrow as its label
     });
     if (!ok) throw new UiCommandError('cancelled_by_user', `The user declined to ${verb.toLowerCase()} the files.`);
     try {
@@ -251,9 +252,16 @@ registerUiCommands('git', {
       what: `${args.amend ? 'Amend the last commit' : `Commit ${plural(staged.length, 'staged file')}`} on ${s.branch}:\n\n${message}${files ? `\n\nFiles:\n${files}` : ''}`,
       where: `${repo.name} (${s.branch})`,
       verb: args.amend ? 'Amend' : 'Commit',
-      connId: `git:${repo.id}`,
+      connId: `git:${repo.id}:${s.branch}`,
+      guarded: args.amend, // G-420: rewriting a commit always asks
     });
     if (!ok) throw new UiCommandError('cancelled_by_user', 'The user declined the commit (the message stays in the composer).');
+    // G-421: commit only what the user saw — the index can change while the dialog is up.
+    const shown = staged.map((c) => c.path).sort().join('\n');
+    const now = await freshStatus(repo);
+    if (now.branch !== s.branch || now.changes.filter((c) => c.staged).map((c) => c.path).sort().join('\n') !== shown) {
+      throw new UiCommandError('failed', 'The staged files or the branch changed while the confirm was open — nothing was committed; ask again.');
+    }
     try {
       const r = await git.commit(repo.id, { message, amend: args.amend ?? false });
       // Clear the composer the agent filled (a no-op once the panel closed).
@@ -291,6 +299,7 @@ registerUiCommands('git', {
       where: `${repo.name} (${s.branch})`,
       verb: 'Pull',
       connId: `git:${repo.id}`,
+      guarded: true, // G-420: a pull merges or rebases the branch: never covered by a remembered grant
     });
     if (!ok) throw new UiCommandError('cancelled_by_user', 'The user declined the pull.');
     try {

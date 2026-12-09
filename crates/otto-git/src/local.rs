@@ -4119,9 +4119,20 @@ impl LocalGit {
     /// 0 with "No local changes to save", and swallowing that toasted a
     /// success that did nothing.
     pub async fn stash_save(&self) -> Result<String> {
-        let (ok, out, err, code) = self
-            .run_raw_retry_lock(&["stash", "push", "--include-untracked"])
-            .await?;
+        self.stash_save_with(None, true).await
+    }
+
+    /// [`Self::stash_save`] with a message (G-241) and the choice to leave
+    /// untracked files in place.
+    pub async fn stash_save_with(&self, message: Option<&str>, untracked: bool) -> Result<String> {
+        let mut args = vec!["stash", "push"];
+        if untracked {
+            args.push("--include-untracked");
+        }
+        if let Some(m) = message.map(str::trim).filter(|m| !m.is_empty()) {
+            args.extend(["-m", m]);
+        }
+        let (ok, out, err, code) = self.run_raw_retry_lock(&args).await?;
         if !ok {
             return Err(upstream_err(&err, &out, code));
         }

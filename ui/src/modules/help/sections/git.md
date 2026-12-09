@@ -84,6 +84,10 @@ Git is where you work with repositories without leaving Otto. You can stage and 
 | `⌥S` | Stage (in the Staged view: unstage) the hunk at the top of a working-tree diff |
 | `w` / `i` | Wrap long lines / hide whitespace changes in a diff (hunk staging is off while whitespace is hidden) |
 | `Esc` | Cancel the new-branch box |
+| `⌘⇧F` / `⌘⇧L` / `⌘⇧P` | Fetch / pull / push the open repository |
+| `⌥⌘S` | Stash the working changes (⋯ → **Stash with message…** names it) |
+| `⌘⇧O` | Switch branch: type to filter, `Enter` to switch |
+| `⌘K` | Every Git verb of the open repository; one that can't run now says why |
 
 ## Tips and limits
 

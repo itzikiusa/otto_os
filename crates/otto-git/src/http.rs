@@ -2055,7 +2055,7 @@ async fn repo_set_cleanup_base(
 
 #[derive(Deserialize, Default)]
 struct FetchQuery {
-    /// The client's auto-fetch: skipped (the current status comes back) while
+    /// The client's auto-fetch: skipped (204 No Content, nothing fetched) while
     /// a push or another fetch holds the repo's network leg, instead of
     /// queueing behind it — a hung push held every background fetch for its
     /// whole 1-2 minutes (the fetch p95 of 3.9 s, single fetches of 31-72 s).
@@ -2068,7 +2068,7 @@ async fn repo_fetch(
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<FetchQuery>,
-) -> ApiResult<Json<RepoStatusResp>> {
+) -> ApiResult<Response> {
     let (repo, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     watch_repo(&s, &repo, &git);
     let token = optional_token(&s, &user, &repo).await?;
@@ -2077,11 +2077,11 @@ async fn repo_fetch(
     // Concurrent callers share one fetch (see `fetch_coalesced`).
     let lock = remote_lock(&id);
     if q.background && lock.try_lock().is_err() {
-        return Ok(Json(git.status().await?));
+        return Ok(StatusCode::NO_CONTENT.into_response()); // G-074: not a finished fetch
     }
     let (_g, _ran) =
         fetch_coalesced(&id, &lock, || async { git.fetch(token).await.map(drop) }).await?;
-    status_after_release(&git, _g).await
+    Ok(status_after_release(&git, _g).await?.into_response())
 }
 
 #[derive(Deserialize)]
@@ -3311,9 +3311,13 @@ struct StashReq {
     /// (absent = top of the stack); ignored by `save`.
     #[serde(default)]
     sha: Option<String>,
-    /// `restore`: the reflog subject to store the commit under.
+    /// `restore`: the reflog subject to store the commit under; `save`: the
+    /// stash's message (G-241).
     #[serde(default)]
     message: Option<String>,
+    /// `save`: false leaves untracked files in place (default true).
+    #[serde(default)]
+    include_untracked: Option<bool>,
 }
 
 async fn repo_stash(
@@ -3328,7 +3332,11 @@ async fn repo_stash(
     let before = crate::worktree_changes::before(&git).await;
     match req.op.as_str() {
         "save" => {
-            git.stash_save().await?;
+            git.stash_save_with(
+                req.message.as_deref(),
+                req.include_untracked.unwrap_or(true),
+            )
+            .await?;
         }
         // `pop` with a sha pops THAT stash (the stash browser); without one
         // it is git's positional top-of-stack pop (the toolbar button).

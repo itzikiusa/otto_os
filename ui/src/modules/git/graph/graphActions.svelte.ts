@@ -20,6 +20,7 @@ import { git } from '../../../lib/stores/git.svelte';
 import { ws } from '../../../lib/stores/workspace.svelte';
 import { runPull } from '../pullFlow';
 import { toastStashDropped } from '../stashUndo';
+import { refNameProblem } from '../../../lib/gitRefName';
 
 /** What the refs tree knows about branch names (GraphView's `refKnowledge`). */
 export interface RefKnowledge {
@@ -81,16 +82,13 @@ export function createGraphActions(h: GraphActionsHost) {
     startPoint: string,
   ): Promise<void> {
     const label = flow[0].toUpperCase() + flow.slice(1);
-    const raw = await confirmer.promptText(`New ${flow} branch name`, {
-      title: `Start ${flow}`,
-      confirmLabel: 'Start',
-      placeholder: 'short-name',
-    });
-    if (raw === null) return;
-    const norm = normalizeFlowName(raw);
-    if (norm === '') return;
-    const name = `${flow}/${norm}`;
-    await mutate('/branch', { name, start_point: startPoint, checkout: true }, `${label} branch created`, name);
+    const full = (raw: string): string => `${flow}/${normalizeFlowName(raw)}`;
+    // G-192: checked before the request; a refused name re-opens with what was typed.
+    await promptUntilDone(
+      `New ${flow} branch name`,
+      { title: `Start ${flow}`, confirmLabel: 'Start', placeholder: 'short-name', validate: (v) => refNameProblem(full(v), h.refKnowledge.localNames) },
+      (raw) => mutate('/branch', { name: full(raw), start_point: startPoint, checkout: true }, `${label} branch created`, full(raw)),
+    );
   }
 
   /** G-164: look before the leap — a pick predicted to conflict asks first
@@ -124,7 +122,7 @@ export function createGraphActions(h: GraphActionsHost) {
    *  the dialog with what was typed instead of losing it. */
   async function promptUntilDone(
     message: string,
-    opts: { title: string; confirmLabel: string; placeholder?: string; initial?: string },
+    opts: { title: string; confirmLabel: string; placeholder?: string; initial?: string; validate?: (v: string) => string | null },
     submit: (value: string) => Promise<boolean>,
   ): Promise<void> {
     let initial = opts.initial;
@@ -139,16 +137,18 @@ export function createGraphActions(h: GraphActionsHost) {
   async function createBranchAt(startPoint: string): Promise<void> {
     await promptUntilDone(
       'New branch name',
-      { title: 'Create branch', confirmLabel: 'Create', placeholder: 'feature/my-branch' },
+      { title: 'Create branch', confirmLabel: 'Create', placeholder: 'feature/my-branch', validate: (v) => refNameProblem(v, h.refKnowledge.localNames) },
       (name) => mutate('/branch', { name, start_point: startPoint, checkout: true }, 'Branch created', name),
     );
   }
 
-  async function createTagAt(sha: string, annotated: boolean): Promise<void> {
+  async function createTagAt(sha: string, annotated: boolean, initial?: { name: string; message: string | null }): Promise<void> {
     const name = await confirmer.promptText('Tag name', {
       title: annotated ? 'Create annotated tag' : 'Create tag',
       confirmLabel: 'Create',
       placeholder: 'v1.0.0',
+      initial: initial?.name,
+      validate: (v) => refNameProblem(v), // G-192
     });
     if (!name) return;
     let message: string | null = null;
@@ -157,6 +157,7 @@ export function createGraphActions(h: GraphActionsHost) {
         title: 'Annotated tag message',
         confirmLabel: 'Create',
         placeholder: 'Release notes…',
+        initial: initial?.message ?? undefined,
       });
       if (!message) return;
     }
@@ -168,18 +169,20 @@ export function createGraphActions(h: GraphActionsHost) {
       what: annotated ? `Annotated tag “${name}” (${message})` : `Lightweight tag “${name}” at ${sha.slice(0, 8)}`,
       who: 'Everyone with access to the remote sees the tag; CI or release jobs may react to it.',
     });
-    await mutate(
+    const ok = await mutate(
       '/tag',
       annotated ? { name, sha, message, push } : { name, sha, push },
       'Tag created',
       name,
     );
+    // G-192: a refused tag (taken name) re-opens with the name and message that were typed.
+    if (!ok) await createTagAt(sha, annotated, { name, message });
   }
 
   async function createBranchFrom(ref: string): Promise<void> {
     await promptUntilDone(
       `New branch from ${ref}`,
-      { title: 'Create branch', confirmLabel: 'Create', placeholder: 'feature/my-branch' },
+      { title: 'Create branch', confirmLabel: 'Create', placeholder: 'feature/my-branch', validate: (v) => refNameProblem(v, h.refKnowledge.localNames) },
       (name) => mutate('/branch', { name, start_point: ref, checkout: true }, 'Branch created', name),
     );
   }
@@ -187,7 +190,7 @@ export function createGraphActions(h: GraphActionsHost) {
   async function renameBranch(from: string): Promise<void> {
     await promptUntilDone(
       `Rename branch “${from}” to`,
-      { title: 'Rename branch', confirmLabel: 'Rename', initial: from },
+      { title: 'Rename branch', confirmLabel: 'Rename', initial: from, validate: (v) => refNameProblem(v, [...h.refKnowledge.localNames].filter((n) => n !== from)) },
       (to) => mutate('/branch/rename', { from, to }, 'Branch renamed', `${from} → ${to}`),
     );
   }

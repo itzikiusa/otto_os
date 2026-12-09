@@ -108,7 +108,7 @@
         <p class="field-error" id="cf-input-error" use:announceShown={{ text: confirmer.inputError, assertive: true }}>{confirmer.inputError}</p>
       {/if}
     {/if}
-    {#if confirmer.choices && confirmer.checkboxLabel}
+    {#if (confirmer.choices || confirmer.isPrompt) && confirmer.checkboxLabel}
       <label class="cf-remember">
         <input type="checkbox" bind:checked={confirmer.checkboxChecked} />
         {confirmer.checkboxLabel}
