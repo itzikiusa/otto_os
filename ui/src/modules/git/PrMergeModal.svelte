@@ -18,7 +18,7 @@
   import Icon, { type IconName } from '../../lib/components/Icon.svelte';
   import { pinnedHead } from './pr-cache';
   import { unseenHead, type UnseenHead } from './pr-merge-gate';
-  import { mergeStrategies } from './pr-merge-strategy';
+  import { lastStrategy, mergeStrategies, rememberStrategy } from './pr-merge-strategy';
   import { mergeCheckReasons } from './pr-merge-checks';
   import PrMergeUnseen from './PrMergeUnseen.svelte';
   import { invalidateFocusPrs } from './focusPrHelpers';
@@ -48,7 +48,7 @@
   let disposed = false;
   onDestroy(() => { disposed = true; });
 
-  let strategy: MergeStrategy = $state(untrack(() => initialStrategy) ?? 'merge');
+  let strategy: MergeStrategy = $state(untrack(() => initialStrategy ?? lastStrategy(repoId)) ?? 'merge');
   let deleteSource = $state(false);
   let mergeAnyway = $state(false);
   let merging = $state(false);
@@ -66,28 +66,56 @@
   // Bumped by Retry to re-run the probes.
   let probeTick = $state(0);
 
-  // The head the merge is PINNED to, read by the modal itself alongside the
-  // probes (S15-305). `pr` is the parent's copy — possibly a cache hit from
-  // minutes ago — so pinning `pr.head_sha` 409'd forever after a push while
-  // the CI row showed the live head's checks.
+  // The head the merge is PINNED to, read by the modal itself (S15-305): `pr`
+  // is the parent's copy, possibly minutes old. Read it BEFORE and AFTER the
+  // checks/readiness probes (G-342): only a head that did not move meanwhile is
+  // the one those rows describe; a move re-runs the probes. The fresh read's
+  // state also tells a PR merged or closed meanwhile (G-357).
   let liveHead = $state<string | null>(null);
+  let liveState = $state<string | null>(null);
   let headLoading = $state(true);
+  let headMoves = 0;
   $effect(() => {
-    const id = repoId;
-    const n = number;
     void probeTick;
     let live = true;
-    headLoading = true;
-    void api
-      .get<PrDetail>(`/repos/${id}/prs/${n}`)
-      .then((r) => { if (live && !disposed) liveHead = r.head_sha ?? null; })
-      // Unreadable: fall back to the parent's head — the daemon still refuses
-      // a merge whose head moved, so this can only fail closed.
-      .catch(() => { if (live && !disposed) liveHead = null; })
-      .finally(() => { if (live && !disposed) headLoading = false; });
+    void probe(repoId, number, () => live && !disposed);
     return () => { live = false; };
   });
+  async function probe(id: string, n: number, alive: () => boolean): Promise<void> {
+    headLoading = checksLoading = readinessLoading = true;
+    checksError = readinessError = false;
+    // Unreadable: fall back to the parent's head — the daemon still refuses a
+    // merge whose head moved, so this can only fail closed.
+    const head = () => api.get<PrDetail>(`/repos/${id}/prs/${n}`).then((r) => r, () => null);
+    const before = await head();
+    const [c, r] = await Promise.allSettled([
+      api.get<PrChecksResp>(`/repos/${id}/prs/${n}/checks`),
+      api.get<PrReadiness>(`/repos/${id}/prs/${n}/readiness`),
+    ]);
+    const after = await head();
+    if (!alive()) return;
+    checks = c.status === 'fulfilled' ? c.value : null;
+    checksError = c.status === 'rejected';
+    readiness = r.status === 'fulfilled' ? r.value : null;
+    readinessError = r.status === 'rejected';
+    checksLoading = readinessLoading = false;
+    liveState = after?.state ?? null;
+    const moved = (before?.head_sha ?? null) !== (after?.head_sha ?? null);
+    if (moved && headMoves++ < 2) {
+      probeTick++;
+      return;
+    }
+    // Still moving (an agent pushing): the rows describe no known head, so CI
+    // reads "Unavailable" with Retry and Merge needs "Merge anyway".
+    if (moved) {
+      checks = null;
+      checksError = true;
+    } else headMoves = 0;
+    liveHead = after?.head_sha ?? null;
+    headLoading = false;
+  }
   const pinSha = $derived(pinnedHead(liveHead, pr.head_sha ?? null));
+  const gone = $derived(liveState && liveState !== 'open' ? (liveState === 'merged' ? 'merged' : 'closed') : null);
 
   // A push after the diff was read (not just during this dialog): Merge waits
   // for "including changes I have not reviewed". The commit list is read only
@@ -107,58 +135,27 @@
     return () => { live = false; };
   });
 
-  $effect(() => {
-    const id = repoId;
-    const n = number;
-    void probeTick;
-    let live = true;
-    checksLoading = true;
-    checksError = false;
-    void api
-      .get<PrChecksResp>(`/repos/${id}/prs/${n}/checks`)
-      .then((r) => { if (live && !disposed) checks = r; })
-      .catch(() => {
-        if (!live || disposed) return;
-        checks = null;
-        checksError = true;
-      })
-      .finally(() => { if (live && !disposed) checksLoading = false; });
-    return () => { live = false; };
-  });
-
-  $effect(() => {
-    const id = repoId;
-    const n = number;
-    void probeTick;
-    let live = true;
-    readinessLoading = true;
-    readinessError = false;
-    void api
-      .get<PrReadiness>(`/repos/${id}/prs/${n}/readiness`)
-      .then((r) => { if (live && !disposed) readiness = r; })
-      .catch(() => {
-        if (!live || disposed) return;
-        readiness = null;
-        readinessError = true;
-      })
-      .finally(() => { if (live && !disposed) readinessLoading = false; });
-    return () => { live = false; };
-  });
-
   const blockers = $derived(readiness?.review?.unresolved_blocker_count ?? 0);
   const mergeable = $derived(readiness?.mergeable ?? pr.mergeable ?? null);
 
   // What argues against merging. Empty ⇒ Merge is enabled outright.
-  const reasons = $derived(
-    [
+  const reasons = $derived(mergeReasons());
+  function mergeReasons(): string[] {
+    const running = checks?.checks.filter((c) => c.state === 'pending').length ?? 0;
+    const unpushed = readiness?.unpushed ?? 0;
+    return [
       checks?.ci.state === 'failure' ? 'CI failing' : null,
+      // Merging while checks still run is how main goes red (G-354).
+      running > 0 ? `${plural(running, 'check')} still running` : checks?.ci.state === 'pending' ? 'Checks still running' : null,
+      // The PR would merge without the commits only this checkout has (G-356).
+      unpushed > 0 ? plural(unpushed, 'unpushed local commit') : null,
       mergeable === false ? 'Not mergeable' : null,
       blockers > 0 ? plural(blockers, 'blocker finding') : null,
       checksError || readinessError || checks?.ci.state === 'unknown' ? 'Unable to verify CI / readiness' : null,
       // The forge's own merge checks + open tasks (CI ones are the row above).
       ...mergeCheckReasons(pr),
-    ].filter((r): r is string => r !== null),
-  );
+    ].filter((r): r is string => r !== null);
+  }
   const loading = $derived(checksLoading || readinessLoading || headLoading);
   const canMerge = $derived(!merging && !loading && (reasons.length === 0 || mergeAnyway) && (!unseen.moved || ackUnseen));
 
@@ -213,6 +210,7 @@
         delete_source_branch: deleteSource,
         ...(pinSha ? { expected_head_sha: pinSha } : {}),
       });
+      rememberStrategy(repoId, strategy);
       toasts.success('PR merged', `#${mergedNumber}`);
       invalidateFocusPrs();
       if (!disposed) onmerged();
@@ -251,6 +249,9 @@
       {#if pinSha}<span title="The merge is pinned to this head commit">· at {pinSha.slice(0, 7)}</span>{/if}
     </div>
 
+    {#if gone}
+      <p use:announceShown={{ text: `This pull request was ${gone} meanwhile.` }}>This pull request was {gone} meanwhile — there is nothing to merge.</p>
+    {:else}
     {#if unseen.moved}
       <PrMergeUnseen {unseen} bind:ack={ackUnseen} disabled={merging} onreload={() => (onreload ?? onclose)()} />
     {/if}
@@ -373,19 +374,24 @@
       Merges <span class="mono">{pr.source_branch}</span> into <span class="mono">{pr.target_branch}</span> on the provider.
       Everyone with access to the repository sees it, and it can’t be undone from Otto.
     </p>
+    {/if}
   </div>
 
   {#snippet footer()}
     <div class="foot">
-      {#if reasons.length > 0}
+      {#if reasons.length > 0 && !gone}
         <span class="reasons" class:muted={mergeAnyway}>{reasons.join(' · ')}</span>
       {/if}
       <span class="grow"></span>
+      {#if gone}
+        <button class="btn primary" onclick={() => { onstale?.(); onclose(); }}>Close</button>
+      {:else}
       <button class="btn ghost" onclick={onclose} disabled={merging}>Cancel</button>
       <button class="btn primary" onclick={doMerge} disabled={!canMerge}>
         <Icon name="merge" size={12} />
         {merging ? 'Merging…' : 'Merge pull request'}
       </button>
+      {/if}
     </div>
   {/snippet}
 </Modal>

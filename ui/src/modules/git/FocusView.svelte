@@ -21,7 +21,7 @@
   import ProviderIcon from '../../lib/components/ProviderIcon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
-  import { freshPrs, groupPrRowsByForge, prCandidateRepos, savePrs, type FocusPrRow as PrRow } from './focusPrHelpers';
+  import { freshPrs, groupPrRowsByForge, minePrRows, prCandidateRepos, savePrs, type FocusPrRow as PrRow } from './focusPrHelpers';
 
   let prRows = $state<PrRow[]>([]);
   let prsLoading = $state(true);
@@ -75,7 +75,7 @@
 
   const visiblePrRows = $derived(
     prFilter === 'mine' && myHandles.size > 0
-      ? prRows.filter((r) => myHandles.has(r.pr.author.toLowerCase()))
+      ? minePrRows(prRows)
       : prRows,
   );
   const prGroups = $derived(groupPrRowsByForge(visiblePrRows));

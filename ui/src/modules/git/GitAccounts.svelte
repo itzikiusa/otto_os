@@ -124,7 +124,7 @@
 
   const providerHints: Record<GitProviderKind, string> = {
     github: 'Personal access token (classic or fine-grained) with repo scope.',
-    bitbucket: 'App password with pullrequest read/write scopes.',
+    bitbucket: 'API token with pull request read/write scopes (Atlassian account → Security → API tokens); username = your Atlassian e-mail.',
     gitlab: 'Personal access token with api scope. Set API base URL for self-hosted.',
   };
 
@@ -379,7 +379,7 @@
     {#if provider === 'gitlab'}
       <div class="field">
         <label for="ga-base">API base URL <span class="dim">(optional, self-hosted)</span></label>
-        <input dir="ltr" id="ga-base" class="input mono" bind:value={apiBaseUrl} placeholder="https://gitlab.example.com/api/v4" spellcheck="false" />
+        <input dir="ltr" id="ga-base" class="input mono" bind:value={apiBaseUrl} placeholder="https://gitlab.example.com" spellcheck="false" />
       </div>
     {/if}
     <div class="field">

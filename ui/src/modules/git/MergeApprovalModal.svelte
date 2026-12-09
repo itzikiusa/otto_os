@@ -106,6 +106,14 @@
   // Otto — the modal told you to "resolve on the source branch first", which
   // there was no in-app way to do.
   const canMerge = $derived(!merging && !statusLoading && !previewLoading);
+  /** G-268: uncommitted work is stashed in both cases — say where it is when
+   *  the merge then stops on conflicts (the daemon keeps it parked). */
+  function stashNote(changes: number, conflict: boolean): string {
+    const then = conflict
+      ? 'stashed first, and come back when you resolve and commit the merge, or abort it'
+      : 'stashed, the merge applied, then restored';
+    return `You have ${plural(changes, 'uncommitted change')}. They’ll be ${then}.`;
+  }
 
   async function doMerge(): Promise<void> {
     if (!canMerge) return;
@@ -113,7 +121,7 @@
     error = null;
     errorHint = null;
     try {
-      // On a dirty tree, stash → merge → pop (the dry-run already cleared conflicts).
+      // On a dirty tree, stash → merge → pop (kept stashed if it stops on conflicts).
       const result = await git.mergeBranch(repoId, {
         source,
         target,
@@ -215,14 +223,11 @@
           </ul>
         {/if}
       </div>
-    {:else if dirty}
-      <!-- clean to merge, but the tree is dirty → offer stash → merge → pop -->
+    {/if}
+    {#if !previewLoading && dirty}
       <div class="warn">
         <Icon name="info" size={14} />
-        <span>
-          You have {plural(status?.changes.length ?? 0, 'uncommitted change')}.
-          They’ll be <strong>stashed</strong>, the merge applied, then <strong>restored</strong>.
-        </span>
+        <span>{stashNote(status?.changes.length ?? 0, willConflict)}</span>
       </div>
     {/if}
 
@@ -250,7 +255,7 @@
       {#if merging}
         {dirty ? 'Stashing & merging…' : 'Merging…'}
       {:else if willConflict}
-        Merge &amp; resolve conflicts
+        {dirty ? 'Stash, merge & resolve' : 'Merge & resolve conflicts'}
       {:else if dirty}
         Stash, merge &amp; restore
       {:else}

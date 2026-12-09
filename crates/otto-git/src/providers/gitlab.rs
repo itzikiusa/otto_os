@@ -58,6 +58,8 @@ impl Gitlab {
         let base = api_base_url
             .unwrap_or_else(|| "https://gitlab.com".to_string())
             .trim_end_matches('/')
+            // Every path adds `/api/v4`: a base typed with it doubled (G-351).
+            .trim_end_matches("/api/v4")
             .to_string();
         Self {
             // Custom `PRIVATE-TOKEN` header ⇒ never follow a cross-origin redirect.
@@ -1467,6 +1469,16 @@ mod tests {
         create_mr_body, member_to_collaborator, note_to_comment, parse_gitlab_expiry,
         parse_pipeline_fixture, strip_draft_prefix, summary_from, Gitlab,
     };
+
+    /// G-351: a self-hosted base typed with `/api/v4` is not doubled.
+    #[test]
+    fn api_base_with_api_v4_is_not_doubled() {
+        for base in ["https://x/api/v4/", "https://x/api/v4", "https://x/"] {
+            let g = Gitlab::new("t".into(), Some(base.into()));
+            let req = g.req(reqwest::Method::GET, "/user").build().unwrap();
+            assert_eq!(req.url().as_str(), "https://x/api/v4/user", "{base}");
+        }
+    }
 
     /// S2-312: only a hex discussion id reaches the API path.
     #[test]
