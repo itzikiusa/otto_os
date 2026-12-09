@@ -707,7 +707,8 @@ pub async fn nuclei(
 }
 
 /// D10: the ZAP baseline (or safe API scan) as the primary profile, its
-/// header passed through the environment.
+/// header passed through the environment, never requesting the target's
+/// excludes or any profile's logout paths, at the target's rate.
 #[allow(clippy::too_many_arguments)]
 pub async fn zap(
     scans: &SecurityScans,
@@ -720,7 +721,15 @@ pub async fn zap(
     cancel: &CancellationToken,
 ) -> Result<(EngineRun, Vec<Finding>)> {
     let (legacy, allowed) = engine_target(target)?;
-    let auth = primary_header(client, run_id, target).await?;
+    let mut excludes = target.spec.path_excludes.clone();
+    for profile in profiles::list(&client.pool, &target.id).await? {
+        excludes.extend(profile.spec.logout_paths);
+    }
+    let review = crate::zap::Review {
+        auth: primary_header(client, run_id, target).await?,
+        excludes,
+        rate: target.spec.rate_rps.ceil().max(1.0) as u32,
+    };
     let verify = |addrs: Vec<SocketAddr>| {
         let checked = inside(&allowed, &addrs);
         async move { checked }
@@ -733,7 +742,7 @@ pub async fn zap(
         settings,
         cancel,
         verify,
-        auth.as_ref(),
+        Some(&review),
     )
     .await
 }
