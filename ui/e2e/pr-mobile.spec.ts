@@ -148,7 +148,7 @@ test('Code tab: step between files, pick one from the sheet, mark it viewed', as
   const sheet = page.getByRole('dialog', { name: 'Files' });
   await expect(sheet).toBeVisible();
   await sheet.getByRole('searchbox', { name: 'Filter files' }).fill('player-details');
-  await sheet.getByRole('button', { name: 'Go to libs/data-models/player-details.ts' }).click();
+  await sheet.getByRole('button', { name: /^libs\/data-models\/player-details\.ts,/ }).click();
   await expect(sheet).toBeHidden();
   await expect(stepper.locator('.dfs-name')).toHaveText('player-details.ts');
   await expect(page.locator('[id="dfile-libs/data-models/player-details.ts"] .dfile-head')).toBeInViewport();
