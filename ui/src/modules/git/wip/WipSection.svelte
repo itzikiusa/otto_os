@@ -81,6 +81,20 @@
     return () => el.removeEventListener('contextmenu', handler);
   };
 
+  // Shift-click a box (G-087): the same action for every row from the last
+  // clicked one — by index, since that row has usually moved to the other list.
+  let anchor: { key: string; i: number } | null = null;
+  let shift = false;
+  function pick(key: string, paths: string[]): string[] {
+    const to = rows.findIndex((r) => r.key === key);
+    const from = anchor && shift && to >= 0 ? (rows[anchor.i]?.key !== anchor.key && to < anchor.i ? anchor.i - 1 : anchor.i) : -1;
+    anchor = { key, i: to };
+    shift = false;
+    if (from < 0) return paths;
+    const span = rows.slice(Math.min(from, to), Math.max(from, to) + 1);
+    return [...new Set(span.flatMap((r) => (r.node.type === 'folder' ? r.node.files.map((f) => f.path) : [r.node.change.path])))];
+  }
+
   const fmt = (n: number): string => n.toLocaleString();
   const lineTotals = $derived.by(() => {
     if (!lines || !counts) return null;
@@ -116,8 +130,9 @@
       checked={isStaged}
       disabled={busy?.has(path)}
       data-row-key={key}
-      onchange={(e) => { e.currentTarget.checked = isStaged; onstage([path], { section, key }); }}
-      title="{verb} (S)"
+      onclick={(e) => (shift = e.shiftKey)}
+      onchange={(e) => { e.currentTarget.checked = isStaged; onstage(pick(key, [path]), { section, key }); }}
+      title="{verb} (S) — Shift-click: every file from the last one clicked"
       aria-label="{verb} {path}"
       aria-keyshortcuts="S"
     /></label>
@@ -171,7 +186,8 @@
       class="wp-check"
       checked={isStaged}
       data-row-key={key}
-      onchange={(e) => { e.currentTarget.checked = isStaged; onstage(node.files.map((f) => f.path), { section, key }); }}
+      onclick={(e) => (shift = e.shiftKey)}
+      onchange={(e) => { e.currentTarget.checked = isStaged; onstage(pick(key, node.files.map((f) => f.path)), { section, key }); }}
       title="{verb} {node.path}/ ({n})"
       aria-label="{verb} folder {node.path}"
     /></label>
