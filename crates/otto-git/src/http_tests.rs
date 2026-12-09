@@ -3193,7 +3193,7 @@ async fn conflict_restore_refuses_globs_folders_and_idle_repos() {
     let (_pool, ctx, user, ws) = fixture().await;
     let dir = init_git_repo().await;
     let sh = |args: &[&str]| {
-        std::process::Command::new("git")
+        otto_git_cmd::test_git()
             .args(args)
             .current_dir(&dir)
             .output()
@@ -3274,7 +3274,7 @@ async fn tag_push_and_delete_refuse_an_unconfigured_remote() {
     let bare = std::env::temp_dir().join(format!("otto-git-test-bare-{}", new_id()));
     let git = |cwd: &std::path::Path, args: &[&str]| {
         assert!(
-            std::process::Command::new("git")
+            otto_git_cmd::test_git()
                 .current_dir(cwd)
                 .args(args)
                 .status()
@@ -3288,7 +3288,17 @@ async fn tag_push_and_delete_refuse_an_unconfigured_remote() {
     let bare_s = bare.to_string_lossy().into_owned();
     git(
         &dir,
-        &["-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "--allow-empty", "-m", "c"],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@e",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "c",
+        ],
     );
     git(&dir, &["tag", "v1"]);
     git(&dir, &["remote", "add", "origin", &bare_s]);
@@ -3305,7 +3315,7 @@ async fn tag_push_and_delete_refuse_an_unconfigured_remote() {
         .await
         .unwrap();
     let has_tag = || {
-        std::process::Command::new("git")
+        otto_git_cmd::test_git()
             .current_dir(&bare)
             .args(["rev-parse", "--verify", "-q", "refs/tags/v1"])
             .status()
@@ -3323,7 +3333,10 @@ async fn tag_push_and_delete_refuse_an_unconfigured_remote() {
         )
     };
     for remote in [bare_s.clone(), format!("file://{bare_s}")] {
-        assert!(push(remote.clone()).await.is_err(), "{remote} must be refused");
+        assert!(
+            push(remote.clone()).await.is_err(),
+            "{remote} must be refused"
+        );
     }
     assert!(!has_tag(), "nothing reached the unconfigured remote");
     let _ = push("origin".into()).await.unwrap();
