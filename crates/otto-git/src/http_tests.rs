@@ -2585,3 +2585,38 @@ async fn a_dropped_write_still_bumps_the_status_generation() {
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     assert!(crate::status_cache::generation(id) > before);
 }
+
+/// G-041: a person's push or pull stops a running auto-fetch instead of
+/// waiting out its remote budget.
+#[tokio::test]
+async fn a_person_s_push_stops_the_running_auto_fetch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let (remote, repo) = (root.join("remote.git"), root.join("repo"));
+    for args in [
+        vec!["init", "-q", "--bare", remote.to_str().unwrap()],
+        vec!["init", "-q", "-b", "main", repo.to_str().unwrap()],
+    ] {
+        assert!(std::process::Command::new("git").args(&args).status().unwrap().success());
+    }
+    assert!(std::process::Command::new("git")
+        .current_dir(&repo)
+        .args(["remote", "add", "origin", remote.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+    let relay = crate::git_relay::Relay::new(&root, "fetch");
+    let git = LocalGit::new(&repo).with_git_bin(&relay.bin);
+    let id = Id::from("bg-stop".to_string());
+    let bg = BackgroundFetch::new(&id, &repo);
+    let task = tokio::spawn(async move { git.fetch(None).await });
+    relay.entered().await;
+    stop_background_fetch(&id);
+    let got = tokio::time::timeout(std::time::Duration::from_secs(3), task)
+        .await
+        .expect("the auto-fetch ends at once")
+        .unwrap();
+    assert!(matches!(&got, Err(Error::Conflict(m)) if m.starts_with("cancelled")), "{got:?}");
+    drop(bg);
+    relay.open();
+}

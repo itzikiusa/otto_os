@@ -207,6 +207,7 @@ pub fn router(ctx: Arc<dyn GitCtx>) -> Router {
         .route("/repos/{id}/submodules", get(repo_submodules))
         .route("/repos/{id}/submodules/update", post(repo_submodule_update))
         .route("/repos/{id}/fetch", post(repo_fetch))
+        .route("/repos/{id}/cancel", post(repo_cancel))
         .route("/repos/{id}/diff", get(repo_diff))
         .route("/repos/{id}/stage", post(repo_stage))
         .route("/repos/{id}/unstage", post(repo_unstage))
@@ -2078,9 +2079,63 @@ async fn repo_fetch(
     if q.background && lock.try_lock().is_err() {
         return Ok(Json(git.status().await?));
     }
+    let _bg = q.background.then(|| BackgroundFetch::new(&id, git.path()));
     let (_g, _ran) =
         fetch_coalesced(&id, &lock, || async { git.fetch(token).await.map(drop) }).await?;
     status_after_release(&git, _g).await
+}
+
+/// `POST /repos/{id}/cancel` — stop the repo's running fetch, pull or push
+/// (G-032); that request then fails as "cancelled".
+async fn repo_cancel(
+    State(s): State<Arc<dyn GitCtx>>,
+    Extension(user): Extension<AuthUser>,
+    Path(id): Path<Id>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
+    let n = crate::local::cancel::cancel(git.path());
+    Ok(Json(serde_json::json!({ "cancelled": n })))
+}
+
+/// Auto-fetches running now, repo id → work tree (G-041).
+fn background_fetches() -> &'static StdMutex<HashMap<String, std::path::PathBuf>> {
+    static M: OnceLock<StdMutex<HashMap<String, std::path::PathBuf>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Marks a running auto-fetch until dropped.
+struct BackgroundFetch(String);
+
+impl BackgroundFetch {
+    fn new(id: &Id, path: &std::path::Path) -> Self {
+        background_fetches()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.to_string(), path.to_path_buf());
+        Self(id.to_string())
+    }
+}
+
+impl Drop for BackgroundFetch {
+    fn drop(&mut self) {
+        background_fetches()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.0);
+    }
+}
+
+/// A person's push or pull never waits out an auto-fetch (up to its whole
+/// remote budget, G-041): the auto-fetch is stopped and runs again later.
+fn stop_background_fetch(id: &Id) {
+    let path = background_fetches()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(id.as_str())
+        .cloned();
+    if let Some(path) = path {
+        crate::local::cancel::cancel(&path);
+    }
 }
 
 #[derive(Deserialize)]
@@ -2560,6 +2615,7 @@ async fn repo_push(
     // The network-leg lock, NOT `repo_lock`: a slow push must not queue
     // stage/commit behind it (see `remote_lock`).
     let lock = remote_lock(&id);
+    stop_background_fetch(&id);
     let _g = lock.lock().await;
     let (repo, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     let token = optional_token(&s, &user, &repo).await?;
@@ -2622,6 +2678,7 @@ async fn repo_pull(
     let lock = repo_lock(&id);
     let _g = lock.lock_owned().await;
     let rlock = remote_lock(&id);
+    stop_background_fetch(&id);
     let _rg = rlock.lock_owned().await;
     let (repo, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     let token = optional_token(&s, &user, &repo).await?;

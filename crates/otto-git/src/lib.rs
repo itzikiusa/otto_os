@@ -13,6 +13,8 @@ mod config_hardening_tests;
 mod diff_cache;
 #[cfg(test)]
 mod diff_tests;
+#[cfg(test)]
+mod git_relay;
 pub mod gitops;
 pub mod history;
 mod hooks;

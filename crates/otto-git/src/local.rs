@@ -15,6 +15,7 @@ use tokio::process::Command;
 
 mod askpass;
 pub(crate) mod diff_flags;
+pub(crate) mod cancel;
 mod errors;
 mod identity;
 mod labels;
@@ -524,6 +525,8 @@ enum SpawnErr {
     Spawn(String),
     /// The git binary itself is missing (G-051).
     NoGit,
+    /// Stopped by [`cancel::cancel`] (G-032).
+    Cancelled,
     Io(std::io::Error),
 }
 
@@ -1481,6 +1484,7 @@ impl LocalGit {
             let stdin_pipe = stdin.map(|bytes| (child.stdin.take().expect("piped stdin"), bytes));
             let pid = child.id().expect("spawned") as libc::pid_t;
             pid_cell.store(pid, std::sync::atomic::Ordering::SeqCst);
+            let tracked = (class == SpawnClass::Remote).then(|| cancel::Tracked::new(&repo, pid));
             let kill_pid = (class == SpawnClass::LocalRead).then_some(pid);
             let stdout = child.stdout.take().expect("piped stdout");
             let stderr = child.stderr.take().expect("piped stderr");
@@ -1529,6 +1533,9 @@ impl LocalGit {
             let stderr = se.map_err(SpawnErr::Io)?;
             fed.map_err(SpawnErr::Io)?;
             let mut status = waited.map_err(SpawnErr::Io)?;
+            if tracked.is_some_and(|t| t.cancelled()) {
+                return Err(SpawnErr::Cancelled);
+            }
             if class != SpawnClass::LocalRead {
                 WRITE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
@@ -1548,6 +1555,7 @@ impl LocalGit {
         let lift = |r: std::result::Result<_, SpawnErr>| {
             r.map_err(|e| match e {
                 SpawnErr::Spawn(m) => Error::Internal(format!("spawn git: {m}")),
+                SpawnErr::Cancelled => Error::Conflict("cancelled: the git operation was stopped".into()),
                 SpawnErr::NoGit => Error::Conflict(
                     "git was not found: install Git (on macOS: xcode-select --install) and make \
                      sure it is on PATH"
