@@ -126,6 +126,7 @@ test('assist: inserting the agent’s SQL asks before replacing the editor text,
   const inserted: string[] = [];
   const a = new DbAssistStore({
     selectedConnId: () => 'c1',
+    connName: () => 'c1',
     activeDb: () => null,
     currentStatement: () => 'SELECT mine',
     insertIntoQuery: (sql: string) => inserted.push(sql),

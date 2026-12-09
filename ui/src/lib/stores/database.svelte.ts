@@ -360,6 +360,7 @@ export class DatabaseStore {
   // ── DB Assistant (./database/assist.svelte.ts) ───────────────────────────
   readonly assist = new DbAssistStore({
     selectedConnId: () => this.selectedConnId,
+    connName: (id) => this.connections.find((c) => c.id === id)?.name ?? 'another connection',
     activeDb: () => this.activeDb,
     currentStatement: () => this.tab?.statement ?? '',
     insertIntoQuery: (sql) => {
