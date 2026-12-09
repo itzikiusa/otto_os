@@ -107,16 +107,19 @@ export function createGraphActions(h: GraphActionsHost) {
       );
       if (!ok) return;
     }
-    await mutate('/cherry-pick', { sha: c.sha, expected_head: head ?? undefined }, 'Cherry-picked', c.short_sha);
+    // A merge commit's changes are taken against its first parent (G-171).
+    const mainline = c.parents.length > 1 ? 1 : undefined;
+    await mutate('/cherry-pick', { sha: c.sha, expected_head: head ?? undefined, mainline }, 'Cherry-picked', c.short_sha);
   }
 
   async function revertCommit(c: CommitInfo, head?: string | null): Promise<void> {
+    const merge = c.parents.length > 1; // reverted against its first parent (G-171)
     const ok = await confirmer.ask(
-      `Revert commit ${c.short_sha} — “${c.subject}”? This creates a new commit undoing its changes.`,
+      `Revert commit ${c.short_sha} — “${c.subject}”? This creates a new commit undoing its changes${merge ? ' (what the merge brought into its first parent)' : ''}.`,
       { title: 'Revert commit', confirmLabel: 'Revert', danger: false },
     );
     if (!ok) return;
-    await mutate('/revert', { sha: c.sha, expected_head: head ?? undefined }, 'Reverted', c.short_sha);
+    await mutate('/revert', { sha: c.sha, expected_head: head ?? undefined, mainline: merge ? 1 : undefined }, 'Reverted', c.short_sha);
   }
 
   /** Ask for a name and run `submit`; a refusal (bad or taken name) re-opens
@@ -172,7 +175,8 @@ export function createGraphActions(h: GraphActionsHost) {
     });
     const ok = await mutate(
       '/tag',
-      annotated ? { name, sha, message, push } : { name, sha, push },
+      // The dialog named origin: push there whatever the push default is.
+      annotated ? { name, sha, message, push, remote: 'origin' } : { name, sha, push, remote: 'origin' },
       'Tag created',
       name,
     );
@@ -310,23 +314,23 @@ export function createGraphActions(h: GraphActionsHost) {
     );
   }
 
-  async function pushTag(name: string): Promise<void> {
+  async function pushTag(name: string, remote = 'origin'): Promise<void> {
     const ok = await confirmOutward({
       verb: 'Push tag',
-      where: `origin · tag ${name}`,
+      where: `${remote} · tag ${name}`,
       who: 'Everyone with access to the remote sees the tag; CI or release jobs may react to it.',
     });
     if (!ok) return;
-    await mutate('/tag/push', { name }, 'Tag pushed', name);
+    await mutate('/tag/push', { name, remote }, 'Tag pushed', name);
   }
 
-  async function deleteTag(name: string, remote: boolean): Promise<void> {
+  async function deleteTag(name: string, remote: boolean, remoteName = 'origin'): Promise<void> {
     const ok = remote // outward-facing like its push sibling: where + who (ux-design-5-15)
-      ? await confirmOutward({ verb: 'Delete tag', where: `origin · tag ${name}`, danger: true,
+      ? await confirmOutward({ verb: 'Delete tag', where: `${remoteName} · tag ${name}`, danger: true,
           who: 'Everyone with access to the remote loses the tag; CI or release jobs may react.' })
       : await confirmer.ask(`Delete local tag “${name}”?`, { title: 'Delete tag', confirmLabel: 'Delete', danger: true });
     if (!ok) return;
-    await mutate('/tag/delete', { name, remote }, remote ? 'Tag deleted on origin' : 'Tag deleted', name);
+    await mutate('/tag/delete', { name, remote, remote_name: remoteName }, remote ? `Tag deleted on ${remoteName}` : 'Tag deleted', name);
   }
 
   /** Shared stash apply/pop runner: SHA-anchored (not positional index) so a

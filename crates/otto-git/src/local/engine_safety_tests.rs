@@ -350,6 +350,8 @@ async fn discard_backup_restores_modified_and_untracked_files() {
     let git = LocalGit::new(&dir);
     let paths = vec!["a.txt".to_string(), "new.bin".to_string()];
     let sha = git.discard_backup(&paths).await.unwrap().expect("a backup");
+    // G-243: the backup stays out of the person's stash list.
+    assert!(git.stash_list().await.unwrap().is_empty());
     git.discard_with(&paths, false).await.unwrap();
     assert!(!dir.join("new.bin").exists());
     git.stash_apply(&sha).await.unwrap();

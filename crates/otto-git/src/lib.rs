@@ -14,6 +14,8 @@ mod diff_cache;
 #[cfg(test)]
 mod diff_tests;
 pub mod draft_prompt;
+#[cfg(test)]
+mod git_relay;
 pub mod gitops;
 pub mod history;
 mod hooks;

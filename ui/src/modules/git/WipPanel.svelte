@@ -98,7 +98,7 @@
    *  — an explicit `sign` overrides the config without writing it. */
   let signOn = $state(false);
   let signCfg = $state<CommitConfig | null>(null);
-  let committing = $state(false);
+  let committing = $state(false), commitError = $state<string | null>(null);
   let drafting = $state(false);
   /** When the agent's message landed — drives the byline above the fields. */
   let draftedAt = $state<number | null>(null);
@@ -300,7 +300,7 @@
     onstatus(r.status);
     diff = r.diff;
     indexRev++;
-    if (r.backup_stash) toasts.info('Backup stash kept', r.backup_stash.slice(0, 8));
+    if (r.backup_stash) toasts.info('Backup kept in Recovery', r.backup_stash.slice(0, 8));
   }
 
   // Agent UI control (lib/uiCommands/git.ts): a pending WIP request for this
@@ -752,14 +752,14 @@
       toasts.push('success', 'Committed', r.sha.slice(0, 8), 10_000, amend ? {} : { action: { label: 'Undo', run: async () => { onstatus(await undoCommit(repoId, r.sha)); if (!subject.trim() && !body.trim()) [subject, body] = [submittedSubject, submittedBody]; } } });
       if (subject === submittedSubject) subject = '';
       if (body === submittedBody) body = '';
-      draftedAt = null;
+      draftedAt = commitError = null;
       amend = false;
       onstatus(r.status);
       selectedPath = null;
       if (push && r.status.branch) pushed = { branch: r.status.branch, upstream: r.status.upstream };
       oncommitted(r.sha);
     } catch (e) {
-      toastError('Couldn’t commit the changes', e);
+      toasts.error('Couldn’t commit the changes', (commitError = loadErrorText(e)).split('\n')[0]);
     } finally {
       committing = false;
     }
@@ -779,7 +779,7 @@
     onselect={(path) => selectFile(path, id)}
     onfilemenu={(e, c) => fileMenu(e, c, id)}
     onfoldermenu={(e, n) => folderMenu(e, n, id)}
-    footer={id === (virtualAll ? 'staged' : 'untracked') ? untrackedCap : undefined}
+    footer={id === (virtualAll ? 'staged' : 'untracked') ? untrackedCap : undefined} large={status.large_files}
   />
 {/snippet}
 
@@ -807,7 +807,7 @@
   <WipComposer
     bind:subject bind:body bind:amend bind:signOn
     {amendSubject} {amendPublished} {drafting} {draftElapsed} {draftable} {draftedAt} draftPreview={previewShown ? draftPreview : ''} {draftError}
-    {committing} {canCommit} {commitHint} stagedCount={inStaged.length} totalCount={status.changes.length + hiddenUntracked} {pushTo} {signCfg} {signError} {repoId}
+    {committing} {canCommit} {commitHint} stagedCount={inStaged.length} totalCount={status.changes.length + hiddenUntracked} {pushTo} {signCfg} {signError} {repoId} {commitError} ondismisserror={() => (commitError = null)}
     onkey={commitKey} ondraft={draftMessage} onstopdraft={stopDraft} oncommit={(push) => void commit(push)}
     onoptions={() => (signCfg || signCfgLoading ? undefined : loadSignCfg(repoId))}
   />

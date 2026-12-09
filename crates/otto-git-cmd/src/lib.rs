@@ -10,8 +10,46 @@ use tokio::process::Command;
 /// - `core.fsmonitor=false` — repo config can't name a monitor program;
 /// - `core.hooksPath=/dev/null` — no repo hook runs;
 /// - `protocol.ext.allow=never` — forbid `ext::` arbitrary-command transports.
-pub const HARDENED_GIT_CONFIG: &str =
-    "'core.fsmonitor=false' 'core.hooksPath=/dev/null' 'protocol.ext.allow=never'";
+/// - `gc.auto=0` / `maintenance.auto=false` — no auto-gc or maintenance child
+///   runs inside a spawn's budget and holds its locks (G-039).
+pub const HARDENED_GIT_CONFIG: &str = "'core.fsmonitor=false' 'core.hooksPath=/dev/null' \
+     'protocol.ext.allow=never' 'gc.auto=0' 'maintenance.auto=false'";
+
+/// Inherited variables that would point a daemon git at another repository,
+/// index or config, or make it trace (G-037): a daemon started from a shell
+/// inside a repo, a hook or an IDE terminal can carry them. Removed before
+/// Otto sets its own (askpass sets `GIT_CONFIG_COUNT` afterwards).
+const SCRUBBED_GIT_ENV: [&str; 12] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CURL_VERBOSE",
+    "GIT_EXTERNAL_DIFF",
+];
+
+/// Remove [`SCRUBBED_GIT_ENV`] plus any inherited `GIT_TRACE*` and
+/// `GIT_CONFIG_KEY_*` / `GIT_CONFIG_VALUE_*` from `cmd`'s environment.
+pub fn scrub_inherited_env(cmd: &mut std::process::Command) {
+    for k in SCRUBBED_GIT_ENV {
+        cmd.env_remove(k);
+    }
+    for (k, _) in std::env::vars_os() {
+        let Some(k) = k.to_str() else { continue };
+        if ["GIT_TRACE", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"]
+            .iter()
+            .any(|p| k.starts_with(p))
+        {
+            cmd.env_remove(k);
+        }
+    }
+}
 
 /// A `git` command for code OUTSIDE `otto_git::LocalGit` (rev-parse probes,
 /// goal-loop evidence, skill-eval scratch repos, plugin clones…) with the same
@@ -37,6 +75,7 @@ pub fn hardened_std_command() -> std::process::Command {
 
 /// Apply the hardening env (+ closed stdin) to an existing command.
 pub fn harden(cmd: &mut std::process::Command) {
+    scrub_inherited_env(cmd);
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_PARAMETERS", HARDENED_GIT_CONFIG)
         .env("GIT_PAGER", "cat")
@@ -145,6 +184,21 @@ mod tests {
             env_of(&fixture, "GIT_TERMINAL_PROMPT").as_deref(),
             Some("0")
         );
+    }
+
+    #[test]
+    fn inherited_repo_location_is_scrubbed() {
+        let cmd = hardened_std_command();
+        let removed = |k: &str| cmd.get_envs().any(|(n, v)| n == k && v.is_none());
+        for k in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_CONFIG_COUNT",
+        ] {
+            assert!(removed(k), "{k} is not removed");
+        }
+        assert!(HARDENED_GIT_CONFIG.contains("'gc.auto=0'"));
     }
 
     #[test]

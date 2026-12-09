@@ -209,7 +209,7 @@
       {/each}
     </datalist>
     {#if mode === 'history'}
-      <p>Browse previous HEAD positions and the tips Otto kept before a delete, reset, amend or rebase (30 days). Recover creates a new branch without moving your current branch.</p>
+      <p>Browse previous HEAD positions and the tips Otto kept before a delete, reset, amend, rebase or discard (30 days). Recover creates a new branch without moving your current branch.</p>
       {#if entries.length > 0}
         <input
           type="search"

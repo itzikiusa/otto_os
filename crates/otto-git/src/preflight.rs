@@ -244,6 +244,21 @@ pub fn scan_patch_for_secrets(
     }
 }
 
+/// Changed files on disk over [`LARGE_BLOB_THRESHOLD_BYTES`], path → bytes
+/// (G-096): the status warns while they can still be left out of a commit.
+pub(crate) fn large_files(
+    root: &std::path::Path,
+    paths: &[String],
+) -> std::collections::BTreeMap<String, u64> {
+    paths
+        .iter()
+        .filter_map(|p| {
+            let m = std::fs::symlink_metadata(root.join(p)).ok()?;
+            (m.is_file() && m.len() > LARGE_BLOB_THRESHOLD_BYTES).then(|| (p.clone(), m.len()))
+        })
+        .collect()
+}
+
 fn format_mib(bytes: u64) -> String {
     let mib = (bytes as f64) / (1024.0 * 1024.0);
     format!("{mib:.1} MiB (> 5 MiB)")

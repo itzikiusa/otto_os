@@ -51,10 +51,12 @@
     /** Paths whose stage request is in flight: their box waits; `waiting` once it is slow. */
     busy?: Set<string>;
     waiting?: boolean;
+    /** Changed files over 5 MiB, path → bytes (G-096). */
+    large?: Record<string, number>;
   }
   let {
     section, title, count, lines = false, rows, lw, open = $bindable(), empty, tree, selected, partial, counts,
-    collapsed, ontoggle, onstage, ondiscard, onselect, onfilemenu, onfoldermenu, all, diffId, footer, busy, waiting = false,
+    collapsed, ontoggle, onstage, ondiscard, onselect, onfilemenu, onfoldermenu, all, diffId, footer, busy, waiting = false, large,
   }: Props = $props();
 
   const isStaged = $derived(section === 'staged');
@@ -151,6 +153,9 @@
       {#if partial.has(path)}
         <!-- Same path in both trees: some hunks staged, some not. -->
         <Badge tone="accent" variant="outline" label="Partial" title="Partially staged" testid="wip-partial" />
+      {/if}
+      {#if large?.[path]}
+        <Badge tone="warn" variant="outline" label="{(large[path] / 1048576).toFixed(0)} MB" title="Large file — leave it out (.gitignore) or track it with Git LFS before committing" testid="wip-large" />
       {/if}
       {#if stat && (stat.added || stat.deleted)}
         <span class="wp-stat" title="{fmt(stat.added ?? 0)} added, {fmt(stat.deleted ?? 0)} deleted">

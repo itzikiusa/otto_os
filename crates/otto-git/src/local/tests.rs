@@ -505,7 +505,7 @@ async fn empty_cherry_pick_is_skipped_and_refused() {
     sh_git(&dir, &["checkout", "main"]);
     write(&dir, "f.txt", "same\n");
     sh_git(&dir, &["commit", "-am", "main, same change"]);
-    match git.cherry_pick(&side_sha).await {
+    match git.cherry_pick(&side_sha, None).await {
         Err(Error::Conflict(m)) => assert!(m.contains("already in HEAD"), "{m}"),
         other => panic!("expected Conflict, got {other:?}"),
     }
@@ -531,7 +531,7 @@ async fn conflicting_cherry_pick_is_visible_and_abortable() {
     sh_git(&dir, &["commit", "-am", "main change"]);
     let side_sha = git.rev_parse("side").await.unwrap();
 
-    git.cherry_pick(&side_sha).await.unwrap();
+    git.cherry_pick(&side_sha, None).await.unwrap();
     let st = git.status().await.unwrap();
     assert_eq!(st.op_in_progress.as_deref(), Some("cherry_pick"));
     assert!(st.changes.iter().any(|c| c.kind == "conflicted"));
@@ -1044,7 +1044,7 @@ async fn graph_context_ops_local() {
     git.stage(&["picked.txt".into()]).await.unwrap();
     let side_sha = git.commit("side change", false).await.unwrap();
     git.checkout("main", false).await.unwrap();
-    git.cherry_pick(&side_sha).await.unwrap();
+    git.cherry_pick(&side_sha, None).await.unwrap();
     assert!(dir.join("picked.txt").exists());
     assert_eq!(
         git.log(1, 0, false).await.unwrap()[0].subject,
@@ -1053,11 +1053,11 @@ async fn graph_context_ops_local() {
 
     // revert the cherry-picked commit → file removed again.
     let picked = git.log(1, 0, false).await.unwrap()[0].sha.clone();
-    git.revert(&picked).await.unwrap();
+    git.revert(&picked, None).await.unwrap();
     assert!(!dir.join("picked.txt").exists());
 
     // a bad cherry-pick ref surfaces as an Upstream error.
-    assert!(git.cherry_pick("deadbeefdeadbeef").await.is_err());
+    assert!(git.cherry_pick("deadbeefdeadbeef", None).await.is_err());
 }
 
 #[test]
@@ -3671,9 +3671,9 @@ async fn cherry_pick_prediction_matches_the_real_pick() {
         .unwrap();
     assert_eq!(p.conflicted_files, vec!["c.txt".to_string()]);
 
-    git.cherry_pick(&clean).await.unwrap();
+    git.cherry_pick(&clean, None).await.unwrap();
     assert!(dir.join("clean.txt").exists());
-    let _ = git.cherry_pick(&conflicting).await;
+    let _ = git.cherry_pick(&conflicting, None).await;
     assert_eq!(git.conflicted_paths().await.unwrap(), vec!["c.txt"]);
 }
 
@@ -3701,4 +3701,70 @@ async fn refs_carry_each_local_tip_time_and_author() {
     let main = refs.local.iter().find(|b| b.name == "main").unwrap();
     assert!(main.tip_time > old.tip_time);
     assert!(refs.remote.iter().all(|b| b.tip_time == 0));
+}
+
+/// G-171: a merge commit is reverted and cherry-picked against its first
+/// parent; without `mainline` git refuses it.
+#[tokio::test]
+async fn merge_commits_revert_and_pick_with_mainline() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(d)
+            .args(["-c", "user.name=t", "-c", "user.email=t@e"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-q", "-b", "main"]);
+    run(&["commit", "-q", "--allow-empty", "-m", "base"]);
+    run(&["checkout", "-q", "-b", "side"]);
+    std::fs::write(d.join("side.txt"), "s\n").unwrap();
+    run(&["add", "side.txt"]);
+    run(&["commit", "-q", "-m", "side"]);
+    run(&["checkout", "-q", "main"]);
+    run(&["merge", "-q", "--no-ff", "-m", "merge side", "side"]);
+    run(&["config", "user.name", "t"]);
+    run(&["config", "user.email", "t@e"]);
+    let git = LocalGit::new(d);
+    let merge = git.rev_parse("HEAD").await.unwrap();
+    assert!(
+        git.revert(&merge, None).await.is_err(),
+        "git needs -m for a merge"
+    );
+    git.revert(&merge, Some(1))
+        .await
+        .expect("revert with mainline");
+    assert!(!d.join("side.txt").exists());
+    git.cherry_pick(&merge, Some(1))
+        .await
+        .expect("pick with mainline");
+    assert!(d.join("side.txt").exists());
+}
+
+/// G-096: a changed file over 5 MiB is named in the status with its size;
+/// a small one is not.
+#[tokio::test]
+async fn status_names_large_changed_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = std::fs::canonicalize(dir.path()).unwrap();
+    assert!(std::process::Command::new("git")
+        .current_dir(&d)
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(d.join("big.bin"), vec![0u8; 6 * 1024 * 1024]).unwrap();
+    std::fs::write(d.join("small.txt"), "x").unwrap();
+    let st = LocalGit::new(&d).status().await.unwrap();
+    assert_eq!(
+        st.large_files.into_iter().collect::<Vec<_>>(),
+        vec![("big.bin".to_string(), 6 * 1024 * 1024)]
+    );
 }

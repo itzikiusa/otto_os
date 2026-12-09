@@ -237,6 +237,11 @@
       });
   }
 
+  /** G-032: stop the running fetch, pull or push (the op then fails as "cancelled"). */
+  function cancelNetwork(): void {
+    api.post(`/repos/${repoId}/cancel`).catch((e) => void toastError('Couldn’t cancel', e));
+  }
+
   async function doPull(mode?: PullMode): Promise<void> {
     const done = claimVerb(repoId, 'pull');
     if (!done) return;
@@ -517,6 +522,10 @@
     onfocus={peekOutlook}
     title={outlookTitle(pushTitle, outlook?.key === outlookKey && !syncWhy ? outlook.o : null)}
   >{@render glyph('push', 'arrowUp')}{@render label(running('push') ? (status.upstream ? 'Pushing…' : 'Publishing…') : status.upstream ? 'Push' : 'Publish', status.ahead > 0 && status.upstream ? `↑${status.ahead}` : null)}</button>
+  {/if}
+
+  {#if busy === 'fetch' || busy === 'pull' || busy === 'push'}
+    <button type="button" class="btn small ghost tbtn" data-testid="git-cancel-network" onclick={cancelNetwork} title="Stop the running {busy}">Cancel</button>
   {/if}
 
   {#if variant !== 'sync' && showVerb('stash')}

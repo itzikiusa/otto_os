@@ -225,7 +225,7 @@ test('G-163: Reset asks for the mode, sends the HEAD it was built on, and Undo r
 });
 
 test('G-164: a cherry-pick predicted to conflict asks first; a clean one runs at once', async () => {
-  const c = { sha: 'abc1234', short_sha: 'abc1234', subject: 'x' };
+  const c = { sha: 'abc1234', short_sha: 'abc1234', subject: 'x', parents: ['p1'] };
   const conflicting = actions(() => ({ conflicts: true, conflicted_files: ['a.txt', 'b.txt'], up_to_date: false }), { ask: false });
   await conflicting.a.cherryPick(c);
   assert.equal(JSON.stringify(conflicting.posts[0]), JSON.stringify({ url: '/repos/r1/merge/preview', body: { source: 'abc1234', target: 'HEAD', base: 'abc1234^' } }));
@@ -239,6 +239,15 @@ test('G-164: a cherry-pick predicted to conflict asks first; a clean one runs at
   const unknown = actions(() => { throw new Error('old git'); });
   await unknown.a.cherryPick(c);
   assert.equal(unknown.mutated.length, 1);
+});
+
+test('G-171: a merge commit is picked and reverted against its first parent', async () => {
+  const m = { sha: 'abc1234', short_sha: 'abc1234', subject: 'merge', parents: ['p1', 'p2'] };
+  const t = actions(() => ({ conflicts: false, conflicted_files: [], up_to_date: false }));
+  await t.a.cherryPick(m);
+  await t.a.revertCommit(m);
+  assert.deepEqual(t.mutated.map((x) => (x as [string, { mainline?: number }])[1].mainline), [1, 1]);
+  assert.match(t.asked[0], /first parent/);
 });
 
 test('G-191: "Recent" lists local branches newest tip first, flat; untimed ones follow by name', () => {

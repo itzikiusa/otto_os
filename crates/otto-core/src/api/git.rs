@@ -154,6 +154,11 @@ pub struct RepoStatusResp {
     /// (`POST /stash {op:"apply", sha}` undoes it). Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_stash: Option<String>,
+    /// Changed files on disk over 5 MiB, path → bytes (G-096): warned while
+    /// they can still be left out, before a commit holds them. Only the
+    /// first 2,000 changes are measured. Absent when there are none.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub large_files: std::collections::BTreeMap<String, u64>,
 }
 
 /// `POST /repos/{id}/reset` (G-163): the status after the reset plus what

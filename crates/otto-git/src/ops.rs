@@ -510,7 +510,7 @@ impl LocalGit {
         }
         let (ok, out, err, code) = self.run_raw_retry_lock(&args).await?;
         if !ok {
-            return Err(crate::local::upstream_err(&err, &out, code));
+            return Err(crate::local::local_write_err(&err, &out, code, "commit"));
         }
         let sha = self.run(&["rev-parse", "HEAD"]).await?;
         Ok(sha.trim().to_string())

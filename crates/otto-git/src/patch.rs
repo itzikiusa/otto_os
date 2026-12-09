@@ -36,7 +36,6 @@ use crate::local::{upstream_err, DiffTarget, GitCmd, LocalGit};
 
 /// Message of the stash `discard` leaves behind. Listed (not just created), so
 /// `GET /repos/{id}/stashes` shows it and the user can pop it back.
-const DISCARD_BACKUP_MSG: &str = "otto: backup before hunk discard";
 const DISCARD_FILES_MSG: &str = "otto: backup before discard";
 
 /// The 409 text for a request built against a diff that no longer describes the
@@ -588,17 +587,18 @@ impl LocalGit {
         unreachable!("loop returns on its final attempt")
     }
 
-    /// Snapshot the working tree into a stash commit and LIST it, so a discard
-    /// is recoverable from `GET /repos/{id}/stashes`. `Ok(None)` when there was
-    /// nothing to snapshot (clean tree). `stash create` records tracked changes
-    /// only — which is exactly the scope `discard` can touch, since its diff
-    /// target is `worktree`.
-    pub async fn stash_backup(&self, message: &str) -> Result<Option<String>> {
+    /// Snapshot the working tree into a stash commit and keep it in Recovery
+    /// (`refs/otto/recovery/<kind>/`), out of the person's own stash list
+    /// (G-243); `stash apply <sha>` still restores it. `Ok(None)` when there
+    /// was nothing to snapshot (clean tree). `stash create` records tracked
+    /// changes only — which is exactly the scope `discard` can touch, since
+    /// its diff target is `worktree`.
+    pub async fn stash_backup(&self, kind: &str) -> Result<Option<String>> {
         let sha = self.run(&["stash", "create"]).await?.trim().to_string();
         if sha.is_empty() {
             return Ok(None);
         }
-        self.run(&["stash", "store", "-m", message, &sha]).await?;
+        self.keep_tips(kind, &[("changes", &sha)]).await?;
         Ok(Some(sha))
     }
 
@@ -689,8 +689,7 @@ impl LocalGit {
         let w = self
             .run(&a.iter().map(String::as_str).collect::<Vec<_>>())
             .await?;
-        self.run(&["stash", "store", "-m", DISCARD_FILES_MSG, w.trim()])
-            .await?;
+        self.keep_tips("discard", &[("changes", w.trim())]).await?;
         Ok(Some(w.trim().to_owned()))
     }
 }
@@ -793,7 +792,7 @@ async fn mutate_hunk_op(
         HunkOp::Discard => {
             // Backed up BEFORE the rewrite, and only once the patch is known to
             // be buildable — a stale request must not leave a stray stash.
-            let backup = git.stash_backup(DISCARD_BACKUP_MSG).await?;
+            let backup = git.stash_backup("hunk-discard").await?;
             git.apply_patch(&patch, false, true).await?;
             backup
         }
@@ -1741,13 +1740,21 @@ index 1111111..2222222 100644
         assert!(content.contains("line 2\n"), "hunk 1 reverted: {content}");
         assert!(content.contains("LINE FIFTEEN\n"), "hunk 2 kept: {content}");
 
-        let stashes = git.stash_list().await.unwrap();
-        assert_eq!(stashes.len(), 1);
+        // G-243: kept in Recovery, not in the person's stash list.
+        assert!(git.stash_list().await.unwrap().is_empty());
+        let kept = git.recovery_log(10, 0).await.unwrap();
         assert!(
-            stashes[0].message.contains(DISCARD_BACKUP_MSG),
-            "{}",
-            stashes[0].message
+            kept.iter()
+                .any(|e| e.kept && Some(&e.sha) == resp.backup_stash.as_ref()),
+            "{kept:?}"
         );
+        // Undo still applies it (onto a clean file: the backup holds both hunks).
+        sh_git(&dir, &["checkout", "--", "two.txt"]);
+        git.stash_apply(resp.backup_stash.as_ref().unwrap())
+            .await
+            .unwrap();
+        let content = std::fs::read_to_string(dir.join("two.txt")).unwrap();
+        assert!(content.contains("LINE TWO\n"), "{content}");
     }
 
     #[tokio::test]

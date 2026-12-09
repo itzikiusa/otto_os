@@ -1388,6 +1388,7 @@ async fn cherry_pick_and_revert_refuse_a_moved_head() {
             Json(RevertReq {
                 sha: target.clone(),
                 expected_head: Some(head.to_string()),
+                mainline: None,
             }),
         )
     };
@@ -1404,6 +1405,7 @@ async fn cherry_pick_and_revert_refuse_a_moved_head() {
         Json(CherryPickReq {
             sha: target.clone(),
             expected_head: Some(target.clone()),
+            mainline: None,
         }),
     )
     .await
@@ -2923,5 +2925,261 @@ async fn stash_save_takes_a_message_and_can_keep_untracked_files() {
         "default still sweeps untracked files"
     );
     assert_eq!(git.stash_list().await.unwrap().len(), 2);
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+/// G-041: a person's push or pull stops a running auto-fetch instead of
+/// waiting out its remote budget.
+#[tokio::test]
+async fn a_person_s_push_stops_the_running_auto_fetch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let (remote, repo) = (root.join("remote.git"), root.join("repo"));
+    for args in [
+        vec!["init", "-q", "--bare", remote.to_str().unwrap()],
+        vec!["init", "-q", "-b", "main", repo.to_str().unwrap()],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(&args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    assert!(std::process::Command::new("git")
+        .current_dir(&repo)
+        .args(["remote", "add", "origin", remote.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+    let relay = crate::git_relay::Relay::new(&root, "fetch");
+    let git = LocalGit::new(&repo).with_git_bin(&relay.bin);
+    let id = Id::from("bg-stop".to_string());
+    let bg = BackgroundFetch::new(&id, &repo);
+    let task = tokio::spawn(async move { git.fetch(None).await });
+    relay.entered().await;
+    stop_background_fetch(&id);
+    let got = tokio::time::timeout(std::time::Duration::from_secs(3), task)
+        .await
+        .expect("the auto-fetch ends at once")
+        .unwrap();
+    assert!(
+        matches!(&got, Err(Error::Conflict(m)) if m.starts_with("cancelled")),
+        "{got:?}"
+    );
+    drop(bg);
+    relay.open();
+}
+
+/// G-042: a tag delete's network leg waits on the network lock only — the
+/// repo lock (stage, commit) is already free while it waits or pushes.
+#[tokio::test]
+async fn tag_delete_on_the_remote_does_not_hold_the_repo_lock() {
+    let (_pool, ctx, user, ws) = fixture().await;
+    let dir = init_git_repo().await;
+    for args in [
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@e",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "c",
+        ][..],
+        &["tag", "v1"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .current_dir(&dir)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let repo = ctx
+        .store
+        .create_repo(NewRepo {
+            workspace_id: ws,
+            name: "tag-lock".into(),
+            path: dir.to_string_lossy().into_owned(),
+            remote_url: None,
+            provider: None,
+            git_account_id: None,
+        })
+        .await
+        .unwrap();
+    let rlock = remote_lock(&repo.id);
+    let held = rlock.lock().await;
+    let (s, u, id) = (dyn_ctx(&ctx), auth(&user, false), repo.id.clone());
+    let task = tokio::spawn(async move {
+        repo_tag_delete(
+            State(s),
+            Extension(u),
+            Path(id),
+            Json(DeleteTagReq {
+                name: "v1".into(),
+                remote: Some(true),
+                remote_name: None,
+            }),
+        )
+        .await
+    });
+    // The local delete runs, then the route queues on the network lock.
+    let lock = repo_lock(&repo.id);
+    for _ in 0..100 {
+        if task.is_finished() {
+            break;
+        }
+        if !dir.join(".git/refs/tags/v1").exists() && lock.try_lock().is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        !dir.join(".git/refs/tags/v1").exists(),
+        "the local tag is deleted"
+    );
+    assert!(
+        lock.try_lock().is_ok(),
+        "the repo lock is free while the push waits"
+    );
+    drop(held);
+    let _ = task.await;
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+/// G-034: a pull downloads before it takes the repo lock — the new commits
+/// are fetched while stage/commit still hold it.
+#[tokio::test]
+async fn pull_fetches_outside_the_repo_lock() {
+    let (_pool, ctx, user, ws) = fixture().await;
+    let root = init_git_repo().await;
+    let run = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@e"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run(&root, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    let clone = root.with_extension("clone");
+    run(
+        &root,
+        &[
+            "clone",
+            "-q",
+            root.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    run(&root, &["commit", "-q", "--allow-empty", "-m", "two"]);
+    let tip = run(&root, &["rev-parse", "HEAD"]);
+    let repo = ctx
+        .store
+        .create_repo(NewRepo {
+            workspace_id: ws,
+            name: "pull-lock".into(),
+            path: clone.to_string_lossy().into_owned(),
+            remote_url: None,
+            provider: None,
+            git_account_id: None,
+        })
+        .await
+        .unwrap();
+    let lock = repo_lock(&repo.id);
+    let held = lock.lock().await;
+    let (s, u, id) = (dyn_ctx(&ctx), auth(&user, false), repo.id.clone());
+    let task = tokio::spawn(async move {
+        repo_pull(State(s), Extension(u), Path(id), None)
+            .await
+            .map(drop)
+    });
+    let mut fetched = false;
+    for _ in 0..250 {
+        if run(&clone, &["rev-parse", "origin/HEAD"]) == tip {
+            fetched = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(fetched, "the download ran while the repo lock was held");
+    assert!(
+        !task.is_finished(),
+        "the integration waits for the repo lock"
+    );
+    drop(held);
+    task.await.unwrap().expect("pull");
+    assert_eq!(run(&clone, &["rev-parse", "HEAD"]), tip);
+    let _ = tokio::fs::remove_dir_all(&root).await;
+    let _ = tokio::fs::remove_dir_all(&clone).await;
+}
+
+/// G-043: after the remote half of "delete locally and on the remote"
+/// failed, the same request again reaches the remote step instead of
+/// failing on the local tag / branch that is already gone.
+#[tokio::test]
+async fn a_retried_local_and_remote_delete_reaches_the_remote() {
+    let (_pool, ctx, user, ws) = fixture().await;
+    let dir = init_git_repo().await;
+    assert!(std::process::Command::new("git")
+        .current_dir(&dir)
+        .args(["remote", "add", "origin", "/nonexistent/otto-remote.git"])
+        .status()
+        .unwrap()
+        .success());
+    let repo = ctx
+        .store
+        .create_repo(NewRepo {
+            workspace_id: ws,
+            name: "retry-delete".into(),
+            path: dir.to_string_lossy().into_owned(),
+            remote_url: None,
+            provider: None,
+            git_account_id: None,
+        })
+        .await
+        .unwrap();
+    let tag = repo_tag_delete(
+        State(dyn_ctx(&ctx)),
+        Extension(auth(&user, false)),
+        Path(repo.id.clone()),
+        Json(DeleteTagReq {
+            name: "gone".into(),
+            remote: Some(true),
+            remote_name: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    let branch = repo_branch_delete(
+        State(dyn_ctx(&ctx)),
+        Extension(auth(&user, false)),
+        Path(repo.id.clone()),
+        Json(DeleteBranchReq {
+            name: "gone".into(),
+            remote: Some(true),
+            local: None,
+            force: None,
+            remote_name: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    for err in [tag, branch] {
+        let msg = format!("{:?}", err.0);
+        assert!(
+            msg.contains("otto-remote") || msg.contains("repository"),
+            "{msg}"
+        );
+        assert!(!msg.contains("not found"), "{msg}");
+    }
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }

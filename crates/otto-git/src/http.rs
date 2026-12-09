@@ -207,6 +207,7 @@ pub fn router(ctx: Arc<dyn GitCtx>) -> Router {
         .route("/repos/{id}/submodules", get(repo_submodules))
         .route("/repos/{id}/submodules/update", post(repo_submodule_update))
         .route("/repos/{id}/fetch", post(repo_fetch))
+        .route("/repos/{id}/cancel", post(repo_cancel))
         .route("/repos/{id}/diff", get(repo_diff))
         .route("/repos/{id}/stage", post(repo_stage))
         .route("/repos/{id}/unstage", post(repo_unstage))
@@ -2080,6 +2081,7 @@ async fn repo_fetch(
     if q.background && lock.try_lock().is_err() {
         return Ok(StatusCode::NO_CONTENT.into_response()); // G-074: not a finished fetch
     }
+    let _bg = q.background.then(|| BackgroundFetch::new(&id, git.path()));
     let (_g, _ran) =
         fetch_coalesced(&id, &lock, || async { git.fetch(token).await.map(drop) }).await?;
     Ok(status_after_release(&git, _g).await?.into_response())
@@ -2590,6 +2592,7 @@ async fn repo_push(
     // The network-leg lock, NOT `repo_lock`: a slow push must not queue
     // stage/commit behind it (see `remote_lock`).
     let lock = remote_lock(&id);
+    stop_background_fetch(&id);
     let _g = lock.lock().await;
     let (repo, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     let token = optional_token(&s, &user, &repo).await?;
@@ -2647,14 +2650,20 @@ async fn repo_pull(
     Path(id): Path<Id>,
     body: Option<Json<PullReq>>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let (repo, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
+    let token = optional_token(&s, &user, &repo).await?;
+    // G-034: download first, under the network lock only, so stage and
+    // commit are not queued behind the transfer; the pull below then finds
+    // nothing new to fetch. A failed download is the pull's failure.
+    let rlock = remote_lock(&id);
+    stop_background_fetch(&id);
+    let t = token.clone();
+    drop(fetch_coalesced(&id, &rlock, || async { git.fetch(t).await.map(drop) }).await?);
     // Pull writes the worktree AND the tracking refs: both locks, in the
     // fixed `repo_lock` → `remote_lock` order.
     let lock = repo_lock(&id);
     let _g = lock.lock_owned().await;
-    let rlock = remote_lock(&id);
     let _rg = rlock.lock_owned().await;
-    let (repo, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
-    let token = optional_token(&s, &user, &repo).await?;
     // Pull, then return the FRESH status so the UI's branch chip clears its
     // ahead/behind. (Previously returned `{output}`, which the UI consumed as a
     // RepoStatusResp — so the behind count never updated and pull looked like a
@@ -2844,6 +2853,10 @@ struct CherryPickReq {
     /// The HEAD the person looked at; a HEAD that moved since is a 409 (G-020).
     #[serde(default)]
     expected_head: Option<String>,
+    /// For a merge commit: the parent (1-based) its changes are taken
+    /// against (G-171).
+    #[serde(default)]
+    mainline: Option<u32>,
 }
 
 /// "Changed since you looked" (G-020): `expected` is the HEAD the person saw.
@@ -2869,7 +2882,7 @@ async fn repo_cherry_pick(
     let _g = lock.lock().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     refuse_moved_head(&git, req.expected_head.as_deref()).await?;
-    git.cherry_pick(req.sha.trim()).await?;
+    git.cherry_pick(req.sha.trim(), req.mainline).await?;
     status_after_release(&git, _g).await
 }
 
@@ -2879,6 +2892,9 @@ struct RevertReq {
     /// As [`CherryPickReq::expected_head`].
     #[serde(default)]
     expected_head: Option<String>,
+    /// As [`CherryPickReq::mainline`].
+    #[serde(default)]
+    mainline: Option<u32>,
 }
 
 async fn repo_revert(
@@ -2894,7 +2910,7 @@ async fn repo_revert(
     let _g = lock.lock().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     refuse_moved_head(&git, req.expected_head.as_deref()).await?;
-    git.revert(req.sha.trim()).await?;
+    git.revert(req.sha.trim(), req.mainline).await?;
     status_after_release(&git, _g).await
 }
 
@@ -2996,7 +3012,9 @@ async fn repo_branch_delete(
     let lock = repo_lock(&id);
     let _g = lock.lock().await;
     let (repo, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
-    if want_local {
+    // A retry after the remote half failed finds the local branch gone: go
+    // on to the remote step (G-043).
+    if want_local && !(want_remote && !git.branch_exists(name).await) {
         // Never delete the checked-out branch — git refuses, and a half-done
         // local+remote delete is worse. Reject up front with a clear message.
         if git.current_branch().await? == name {
@@ -3008,6 +3026,9 @@ async fn repo_branch_delete(
         git.delete_branch(name, req.force.unwrap_or(false)).await?;
     }
     if want_remote {
+        drop(_g); // the network leg holds only the network lock (G-042)
+        let lock = remote_lock(&id);
+        let _g = lock.lock().await;
         let remote = req
             .remote_name
             .as_deref()
@@ -3023,6 +3044,7 @@ async fn repo_branch_delete(
             None
         };
         git.delete_remote_branch_on(remote, name, token).await?;
+        return status_after_release(&git, _g).await;
     }
     status_after_release(&git, _g).await
 }
@@ -3055,102 +3077,6 @@ fn url_host(url: &str) -> Option<String> {
     let host_port = authority.rsplit('@').next()?;
     let host = host_port.split(':').next()?.trim();
     (!host.is_empty()).then(|| host.to_ascii_lowercase())
-}
-
-#[derive(Deserialize)]
-struct CreateTagReq {
-    name: String,
-    sha: String,
-    /// Annotated tag message; lightweight tag when absent/empty.
-    #[serde(default)]
-    message: Option<String>,
-    /// Push the new tag to origin after creating it.
-    #[serde(default)]
-    push: Option<bool>,
-}
-
-async fn repo_tag_create(
-    State(s): State<Arc<dyn GitCtx>>,
-    Extension(user): Extension<AuthUser>,
-    Path(id): Path<Id>,
-    Json(req): Json<CreateTagReq>,
-) -> ApiResult<Json<RepoStatusResp>> {
-    let name = req.name.trim();
-    if name.is_empty() {
-        return Err(Error::Invalid("tag name must not be empty".into()).into());
-    }
-    if req.sha.trim().is_empty() {
-        return Err(Error::Invalid("tag sha must not be empty".into()).into());
-    }
-    let lock = repo_lock(&id);
-    let _g = lock.lock().await;
-    let (repo, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
-    git.create_tag(
-        name,
-        req.sha.trim(),
-        req.message
-            .as_deref()
-            .map(str::trim)
-            .filter(|m| !m.is_empty()),
-    )
-    .await?;
-    if req.push.unwrap_or(false) {
-        let token = optional_token(&s, &user, &repo).await?;
-        git.push_tag(name, token).await?;
-    }
-    status_after_release(&git, _g).await
-}
-
-#[derive(Deserialize)]
-struct PushTagReq {
-    name: String,
-}
-
-async fn repo_tag_push(
-    State(s): State<Arc<dyn GitCtx>>,
-    Extension(user): Extension<AuthUser>,
-    Path(id): Path<Id>,
-    Json(req): Json<PushTagReq>,
-) -> ApiResult<Json<RepoStatusResp>> {
-    let name = req.name.trim();
-    if name.is_empty() {
-        return Err(Error::Invalid("tag name must not be empty".into()).into());
-    }
-    let (repo, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
-    let token = optional_token(&s, &user, &repo).await?;
-    let lock = remote_lock(&id);
-    let _g = lock.lock().await;
-    git.push_tag(name, token).await?;
-    status_after_release(&git, _g).await
-}
-
-#[derive(Deserialize)]
-struct DeleteTagReq {
-    name: String,
-    /// Also delete the tag on origin (acquires the account token).
-    #[serde(default)]
-    remote: Option<bool>,
-}
-
-async fn repo_tag_delete(
-    State(s): State<Arc<dyn GitCtx>>,
-    Extension(user): Extension<AuthUser>,
-    Path(id): Path<Id>,
-    Json(req): Json<DeleteTagReq>,
-) -> ApiResult<Json<RepoStatusResp>> {
-    let name = req.name.trim();
-    if name.is_empty() {
-        return Err(Error::Invalid("tag name must not be empty".into()).into());
-    }
-    let lock = repo_lock(&id);
-    let _g = lock.lock().await;
-    let (repo, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
-    git.delete_tag(name).await?;
-    if req.remote.unwrap_or(false) {
-        let token = optional_token(&s, &user, &repo).await?;
-        git.delete_remote_tag(name, token).await?;
-    }
-    status_after_release(&git, _g).await
 }
 
 /// List stashes (read-only). Viewer role — no working-tree mutation.
@@ -4057,6 +3983,14 @@ use collaborators_routes::{collaborators_cache, repo_collaborators};
 use collaborators_routes::{collaborators_key, CollaboratorsQuery};
 #[path = "http_gitops.rs"]
 mod gitops_routes;
+#[path = "http_remote.rs"]
+mod remote_routes;
+#[cfg(test)]
+use remote_routes::DeleteTagReq;
+use remote_routes::{
+    repo_cancel, repo_tag_create, repo_tag_delete, repo_tag_push, stop_background_fetch,
+    BackgroundFetch,
+};
 #[path = "http_history_ops.rs"]
 mod history_routes;
 

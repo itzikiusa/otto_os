@@ -12,6 +12,8 @@
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { askIdentity } from '../../../lib/gitCommit';
   import { api } from '../../../lib/api/client';
+  import { copyText } from '../../../lib/clipboard';
+  import { announceShown } from '../../../lib/announce.svelte';
 
   interface Props {
     subject: string;
@@ -39,6 +41,9 @@
     signCfg: CommitConfig | null;
     /** The repository (⋯ → commit identity, G-140). */
     repoId: string;
+    /** The last commit failure in full (a hook's report), until dismissed or the next commit. */
+    commitError?: string | null;
+    ondismisserror?: () => void;
     /** The "couldn't read signing settings" note + its Retry (panel-owned). */
     signError?: Snippet;
     onkey: (e: KeyboardEvent) => void;
@@ -51,7 +56,7 @@
   let {
     subject = $bindable(), body = $bindable(), amend = $bindable(), signOn = $bindable(),
     amendSubject, amendPublished, drafting, draftElapsed, draftable, draftedAt, draftPreview, draftError, committing, canCommit,
-    commitHint, stagedCount, totalCount, pushTo, signCfg, signError, repoId, onkey, ondraft, onstopdraft, oncommit, onoptions,
+    commitHint, stagedCount, totalCount, pushTo, signCfg, signError, repoId, commitError = null, ondismisserror, onkey, ondraft, onstopdraft, oncommit, onoptions,
   }: Props = $props();
   /** An identity saved from ⋯ here, newer than the panel's `signCfg`. */
   let identity = $state<CommitConfig | null>(null);
@@ -205,6 +210,18 @@
     </div>
   {/if}
   {@render signError?.()}
+  {#if commitError}
+    <!-- G-138: a refused commit (a hook's lint report, a signing error) stays
+         here, beside the button that failed, until dismissed. -->
+    <div class="wc-fail" data-testid="commit-failure" use:announceShown={{ text: 'Couldn’t commit the changes', assertive: true }}>
+      <div class="wc-fail-head">
+        <Icon name="warning" size={12} /><span>Couldn’t commit the changes</span>
+        <button type="button" class="wc-link" onclick={() => void copyText(commitError ?? '')}>Copy</button>
+        <button type="button" class="icon-btn" aria-label="Dismiss the commit failure" title="Dismiss" onclick={() => ondismisserror?.()}><Icon name="x" size={12} /></button>
+      </div>
+      <pre class="wc-fail-out mono" dir="ltr">{commitError}</pre>
+    </div>
+  {/if}
   {#if commitHint}<span id="wp-commit-hint" class="wp-commit-hint">{commitHint}</span>{/if}
 </div>
 
@@ -324,6 +341,34 @@
     flex-shrink: 0;
     margin-block-start: 2px;
     color: var(--warning);
+  }
+  .wc-fail {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 6px 8px;
+    border-radius: var(--radius-s);
+    background: var(--danger-soft);
+    color: var(--text);
+    font-size: var(--fs-s);
+  }
+  .wc-fail-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .wc-fail-head span {
+    flex: 1;
+  }
+  .wc-fail-head :global(svg) {
+    color: var(--danger);
+  }
+  .wc-fail-out {
+    margin: 0;
+    max-height: 200px;
+    overflow: auto;
+    white-space: pre;
+    font-size: var(--fs-xs);
   }
   .wp-commit-hint {
     font-size: var(--fs-xs);
