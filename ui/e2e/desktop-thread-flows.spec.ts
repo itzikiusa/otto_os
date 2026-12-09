@@ -841,13 +841,17 @@ test('Checklist: 64 checks by task group with the ladder mix and one filter; Tas
   await expect(list.getByTestId('flow-checklist-mix')).toHaveText('64 checks · 8 static · 40 tests · 8 runtime · 8 judgment');
   const groups = list.getByTestId('flow-check-group');
   await expect(groups).toHaveCount(5);
-  await expect(groups.locator('summary')).toHaveText([/^api/, /^ledger 14 of 14 passed/, /^notifier/, /^wallet/, /^Whole change/]);
+  await expect(groups.locator('summary')).toHaveText([/^api/, /^ledger 14 verified of 14/, /^notifier/, /^wallet/, /^Whole change/]);
   // Every check of ledger passed: the group starts collapsed; Enter opens it.
   await expect(groups.nth(1)).not.toHaveAttribute('open', '');
   await expect(groups.nth(0)).toHaveAttribute('open', '');
   await groups.nth(1).locator('summary').focus();
   await page.keyboard.press('Enter');
   await expect(groups.nth(1)).toHaveAttribute('open', '');
+  // Each row leads with its lifecycle stage: its task's own check failed, so it went back.
+  await expect(list.getByTestId('flow-check-stage-c3')).toHaveText('Verified');
+  await expect(list.getByTestId('flow-check-stage-c1')).toHaveText('Back to implementation · attempt 2');
+  await expect(list.getByTestId('flow-check-stage-c2')).toHaveText('Implementing');
   // The ladder rung on each row; a task's own verification is labelled as such.
   await expect(list.getByTestId('flow-check-c4').locator('.fcl-rung')).toHaveText('Static');
   await list.getByTestId('flow-check-c10').locator('.fcl-toggle').click();
