@@ -26,6 +26,7 @@
   import { toastStashDropped } from './stashUndo';
   import { refNameProblem } from '../../lib/gitRefName';
   import { gitRepoCommands } from './gitCommands';
+  import { claimVerb, gitBusy } from '../../lib/stores/gitBusy.svelte';
   import { keyContext } from '../../lib/keys';
   // Code-split: loaded on the first open, not with the toolbar.
   const StashBrowser = lazyComponent(() => import('./StashBrowser.svelte'));
@@ -54,7 +55,11 @@
   }
   let { repoId, status, onstatus, onrefresh, variant = 'row', accent = false, oncompose, push = true, pinnedActions = [], compact = false, onbrowsestashes, onmanageremotes }: Props = $props();
 
-  let busy = $state('');
+  // G-517: shared with every toolbar of this repo (lib/stores/gitBusy.svelte.ts).
+  const held = $derived(gitBusy[repoId] ?? {});
+  const remoteBusy = $derived(!!held.remote);
+  const localBusy = $derived(!!held.local);
+  const running = (v: string): boolean => held.remote === v || held.local === v;
   const header = $derived(variant === 'header');
   const menuOnly = $derived(variant === 'menu');
   const showVerb = (action: string): boolean => !header || pinnedActions.includes(action);
@@ -188,7 +193,8 @@
   }
 
   async function doFetch(): Promise<void> {
-    busy = 'fetch';
+    const done = claimVerb(repoId, 'fetch');
+    if (!done) return;
     try {
       const s = await git.fetchRepo(repoId);
       onstatus(s); // Store refsRev quietly refreshes the graph without a remount.
@@ -204,7 +210,7 @@
     } catch (e) {
       toastError('Couldn’t fetch', e);
     } finally {
-      busy = '';
+      done();
     }
   }
 
@@ -228,12 +234,13 @@
   }
 
   async function doPull(mode?: PullMode): Promise<void> {
-    busy = 'pull';
+    const done = claimVerb(repoId, 'pull');
+    if (!done) return;
     try {
       await runPull(repoId, onstatus, { mode });
       onrefresh?.();
     } finally {
-      busy = '';
+      done();
     }
   }
 
@@ -242,7 +249,7 @@
       label: `Pull (${m === 'ff_only' ? 'fast-forward only' : m})`,
       icon: 'arrowDown',
       hint: pullMode === m ? 'default' : undefined,
-      disabled: busy !== '' || !!syncWhy,
+      disabled: remoteBusy || localBusy || !!syncWhy,
       title: syncWhy,
       action: () => void doPull(m),
     }));
@@ -276,14 +283,15 @@
     // Pull vs Force-with-lease (runPush) — force is never sent without that pick.
     // When the effective push target differs from the tracking upstream (fork
     // workflow), pass it through so confirmations & toasts name the real remote/branch.
-    busy = 'push';
+    const done = claimVerb(repoId, 'push');
+    if (!done) return;
     try {
       await runPush(repoId, { branch: status.branch, upstream: status.upstream }, onstatus, {
         target: pushTarget ?? undefined,
       });
       onrefresh?.();
     } finally {
-      busy = '';
+      done();
     }
   }
 
@@ -299,7 +307,8 @@
         label: b.name,
         icon: 'branch' as const,
         action: () => {
-          busy = 'branch';
+          const done = claimVerb(repoId, 'branch');
+          if (!done) return;
           void git
             .checkout(repoId, { branch: b.name })
             .then((s) => {
@@ -308,7 +317,7 @@
               toasts.success('Switched branch', b.name);
             })
             .catch((err) => toastError('Couldn’t switch branches', err))
-            .finally(() => { busy = ''; });
+            .finally(done);
         },
       })),
     ];
@@ -328,7 +337,8 @@
     });
     const name = raw?.trim() ?? '';
     if (!name) return;
-    busy = 'branch';
+    const done = claimVerb(repoId, 'branch');
+    if (!done) return;
     let failed = false;
     try {
       const s = await git.checkout(repoId, { branch: name, create: true });
@@ -339,7 +349,7 @@
       toastError('Couldn’t create the branch', e);
       failed = true;
     } finally {
-      busy = '';
+      done();
     }
     // A bad or taken name: re-open with what was typed, not an empty field.
     if (failed) await doCreateBranch(name);
@@ -348,7 +358,8 @@
   const DONE = { save: 'Stashed', pop: 'Stash popped', apply: 'Stash applied', drop: 'Stash dropped' } as const;
   /** save | pop (the newest) | pop/apply/drop one stash by its SHA. */
   async function stashOp(op: 'save' | 'pop' | 'apply' | 'drop', s?: StashInfo, save?: { message: string; include_untracked: boolean }): Promise<void> {
-    busy = op === 'save' ? 'stash' : 'pop';
+    const done = claimVerb(repoId, op === 'save' ? 'stash' : 'pop');
+    if (!done) return;
     try {
       const st = await api.post<RepoStatusResp>(`/repos/${repoId}/stash`, s ? { op, sha: s.sha } : { op, ...save });
       onstatus(st);
@@ -368,7 +379,7 @@
     } catch (e) {
       toastError(op === 'save' ? 'Couldn’t stash' : `Couldn’t ${op} the stash`, e);
     } finally {
-      busy = '';
+      done();
     }
   }
 
@@ -389,32 +400,31 @@
   }
 
   export function menuItems(): MenuItem[] {
-    const working = busy !== '';
     const inMenu = (action: string): boolean => menuOnly || !showVerb(action);
     const verbs: MenuItem[] = [
       ...(inMenu('fetch') ? [
-        { label: 'Fetch', icon: 'fetch', disabled: working || noRemote, title: noRemote ? NO_REMOTE : undefined, action: () => void doFetch() },
+        { label: 'Fetch', icon: 'fetch', disabled: remoteBusy || noRemote, title: noRemote ? NO_REMOTE : undefined, action: () => void doFetch() },
       ] : []),
       ...(inMenu('pull') ? [
-        { label: 'Pull', icon: 'arrowDown', disabled: working || !!syncWhy, title: syncWhy, action: () => void doPull() },
+        { label: 'Pull', icon: 'arrowDown', disabled: remoteBusy || localBusy || !!syncWhy, title: syncWhy, action: () => void doPull() },
       ] : []),
       ...(compact || inMenu('pull') ? [
-        { label: 'Pull options', icon: 'chevronDown', disabled: working || !!syncWhy, title: syncWhy, children: pullModeItems() },
+        { label: 'Pull options', icon: 'chevronDown', disabled: remoteBusy || localBusy || !!syncWhy, title: syncWhy, children: pullModeItems() },
       ] : []),
       ...(push && inMenu('push') ? [
-        { label: status.upstream ? 'Push' : 'Publish', icon: 'arrowUp', disabled: working || nothingToPush || !!syncWhy, title: pushTitle, action: () => void doPush() },
+        { label: status.upstream ? 'Push' : 'Publish', icon: 'arrowUp', disabled: remoteBusy || nothingToPush || !!syncWhy, title: pushTitle, action: () => void doPush() },
       ] : []),
       ...(inMenu('stash') ? [
-        { label: 'Stash', icon: 'stash', disabled: working || clean, action: () => void stashOp('save') },
+        { label: 'Stash', icon: 'stash', disabled: localBusy || clean, action: () => void stashOp('save') },
       ] : []),
       ...(inMenu('pop') ? [
-        { label: 'Pop', icon: 'archive', disabled: working || nothingToPop, action: () => void stashOp('pop') },
+        { label: 'Pop', icon: 'archive', disabled: localBusy || nothingToPop, action: () => void stashOp('pop') },
       ] : []),
       ...(compact || inMenu('pop') ? [
         { label: stashCount ? `Browse stashes (${stashCount})…` : 'Browse stashes…', icon: 'eye', disabled: nothingToPop, action: browseStashes },
       ] : []),
     ];
-    const stashNamed: MenuItem = { label: 'Stash with message…', icon: 'stash', disabled: working || clean, title: clean ? 'Nothing to stash — the working tree is clean' : 'Name the stash; choose whether untracked files go with it', action: () => void stashWithMessage() };
+    const stashNamed: MenuItem = { label: 'Stash with message…', icon: 'stash', disabled: localBusy || clean, title: clean ? 'Nothing to stash — the working tree is clean' : 'Name the stash; choose whether untracked files go with it', action: () => void stashWithMessage() };
     return [
       ...verbs,
       ...(verbs.length ? [{ separator: true }] : []),
@@ -443,7 +453,7 @@
   {:else}{text}{#if count}<Badge><span class="num">{count}</span></Badge>{/if}{/if}
 {/snippet}
 {#snippet glyph(v: string, icon: 'fetch' | 'arrowDown' | 'arrowUp' | 'stash' | 'archive')}
-  {#if busy === v}<span class="spinner" style="--spinner-size: 12px" aria-hidden="true"></span>{:else}<Icon name={icon} size={variant === 'row' ? 16 : 12} />{/if}
+  {#if running(v)}<span class="spinner" style="--spinner-size: 12px" aria-hidden="true"></span>{:else}<Icon name={icon} size={variant === 'row' ? 16 : 12} />{/if}
 {/snippet}
 
 {#snippet verbs()}
@@ -455,11 +465,11 @@
       data-icon="fetch"
       data-label="Fetch"
       aria-label={compact ? 'Fetch' : undefined}
-      disabled={busy !== '' || noRemote}
+      disabled={remoteBusy || noRemote}
       onclick={doFetch}
       class:auth-refused={git.fetchAuthRefused[repoId]}
       title={noRemote ? NO_REMOTE : git.fetchAuthRefused[repoId] ? 'Auto-fetch paused: the remote refused the sign-in — Fetch to try again' : 'Fetch from remote'}
-    >{@render glyph('fetch', 'fetch')}{@render label(busy === 'fetch' ? 'Fetching…' : 'Fetch')}</button>
+    >{@render glyph('fetch', 'fetch')}{@render label(running('fetch') ? 'Fetching…' : 'Fetch')}</button>
   {/if}
 
   {#if showVerb('pull')}
@@ -470,14 +480,14 @@
       class="{compact ? 'icon-btn' : 'btn small ghost'} tbtn"
       data-icon="arrowDown"
       aria-label={compact ? 'Pull' : undefined}
-      disabled={busy !== '' || !!syncWhy}
+      disabled={remoteBusy || localBusy || !!syncWhy}
       onclick={() => void doPull()}
       title={syncWhy ?? (status.behind > 0 ? `Pull ${plural(status.behind, 'commit')} from ${status.upstream}` : 'Pull from upstream using the repo’s configured mode')}
-    >{@render glyph('pull', 'arrowDown')}{@render label(busy === 'pull' ? 'Pulling…' : 'Pull', status.behind > 0 ? `↓${status.behind}` : null)}</button>
+    >{@render glyph('pull', 'arrowDown')}{@render label(running('pull') ? 'Pulling…' : 'Pull', status.behind > 0 ? `↓${status.behind}` : null)}</button>
     {#if header && !compact}
       <button
         class="btn small ghost tbtn caret"
-        disabled={busy !== '' || !!syncWhy}
+        disabled={remoteBusy || localBusy || !!syncWhy}
         aria-haspopup="menu"
         onclick={pullMenu}
         title={syncWhy ?? 'Pull with a different mode'}
@@ -497,10 +507,10 @@
     data-icon="arrowUp"
     data-overflow="2"
     aria-label={compact ? (status.upstream ? 'Push' : 'Publish') : undefined}
-    disabled={busy !== '' || nothingToPush || !!syncWhy}
+    disabled={remoteBusy || nothingToPush || !!syncWhy}
     onclick={() => void doPush()}
     title={pushTitle}
-  >{@render glyph('push', 'arrowUp')}{@render label(busy === 'push' ? (status.upstream ? 'Pushing…' : 'Publishing…') : status.upstream ? 'Push' : 'Publish', status.ahead > 0 && status.upstream ? `↑${status.ahead}` : null)}</button>
+  >{@render glyph('push', 'arrowUp')}{@render label(running('push') ? (status.upstream ? 'Pushing…' : 'Publishing…') : status.upstream ? 'Push' : 'Publish', status.ahead > 0 && status.upstream ? `↑${status.ahead}` : null)}</button>
   {/if}
 
   {#if variant !== 'sync' && showVerb('stash')}
@@ -511,10 +521,10 @@
       data-icon="stash"
       data-label="Stash"
       aria-label={compact ? 'Stash' : undefined}
-      disabled={busy !== '' || clean}
+      disabled={localBusy || clean}
       onclick={() => void stashOp('save')}
       title={clean ? 'Nothing to stash — the working tree is clean' : 'Stash working changes (including untracked files)'}
-    >{@render glyph('stash', 'stash')}{@render label(busy === 'stash' ? 'Stashing…' : 'Stash')}</button>
+    >{@render glyph('stash', 'stash')}{@render label(running('stash') ? 'Stashing…' : 'Stash')}</button>
   {/if}
 
   {#if variant !== 'sync' && showVerb('pop')}
@@ -526,14 +536,14 @@
         data-label="Pop"
         class="{compact ? 'icon-btn' : 'btn small ghost'} tbtn"
         aria-label={compact ? 'Pop' : undefined}
-        disabled={busy !== '' || nothingToPop}
+        disabled={localBusy || nothingToPop}
         onclick={() => void stashOp('pop')}
         title={nothingToPop ? 'There are no stashes' : 'Apply the newest stash and drop it'}
-      >{@render glyph('pop', 'archive')}{@render label(busy === 'pop' ? 'Popping…' : 'Pop', stashCount && stashCount > 1 ? stashCount : null)}</button>
+      >{@render glyph('pop', 'archive')}{@render label(running('pop') ? 'Popping…' : 'Pop', stashCount && stashCount > 1 ? stashCount : null)}</button>
       {#if header && !compact}
         <button
           class="btn small ghost tbtn caret"
-          disabled={busy !== '' || nothingToPop}
+          disabled={localBusy || nothingToPop}
           aria-haspopup="menu"
           onclick={stashMenu}
           title={nothingToPop ? 'There are no stashes' : 'Pop, apply or drop a stash'}
@@ -579,7 +589,7 @@
       data-label="Choose branch…"
       data-testid="git-detached-hint"
       aria-haspopup="menu"
-      disabled={busy !== ''}
+      disabled={localBusy}
       onclick={(e) => void chooseBranchMenu(e.currentTarget)}
       title="HEAD is detached — choose or create a branch to enable Pull and Push"
     >Detached HEAD · Choose branch…</button>
