@@ -104,10 +104,12 @@ class ConnectionListStore {
   private async fetch(wid: Id, seq: number): Promise<void> {
     this.loading = true;
     try {
+      // noDedupe: the client folds identical GETs into one, so a re-read after
+      // a write (an import, a save) would otherwise get a pre-write answer.
       const [rows, sections] = await Promise.all([
-        api.get<Connection[]>(`/workspaces/${wid}/connections`),
+        api.get<Connection[]>(`/workspaces/${wid}/connections`, undefined, { noDedupe: true }),
         // Sections are optional: a failure leaves a flat list, never an error.
-        api.get<ConnectionSection[]>(`/workspaces/${wid}/connection-sections`).catch(() => null),
+        api.get<ConnectionSection[]>(`/workspaces/${wid}/connection-sections`, undefined, { noDedupe: true }).catch(() => null),
       ]);
       if (seq !== this.seq) return;
       this.rows = rows.map((c) => this.withLocalOpened(c));

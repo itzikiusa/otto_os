@@ -177,8 +177,12 @@
     </div>
 
     <p class="note">
-      Otto will switch to <span class="mono em">{target}</span>, then merge
-      <span class="mono em">{source}</span>.
+      {#if status?.branch === target}
+        Otto will merge <span class="mono em">{source}</span> into <span class="mono em">{target}</span>.
+      {:else}
+        Otto will switch to <span class="mono em">{target}</span>, then merge
+        <span class="mono em">{source}</span>.
+      {/if}
     </p>
 
     <!-- strategy -->
