@@ -709,8 +709,9 @@ fn update_pr_spec() -> Value {
             "description":{"type":"string","description":"New pull request description / body in Markdown (omit to keep current)."}}}})
 }
 
-pub fn otto_tool_specs() -> Vec<Value> {
-    let mut specs = vec![
+/// The code-search and PR-draft tools that open the catalog.
+fn code_context_specs() -> [Value; 3] {
+    [
         json!({"name":"otto.search_codebase","mutating":false,"category":"Code & Context",
             "description":"Search a workspace's code for a literal query; returns file:line matches. Read-only, confined to the workspace root.",
             "inputSchema":{"type":"object","required":["workspace_id","query"],"properties":{
@@ -725,7 +726,11 @@ pub fn otto_tool_specs() -> Vec<Value> {
             "description":"Draft a PR title + description from a repo's diff vs a base branch. Drafts text only — does NOT open/publish a PR.",
             "inputSchema":{"type":"object","required":["base"],"properties":{
                 "repo_id":{"type":"string","description":REPO_REF_DESC},"base":{"type":"string"}}}}),
-    ];
+    ]
+}
+
+pub fn otto_tool_specs() -> Vec<Value> {
+    let mut specs: Vec<Value> = code_context_specs().into();
     specs.extend(approval_specs());
     specs.extend([
         // ================= Workflows =================
