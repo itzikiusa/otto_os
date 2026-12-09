@@ -117,8 +117,9 @@
       disabled={busy?.has(path)}
       data-row-key={key}
       onchange={(e) => { e.currentTarget.checked = isStaged; onstage([path], { section, key }); }}
-      title={verb}
+      title="{verb} (S)"
       aria-label="{verb} {path}"
+      aria-keyshortcuts="S"
     /></label>
     <button
       class="wp-name"
@@ -147,7 +148,8 @@
     </button>
     <button
       class="wp-discard"
-      title="{discardWord} this file…"
+      title="{discardWord} this file… (X)"
+      aria-keyshortcuts="X"
       aria-label="{section === 'untracked' ? 'Delete' : 'Discard'} {path}"
       onclick={() => ondiscard([path], path, { section, key })}
     >
