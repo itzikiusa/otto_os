@@ -89,6 +89,7 @@ const PORT: &str = "Port the code to another language. The request names the tar
      The plan names the exact command that will run the port. The Record step writes every case to invoke the program through {subject}, records the original with --subject set to the command that runs it now, and returns the plan's command as replay_subject; without one the run gets no replay check. The replay check runs the recorded cases with {subject} as that command, so builders make the port runnable by exactly that command. \
      Link the replay check only to the tasks after which the port can answer the recorded cases: every task when the original answers for units not yet ported, the last task when the port is a separate program. \
      Never paste recorded outputs into the port. Error kinds and exit codes must match the original; message text need not. \
+     Parity means the recorded cases and what the request names. Behaviour that belongs to the original's runtime (its environment variables, buffering, closed standard streams, interpreter version) is out of scope unless a recorded case or the request covers it: a reviewer who suspects another difference reports it as a case to add, not as a reason to send the task back. \
      When the target is Rust or Go and rust-anything or go-anything is on PATH, use it for function-level recording and make its gate command a check; in a performance run that ports hot functions, the same for fast-anything. Otherwise use ottod cases.";
 
 const MOONSHOT_SCAN: Step = (
@@ -649,6 +650,7 @@ mod tests {
             "through {subject}",
             "runnable by exactly that command",
             "Never paste recorded outputs",
+            "Parity means the recorded cases and what the request names",
             "Error kinds and exit codes must match",
             "rust-anything",
             "go-anything",
