@@ -1116,7 +1116,7 @@ impl ClickhouseDriver {
             };
             match outcome {
                 Ok(mut r) => {
-                    r.statement = Some(types::statement_preview(stmt));
+                    types::label_batch_entry(&mut r, stmt);
                     results.push(r);
                 }
                 Err(e) => {

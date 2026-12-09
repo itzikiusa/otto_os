@@ -2598,12 +2598,12 @@ async fn run_script(
                     result.auto_limited = auto_limited;
                     return Ok(result);
                 }
-                result.statement = Some(types::statement_preview(&stmt));
+                types::label_batch_entry(&mut result, &stmt);
                 let failed = result.errored || result.more_results.iter().any(|r| r.errored);
                 let trailing = std::mem::take(&mut result.more_results);
                 results.push(result);
                 results.extend(trailing.into_iter().map(|mut result| {
-                    result.statement = Some(types::statement_preview(&stmt));
+                    types::label_batch_entry(&mut result, &stmt);
                     result
                 }));
                 if failed {
@@ -3662,7 +3662,7 @@ async fn governed_read(
         if single {
             result.auto_limited = limited.limited.then_some(max_rows as u64)
         } else {
-            result.statement = Some(types::statement_preview(&span.text));
+            types::label_batch_entry(&mut result, &span.text);
         }
         results.push(result);
     }

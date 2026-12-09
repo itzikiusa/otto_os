@@ -251,6 +251,9 @@ export interface QueryResult {
   /** A ≤80-char single-line preview of the statement that produced THIS result —
    *  set only for the entries of a multi-statement batch (labels the switcher). */
   statement?: string | null;
+  /** The whole statement of a batch entry that returned a result set (C-290),
+   *  so its grid can be edited and refreshed; absent otherwise. */
+  full_statement?: string | null;
   /** True when this batch entry is the statement that FAILED: execution stopped
    *  here and `message` holds the engine error. A single-statement failure is an
    *  HTTP error instead, never this flag. */

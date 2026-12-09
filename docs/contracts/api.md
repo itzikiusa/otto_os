@@ -1675,7 +1675,9 @@ one). `QueryResult` gained (all back-compat, omitted when empty/default):
 `more_results: QueryResult[]` — the later statements' results, in order; the
 **top-level fields describe the FIRST statement**. `statement?` — a ≤80-char
 single-line preview label, set on each entry of a batch (not for a single
-statement). `errored?: bool` — set on the terminal entry when a statement fails:
+statement). `full_statement?` — the whole statement of a batch entry that
+returned a result set (MySQL/PostgreSQL/ClickHouse; C-290), so its grid can be
+edited and refreshed. `errored?: bool` — set on the terminal entry when a statement fails:
 execution **stops there**, and the response is a `200` carrying the completed
 results plus that one errored entry (its `message` holds the engine error). A
 **single**-statement failure is still an HTTP error, unchanged. Cancel kills the

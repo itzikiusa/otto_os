@@ -2016,7 +2016,7 @@ async fn run_batch(
             Ok(mut r) => {
                 r.stats.duration_ms = started.elapsed().as_millis() as u64;
                 r.stats.row_count = r.rows.len();
-                r.statement = Some(types::statement_preview(stmt));
+                types::label_batch_entry(&mut r, stmt);
                 results.push(r);
             }
             Err(e) => {
@@ -2988,7 +2988,7 @@ async fn governed_read(
         if single {
             result.auto_limited = sql.limited.then_some(max_rows as u64)
         } else {
-            result.statement = Some(types::statement_preview(&span.text));
+            types::label_batch_entry(&mut result, &span.text);
         }
         results.push(result);
     }
