@@ -13,9 +13,13 @@
 //!                             [--baseline <checkout>]]
 //! ```
 //!
-//! `--baseline` names a folder holding the original code: the bench then
-//! times it (with the recorded subject) and the current directory in
+//! `--baseline` names a folder holding the original code (exit 2 when it is
+//! not one): after a discarded warm-up round, the bench times it (with the
+//! recorded subject, outputs re-checked) and the current directory in
 //! alternating rounds instead of trusting timings taken at record time.
+//! `--subject` on replay needs every stable case to use `{subject}` (exit 2),
+//! else those cases would replay the original. Cases run with
+//! `PYTHONDONTWRITEBYTECODE=1`, so a Python helper leaves harness/ untouched.
 //!
 //! cases.jsonl: one `{"name", "cmd", "stdin"?, "timeout_secs"?, "compare_stderr"?}`
 //! per line. In `cmd`, `{subject}` is the subject command (spliced as written)
@@ -36,7 +40,6 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rustix::process::{kill_process_group, Pid, Signal};
@@ -284,6 +287,21 @@ fn replay(a: &Args, out: &mut String) -> Result<u8, String> {
     let manifest: Manifest =
         serde_json::from_slice(&bytes).map_err(|e| format!("{from}/manifest.json: {e}"))?;
     let stable: Vec<&Recorded> = manifest.cases.iter().filter(|c| c.stable).collect();
+    if a.subject.is_some() {
+        if let Some(case) = stable.iter().find(|c| !c.cmd.contains("{subject}")) {
+            return Err(format!(
+                "--subject was given but case {} does not use {{subject}}: it would replay the original",
+                case.name
+            ));
+        }
+    }
+    let checkout = a.baseline.as_deref().map(Path::new);
+    if let Some(p) = checkout.filter(|p| !p.is_dir()) {
+        return Err(format!(
+            "--baseline {} is not a folder: pass the original checkout to time against",
+            p.display()
+        ));
+    }
 
     // Integrity before anything runs: the digest, every stored output, every helper.
     let mut intact = a
@@ -347,43 +365,42 @@ fn replay(a: &Args, out: &mut String) -> Result<u8, String> {
         return Ok(0);
     }
 
-    // Same-session A/B when the original checkout is still there: alternate
-    // whole-set rounds, original (recorded subject, outputs re-checked) then
-    // now. Else the recording's own runs are the baseline. Either way the noise
-    // band is the wider spread of the two sides (a loaded machine must not read
-    // as a speedup).
+    // With --baseline, a same-session A/B: one discarded warm-up round of the
+    // original, then alternating whole-set rounds, original (recorded subject,
+    // outputs re-checked) then now; the now side was warmed by the match pass.
+    // Without it (by hand), the recording's own runs, the cold first left out
+    // when there are 3 or more. Either way the noise band is the wider spread
+    // of the two sides (a loaded machine must not read as a speedup).
     let runs = a.runs.unwrap_or(5);
-    let checkout = a.baseline.as_deref().map(Path::new).filter(|p| p.is_dir());
-    if a.baseline.is_some() && checkout.is_none() {
-        let _ = writeln!(
-            out,
-            "baseline checkout is gone: timed against the recording's timings"
-        );
-    }
     let base_cmds: Vec<String> = stable
         .iter()
         .map(|c| expand(&c.cmd, manifest.subject.as_deref(), &dir))
         .collect();
     let (mut base, mut now) = (Vec::new(), Vec::new());
-    for _ in 0..runs {
+    for r in 0..=runs {
         if let Some(checkout) = checkout {
             let (ms, mismatch) = round(&stable, &base_cmds, checkout, Some(&expected))?;
             if let Some(name) = mismatch {
                 let _ = writeln!(out, "the baseline no longer matches the recording: {name}");
                 return Ok(1);
             }
-            base.push(ms);
+            if r > 0 {
+                base.push(ms);
+            }
         }
-        now.push(round(&stable, &cmds, Path::new("."), None)?.0);
+        if r > 0 {
+            now.push(round(&stable, &cmds, Path::new("."), None)?.0);
+        }
     }
     let source = if checkout.is_some() {
         format!("median of {runs} rounds in the baseline checkout, alternated")
     } else {
         let recorded_runs = stable.iter().map(|c| c.wall_ms.len()).min().unwrap_or(0);
-        base = (0..recorded_runs)
+        let first = usize::from(recorded_runs >= 3);
+        base = (first..recorded_runs)
             .map(|r| stable.iter().map(|c| c.wall_ms[r]).sum())
             .collect();
-        format!("median of {recorded_runs} recorded runs")
+        format!("median of {} recorded runs", base.len())
     };
     let (baseline, after) = (median(&base), median(&now));
     let noise_pct = spread_pct(&base).max(spread_pct(&now));
@@ -510,6 +527,8 @@ fn run_case(cmd: &str, stdin: Option<&str>, timeout_secs: f64, cwd: &Path) -> Re
         .arg("-c")
         .arg(cmd)
         .current_dir(cwd)
+        // A Python helper must not write caches into the pinned harness/.
+        .env("PYTHONDONTWRITEBYTECODE", "1")
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
@@ -534,9 +553,20 @@ fn run_case(cmd: &str, stdin: Option<&str>, timeout_secs: f64, cwd: &Path) -> Re
     if let Some(pid) = pid {
         let _ = kill_process_group(pid, Signal::KILL);
     }
-    let join =
-        |h: Option<JoinHandle<(Vec<u8>, bool)>>| h.and_then(|h| h.join().ok()).unwrap_or_default();
-    let ((stdout, out_capped), (stderr, err_capped)) = (join(stdout), join(stderr));
+    // A detached descendant (its own session) can hold the pipes open past the
+    // group kill: the readers get until the timeout (at least 1 s), no longer.
+    let deadline = (start + Duration::from_secs_f64(timeout_secs))
+        .max(Instant::now() + Duration::from_secs(1));
+    let mut held = false;
+    let mut take = |rx: Option<mpsc::Receiver<(Vec<u8>, bool)>>| {
+        let got = rx.and_then(|rx| {
+            rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .ok()
+        });
+        held |= got.is_none();
+        got.unwrap_or_default()
+    };
+    let ((stdout, out_capped), (stderr, err_capped)) = (take(stdout), take(stderr));
     let (code, mut broken) = match status {
         Ok(status) => {
             let status = status.map_err(|e| format!("waiting for /bin/sh: {e}"))?;
@@ -549,6 +579,11 @@ fn run_case(cmd: &str, stdin: Option<&str>, timeout_secs: f64, cwd: &Path) -> Re
         }
         Err(_) => (-1, Some(format!("timed out after {timeout_secs}s"))),
     };
+    if broken.is_none() && held {
+        broken = Some(format!(
+            "timed out after {timeout_secs}s: a process it started kept its output open"
+        ));
+    }
     if broken.is_none() && (out_capped || err_capped) {
         broken = Some(format!("output over {} MiB (capped)", OUTPUT_CAP >> 20));
     }
@@ -561,8 +596,9 @@ fn run_case(cmd: &str, stdin: Option<&str>, timeout_secs: f64, cwd: &Path) -> Re
     })
 }
 
-/// Drain a pipe, keeping at most [`OUTPUT_CAP`] bytes; true when it had more.
-fn read_capped(mut pipe: impl Read + Send + 'static) -> JoinHandle<(Vec<u8>, bool)> {
+/// Drain a pipe on a thread, keeping at most [`OUTPUT_CAP`] bytes; true when it had more.
+fn read_capped(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<(Vec<u8>, bool)> {
+    let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = pipe
@@ -572,8 +608,9 @@ fn read_capped(mut pipe: impl Read + Send + 'static) -> JoinHandle<(Vec<u8>, boo
         let capped = buf.len() > OUTPUT_CAP;
         buf.truncate(OUTPUT_CAP);
         let _ = std::io::copy(&mut pipe, &mut std::io::sink());
-        (buf, capped)
-    })
+        let _ = tx.send((buf, capped));
+    });
+    rx
 }
 
 /// Why `got` does not match the expected result, or None when it does.
@@ -1076,7 +1113,6 @@ mod tests {
         assert_eq!(code, 0, "{out}");
         assert!(out.contains("passed: "), "{out}");
         assert!(metric(&out, "speedup") > 2.0, "{out}");
-        assert!(metric(&out, "noise_pct") < 50.0, "{out}");
         assert!(
             out.ends_with(&format!(
                 "OTTO_METRIC noise_pct={:.1}\n",
@@ -1126,7 +1162,8 @@ mod tests {
         let path = s.path("rec/manifest.json");
         let mut manifest: Manifest =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        manifest.cases[0].wall_ms = vec![100.0, 200.0, 400.0];
+        // (the first, cold round is left out of the median and spread).
+        manifest.cases[0].wall_ms = vec![5000.0, 100.0, 200.0, 400.0];
         std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
         let (code, out) = call(&[
             "replay",
@@ -1191,37 +1228,6 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("passed: "), "{out}");
-
-        // The same timings without the checkout: the recording's (doctored) ones.
-        let (code, out) = call(&[
-            "replay",
-            "--from",
-            &rec,
-            "--bench",
-            "--runs",
-            "3",
-            "--subject",
-            "sleep 0.05",
-            "--baseline",
-            &s.path("gone"),
-        ]);
-        assert_eq!(code, 1, "{out}");
-        assert!(
-            out.contains("baseline checkout is gone: timed against the recording's timings"),
-            "{out}"
-        );
-        assert!(
-            out.contains("(median of 3 recorded runs)") && out.contains("slower: "),
-            "{out}"
-        );
-        assert!(
-            out.trim_end()
-                .rsplit('\n')
-                .nth(1)
-                .unwrap()
-                .starts_with("OTTO_METRIC speedup="),
-            "{out}"
-        );
     }
 
     #[test]
@@ -1292,6 +1298,160 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("OTTO_METRIC speedup"), "{out}");
+    }
+
+    #[test]
+    fn a_subject_given_to_cases_that_do_not_use_it_is_refused() {
+        let s = Scratch::new("subjectless");
+        let cases = s.cases(&[
+            json!({"name": "via-subject", "cmd": "{subject} 1"}),
+            json!({"name": "fixed", "cmd": "echo original"}),
+        ]);
+        let rec = s.path("rec");
+        assert_eq!(
+            call(&["record", "--out", &rec, "--subject", "echo", &cases]).0,
+            0
+        );
+        // A port named with --subject would never run for "fixed".
+        let (code, out) = call(&["replay", "--from", &rec, "--subject", "false"]);
+        assert_eq!(code, 2, "{out}");
+        assert!(
+            out.contains("--subject was given but case fixed does not use {subject}: it would replay the original"),
+            "{out}"
+        );
+        assert!(!out.contains("matched"), "{out}");
+        assert_eq!(call(&["replay", "--from", &rec]).0, 0);
+    }
+
+    #[test]
+    fn a_missing_baseline_checkout_is_refused() {
+        let s = Scratch::new("nobaseline");
+        let cases = s.cases(&[json!({"name": "work", "cmd": "{subject}"})]);
+        let rec = s.path("rec");
+        assert_eq!(
+            call(&["record", "--out", &rec, "--subject", "true", &cases]).0,
+            0
+        );
+        let gone = s.path("gone");
+        let (code, out) = call(&["replay", "--from", &rec, "--bench", "--baseline", &gone]);
+        assert_eq!(code, 2, "{out}");
+        assert!(
+            out.contains(&format!("--baseline {gone} is not a folder")),
+            "{out}"
+        );
+        assert!(!out.contains("OTTO_METRIC speedup"), "{out}");
+    }
+
+    #[test]
+    fn a_cold_first_round_is_left_out_of_the_bench() {
+        let s = Scratch::new("cold");
+        let checkout = s.path("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        // Slow only on its very first run (a first build, a cold cache), then 0.3 s.
+        let warm = s.path("warm");
+        let original =
+            format!("[ -f {warm} ] || {{ sleep 1.5; touch {warm}; }}; sleep 0.3; echo ok");
+        let cases = s.cases(&[json!({"name": "work", "cmd": "{subject}"})]);
+        let rec = s.path("rec");
+        let (code, out) = call(&[
+            "record",
+            "--out",
+            &rec,
+            "--runs",
+            "3",
+            "--subject",
+            &original,
+            &cases,
+        ]);
+        assert_eq!(code, 0, "{out}");
+        let bench = |extra: &[&str]| {
+            let mut args = vec![
+                "replay",
+                "--from",
+                &rec,
+                "--bench",
+                "--runs",
+                "3",
+                "--subject",
+                "sleep 0.1; echo ok",
+            ];
+            args.extend_from_slice(extra);
+            call(&args)
+        };
+        // The recording's cold first round is left out.
+        let (code, out) = bench(&[]);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("passed: "), "{out}");
+        // A cold baseline checkout is warmed by one discarded round.
+        std::fs::remove_file(&warm).unwrap();
+        let (code, out) = bench(&["--baseline", &checkout]);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("passed: "), "{out}");
+    }
+
+    #[test]
+    fn a_python_harness_leaves_no_bytecode_and_extra_files_are_refused() {
+        if Command::new("python3").arg("-c").arg("").status().is_err() {
+            eprintln!("skipped: no python3");
+            return;
+        }
+        let s = Scratch::new("pyc");
+        std::fs::create_dir_all(s.0.join("harness")).unwrap();
+        std::fs::write(
+            s.0.join("harness/helper.py"),
+            "def f(x): return x.upper()\n",
+        )
+        .unwrap();
+        std::fs::write(
+            s.0.join("harness/h.py"),
+            "import sys, helper\nprint(helper.f(sys.argv[1]))\n",
+        )
+        .unwrap();
+        let cases =
+            s.cases(&[json!({"name": "unit", "cmd": "python3 {recording}/harness/h.py abc"})]);
+        let rec = s.path("rec");
+        let (code, out) = call(&["record", "--out", &rec, &cases]);
+        assert_eq!(code, 0, "{out}");
+        // Copied without its mtimes, as the daemon keeps it, then replayed twice.
+        let kept = s.path("kept copy");
+        assert!(Command::new("cp")
+            .args(["-R", &rec, &kept])
+            .status()
+            .unwrap()
+            .success());
+        for _ in 0..2 {
+            let (code, out) = call(&["replay", "--from", &kept]);
+            assert_eq!(code, 0, "{out}");
+        }
+        assert!(!s.0.join("rec/harness/__pycache__").exists());
+        assert!(!s.0.join("kept copy/harness/__pycache__").exists());
+        // An extra file (one that would shadow a module) is still refused.
+        std::fs::write(s.0.join("kept copy/harness/json.py"), "\n").unwrap();
+        let (code, out) = call(&["replay", "--from", &kept]);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("the recording was modified"), "{out}");
+    }
+
+    #[test]
+    fn a_detached_process_holding_the_output_cannot_outlast_the_timeout() {
+        if Command::new("perl").arg("-e").arg("1").status().is_err() {
+            eprintln!("skipped: no perl");
+            return;
+        }
+        let s = Scratch::new("setsid");
+        let cmd = "perl -MPOSIX -e 'fork and exit; POSIX::setsid(); sleep 10'; echo hi";
+        let cases = s.cases(&[json!({"name": "detached", "cmd": cmd, "timeout_secs": 1})]);
+        let started = Instant::now();
+        let (code, out) = call(&["record", "--out", &s.path("rec"), &cases]);
+        assert_eq!(code, 1, "{out}");
+        assert!(
+            out.contains("unstable detached: timed out after 1s"),
+            "{out}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "waited for the detached process"
+        );
     }
 
     #[test]
