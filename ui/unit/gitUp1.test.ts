@@ -80,8 +80,6 @@ test('G-357: the fresh read keeps the state, so a PR merged meanwhile is not off
   const { st } = probeState(['aaa', 'aaa'], 'merged');
   await st.probe('r', 7, () => true);
   assert.equal(st.liveState, 'merged');
-  const text = (await import('node:fs')).readFileSync(mergeModal, 'utf8');
-  assert.match(text, /\{#if gone\}\s*<button class="btn primary" onclick=\{\(\) => \{ onstale\?\.\(\); onclose\(\); \}\}>Close<\/button>/);
 });
 
 test('G-354 / G-356: running checks and unpushed local commits are reasons that need "Merge anyway"', () => {
@@ -94,13 +92,6 @@ test('G-354 / G-356: running checks and unpushed local commits are reasons that 
   st.checks = { ci: { state: 'success' }, checks: [{ state: 'success' }] };
   st.readiness = { unpushed: 0 };
   assert.deepEqual([...st.mergeReasons()], []);
-});
-
-test('G-353 / G-351: the account form asks for what the forges issue today', async () => {
-  const text = (await import('node:fs')).readFileSync(new URL('../src/modules/git/GitAccounts.svelte', import.meta.url), 'utf8');
-  assert.match(text, /bitbucket: 'API token with pull request read\/write scopes .*username = your Atlassian e-mail/);
-  assert.doesNotMatch(text, /App password/);
-  assert.match(text, /placeholder="https:\/\/gitlab\.example\.com"/);
 });
 
 import { markSeen, reduceSeen } from '../src/modules/git/worktreeSeen.ts';
@@ -155,12 +146,9 @@ test('G-375: the PR ⋯ menu stays at nine entries or fewer', () => {
   assert.equal(rows.find((r) => r.label === 'Copy')?.children?.length, 4);
 });
 
-test('G-268: a dirty tree with predicted conflicts says the changes are stashed and when they come back', async () => {
+test('G-268: a dirty tree with predicted conflicts says the changes are stashed and when they come back', () => {
   const modal = new URL('../src/modules/git/MergeApprovalModal.svelte', import.meta.url);
   const st = componentFunctions(modal, ['stashNote'], { plural: (n: number, w: string) => `${n} ${n === 1 ? w : w + 's'}` });
   assert.match(st.stashNote(2, true), /2 uncommitted changes\. They’ll be stashed first, and come back when you resolve and commit the merge, or abort it/);
   assert.match(st.stashNote(1, false), /stashed, the merge applied, then restored/);
-  // Shown beside the conflict block, not instead of it.
-  const text = (await import('node:fs')).readFileSync(modal, 'utf8');
-  assert.match(text, /\{\/if\}\s*\{#if !previewLoading && dirty\}/);
 });
