@@ -71,6 +71,8 @@ export interface ConfirmSecurityTarget {
   addresses: string[];
   allow_private: boolean;
   acknowledged: true;
+  /** A production target is confirmed by typing its host name. */
+  typed_host?: string | null;
 }
 
 export interface SecurityLoginSpec {
@@ -82,21 +84,21 @@ export interface SecurityLoginSpec {
   body_template: string;
   /** Non-secret template values (e.g. `brand_id`). */
   vars: Record<string, string>;
-  extract: { from: 'json' | 'header' | 'cookie'; path_or_name: string };
+  /** `name`: a JSON path (`$.data.token`), a header name or a cookie name. */
+  extract: { from: 'json' | 'header' | 'cookie'; name: string };
 }
 
 export interface SecurityInject {
   as: 'bearer' | 'header' | 'cookie';
-  /** Header or cookie name; unused for bearer. */
-  name?: string | null;
+  /** Header or cookie name; empty for bearer. */
+  name: string;
 }
 
 export interface SecurityLastLogin {
   at: string;
   ok: boolean;
-  token_kind?: 'jwt' | 'opaque' | null;
-  expires_at?: string | null;
-  error?: string | null;
+  status: number | null;
+  detail: string;
 }
 
 /** An account as GET returns it: `has_secret` and a masked hint, never the value. */
@@ -110,8 +112,8 @@ export interface SecurityAuthProfile {
   inject: SecurityInject;
   logout_paths: string[];
   has_secret: boolean;
-  /** e.g. `pl…@…`. */
-  username_hint: string | null;
+  /** e.g. `pl…@…`; empty when there is none. */
+  username_hint: string;
   last_login: SecurityLastLogin | null;
   created_at: string;
   updated_at: string;
@@ -134,12 +136,14 @@ export interface UpsertAuthProfile {
 /** `POST /security-profiles/{id}/test`: what the login gave, never the token. */
 export interface LoginTestResult {
   ok: boolean;
+  /** What happened, in words (the failure reason when `ok` is false). */
+  detail: string;
   status: number | null;
   token_found_in: string | null;
   token_kind: 'jwt' | 'opaque' | null;
-  length: number | null;
-  jwt?: { alg: string; exp: string | null; claims_keys: string[] } | null;
-  error?: string | null;
+  length: number;
+  /** `exp` in Unix seconds. */
+  jwt: { alg: string; exp: number | null; claims_keys: string[] } | null;
 }
 
 export type SecurityCheckKey = 'sast' | 'deps' | 'secrets' | 'iac' | 'dast' | 'nuclei' | 'zap';
@@ -161,6 +165,8 @@ export interface SecurityRunConfig {
   repos: string[];
   /** false = report only (the default). */
   fix: boolean;
+  /** Written by the daemon at start from the stored confirmations; ignored on input. */
+  authorization?: string;
 }
 
 /** `ThreadFlowFinding.meta` of a security finding. */
@@ -177,21 +183,22 @@ export interface SecurityFindingMeta {
 /** One redacted line of the run's request log. */
 export interface SecurityRequestRecord {
   request_id: string;
-  session_id: Id | null;
+  at: string;
+  /** The thread that asked, or the daemon job. */
+  caller: string;
   target: string;
   /** `[profile:name]` or null when sent without a credential. */
   profile: string | null;
   method: string;
   path: string;
   status: number | null;
+  error: string | null;
   request_bytes: number;
   response_bytes: number;
   elapsed_ms: number;
-  at: string;
-  response_headers: Record<string, string>;
-  /** ≤ 8 KiB, redacted. */
-  response_excerpt: string;
-  error?: string | null;
+  note: string;
+  /** Redacted response excerpt, ≤ 8 KiB. */
+  excerpt: string;
 }
 
 export type SecurityReportFormat = 'sarif' | 'markdown' | 'json';

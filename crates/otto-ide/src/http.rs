@@ -25,6 +25,8 @@ mod security_active;
 mod security_dast;
 #[path = "http/security_edge.rs"]
 mod security_edge;
+#[path = "http/security_targets.rs"]
+pub mod security_targets;
 #[path = "http/spring_boot.rs"]
 mod spring_boot;
 #[path = "http/sse_framing.rs"]
@@ -231,6 +233,35 @@ pub fn api_router(ctx: Arc<dyn IdeCtx>) -> Router {
                 .route(
                     "/ide/projects/{id}/security/dast/schedule",
                     put(security_active::allow).delete(security_active::revoke),
+                )
+                // Security Review targets and accounts (person-only writes).
+                .route(
+                    "/workspaces/{wid}/security-targets",
+                    get(security_targets::list).post(security_targets::create),
+                )
+                .route(
+                    "/security-targets/{id}",
+                    put(security_targets::update).delete(security_targets::remove),
+                )
+                .route(
+                    "/security-targets/{id}/resolve",
+                    post(security_targets::resolve),
+                )
+                .route(
+                    "/security-targets/{id}/confirm",
+                    post(security_targets::confirm),
+                )
+                .route(
+                    "/security-targets/{id}/profiles",
+                    post(security_targets::create_profile),
+                )
+                .route(
+                    "/security-profiles/{id}",
+                    put(security_targets::update_profile).delete(security_targets::delete_profile),
+                )
+                .route(
+                    "/security-profiles/{id}/test",
+                    post(security_targets::test_profile),
                 )
                 .route("/ide/projects/{id}/security/edge", get(security_edge::list))
                 .route(

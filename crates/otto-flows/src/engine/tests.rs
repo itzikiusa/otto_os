@@ -171,6 +171,7 @@ impl FlowAgentExecutor for MockFlowExecutor {
 
 mod multirepo;
 mod record;
+mod security;
 
 /// An in-memory database with the Thread Flow migrations.
 async fn flow_pool() -> sqlx::SqlitePool {
@@ -187,6 +188,7 @@ async fn flow_pool() -> sqlx::SqlitePool {
         include_str!("../../../otto-state/migrations/0258_thread_flow_event_indexes.sql"),
         include_str!("../../../otto-state/migrations/0260_thread_flow_checks.sql"),
         include_str!("../../../otto-state/migrations/0263_thread_flow_attachments.sql"),
+        include_str!("../../../otto-state/migrations/0265_thread_flow_finding_verdicts.sql"),
     ] {
         sqlx::raw_sql(ddl).execute(&pool).await.unwrap();
     }

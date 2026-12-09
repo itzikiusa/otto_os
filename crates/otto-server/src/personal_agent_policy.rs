@@ -544,6 +544,10 @@ const READ_ONLY_POST_ALLOW: &[&str] = &[
     "/jenkins/controllers/{}/lint",
     // A flow worker's run of its own api check (`otto.run_flow_api_check`).
     "/thread-flows/checks/{}/api-run",
+    // A Security Review thread's test cases (`otto.security_run_cases`):
+    // Otto sends them within the run's confirmed set-up; the run is
+    // report-only unless the person enabled fixes.
+    "/thread-flows/runs/{}/security/cases",
 ];
 
 fn template_matches(pattern: &str, template: &str) -> bool {

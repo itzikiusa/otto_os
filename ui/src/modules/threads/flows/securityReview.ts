@@ -263,14 +263,14 @@ export function profileDraft(p?: SecurityAuthProfile | null, role: SecurityProfi
     body_template: l?.body_template ?? '{"username":"{{username}}","password":"{{password}}"}',
     vars: Object.entries(l?.vars ?? {}).map(([k, v]) => `${k}=${v}`).join('\n'),
     extract_from: l?.extract.from ?? 'json',
-    extract_name: l?.extract.path_or_name ?? '$.token',
+    extract_name: l?.extract.name ?? '$.token',
     inject_as: p?.inject.as ?? 'bearer',
     inject_name: p?.inject.name ?? '',
     username: '',
     password: '',
     value: '',
     has_secret: p?.has_secret ?? false,
-    username_hint: p?.username_hint ?? null,
+    username_hint: p?.username_hint || null,
   };
 }
 
@@ -304,10 +304,10 @@ export function profileUpsert(d: ProfileDraft): UpsertAuthProfile {
             const i = l.indexOf('=');
             return i > 0 ? [[l.slice(0, i).trim(), l.slice(i + 1).trim()]] : [];
           })),
-          extract: { from: d.extract_from, path_or_name: d.extract_name.trim() },
+          extract: { from: d.extract_from, name: d.extract_name.trim() },
         }
       : null,
-    inject: { as: d.inject_as, name: d.inject_as === 'bearer' ? null : d.inject_name.trim() },
+    inject: { as: d.inject_as, name: d.inject_as === 'bearer' ? '' : d.inject_name.trim() },
   };
   if (login && d.username && d.password) out.secret = { username: d.username, password: d.password };
   if (!login && d.value) out.secret = { value: d.value };

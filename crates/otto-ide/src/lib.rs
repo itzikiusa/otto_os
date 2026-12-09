@@ -46,6 +46,8 @@ use otto_core::auth::{BoxFuture, RoleChecker};
 use otto_core::domain::User;
 use otto_core::secrets::SecretStore;
 use otto_core::{Id, Result};
+/// The security engine, for the host glue that owns no direct dependency.
+pub use otto_security;
 use otto_state::DbPool;
 
 pub use lsp_service::extract_go_file_build_tags;
@@ -206,6 +208,9 @@ pub struct IdeEngine {
     pub history: local_history::LocalHistoryStore,
     pub projects: projects::ProjectStore,
     pub security: Arc<otto_security::SecurityScans>,
+    /// The Security Review's guarded client: one per daemon (it holds the
+    /// in-memory sessions, limiters and run budgets).
+    review: std::sync::OnceLock<Arc<otto_security::review::SecurityClient>>,
     pub lsp_pool: Arc<lsp_host::pool::LspPool>,
     pub db_watch: db_watch::DbWatchRegistry,
     /// Live DB Watches (`db_watch/watch.rs`).
@@ -250,6 +255,7 @@ impl IdeEngine {
             security: Arc::new(otto_security::SecurityScans::new(
                 &data_dir.join("toolchains"),
             )),
+            review: std::sync::OnceLock::new(),
             lsp_pool,
             db_watch: db_watch::DbWatchRegistry::new(),
             watches: db_watch::WatchRegistry::new(),
@@ -258,6 +264,23 @@ impl IdeEngine {
             notebooks: notebooks::NotebookManager::new(),
             data_dir,
         }
+    }
+
+    /// The daemon's one Security Review client (created on first use).
+    pub fn review_client(
+        &self,
+        pool: &DbPool,
+        secrets: &Arc<dyn SecretStore>,
+    ) -> Arc<otto_security::review::SecurityClient> {
+        self.review
+            .get_or_init(|| {
+                Arc::new(otto_security::review::SecurityClient::new(
+                    pool.clone(),
+                    secrets.clone(),
+                    self.data_dir.clone(),
+                ))
+            })
+            .clone()
     }
 
     /// Live root PIDs of active local IDE runs and DAP debug sessions, used by

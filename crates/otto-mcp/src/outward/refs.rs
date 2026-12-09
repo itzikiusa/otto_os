@@ -310,6 +310,9 @@ pub fn pin_global(tool: &str) -> bool {
         // A flow verifier runs its check AS the calling worker session: the
         // route refuses any session that is not that flow's own worker.
         || tool == "run_flow_api_check"
+        // Security Review tools act AS the calling flow thread (the route
+        // refuses a thread of any other run).
+        || tool == "security_run_cases"
         || tool.starts_with("aws_")
         || tool.starts_with("k8s_")
         || tool.starts_with("sim_")

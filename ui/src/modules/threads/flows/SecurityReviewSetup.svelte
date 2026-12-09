@@ -124,7 +124,8 @@
 
   const confirmTarget = (c: NonNullable<typeof confirming>): Promise<void> =>
     act('Couldn’t confirm the target', async () => {
-      replace(await confirmSecurityTarget(c.target.id, { addresses: c.res.addresses, allow_private: c.allowPrivate, acknowledged: true }));
+      const typed_host = c.target.environment === 'production' ? c.typed.trim() : null;
+      replace(await confirmSecurityTarget(c.target.id, { addresses: c.res.addresses, allow_private: c.allowPrivate, acknowledged: true, typed_host }));
       confirming = null;
       toasts.success(`${c.target.name} confirmed`, `Requests may go to ${c.res.addresses.join(', ')} for 30 days.`);
     });
@@ -157,14 +158,14 @@
       const r = await testSecurityProfile(id);
       tests = { ...tests, [id]: r };
       // The daemon recorded the attempt on the profile: reflect it so the gate sees a failure.
-      replace({ ...t, profiles: t.profiles.map((p) => (p.id === id ? { ...p, last_login: { at: new Date().toISOString(), ok: r.ok, token_kind: r.token_kind, error: r.error } } : p)) });
+      replace({ ...t, profiles: t.profiles.map((p) => (p.id === id ? { ...p, last_login: { at: new Date().toISOString(), ok: r.ok, status: r.status, detail: r.detail } } : p)) });
     });
 
   const testLine = (r: LoginTestResult): string =>
     r.ok
-      ? [`Logged in (${r.status ?? '—'})`, r.token_found_in && `token in ${r.token_found_in}`, r.token_kind, r.length && `${r.length} chars`, r.jwt && `alg ${r.jwt.alg}`, r.jwt?.exp && `expires ${r.jwt.exp}`]
+      ? [`Logged in (${r.status ?? '—'})`, r.token_found_in && `token in ${r.token_found_in}`, r.token_kind, r.length && `${r.length} chars`, r.jwt && `alg ${r.jwt.alg}`, r.jwt?.exp && `expires ${new Date(r.jwt.exp * 1000).toISOString()}`]
           .filter(Boolean).join(' · ')
-      : `Login failed${r.status ? ` (${r.status})` : ''}${r.error ? `: ${r.error}` : ''}`;
+      : `Login failed${r.status ? ` (${r.status})` : ''}${r.detail ? `: ${r.detail}` : ''}`;
 
   function start(): void {
     if (block) return;

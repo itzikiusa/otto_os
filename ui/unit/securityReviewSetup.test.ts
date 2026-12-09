@@ -24,9 +24,9 @@ const later = '2027-01-08T12:00:00Z';
 function profile(extra: Record<string, unknown> = {}) {
   return {
     id: 'p1', target_id: 't1', name: 'playerA', role: 'primary', kind: 'login',
-    login: { method: 'POST', path: '/login', content_type: 'application/json', body_template: '{"u":"{{username}}","p":"{{password}}"}', vars: { brand_id: '12' }, extract: { from: 'json', path_or_name: '$.token' } },
-    inject: { as: 'bearer', name: null }, logout_paths: [], has_secret: true, username_hint: 'pl…@…',
-    last_login: { at: 't', ok: true }, created_at: 't', updated_at: 't', ...extra,
+    login: { method: 'POST', path: '/login', content_type: 'application/json', body_template: '{"u":"{{username}}","p":"{{password}}"}', vars: { brand_id: '12' }, extract: { from: 'json', name: '$.token' } },
+    inject: { as: 'bearer', name: '' }, logout_paths: [], has_secret: true, username_hint: 'pl…@…',
+    last_login: { at: 't', ok: true, status: 200, detail: '' }, created_at: 't', updated_at: 't', ...extra,
   } as never;
 }
 function target(extra: Record<string, unknown> = {}) {

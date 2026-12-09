@@ -76,7 +76,7 @@ pub fn call_timeout(tool: &str, args: &Value) -> Duration {
                 .min(60_000);
             ms / 1000 + 15
         }
-        "api_run_automation" | "run_flow_api_check" => 180,
+        "api_run_automation" | "run_flow_api_check" | "security_run_cases" => 180,
         // The statement's own engine deadline (`QUERY_DB_TIMEOUT_MS`) + margin.
         "query_db" => QUERY_DB_TIMEOUT_MS / 1000 + 15,
         "k8s_logs" | "k8s_action" | "aws_athena_query" | "aws_athena_get_query" => 75,

@@ -322,6 +322,9 @@ pub struct FlowPresetConfig {
     pub explore_rounds: u32,
     /// Standing checks every run of the preset starts with (source `preset`).
     pub checks: Vec<PresetCheck>,
+    /// A Security Review's set-up (the `security-audit` preset); `None` is
+    /// the static source review.
+    pub security: Option<crate::security::SecurityRunConfig>,
 }
 
 /// A preset's standing check: the fields a person adds to a run by hand.
@@ -423,6 +426,7 @@ impl Default for FlowPresetConfig {
             min_gain_pct: 5.0,
             explore_rounds: 4,
             checks: Vec::new(),
+            security: None,
         }
     }
 }
@@ -879,6 +883,12 @@ pub struct ThreadFlowFinding {
     pub fixer_session_id: Option<Id>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// A Security Review's triage outcome; `None` in every other flow.
+    #[serde(default)]
+    pub verdict: Option<crate::security::Verdict>,
+    /// A security finding's severity, CWE/CVE, target, request ids, engine.
+    #[serde(default, deserialize_with = "null_or_default")]
+    pub meta: serde_json::Map<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -135,7 +135,7 @@
                     <LoadState what="this request" variant="compact" loading={r === undefined} error={typeof r === 'string' ? r : null} empty={typeof r !== 'object'} onretry={() => void loadRequest(id)}>
                       {#if typeof r === 'object'}
                         <p class="mono" dir="ltr">{r.method} {r.path} on {r.target} → {r.status ?? r.error ?? '—'} · {r.elapsed_ms} ms · {r.profile ?? 'no account'}</p>
-                        {#if r.response_excerpt}<pre class="ffv-pre" dir="ltr">{r.response_excerpt}</pre>{/if}
+                        {#if r.excerpt}<pre class="ffv-pre" dir="ltr">{r.excerpt}</pre>{/if}
                       {/if}
                     </LoadState>
                   </details>
