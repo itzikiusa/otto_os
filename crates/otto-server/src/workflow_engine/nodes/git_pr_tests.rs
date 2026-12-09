@@ -201,6 +201,29 @@ async fn git_pr_commits_a_dirty_worktrees_leftovers_once() {
     assert_eq!(git(checkout, &["rev-parse", "HEAD"]), main_head);
 }
 
+/// G-435: a worktree on a detached HEAD is neither swept nor pushed.
+#[tokio::test]
+async fn git_pr_skips_a_detached_worktree_without_sweeping() {
+    let f = Fixture::new().await;
+    let checkout = Path::new(&f.repo.path);
+    let wt = f._dir.path().join("wt");
+    git(
+        checkout,
+        &["worktree", "add", "-q", "--detach", &wt.to_string_lossy()],
+    );
+    std::fs::write(wt.join("feature.txt"), "agent work\n").unwrap();
+    let out = f
+        .execute(json!({"open": false, "provider": "no-such-cli",
+                        "repos": [{"repo_id": f.repo.id, "worktree": wt.to_string_lossy()}]}))
+        .await;
+    let err = out.expect_err("no PR from a detached HEAD");
+    assert!(
+        err.to_string().contains("source is a detached HEAD"),
+        "{err}"
+    );
+    assert_eq!(git(&wt, &["status", "--porcelain"]), "?? feature.txt");
+}
+
 /// R13: `open: true` with every repo's open refused (a repo with no git
 /// account, a forge 422) is a failure naming the reasons — never a success
 /// with `opened: false`. The node reaches this only after a real draft

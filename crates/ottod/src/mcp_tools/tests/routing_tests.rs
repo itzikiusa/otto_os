@@ -51,7 +51,10 @@ fn every_control_plane_tool_is_in_the_session_listing_as_specified() {
             .find(|s| s["name"] == full.as_str())
             .unwrap_or_else(|| panic!("{full}: a native twin with no catalog entry"));
         let tool = listed[governed_stdio_name(&full).as_str()];
-        let described = listing::stdio_description(spec["description"].as_str().unwrap());
+        let mut described = listing::stdio_description(spec["description"].as_str().unwrap());
+        if twin.note.is_some() {
+            described = described.replace(" — approval-gated.", ".");
+        }
         assert!(
             tool["description"]
                 .as_str()

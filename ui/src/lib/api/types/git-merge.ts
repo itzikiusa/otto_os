@@ -330,6 +330,8 @@ export interface NewPrCommentReq {
   /** Head sha of the diff the reviewer saw (anchors the comment; GitHub
    *  skips a PR round-trip). */
   commit_id?: string | null;
+  /** A renamed file's origin path (default `path`; GitLab needs it). */
+  old_path?: string | null;
 }
 
 /** Body for PATCH /repos/{id}/prs/{number}/comments/{cid} — `{cid}` is the

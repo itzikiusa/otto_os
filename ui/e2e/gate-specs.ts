@@ -15,6 +15,10 @@
 /** Critical desktop-*.spec.ts startup & core-flow specs (Chromium, 1 shard). */
 export const DESKTOP_GATE_SPECS = [
   'desktop-accounts.spec.ts',
+  // Git (G-565): commit card, hunk staging bytes, conflict resolver — ~17 s.
+  'desktop-git-commit-card.spec.ts',
+  'desktop-git-conflict-resolver.spec.ts',
+  'desktop-git-hunk-staging.spec.ts',
   'desktop-session-menu.spec.ts',
   'desktop-shell-reopen.spec.ts',
   'desktop-shell.spec.ts',

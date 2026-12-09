@@ -170,6 +170,21 @@ pub(in crate::workflow_engine) async fn execute(
             .worktree_hooks_skipped()
             .await
             .then(|| skipped_hooks_note(&repo.name));
+        // A PR needs a work branch: never sweep or push a detached HEAD or
+        // the target branch itself (G-435).
+        let cur = otto_git::LocalGit::new(&wt)
+            .current_branch()
+            .await
+            .unwrap_or_default();
+        if cur == "HEAD" || base.as_deref() == Some(cur.as_str()) {
+            let what = if cur == "HEAD" {
+                "a detached HEAD"
+            } else {
+                "the target branch"
+            };
+            notes.push(format!("{}: source is {what} — no PR", repo.name));
+            continue;
+        }
         // Canonical compare: `<repo>/` is still the person's checkout (G-300).
         if !crate::modules::review::same_dir(&wt, &repo.path) {
             match otto_git::LocalGit::new(&wt)
@@ -279,15 +294,21 @@ pub(in crate::workflow_engine) async fn execute(
             ));
             continue;
         }
-        match wt_git.push(push_token).await {
+        match wt_git
+            .push_with(push_token, Some(&draft.source_branch), false)
+            .await
+        {
             Ok(_) => logs.push(format!(
                 "git_pr: pushed {} to remote for {}",
                 draft.source_branch, repo.name
             )),
-            Err(e) => notes.push(format!(
-                "{}: push of {} failed: {e}",
-                repo.name, draft.source_branch
-            )),
+            Err(e) => {
+                notes.push(format!(
+                    "{}: push of {} failed: {e}",
+                    repo.name, draft.source_branch
+                ));
+                continue;
+            }
         }
         let req = otto_core::api::CreatePrReq {
             title: draft.title.clone(),

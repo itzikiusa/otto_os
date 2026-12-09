@@ -2158,8 +2158,7 @@
           "description": "Pull request number (otto_list_prs)."
         },
         "pr_number": {
-          "type": "integer",
-          "description": "Alias of `number`."
+          "type": "integer"
         }
       }
     },
@@ -2178,8 +2177,7 @@
           "description": "Pull request number (otto_list_prs)."
         },
         "pr_number": {
-          "type": "integer",
-          "description": "Alias of `number`."
+          "type": "integer"
         },
         "body": {
           "type": "string",
@@ -2192,6 +2190,19 @@
         "line": {
           "type": "integer",
           "description": "1-indexed line in `path` to anchor to."
+        },
+        "side": {
+          "type": "string",
+          "enum": [
+            "old",
+            "new"
+          ]
+        },
+        "old_line": {
+          "type": "integer"
+        },
+        "commit_id": {
+          "type": "string"
         },
         "in_reply_to": {
           "type": "string",
@@ -3241,8 +3252,7 @@
           "description": "Pull request number (otto.list_prs)."
         },
         "pr_number": {
-          "type": "integer",
-          "description": "Alias of `number`."
+          "type": "integer"
         },
         "title": {
           "type": "string",
@@ -3292,8 +3302,7 @@
           "description": "Pull request number (otto.list_prs)."
         },
         "pr_number": {
-          "type": "integer",
-          "description": "Alias of `number`."
+          "type": "integer"
         }
       }
     },
@@ -3309,8 +3318,7 @@
           "description": "Pull request number (otto.list_prs)."
         },
         "pr_number": {
-          "type": "integer",
-          "description": "Alias of `number`."
+          "type": "integer"
         },
         "summary": {
           "type": "boolean",
@@ -3342,8 +3350,7 @@
           "description": "Pull request number (otto.list_prs)."
         },
         "pr_number": {
-          "type": "integer",
-          "description": "Alias of `number`."
+          "type": "integer"
         },
         "strategy": {
           "type": "string",
@@ -3355,6 +3362,9 @@
         },
         "delete_source_branch": {
           "type": "boolean"
+        },
+        "expected_head_sha": {
+          "type": "string"
         }
       }
     },

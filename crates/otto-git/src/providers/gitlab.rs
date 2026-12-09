@@ -405,7 +405,7 @@ pub(crate) fn text_position(c: &NewPrCommentReq, path: &str, line: u32, mr: &Val
         "base_sha": vstr(mr, &["diff_refs", "base_sha"]),
         "start_sha": vstr(mr, &["diff_refs", "start_sha"]),
         "head_sha": vstr(mr, &["diff_refs", "head_sha"]),
-        "old_path": path,
+        "old_path": c.old_path.as_deref().unwrap_or(path),
         "new_path": path,
     });
     match c.side.unwrap_or_default() {

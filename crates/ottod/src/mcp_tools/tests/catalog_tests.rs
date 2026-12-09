@@ -433,3 +433,20 @@ fn query_db_reaches_sessions_through_the_governed_bridge() {
         );
     }
 }
+
+/// G-432: from a session `otto_comment_pr` posts on the session's own token,
+/// so its description must not promise an approval step.
+#[test]
+fn session_comment_pr_does_not_claim_an_approval_gate() {
+    let cat = tool_catalog_for_source(None);
+    let tool = cat["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "otto_comment_pr");
+    let d = tool.unwrap()["description"].as_str().unwrap();
+    assert!(
+        !d.contains("approval-gated") && d.contains("no approval"),
+        "{d}"
+    );
+}

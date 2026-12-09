@@ -348,7 +348,9 @@ impl Run<'_> {
     }
 }
 
-/// One hardened git call in `dir`: trimmed stdout, or stderr's last line.
+/// One hardened git call in `dir`: trimmed stdout, or stderr's first
+/// `error:`/`fatal:` line (else its last), e.g. "would be overwritten", not
+/// the closing "Aborting".
 async fn git(dir: &str, args: &[&str]) -> std::result::Result<String, String> {
     let out = otto_git::hardened_command()
         .current_dir(dir)
@@ -360,9 +362,43 @@ async fn git(dir: &str, args: &[&str]) -> std::result::Result<String, String> {
         return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
     }
     let err = String::from_utf8_lossy(&out.stderr);
-    Err(format!(
-        "git {}: {}",
-        args[0],
-        err.trim().lines().last().unwrap_or("failed")
-    ))
+    let mut lines = err.trim().lines();
+    let line = lines
+        .clone()
+        .find(|l| l.starts_with("error:") || l.starts_with("fatal:"))
+        .or_else(|| lines.next_back())
+        .unwrap_or("failed");
+    Err(format!("git {}: {line}", args[0]))
+}
+
+#[cfg(test)]
+mod tests {
+    /// G-448: a refused checkout names the cause, not git's closing "Aborting".
+    #[tokio::test]
+    async fn a_refused_checkout_reports_the_cause() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path().to_str().unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.email", "t@example.invalid"],
+            &["config", "user.name", "T"],
+        ] {
+            super::git(d, args).await.unwrap();
+        }
+        std::fs::write(tmp.path().join("a.txt"), "one").unwrap();
+        super::git(d, &["add", "a.txt"]).await.unwrap();
+        super::git(d, &["commit", "-q", "-m", "one"]).await.unwrap();
+        super::git(d, &["checkout", "-q", "-b", "other"])
+            .await
+            .unwrap();
+        std::fs::write(tmp.path().join("a.txt"), "two").unwrap();
+        super::git(d, &["commit", "-q", "-am", "two"])
+            .await
+            .unwrap();
+        std::fs::write(tmp.path().join("a.txt"), "dirty").unwrap();
+        let err = super::git(d, &["checkout", "-q", "main"])
+            .await
+            .unwrap_err();
+        assert!(err.contains("would be overwritten"), "{err}");
+    }
 }

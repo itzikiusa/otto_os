@@ -2469,15 +2469,19 @@ async fn provision_wf_worktrees(
     let mut failures: Vec<String> = Vec::new();
     let canon = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| std::path::PathBuf::from(p));
     for e in entries.iter_mut().filter(|e| e.error.is_none()) {
-        let (Some(repo_id), Some(base), Some(worktree)) = (&e.repo_id, &e.base, &e.worktree) else {
+        let (Some(repo_id), Some(worktree)) = (&e.repo_id, &e.worktree) else {
             continue;
         };
-        let base = base.trim();
+        let base = e.base.as_deref().unwrap_or_default().trim();
         let Ok(repo) = ctx.git_store.get_repo(repo_id).await else {
             continue;
         };
         // An entry already pointing at a dedicated worktree is left as-is.
-        if base.is_empty() || canon(worktree) != canon(&repo.path) {
+        if canon(worktree) != canon(&repo.path) {
+            continue;
+        }
+        if base.is_empty() {
+            failures.push(format!("no base branch for {}: name one", repo.name));
             continue;
         }
         if bases

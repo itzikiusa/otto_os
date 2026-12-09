@@ -91,7 +91,7 @@
       path: string,
       line: number,
       body: string,
-      anchor: { side: 'old' | 'new'; oldLine: number | null },
+      anchor: { side: 'old' | 'new'; oldLine: number | null; oldPath?: string | null },
     ) => Promise<void>;
     /** Reply to an existing thread (works on resolved threads too). */
     onReplyComment?: (parentId: string, body: string) => Promise<void>;
@@ -783,7 +783,7 @@
     if (!c || !onAddComment || composerText.trim() === '') return;
     composerBusy = true;
     try {
-      await onAddComment(c.path, c.line, composerText.trim(), { side: c.side, oldLine: c.oldLine });
+      await onAddComment(c.path, c.line, composerText.trim(), { side: c.side, oldLine: c.oldLine, oldPath: diff.files.find((f) => f.path === c.path)?.old_path });
       composerDrafts.delete(composerDraftKey(stateKey, c));
       // Only close the composer that was posted: the user may have opened
       // another line's composer (and typed into it) while this one posted.
