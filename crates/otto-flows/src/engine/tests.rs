@@ -6381,6 +6381,47 @@ async fn checks_without_their_command_get_a_repair_then_are_read_or_dropped() {
     }
 }
 
+/// A check command whose exit code the daemon cannot attest as one command
+/// (a heredoc, a chain) never passes: the plan is asked to rewrite it.
+#[tokio::test]
+async fn unattestable_check_commands_get_a_repair_with_the_reason() {
+    let executor = MockFlowExecutor::new(|turn, _| match turn.role {
+        AgentRole::Planner => json!({"summary":"plan","tasks":[],"checklist":[
+            {"title":"Prints totals","kind":"command","command":"python3 -B - <<'PY'\nprint(1)\nPY"},
+            {"title":"Builds","kind":"command","command":"go build -o w . && test -x ./w"},
+            {"title":"p95 is fast","kind":"metric","command":"bench | tail -1",
+                "metric":{"name":"p95","target":40,"unit":"ms","direction":"lower"}},
+            {"title":"UI tests pass","kind":"command","command":"cd ui && npm test"},
+        ]}),
+        _ => json!({"summary":"done"}),
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let req = request(
+        fs.path(),
+        vec![step("tasks", StepKind::TaskList)],
+        json!({}),
+    );
+    let run = svc.start("w".into(), "u".into(), req).await.unwrap();
+    until(&svc, &run.run.id, RunStatus::Completed).await;
+    let calls = executor.calls.lock().unwrap();
+    let planner: Vec<_> = (calls.iter())
+        .filter(|t| t.role == AgentRole::Planner)
+        .collect();
+    assert_eq!(planner.len(), 2);
+    let repair = &planner[1].prompt;
+    for lack in [
+        "'Prints totals' (command) lacks one command Otto can attest",
+        "'Builds' (command) lacks one command Otto can attest",
+        "'p95 is fast' (metric) lacks one command Otto can attest",
+    ] {
+        assert!(repair.contains(lack), "{lack}: {repair}");
+    }
+    assert!(
+        !repair.contains("'UI tests pass'"),
+        "one leading cd is attested"
+    );
+}
+
 #[tokio::test]
 async fn a_moonshot_without_a_measurable_target_fails_its_blueprint() {
     let executor = MockFlowExecutor::new(|turn, _| match turn.role {

@@ -1176,6 +1176,12 @@ pub(super) fn command_argv(command: &str) -> Option<Vec<String>> {
     }
 }
 
+/// Whether `command`'s exit code attests one command (see [`attested_commands`]):
+/// anything else can never match what a verifier ran.
+pub(super) fn attestable(command: &str) -> bool {
+    !attested_commands(command).is_empty()
+}
+
 /// The folder a command's leading `cd` names, as a path in the flow folder.
 pub(super) fn command_folder(command: &str) -> Option<String> {
     let first = attested_commands(command).into_iter().next()?;

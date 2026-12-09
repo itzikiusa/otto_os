@@ -630,6 +630,12 @@ impl Stage<'_> {
                     {
                         "a command"
                     }
+                    Some(b)
+                        if matches!(b.kind, CheckKind::Command | CheckKind::Metric | CheckKind::Api)
+                            && b.command.as_deref().is_some_and(|c| !super::review::attestable(c)) =>
+                    {
+                        "one command Otto can attest (no pipe, newline, heredoc, ; or ||, and && only after one leading cd <dir>)"
+                    }
                     Some(_) => return None,
                 };
                 Some(format!(

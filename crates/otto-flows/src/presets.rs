@@ -86,7 +86,7 @@ pub(crate) const PORT_PRESET: &str = "port-language";
 
 const PORT: &str = "Port the code to another language. The request names the target language; when it does not, ask. \
      Port one unit per task behind the same interface, so the program works at every step: the original stays the fallback until every recorded case of that unit matches the port. \
-     The plan names the exact command that will run the port. The Record step writes every case to invoke the program through {subject}, records the original with --subject set to the command that runs it now, and returns the plan's command as replay_subject; without one the run gets no replay check. The replay check runs the recorded cases with {subject} as that command, so builders make the port runnable by exactly that command. \
+     The plan names the exact command that will run the port, and it must run from a fresh checkout with nothing built: the toolchain's run form (go run ., cargo run -q --release --) or a launcher script committed with the port that builds first; a bare path to a build output is not acceptable. The Record step writes every case to invoke the program through {subject}, records the original with --subject set to the command that runs it now, and returns the plan's command as replay_subject; without one the run gets no replay check. The replay check runs the recorded cases with {subject} as that command, so builders make the port runnable by exactly that command. \
      Link the replay check only to the tasks after which the port can answer the recorded cases: every task when the original answers for units not yet ported, the last task when the port is a separate program. \
      Never paste recorded outputs into the port. Error kinds and exit codes must match the original; message text need not. \
      Parity means the recorded cases and what the request names. Behaviour that belongs to the original's runtime (its environment variables, buffering, closed standard streams, interpreter version) is out of scope unless a recorded case or the request covers it: a reviewer who suspects another difference reports it as a case to add, not as a reason to send the task back. \
@@ -647,6 +647,8 @@ mod tests {
             "one unit per task",
             "replay_subject",
             "exact command that will run the port",
+            "from a fresh checkout with nothing built",
+            "a bare path to a build output is not acceptable",
             "through {subject}",
             "runnable by exactly that command",
             "Never paste recorded outputs",

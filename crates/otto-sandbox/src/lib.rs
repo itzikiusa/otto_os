@@ -137,6 +137,13 @@ pub const AGENT_DATA_SUBDIRS: &[&str] = &[
 const DESIGN_WORK_DIR: &str = "design";
 const DESIGN_BLOBS_DIR: &str = "design/blobs";
 
+/// Thread Flows' kept evidence and recordings
+/// (`otto-runs/thread-flow-evidence/<run>/…`): only the daemon writes there,
+/// copying them out of the agents' own checkouts, and a recording an agent
+/// rewrote would no longer prove behaviour unchanged. Write-denied after the
+/// `otto-runs` re-open; reads stay allowed (replays read the recording).
+const FLOW_EVIDENCE_DIR: &str = "otto-runs/thread-flow-evidence";
+
 /// Files/dirs of Otto's data dir an agent must not even READ: plaintext and
 /// encrypted secrets (incl. migration backups, orphaned files, atomic temps),
 /// the state DB (sessions, roles, tokens) incl. WAL/SHM/journal and
@@ -470,6 +477,11 @@ impl SandboxPolicy {
             trailing.push(format!(
                 "(deny file-write* {})",
                 filter("subpath", &data_dir.join(DESIGN_BLOBS_DIR))
+            ));
+            //    …nor a Thread Flow's kept evidence and recordings.
+            trailing.push(format!(
+                "(deny file-write* {})",
+                filter("subpath", &data_dir.join(FLOW_EVIDENCE_DIR))
             ));
             // 3. Secrets / state DB / TLS key / kubeconfigs are not even readable.
             let mut hidden: Vec<String> = Vec::new();
@@ -1702,6 +1714,26 @@ mod tests {
         assert_eq!(regex_escape("a.b(c)*"), r"a\.b\(c\)\*");
         // A path that can't be embedded in a regex literal gets no grant.
         assert!(design_work_filters(Path::new("/x\"y")).is_empty());
+    }
+
+    /// A Thread Flow's kept evidence and recording
+    /// (`otto-runs/thread-flow-evidence/**`) are the daemon's: a review fixer
+    /// once walked up from its task checkout and re-recorded the recording
+    /// there. Writes are denied after the `otto-runs` re-open, reads are not.
+    #[test]
+    fn for_agent_keeps_thread_flow_evidence_read_only() {
+        let data = "/nonexistent-otto-test/Application Support/Otto";
+        let sbpl = agent_policy(data).to_sbpl();
+        let reopen = at(&sbpl, &format!("(subpath \"{data}/otto-runs\")"));
+        let evidence = format!("(subpath \"{data}/otto-runs/thread-flow-evidence\")");
+        let deny = at(&sbpl, &format!("(deny file-write* {evidence})"));
+        assert!(reopen < deny, "the deny follows the work-area re-open");
+        let rules: Vec<_> = sbpl.lines().filter(|l| l.contains(&evidence)).collect();
+        assert_eq!(
+            rules,
+            [format!("(deny file-write* {evidence})")],
+            "reads stay allowed"
+        );
     }
 
     #[test]
