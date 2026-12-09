@@ -398,11 +398,15 @@ export class DbQueryRunsStore {
     // No known producing statement (a re-attached run from an older marker):
     // never fall back to re-running the whole editor buffer.
     if (!t || pageSize <= 0 || !t.ran_statement) return null;
-    if (Math.max(0, t.offset + delta * pageSize) === t.offset) return null;
+    // A page the response-size budget cut short (C-190) continues at its first
+    // unseen row, not one LIMIT further on: rows it dropped were never shown.
+    const shown = t.result?.truncated_reason === 'bytes' ? t.result.rows.length : pageSize;
+    const step = delta === 1 && shown > 0 ? shown : delta * pageSize;
+    if (Math.max(0, t.offset + step) === t.offset) return null;
     const edits = extra ? 0 : this.db.livePendingEdits;
     if (edits > 0 && !(await confirmer.ask(`${edits === 1 ? 'An un-applied change' : `${edits} un-applied changes`} on this page will be lost: the next page is a new result.`, { title: 'Discard changes?', confirmLabel: 'Discard', danger: true }))) return null;
     if (this.db.tab !== t) return null; // the tab changed while asking
-    const next = Math.max(0, t.offset + delta * pageSize);
+    const next = Math.max(0, t.offset + step);
     // The cursor belongs to the page the user is LEAVING — read it before the
     // re-run replaces `t.result`. It points at the very next page only.
     const cursor = delta === 1 ? (t.result?.next_cursor ?? undefined) : undefined;

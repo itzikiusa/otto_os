@@ -308,3 +308,14 @@ test('a page jump requests its offset and no keyset cursor', async () => {
   assert.equal(h.queries[0].cursor, undefined);
   assert.equal(h.t.offset, 39 * 50);
 });
+
+// C-190: a page the 32 MiB budget cut after 160 of 500 rows continues at row 161.
+test('Next after a size-clipped page continues at the first unseen row', async () => {
+  const h = setup();
+  h.t.result = { columns: ['id'], rows: Array.from({ length: 160 }, (_, i) => [i]), auto_limited: 500, truncated: true, truncated_reason: 'bytes' };
+  h.setNext(async () => ({ columns: ['id'], rows: [[160]], auto_limited: 500 }));
+  await h.db.runPage(1);
+  assert.equal(h.queries[0].offset, 160);
+  assert.equal(h.queries[0].max_rows ?? h.queries[0].maxRows, 500, 'the page size stays the LIMIT');
+  assert.equal(h.t.offset, 160);
+});
