@@ -146,7 +146,7 @@ npm run test:e2e # Playwright mobile/tablet E2E (spins an ISOLATED throwaway dae
 
 **Everyday gate: `scripts/check.sh`.** It runs CI's gates scoped to what you
 changed vs the merge-base with `main` (committed, staged, unstaged, untracked):
-rustfmt on the changed `.rs` files, clippy `-D warnings` on the changed crates,
+`cargo fmt` on the changed crates (each at its own edition), clippy `-D warnings` on the changed crates,
 nextest (+ doc-tests) on those crates **and every crate that depends on them**,
 and `npm run check` + `npm run test:unit` only if `ui/` changed. A root build
 file change (`Cargo.toml`, `Cargo.lock`, `.cargo/`, `.config/`) selects the whole

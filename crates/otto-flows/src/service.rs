@@ -549,6 +549,11 @@ impl FlowsService {
     }
 
     async fn cleanup_worktrees(&self, id: &str) -> Result<()> {
+        // The context files handed to its agents in the run's own folder.
+        if let Ok(run) = self.store.run(id).await {
+            let dir = crate::token_opt::context_dir(Path::new(&run.cwd), id);
+            let _ = tokio::fs::remove_dir_all(dir).await;
+        }
         let directory = self.worktrees.join(id);
         let mut entries = match tokio::fs::read_dir(&directory).await {
             Ok(entries) => entries,

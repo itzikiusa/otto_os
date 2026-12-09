@@ -319,8 +319,11 @@ as `human` with the steps to look at it.
   roots and folders two levels deep, never a file list: agents list files
   themselves. Lists a prompt budget would cut (the coverage turn's tasks and
   checklist, the summary's checklist, a triage's checks) go to the agent whole
-  as JSON files in the run's context folder; the prompt carries the path and
-  one title per item. Earlier-stage summaries grow
+  as JSON files in `.otto/context/<run>/` inside the agent's working
+  directory (every provider reads its own workspace; agy refuses paths outside
+  it). The folder ignores itself with a `*` .gitignore, so no status, diff,
+  review or pull request picks it up, and it is removed with the run's
+  worktrees. The prompt carries the path and one title per item. Earlier-stage summaries grow
   from 24,000 to 60,000 bytes.
 - **Independent verification.** The thread that verifies is never the thread
   that built.

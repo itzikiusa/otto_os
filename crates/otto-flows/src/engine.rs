@@ -1089,8 +1089,26 @@ impl Stage<'_> {
                 })
             })
             .collect::<Vec<_>>();
+        let final_isolated = if self.run.config.capture_before_after
+            && !self.run.config.read_only
+            && let Ok(Some(stamp)) = self.stamp().await
+        {
+            let path = self
+                .service
+                .worktrees
+                .join(&self.run.id)
+                .join(format!("final-measure-{}", stamp_tag(&stamp)));
+            self.ready_checkout(&path, self.workspace(&path, &stamp))
+                .await?;
+            Some(self.subdir(&path))
+        } else {
+            None
+        };
+        // The summarizer runs there when isolated, else in the run's folder.
         let checks = crate::token_opt::context_file(
-            &self.service.evidence,
+            final_isolated
+                .as_deref()
+                .unwrap_or(Path::new(&self.run.cwd)),
             &self.run.id,
             "summary-checklist.json",
             &checks,
@@ -1119,21 +1137,6 @@ impl Stage<'_> {
             json!(measured),
             clip(&json!(snap.run.review_scores).to_string(), 4000),
         ) + &bets;
-        let final_isolated = if self.run.config.capture_before_after
-            && !self.run.config.read_only
-            && let Ok(Some(stamp)) = self.stamp().await
-        {
-            let path = self
-                .service
-                .worktrees
-                .join(&self.run.id)
-                .join(format!("final-measure-{}", stamp_tag(&stamp)));
-            self.ready_checkout(&path, self.workspace(&path, &stamp))
-                .await?;
-            Some(self.subdir(&path))
-        } else {
-            None
-        };
         let mut final_call = agents::Call::new(AgentRole::Summarizer, "final", &prompt)
             .heavy(self.run.config.capture_before_after);
         if self.run.config.capture_before_after

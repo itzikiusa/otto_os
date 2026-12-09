@@ -783,7 +783,7 @@ impl Stage<'_> {
             clip(&json!(moonshot::ledger(&snap)).to_string(), 12_000)
         )).unwrap_or_default();
         let rows = context_file(
-            &self.service.evidence,
+            Path::new(&self.run.cwd),
             &self.run.id,
             &format!("triage-{round}.json"),
             &rows,
