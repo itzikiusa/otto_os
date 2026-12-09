@@ -9345,3 +9345,36 @@ async fn the_api_check_tool_serves_only_the_runs_own_workers_on_loopback() {
     assert_eq!(calls[0].1, None);
     assert_eq!(calls[1].1.as_deref(), Some("automation-1"));
 }
+
+/// Review4 #3: a planned request can't re-aim `{{base_url}}` with userinfo
+/// (`{{base_url}}@host`) or by gluing anything but a path, query or
+/// fragment onto it.
+#[tokio::test]
+async fn an_api_check_url_stays_on_base_url() {
+    let (svc, id, _fs) = held_run().await;
+    let with_url = |url: &str| {
+        let mut req = add_req("Health answers", CheckKind::Api);
+        req.command = None;
+        req.requests = vec![
+            serde_json::from_value(json!({"name":"health","url":url,
+                "assertions":[{"kind":"status","op":"eq","value":200}]}))
+            .unwrap(),
+        ];
+        req
+    };
+    for bad in [
+        "{{base_url}}@attacker.example/ok",
+        "{{base_url}}@127.0.0.1:1/x",
+        "{{base_url}}{{next}}/x",
+        "{{base_url}}.attacker.example/",
+        "{{base_url}}\\@attacker.example/",
+    ] {
+        assert!(
+            matches!(svc.add_check(&id, with_url(bad)).await, Err(Error::Invalid(_))),
+            "{bad}"
+        );
+    }
+    for ok in ["{{base_url}}/path?x=1", "{{base_url}}", "{{base_url}}?q=1"] {
+        svc.add_check(&id, with_url(ok)).await.unwrap();
+    }
+}
