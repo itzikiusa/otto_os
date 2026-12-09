@@ -13,10 +13,11 @@ use otto_core::auth::AuthUser;
 use otto_core::cancel_signal::CancelSignal;
 use otto_core::domain::{User, WorkspaceRole};
 use otto_core::{Error, Result};
+use otto_security::review::cases::{self, Picks};
 use otto_security::review::checks::{self, CheckFinding};
 use otto_security::review::profiles::{self, ProfileSpec, Secret, SecurityProfile};
 use otto_security::review::targets::{self, ConfirmTarget, Resolution, SecurityTarget, TargetSpec};
-use otto_security::review::{cases, LoginTest, SecurityClient};
+use otto_security::review::{LoginTest, SecurityClient};
 use otto_security::routes_discovery::safe_audit_paths;
 use otto_security::{CancellationToken, Check, ScanSettings, SecurityScans};
 use serde::Serialize;
@@ -158,6 +159,28 @@ pub fn agent_view(loaded: &[(SecurityTarget, Vec<SecurityProfile>)]) -> Value {
     Value::Array(loaded.iter().map(view).collect())
 }
 
+/// The run's targets with the accounts picked for each, by name (the checks'
+/// and cases' `Picks`); `picks` as for [`run_targets`].
+pub async fn review_targets(
+    pool: &otto_state::DbPool,
+    workspace: &str,
+    picks: &[(String, Option<String>, Option<String>)],
+) -> Result<Vec<(SecurityTarget, Picks)>> {
+    let loaded = run_targets(pool, workspace, picks).await?;
+    let named = |chosen: &[SecurityProfile], id: &Option<String>| {
+        let found = id
+            .as_ref()
+            .and_then(|id| chosen.iter().find(|p| &p.id == id));
+        found.map(|p| p.spec.name.clone())
+    };
+    Ok((loaded.into_iter().zip(picks))
+        .map(|((t, chosen), (_, primary, secondary))| {
+            let (primary, secondary) = (named(&chosen, primary), named(&chosen, secondary));
+            (t, Picks { primary, secondary })
+        })
+        .collect())
+}
+
 /// A flow finding (otto-flows' `JobFinding`, as data) from one daemon finding.
 fn job_finding(f: CheckFinding) -> Value {
     let (check, finding) = (f.check.to_ascii_lowercase(), f.finding);
@@ -194,7 +217,7 @@ pub async fn review_job(
     scans: &SecurityScans,
     client: &SecurityClient,
     run_id: &str,
-    loaded: &[(SecurityTarget, Vec<SecurityProfile>)],
+    targets: &[(SecurityTarget, Picks)],
     checks: &[String],
     roots: &[PathBuf],
     cancel: &CancelSignal,
@@ -236,7 +259,7 @@ pub async fn review_job(
         }
     }
 
-    for (target, _) in loaded {
+    for (target, picks) in targets {
         let name = &target.spec.name;
         let repo = match target.spec.repo_path.trim() {
             "" => roots.first().cloned().unwrap_or_default(),
@@ -265,7 +288,7 @@ pub async fn review_job(
         context.push(json!([format!("security-routes-{slug}.json"), items]));
 
         if picked("dast") {
-            match checks::run(client, run_id, target, &routes.endpoints).await {
+            match checks::run(client, run_id, target, picks, &routes.endpoints).await {
                 Ok(report) => {
                     notes.push(format!("{name}: ran {}", report.ran.join(", ")));
                     notes.extend(report.skipped);
@@ -312,14 +335,13 @@ pub async fn run_cases(
     client: &SecurityClient,
     run_id: &str,
     caller: &str,
-    loaded: &[(SecurityTarget, Vec<SecurityProfile>)],
+    targets: &[(SecurityTarget, Picks)],
     cases: Value,
 ) -> Result<Value> {
     let Value::Array(cases) = cases else {
         return Err(Error::Invalid("cases is a list".into()));
     };
-    let targets: Vec<SecurityTarget> = loaded.iter().map(|(t, _)| t.clone()).collect();
-    let outcome = cases::run_cases(client, run_id, caller, &targets, cases).await?;
+    let outcome = cases::run_cases(client, run_id, caller, targets, cases).await?;
     Ok(serde_json::to_value(outcome)?)
 }
 

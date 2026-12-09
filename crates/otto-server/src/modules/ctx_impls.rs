@@ -373,23 +373,27 @@ pub struct SecurityReviewHost {
     pub secrets: Arc<dyn otto_core::secrets::SecretStore>,
 }
 
+/// The run's `(target, primary, secondary)` ids.
+fn picks(cfg: &SecurityRunConfig) -> Vec<(String, Option<String>, Option<String>)> {
+    (cfg.targets.iter())
+        .map(|t| (t.target_id.clone(), t.primary.clone(), t.secondary.clone()))
+        .collect()
+}
+
 impl SecurityReviewHost {
     async fn load(
         &self,
         workspace: &str,
         cfg: &otto_flows::SecurityRunConfig,
     ) -> otto_core::Result<Vec<(SecTarget, Vec<SecProfile>)>> {
-        let picks: Vec<_> = (cfg.targets.iter())
-            .map(|t| (t.target_id.clone(), t.primary.clone(), t.secondary.clone()))
-            .collect();
-        otto_ide::http::security_targets::run_targets(&self.pool, workspace, &picks).await
+        otto_ide::http::security_targets::run_targets(&self.pool, workspace, &picks(cfg)).await
     }
 }
 
 type SecTarget = otto_ide::otto_security::review::targets::SecurityTarget;
 type SecProfile = otto_ide::otto_security::review::profiles::SecurityProfile;
 use otto_flows::{security::ScanReport, types::ThreadFlowRun, SecurityRunConfig};
-use otto_ide::http::security_targets::review_job;
+use otto_ide::http::security_targets::{review_job, review_targets};
 
 #[async_trait::async_trait]
 impl otto_flows::SecurityHost for SecurityReviewHost {
@@ -417,7 +421,7 @@ impl otto_flows::SecurityHost for SecurityReviewHost {
         cfg: &SecurityRunConfig,
         cancel: &otto_core::cancel_signal::CancelSignal,
     ) -> otto_core::Result<ScanReport> {
-        let loaded = self.load(&run.workspace_id, cfg).await?;
+        let loaded = review_targets(&self.pool, &run.workspace_id, &picks(cfg)).await?;
         let repos = if cfg.repos.is_empty() {
             vec![run.cwd.clone()]
         } else {
@@ -437,7 +441,7 @@ impl otto_flows::SecurityHost for SecurityReviewHost {
         caller: &otto_core::Id,
         cases: serde_json::Value,
     ) -> otto_core::Result<serde_json::Value> {
-        let loaded = self.load(&run.workspace_id, cfg).await?;
+        let loaded = review_targets(&self.pool, &run.workspace_id, &picks(cfg)).await?;
         let client = self.ide.review_client(&self.pool, &self.secrets);
         otto_ide::http::security_targets::run_cases(&client, &run.id, caller, &loaded, cases).await
     }
