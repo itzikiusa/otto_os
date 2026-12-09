@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { componentFunctions } from './componentFunctions.ts';
+import { discardConfirm } from '../src/modules/git/wip/wipTree.ts';
 
 // G-001: a whole-file discard's toast offers Undo, which applies the backup
 // stash the daemon kept.
@@ -14,6 +15,8 @@ function harness(backup?: string) {
   const fns = componentFunctions(WIP, ['discardPaths'], {
     repoId: 'r1',
     confirmer: { ask: async () => true },
+    discardConfirm,
+    status: { changes: [] },
     indexOf: () => 0,
     settleFocus: async () => {},
     pathsLabel: (p: string[]) => p.join(', '),

@@ -31,7 +31,7 @@
   import { wipRowNav } from './wip/wipRowNav';
   import { wipLineCounts } from './wip/wipLineCounts.svelte';
   import {
-    AUTO_COLLAPSE_FILES, KIND_WORD, bucketChanges, conflictWord, buildTree, discardConfirm, listRows, splitCommitMessage, splitPath, treeRows, wipCountInputs,
+    AUTO_COLLAPSE_FILES, KIND_WORD, bucketChanges, conflictWord, buildTree, discardConfirm, optimisticStage, listRows, splitCommitMessage, splitPath, treeRows, wipCountInputs,
     type LineCounts, type Row, type TFolder, type WipSection as Section,
   } from './wip/wipTree';
   import { openWipFileMenu, openWipFolderMenu } from './wip/wipMenus';
@@ -381,25 +381,36 @@
 
   const pathsLabel = (paths: string[]): string => (paths.length === 1 ? paths[0] : plural(paths.length, 'file'));
 
+  /** Paths whose stage request is in flight (their boxes wait, G-091); `waiting`: it took over 400 ms (G-090). */
+  let busy = $state.raw(new Set<string>());
+  let waiting = $state(false);
   async function stagePaths(paths: string[], stage: boolean, origin?: Origin): Promise<void> {
-    if (paths.length === 0) return;
-    if (virtualAll && !stage) {
+    if (paths.length === 0 || paths.some((p) => busy.has(p))) return;
+    const virtual = virtualAll && !stage;
+    if (virtual) {
       // Leaving a file out of the virtual "all included" stages the rest (read before materializing empties inStaged).
       paths = inStaged.map((c) => c.path).filter((p) => !paths.includes(p));
+      if (paths.length === 0) return;
       materialized = true;
       stage = true;
-      if (paths.length === 0) return;
     }
-    const before = indexOf(origin);
+    const before = indexOf(origin), prev = status;
+    // The row moves now (G-088); the daemon's status replaces the guess, a failure restores the old one.
+    const guess = optimisticStage(status, paths, stage);
+    busy = new Set([...busy, ...paths]);
+    const slow = setTimeout(() => (waiting = true), 400);
+    onstatus(guess);
+    void settleFocus(origin, before, `${stage ? 'Staged' : 'Unstaged'} ${pathsLabel(paths)}`);
     try {
-      const s = await api.post<RepoStatusResp>(
-        `/repos/${repoId}/${stage ? 'stage' : 'unstage'}`,
-        { paths },
-      );
-      onstatus(s);
-      await settleFocus(origin, before, `${stage ? 'Staged' : 'Unstaged'} ${pathsLabel(paths)}`);
+      onstatus(await api.post<RepoStatusResp>(`/repos/${repoId}/${stage ? 'stage' : 'unstage'}`, { paths }));
     } catch (e) {
-      toastError('Couldn’t finish the operation', e);
+      if (virtual) materialized = false;
+      onstatus(await gitApi.status(repoId).catch(() => prev)); // the truth, not the guess
+      toastError(`Couldn’t ${stage ? 'stage' : 'unstage'} ${pathsLabel(paths)}`, e);
+    } finally {
+      clearTimeout(slow);
+      busy = new Set([...busy].filter((p) => !paths.includes(p)));
+      if (busy.size === 0) waiting = false;
     }
   }
 
@@ -772,7 +783,7 @@
 </script>
 
 {#snippet section(id: Section, title: string, changes: FileChange[], rows: Row[], lw: ListWindow, empty: string, counts: LineCounts | null)}
-  <WipSection section={id} {title} count={changes.length} lines={includeAll && id === 'staged'} {rows} {lw} {empty} tree={treeView} {partial} {counts} {diffId}
+  <WipSection section={id} {title} count={changes.length} lines={includeAll && id === 'staged'} {rows} {lw} {empty} tree={treeView} {partial} {counts} {diffId} {busy} {waiting}
     bind:open={() => sectionOpen[id], (v) => (sectionOpen[id] = v)}
     all={changes.map((c) => c.path)}
     selected={isSelected(id)}

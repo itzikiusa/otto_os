@@ -48,10 +48,13 @@
     diffId: string;
     /** Extra content under the rows (the untracked-cap note). */
     footer?: Snippet;
+    /** Paths whose stage request is in flight: their box waits; `waiting` once it is slow. */
+    busy?: Set<string>;
+    waiting?: boolean;
   }
   let {
     section, title, count, lines = false, rows, lw, open = $bindable(), empty, tree, selected, partial, counts,
-    collapsed, ontoggle, onstage, ondiscard, onselect, onfilemenu, onfoldermenu, all, diffId, footer,
+    collapsed, ontoggle, onstage, ondiscard, onselect, onfilemenu, onfoldermenu, all, diffId, footer, busy, waiting = false,
   }: Props = $props();
 
   const isStaged = $derived(section === 'staged');
@@ -111,8 +114,9 @@
       type="checkbox"
       class="wp-check"
       checked={isStaged}
+      disabled={busy?.has(path)}
       data-row-key={key}
-      onchange={() => onstage([path], { section, key })}
+      onchange={(e) => { e.currentTarget.checked = isStaged; onstage([path], { section, key }); }}
       title={verb}
       aria-label="{verb} {path}"
     /></label>
@@ -127,6 +131,7 @@
       {@render kindBadge(file.change.kind)}
       <span class="wp-fname" dir="ltr">{file.name}</span>
       {#if !tree && file.dir}<span class="wp-dir" dir="ltr">{file.dir}</span>{:else}<span class="wp-fill"></span>{/if}
+      {#if waiting && busy?.has(path)}<span class="wp-wait" title="Waiting for another git operation in this repository to finish">Waiting…</span>{/if}
       {#if partial.has(path)}
         <!-- Same path in both trees: some hunks staged, some not. -->
         <Badge tone="accent" variant="outline" label="Partial" title="Partially staged" testid="wip-partial" />
@@ -164,7 +169,7 @@
       class="wp-check"
       checked={isStaged}
       data-row-key={key}
-      onchange={() => onstage(node.files.map((f) => f.path), { section, key })}
+      onchange={(e) => { e.currentTarget.checked = isStaged; onstage(node.files.map((f) => f.path), { section, key }); }}
       title="{verb} {node.path}/ ({n})"
       aria-label="{verb} folder {node.path}"
     /></label>
@@ -293,6 +298,11 @@
   }
   .wp-sec-danger:hover {
     color: var(--danger);
+  }
+  .wp-wait {
+    flex-shrink: 0;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
   }
   .wp-empty {
     padding: 8px 14px;

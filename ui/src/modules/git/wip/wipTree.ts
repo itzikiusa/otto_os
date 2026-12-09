@@ -146,6 +146,18 @@ export function wipCountInputs(
   };
 }
 
+/** The status once staging (or unstaging) `paths` lands, shown before the
+ *  daemon answers (G-088); its reply (or the old status, on failure) replaces it. */
+export function optimisticStage<S extends { changes: FileChange[] }>(s: S, paths: readonly string[], stage: boolean): S {
+  const want = new Set(paths);
+  const move = (c: FileChange): FileChange => {
+    if (!want.has(c.path) || c.kind === 'conflicted') return c;
+    if (stage) return { ...c, kind: c.kind === 'untracked' ? 'added' : c.kind, staged: true, unstaged: false };
+    return c.kind === 'added' && !c.unstaged ? { ...c, kind: 'untracked', staged: false } : { ...c, staged: false, unstaged: true };
+  };
+  return { ...s, changes: s.changes.map(move) };
+}
+
 /** The discard confirm (G-002): from the Unstaged / Untracked lists only the
  *  unstaged side goes, from Included the whole change reverts to HEAD — and
  *  it says how many new files that deletes. */
