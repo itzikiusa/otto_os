@@ -106,16 +106,19 @@ export function createGraphActions(h: GraphActionsHost) {
       );
       if (!ok) return;
     }
-    await mutate('/cherry-pick', { sha: c.sha, expected_head: head ?? undefined }, 'Cherry-picked', c.short_sha);
+    // A merge commit's changes are taken against its first parent (G-171).
+    const mainline = c.parents.length > 1 ? 1 : undefined;
+    await mutate('/cherry-pick', { sha: c.sha, expected_head: head ?? undefined, mainline }, 'Cherry-picked', c.short_sha);
   }
 
   async function revertCommit(c: CommitInfo, head?: string | null): Promise<void> {
+    const merge = c.parents.length > 1; // reverted against its first parent (G-171)
     const ok = await confirmer.ask(
-      `Revert commit ${c.short_sha} — “${c.subject}”? This creates a new commit undoing its changes.`,
+      `Revert commit ${c.short_sha} — “${c.subject}”? This creates a new commit undoing its changes${merge ? ' (what the merge brought into its first parent)' : ''}.`,
       { title: 'Revert commit', confirmLabel: 'Revert', danger: false },
     );
     if (!ok) return;
-    await mutate('/revert', { sha: c.sha, expected_head: head ?? undefined }, 'Reverted', c.short_sha);
+    await mutate('/revert', { sha: c.sha, expected_head: head ?? undefined, mainline: merge ? 1 : undefined }, 'Reverted', c.short_sha);
   }
 
   /** Ask for a name and run `submit`; a refusal (bad or taken name) re-opens

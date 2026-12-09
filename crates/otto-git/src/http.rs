@@ -2876,6 +2876,10 @@ struct CherryPickReq {
     /// The HEAD the person looked at; a HEAD that moved since is a 409 (G-020).
     #[serde(default)]
     expected_head: Option<String>,
+    /// For a merge commit: the parent (1-based) its changes are taken
+    /// against (G-171).
+    #[serde(default)]
+    mainline: Option<u32>,
 }
 
 /// "Changed since you looked" (G-020): `expected` is the HEAD the person saw.
@@ -2901,7 +2905,7 @@ async fn repo_cherry_pick(
     let _g = lock.lock().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     refuse_moved_head(&git, req.expected_head.as_deref()).await?;
-    git.cherry_pick(req.sha.trim()).await?;
+    git.cherry_pick(req.sha.trim(), req.mainline).await?;
     status_after_release(&git, _g).await
 }
 
@@ -2911,6 +2915,9 @@ struct RevertReq {
     /// As [`CherryPickReq::expected_head`].
     #[serde(default)]
     expected_head: Option<String>,
+    /// As [`CherryPickReq::mainline`].
+    #[serde(default)]
+    mainline: Option<u32>,
 }
 
 async fn repo_revert(
@@ -2926,7 +2933,7 @@ async fn repo_revert(
     let _g = lock.lock().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     refuse_moved_head(&git, req.expected_head.as_deref()).await?;
-    git.revert(req.sha.trim()).await?;
+    git.revert(req.sha.trim(), req.mainline).await?;
     status_after_release(&git, _g).await
 }
 

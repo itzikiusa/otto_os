@@ -3810,16 +3810,27 @@ impl LocalGit {
     /// the conflicted files, and the UI routes into the resolver. (Previously a
     /// conflicting pick surfaced as a bare 502 AND stranded the sequencer state
     /// with no way to continue or abort it from the app.)
-    pub async fn cherry_pick(&self, sha: &str) -> Result<()> {
-        self.op_conflict_as_result(&["cherry-pick", "--end-of-options", sha])
-            .await
+    ///
+    /// `mainline` picks a MERGE commit's changes relative to that parent
+    /// (`-m N`, 1 = the branch it was merged into); git refuses a merge
+    /// without it (G-171).
+    pub async fn cherry_pick(&self, sha: &str, mainline: Option<u32>) -> Result<()> {
+        let m = mainline.map(|n| n.to_string());
+        let mut args = vec!["cherry-pick"];
+        args.extend(m.as_deref().map(|m| ["-m", m]).into_iter().flatten());
+        args.extend(["--end-of-options", sha]);
+        self.op_conflict_as_result(&args).await
     }
 
     /// Revert a single commit, committing the inverse with `--no-edit`. A
     /// conflicting revert is a normal outcome (see [`Self::cherry_pick`]).
-    pub async fn revert(&self, sha: &str) -> Result<()> {
-        self.op_conflict_as_result(&["revert", "--no-edit", "--end-of-options", sha])
-            .await
+    /// `mainline` as [`Self::cherry_pick`].
+    pub async fn revert(&self, sha: &str, mainline: Option<u32>) -> Result<()> {
+        let m = mainline.map(|n| n.to_string());
+        let mut args = vec!["revert", "--no-edit"];
+        args.extend(m.as_deref().map(|m| ["-m", m]).into_iter().flatten());
+        args.extend(["--end-of-options", sha]);
+        self.op_conflict_as_result(&args).await
     }
 
     /// Run a sequencer op (cherry-pick/revert) treating a conflict as success —

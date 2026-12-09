@@ -1387,6 +1387,7 @@ async fn cherry_pick_and_revert_refuse_a_moved_head() {
             Json(RevertReq {
                 sha: target.clone(),
                 expected_head: Some(head.to_string()),
+                mainline: None,
             }),
         )
     };
@@ -1403,6 +1404,7 @@ async fn cherry_pick_and_revert_refuse_a_moved_head() {
         Json(CherryPickReq {
             sha: target.clone(),
             expected_head: Some(target.clone()),
+            mainline: None,
         }),
     )
     .await
