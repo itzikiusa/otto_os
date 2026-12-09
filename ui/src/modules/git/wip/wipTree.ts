@@ -88,7 +88,21 @@ export function buildTree(changes: FileChange[]): TNode[] {
     children.push({ type: 'file', name: parts[parts.length - 1], dir: prefix, change: c });
   }
   sortLevel(rootChildren);
+  compressChains(rootChildren);
   return rootChildren;
+}
+
+/** A folder whose only child is a folder merges into it (`src/main/java` is
+ *  one row, as in the PR file tree): a deep path no longer costs a row per
+ *  segment. Its key and fold state follow the deepest path. */
+function compressChains(nodes: TNode[]): void {
+  for (let i = 0; i < nodes.length; i++) {
+    let n = nodes[i];
+    if (n.type !== 'folder') continue;
+    while (n.children.length === 1 && n.children[0].type === 'folder') n = { ...n.children[0], name: `${n.name}/${n.children[0].name}` };
+    nodes[i] = n;
+    compressChains(n.children);
+  }
 }
 
 /** A folder the user never toggled starts collapsed when its subtree holds

@@ -47,3 +47,13 @@ test('tree rows put folders first and skip a collapsed subtree', () => {
   assert.equal(src.type === 'folder' && src.files.length, 2);
 });
 
+
+test('a folder whose only child is a folder merges into one row (G-100)', () => {
+  const rows = treeRows(buildTree([ch('a/b/c/x.ts'), ch('a/b/c/y.ts')]), () => false);
+  assert.deepEqual(rows.map((r) => `${r.depth}:${r.key}`), ['0:d:a/b/c', '1:f:a/b/c/x.ts', '1:f:a/b/c/y.ts']);
+  const top = rows[0].node;
+  assert.equal(top.type === 'folder' && top.name, 'a/b/c');
+  // A Java-style path: one folder row instead of six, and a fork stays a fork.
+  const java = treeRows(buildTree([ch('src/main/java/com/acme/A.java'), ch('src/main/java/com/acme/B.java'), ch('src/test/T.java')]), () => false);
+  assert.deepEqual(java.map((r) => r.key), ['d:src', 'd:src/main/java/com/acme', 'f:src/main/java/com/acme/A.java', 'f:src/main/java/com/acme/B.java', 'd:src/test', 'f:src/test/T.java']);
+});
