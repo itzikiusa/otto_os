@@ -618,6 +618,10 @@ export function checksByTaskGroup(checks: readonly ThreadFlowCheck[], tasks: rea
     .map(([name, list]) => ({ name, checks: list, passed: list.filter((c) => c.status === 'passed').length, failing: list.filter((c) => c.status === 'failed' || c.status === 'needs_decision').length }));
 }
 
+/** A task group's state, in the rows' status words: passed only when every check passed. */
+export const taskGroupStatus = (g: { checks: readonly unknown[]; passed: number; failing: number }): 'passed' | 'failed' | 'pending' =>
+  g.failing ? 'failed' : g.passed === g.checks.length ? 'passed' : 'pending';
+
 /** A task's linked checks: how many and how they stand. */
 export function taskCheckState(checks: readonly ThreadFlowCheck[], taskId: string): { total: number; passed: number; failing: number } {
   const own = checks.filter((c) => c.task_ids.includes(taskId));
