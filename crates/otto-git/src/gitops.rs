@@ -424,7 +424,12 @@ impl LocalGit {
     pub async fn worktree_inspect(&self, path: &str) -> Result<(WorktreeInfo, Option<PathBuf>)> {
         let out = self.run_read(&["worktree", "list", "--porcelain"]).await?;
         let mut rows = crate::parse::parse_worktree_list(&out);
-        let Some(i) = rows.iter().position(|w| w.path == path) else {
+        // Canonical compare, as `worktree_create` does: a symlinked prefix or
+        // a trailing slash still names the same worktree (G-300).
+        let want = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+        let Some(i) = rows.iter().position(|w| {
+            std::fs::canonicalize(&w.path).unwrap_or_else(|_| PathBuf::from(&w.path)) == want
+        }) else {
             return Err(Error::Invalid(format!(
                 "'{path}' is not a worktree of this repo"
             )));

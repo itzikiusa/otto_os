@@ -170,7 +170,8 @@ pub(in crate::workflow_engine) async fn execute(
             .worktree_hooks_skipped()
             .await
             .then(|| skipped_hooks_note(&repo.name));
-        if wt != repo.path {
+        // Canonical compare: `<repo>/` is still the person's checkout (G-300).
+        if !crate::modules::review::same_dir(&wt, &repo.path) {
             match otto_git::LocalGit::new(&wt)
                 .commit_all_if_dirty(&format!("chore: commit workflow changes ({})", env.wf_name))
                 .await

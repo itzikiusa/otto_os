@@ -578,6 +578,51 @@ fn match_repo_path_deepest_repo_wins() {
     );
 }
 
+/// G-437: the one-repo fallback never claims a path inside another,
+/// unregistered repository; a folder in no repository still gets it.
+#[tokio::test]
+async fn single_repo_fallback_skips_an_unregistered_repository() {
+    use crate::routes::browser::tests::{mem_pool, seed_workspace, test_ctx};
+    let tmp = tempfile::TempDir::new().unwrap();
+    let pool = mem_pool().await;
+    seed_workspace(&pool, "ws").await;
+    let ctx = test_ctx(&pool, tmp.path().to_path_buf()).await;
+    let (a, b, plain) = (
+        tmp.path().join("a"),
+        tmp.path().join("b"),
+        tmp.path().join("plain"),
+    );
+    for d in [&a, &b, &plain] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    for d in [&a, &b] {
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(d)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(ok.success());
+    }
+    sqlx::query(
+        "INSERT INTO repos (id, workspace_id, name, path, remote_url, provider, created_at)
+         VALUES ('repo-a', 'ws', 'a', ?, NULL, NULL, ?)",
+    )
+    .bind(a.to_string_lossy().to_string())
+    .bind(chrono::Utc::now().to_rfc3339())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let ws: Id = "ws".into();
+    let b = b.to_string_lossy();
+    assert_eq!(resolve_repo_id_for_path(&ctx, &ws, &b).await, None);
+    let plain = plain.to_string_lossy();
+    assert_eq!(
+        resolve_repo_id_for_path(&ctx, &ws, &plain).await.as_deref(),
+        Some("repo-a")
+    );
+}
+
 #[tokio::test]
 async fn git_main_worktree_maps_linked_worktree_to_origin() {
     // Skip cleanly when git isn't available in the environment.

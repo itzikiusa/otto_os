@@ -2123,6 +2123,93 @@ fn parse_report_handles_prose_multiple_fences_and_null_fields() {
     assert_eq!(parsed_prose.questions.len(), 1);
 }
 
+/// Records, per call, whether a stray file sits in the turn's checkout.
+struct StrayProbe {
+    inner: FailingThenRecoveringExecutor,
+    stray: Mutex<Vec<bool>>,
+}
+
+#[async_trait]
+impl FlowAgentExecutor for StrayProbe {
+    async fn resolve(&self, w: &str, a: &FlowRoleAssignment) -> Result<FlowRoleAssignment> {
+        self.inner.resolve(w, a).await
+    }
+    async fn root(&self, run: &ThreadFlowRun) -> Result<Option<Id>> {
+        self.inner.root(run).await
+    }
+    async fn execute(
+        &self,
+        turn: FlowTurn,
+        progress: mpsc::UnboundedSender<AgentProgress>,
+        cancel: CancelSignal,
+    ) -> Result<AgentOutput> {
+        self.stray
+            .lock()
+            .unwrap()
+            .push(turn.cwd.join("stray.txt").exists());
+        self.inner.execute(turn, progress, cancel).await
+    }
+    async fn latest_reply_after(
+        &self,
+        id: &Id,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Option<String> {
+        self.inner.latest_reply_after(id, since).await
+    }
+}
+
+/// G-305: a scan checkout whose folder exists but was never marked ready (an
+/// interrupted pass) is prepared again on resume, not measured half-made.
+#[tokio::test]
+async fn a_scan_checkout_without_its_ready_mark_is_prepared_again() {
+    let fs = tempfile::tempdir().unwrap();
+    let exec = Arc::new(StrayProbe {
+        inner: FailingThenRecoveringExecutor {
+            calls: Mutex::new(Vec::new()),
+            manual_reply: Mutex::new(None),
+            worker_reply: Mutex::new(None),
+        },
+        stray: Mutex::new(Vec::new()),
+    });
+    let pool = flow_pool().await;
+    let (events, _) = broadcast::channel(64);
+    let (wt_root, repo) = (fs.path().join("wt"), fs.path().join("repo"));
+    fixture_repo(&repo).await;
+    let svc =
+        FlowsService::with_executor(pool.clone().into(), events, exec.clone(), wt_root.clone());
+    let run = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            request(&repo, vec![step("perf_scan", StepKind::Scan)], json!({})),
+        )
+        .await
+        .unwrap();
+    until(&svc, &run.run.id, RunStatus::Failed).await;
+    let scan = wt_root.join(&run.run.id).join("scan-perf_scan-0");
+    std::fs::write(scan.join("stray.txt"), "half-made\n").unwrap();
+    sqlx::query(
+        "DELETE FROM thread_flow_events WHERE kind = 'checkpoint'
+         AND json_extract(payload_json, '$.key') LIKE '%checkout-ready-%'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    svc.control(
+        &run.run.id,
+        ControlFlowReq {
+            action: ControlAction::Resume,
+            step_key: None,
+            reason: None,
+            adopt_reply: false,
+        },
+    )
+    .await
+    .unwrap();
+    until(&svc, &run.run.id, RunStatus::Completed).await;
+    assert_eq!(*exec.stray.lock().unwrap(), [false, false], "re-prepared");
+}
+
 struct FailingThenRecoveringExecutor {
     calls: Mutex<Vec<FlowTurn>>,
     manual_reply: Mutex<Option<String>>,
@@ -8097,6 +8184,39 @@ async fn a_pull_request_carries_only_the_runs_changes_and_leaves_the_checkout_al
     // One pull request per run.
     let (status, _) = post_pr(ctx, &id, json!({})).await;
     assert_eq!(status, axum::http::StatusCode::CONFLICT);
+}
+
+/// G-438: two presses at once open one pull request; the other is refused.
+#[tokio::test]
+async fn two_presses_at_once_open_one_pull_request() {
+    let (svc, id, _fs, _repo) = finished_run_with_remote(&["a.txt"]).await;
+    let ctx = Arc::new(PrCtx(
+        svc.clone(),
+        Arc::new(AnyRole),
+        Mutex::default(),
+        Default::default(),
+    ));
+    let (a, b) = tokio::join!(
+        post_pr(ctx.clone(), &id, json!({"title":"One"})),
+        post_pr(ctx.clone(), &id, json!({"title":"One"})),
+    );
+    let mut results = [a, b];
+    results.sort_by_key(|r| r.0);
+    assert_eq!(results[0].0, axum::http::StatusCode::CREATED, "{results:?}");
+    assert_eq!(
+        results[1].0,
+        axum::http::StatusCode::CONFLICT,
+        "{results:?}"
+    );
+    assert!(
+        results[1]
+            .1
+            .to_string()
+            .contains("already has a pull request"),
+        "{results:?}"
+    );
+    assert_eq!(ctx.2.lock().unwrap().len(), 1, "one forge request");
+    assert_eq!(svc.snapshot(&id).await.unwrap().run.pull_requests.len(), 1);
 }
 
 #[tokio::test]

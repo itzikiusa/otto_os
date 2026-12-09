@@ -654,13 +654,31 @@ pub(crate) async fn tree(cwd: &Path) -> Result<String> {
             .await?,
         )?;
     }
+    // An untracked file over 10 MB (a dump, a capture) stays out: it would be
+    // hashed into the person's object store and copied into every agent
+    // checkout, and can push the snapshot past its time budget (G-306).
+    let mut big = Vec::new();
+    for rel in git(cwd, &["ls-files", "-o", "--exclude-standard", "-z"])
+        .await?
+        .split(|b| *b == 0)
+    {
+        let rel = String::from_utf8_lossy(rel);
+        if !rel.is_empty()
+            && tokio::fs::symlink_metadata(cwd.join(&*rel))
+                .await
+                .is_ok_and(|m| m.len() > 10 << 20)
+        {
+            big.push(format!(":(exclude,literal){rel}"));
+        }
+    }
     checked(
         output(
             command(cwd)
                 .env("GIT_INDEX_FILE", &index)
                 .env_remove("GIT_LITERAL_PATHSPECS")
                 .args(["add", "-A", "--", "."])
-                .args(private_excludes()),
+                .args(private_excludes())
+                .args(big),
         )
         .await?,
     )?;
@@ -1023,6 +1041,20 @@ mod tests {
         assert!(std::fs::metadata(&copied).unwrap().permissions().readonly());
         assert!(!mirror.path().join(".env").exists());
         assert!(!mirror.path().join("dump.sql").exists());
+    }
+
+    /// G-306: a big untracked file stays out of the snapshot; a small one is in.
+    #[tokio::test]
+    async fn the_snapshot_skips_big_untracked_files() {
+        let cwd = tempfile::tempdir().unwrap();
+        git(cwd.path(), &["init", "-q"]).await.unwrap();
+        std::fs::write(cwd.path().join("notes.md"), "small").unwrap();
+        std::fs::write(cwd.path().join("dump.bin"), vec![b'x'; 20 << 20]).unwrap();
+        let snap = tree(cwd.path()).await.unwrap();
+        let listed = git(cwd.path(), &["ls-tree", "--name-only", "-r", &snap])
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&listed), "notes.md\n");
     }
 
     #[tokio::test]

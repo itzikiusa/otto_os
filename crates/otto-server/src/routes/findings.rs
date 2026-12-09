@@ -721,6 +721,15 @@ fn spawn_regression_watcher(
     });
 }
 
+/// Fix and Regression test share the finding's worktree and the fix watcher counts
+/// any commit there as the fix: neither starts while the fix agent is live (G-440).
+fn refuse_while_fixing(fix_session: Option<&Id>, is_live: impl Fn(&Id) -> bool) -> ApiResult<()> {
+    if fix_session.is_some_and(is_live) {
+        return Err(ApiError(Error::Conflict("a fix is running".into())));
+    }
+    Ok(())
+}
+
 /// `POST /findings/{id}/fix` — accept the finding + spawn a fix agent in an
 /// isolated worktree. Returns immediately with the session id; the watcher stamps
 /// `fixed` + `linked_commit` when the agent commits.
@@ -730,6 +739,7 @@ async fn fix(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<FindingActionResp>> {
     let cur = load_for_role(&ctx, &user, &id, WorkspaceRole::Editor).await?;
+    refuse_while_fixing(cur.fix_session_id.as_ref(), |s| ctx.manager.is_live(s))?;
     let who = actor_label(&user);
     // Accept it (we've decided it's a real issue to fix).
     let f = if matches!(cur.status, FindingStatus::Open | FindingStatus::Accepted) {
@@ -935,6 +945,7 @@ async fn regression_test(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<FindingActionResp>> {
     let cur = load_for_role(&ctx, &user, &id, WorkspaceRole::Editor).await?;
+    refuse_while_fixing(cur.fix_session_id.as_ref(), |s| ctx.manager.is_live(s))?;
     let who = actor_label(&user);
     let repo = ctx
         .git_store
@@ -1231,6 +1242,16 @@ async fn e2e_seed(
 #[cfg(test)]
 mod tests {
     use super::JiraCreateClaim;
+
+    /// G-440: Fix and Regression test wait while the fix session is live.
+    #[test]
+    fn a_live_fix_session_blocks_the_next_action() {
+        use super::refuse_while_fixing;
+        let s: otto_core::Id = "s-1".into();
+        assert!(refuse_while_fixing(Some(&s), |_| true).is_err());
+        assert!(refuse_while_fixing(Some(&s), |_| false).is_ok());
+        assert!(refuse_while_fixing(None, |_| true).is_ok());
+    }
 
     #[test]
     fn jira_create_claim_is_exclusive_until_dropped() {

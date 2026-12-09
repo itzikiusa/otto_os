@@ -157,6 +157,11 @@ pub(crate) async fn create(
     id: &str,
     req: &FlowPullRequestReq,
 ) -> Result<FlowPullRequest> {
+    // One at a time per run: two presses (desktop and phone) must not share
+    // the checkout below or both open a pull request (G-438).
+    static OPENING: otto_core::keyed_lock::KeyedLocks<String> =
+        otto_core::keyed_lock::KeyedLocks::new();
+    let _one = OPENING.lock(id).await;
     let Plan {
         preview: p,
         run,
@@ -250,28 +255,35 @@ pub(crate) async fn create(
         ctx.open_flow_pr(user, &repo_id, &path, &pr, replace).await
     }
     .await;
+    // Record the pull request before the slow cleanup: a request dropped
+    // during the removal must not leave a forge PR the run never knew (G-438).
+    let recorded = match opened {
+        Ok((number, url)) => {
+            let row = FlowPullRequest {
+                repo: rel,
+                repo_id,
+                number,
+                url,
+                branch: p.branch,
+                title: p.title,
+                created_at: Utc::now(),
+            };
+            ctx.flows()
+                .store
+                .change(id, |snap, _| {
+                    snap.run.pull_requests.push(row.clone());
+                    Ok(())
+                })
+                .await
+                .map(|_| row)
+        }
+        Err(error) => Err(error),
+    };
     // The branch stays; only the temporary checkout goes.
     if let Err(error) = remove_worktree(&root, &path).await {
         tracing::warn!(%error, "removing the pull-request worktree");
     }
-    let (number, url) = opened?;
-    let row = FlowPullRequest {
-        repo: rel,
-        repo_id,
-        number,
-        url,
-        branch: p.branch,
-        title: p.title,
-        created_at: Utc::now(),
-    };
-    ctx.flows()
-        .store
-        .change(id, |snap, _| {
-            snap.run.pull_requests.push(row.clone());
-            Ok(())
-        })
-        .await?;
-    Ok(row)
+    recorded
 }
 
 /// Files that differ between trees `a` and `b` within `paths`.

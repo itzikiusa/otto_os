@@ -1116,27 +1116,19 @@ async fn install(
         let seq = CLONE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let staging = home.join(format!(".clone-{name}-{}-{seq}", std::process::id()));
         let _ = tokio::fs::remove_dir_all(&staging).await;
-        // The URL is caller-supplied: only http(s) reaches git, rebuilt from
-        // its parsed parts (never the raw string, so no `-…` option smuggling
-        // and no `ext::`/`file://` transports), with every other transport
-        // switched off for the clone and `--` closing the option list.
-        let clone_url = reqwest::Url::parse(src)
-            .ok()
-            .filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
-            .map(|u| u.to_string())
-            .ok_or_else(|| {
-                ApiError(Error::Invalid(format!(
-                    "unsupported plugin source url '{src}'"
-                )))
-            })?;
-        let out = match otto_git::hardened_command()
+        let clone_url = otto_netguard::check_https_url(src)
+            .await
+            .map_err(|e| ApiError(Error::Invalid(format!("plugin source: {e}"))))?;
+        // The IDE installer's guards (G-053): https only, a public host, no
+        // redirects, a 60 s deadline.
+        let clone = otto_git::hardened_command()
             .args([
                 "-c",
                 "protocol.allow=never",
                 "-c",
-                "protocol.http.allow=always",
-                "-c",
                 "protocol.https.allow=always",
+                "-c",
+                "http.followRedirects=false",
                 "clone",
                 "--depth",
                 "1",
@@ -1144,21 +1136,19 @@ async fn install(
                 clone_url.as_str(),
             ])
             .arg(&staging)
-            .output()
-            .await
-        {
-            Ok(out) => out,
-            Err(e) => {
-                let _ = tokio::fs::remove_dir_all(&staging).await;
-                return Err(ApiError(Error::Internal(format!("git clone: {e}"))));
-            }
-        };
-        if !out.status.success() {
-            let _ = tokio::fs::remove_dir_all(&staging).await;
-            return Err(ApiError(Error::Invalid(format!(
+            .output();
+        let failed = match tokio::time::timeout(std::time::Duration::from_secs(60), clone).await {
+            Ok(Ok(out)) if out.status.success() => None,
+            Ok(Ok(out)) => Some(Error::Invalid(format!(
                 "git clone failed: {}",
                 String::from_utf8_lossy(&out.stderr)
-            ))));
+            ))),
+            Ok(Err(e)) => Some(Error::Internal(format!("git clone: {e}"))),
+            Err(_) => Some(Error::Upstream("git clone timed out after 60s".into())),
+        };
+        if let Some(e) = failed {
+            let _ = tokio::fs::remove_dir_all(&staging).await;
+            return Err(ApiError(e));
         }
         let staged_manifest = match load_manifest(&staging) {
             Ok(m) => m,

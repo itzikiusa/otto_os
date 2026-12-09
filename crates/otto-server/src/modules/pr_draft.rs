@@ -3,6 +3,7 @@
 
 use super::*;
 use axum::response::IntoResponse;
+use otto_git::draft_prompt::{commit_subject_rule, prompt_diff, summarised_note};
 
 /// Helper: build provider + remote ref from a repo row in ServerCtx.
 ///
@@ -220,16 +221,16 @@ pub(crate) async fn pr_draft_prompt_for(
     let base = resolved.branch.as_str();
     // Cap the diff fed to the drafting agent — a title/description doesn't need
     // every line, and a huge prompt is slow + can exceed input limits. git is
-    // stopped at twice the cap (enough to know it was cut) instead of the whole
-    // patch being buffered just to keep 40 KB of it.
+    // stopped at a bounded multiple of the cap instead of the whole patch being
+    // buffered; [`prompt_diff`] then shares the cap across files.
     const MAX_DIFF: usize = 40_000;
-    let (diff, _) = match head {
+    let (diff, git_cut) = match head {
         Some(h) => {
-            git.range_diff_text_capped(&resolved.diff_ref, h, 2 * MAX_DIFF)
+            git.range_diff_text_capped(&resolved.diff_ref, h, 8 * MAX_DIFF)
                 .await?
         }
         None => {
-            git.diff_text_capped(Some(&resolved.diff_ref), 2 * MAX_DIFF)
+            git.diff_text_capped(Some(&resolved.diff_ref), 8 * MAX_DIFF)
                 .await?
         }
     };
@@ -251,16 +252,8 @@ pub(crate) async fn pr_draft_prompt_for(
             uncommitted,
         )));
     }
-    let truncated = diff.len() > MAX_DIFF;
-    let diff_slice = if truncated {
-        let mut end = MAX_DIFF;
-        while end > 0 && !diff.is_char_boundary(end) {
-            end -= 1;
-        }
-        &diff[..end]
-    } else {
-        diff.as_str()
-    };
+    let (diff_slice, cut, summarised) = prompt_diff(&diff, MAX_DIFF);
+    let truncated = cut || git_cut;
 
     // Seed the Jira key from the branch (best-effort). It belongs in the PR
     // TITLE only — a key in the body auto-links in some clients (GitKraken) and
@@ -283,7 +276,8 @@ pub(crate) async fn pr_draft_prompt_for(
          {jira}\
          Reply with ONLY a JSON object, no prose and no markdown fence: \
          {{\"title\": \"...\", \"description\": \"...\"}}.\n\n\
-         {trunc}DIFF:\n{diff}",
+         {trunc}{summarised}DIFF:\n{diff}",
+        summarised = summarised_note(&summarised),
         source = source,
         base = base,
         jira = jira,
@@ -357,36 +351,29 @@ pub(crate) async fn draft_commit_message(
     //
     // Cap the diff fed to the drafting agent — a commit message doesn't need
     // every line, and a huge prompt is slow + can exceed input limits. git is
-    // stopped at twice the cap instead of buffering the whole patch.
+    // stopped at a bounded multiple of the cap instead of buffering the whole
+    // patch; [`prompt_diff`] then shares the cap across files.
     const MAX_DIFF: usize = 40_000;
-    let (staged, _) = git
-        .staged_diff_text_capped(2 * MAX_DIFF)
+    let (staged, staged_cut) = git
+        .staged_diff_text_capped(8 * MAX_DIFF)
         .await
         .map_err(crate::error::ApiError)?;
-    let (diff, from_staged) = if staged.trim().is_empty() {
-        let (working, _) = git
-            .diff_text_capped(None, 2 * MAX_DIFF)
+    let ((diff, git_cut), from_staged) = if staged.trim().is_empty() {
+        let working = git
+            .diff_text_capped(None, 8 * MAX_DIFF)
             .await
             .map_err(crate::error::ApiError)?;
         (working, false)
     } else {
-        (staged, true)
+        ((staged, staged_cut), true)
     };
     if diff.trim().is_empty() {
         return Err(crate::error::ApiError(Error::Invalid(
             "nothing to commit — no staged or unstaged changes".into(),
         )));
     }
-    let truncated = diff.len() > MAX_DIFF;
-    let diff_slice = if truncated {
-        let mut end = MAX_DIFF;
-        while end > 0 && !diff.is_char_boundary(end) {
-            end -= 1;
-        }
-        &diff[..end]
-    } else {
-        diff.as_str()
-    };
+    let (diff_slice, cut, summarised) = prompt_diff(&diff, MAX_DIFF);
+    let truncated = cut || git_cut;
 
     let scope = if from_staged {
         "the STAGED changes (what is about to be committed)"
@@ -396,6 +383,13 @@ pub(crate) async fn draft_commit_message(
     // Seed the Jira key from the current branch (best-effort) so the subject
     // carries it. Enrichment (issue summary) is left to the installed skill.
     let branch = git.current_branch().await.unwrap_or_default();
+    let recent: Vec<String> = git
+        .log(15, 0, false)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| c.subject)
+        .collect();
     let jira = match jira_key_from_branch(&branch) {
         Some(key) => format!(
             "This change is for Jira issue {key}. Prefix the subject line with `{key}` \
@@ -405,15 +399,15 @@ pub(crate) async fn draft_commit_message(
     };
     let base_prompt = format!(
         "You are writing a git commit message for {scope}. Based ONLY on the diff below, write:\n\
-         - a Conventional Commits subject line: `type(scope): summary` (type ∈ feat, fix, docs, \
-         style, refactor, perf, test, build, ci, chore; scope optional; imperative mood; \
-         ≤72 chars; no trailing period)\n\
+         - {subject_rule}\n\
          - an optional body (blank line, then a short bullet list of WHAT changed and WHY) when \
          the change is non-trivial; omit the body for tiny changes.\n\
          Infer and honor any repo convention you can see in the diff (e.g. an emoji prefix or a \
          scope naming style). {jira}Reply with ONLY the raw commit message text — no prose, no \
          explanation, and no markdown code fence.\n\n\
-         {trunc}DIFF:\n{diff}",
+         {trunc}{summarised}DIFF:\n{diff}",
+        summarised = summarised_note(&summarised),
+        subject_rule = commit_subject_rule(&recent),
         scope = scope,
         jira = jira,
         trunc = if truncated {

@@ -762,9 +762,8 @@ impl Stage<'_> {
                 let key = format!("planner-{n}");
                 let isolated_cwd = if needs_shell && let Some(stamp) = self.repo.baseline() {
                     let path = scan_path(n);
-                    if !path.is_dir() {
-                        self.workspace(&path, &stamp).await?;
-                    }
+                    self.ready_checkout(&path, self.workspace(&path, &stamp))
+                        .await?;
                     Some(self.subdir(&path))
                 } else {
                     None
@@ -1016,6 +1015,22 @@ impl Stage<'_> {
         crate::token_opt::copy_loose(Path::new(&self.run.cwd), path, &rels).await
     }
 
+    /// Run `prepare` for checkout `path` unless an earlier pass finished it:
+    /// an existing folder alone may be a half-made checkout of a pass that was
+    /// interrupted (G-305), as task worktrees already guard.
+    async fn ready_checkout(
+        &self,
+        path: &Path,
+        prepare: impl std::future::Future<Output = Result<()>>,
+    ) -> Result<()> {
+        let ready = format!("checkout-ready-{}", path.display());
+        if path.is_dir() && self.prior(&ready).await?.is_some_and(|v| !v.is_null()) {
+            return Ok(());
+        }
+        prepare.await?;
+        self.mark(&ready, json!(true)).await
+    }
+
     async fn remove_workspace(&self, path: &Path) {
         self.service.remove_workspace(self.repo, path).await;
     }
@@ -1099,9 +1114,8 @@ impl Stage<'_> {
                 .worktrees
                 .join(&self.run.id)
                 .join(format!("final-measure-{}", stamp_tag(&stamp)));
-            if !path.is_dir() {
-                self.workspace(&path, &stamp).await?;
-            }
+            self.ready_checkout(&path, self.workspace(&path, &stamp))
+                .await?;
             Some(self.subdir(&path))
         } else {
             None

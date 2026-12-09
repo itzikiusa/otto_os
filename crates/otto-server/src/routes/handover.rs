@@ -700,6 +700,11 @@ fn live_scrollback_digest(manager: &SessionManager, id: &Id) -> Option<String> {
 // Context gathering: git state
 // ---------------------------------------------------------------------------
 
+/// Component-wise: `~/repo-flows` is not inside `~/repo` (G-300).
+fn repo_contains(repo: &str, cwd: &str) -> bool {
+    std::path::Path::new(cwd).starts_with(repo)
+}
+
 /// Compact git orientation for the repo containing `cwd`: current branch,
 /// changed files, and recent commit subjects. `None` when `cwd` isn't inside any
 /// registered repo, or git can't be read. The summarizer runs in `cwd` so it can
@@ -709,7 +714,7 @@ async fn git_digest(ctx: &ServerCtx, workspace_id: &Id, cwd: &str) -> Option<Str
     // Longest path prefix wins when nested repos share a workspace.
     let repo = repos
         .into_iter()
-        .filter(|r| cwd.starts_with(&r.path))
+        .filter(|r| repo_contains(&r.path, cwd))
         .max_by_key(|r| r.path.len())?;
 
     let git = LocalGit::new(&repo.path);
@@ -840,6 +845,13 @@ fn strip_ansi(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sibling_checkout_is_not_inside_the_repo() {
+        assert!(repo_contains("/x/repo", "/x/repo/src"));
+        assert!(repo_contains("/x/repo", "/x/repo"));
+        assert!(!repo_contains("/x/repo", "/x/repo-flows/src"));
+    }
 
     #[test]
     fn a_target_has_only_one_delivery_claim_until_it_is_released() {

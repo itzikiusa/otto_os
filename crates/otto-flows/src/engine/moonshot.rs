@@ -152,9 +152,8 @@ impl Stage<'_> {
     /// A detached checkout of `stamp` under the run's worktrees.
     async fn scratch(&self, root: &Path, name: &str, stamp: &str) -> Result<PathBuf> {
         let path = self.service.worktrees.join(&self.run.id).join(name);
-        if !path.is_dir() {
-            prepare_worktree(root, &path, stamp).await?;
-        }
+        self.ready_checkout(&path, prepare_worktree(root, &path, stamp))
+            .await?;
         Ok(path)
     }
 
