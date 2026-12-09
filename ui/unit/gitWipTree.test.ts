@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  buildTree, discardConfirm, listRows, splitPath, treeRows, type TFolder,
+  buildTree, discardConfirm, listRows, wipCountInputs, splitPath, treeRows, type TFolder,
 } from '../src/modules/git/wip/wipTree.ts';
 import type { FileChange } from '../src/lib/api/types';
 
@@ -69,4 +69,11 @@ test('the discard confirm names the count and the new files it deletes (G-002)',
   assert.match(discardConfirm('staged', 'new2.ts', ['new2.ts'], changes).message, /it is a new file and will be deleted/);
   assert.equal(discardConfirm('untracked', 'all 1 new file', ['new1.ts'], changes).confirmLabel, 'Delete');
   assert.match(discardConfirm('unstaged', 'all 2 files', ['a.ts', 'b.ts'], changes).message, /^Discard unstaged changes to all 2 files\? .*staged changes are kept/);
+});
+
+test('staging another hunk of a partial file re-reads the staged +/− (G-099)', () => {
+  const staged = [ch('a.ts')];
+  const before = wipCountInputs('r', [], staged, 0, 'main', 0, 0).stagedKey;
+  assert.notEqual(wipCountInputs('r', [], staged, 0, 'main', 0, 1).stagedKey, before, 'same paths, the index moved');
+  assert.equal(wipCountInputs('r', [], staged, 5, 'main', 0, 0).stagedKey, before, 'a worktree edit leaves the staged side alone');
 });

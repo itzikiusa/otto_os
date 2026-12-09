@@ -35,6 +35,7 @@
     type LineCounts, type Row, type TFolder, type WipSection as Section,
   } from './wip/wipTree';
   import { openWipFileMenu, openWipFolderMenu } from './wip/wipMenus';
+  import { takeSide } from './wip/wipConflict';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { cancelDraft, draftInFlight, draftText, liveDraftText, onDraftText, readComposer, startDraft, streamCommitDraft, takePendingDraft, undoCommit, watchComposer, writeComposer } from './commitComposer';
@@ -69,6 +70,7 @@
   const untracked = $derived(changeBuckets.untracked);
   const staged = $derived(changeBuckets.staged);
   let materialized = $state(false);
+  let indexRev = $state(0); // bumped per hunk action: re-read the staged +/− (G-099)
   const virtualAll = $derived(includeAll && !materialized && staged.length === 0 && conflicted.length === 0 && unstaged.length + untracked.length > 0);
   // What the lists show: in the virtual "all included" state every open change sits under Included.
   const inStaged = $derived(virtualAll ? [...unstaged, ...untracked] : staged);
@@ -84,27 +86,6 @@
 
   /** Partially staged: porcelain `MM` — the index and the worktree BOTH differ. */
   const partial = $derived(changeBuckets.partial);
-
-  /** Resolve one conflicted file by taking a whole side (`git checkout
-   *  --ours/--theirs` + stage). Confirmed — it discards the other side. */
-  async function takeSide(path: string, side: 'ours' | 'theirs'): Promise<void> {
-    const ok = await confirmer.ask(
-      `Resolve ${path} by keeping ${side === 'ours' ? 'YOUR version (ours)' : 'THEIR version (theirs)'}? If that side deleted the file, it will be deleted. The other side's changes are discarded.`,
-      { title: `Take ${side}`, confirmLabel: `Take ${side}`, danger: true },
-    );
-    if (!ok) return;
-    try {
-      const s = await api.post<RepoStatusResp>(`/repos/${repoId}/conflict/resolve`, {
-        path,
-        content: '',
-        side,
-      });
-      onstatus(s);
-      toasts.success('Resolved', `${path} — kept ${side}`);
-    } catch (e) {
-      toastError('Couldn’t resolve the conflict', e);
-    }
-  }
 
   // ── Commit composer (Summary + Description, joined "subject\n\nbody") ──────
   let subject = $state('');
@@ -315,6 +296,7 @@
   function onapplied(r: StageHunkResp): void {
     onstatus(r.status);
     diff = r.diff;
+    indexRev++;
     if (r.backup_stash) toasts.info('Backup stash kept', r.backup_stash.slice(0, 8));
   }
 
@@ -541,7 +523,7 @@
   }
 
   // +/− line counts per side (independent worktree vs index keys).
-  const counts = wipLineCounts(() => wipCountInputs(repoId, unstaged, staged, git.liveRev[repoId], status.branch, status.ahead));
+  const counts = wipLineCounts(() => wipCountInputs(repoId, unstaged, staged, git.liveRev[repoId], status.branch, status.ahead, indexRev));
   const totals = $derived(counts.totals);
 
   // Keyboard across the rows (wip/wipRowNav.ts).
@@ -874,8 +856,8 @@
                 <span class="wp-cfile" dir="ltr">{parts.name}</span>
                 {#if parts.dir}<span class="wp-cdir" dir="ltr">{parts.dir}</span>{/if}{#if conflictWord(c.xy)}<span class="wp-cdir">{conflictWord(c.xy)}</span>{/if}
               </button>
-              <button class="btn small ghost" title="Keep your version (ours)" onclick={() => void takeSide(c.path, 'ours')}>Ours</button>
-              <button class="btn small ghost" title="Keep their version (theirs)" onclick={() => void takeSide(c.path, 'theirs')}>Theirs</button>
+              <button class="btn small ghost" title="Keep your version (ours)" onclick={() => void takeSide(repoId, c.path, 'ours', onstatus)}>Ours</button>
+              <button class="btn small ghost" title="Keep their version (theirs)" onclick={() => void takeSide(repoId, c.path, 'theirs', onstatus)}>Theirs</button>
             </div>
           {/each}
         </section>

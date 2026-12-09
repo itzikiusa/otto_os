@@ -136,13 +136,15 @@ export function wipCountInputs(
   liveRev: number | undefined,
   branch: string | null | undefined,
   ahead: number,
+  /** Bumped by every hunk stage/unstage: the paths stay the same while the index moved (G-099). */
+  indexRev = 0,
 ) {
   return {
     repoId,
     unstaged: unstaged.length,
     staged: staged.length,
     unstagedKey: `${repoId}\0${unstaged.map((c) => `${c.path}\t${c.kind}`).join('\n')}\0${liveRev ?? 0}`,
-    stagedKey: `${repoId}\0${staged.map((c) => `${c.path}\t${c.kind}`).join('\n')}\0${branch ?? ''}\0${ahead}`,
+    stagedKey: `${repoId}\0${staged.map((c) => `${c.path}\t${c.kind}`).join('\n')}\0${branch ?? ''}\0${ahead}\0${indexRev}`,
   };
 }
 
