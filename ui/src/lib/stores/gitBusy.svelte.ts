@@ -11,7 +11,8 @@ export const gitBusy: Record<string, Partial<Record<Side, string>>> = $state({})
 /** Takes the sides `verb` needs on `repoId`; null while one is held. Call the result to let go. */
 export function claimVerb(repoId: string, verb: string): (() => void) | null {
   const sides = SIDES[verb] ?? ['local'];
-  const held = (gitBusy[repoId] ??= {});
+  gitBusy[repoId] ??= {};
+  const held = gitBusy[repoId];
   if (sides.some((s) => held[s])) return null;
   for (const s of sides) held[s] = verb;
   return () => {
