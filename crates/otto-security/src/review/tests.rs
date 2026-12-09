@@ -957,14 +957,6 @@ mod checks_and_cases {
                 "{check} ran: {report:?}"
             );
         }
-        // Safe methods only: Coverage says why D9/D10 did not run.
-        assert!(
-            report
-                .skipped
-                .iter()
-                .any(|s| s.starts_with("D9 Nuclei / D10 ZAP: the target allows safe methods only")),
-            "{report:?}"
-        );
 
         let d5 = of(&report.findings, "D5");
         assert_eq!(d5.len(), 1, "only the public route: {d5:?}");
@@ -1038,6 +1030,7 @@ mod checks_and_cases {
                 &e.client,
                 "run-1",
                 target,
+                &Picks::default(),
                 e.dir.path(),
                 &[],
                 &settings,
@@ -1049,6 +1042,7 @@ mod checks_and_cases {
                 &e.client,
                 "run-1",
                 target,
+                &Picks::default(),
                 e.dir.path(),
                 None,
                 &settings,
@@ -1062,6 +1056,129 @@ mod checks_and_cases {
                 );
             }
         }
+    }
+
+    /// D9 logs in as the run's picked account, never the target's role
+    /// primary, and its `-l` list holds only paths the engine may request:
+    /// no exclude, no logout path, nothing outside the base path.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn nuclei_runs_as_the_picked_account_on_in_scope_paths_only() {
+        let e = env().await;
+        let base = format!("{}/api", e.fixture.api_url());
+        let target = e
+            .target("engines", &base, |s| {
+                s.unsafe_methods_ok = true;
+                s.allowed_methods = vec!["GET".into(), "POST".into()];
+                s.path_excludes = vec!["/api/admin/*".into()];
+            })
+            .await;
+        let header = || Inject {
+            as_: InjectAs::Header,
+            name: "x-otto-probe".into(),
+        };
+        for (name, role, value, logout) in [
+            ("admin", Role::Primary, "role-primary-9f1", vec![]),
+            (
+                "player",
+                Role::Secondary,
+                "picked-player-3c7",
+                vec!["/api/session/logout".to_string()],
+            ),
+        ] {
+            let spec = ProfileSpec {
+                name: name.into(),
+                role,
+                kind: Kind::Static,
+                inject: header(),
+                logout_paths: logout,
+                ..ProfileSpec::default()
+            };
+            let secret = Secret::Static {
+                value: value.into(),
+            };
+            profiles::create(&e.pool, &e.secrets, &target.id, spec, secret)
+                .await
+                .unwrap();
+        }
+        // Fails (no finding) on a missing list, an out-of-scope path in it,
+        // or a secret file without the picked account's value.
+        let script = r#"#!/bin/sh
+LIST=""; FILE=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -l) LIST="$2"; shift 2 ;;
+    -secret-file) FILE="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -n "$LIST" ] || exit 91
+OK=""; FIRST=""
+while IFS= read -r line || [ -n "$line" ]; do
+  [ -n "$FIRST" ] || FIRST="$line"
+  case "$line" in
+    */api/admin*|*logout*|*/other*) exit 92 ;;
+    */api/ok) OK=1 ;;
+  esac
+done < "$LIST"
+[ -n "$OK" ] || exit 90
+case "$(cat "$FILE")" in *role-primary-9f1*) exit 94 ;; *picked-player-3c7*) ;; *) exit 95 ;; esac
+printf '%s\n' '{"template-id":"scoped","matched-at":"'"$FIRST"'","info":{"name":"Scoped","severity":"low","description":"d","tags":["exposure"]}}'
+"#;
+        let tools = e.dir.path().canonicalize().unwrap().join("tools");
+        let (nuclei_dir, _) = crate::dast::tests::setup_cached_nuclei(&tools, script, true);
+        crate::dast::tests::write_fresh_nuclei_markers(&nuclei_dir).await;
+        let scans = crate::SecurityScans::new(&tools);
+        let player = Picks {
+            primary: Some("player".into()),
+            secondary: None,
+        };
+        let paths: Vec<String> = [
+            "/api/ok",
+            "/api/admin/reset",
+            "/api/session/logout",
+            "/other/x",
+        ]
+        .map(String::from)
+        .to_vec();
+        let (_, findings) = checks::nuclei(
+            &scans,
+            &e.client,
+            "run-1",
+            &target,
+            &player,
+            &e.dir.path().canonicalize().unwrap(),
+            &paths,
+            &crate::ScanSettings::default(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            findings.len(),
+            1,
+            "the stub nuclei accepted its list and secret"
+        );
+    }
+
+    /// ZAP's OpenAPI import keeps only the paths an engine may request.
+    #[tokio::test]
+    async fn the_zap_openapi_import_drops_excluded_logout_and_out_of_base_paths() {
+        let e = env().await;
+        let base = format!("{}/api", e.fixture.api_url());
+        let target = e
+            .target("zap-spec", &base, |s| {
+                s.path_excludes = vec!["/api/admin/*".into()];
+            })
+            .await;
+        let spec = json!({"openapi": "3.0.3", "paths": {
+            "/api/ok": {}, "/api/orders/{id}": {}, "/api/admin/reset": {},
+            "/api/session/logout": {}, "/other/x": {},
+        }});
+        let kept = checks::engine_openapi(&target, &["/api/session/logout".into()], &spec);
+        let mut paths: Vec<&String> = kept["paths"].as_object().unwrap().keys().collect();
+        paths.sort();
+        assert_eq!(paths, ["/api/ok", "/api/orders/{id}"]);
     }
 
     #[tokio::test]

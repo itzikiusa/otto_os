@@ -1040,7 +1040,7 @@ fn is_secret_template(template_id: &str, tags: &[String]) -> bool {
 fn _metrics_type_check(_: ScanMetrics) {}
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::engine::EngineKind;
     use crate::store;
@@ -1113,7 +1113,7 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    fn setup_cached_nuclei(
+    pub(crate) fn setup_cached_nuclei(
         tools: &Path,
         script: &str,
         populate_allowlist: bool,
@@ -1134,7 +1134,7 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    async fn write_fresh_nuclei_markers(nuclei_dir: &Path) {
+    pub(crate) async fn write_fresh_nuclei_markers(nuclei_dir: &Path) {
         let stamp = store::now();
         write_json(
             &nuclei_dir.join("engine.json"),

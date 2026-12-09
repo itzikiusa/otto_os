@@ -234,24 +234,20 @@
               {@const c = confirming}
               <li class="srs-panel" data-testid="srs-confirm-panel">
                 <!-- A private host's refusal is lifted by allowing private addresses below. -->
-                {#if c.res.refusal && !c.res.private}
-                  <p class="srs-err">{c.res.refusal}</p>
-                {:else}
-                  <p><strong>{hostOf(t.base_url)}</strong> resolves to <span class="mono">{c.res.addresses.join(', ')}</span>. Confirming lets this review send {methodsLabel(t)} requests there, at {t.rate_rps} req/s, for 30 days; any other address is refused.</p>
-                  {#if c.res.private}
-                    <label class="srs-check"><input type="checkbox" bind:checked={c.allowPrivate} /> These are private (VPN / office) addresses; allow them</label>
-                  {/if}
-                  {#if t.environment === 'production'}
-                    <label class="srs-field">
-                      <span>Production: type <span class="mono">{hostOf(t.base_url)}</span> to confirm (safe methods, 1 req/s, no Nuclei/ZAP)</span>
-                      <input class="input" dir="ltr" bind:value={c.typed} autocomplete="off" />
-                    </label>
-                  {/if}
+                <p><strong>{hostOf(t.base_url)}</strong> resolves to <span class="mono">{c.res.addresses.join(', ')}</span>. Confirming lets this review send {methodsLabel(t)} requests there, at {t.rate_rps} req/s, for 30 days; any other address is refused.</p>
+                {#if c.res.private}
+                  <label class="srs-check"><input type="checkbox" bind:checked={c.allowPrivate} /> These are private (VPN / office) addresses; allow them</label>
+                {/if}
+                {#if t.environment === 'production'}
+                  <label class="srs-field">
+                    <span>Production: type <span class="mono">{hostOf(t.base_url)}</span> to confirm (safe methods, 1 req/s, no Nuclei/ZAP)</span>
+                    <input class="input" dir="ltr" bind:value={c.typed} autocomplete="off" />
+                  </label>
                 {/if}
                 <div class="srs-actions">
                   <button type="button" class="btn small ghost" onclick={() => (confirming = null)}>Cancel</button>
                   <button type="button" class="btn small primary" data-testid="srs-confirm"
-                    disabled={busy || (!!c.res.refusal && !c.res.private) || (c.res.private && !c.allowPrivate) || !typedHostOk(t, c.typed)}
+                    disabled={busy || (c.res.private && !c.allowPrivate) || !typedHostOk(t, c.typed)}
                     onclick={() => void confirmTarget(c)}>Confirm {hostOf(t.base_url)}</button>
                 </div>
               </li>

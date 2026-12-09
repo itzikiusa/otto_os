@@ -33,6 +33,7 @@ struct State {
     issued: Mutex<Vec<String>>,
     arrivals: Mutex<Vec<Instant>>,
     review: Mutex<Vec<String>>,
+    heard: Mutex<Vec<String>>,
 }
 
 pub struct Fixture {
@@ -74,6 +75,11 @@ impl Fixture {
     /// When each request reached either origin.
     pub fn arrivals(&self) -> Vec<Instant> {
         self.state.arrivals.lock().unwrap().clone()
+    }
+
+    /// Every request header value seen, on either origin.
+    pub fn header_values(&self) -> Vec<String> {
+        self.state.heard.lock().unwrap().clone()
     }
 
     /// The `x-otto-security-review` values seen.
@@ -133,6 +139,11 @@ async fn conn(sock: TcpStream, state: &State, cbo: bool) -> std::io::Result<()> 
     let mut body = vec![0; len];
     reader.read_exact(&mut body).await?;
     state.arrivals.lock().unwrap().push(Instant::now());
+    state
+        .heard
+        .lock()
+        .unwrap()
+        .extend(headers.values().cloned());
     if let Some(run) = headers.get("x-otto-security-review") {
         state.review.lock().unwrap().push(run.clone());
     }
