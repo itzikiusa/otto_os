@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crate::local::LocalGit;
 
 fn sh(dir: &Path, args: &[&str]) {
-    let out = std::process::Command::new("git")
+    let out = otto_git_cmd::test_git()
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .args(args)
@@ -151,7 +151,7 @@ async fn preflight_spawns_do_not_grow_with_the_commit_count() {
         std::fs::write(f.repo.join(name), body).unwrap();
         sh(&f.repo, &["add", "."]);
         sh(&f.repo, &["commit", "-q", "-m", &format!("p{i}")]);
-        let out = std::process::Command::new("git")
+        let out = otto_git_cmd::test_git()
             .current_dir(&f.repo)
             .args(["rev-parse", "--short=7", "HEAD"])
             .output()
@@ -193,7 +193,7 @@ async fn bulk_remote_delete_skips_a_branch_already_gone() {
         (1..=2).contains(&pushes),
         "qualified --delete succeeds in 1 push (or 1 refused + 1 retry): got {pushes}"
     );
-    let out = std::process::Command::new("git")
+    let out = otto_git_cmd::test_git()
         .current_dir(&f.repo)
         .args(["ls-remote", "--heads", "origin"])
         .output()
@@ -245,6 +245,373 @@ async fn commit_graph_seed_runs_once_while_in_flight() {
         f.git.seed_commit_graph();
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(f.take().is_empty());
+    }
+}
+
+/// Whole-flow spawn counts (G-491): what one user scenario costs, not one
+/// endpoint. The UI refreshes status after each mutation, so a click is the
+/// verb plus a status. Printed with `--nocapture` for the perf notes
+/// (docs/testing/git-performance.md).
+#[tokio::test]
+async fn spawn_budget_per_scenario() {
+    let f = Fixture::new();
+    f.take();
+
+    // Open a repository: status, the first graph page, the refs.
+    f.git.status().await.unwrap();
+    f.git.log(200, 0, true).await.unwrap();
+    f.git.refs().await.unwrap();
+    let open = f.take_fg().len();
+
+    // Stage ten files one by one, the status refresh after each click.
+    for i in 0..10 {
+        std::fs::write(f.repo.join(format!("s{i}.txt")), "x\n").unwrap();
+    }
+    for i in 0..10 {
+        f.git.stage(&[format!("s{i}.txt")]).await.unwrap();
+        f.git.status().await.unwrap();
+    }
+    let stage10 = f.take_fg().len();
+
+    // Step through the five commits of the history, each one's diff.
+    let shas: Vec<String> = f
+        .git
+        .log(50, 0, false)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| c.sha)
+        .collect();
+    f.take();
+    for sha in &shas {
+        f.git
+            .diff(crate::local::DiffTarget::Commit(sha.clone()), None)
+            .await
+            .unwrap();
+    }
+    let step = f.take_fg().len();
+
+    eprintln!(
+        "scenario spawns: open={open} stage10={stage10} step{}={step}",
+        shas.len()
+    );
+    // Measured 2026-12-09: open=2 (refs read in-process), stage10=20, step5=5.
+    assert!(open <= 3, "open a repository ≤ 3 spawns: {open}");
+    assert!(
+        stage10 <= 20,
+        "stage ten files one by one ≤ 20 spawns: {stage10}"
+    );
+    assert!(
+        step <= shas.len(),
+        "stepping commits ≤ 1 spawn each: {step}"
+    );
+}
+
+/// The `OTTO_PERF_BUDGET_SCALE` factor the UI perf specs use (a slow shared
+/// runner widens timings, never counts).
+fn budget(ms: u64) -> Duration {
+    let k: f64 = std::env::var("OTTO_PERF_BUDGET_SCALE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|k: &f64| *k > 0.0)
+        .unwrap_or(1.0);
+    Duration::from_millis((ms as f64 * k) as u64)
+}
+
+/// Worst of `n` runs (with five runs that is the p95 by nearest rank).
+async fn worst<F, Fut>(n: usize, mut run: F) -> Duration
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let mut max = Duration::ZERO;
+    for i in 0..n {
+        let t0 = Instant::now();
+        run(i).await;
+        max = max.max(t0.elapsed());
+    }
+    max
+}
+
+/// Wall-clock budgets (G-451) for stage one file, stage 200 files, commit and
+/// a branch switch on a medium tree (2,000 tracked files, two branches that
+/// differ in 200). Budgets sit 20-100x above a dev-Mac run (10-60 ms) so
+/// only a real regression (a per-file spawn, a lock wait) fails, never a busy
+/// machine; the numbers print for the notes.
+#[tokio::test]
+async fn wall_clock_budgets_medium_tree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = std::fs::canonicalize(tmp.path()).unwrap();
+    sh(&repo, &["init", "-q", "-b", "main"]);
+    sh(&repo, &["config", "user.email", "t@example.com"]);
+    sh(&repo, &["config", "user.name", "T"]);
+    sh(&repo, &["config", "commit.gpgsign", "false"]);
+    for d in 0..20 {
+        let dir = repo.join(format!("d{d}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in 0..100 {
+            std::fs::write(dir.join(format!("f{f}.txt")), format!("{d}/{f}\n")).unwrap();
+        }
+    }
+    sh(&repo, &["add", "-A"]);
+    sh(&repo, &["commit", "-q", "-m", "base"]);
+    sh(&repo, &["checkout", "-q", "-b", "side"]);
+    for f in 0..100 {
+        for d in [0, 1] {
+            std::fs::write(repo.join(format!("d{d}/f{f}.txt")), "side\n").unwrap();
+        }
+    }
+    sh(&repo, &["commit", "-q", "-am", "side"]);
+    sh(&repo, &["checkout", "-q", "main"]);
+    let git = LocalGit::new(&repo);
+    git.status().await.unwrap(); // warm the OS caches
+
+    let edit = |round: usize, files: std::ops::Range<usize>| {
+        files
+            .map(|f| {
+                let p = format!("d{}/f{}.txt", 2 + f / 100, f % 100);
+                std::fs::write(repo.join(&p), format!("r{round}\n")).unwrap();
+                p
+            })
+            .collect::<Vec<_>>()
+    };
+    let stage_one = worst(5, |i| {
+        let p = edit(i, 0..1);
+        let git = &git;
+        async move { git.stage(&p).await.unwrap() }
+    })
+    .await;
+    let stage_200 = worst(5, |i| {
+        let p = edit(i, 0..200);
+        let git = &git;
+        async move { git.stage(&p).await.unwrap() }
+    })
+    .await;
+    let commit = worst(5, |i| {
+        let p = edit(i + 10, 0..200);
+        let git = &git;
+        async move {
+            git.stage(&p).await.unwrap();
+            git.commit(&format!("c{i}"), false).await.unwrap();
+        }
+    })
+    .await;
+    let switch = worst(5, |i| {
+        let git = &git;
+        async move {
+            git.checkout(if i % 2 == 0 { "side" } else { "main" }, false)
+                .await
+                .unwrap()
+        }
+    })
+    .await;
+    eprintln!(
+        "medium tree p95: stage1={stage_one:?} stage200={stage_200:?} commit+stage200={commit:?} switch={switch:?}"
+    );
+    for (name, took, ms) in [
+        ("stage one file", stage_one, 500),
+        ("stage 200 files", stage_200, 1_000),
+        ("stage 200 + commit", commit, 1_500),
+        ("branch switch (200 files differ)", switch, 1_500),
+    ] {
+        assert!(
+            took < budget(ms),
+            "{name} took {took:?} (budget {:?})",
+            budget(ms)
+        );
+    }
+}
+
+/// Idle means idle (G-489): ten watched repositories, each opened once (a
+/// status, which may refresh the index's stat cache), and a reactor that
+/// re-reads status on every change event as the UI does. With nothing
+/// changing, the next seconds must bring no event and no git process — our
+/// own status writing `.git/index` must not wake the watcher into a loop.
+#[tokio::test]
+async fn idle_watched_repos_spawn_nothing() {
+    use std::collections::HashMap;
+    let (tx, mut rx) = tokio::sync::broadcast::channel(256);
+    let w = crate::watch::RepoWatchers::new(tx);
+    let mut repos = HashMap::new();
+    for i in 0..10 {
+        let f = Fixture::new();
+        // Dirty, with a stale stat cache: the case where status rewrites the index.
+        std::fs::write(f.repo.join("a.txt"), "dirty\n").unwrap();
+        let id = format!("r{i}");
+        w.touch(&id, &"w".to_string(), &f.repo, None);
+        repos.insert(id, f);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for f in repos.values() {
+        f.git.status().await.unwrap();
+    }
+    /// Events seen in `within`, re-reading status for each (as the UI does).
+    async fn react(
+        rx: &mut tokio::sync::broadcast::Receiver<otto_core::event::Event>,
+        repos: &HashMap<String, Fixture>,
+        within: Duration,
+    ) -> usize {
+        let deadline = tokio::time::Instant::now() + within;
+        let mut events = 0;
+        while let Ok(Ok(ev)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+            if let otto_core::event::Event::RepoStatusChanged { repo_id, .. } = ev {
+                events += 1;
+                repos[&repo_id].git.status().await.unwrap();
+            }
+        }
+        events
+    }
+    let settle = react(&mut rx, &repos, Duration::from_secs(3)).await;
+    for f in repos.values() {
+        f.take();
+    }
+    let idle = react(&mut rx, &repos, Duration::from_secs(3)).await;
+    let spawns: usize = repos.values().map(|f| f.take_fg().len()).sum();
+    eprintln!("idle: {settle} events while settling, then {idle} events / {spawns} spawns in 3 s");
+    assert_eq!((idle, spawns), (0, 0), "idle repos woke up");
+    // Not vacuous: the watchers are live, a real edit is heard.
+    std::fs::write(repos["r3"].repo.join("a.txt"), "edit\n").unwrap();
+    assert!(
+        react(&mut rx, &repos, Duration::from_secs(3)).await >= 1,
+        "the watcher heard nothing"
+    );
+}
+
+/// (user+system CPU of this process, of its waited-for children) so far.
+fn cpu_times() -> (Duration, Duration) {
+    let take = |who| {
+        // SAFETY: getrusage only writes the zeroed struct we hand it.
+        let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(who, &mut u) };
+        let tv = |t: libc::timeval| Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000);
+        tv(u.ru_utime) + tv(u.ru_stime)
+    };
+    (take(libc::RUSAGE_SELF), take(libc::RUSAGE_CHILDREN))
+}
+
+/// This process's resident set now, in MB (`ps`, so no extra dependency).
+fn rss_mb() -> u64 {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u64>()
+        .unwrap_or(0)
+        / 1024
+}
+
+/// Load scenario (G-452): N scripted agents edit and commit in their own
+/// linked worktrees while a person works in the main checkout — status and
+/// the first graph page every 250 ms (what the page re-reads after a change
+/// event), a stage + unstage every second — with the main checkout watched.
+/// Prints one markdown row per N for docs/testing/git-performance.md:
+/// `OTTO_LOAD_SECS=60 cargo test -p otto-git --lib load_scenario -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn load_scenario_agents_commit_while_a_person_works() {
+    let secs: u64 = std::env::var("OTTO_LOAD_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(20);
+    eprintln!("| writers | person status+graph p50 / p95 / max | stage+unstage p95 | change events/min | person git spawns/min (the harness's own reads) | agent commits/min | Otto CPU % | git CPU % (all children) | RSS MB start → end |");
+    eprintln!("|---|---|---|---|---|---|---|---|---|");
+    for writers in [1usize, 5, 10] {
+        let f = Fixture::new();
+        let root = f.repo.parent().unwrap().to_path_buf();
+        let wts: Vec<PathBuf> = (0..writers)
+            .map(|i| {
+                let wt = root.join(format!("agent{i}"));
+                sh(
+                    &f.repo,
+                    &[
+                        "worktree",
+                        "add",
+                        "-q",
+                        "-b",
+                        &format!("agent{i}"),
+                        wt.to_str().unwrap(),
+                    ],
+                );
+                wt
+            })
+            .collect();
+        let (tx, mut rx) = tokio::sync::broadcast::channel(4096);
+        let w = crate::watch::RepoWatchers::new(tx);
+        w.touch(&"main".to_string(), &"w".to_string(), &f.repo, None);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        f.take();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let commits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let threads: Vec<_> = wts
+            .into_iter()
+            .enumerate()
+            .map(|(i, wt)| {
+                let (stop, commits) = (stop.clone(), commits.clone());
+                std::thread::spawn(move || {
+                    let mut n = 0;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        std::fs::write(wt.join(format!("agent{i}.txt")), format!("{n}\n")).unwrap();
+                        sh(&wt, &["add", "-A"]);
+                        sh(&wt, &["commit", "-q", "-m", &format!("agent{i} step {n}")]);
+                        commits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        n += 1;
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                })
+            })
+            .collect();
+        let (rss0, cpu0, t0) = (rss_mb(), cpu_times(), Instant::now());
+        let (mut reads, mut stages, mut events) = (Vec::new(), Vec::new(), 0usize);
+        let mut tick = 0u64;
+        while t0.elapsed() < Duration::from_secs(secs) {
+            while let Ok(ev) = rx.try_recv() {
+                events += matches!(ev, otto_core::event::Event::RepoStatusChanged { .. }) as usize;
+            }
+            let t = Instant::now();
+            f.git.status().await.unwrap();
+            f.git.log(200, 0, true).await.unwrap();
+            reads.push(t.elapsed());
+            if tick.is_multiple_of(4) {
+                std::fs::write(f.repo.join("person.txt"), format!("{tick}\n")).unwrap();
+                let t = Instant::now();
+                f.git.stage(&["person.txt".to_string()]).await.unwrap();
+                f.git.unstage(&["person.txt".to_string()]).await.unwrap();
+                stages.push(t.elapsed());
+            }
+            tick += 1;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for t in threads {
+            t.join().unwrap();
+        }
+        let wall = t0.elapsed();
+        let cpu1 = cpu_times();
+        let per_min = |n: usize| n as f64 * 60.0 / wall.as_secs_f64();
+        let pct = |d: Duration| 100.0 * d.as_secs_f64() / wall.as_secs_f64();
+        let q = |v: &mut Vec<Duration>, p: f64| {
+            v.sort();
+            v.get(((v.len() as f64 * p).ceil() as usize).saturating_sub(1))
+                .copied()
+                .unwrap_or_default()
+        };
+        let spawns = f.take_fg().len();
+        let ms = |d: Duration| d.as_millis();
+        eprintln!(
+            "| {writers} | {} / {} / {} ms | {} ms | {:.0} | {:.0} | {:.0} | {:.0} | {:.0} | {rss0} → {} |",
+            ms(q(&mut reads, 0.5)),
+            ms(q(&mut reads, 0.95)),
+            ms(q(&mut reads, 1.0)),
+            ms(q(&mut stages, 0.95)),
+            per_min(events),
+            per_min(spawns),
+            per_min(commits.load(std::sync::atomic::Ordering::Relaxed)),
+            pct(cpu1.0 - cpu0.0),
+            pct(cpu1.1 - cpu0.1),
+            rss_mb(),
+        );
     }
 }
 

@@ -51,10 +51,45 @@ pub fn harden(cmd: &mut std::process::Command) {
 /// say, a Bitbucket `insteadOf` failed tests CI passes. Callers apply it from
 /// their own `#[cfg(test)]` code (a `cfg(test)` here would only cover THIS
 /// crate's tests); production spawns keep the user's config.
+///
+/// It also drops what the developer's shell may carry and CI lacks — any
+/// inherited `GIT_*` (a stray `GIT_DIR` points every fixture at another
+/// repo), `SSH_*` and proxy variable — unless the caller set it on `cmd`
+/// (G-573).
 pub fn test_hermetic(cmd: &mut std::process::Command) {
     let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
     cmd.env("GIT_CONFIG_GLOBAL", null)
         .env("GIT_CONFIG_NOSYSTEM", "1");
+    for key in inherited_leaks(cmd, std::env::vars_os().map(|(k, _)| k)) {
+        cmd.env_remove(key);
+    }
+}
+
+/// The `parent` variables [`test_hermetic`] drops: git, ssh and proxy
+/// settings `cmd` does not set itself.
+fn inherited_leaks(
+    cmd: &std::process::Command,
+    parent: impl Iterator<Item = std::ffi::OsString>,
+) -> Vec<std::ffi::OsString> {
+    parent
+        .filter(|k| {
+            let s = k.to_string_lossy().to_ascii_uppercase();
+            s.starts_with("GIT_") || s.starts_with("SSH_") || s.ends_with("_PROXY")
+        })
+        .filter(|k| !cmd.get_envs().any(|(set, _)| set == k))
+        .collect()
+}
+
+/// `git` for test FIXTURES (building and inspecting throwaway repos), with
+/// [`test_hermetic`] applied, no credential prompt and only the `file`
+/// transport, so a fixture can never reach the network. Fixture code uses
+/// this instead of a bare `Command::new("git")`.
+pub fn test_git() -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ALLOW_PROTOCOL", "file");
+    test_hermetic(&mut cmd);
+    cmd
 }
 
 #[cfg(test)]
@@ -80,6 +115,36 @@ mod tests {
             assert_eq!(env_of(cmd, "GIT_TERMINAL_PROMPT").as_deref(), Some("0"));
             assert_eq!(env_of(cmd, "GIT_PAGER").as_deref(), Some("cat"));
         }
+    }
+
+    #[test]
+    fn hermetic_drops_inherited_git_ssh_and_proxy_vars_the_caller_did_not_set() {
+        let mut cmd = std::process::Command::new("git");
+        cmd.env("GIT_INDEX_FILE", "/tmp/idx");
+        let parent = [
+            "GIT_DIR",
+            "GIT_INDEX_FILE",
+            "SSH_AUTH_SOCK",
+            "https_proxy",
+            "ALL_PROXY",
+            "HOME",
+            "PATH",
+        ]
+        .map(std::ffi::OsString::from);
+        let dropped = inherited_leaks(&cmd, parent.into_iter());
+        assert_eq!(
+            dropped,
+            ["GIT_DIR", "SSH_AUTH_SOCK", "https_proxy", "ALL_PROXY"]
+        );
+        let fixture = test_git();
+        assert_eq!(
+            env_of(&fixture, "GIT_ALLOW_PROTOCOL").as_deref(),
+            Some("file")
+        );
+        assert_eq!(
+            env_of(&fixture, "GIT_TERMINAL_PROMPT").as_deref(),
+            Some("0")
+        );
     }
 
     #[test]
