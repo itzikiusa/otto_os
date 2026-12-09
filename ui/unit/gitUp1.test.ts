@@ -132,3 +132,11 @@ test('G-291: a list without status changes nothing', () => {
   assert.equal(r.unseen.size, 0);
   assert.deepEqual(r.seen, seen);
 });
+
+import { minePrRows, type FocusPrRow } from '../src/modules/git/focusPrHelpers.ts';
+
+test('G-363: "Opened by me" follows the stable-id match, not the author text (Bitbucket display names)', () => {
+  const row = (author: string, is_mine: boolean) => ({ repo: { forge: 'bitbucket' }, pr: { author, is_mine } }) as unknown as FocusPrRow;
+  const rows = [row('Itzik Lavon', true), row('itzik', false), row('Maya Cohen', false)];
+  assert.deepEqual(minePrRows(rows).map((r) => r.pr.author), ['Itzik Lavon']);
+});

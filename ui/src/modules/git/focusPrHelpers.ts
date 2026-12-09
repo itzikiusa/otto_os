@@ -12,6 +12,10 @@ export function prCandidateRepos(allRepos: Repo[]): Repo[] {
   return allRepos.filter((r) => !!r.git_account_id && !!(r.provider ?? (r.forge && r.forge !== 'unrecognized' ? r.forge : null)));
 }
 
+/** "Opened by me": the daemon's identity match by stable forge id — the
+ *  author text is a display name on Bitbucket (G-363). */
+export const minePrRows = (rows: FocusPrRow[]): FocusPrRow[] => rows.filter((r) => r.pr.is_mine === true);
+
 /** Group PR rows by forge, preserving insertion order. */
 export function groupPrRowsByForge(rows: FocusPrRow[]): [string, FocusPrRow[]][] {
   const groups = new Map<string, FocusPrRow[]>();
