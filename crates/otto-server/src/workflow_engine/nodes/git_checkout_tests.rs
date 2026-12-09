@@ -349,3 +349,43 @@ async fn pr_mode_several_candidates_are_unresolved_with_the_list() {
         "{msg}"
     );
 }
+
+/// G-295: a main-checkout entry with no base fails the run instead of running
+/// in the person's live checkout.
+#[tokio::test]
+async fn provision_fails_a_main_checkout_entry_without_a_base() {
+    let f = NodeFixture::new().await;
+    let main = f.dir.path().join("prod-only");
+    std::fs::create_dir_all(&main).unwrap();
+    git(&main, &["init", "-q", "-b", "production"]);
+    let repo = f
+        .ctx
+        .git_store
+        .create_repo(otto_state::NewRepo {
+            workspace_id: f.ws.id.clone(),
+            name: "prod".into(),
+            path: main.to_string_lossy().into(),
+            remote_url: None,
+            provider: None,
+            git_account_id: None,
+        })
+        .await
+        .unwrap();
+    let main_str: String = main.to_string_lossy().into();
+    let mut entries = vec![RepoEntry {
+        repo: "prod".into(),
+        repo_id: Some(repo.id.clone()),
+        kind: "branch".into(),
+        name: "production".into(),
+        worktree: Some(main_str.clone()),
+        ..Default::default()
+    }];
+    let (primary, failures) =
+        provision_wf_worktrees(&f.ctx, &f.run_id, &mut entries, &Default::default()).await;
+    assert!(primary.is_none());
+    assert_eq!(
+        failures,
+        vec!["no base branch for prod: name one".to_string()]
+    );
+    assert_eq!(entries[0].worktree.as_deref(), Some(main_str.as_str()));
+}
