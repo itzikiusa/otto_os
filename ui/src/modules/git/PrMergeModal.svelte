@@ -18,7 +18,7 @@
   import Icon, { type IconName } from '../../lib/components/Icon.svelte';
   import { pinnedHead } from './pr-cache';
   import { unseenHead, type UnseenHead } from './pr-merge-gate';
-  import { mergeStrategies } from './pr-merge-strategy';
+  import { lastStrategy, mergeStrategies, rememberStrategy } from './pr-merge-strategy';
   import { mergeCheckReasons } from './pr-merge-checks';
   import PrMergeUnseen from './PrMergeUnseen.svelte';
   import { invalidateFocusPrs } from './focusPrHelpers';
@@ -48,7 +48,7 @@
   let disposed = false;
   onDestroy(() => { disposed = true; });
 
-  let strategy: MergeStrategy = $state(untrack(() => initialStrategy) ?? 'merge');
+  let strategy: MergeStrategy = $state(untrack(() => initialStrategy ?? lastStrategy(repoId)) ?? 'merge');
   let deleteSource = $state(false);
   let mergeAnyway = $state(false);
   let merging = $state(false);
@@ -210,6 +210,7 @@
         delete_source_branch: deleteSource,
         ...(pinSha ? { expected_head_sha: pinSha } : {}),
       });
+      rememberStrategy(repoId, strategy);
       toasts.success('PR merged', `#${mergedNumber}`);
       invalidateFocusPrs();
       if (!disposed) onmerged();
