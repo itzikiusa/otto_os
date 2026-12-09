@@ -38,6 +38,12 @@ test('CodeEditor keeps language packs and the LSP client out of its static graph
   // cm-langs.ts: only SQL stays static (the DB query editor must never flash).
   const langs = staticImports(read('src/lib/components/cm-langs.ts')).filter((s) => s.startsWith('@codemirror/lang-'));
   assert.deepEqual(langs, ['@codemirror/lang-sql']);
+  // page:database bundle budget: the error panel and Saved/History sidebar load on demand.
+  assert.ok(!staticImports(read('src/modules/database/ResultsGrid.svelte')).some((s) => s.endsWith('/ErrorPanel.svelte')));
+  assert.ok(!staticImports(read('src/modules/database/DatabasePage.svelte')).some((s) => s.endsWith('/DbSavedHistorySidebar.svelte')));
+  assert.ok(!staticImports(read('src/lib/stores/database/queryRuns.svelte.ts')).some((s) => s.includes('error-normalize')));
+  // The Redis highlighter loads on demand too.
+  assert.ok(!staticImports(read('src/lib/components/cm-langs.ts')).some((s) => s.includes('redis-lang')));
 });
 
 test('service worker serves only hashed /assets/* cache-first and prunes old builds', () => {

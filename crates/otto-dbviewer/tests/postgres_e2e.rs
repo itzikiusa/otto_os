@@ -121,6 +121,52 @@ async fn postgres_schema_tree() {
     );
 }
 
+/// C-102: with continue_on_error a batch runs past a failed statement.
+#[tokio::test]
+#[ignore]
+async fn postgres_continue_on_error_runs_past_a_failed_statement() {
+    if std::env::var("OTTO_DBV_E2E").is_err() {
+        return;
+    }
+    let mut req = query("SELECT 1 AS a; SELECT * FROM otto_no_such_table_c102; SELECT 3 AS c");
+    req.continue_on_error = true;
+    let r = PostgresDriver::default().run(&cfg(), &req).await.unwrap();
+    assert_eq!(r.more_results.len(), 2, "{r:?}");
+    assert!(r.more_results[0].errored);
+    assert_eq!(r.more_results[1].rows[0][0], json!(3));
+    req.continue_on_error = false;
+    let stopped = PostgresDriver::default().run(&cfg(), &req).await.unwrap();
+    assert_eq!(stopped.more_results.len(), 1, "the default still stops");
+}
+
+/// C-275: identity and generated columns name themselves in `extra`.
+#[tokio::test]
+#[ignore]
+async fn postgres_identity_and_generated_columns_carry_extra() {
+    if gated() {
+        return;
+    }
+    let d = PostgresDriver::default();
+    d.run(&cfg(), &query("DROP TABLE IF EXISTS otto_c275; CREATE TABLE otto_c275(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, n int, twice int GENERATED ALWAYS AS (n * 2) STORED)"))
+        .await
+        .unwrap();
+    let detail = d
+        .object_detail(&cfg(), &NodePath::parse("db:public/table:otto_c275"))
+        .await
+        .expect("object_detail(otto_c275)");
+    let extra = |name: &str| {
+        detail
+            .columns
+            .iter()
+            .find(|c| c.name == name)
+            .and_then(|c| c.extra.clone())
+    };
+    assert_eq!(extra("id").as_deref(), Some("IDENTITY ALWAYS"));
+    assert_eq!(extra("n"), None);
+    assert_eq!(extra("twice").as_deref(), Some("STORED GENERATED"));
+    d.run(&cfg(), &query("DROP TABLE otto_c275")).await.unwrap();
+}
+
 /// object_detail of orders: customer_id column, PK id, FK → customers, and a DDL
 /// synthesized from the catalog (contains the FK constraint text).
 #[tokio::test]

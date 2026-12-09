@@ -4,11 +4,10 @@
 // lost, and the per-tab result memory budget. The DatabaseStore façade owns one
 // instance as `runs` and delegates its public methods here.
 
-import { api, ApiError, isAbortError, withDeadline, READ_DEADLINE_MS } from '../../api/client';
+import { api, ApiError, isAbortError } from '../../api/client';
 import { confirmer } from '../../confirm.svelte';
 import type {
   Connection,
-  DbCancelOutcome,
   DbQueryPlan,
   DbQueryStatus,
   Id,
@@ -17,11 +16,10 @@ import type {
 } from '../../api/types';
 import { toasts } from '../../toast.svelte';
 import { router } from '../../router.svelte';
-import { normalizeDbError } from '../../database/error-normalize';
 import { parkedEditCount, releaseGridResult } from '../../database/grid-tab-state';
 import { estimateResultBytes, evictGridCacheNow, isReleased, releasedStub, resultBudget } from '../db-result-budget';
 import { loadErrorText } from '../../loadError';
-import { toastError } from '../../toastError';
+import { sendQueryCancel } from './queryCancel';
 import { isReadOnlyRefusal, isWriteBlocked, newQueryId, rawResult } from './model';
 import type {
   GuardedWriteAnswer,
@@ -272,6 +270,7 @@ export class DbQueryRunsStore {
           // Server-side PII/prod masking: redacts cell values before they leave
           // the server. Only sent when the toggle is explicitly on.
           ...(tabMask ? { mask: true } : {}),
+          ...(this.db.tab?.continue_on_error ? { continue_on_error: true } : {}),
           ...(readOnly ? { read_only: true } : {}),
           ...(opts?.explain ? { explain: true } : {}),
         };
@@ -358,7 +357,8 @@ export class DbQueryRunsStore {
         // Headline only (the normalised title) — the full error, cause and
         // hint wait in the tab's ErrorPanel.
         if (!this.isVisibleTab(id, t)) {
-          toasts.error('Couldn’t query', normalizeDbError(runEngine, loadErrorText(e), sql).title);
+          const msg = loadErrorText(e);
+          void import('../../database/error-normalize').then((m) => toasts.error('Couldn’t query', m.normalizeDbError(runEngine, msg, sql).title));
         }
         return null;
       }
@@ -399,11 +399,15 @@ export class DbQueryRunsStore {
     // No known producing statement (a re-attached run from an older marker):
     // never fall back to re-running the whole editor buffer.
     if (!t || pageSize <= 0 || !t.ran_statement) return null;
-    if (Math.max(0, t.offset + delta * pageSize) === t.offset) return null;
+    // A page the response-size budget cut short (C-190) continues at its first
+    // unseen row, not one LIMIT further on: rows it dropped were never shown.
+    const shown = t.result?.truncated_reason === 'bytes' ? t.result.rows.length : pageSize;
+    const step = delta === 1 && shown > 0 ? shown : delta * pageSize;
+    if (Math.max(0, t.offset + step) === t.offset) return null;
     const edits = extra ? 0 : this.db.livePendingEdits;
     if (edits > 0 && !(await confirmer.ask(`${edits === 1 ? 'An un-applied change' : `${edits} un-applied changes`} on this page will be lost: the next page is a new result.`, { title: 'Discard changes?', confirmLabel: 'Discard', danger: true }))) return null;
     if (this.db.tab !== t) return null; // the tab changed while asking
-    const next = Math.max(0, t.offset + delta * pageSize);
+    const next = Math.max(0, t.offset + step);
     // The cursor belongs to the page the user is LEAVING — read it before the
     // re-run replaces `t.result`. It points at the very next page only.
     const cursor = delta === 1 ? (t.result?.next_cursor ?? undefined) : undefined;
@@ -631,43 +635,7 @@ export class DbQueryRunsStore {
     const entry = this.runControllers.get(id);
     if (!entry) return;
     this.runControllers.delete(id);
-    void this.sendCancel(entry.connId, entry.queryId, report).finally(() => entry.controller.abort());
-  }
-
-  /** Ask the server to cancel a run (`POST …/db/cancel`). With `report`, toast
-   *  its outcome: only `cancelled` means the database stopped the work. */
-  private sendCancel(connId: Id, queryId: string, report: boolean): Promise<void> {
-    // Writes have no default transport deadline. Bound Stop so a lost cancel
-    // response still releases the original query wait. Never retry cancellation.
-    const deadline = withDeadline(READ_DEADLINE_MS);
-    return api
-      .post<DbCancelOutcome | undefined>(`${this.db.connBase(connId)}/cancel`, { query_id: queryId }, deadline.signal)
-      .then((out) => {
-        if (!report) return;
-        switch (out?.status) {
-          case 'aborted':
-            toasts.warn(
-              'Query stopped in Otto',
-              'No further statement will run, but a statement already sent may still finish on the server.',
-            );
-            break;
-          case 'not_stoppable':
-            toasts.warn(
-              'Query is still running',
-              'This engine cannot cancel it — it runs until it finishes or reaches its timeout.',
-            );
-            break;
-          case 'not_running':
-            toasts.info('Query had already finished');
-            break;
-          default:
-            toasts.info('Query stopped');
-        }
-      })
-      .catch((e) => {
-        if (report) toastError('Couldn’t stop the query', e);
-      })
-      .finally(deadline.done);
+    void sendQueryCancel(this.db.connBase(entry.connId), entry.queryId, report).finally(() => entry.controller.abort());
   }
 
   /**
@@ -686,7 +654,7 @@ export class DbQueryRunsStore {
     // Governed queries are owned by their HTTP request. Aborting that request
     // first removes the native cancellation handle before /cancel can use it.
     // Capture this controller: a new run may start before cancellation settles.
-    void this.sendCancel(target.connId, target.queryId, report).finally(() => entry?.controller.abort());
+    void sendQueryCancel(this.db.connBase(target.connId), target.queryId, report).finally(() => entry?.controller.abort());
     // The result on screen belongs to another statement than the one stopped:
     // drop it rather than show it under the new statement. A stopped page of
     // the same statement (the pager) keeps the page still on screen.

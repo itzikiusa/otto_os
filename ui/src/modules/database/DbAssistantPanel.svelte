@@ -34,6 +34,8 @@
     return () => clearTimeout(t);
   });
 
+  // The connection the draft was written for (Insert / Run refuse any other).
+  const assistConnName = $derived(database.connections.find((c) => c.id === database.assistConnId)?.name ?? '');
   // Mode → the panel's title, empty-state hint, and the Ask placeholder.
   const MODE: Record<DbAssistMode, { title: string; hint: string; placeholder: string }> = {
     nl: {
@@ -188,7 +190,7 @@
   {#if database.assistProposedSql.trim()}
     <div class="da-sql">
       <div class="da-sql-head">
-        <span class="da-sql-label"><Icon name="db" size={12} /> Proposed query</span>
+        <span class="da-sql-label"><Icon name="db" size={12} /> Proposed query{#if assistConnName} · {assistConnName}{/if}</span>
         <AgentByline provider={database.assistProvider} label="Draft" />
         <span class="grow"></span>
         <button

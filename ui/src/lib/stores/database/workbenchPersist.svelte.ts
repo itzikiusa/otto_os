@@ -116,6 +116,9 @@ export class DbWorkbenchPersistStore {
             statement: t.statement,
             vars: t.vars,
             savedQueryId: t.savedQueryId,
+            // `true` = same as the statement (keeps a large draft from doubling).
+            savedBase: t.savedBase === t.statement ? true : t.savedBase,
+            continue_on_error: t.continue_on_error || undefined,
             // The marker keeps the issued statement when it's small enough —
             // a re-attach after reload then still knows what ran.
             pending: t.pending
@@ -220,6 +223,8 @@ export class DbWorkbenchPersistStore {
           tooLarge?: boolean;
           vars?: unknown;
           savedQueryId?: string;
+          savedBase?: unknown;
+          continue_on_error?: unknown;
           pending?: {
             queryId?: string;
             connId?: string;
@@ -249,6 +254,8 @@ export class DbWorkbenchPersistStore {
         name: t.name || 'Query',
         vars: normalizeVars(t.vars),
         savedQueryId: t.savedQueryId,
+        savedBase: t.savedBase === true ? t.statement : typeof t.savedBase === 'string' ? t.savedBase : undefined,
+        continue_on_error: t.continue_on_error === true,
         timeout_ms: typeof t.timeout_ms === 'number' && t.timeout_ms > 0 ? t.timeout_ms : null,
         mask: t.mask === true,
         // Revive a pending run marker only when it's complete and belongs to

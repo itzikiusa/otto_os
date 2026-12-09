@@ -1070,6 +1070,7 @@ impl ClickhouseDriver {
     /// stops with an `errored` entry and the completed results are returned (§2.2).
     /// Batches get no auto-LIMIT/OFFSET injection (the pager is single-statement
     /// only), but each read is still capped at `max_rows`.
+    #[allow(clippy::too_many_arguments)]
     async fn run_ch_batch(
         &self,
         cfg: &ResolvedConfig,
@@ -1078,6 +1079,7 @@ impl ClickhouseDriver {
         active_db: Option<&str>,
         timeout_secs: Option<u64>,
         token: &CancelToken,
+        continue_on_error: bool,
     ) -> Result<QueryResult> {
         // HTTP uses query_id; native uses the same id in a query marker.
         let http = transport_for(cfg) == Transport::Http;
@@ -1124,7 +1126,9 @@ impl ClickhouseDriver {
                         types::statement_preview(stmt),
                         e.to_string(),
                     ));
-                    break;
+                    if !continue_on_error {
+                        break;
+                    }
                 }
             }
         }
@@ -2679,6 +2683,7 @@ impl Driver for ClickhouseDriver {
             default_port: 8123,
             schema_levels: vec!["Database".into(), "Table".into(), "Column".into()],
             query_language: "sql".into(),
+            no_backslash_escapes: None,
         }
     }
 
@@ -3162,7 +3167,15 @@ impl Driver for ClickhouseDriver {
         let spans = split_statements(text, SqlDialect::Clickhouse);
         if spans.len() > 1 {
             return self
-                .run_ch_batch(cfg, &spans, max_rows, active_db, timeout_secs, token)
+                .run_ch_batch(
+                    cfg,
+                    &spans,
+                    max_rows,
+                    active_db,
+                    timeout_secs,
+                    token,
+                    req.continue_on_error,
+                )
                 .await;
         }
         // 0 spans ⇒ comment-only paste: run the original text (unchanged behavior).

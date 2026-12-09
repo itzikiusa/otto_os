@@ -308,3 +308,25 @@ test('a page jump requests its offset and no keyset cursor', async () => {
   assert.equal(h.queries[0].cursor, undefined);
   assert.equal(h.t.offset, 39 * 50);
 });
+
+// C-190: a page the 32 MiB budget cut after 160 of 500 rows continues at row 161.
+test('Next after a size-clipped page continues at the first unseen row', async () => {
+  const h = setup();
+  h.t.result = { columns: ['id'], rows: Array.from({ length: 160 }, (_, i) => [i]), auto_limited: 500, truncated: true, truncated_reason: 'bytes' };
+  h.setNext(async () => ({ columns: ['id'], rows: [[160]], auto_limited: 500 }));
+  await h.db.runPage(1);
+  assert.equal(h.queries[0].offset, 160);
+  assert.equal(h.queries[0].max_rows ?? h.queries[0].maxRows, 500, 'the page size stays the LIMIT');
+  assert.equal(h.t.offset, 160);
+});
+
+// C-102: the tab's "Keep running after a failed statement" reaches the request.
+test('continue on error rides the run request only when the tab asks for it', async () => {
+  const h = setup();
+  h.setNext(async () => ({ columns: ['id'], rows: [[1]] }));
+  await h.db.runQuery('SELECT 1; SELECT 2');
+  assert.equal(h.queries[0].continue_on_error, undefined);
+  h.t.continue_on_error = true;
+  await h.db.runQuery('SELECT 1; SELECT 2');
+  assert.equal(h.queries[1].continue_on_error, true);
+});

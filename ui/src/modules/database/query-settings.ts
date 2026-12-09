@@ -64,12 +64,13 @@ export async function editTimeout(): Promise<void> {
 }
 
 /** "limit 500 · timeout 30s · masked" — empty when every setting is default. */
-export function settingsSummary(rowLimit: number, tab: { timeout_ms?: number | null; mask?: boolean; refreshEvery?: number | null }): string {
+export function settingsSummary(rowLimit: number, tab: { timeout_ms?: number | null; mask?: boolean; continue_on_error?: boolean; refreshEvery?: number | null }): string {
   const limit = ROW_LIMIT_OPTS.find((o) => o.value === rowLimit)?.label ?? String(rowLimit);
   return [
     rowLimit !== DEFAULT_ROW_LIMIT ? `limit ${limit}` : '',
     tab.timeout_ms ? `timeout ${fmtTimeout(tab.timeout_ms)}` : '',
     tab.mask ? 'masked' : '',
+    tab.continue_on_error ? 'continue on error' : '',
     tab.refreshEvery ? `refresh ${tab.refreshEvery}s` : '',
   ]
     .filter(Boolean)
@@ -92,6 +93,12 @@ export function settingsMenuItems(): MenuItem[] {
       checked: !!tab.mask,
       title: 'The server redacts emails, tokens and keys before results leave the daemon',
       action: () => setMask(!tab.mask),
+    },
+    {
+      label: 'Keep running after a failed statement',
+      checked: !!tab.continue_on_error,
+      title: 'A script runs every statement and lists each failure, instead of stopping at the first',
+      action: () => (tab.continue_on_error = !tab.continue_on_error),
     },
     {
       label: 'Confirm destructive statements (DELETE/UPDATE without WHERE, DROP, TRUNCATE)',

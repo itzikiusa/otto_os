@@ -129,6 +129,9 @@ test('isSavedQueryDirty compares linked tab statement against savedQueries map',
   assert.equal(isSavedQueryDirty({ savedQueryId: 'q1', statement: 'SELECT 1' }, saved), false);
   assert.equal(isSavedQueryDirty({ savedQueryId: 'q1', statement: 'SELECT 2' }, saved), true);
   assert.equal(isSavedQueryDirty({ savedQueryId: 'missing', statement: 'SELECT 2' }, saved), false);
+  // C-144: a tab that never touched its text is not dirty when the list moved on.
+  assert.equal(isSavedQueryDirty({ savedQueryId: 'q1', statement: 'SELECT 0', savedBase: 'SELECT 0' }, saved), false);
+  assert.equal(isSavedQueryDirty({ savedQueryId: 'q1', statement: 'SELECT 9', savedBase: 'SELECT 0' }, saved), true);
 });
 
 test('discardConfirmPrompt covers grid edits, single/multiple dirty saved queries, and combined cases', () => {

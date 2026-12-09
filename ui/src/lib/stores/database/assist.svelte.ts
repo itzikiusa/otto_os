@@ -22,6 +22,8 @@ import { downloadText } from '../../components/exporters';
 /** What the assist store reads from (and asks of) its DatabaseStore host. */
 export interface AssistHost {
   selectedConnId(): Id | null;
+  /** A connection's display name (for "written for <name>"). */
+  connName(id: Id): string;
   /** The active database/node, sent with each turn. */
   activeDb(): string | null;
   /** The active query tab's text — inserting asks before replacing it. */
@@ -270,6 +272,13 @@ export class DbAssistStore {
   async insertAssistSql(): Promise<boolean> {
     const sql = this.assistProposedSql;
     if (!sql.trim()) return false;
+    // The draft was written against the assistant's connection; the open panel
+    // outlives a switch, so never insert or run it on another one (C-605).
+    const target = this.assistConnId;
+    if (target && this.host.selectedConnId() !== target) {
+      toasts.error(`This query was written for ${this.host.connName(target)}`, 'Switch back to that connection to insert or run it.');
+      return false;
+    }
     const current = this.host.currentStatement();
     if (current.trim() && current.trim() !== sql.trim()) {
       const ok = await confirmer.ask(
