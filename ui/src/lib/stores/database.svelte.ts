@@ -23,6 +23,7 @@ import type {
 import { ws } from './workspace.svelte';
 import { toasts } from '../toast.svelte';
 import { formatMongo } from '../database/mongo-format';
+import { useMysqlNoBackslash } from '../database/sql-dialect';
 import {
   defaultVarSpec,
   stripJavaStringConcat,
@@ -360,6 +361,7 @@ export class DatabaseStore {
   // ── DB Assistant (./database/assist.svelte.ts) ───────────────────────────
   readonly assist = new DbAssistStore({
     selectedConnId: () => this.selectedConnId,
+    connName: (id) => this.connections.find((c) => c.id === id)?.name ?? 'another connection',
     activeDb: () => this.activeDb,
     currentStatement: () => this.tab?.statement ?? '',
     insertIntoQuery: (sql) => {
@@ -993,3 +995,4 @@ if (typeof window !== 'undefined') {
   });
 }
 resourceAccess.subscribe(change=>database.onAccessChange(change));
+useMysqlNoBackslash(() => database.capabilities?.no_backslash_escapes === true); // C-269

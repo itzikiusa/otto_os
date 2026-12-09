@@ -722,6 +722,10 @@ pub struct QueryRequest {
     /// No migration needed; this is a request-level flag only.
     #[serde(default)]
     pub mask: Option<bool>,
+    /// A multi-statement run keeps going after a failed statement, listing each
+    /// failure, instead of stopping at the first (C-102). Default false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continue_on_error: bool,
     /// Zero-based row offset for server-side pagination. Applied only to an
     /// auto-limited *single* SELECT (SQL engines append `OFFSET`; Mongo `find`
     /// maps it to `skip`). Ignored for multi-statement batches and for
@@ -1178,6 +1182,10 @@ pub struct Capabilities {
     pub schema_levels: Vec<String>,
     /// Hint for the editor language mode: "sql" | "redis" | "mongo".
     pub query_language: String,
+    /// MySQL only: the connection's session runs with `NO_BACKSLASH_ESCAPES`, so
+    /// a literal must not double `\` (C-269). Absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_backslash_escapes: Option<bool>,
 }
 
 // --- Query plan (structured EXPLAIN) ----------------------------------------

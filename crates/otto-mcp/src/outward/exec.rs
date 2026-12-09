@@ -1506,6 +1506,9 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
             if let Some(d) = args.get("delete_source_branch").and_then(Value::as_bool) {
                 body["delete_source_branch"] = json!(d);
             }
+            if let Some(sha) = args.get("expected_head_sha").and_then(Value::as_str) {
+                body["expected_head_sha"] = json!(sha);
+            }
             SelfCall::post(
                 format!("/api/v1/repos/{}/prs/{}/merge", seg(&repo), n),
                 body,
@@ -1541,6 +1544,9 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
                 "path": args.get("path").and_then(Value::as_str),
                 "line": args.get("line").and_then(u64_lenient),
                 "in_reply_to": args.get("in_reply_to").and_then(Value::as_str),
+                "side": args.get("side").and_then(Value::as_str),
+                "old_line": args.get("old_line").and_then(u64_lenient),
+                "commit_id": args.get("commit_id").and_then(Value::as_str),
             });
             SelfCall::post(
                 format!("/api/v1/repos/{}/prs/{}/comments", seg(&repo), n),

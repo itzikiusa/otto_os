@@ -154,6 +154,12 @@ export function extractWhereBody(sql: string): string | null {
 }
 
 
+/** Saved queries in the sidebar's scope (C-129): this connection's (and ones
+ *  bound to none) unless `all`. */
+export function savedInScope<T extends { connection_id?: string | null }>(qs: readonly T[], connId: string | null, all: boolean): T[] {
+  return all ? [...qs] : qs.filter((q) => !q.connection_id || q.connection_id === connId);
+}
+
 /** Saved queries grouped by the folder part of a "folder/name" name (C-139):
  *  unfiled names first, then folders A→Z, each keeping the list's order. */
 export function savedQueryGroups<T extends { name: string }>(qs: readonly T[]): { folder: string; items: { q: T; leaf: string }[] }[] {

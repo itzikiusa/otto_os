@@ -1842,16 +1842,32 @@ async fn gc_old_worktrees(
         if !path.starts_with(worktrees_dir) {
             continue;
         }
-        let branch = otto_git::LocalGit::new(&path).current_branch().await.ok();
-        let removed = git.worktree_remove(&path.to_string_lossy()).await.is_ok();
-        if let Some(branch) = branch.filter(|b| {
-            removed
-                && (b == &format!("otto/scheduled/{task_id}/{stamp}")
-                    || b == &format!("otto/scheduled/{}/{stamp}", short(task_id)))
-        }) {
-            let _ = git.delete_branch(&branch, true).await;
+        // Never lose a run's work (the workflow reaper's policy): sweep
+        // leftovers into a commit, remove only a clean tree, and delete the
+        // branch only when it is merged into HEAD. Anything else is kept.
+        let wt = otto_git::LocalGit::new(&path);
+        let branch = wt.current_branch().await.ok();
+        let preserve = format!("chore: preserve scheduled-run leftovers ({stamp})");
+        if wt.commit_all_if_dirty(&preserve).await.is_err()
+            || git
+                .worktree_remove_checked(&path.to_string_lossy(), false)
+                .await
+                .is_err()
+        {
+            continue;
         }
-        // worktree_remove --force usually deletes the dir; ensure it (best-effort).
+        if let Some(branch) = branch.filter(|b| {
+            b == &format!("otto/scheduled/{task_id}/{stamp}")
+                || b == &format!("otto/scheduled/{}/{stamp}", short(task_id))
+        }) {
+            let merged = git
+                .run(&["merge-base", "--is-ancestor", &branch, "HEAD"])
+                .await
+                .is_ok();
+            if merged {
+                let _ = git.delete_branch(&branch, true).await;
+            }
+        }
         let _ = tokio::fs::remove_dir_all(&path).await;
     }
 }
@@ -2872,6 +2888,9 @@ mod tests {
                 .unwrap();
         }
 
+        // G-294: the oldest run left an uncommitted file — GC must keep it.
+        std::fs::write(wtdir.join(stamps[0]).join("wip.txt"), "unsaved").unwrap();
+
         gc_old_worktrees(&git, task_id, &wtdir, 3).await;
 
         let mut remaining: Vec<String> = std::fs::read_dir(&wtdir)
@@ -2886,7 +2905,12 @@ mod tests {
             vec!["20260101T000003Z", "20260101T000004Z", "20260101T000005Z"]
         );
         let b = |s: &str| format!("otto/scheduled/{}/{s}", short(task_id));
-        assert!(!git.branch_exists(&b("20260101T000001Z")).await);
+        assert!(git.branch_exists(&b("20260101T000001Z")).await);
+        let kept = git
+            .run(&["show", &format!("{}:wip.txt", b("20260101T000001Z"))])
+            .await
+            .unwrap();
+        assert_eq!(kept.trim(), "unsaved");
         assert!(!git.branch_exists(&b("20260101T000002Z")).await);
         assert!(git.branch_exists(&b("20260101T000005Z")).await);
 

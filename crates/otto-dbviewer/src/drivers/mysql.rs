@@ -102,6 +102,7 @@ impl Driver for MysqlDriver {
             default_port: 3306,
             schema_levels: vec!["Database".into(), "Table".into(), "Column".into()],
             query_language: "sql".into(),
+            no_backslash_escapes: None,
         }
     }
 
@@ -821,6 +822,7 @@ impl Driver for MysqlDriver {
         // if a timeout, cancellation, unread-row truncation, or session-state
         // mutation actually happens.
         let retire = local_infile;
+        let timed_out = std::sync::atomic::AtomicBool::new(false);
         let execution = async {
             if cfg
                 .params
@@ -865,6 +867,7 @@ impl Driver for MysqlDriver {
                 token,
                 retire,
                 local_infile,
+                &timed_out,
             )
             .await
         };
@@ -875,10 +878,30 @@ impl Driver for MysqlDriver {
                 _ = tokio::time::sleep(timeout) => {
                     // Keep the execution alive (and its session checked out)
                     // while cancelling, so KILL cannot target a reused session.
+                    timed_out.store(true, std::sync::atomic::Ordering::SeqCst);
                     if let Some(handle) = token.handle() {
                         self.cancel(cfg, &handle).await?;
                     }
-                    Err(types::upstream("mysql query timed out"))
+                    // C-086: the killed statement returns through the script's
+                    // error path, so a batch still reports what already ran.
+                    match tokio::time::timeout(CANCEL_TIMEOUT, &mut execution).await {
+                        Ok(Ok(mut result)) if !result.more_results.is_empty() => {
+                            let note = format!(
+                                "timed out after {} s; later statements were not run",
+                                timeout.as_secs_f64()
+                            );
+                            // A killed SLEEP returns normally, so the interrupted
+                            // statement is not always an errored entry.
+                            match result.more_results.last_mut().filter(|r| r.errored) {
+                                Some(last) => last.message = Some(note),
+                                None => result
+                                    .more_results
+                                    .push(types::errored_batch_entry(String::new(), note)),
+                            }
+                            Ok(result)
+                        }
+                        _ => Err(types::upstream("mysql query timed out")),
+                    }
                 }
             }
         } else {
@@ -2524,6 +2547,12 @@ impl Drop for SessionGuard {
     }
 }
 
+/// Whether a `@@sql_mode` value turns backslash escapes off (C-269).
+pub fn sql_mode_has_no_backslash_escapes(mode: &str) -> bool {
+    mode.split(',')
+        .any(|m| m.trim().eq_ignore_ascii_case("NO_BACKSLASH_ESCAPES"))
+}
+
 /// Execute on one physical session, parsing each next statement using the
 /// server's current SQL mode. SET/CALL/EXECUTE may change escaping mid-batch.
 #[allow(clippy::too_many_arguments)]
@@ -2536,6 +2565,7 @@ async fn run_script(
     token: &CancelToken,
     retire: bool,
     local_infile_authorized: bool,
+    timed_out: &std::sync::atomic::AtomicBool,
 ) -> Result<QueryResult> {
     let mut conn = SessionGuard::new(acquire_scoped(pool, active_db, Some(token)).await?);
     let mut dirty = retire;
@@ -2551,6 +2581,11 @@ async fn run_script(
     let mut results = Vec::new();
     let mut budget = types::ByteBudget::default();
     while let Some(stmt) = statement.take() {
+        // The deadline passed: run nothing more (C-086).
+        if timed_out.load(std::sync::atomic::Ordering::SeqCst) {
+            dirty = true;
+            break;
+        }
         if types::sql_leaves_session_state(&stmt) {
             dirty = true;
         }
@@ -2608,7 +2643,9 @@ async fn run_script(
                 }));
                 if failed {
                     dirty = true;
-                    break;
+                    if !req.continue_on_error {
+                        break;
+                    }
                 }
             }
             Err(error) => {
@@ -2620,7 +2657,9 @@ async fn run_script(
                     types::statement_preview(&stmt),
                     error.to_string(),
                 ));
-                break;
+                if !req.continue_on_error {
+                    break;
+                }
             }
         }
         statement = scanner
@@ -3684,6 +3723,18 @@ async fn governed_read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sql_mode_flag_is_read_from_the_mode_list() {
+        assert!(sql_mode_has_no_backslash_escapes(
+            "STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES"
+        ));
+        assert!(sql_mode_has_no_backslash_escapes("no_backslash_escapes"));
+        assert!(!sql_mode_has_no_backslash_escapes(
+            "STRICT_TRANS_TABLES,ANSI_QUOTES"
+        ));
+        assert!(!sql_mode_has_no_backslash_escapes(""));
+    }
 
     #[test]
     fn local_infile_detection_and_filename_escaping() {

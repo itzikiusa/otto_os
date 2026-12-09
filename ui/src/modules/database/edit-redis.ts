@@ -78,9 +78,10 @@ export function splitArgs(line: string): string[] {
 }
 
 /** A key / field / member token: bare when the splitter would read it back
- *  unchanged (no whitespace, quotes or backslashes, non-empty), else quoted. */
+ *  unchanged (no whitespace, quotes — the daemon also opens a span on `'` —
+ *  or backslashes, non-empty), else quoted. */
 export function redisQuote(s: string): string {
-  return s !== '' && !/[\s"\\]/.test(s) ? s : redisString(s);
+  return s !== '' && !/[\s"'\\]/.test(s) ? s : redisString(s);
 }
 /** A value token: ALWAYS `"…"` with `\` and `"` escaped. */
 export function redisString(s: string): string {

@@ -203,6 +203,9 @@ export interface RunQueryReq {
   timeout_ms?: number | null;
   /** Redact cell values server-side before they leave the daemon. */
   mask?: boolean | null;
+  /** Run every statement of a script and list each failure, instead of
+   *  stopping at the first (C-102). Omitted = stop. */
+  continue_on_error?: boolean;
   /** Zero-based row offset — applied only to an auto-limited single statement. */
   offset?: number | null;
   /** Keyset cursor: the previous page's {@link QueryResult.next_cursor} echoed
@@ -561,6 +564,9 @@ export interface DbCapabilities {
   default_port: number;
   schema_levels: string[];
   query_language: 'sql' | 'redis' | 'mongo';
+  /** MySQL only: the session runs with `NO_BACKSLASH_ESCAPES`, so literals keep
+   *  `\` single. Absent when unknown (older daemons, other engines). */
+  no_backslash_escapes?: boolean;
 }
 
 export interface DbTestResult {

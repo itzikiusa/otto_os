@@ -25,6 +25,9 @@ pub enum SqlExpect {
     /// `CALL`, `DROP PROCEDURE`/`FUNCTION`). `functions` selects functions vs
     /// procedures so the suggestions match the keyword.
     Routine { functions: bool },
+    /// Past a finished table reference (`FROM users u|`, `FROM users wh|`): an
+    /// alias or the next clause is being typed, so keywords only, no tables.
+    Keyword,
     /// Unknown — offer keywords + functions + tables (never worse than before).
     Any,
 }
@@ -67,12 +70,14 @@ pub fn analyze(prefix: &str, suffix: &str) -> SqlCtx {
         extract_tables(&full_toks)
     };
     let qualifier = trailing_qualifier(&prefix_toks);
-    let base = clause_expectation(&prefix_toks);
+    let typing = !stmt_prefix.ends_with(char::is_whitespace);
+    let base = clause_expectation(&prefix_toks, typing);
 
     let expect = match (base, qualifier) {
         // `db.` in a table slot → still a table (we suggest tables in the active
         // db; cross-db qualification just narrows what the user types).
         (Base::Table, _) => SqlExpect::Table,
+        (Base::Keyword, _) => SqlExpect::Keyword,
         // `db.` before a routine name (`SHOW CREATE PROCEDURE db.`) narrows the
         // typed text; we still suggest routines regardless of the qualifier.
         (Base::Routine { functions }, _) => SqlExpect::Routine { functions },
@@ -126,6 +131,7 @@ pub fn assemble_for_prefix(
             push_routines(&mut items, snap, *want_functions, &word, &mut truncated);
             push_keywords(&mut items, keywords, &word);
         }
+        SqlExpect::Keyword => push_keywords(&mut items, keywords, &word),
         SqlExpect::Any => {
             push_keywords(&mut items, keywords, &word);
             push_functions(&mut items, functions, &word);
@@ -254,31 +260,55 @@ fn push_columns(
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut pushed_in_scope = false;
 
-    let targets: Vec<&str> = if let Some(q) = qualifier {
+    // (table, how a column of it is qualified when its name is ambiguous)
+    let targets: Vec<(&str, &str)> = if let Some(q) = qualifier {
         // Resolve the qualifier as an alias first, then as a table name.
         match resolve_alias(ctx, q) {
-            Some(name) => vec![name],
-            None => vec![q],
+            Some(name) => vec![(name, q)],
+            None => vec![(q, q)],
         }
     } else {
         // All in-scope tables.
-        ctx.tables.iter().map(|t| t.name.as_str()).collect()
+        ctx.tables
+            .iter()
+            .map(|t| (t.name.as_str(), t.alias.as_deref().unwrap_or(&t.name)))
+            .collect()
     };
 
     let by_lower = (targets.len() > 1 && snap.objects.len() > 16).then(|| snap.object_map());
-    for tname in &targets {
-        let obj = match by_lower.as_ref() {
-            Some(map) => map.get(&tname.to_ascii_lowercase()).copied(),
-            None => snap.object(tname),
-        };
-        if let Some(obj) = obj {
+    let lookup = |tname: &str| match by_lower.as_ref() {
+        Some(map) => map.get(&tname.to_ascii_lowercase()).copied(),
+        None => snap.object(tname),
+    };
+    // A name in two joined tables is offered once per table as `alias.column`
+    // (C-140): a bare one would be ambiguous and hide the second table's.
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    if qualifier.is_none() && targets.len() > 1 {
+        for (tname, _) in &targets {
+            for f in lookup(tname)
+                .map(|o| o.fields.as_slice())
+                .unwrap_or_default()
+            {
+                *counts.entry(f.name.to_ascii_lowercase()).or_default() += 1;
+            }
+        }
+    }
+    for (tname, prefix) in &targets {
+        if let Some(obj) = lookup(tname) {
             for f in &obj.fields {
                 if !super::fuzzy_contains(&f.name, word) {
                     continue;
                 }
                 let key = f.name.to_ascii_lowercase();
+                if counts.get(&key).is_some_and(|n| *n > 1) {
+                    let mut item = column_item(f, rank_score(f.rank));
+                    item.label = format!("{prefix}.{}", f.name);
+                    items.push(item);
+                    pushed_in_scope = true;
+                    continue;
+                }
                 if !seen.insert(key) {
-                    continue; // same column in two joined tables — keep highest rank (first wins; fields are index-first)
+                    continue; // same column twice in one table list — first wins
                 }
                 items.push(column_item(f, rank_score(f.rank)));
                 pushed_in_scope = true;
@@ -353,21 +383,31 @@ enum Base {
         functions: bool,
     },
     Column,
+    Keyword,
     Any,
 }
 
 /// The expectation implied by the last clause keyword before the cursor.
-fn clause_expectation(toks: &[Tok]) -> Base {
+/// `typing`: the last word is still being typed (no whitespace after it).
+fn clause_expectation(toks: &[Tok], typing: bool) -> Base {
     let mut current = Base::Any;
     let mut last_was_into = false;
+    // Words of the table reference read since the table keyword or the last
+    // `,` of a FROM list; `db.tbl` counts once.
+    let mut table_words = 0usize;
     for t in toks {
         match t {
             Tok::Word(w) => {
                 if let Some(b) = clause_of(w) {
                     current = b;
                     last_was_into = w.eq_ignore_ascii_case("INTO");
+                    table_words = 0;
+                } else {
+                    table_words += 1;
                 }
             }
+            Tok::Punct(',') => table_words = 0,
+            Tok::Punct('.') => table_words = table_words.saturating_sub(1),
             // `INSERT INTO t (col, …)` — the paren list is columns, not a table.
             Tok::Punct('(') if last_was_into && current == Base::Table => {
                 current = Base::Column;
@@ -380,6 +420,10 @@ fn clause_expectation(toks: &[Tok]) -> Base {
             }
             _ => {}
         }
+    }
+    let typed_last = typing && matches!(toks.last(), Some(Tok::Word(_)));
+    if current == Base::Table && table_words > usize::from(typed_last) {
+        return Base::Keyword;
     }
     current
 }
@@ -779,6 +823,60 @@ mod tests {
 
     fn analyze_p(prefix: &str) -> SqlCtx {
         analyze(prefix, "")
+    }
+
+    // C-140: a column in two joined tables is offered qualified, once per table.
+    #[test]
+    fn ambiguous_joined_columns_are_qualified() {
+        let c = analyze_p("SELECT  FROM orders o JOIN customers c ON 1=1 WHERE ");
+        let labels: Vec<String> = assemble(&c, &snap(), &[], &[])
+            .into_iter()
+            .map(|i| i.label)
+            .collect();
+        assert!(
+            labels.contains(&"o.id".to_string()) && labels.contains(&"c.id".to_string()),
+            "{labels:?}"
+        );
+        assert!(
+            labels.contains(&"city".to_string()) && labels.contains(&"note".to_string()),
+            "{labels:?}"
+        );
+        assert!(!labels.contains(&"id".to_string()), "{labels:?}");
+    }
+
+    // C-124: an alias or the next clause after a finished table reference is
+    // not a table slot; Enter on the first row must not turn `u` into a table.
+    #[test]
+    fn no_tables_after_a_finished_table_reference() {
+        assert_eq!(
+            analyze_p("SELECT * FROM users u").expect,
+            SqlExpect::Keyword
+        );
+        assert_eq!(analyze_p("SELECT * FROM users ").expect, SqlExpect::Keyword);
+        assert_eq!(
+            analyze_p("SELECT * FROM shop.users ").expect,
+            SqlExpect::Keyword
+        );
+        assert_eq!(analyze_p("SELECT * FROM users").expect, SqlExpect::Table);
+        assert_eq!(analyze_p("SELECT * FROM users, ").expect, SqlExpect::Table);
+        assert_eq!(
+            analyze_p("SELECT * FROM users u, ord").expect,
+            SqlExpect::Table
+        );
+        assert_eq!(analyze_p("SELECT * FROM shop.").expect, SqlExpect::Table);
+        assert_eq!(analyze_p("SELECT * FROM a JOIN ").expect, SqlExpect::Table);
+        let c = analyze_p("SELECT * FROM orders wh");
+        let (items, _) = assemble_for_prefix(
+            &c,
+            &snap(),
+            &["SELECT", "WHERE", "GROUP"],
+            &[],
+            "SELECT * FROM orders wh",
+        );
+        assert_eq!(items.first().map(|i| i.label.as_str()), Some("WHERE"));
+        assert!(!items
+            .iter()
+            .any(|i| i.label == "orders" || i.label == "customers"));
     }
 
     #[test]

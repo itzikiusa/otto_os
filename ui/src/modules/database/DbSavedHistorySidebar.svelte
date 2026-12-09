@@ -7,7 +7,8 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import HistoryAll from './HistoryAll.svelte';
   import { stmtPreview } from '../../lib/database/sql-util';
-  import { savedQueryGroups } from '../../lib/stores/database/statement';
+  import { savedInScope, savedQueryGroups } from '../../lib/stores/database/statement';
+  import { toasts } from '../../lib/toast.svelte';
   import { database } from '../../lib/stores/database.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
@@ -20,10 +21,20 @@
   }
   let { mode }: Props = $props();
 
-  const scopeLabel = $derived(dbSidebarState.historyAll ? 'All connections' : 'This connection');
-  /** Whose history: the pane's menu-button picker (redesign.md "HeaderChrome"), not a native select. */
+  const scopeKey = $derived(mode === 'saved' ? 'savedAll' : 'historyAll');
+  const scopeLabel = $derived(dbSidebarState[scopeKey] ? 'All connections' : 'This connection');
+  /** Whose rows: the pane's menu-button picker (redesign.md "HeaderChrome"), not a native select. */
   function pickScope(e: MouseEvent): void {
-    ctxMenu.show(e, [false, true].map((all) => ({ label: all ? 'All connections' : 'This connection', checked: dbSidebarState.historyAll === all, action: () => (dbSidebarState.historyAll = all) })));
+    ctxMenu.show(e, [false, true].map((all) => ({ label: all ? 'All connections' : 'This connection', checked: dbSidebarState[scopeKey] === all, action: () => (dbSidebarState[scopeKey] = all) })));
+  }
+  /** The connection a saved query was written for, when it is not the focused one. */
+  const otherConn = (q: DbSavedQuery): string | null =>
+    q.connection_id && q.connection_id !== database.selectedConnId ? (database.connections.find((c) => c.id === q.connection_id)?.name ?? 'another connection') : null;
+  /** Opening runs on the focused connection; say so when it was saved for another (C-129). */
+  function openSaved(q: DbSavedQuery): void {
+    const other = otherConn(q);
+    database.openSavedQuery(q);
+    if (other) toasts.info(`Saved for ${other}`, `Opened on ${database.selectedConn?.name ?? 'this connection'}.`);
   }
 
   let renamingId = $state<string | null>(null);
@@ -39,10 +50,11 @@
     return lower;
   }
 
+  const scopedSaved = $derived(savedInScope(database.savedQueries, database.selectedConnId, dbSidebarState.savedAll));
   const filteredSaved = $derived.by(() => {
     const s = dbSidebarState.savedSearch.trim().toLowerCase();
-    if (!s) return database.savedQueries;
-    return database.savedQueries.filter(
+    if (!s) return scopedSaved;
+    return scopedSaved.filter(
       (q) => q.name.toLowerCase().includes(s) || lowered(q, q.statement).includes(s),
     );
   });
@@ -74,7 +86,7 @@
   }
   function savedMenu(e: MouseEvent, q: DbSavedQuery): void {
     ctxMenu.show(e, [
-      { label: 'Open', icon: 'file', action: () => database.openSavedQuery(q) },
+      { label: 'Open', icon: 'file', action: () => openSaved(q) },
       { label: 'Rename', icon: 'edit', action: () => startRename(q) },
       { separator: true },
       { label: 'Delete…', icon: 'trash', danger: true, action: () => void deleteSaved(q) },
@@ -106,6 +118,9 @@
         </button>
       {/if}
     </div>
+    <button type="button" class="btn small ghost hist-scope" aria-haspopup="menu" aria-label="Whose saved queries: {scopeLabel}" title="Queries saved on this connection, or on every connection" onclick={pickScope}>
+      {scopeLabel}<Icon name="chevronDown" size={12} />
+    </button>
   </div>
   <LoadState
     what="saved queries"
@@ -119,6 +134,15 @@
     <!-- Loading and failed loads are rendered above, never as an empty list. -->
   {:else if database.savedQueries.length === 0}
     <EmptyState icon="file" title="No saved queries" body="Save one from the Query tab." />
+  {:else if scopedSaved.length === 0}
+    <EmptyState
+      icon="file"
+      title="None for this connection"
+      body="Saved queries of other connections are hidden."
+      actionLabel="Show all connections"
+      actionKind="secondary"
+      onaction={() => (dbSidebarState.savedAll = true)}
+    />
   {:else if filteredSaved.length === 0}
     <EmptyState
       icon="search"
@@ -157,9 +181,10 @@
             aria-label="Rename saved query"
           />
         {:else}
-          <button class="side-row-main saved-open" data-side-row onclick={() => database.openSavedQuery(q)} title={stmtPreview(q.statement, 1000)} use:rowMenu>
+          <button class="side-row-main saved-open" data-side-row onclick={() => openSaved(q)} title={stmtPreview(q.statement, 1000)} use:rowMenu>
             <Icon name="file" size={14} />
             <span class="side-row-title ellipsis" dir="auto">{leaf}</span>
+            {#if otherConn(q)}<span class="side-row-trailing hist-meta ellipsis" dir="auto">{otherConn(q)}</span>{/if}
           </button>
           <button
             class="icon-btn side-row-more row-del"

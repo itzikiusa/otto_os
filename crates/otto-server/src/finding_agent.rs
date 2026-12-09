@@ -287,10 +287,13 @@ async fn run_linked_test(worktree: &Path, test: &str) -> Result<String, String> 
     }
 }
 
-/// Provision an isolated worktree off the repo HEAD on `otto/fix/<finding_id>`.
+/// Provision an isolated worktree off the repo HEAD on `otto/fix/<finding_id>`,
+/// under `<data_dir>/finding-fixes/` (G-307: the OS may clear the temp folder,
+/// and a fix's uncommitted work with it; an older temp worktree is reused).
 /// Returns `(worktree_path, base_head)`. Best-effort: `Err` if `repo_path` isn't a
 /// git repo or the worktree can't be created.
 pub async fn provision_worktree(
+    data_dir: &std::path::Path,
     repo_path: &str,
     finding_id: &str,
 ) -> otto_core::Result<(String, String)> {
@@ -300,10 +303,14 @@ pub async fn provision_worktree(
         .await
         .unwrap_or_else(|_| "HEAD".to_string());
     let branch = format!("otto/fix/{finding_id}");
-    let wt = std::env::temp_dir()
-        .join(format!("otto-fix-{finding_id}"))
-        .to_string_lossy()
-        .into_owned();
+    let legacy = std::env::temp_dir().join(format!("otto-fix-{finding_id}"));
+    let legacy = legacy.to_string_lossy().into_owned();
+    let wt = if git.worktree_exists(&legacy).await {
+        legacy
+    } else {
+        let dir = data_dir.join("finding-fixes").join(finding_id);
+        dir.to_string_lossy().into_owned()
+    };
     // Reuse the finding's worktree when a previous action (Fix → Verify /
     // Regression) already created it: re-running `worktree add --force` onto
     // the existing, non-empty path failed, so every follow-up action silently
@@ -391,6 +398,40 @@ mod tests {
             .status
             .success();
         assert!(ok, "git {args:?} failed");
+    }
+
+    /// G-307: a fix worktree lives under the data dir and is reused.
+    #[tokio::test]
+    async fn fix_worktrees_live_under_the_data_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.email=t@e.x",
+                "-c",
+                "user.name=T",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        );
+        let data = tmp.path().join("data");
+        let repo = repo.to_string_lossy();
+        let (wt, _) = provision_worktree(&data, &repo, "f-g307").await.unwrap();
+        assert!(
+            Path::new(&wt).starts_with(data.join("finding-fixes")),
+            "{wt}"
+        );
+        assert_eq!(
+            provision_worktree(&data, &repo, "f-g307").await.unwrap().0,
+            wt
+        );
     }
 
     fn init_repo() -> tempfile::TempDir {

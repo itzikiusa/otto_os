@@ -108,6 +108,7 @@ impl Driver for PostgresDriver {
             // shape mirrors MySQL's Database→Table→Column.
             schema_levels: vec!["Schema".into(), "Table".into(), "Column".into()],
             query_language: "sql".into(),
+            no_backslash_escapes: None,
         }
     }
 
@@ -529,6 +530,8 @@ impl Driver for PostgresDriver {
                     pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type, \
                     (NOT a.attnotnull) AS nullable, \
                     pg_get_expr(ad.adbin, ad.adrelid) AS col_default, \
+                    a.attidentity::text AS col_identity, \
+                    a.attgenerated::text AS col_generated, \
                     c.reltuples::float8 AS reltuples \
              FROM pg_catalog.pg_attribute a \
              JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
@@ -622,7 +625,7 @@ impl Driver for PostgresDriver {
                     nullable: c.nullable,
                     default: c.col_default,
                     key: is_pk.then(|| "PRI".to_string()),
-                    extra: None,
+                    extra: pg_column_extra(&c.identity, &c.generated),
                     comment: None,
                     collation: None,
                 }
@@ -859,7 +862,16 @@ impl Driver for PostgresDriver {
 
         let spans = split_statements(text, SqlDialect::Postgres);
         if spans.len() > 1 {
-            return run_batch(&pool, &spans, max_rows, active_schema, timeout_ms, token).await;
+            return run_batch(
+                &pool,
+                &spans,
+                max_rows,
+                active_schema,
+                timeout_ms,
+                token,
+                req.continue_on_error,
+            )
+            .await;
         }
         let statement = spans.first().map(|s| s.text.as_str()).unwrap_or(text);
         let started = Instant::now();
@@ -1978,6 +1990,7 @@ async fn run_batch(
     active_schema: Option<&str>,
     timeout_ms: Option<u64>,
     token: &CancelToken,
+    continue_on_error: bool,
 ) -> Result<QueryResult> {
     let mut conn = acquire_session(pool, active_schema, timeout_ms, token).await?;
     if spans
@@ -2024,7 +2037,9 @@ async fn run_batch(
                     types::statement_preview(stmt),
                     e.to_string(),
                 ));
-                break;
+                if !continue_on_error {
+                    break;
+                }
             }
         }
     }
@@ -2714,7 +2729,22 @@ struct PgColumnRow {
     data_type: String,
     nullable: bool,
     col_default: Option<String>,
+    /// `pg_attribute.attidentity` / `attgenerated` (`""` when neither).
+    identity: String,
+    generated: String,
     reltuples: Option<f64>,
+}
+
+/// The column's `extra` for identity and generated columns (C-275), in the
+/// words the UI already reads: `IDENTITY …` is engine-assigned, `STORED
+/// GENERATED` is read-only.
+fn pg_column_extra(identity: &str, generated: &str) -> Option<String> {
+    match (identity, generated) {
+        (_, "s") => Some("STORED GENERATED".into()),
+        ("a", _) => Some("IDENTITY ALWAYS".into()),
+        ("d", _) => Some("IDENTITY BY DEFAULT".into()),
+        _ => None,
+    }
 }
 
 impl<'r> sqlx::FromRow<'r, PgRow> for PgColumnRow {
@@ -2724,6 +2754,8 @@ impl<'r> sqlx::FromRow<'r, PgRow> for PgColumnRow {
             data_type: row.try_get("data_type")?,
             nullable: row.try_get("nullable")?,
             col_default: row.try_get("col_default")?,
+            identity: row.try_get("col_identity").unwrap_or_default(),
+            generated: row.try_get("col_generated").unwrap_or_default(),
             reltuples: row.try_get("reltuples").ok(),
         })
     }
@@ -3006,6 +3038,20 @@ async fn governed_read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identity_and_generated_columns_carry_their_extra() {
+        assert_eq!(pg_column_extra("a", "").as_deref(), Some("IDENTITY ALWAYS"));
+        assert_eq!(
+            pg_column_extra("d", "").as_deref(),
+            Some("IDENTITY BY DEFAULT")
+        );
+        assert_eq!(
+            pg_column_extra("", "s").as_deref(),
+            Some("STORED GENERATED")
+        );
+        assert_eq!(pg_column_extra("", ""), None);
+    }
 
     #[test]
     fn pg_cell_decoder_is_chosen_by_column_type() {

@@ -131,14 +131,20 @@ pub(crate) async fn draft_pr(
     // Empty base ⇒ detect the repo's default branch instead of erroring.
     let want = Some(body.base.as_str()).filter(|s| !s.trim().is_empty());
     // `head` = the branch the PR is FOR (the modal's Source). Absent ⇒ the
-    // checked-out branch, as before. A named head is diffed as
-    // merge-base(base, head)..head, so drafting a PR for a branch that isn't
-    // checked out describes THAT branch, not whatever HEAD is.
+    // checked-out branch, diffed by its COMMITS like a named head: the PR
+    // carries no uncommitted edits, so neither does its draft (G-433). A
+    // named head is diffed as merge-base(base, head)..head, so drafting a PR
+    // for a branch that isn't checked out describes THAT branch.
+    let current = otto_git::LocalGit::new(&repo.path)
+        .current_branch()
+        .await
+        .ok();
     let head = body
         .head
         .as_deref()
         .map(str::trim)
-        .filter(|h| !h.is_empty());
+        .filter(|h| !h.is_empty())
+        .or(current.as_deref().filter(|b| *b != "HEAD"));
     let resp = draft_pr_core_for(&ctx, &repo.path, want, head)
         .await
         .map_err(crate::error::ApiError)?;

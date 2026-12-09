@@ -261,6 +261,33 @@ async fn the_pr_draft_is_headless_and_carries_the_branch_jira_key() {
     assert!(log.lines().any(|l| l == "-p"), "{log}");
 }
 
+/// G-433: with no `head` the draft describes the branch's commits, not the
+/// working tree — uncommitted edits are not in the PR.
+#[tokio::test]
+async fn a_pr_draft_without_head_ignores_uncommitted_edits() {
+    let f = fixture(ANSWER).await;
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&f.repo_dir)
+        .args(["checkout", "-q", "-b", "feat/uncommitted"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let resp = reqwest::Client::new()
+        .post(f.endpoint.replace("draft-commit-message", "pr/draft"))
+        .bearer_auth(&f.token)
+        .json(&serde_json::json!({ "base": "main" }))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let text = resp.text().await.unwrap();
+    assert!(
+        !status.is_success() && text.contains("not committed yet"),
+        "{status} {text}"
+    );
+}
+
 /// R1-076: a CLI that dies mid-stream ends the NDJSON with its own words,
 /// after what it already wrote; a staged change is drafted `from_staged`.
 #[tokio::test]

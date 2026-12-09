@@ -15,7 +15,7 @@
   const JsonViewLazy = lazyComponent(() => import('./JsonView.svelte'));
   const CellViewerLazy = lazyComponent(() => import('./CellViewer.svelte'));
   const MongoFilterBarLazy = lazyComponent(() => import('./MongoFilterBar.svelte'));
-</script>
+  const ErrorPanelLazy = lazyComponent(() => import('./ErrorPanel.svelte'));</script>
 
 <script lang="ts">
   import LazyMount from '../../lib/components/LazyMount.svelte';
@@ -52,7 +52,6 @@
   import { databaseAccessChild } from '../../lib/access-options';
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
   import type { QueryResult, DbForeignKey } from '../../lib/api/types';
-  import ErrorPanel from './ErrorPanel.svelte';
   import GridView from './GridView.svelte';
   // Alt views, CellViewer, MongoFilterBar and modal-only children load on first
   // use through the module-level `lazyComponent`s above, so the default grid
@@ -196,6 +195,7 @@
     onviewmode,
     oncancel,
   }: Props = $props();
+  $effect(() => { if (running) ErrorPanelLazy.prefetch(); }); // a failure then mounts its panel at once
 
   // A result from a DB Explorer query tab (vs a dashboard mini widget or the
   // Athena view). Everything that reads or writes the explorer's store — its
@@ -1592,7 +1592,7 @@
       <span>{error}</span>
     </div>
   {:else}
-    <ErrorPanel {error} {engine} statement={statement ?? ''} onAskAi={hosted && canAssist ? askAiToFix : undefined} />
+    <LazyMount lazy={ErrorPanelLazy} what="the error" variant="compact" props={{ error, engine, statement: statement ?? '', onAskAi: hosted && canAssist ? askAiToFix : undefined }} />
   {/if}
 {:else if !resultProp}
   {#if !mini}

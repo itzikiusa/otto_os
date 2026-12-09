@@ -249,6 +249,7 @@ fn file_comment(line: Option<u32>, commit_id: Option<&str>) -> otto_core::api::N
         side: None,
         old_line: None,
         commit_id: commit_id.map(str::to_string),
+        old_path: None,
     }
 }
 

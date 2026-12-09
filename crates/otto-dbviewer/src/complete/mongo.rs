@@ -285,6 +285,8 @@ pub fn assemble_sql(
             push_collections(&mut items, collections);
             push_keywords(&mut items, keywords);
         }
+        // Past a finished collection reference: an alias or the next clause.
+        SqlExpect::Keyword => push_keywords(&mut items, keywords),
         // After WHERE/SELECT/AND/ON/ORDER BY/GROUP BY… → fields of the in-scope
         // collection, index-first, then functions + keywords below.
         SqlExpect::Column { .. } => {

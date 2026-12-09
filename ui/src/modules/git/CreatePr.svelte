@@ -5,7 +5,7 @@
   import Modal from '../../lib/components/Modal.svelte';
   import { toastError } from '../../lib/toastError';
   import { api } from '../../lib/api/client';
-  import type { BranchInfo, Collaborator, DraftPrResp, PrSummary } from '../../lib/api/types';
+  import type { BranchInfo, Collaborator, DraftPrResp, PrSummary, RepoFileAtRevResp } from '../../lib/api/types';
   import { toasts } from '../../lib/toast.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import AgentByline from '../../lib/components/AgentByline.svelte';
@@ -21,6 +21,7 @@
   import { invalidateFocusPrs } from './focusPrHelpers';
   import { isComposerSubmitKey } from './gitUiHelpers';
   import { runPushPreflight } from './pushPreflight';
+  import { loadPrTemplate } from './pr-template';
 
   interface Props {
     repoId: string;
@@ -64,6 +65,8 @@
   let targetNames: string[] = $state([]);
   let title = $state('');
   let description = $state('');
+  /** The repo's PR template the description was prefilled with (G-348). */
+  let template = $state('');
   let busy = $state(false);
   let drafting = $state(false);
   /** Aborts the running draft (the headless agent dies with the request). */
@@ -179,6 +182,16 @@
       });
   });
 
+  // Prefill the description from the repo's PR template, once a source is known.
+  let templateTried = false;
+  $effect(() => {
+    if (source === '' || templateTried) return;
+    templateTried = true;
+    void loadPrTemplate((u) => api.get<RepoFileAtRevResp>(u), repoId, source, prRepo?.provider).then((t) => {
+      if (alive && t && description.trim() === '') description = template = t;
+    });
+  });
+
   // Ask an agent to draft the title + description from the branch's diff vs the
   // target. Fills the form; the user reviews/edits before creating.
   async function draftWithAgent(): Promise<void> {
@@ -221,7 +234,7 @@
         );
       }
       // Never overwrite what the person already typed without asking.
-      if (title.trim() || description.trim()) {
+      if (title.trim() || (description.trim() && description !== template)) {
         const ok = await confirmer.ask(
           'The agent’s draft will replace the title and description you have typed.',
           { title: 'Replace your title and description?', confirmLabel: 'Replace', cancelLabel: 'Keep mine', danger: false },
@@ -343,7 +356,7 @@
       onclose(); // unmounting aborts the draft
       return;
     }
-    const edited = title.trim() !== '' || description.trim() !== '' || reviewers.length > 0 || revQuery.trim() !== '';
+    const edited = title.trim() !== '' || (description.trim() !== '' && description !== template) || reviewers.length > 0 || revQuery.trim() !== '';
     if (edited) {
       const ok = await confirmer.ask('The title, description and reviewers you entered will be lost.', {
         title: 'Discard this pull request?',

@@ -135,6 +135,7 @@ impl Driver for MongoDriver {
             default_port: 27017,
             schema_levels: vec!["Database".into(), "Collection".into(), "Field".into()],
             query_language: "mongo".into(),
+            no_backslash_escapes: None,
         }
     }
 
@@ -1037,7 +1038,9 @@ impl MongoDriver {
                 }
                 Err(e) => {
                     results.push(types::errored_batch_entry(preview, e.to_string()));
-                    break;
+                    if !req.continue_on_error {
+                        break;
+                    }
                 }
             }
         }

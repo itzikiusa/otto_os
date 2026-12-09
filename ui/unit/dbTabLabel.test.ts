@@ -2,7 +2,7 @@
 // `db.<collection>.op(…)` tab is named after its collection, not "db".
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { savedQueryGroups, tabLabel } from '../src/lib/stores/database/statement.ts';
+import { savedInScope, savedQueryGroups, tabLabel } from '../src/lib/stores/database/statement.ts';
 
 const tab = (statement: string, name: string | null = null) => ({ name, statement });
 
@@ -28,4 +28,11 @@ test('saved queries group by the folder in their name (C-139)', () => {
     ['reports', ['daily', 'weekly']],
     ['trail', ['trail/']],
   ]);
+});
+
+// C-129: the Saved list shows this connection's queries (and unbound ones) by default.
+test('savedInScope hides another connection\'s saved queries unless all', () => {
+  const qs = [{ id: 'a', connection_id: 'A' }, { id: 'b', connection_id: 'B' }, { id: 'n', connection_id: null }];
+  assert.deepEqual(savedInScope(qs, 'B', false).map((q) => q.id), ['b', 'n']);
+  assert.deepEqual(savedInScope(qs, 'B', true).map((q) => q.id), ['a', 'b', 'n']);
 });

@@ -404,7 +404,7 @@
     path?: string,
     line?: number,
     inReplyTo?: string,
-    anchor?: { side: 'old' | 'new'; oldLine: number | null },
+    anchor?: { side: 'old' | 'new'; oldLine: number | null; oldPath?: string | null },
   ): Promise<void> {
     const rid = repoId;
     const num = number;
@@ -412,6 +412,7 @@
     if (path && line != null) {
       req.side = anchor?.side ?? 'new';
       req.old_line = anchor?.oldLine ?? null;
+      if (anchor?.oldPath) req.old_path = anchor.oldPath;
       if (diffHead) req.commit_id = diffHead;
     }
     invalidatePr(rid, num);

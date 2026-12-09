@@ -90,10 +90,11 @@
         ? 'js'
         : 'sql',
   );
-  // SQL / Redis packs are static in cm-langs.ts; the Mongo editor's JS pack and
-  // the document editors' JSON pack load on demand. Warm both as soon as a
-  // Mongo connection is active so the workbench doesn't open them plain.
+  // The SQL pack is static in cm-langs.ts; Redis, the Mongo editor's JS pack
+  // and the document editors' JSON pack load on demand. Warm them as soon as
+  // such a connection is active so the workbench doesn't open them plain.
   $effect(() => {
+    if (lang === 'redis') void loadCmLang('redis').catch(() => {});
     if (lang !== 'js') return;
     for (const ext of ['js', 'json']) void loadCmLang(ext).catch(() => {});
   });

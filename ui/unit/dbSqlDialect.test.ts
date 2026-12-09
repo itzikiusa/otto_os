@@ -9,6 +9,7 @@ import {
   boolLiteral,
   splitModeFor,
   backslashEscapes,
+  useMysqlNoBackslash,
   qualifiedName,
   tableRefFromNodeId,
 } from '../src/lib/database/sql-dialect.ts';
@@ -178,4 +179,16 @@ test('export refuses statements that are obvious writes (S16-303)', async () => 
   assert.equal(obviousWriteVerb('INSERT INTO t (a) VALUES (1) RETURNING id'), 'INSERT');
   assert.equal(obviousWriteVerb('WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d'), 'DELETE');
   assert.equal(obviousWriteVerb('SELECT * FROM t'), null);
+});
+
+// C-269: on a MySQL session with NO_BACKSLASH_ESCAPES a doubled `\` is stored twice.
+test('MySQL literals keep one backslash when the session has NO_BACKSLASH_ESCAPES', () => {
+  useMysqlNoBackslash(() => true);
+  try {
+    assert.equal(stringLiteral('mysql', 'C:\\tmp'), "'C:\\tmp'");
+    assert.equal(backslashEscapes('clickhouse'), true);
+  } finally {
+    useMysqlNoBackslash(() => false);
+  }
+  assert.equal(stringLiteral('mysql', 'C:\\tmp'), "'C:\\\\tmp'");
 });

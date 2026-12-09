@@ -1093,6 +1093,21 @@ mod bitbucket {
         assert_eq!(p2.items[0].number, 2);
     }
 
+    /// G-394: Bitbucket caps a PR page at 50, so a larger `per_page` is clamped.
+    #[tokio::test]
+    async fn list_prs_clamps_pagelen_to_fifty() {
+        let server = MockServer::start().await;
+        let bb = Bitbucket::with_base("user".into(), "tok".into(), server.uri());
+        Mock::given(method("GET"))
+            .and(path("/repositories/acme/app/pullrequests"))
+            .and(query_param("pagelen", "50"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "values": [pr(1)] })))
+            .mount(&server)
+            .await;
+        let p = bb.list_prs(&rr(), PrState::Open, 1, 100).await.unwrap();
+        assert_eq!(p.items[0].number, 1);
+    }
+
     /// The list asks for `participants` in the same call (`fields=+…`), and
     /// each row's verdict comes from them.
     #[tokio::test]
@@ -1484,6 +1499,7 @@ mod inline_anchors {
             side,
             old_line,
             commit_id: None,
+            old_path: None,
         }
     }
 
@@ -1526,6 +1542,21 @@ mod inline_anchors {
         assert_eq!(add["new_line"], 4);
         assert!(add.get("old_line").is_none());
         assert_eq!(add["head_sha"], "h");
+    }
+
+    /// G-388: a renamed file's note names its origin, so GitLab finds the diff file.
+    #[test]
+    fn gitlab_sends_the_renamed_files_old_path() {
+        let mr = json!({"diff_refs": {"base_sha": "b", "start_sha": "s", "head_sha": "h"}});
+        let mut c = req(4, None, None);
+        c.old_path = Some("a.rs".into());
+        let pos = crate::providers::gitlab::text_position(&c, "b.rs", 4, &mr);
+        assert_eq!(
+            (pos["old_path"].as_str(), pos["new_path"].as_str()),
+            (Some("a.rs"), Some("b.rs"))
+        );
+        let plain = crate::providers::gitlab::text_position(&req(4, None, None), "b.rs", 4, &mr);
+        assert_eq!(plain["old_path"], "b.rs");
     }
 
     #[test]

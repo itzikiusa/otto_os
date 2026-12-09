@@ -17,6 +17,7 @@ const common = {
   '../../toast.svelte': { toasts },
   '../../toastError': { toastError: (t: string) => void toastsSeen.push(`error:${t}`) },
   '../../loadError': { loadErrorText: (e: unknown) => (e instanceof Error ? e.message : String(e)) },
+  '../../confirm.svelte': { confirmer: { ask: async () => true } },
 };
 
 test('history: a late response for a connection the user left never lands', async () => {
@@ -126,6 +127,7 @@ test('assist: inserting the agent’s SQL asks before replacing the editor text,
   const inserted: string[] = [];
   const a = new DbAssistStore({
     selectedConnId: () => 'c1',
+    connName: () => 'c1',
     activeDb: () => null,
     currentStatement: () => 'SELECT mine',
     insertIntoQuery: (sql: string) => inserted.push(sql),
@@ -139,4 +141,36 @@ test('assist: inserting the agent’s SQL asks before replacing the editor text,
   assert.equal(await a.insertAssistSql(), true);
   assert.deepEqual(inserted, ['SELECT theirs']);
   assert.equal(asked.length, 2);
+});
+
+// C-144: ⌘S must not overwrite a version saved elsewhere after the tab loaded it.
+test('saved queries: the save decision asks only when the stored text moved under the tab', () => {
+  const { savedQuerySaveDecision: d } = loadSource(new URL('../src/lib/stores/database/savedQueries.svelte.ts', import.meta.url), { ...common, '../../api/client': { api: {} } });
+  assert.equal(d('A', 'A', 'A2'), 'save');
+  assert.equal(d('A', 'B', 'A2'), 'ask');
+  assert.equal(d('A', 'B', 'B'), 'clean');
+  assert.equal(d(undefined, 'B', 'A2'), 'save', 'an older tab without a base keeps today’s behaviour');
+});
+
+test('saved queries: ⌘S asks before overwriting a newer version, and keeps it on No', async () => {
+  const patches: unknown[] = [];
+  const asked: string[] = [];
+  const { DbSavedQueriesStore } = loadSource(new URL('../src/lib/stores/database/savedQueries.svelte.ts', import.meta.url), {
+    ...common,
+    '../../confirm.svelte': { confirmer: { ask: async (m: string) => { asked.push(m); return false; } } },
+    '../../api/client': { api: {
+      get: async () => [{ id: 'q1', name: 'Mine', statement: 'SELECT theirs' }],
+      patch: async (_u: string, b: unknown) => { patches.push(b); return { id: 'q1', name: 'Mine', statement: 'x' }; },
+    } },
+  });
+  const tab = { id: 7, name: 'Mine', statement: 'SELECT mine', savedQueryId: 'q1', savedBase: 'SELECT original' };
+  const s = new DbSavedQueriesStore({
+    wsBase: () => '/workspaces/w1/db', accessEpoch: () => 0, selectedConnId: () => 'c1',
+    tabs: () => [tab], activeTab: () => tab, locateTab: () => null,
+    persistTabsNow: () => {}, persistTabs: () => {}, focusQueryTab: () => {}, newTab: () => {},
+  });
+  s.savedQueries = [{ id: 'q1', name: 'Mine', statement: 'SELECT original' }];
+  assert.equal(await s.saveActiveTab(''), null);
+  assert.equal(asked.length, 1);
+  assert.deepEqual(patches, [], 'the newer version stays');
 });

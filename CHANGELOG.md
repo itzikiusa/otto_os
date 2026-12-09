@@ -5,6 +5,34 @@ What changed in each Otto release, newest first. A release candidate
 release's notes are the whole section. The release workflow reads its notes
 from this file (`packaging/release-manifest.py notes`).
 
+### What's new in 0.7.12
+
+#### 0.7.12-rc.1
+
+- **Thread Flows — goal loop with verification you can see.**
+  - Blueprint step plans the work as a task list with checks. Each check has a kind, a priority, a verification-ladder rung and a group. Tasks are verified one by one before integration, then together.
+  - Daemon-attested verdicts: observed commands (`OTTO_METRIC` metrics), API checks through Otto's API client on a daemon-assigned port (every request asserts, no redirects, flow-scoped cookies), and HTML/image evidence in a sandboxed preview.
+  - Review rounds stop on a score rule with per-lens 0–10 scores. Multi-repo runs open one PR per repository, grouped by repo.
+  - The root thread shows the whole story: the first prompt, the planning thread and every worker thread with its full history, and you can still write to any of them.
+- **Connections — rustgrid / dbx-inspired overhaul (about 260 improvements from a 738-item audit).**
+  - Visual query builder: a "SQL · Visual" switch with a table canvas, joins on foreign keys, filters, groups, sorts, keyboard control, saved visual queries and a phone list form. It never silently rewrites your SQL.
+  - Navicat connections import (.ncx), with a preview first.
+  - Grid and editing: server-side filter and sort with key tie-breakers, page jumps, size-clipped paging that resumes at the first unseen row, generated columns read-only, array/range/map values in Add row, Redis quoting, MySQL `NO_BACKSLASH_ESCAPES`.
+  - Editor: per-tab plans, Messages lines that jump to their statement, continue-on-error for scripts, clearer timeouts naming the statements that already ran, smarter completion.
+  - Import/export, schema tree, structure and diagram fixes; Workflows DB steps; agent/MCP database tools (new `db_schema_summary`).
+- **Git — Rocket / rgitui-inspired overhaul (about 210 improvements from a 590-item audit).**
+  - Safer engine: kept recovery refs for 30 days, discard backups in Recovery instead of your stash list, secret scan before push/commit, submodule push check, `pushRemote`/`pushDefault`, no auto-gc, one cap for read-only git calls, a person's push or pull stops a background fetch.
+  - Merge, rebase and conflicts: an interactive rebase plan with Fixup and Drop, the three conflict sides from git's index, "Restore conflict markers", undo for the last commit.
+  - Changes and staging: instant staging, a file filter, ⌥S stage the hunk you're reading, commit drafts kept for 14 days, a large-file warning.
+  - Toolbar shortcuts (⌘⇧F fetch, ⌘⇧L pull, ⌘⇧P push, ⌥⌘S stash, ⌘⇧O switch branch). No existing shortcut changed.
+  - Pull requests: the strategy is picked in the merge dialog, approvals pin the head commit you read, review-requested lists, clearer forge errors, Bitbucket and GitHub client fixes.
+  - Diff, blame and stash views, worktrees, tests and a perf harness (`docs/testing/git-performance.md`).
+- **Behaviour changes to know.**
+  - Postgres cells show server text (arrays as `{1,2}`, timestamptz in the session time zone). Exclude filters keep NULLs. Empty CSV cells import as NULL.
+  - The workflow `db_query` step is read-only. Existing writing steps migrate on load to a "Write SQL" step marked "migrated from db_query".
+  - Tables opened from the tree sort by primary key on MySQL and Postgres. Query history keeps the newest 5000 rows per connection and user.
+  - Git remote operations time out after 900 s (was 180 s). Push and commit refuse found secrets unless you confirm. Plugin installs over plain `http://` are refused.
+
 ### What's new in 0.7.11
 
 - **Precision Studio UI overhaul & cross-page consistency.**

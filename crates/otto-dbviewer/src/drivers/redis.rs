@@ -100,6 +100,7 @@ impl Driver for RedisDriver {
             default_port: 6379,
             schema_levels: vec!["Database".into(), "Namespace".into(), "Key".into()],
             query_language: "redis".into(),
+            no_backslash_escapes: None,
         }
     }
 
@@ -556,7 +557,9 @@ impl Driver for RedisDriver {
                 }
                 Err(e) => {
                     results.push(types::errored_batch_entry(preview, e.to_string()));
-                    break;
+                    if !req.continue_on_error {
+                        break;
+                    }
                 }
             }
         }
@@ -2464,6 +2467,20 @@ mod tests {
         // No server-side cancel and no query-plan surface.
         assert!(!c.cancel);
         assert!(!c.explain);
+    }
+
+    // C-261: the UI quotes a key holding `'` (or starting with `#`) as `"…"`;
+    // bare, `'` opens a span here and `'tmp'` would name the key tmp.
+    #[test]
+    fn split_args_reads_ui_quoted_apostrophe_and_hash_keys_back() {
+        assert_eq!(
+            split_args(r#"GET "user:o'brien""#),
+            vec!["GET", "user:o'brien"]
+        );
+        assert_eq!(split_args(r#"GET "'tmp'""#), vec!["GET", "'tmp'"]);
+        assert_eq!(split_args("GET #tmp"), vec!["GET", "#tmp"]);
+        assert!(try_split_args("GET user:o'brien").is_err());
+        assert_eq!(split_args("GET 'tmp'"), vec!["GET", "tmp"]);
     }
 
     #[test]

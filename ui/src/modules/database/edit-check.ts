@@ -5,6 +5,7 @@
 import type { DbColumnDef } from '../../lib/api/types';
 import { columnKind } from './grid-format.ts';
 import { isAuto, isGenerated } from './insert-form.ts';
+export { isGenerated };
 
 /** The members of a MySQL `enum('a','b''c')` / `set(…)` type, or null. */
 export function enumValues(dataType: string | null | undefined): string[] | null {

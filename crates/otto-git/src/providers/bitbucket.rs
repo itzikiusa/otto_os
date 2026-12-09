@@ -931,9 +931,11 @@ impl super::GitProvider for Bitbucket {
         // Build the path with query params manually because we need to add
         // multiple `state` values and we no longer have a raw RequestBuilder
         // at this layer. Encode them directly into the URL.
+        // Bitbucket caps a PR page at 50 (a larger `pagelen` is a 400).
         let mut path = format!(
-            "{}?pagelen={per_page}&page={page}&{LIST_FIELDS}",
-            Self::pr_path(r, "")
+            "{}?pagelen={}&page={page}&{LIST_FIELDS}",
+            Self::pr_path(r, ""),
+            per_page.min(50)
         );
         for s in states {
             path.push_str(&format!("&state={s}"));
@@ -1422,6 +1424,7 @@ impl super::GitProvider for Bitbucket {
                     side: None,
                     old_line: None,
                     commit_id: None,
+                    old_path: None,
                 },
             )
             .await?;

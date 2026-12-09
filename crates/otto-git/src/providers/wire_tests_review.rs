@@ -349,6 +349,7 @@ mod github {
             side: None,
             old_line: None,
             commit_id: None,
+            old_path: None,
         }
     }
 
