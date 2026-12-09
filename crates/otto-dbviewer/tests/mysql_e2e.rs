@@ -926,7 +926,7 @@ async fn mysql_timeout_covers_lowercase_commands_and_batches() {
         "SELECT 1; DO SLEEP(10); SELECT 2",
     ] {
         let started = std::time::Instant::now();
-        let error = driver
+        let outcome = driver
             .run(
                 &cfg(),
                 &QueryRequest {
@@ -935,9 +935,21 @@ async fn mysql_timeout_covers_lowercase_commands_and_batches() {
                     ..Default::default()
                 },
             )
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("timed out"), "{sql}: {error}");
+            .await;
+        // A script keeps what already ran (C-086): SELECT 1, then the timed-out
+        // statement, and nothing after it.
+        let error = match outcome {
+            Err(error) => error.to_string(),
+            Ok(result) => {
+                assert!(sql.contains(';'), "{sql}: a single statement must fail");
+                assert_eq!(result.rows[0][0], json!(1), "{sql}");
+                let last = result.more_results.last().expect("the timed-out entry");
+                assert!(last.errored, "{sql}");
+                assert!(last.rows.is_empty() || last.rows[0][0] != json!(2), "{sql}: SELECT 2 ran");
+                last.message.clone().unwrap_or_default()
+            }
+        };
+        assert!(error.contains("timed out"), "{sql}: {error}");
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
             "{sql}"
@@ -962,6 +974,39 @@ async fn mysql_timeout_covers_lowercase_commands_and_batches() {
             json!(7)
         );
     }
+}
+
+/// C-086: after a timed-out migration the user can tell what was applied.
+#[tokio::test]
+#[ignore = "requires an isolated SQL fixture (OTTO_DBV_E2E)"]
+async fn mysql_timed_out_script_reports_the_statements_that_ran() {
+    if std::env::var("OTTO_DBV_E2E").is_err() {
+        return;
+    }
+    let driver = MysqlDriver::default();
+    let cleanup = query("DROP TABLE IF EXISTS otto_c086_t1, otto_c086_t2");
+    driver.run(&cfg(), &cleanup).await.unwrap();
+    let result = driver
+        .run(
+            &cfg(),
+            &QueryRequest {
+                statement: "CREATE TABLE otto_c086_t1(id INT); SELECT SLEEP(5); CREATE TABLE otto_c086_t2(id INT)".into(),
+                timeout_ms: Some(500),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("a batch result, not a bare timeout error");
+    assert!(!result.errored, "CREATE TABLE t1 ran");
+    let interrupted = result.more_results.last().expect("the timed-out entry");
+    assert!(interrupted.errored);
+    assert!(interrupted.message.as_deref().unwrap_or("").contains("timed out"), "{interrupted:?}");
+    let probe = query(
+        "SELECT COUNT(*) FROM information_schema.tables \
+         WHERE table_schema = DATABASE() AND table_name IN ('otto_c086_t1', 'otto_c086_t2')",
+    );
+    assert_eq!(driver.run(&cfg(), &probe).await.unwrap().rows[0][0], json!(1));
+    driver.run(&cfg(), &cleanup).await.unwrap();
 }
 
 #[tokio::test]
