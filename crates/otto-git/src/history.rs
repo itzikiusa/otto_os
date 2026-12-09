@@ -572,7 +572,7 @@ mod tests {
 
     /// Run `git` synchronously for fixture setup.
     fn sh_git(dir: &FsPath, args: &[&str]) {
-        let out = std::process::Command::new("git")
+        let out = otto_git_cmd::test_git()
             .current_dir(dir)
             .env("GIT_TERMINAL_PROMPT", "0")
             .args(args)
@@ -611,7 +611,7 @@ mod tests {
     async fn commit_detail_returns_the_whole_message_and_both_people() {
         let (_tmp, dir) = repo();
         let msg = "Subject line\n\nFirst paragraph.\n\nSecond paragraph.\n\nThird paragraph.\n";
-        let out = std::process::Command::new("git")
+        let out = otto_git_cmd::test_git()
             .current_dir(&dir)
             .env("GIT_COMMITTER_NAME", "Rebaser")
             .env("GIT_COMMITTER_EMAIL", "rebaser@test.local")
@@ -622,7 +622,7 @@ mod tests {
         let d = commit_detail(dir.clone(), "HEAD".into()).await;
         assert!(matches!(d, Err(Error::Invalid(_))), "only a hex sha: {d:?}");
         let sha = String::from_utf8(
-            std::process::Command::new("git")
+            otto_git_cmd::test_git()
                 .current_dir(&dir)
                 .args(["rev-parse", "HEAD"])
                 .output()
@@ -806,7 +806,7 @@ call_foo()
             stream.push('\n');
         }
         stream.push_str("reset refs/heads/old\nfrom :1\n\n");
-        let mut child = std::process::Command::new("git")
+        let mut child = otto_git_cmd::test_git()
             .current_dir(&dir)
             .args(["fast-import", "--quiet"])
             .stdin(std::process::Stdio::piped())
@@ -1099,7 +1099,7 @@ call_foo()
         sh_git(&dir, &["add", "."]);
         sh_git(&dir, &["commit", "-m", "custom-ref-only"]);
         let custom_sha = String::from_utf8(
-            std::process::Command::new("git")
+            otto_git_cmd::test_git()
                 .current_dir(&dir)
                 .args(["rev-parse", "HEAD"])
                 .output()
@@ -1117,7 +1117,7 @@ call_foo()
         write(&dir, "base.txt", "stashed-edit\n");
         sh_git(&dir, &["stash", "push", "-m", "wip-stash"]);
         let stash_sha = String::from_utf8(
-            std::process::Command::new("git")
+            otto_git_cmd::test_git()
                 .current_dir(&dir)
                 .args(["rev-parse", "refs/stash"])
                 .output()
@@ -1144,7 +1144,7 @@ call_foo()
             .await
             .unwrap();
         let cli_raw = String::from_utf8(
-            std::process::Command::new("git")
+            otto_git_cmd::test_git()
                 .current_dir(&dir)
                 .args(["log", "--all", "--date-order", "--format=%H"])
                 .output()

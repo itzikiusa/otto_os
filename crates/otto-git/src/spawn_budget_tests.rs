@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crate::local::LocalGit;
 
 fn sh(dir: &Path, args: &[&str]) {
-    let out = std::process::Command::new("git")
+    let out = otto_git_cmd::test_git()
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .args(args)
@@ -151,7 +151,7 @@ async fn preflight_spawns_do_not_grow_with_the_commit_count() {
         std::fs::write(f.repo.join(name), body).unwrap();
         sh(&f.repo, &["add", "."]);
         sh(&f.repo, &["commit", "-q", "-m", &format!("p{i}")]);
-        let out = std::process::Command::new("git")
+        let out = otto_git_cmd::test_git()
             .current_dir(&f.repo)
             .args(["rev-parse", "--short=7", "HEAD"])
             .output()
@@ -193,7 +193,7 @@ async fn bulk_remote_delete_skips_a_branch_already_gone() {
         (1..=2).contains(&pushes),
         "qualified --delete succeeds in 1 push (or 1 refused + 1 retry): got {pushes}"
     );
-    let out = std::process::Command::new("git")
+    let out = otto_git_cmd::test_git()
         .current_dir(&f.repo)
         .args(["ls-remote", "--heads", "origin"])
         .output()
