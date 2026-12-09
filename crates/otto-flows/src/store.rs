@@ -117,7 +117,7 @@ row!(ThreadFlowQuestion, "thread_flow_questions", "created_at, id";
 row!(ThreadFlowFinding, "thread_flow_findings", "round, created_at, id";
     id, run_id, round, lens, severity, title, file_path, line_start, symbol, claim, evidence,
     fingerprint, duplicate_of, status, verifier_note, assigned_task_id, reviewer_session_id,
-    fixer_session_id, created_at, updated_at,
+    fixer_session_id, created_at, updated_at, verdict, meta_json: Json => meta,
 );
 
 row!(ThreadFlowAgent, "thread_flow_agents", "started_at, id";

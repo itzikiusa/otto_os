@@ -183,6 +183,7 @@
     "otto_search_confluence",
     "otto_search_issues",
     "otto_search_memory",
+    "otto_security_run_cases",
     "otto_send_message",
     "otto_set_personal_agent_autonomy",
     "otto_set_personal_agent_slack_as_me",
@@ -341,6 +342,7 @@
     "otto_search_confluence",
     "otto_search_issues",
     "otto_search_memory",
+    "otto_security_run_cases",
     "otto_send_message",
     "otto_set_scheduled_task_enabled",
     "otto_start_pr_review",
@@ -560,6 +562,7 @@
     "otto_search_confluence",
     "otto_search_issues",
     "otto_search_memory",
+    "otto_security_run_cases",
     "otto_send_message",
     "otto_set_personal_agent_autonomy",
     "otto_set_personal_agent_slack_as_me",
@@ -718,6 +721,7 @@
     "otto_run_workflow",
     "otto_search_codebase",
     "otto_search_confluence",
+    "otto_security_run_cases",
     "otto_set_personal_agent_autonomy",
     "otto_set_personal_agent_slack_as_me",
     "otto_set_scheduled_task_enabled",
@@ -859,6 +863,7 @@
     "otto_search_confluence",
     "otto_search_issues",
     "otto_search_memory",
+    "otto_security_run_cases",
     "otto_send_message",
     "otto_set_scheduled_task_enabled",
     "otto_start_pr_review",
@@ -5649,6 +5654,25 @@
         },
         "base_url": {
           "type": "string"
+        }
+      }
+    },
+    "otto_security_run_cases": {
+      "type": "object",
+      "required": [
+        "run_id",
+        "cases"
+      ],
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "cases": {
+          "type": "array",
+          "maxItems": 50,
+          "items": {
+            "type": "object"
+          }
         }
       }
     },

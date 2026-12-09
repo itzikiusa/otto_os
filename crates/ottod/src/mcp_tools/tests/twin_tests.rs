@@ -74,6 +74,28 @@ fn listing(source: Option<&str>) -> Vec<Value> {
     tools.clone()
 }
 
+/// The Security Review tools reach a session's `tools/list` with the
+/// control plane's own schema, on every source a flow thread runs as.
+#[test]
+fn security_review_tools_list_with_the_control_plane_schema() {
+    let outward = otto_mcp::outward::otto_tool_specs();
+    for name in ["security_run_cases"] {
+        let spec = (outward.iter())
+            .find(|s| s["name"] == format!("otto.{name}"))
+            .unwrap_or_else(|| panic!("otto.{name} missing from the control plane"));
+        for source in [None, Some("workflow"), Some("review")] {
+            let listed = listing(source);
+            let tool = (listed.iter())
+                .find(|t| t["name"] == format!("otto_{name}"))
+                .unwrap_or_else(|| panic!("otto_{name} missing from {source:?}"));
+            assert_eq!(
+                tool["inputSchema"], spec["inputSchema"],
+                "{name} {source:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn tools_list_names_and_schemas_per_source_are_pinned() {
     let mut out = serde_json::Map::new();

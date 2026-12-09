@@ -7642,6 +7642,31 @@ These routes accept named local project IDs. The caller needs access to the proj
 - DAST audit candidates use the explicit `OTTO_SECURITY_URL` from a saved local project run configuration. `ConfirmPassiveAudit` sends `run_config_id`, the exact canonical `url` from the candidate, `allow_public`, and `scheduled`. Public destinations require HTTPS and separate explicit consent. The saved target adds `confirmed_at`.
 - By default (`active: false` or omitted body), `POST /ide/projects/{id}/security/dast/run` runs a passive HTTP header audit (one unauthenticated HEAD with no body, redirects disabled). Passing `{ "active": true, "run_config_id": "...", "url": "...", "confirmed_at": "..." }` opts into an active Nuclei DAST scan bound to the exact confirmed, live target displayed to the user (re-verified before enqueueing, on dequeue, and immediately before spawning Nuclei after engine/template preparation): Nuclei runs under the scanner governor and macOS Seatbelt with outbound traffic restricted to an `otto-netguard`-pinned loopback proxy for the confirmed host and port, HTTP-only dev-safe exposure templates (`http/exposures/{configs,files,apis,logs}` — never falling back to the full template root), severities `low,medium,high,critical`, DoS/fuzzing/intrusive/brute-force tags excluded, Interactsh disabled, rate-limited (20 req/s), and JSONL results streamed over stdout with raw responses/extracted values discarded in memory (no temporary report file written to disk). Scheduled scans run passive HTTP header audits for a `scheduled: true` target, and active Nuclei checks only under a scheduled active-check grant (`PUT .../security/dast/schedule`, person-only like every write under `/security/dast`): loopback targets only, at most hourly, bound to the exact target confirmation, resolved addresses, schedule row (`cron`, `timezone`, `armed_at`), run-as person and template policy, expiring after 30 days, and re-checked when the active part starts and right before Nuclei spawns. A mismatch skips only the active part and pauses the grant (`invalidated_at`, `invalid_reason`); a stopped run configuration or a revoke skips it without pausing. `ScanSummary` carries `trigger` (`manual` \| `scheduled`) and `skipped` (`[{ engine, reason, failed }]`: an engine refused, or failed, inside an otherwise completed scan). Audit actions: `security.active_schedule.{grant,renew,revoke,invalidated,refused,run}`. Both share the project scan queue and store findings with `check: "dast"` and a sanitized response URL as their location.
 
+### Security review targets
+
+The live systems a Security Review may test and the accounts it logs in as
+(`otto-ide` `http/security_targets.rs`, engine `otto-security` `review`). Every
+route, reads included, is a person's own: an agent session, MCP or share
+credential gets `403` (`RouteClass::Admin`); the caller needs workspace Editor
+on the target's workspace. No response ever carries a secret.
+
+| Method | Path relative to `/api/v1` | Request and response |
+|---|---|---|
+| GET | `/workspaces/{wid}/security-targets` | `SecurityTarget[]`, each with its `profiles` (masked). |
+| POST | `/workspaces/{wid}/security-targets` | `TargetSpec` `{name, base_url, repo_path, environment: local\|staging\|production, allow_private, allowed_methods, unsafe_methods_ok, path_excludes, expected: [{method, status, note}], rate_rps, max_concurrency, request_budget}` (every field optional; unknown fields 400; `repo_path` must be a folder of the workspace). Returns the target, unconfirmed. Audit `security.target.create`. |
+| PUT | `/security-targets/{id}` | `TargetSpec`. An edit of the URL, methods or private access clears the confirmation. Audit `security.target.update`. |
+| DELETE | `/security-targets/{id}` | `204`; its accounts and their Keychain secrets go with it. Audit `security.target.delete`. |
+| POST | `/security-targets/{id}/resolve` | `{addresses, private, refusal}`: what confirming would bind. |
+| POST | `/security-targets/{id}/confirm` | `{addresses, allow_private, acknowledged: true, typed_host?}` (`typed_host` = the host name, required for production). Binds those addresses for 30 days; `409` when the host no longer resolves to them. Audit `security.target.confirm`. |
+| POST | `/security-targets/{id}/profiles` | `ProfileSpec` `{name, role: primary\|secondary, kind: login\|static, login?: {method, path, content_type, body_template, vars, extract: {from: json\|header\|cookie, name}}, inject: {as: bearer\|header\|cookie, name}, logout_paths}` plus the write-only `secret` (`{username, password}` or `{value}`, required). Returns `SecurityProfile` `{id, target_id, ...spec, has_secret, username_hint, last_login: {at, ok, status, detail}\|null, created_at, updated_at}`. Audit `security.profile.create`. |
+| PUT | `/security-profiles/{id}` | Same body; omit `secret` to keep the stored one. Audit `security.profile.update`. |
+| DELETE | `/security-profiles/{id}` | `204`. Audit `security.profile.delete`. |
+| POST | `/security-profiles/{id}/test` | Logs in once through the guarded client: `{ok, detail, status, token_found_in, token_kind: jwt\|opaque\|null, length, jwt: {alg, exp (Unix s)\|null, claims_keys}\|null}`, never the token. Audit `security.profile.test`. |
+
+`ThreadFlowFinding` also carries `verdict` (`confirmed\|questionable\|dismissed\|null`)
+and `meta` (`{severity?, cwe?, cve?, target?, request_ids?, engine?, fingerprint?}`, `{}` by
+default).
+
 ## Mobile Simulators & Emulators (`otto-simulators`, `/api/v1/simulators/*`)
 
 Dynamic iOS Simulator (`xcrun simctl`) and Android Emulator (`adb` / `emulator` / `avdmanager` / `sdkmanager`) control plane. Never fails startup when SDKs are absent; reports structured readiness diagnostics (`xcode_not_installed`, `xcode_downloading`, `xcode_select_required`, `xcode_license_required`, `ios_runtime_missing`, `sdk_not_found`, `studio_installed_sdk_missing`, `adb_missing`, `emulator_missing`, `no_avds`, `no_devices`, `ready`) with actionable setup commands.
@@ -7760,6 +7785,9 @@ gives every user implicit membership.
 | POST | `/thread-flows/heavy-lock/acquire` | `{run_id, agent_id, command_label, timeout_secs?}`. Returns `{lease_id, wait_secs}`. |
 | POST | `/thread-flows/heavy-lock/release` | `{lease_id}`. Returns `{released: true}`. |
 | GET | `/thread-flows/heavy-lock/status` | Returns `{holder, queue_depth, waiting}` scoped to visible runs. |
+| POST | `/thread-flows/runs/{run_id}/security/cases` | Agents Edit. `{cases: [...]}` (at most 50; the case shape is the security-review skill's `references/pentest-checklist.md`). `otto.security_run_cases`: Otto sends the cases to the run's confirmed targets as its accounts and returns the redacted results with request ids. Only a thread of that run may call it (`403` for a thread of another run, a stranger or a person's token); `409` when the run is not running or has no targets. |
+| GET | `/thread-flows/runs/{run_id}/security/requests/{request_id}` | Agents View. One redacted record of the run's request log `{request_id, at, caller, target, profile, method, path, status, error, request_bytes, response_bytes, elapsed_ms, note, excerpt}` (`excerpt` at most 8 KiB). `404` for an unknown id. |
+| GET | `/thread-flows/runs/{run_id}/security/report` | Agents View. `format` = `sarif` (default; SARIF 2.1.0, `application/sarif+json`: one result per reported finding with `ruleId` = lens, `level` from `meta.severity` or the severity, `properties.verdict`, `partialFingerprints`, a location when the finding has a file, and an `external` suppression for a dismissed one), `markdown` (the security section and its Coverage) or `json` (`{run_id, title, findings, coverage}`). `409` for a flow that is not a Security Review. |
 
 Create takes `{workspace_id?, name, description, category, icon?, shortcut?, config}`.
 PUT accepts the same fields as a partial object. A built-in keeps its stable
@@ -7769,6 +7797,24 @@ preset list applies workspace overrides after global presets. Set `shortcut` to
 `/bugfix`, `/refactor`, `/port`, `/security`, `/fixloop`, `/docs`, `/release`, and `/moonshot`.
 Categories are `feature`, `performance`, `review`, `testing`, `debugging`,
 `refactor`, `security`, `docs`, `release`, and `custom`.
+
+A Security Review (`security-audit`, `/security`) may carry `config_override.security`
+`SecurityRunConfig` `{checks, lanes, targets: [{target_id, primary, secondary}], repos, fix}`:
+check keys `sast|deps|secrets|iac|dast|nuclei|zap`, lane keys
+`access_control|auth_session|injection|server_side|exposure|business_logic`
+(400 for any other, or a set-up on another preset), `primary`/`secondary` profile
+ids of that target or null. With targets, only a person's own credential may start
+it (`403` for an agent session, MCP or share token), every target must be in the
+workspace and confirmed, unexpired (`403`), and its accounts its own (`400`); the
+daemon then writes `authorization` (the confirmed scope every agent prompt states)
+and ignores one sent in. A set-up inserts the `pentest` step after `security_scan`
+(`security_scan, pentest, verify_findings`); `fix: false` (the default) makes the run
+read-only with no fix tail. The scan runs Otto's checks first; each pentest lane is one
+agent; an agent that replies `{"declined": {"reason"}}`, or fails, is recorded as
+"declined by <provider/model>" (or failed) in the step and the report's Coverage, and
+the run goes on. Triage sets `ThreadFlowFinding.verdict`; a finding Otto confirmed
+stands unless the skeptic dismisses it. When the summarizer declines, the summary is
+built from the records.
 
 Start takes `{preset_id, root_session_id?, title?, prompt, cwd, skills?,
 external_links?, instructions?, config_override?, attachments?}`. `preset_id` can be a slug,

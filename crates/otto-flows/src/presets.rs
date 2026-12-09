@@ -219,9 +219,9 @@ const BUILTINS: &[Builtin] = &[
     },
     Builtin {
         id: "security-audit",
-        name: "Security Audit",
+        name: "Security Review",
         category: Security,
-        description: "Identify and verify security issues through defensive source review and recheck applied hardening.",
+        description: "Review source defensively; with confirmed targets, Otto's checks and pentest lanes test them, and every finding is triaged confirmed, questionable or dismissed.",
         icon: "shield",
         shortcut: "/security",
         steps: &[SECURITY_SCAN, SKEPTIC],

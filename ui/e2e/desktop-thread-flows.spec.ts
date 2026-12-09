@@ -23,7 +23,7 @@ const BUILTINS: [string, string, string, string][] = [
   ['bug-hunt-fix', 'Bug Hunt & Fix', '/bugfix', 'bug'],
   ['refactor-migration', 'Refactor / Migration', '/refactor', 'split'],
   ['port-language', 'Port to Another Language', '/port', 'swap'],
-  ['security-audit', 'Security Audit', '/security', 'shield'],
+  ['security-audit', 'Security Review', '/security', 'shield'],
   ['review-fix-loop', 'Review + Fix Loop', '/fixloop', 'repeat'],
   ['architecture-docs', 'Architecture Docs', '/docs', 'book'],
   ['release-readiness', 'Release Readiness', '/release', 'rocket'],

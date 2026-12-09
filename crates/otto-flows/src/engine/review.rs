@@ -437,7 +437,8 @@ impl Stage<'_> {
                 "Independently validate each claim against the implementation. Return verifications: [{{id,status,note}}]. \
                  For unverified claims use verified for a real issue or refuted for a false claim. \
                  For fixed or previously verified claims use reverified only if the issue is now resolved, or verified if it still stands. \
-                 Include specific code evidence in each note. Provide every id exactly once.\n{}",
+                 Include specific code evidence in each note. Provide every id exactly once.{}\n{}",
+                if self.run.config.security.is_some() { super::pentest::TRIAGE } else { "" },
                 json!(findings),
             );
             // Reuse the receipt only for the same batch and input states.
@@ -471,6 +472,9 @@ impl Stage<'_> {
                 else {
                     return Ok((findings, None));
                 };
+                if let Some(reason) = super::pentest::declined_reason(&receipt.report) {
+                    return Err(Error::Upstream(format!("declined: {reason}")));
+                }
                 match validate_verifications(&findings, receipt.report.verifications) {
                     Ok(validated) => return Ok((findings, Some(validated))),
                     Err(err) => {
@@ -515,6 +519,14 @@ impl Stage<'_> {
                             f.status = v.status;
                             f.verifier_note = Some(v.note);
                             f.updated_at = Utc::now();
+                            if self.run.config.security.is_some()
+                                && original.status == FindingStatus::Unverified
+                            {
+                                let (status, verdict) =
+                                    crate::security::triaged(f.verdict, v.status, v.verdict);
+                                f.status = status;
+                                f.verdict = Some(verdict);
+                            }
                         }
                     }
                 }

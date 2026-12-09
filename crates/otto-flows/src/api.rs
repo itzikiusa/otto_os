@@ -154,10 +154,11 @@ pub fn api_router(ctx: Arc<dyn FlowsCtx>) -> Router {
         .route("/thread-flows/heavy-lock/acquire", post(acquire))
         .route("/thread-flows/heavy-lock/release", post(release))
         .route("/thread-flows/heavy-lock/status", get(heavy_status))
+        .merge(crate::security::router())
         .with_state(ctx)
 }
 
-struct ApiError(Error);
+pub(crate) struct ApiError(Error);
 
 impl From<Error> for ApiError {
     fn from(error: Error) -> Self {
@@ -193,7 +194,7 @@ impl IntoResponse for ApiError {
     }
 }
 
-type ApiResult<T> = std::result::Result<T, ApiError>;
+pub(crate) type ApiResult<T> = std::result::Result<T, ApiError>;
 
 #[derive(Default, Deserialize)]
 struct WorkspaceQuery {
@@ -231,7 +232,7 @@ async fn workspace(
     ctx.roles().check(user, id, role).await
 }
 
-async fn run_access(
+pub(crate) async fn run_access(
     ctx: &dyn FlowsCtx,
     user: &User,
     auth: Option<&AuthContext>,
@@ -412,9 +413,10 @@ async fn start(
 ) -> ApiResult<(StatusCode, Json<FlowRunSnapshot>)> {
     workspace(&*ctx, &user, auth.as_deref(), &wid, WorkspaceRole::Editor).await?;
     req.cwd = checkout_scope(&ctx.flows().store.pool, &wid, &req.cwd).await?;
+    let person = auth.as_deref().is_some_and(crate::security::is_person);
     Ok((
         StatusCode::CREATED,
-        Json(ctx.flows().start(wid, user.id, req).await?),
+        Json(ctx.flows().start_by(wid, user.id, req, person).await?),
     ))
 }
 

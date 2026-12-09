@@ -363,6 +363,59 @@ impl otto_flows::FlowsCtx for ServerCtx {
     }
 }
 
+/// The Security Review's daemon side for otto-flows (which keeps no
+/// otto-security dependency). The deterministic checks and agent test cases
+/// (`review::checks::run`, `review::cases::run_cases`) are T4's: until they
+/// land here, the trait's defaults note that none ran and refuse cases.
+pub struct SecurityReviewHost {
+    pub pool: otto_state::DbPool,
+    pub data_dir: std::path::PathBuf,
+}
+
+impl SecurityReviewHost {
+    async fn load(
+        &self,
+        workspace: &str,
+        cfg: &otto_flows::SecurityRunConfig,
+    ) -> otto_core::Result<Vec<(SecTarget, Vec<SecProfile>)>> {
+        let picks: Vec<_> = (cfg.targets.iter())
+            .map(|t| (t.target_id.clone(), t.primary.clone(), t.secondary.clone()))
+            .collect();
+        otto_ide::http::security_targets::run_targets(&self.pool, workspace, &picks).await
+    }
+}
+
+type SecTarget = otto_ide::otto_security::review::targets::SecurityTarget;
+type SecProfile = otto_ide::otto_security::review::profiles::SecurityProfile;
+use otto_flows::{types::ThreadFlowRun, SecurityRunConfig};
+
+#[async_trait::async_trait]
+impl otto_flows::SecurityHost for SecurityReviewHost {
+    async fn admit(
+        &self,
+        ws: &otto_core::Id,
+        cfg: &SecurityRunConfig,
+    ) -> otto_core::Result<String> {
+        let loaded = self.load(ws, cfg).await?;
+        Ok(otto_ide::http::security_targets::authorization(&loaded))
+    }
+
+    async fn targets(
+        &self,
+        run: &ThreadFlowRun,
+        cfg: &SecurityRunConfig,
+    ) -> otto_core::Result<serde_json::Value> {
+        let loaded = self.load(&run.workspace_id, cfg).await?;
+        Ok(otto_ide::http::security_targets::agent_view(&loaded))
+    }
+
+    async fn request(&self, run: &otto_core::Id, id: &str) -> otto_core::Result<serde_json::Value> {
+        let log = otto_ide::otto_security::review::log::find(&self.data_dir, run, id).await?;
+        let record = log.ok_or_else(|| otto_core::Error::NotFound("request".into()))?;
+        Ok(serde_json::to_value(record)?)
+    }
+}
+
 impl otto_agent_protocol::RuntimeCtx for ServerCtx {
     fn agent_runtime(&self) -> &otto_agent_protocol::AgentRuntime {
         &self.agent_runtime

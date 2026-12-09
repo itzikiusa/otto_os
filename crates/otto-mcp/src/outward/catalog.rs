@@ -17,6 +17,9 @@ pub const DEFAULT_ENABLED: &[&str] = &[
     // A flow's own worker thread only (checked by the route): runs the
     // requests the plan stored on the check, so no approval card.
     "run_flow_api_check",
+    // A Security Review's own threads only (checked by the route): Otto
+    // sends within the confirmed set-up, so no approval card.
+    "security_run_cases",
     "get_context_packet",
     "ask_human_approval",
     // Asks the thread's owner for a secret in a private card: the value goes

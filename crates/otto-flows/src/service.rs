@@ -75,6 +75,8 @@ pub struct FlowsService {
     /// Runs whose root thread already heard about the current resource
     /// shortage; cleared once a sample comes back clean.
     resource_notices: std::sync::Mutex<HashSet<Id>>,
+    /// The daemon side of a Security Review (targets, the checks, cases).
+    security: std::sync::OnceLock<Arc<dyn crate::security::SecurityHost>>,
 }
 
 impl FlowsService {
@@ -97,6 +99,7 @@ impl FlowsService {
             preset_writes: Mutex::new(()),
             integration: otto_core::keyed_lock::KeyedLocks::new(),
             resource_notices: std::sync::Mutex::default(),
+            security: std::sync::OnceLock::new(),
         });
         service.watch_lock();
         service
@@ -288,11 +291,36 @@ impl FlowsService {
         self.store.snapshot(id).await
     }
 
+    /// The daemon side of Security Review runs; set once at boot.
+    pub fn set_security_host(&self, host: Arc<dyn crate::security::SecurityHost>) {
+        let _ = self.security.set(host);
+    }
+
+    pub(crate) fn security_host(&self) -> Result<&Arc<dyn crate::security::SecurityHost>> {
+        self.security.get().ok_or_else(|| {
+            Error::Conflict("security reviews with targets are not available here".into())
+        })
+    }
+
+    /// Start a flow for no person (a trigger, an in-process caller): it may
+    /// not test live targets.
     pub async fn start(
         self: &Arc<Self>,
         workspace: Id,
         user: Id,
+        req: StartThreadFlowReq,
+    ) -> Result<FlowRunSnapshot> {
+        self.start_by(workspace, user, req, false).await
+    }
+
+    /// `person`: a signed-in person's own credential asked, which alone may
+    /// start a Security Review against live targets.
+    pub async fn start_by(
+        self: &Arc<Self>,
+        workspace: Id,
+        user: Id,
         mut req: StartThreadFlowReq,
+        person: bool,
     ) -> Result<FlowRunSnapshot> {
         self.initialize().await?;
         if req.prompt.trim().is_empty() || req.cwd.trim().is_empty() {
@@ -325,6 +353,7 @@ impl FlowsService {
         if preset.id == "pr-review-readonly" {
             config.read_only = true;
         }
+        crate::security::admit(self, &workspace, &preset.id, &mut config, person).await?;
         if (config.keep_only_measured_wins || config.explore_on_miss)
             && crate::token_opt::git_root(&cwd).await?.is_none()
         {
@@ -2081,6 +2110,8 @@ pub(crate) fn record_finding(
         fixer_session_id: None,
         created_at: now,
         updated_at: now,
+        verdict: None,
+        meta: serde_json::Map::new(),
     };
     snap.findings.push(f.clone());
     Ok(f)
