@@ -16,7 +16,7 @@ use super::tasks::{MAX_TASK_FIXES, REVERT_CHECK};
 use super::{GateCheck, Stage, TaskDraft, at};
 use crate::executor::ObservedCommand;
 use crate::service::{checkpoint, record_evidence};
-use crate::token_opt::{clip, is_owned, tree};
+use crate::token_opt::{clip, context_file, is_owned, tree};
 use crate::types::*;
 
 /// Where a verifier writes evidence files, inside its folder.
@@ -782,9 +782,16 @@ impl Stage<'_> {
             "The metric target {id} missed through its explore rounds: in to_fix give the next bets with their costs. Ledger of bets: {}\n",
             clip(&json!(moonshot::ledger(&snap)).to_string(), 12_000)
         )).unwrap_or_default();
+        let rows = context_file(
+            &self.service.evidence,
+            &self.run.id,
+            &format!("triage-{round}.json"),
+            &rows,
+            "id",
+        )
+        .await?;
         let prompt = format!(
-            "These checks still fail after their fix rounds. Do NOT edit files. For each, read the code and the evidence and say why it still fails, what it would take to make it pass, the effort (small, medium or large) and the risk of that fix. The person decides from this whether to fix, skip or drop it. Return triage: [{{id, why, to_fix, effort, risk}}] with one entry per id.\n{bets}Checks: {}",
-            clip(&json!(rows).to_string(), 24_000)
+            "These checks still fail after their fix rounds. Do NOT edit files. For each, read the code and the evidence and say why it still fails, what it would take to make it pass, the effort (small, medium or large) and the risk of that fix. The person decides from this whether to fix, skip or drop it. Return triage: [{{id, why, to_fix, effort, risk}}] with one entry per id.\n{bets}Checks: {rows}",
         );
         let key = format!("triage-{round}-{}", digest(&stuck)?);
         let Some(receipt) = self
