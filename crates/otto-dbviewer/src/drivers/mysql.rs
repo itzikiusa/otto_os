@@ -298,7 +298,12 @@ impl Driver for MysqlDriver {
         if schema_pattern.is_some() {
             sql.push_str(" AND LOWER(CAST(table_schema AS CHAR)) LIKE LOWER(?)");
         }
-        sql.push_str(" ORDER BY table_schema, table_name LIMIT ?");
+        // Relevance (C-316): names that start with the term, then the shortest
+        // (an exact match first), so the cap keeps the best hits.
+        sql.push_str(
+            " ORDER BY LOWER(CAST(table_name AS CHAR)) LIKE LOWER(?) DESC, \
+             CHAR_LENGTH(table_name), table_name, table_schema LIMIT ?",
+        );
         let q = sqlx::query_as::<_, (String, String, String)>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&pattern);
         let q = match schema_pattern {
@@ -307,6 +312,7 @@ impl Driver for MysqlDriver {
             None => q,
         };
         let rows = q
+            .bind(&pattern[1..])
             .bind((limit + 1) as i64)
             .fetch_all(&pool)
             .await
@@ -2592,12 +2598,12 @@ async fn run_script(
                     result.auto_limited = auto_limited;
                     return Ok(result);
                 }
-                result.statement = Some(types::statement_preview(&stmt));
+                types::label_batch_entry(&mut result, &stmt);
                 let failed = result.errored || result.more_results.iter().any(|r| r.errored);
                 let trailing = std::mem::take(&mut result.more_results);
                 results.push(result);
                 results.extend(trailing.into_iter().map(|mut result| {
-                    result.statement = Some(types::statement_preview(&stmt));
+                    types::label_batch_entry(&mut result, &stmt);
                     result
                 }));
                 if failed {
@@ -3656,7 +3662,7 @@ async fn governed_read(
         if single {
             result.auto_limited = limited.limited.then_some(max_rows as u64)
         } else {
-            result.statement = Some(types::statement_preview(&span.text));
+            types::label_batch_entry(&mut result, &span.text);
         }
         results.push(result);
     }

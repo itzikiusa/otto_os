@@ -2,7 +2,8 @@
 # High, non-standard host ports so this never clashes with the user's own
 # local MySQL/Redis (groove on 3310, redis on 6379) or anything else.
 #
-#   MySQL 9.7        -> 127.0.0.1:13306   (user: otto / pass: ottopw,  root: rootpw)
+#   MySQL 9.7        -> 127.0.0.1:13306   (user: otto / pass: ottopw,  root: rootpw;
+#                       OTTO_DBV_MYSQL_IMAGE=mariadb:10.11 swaps the server)
 #   Redis 8.8        -> 127.0.0.1:16379   (auth: ottoredis)
 #   MongoDB 8.2      -> 127.0.0.1:17017   (user: otto / pass: ottopw,  replica set rs0)
 #   ClickHouse 26.4  -> 127.0.0.1:18123 (http) / 19000 (native)  (user: otto / pass: ottopw)
@@ -15,7 +16,7 @@ name: otto-dbviewer-dev
 
 services:
   mysql:
-    image: mysql:9.7
+    image: ${OTTO_DBV_MYSQL_IMAGE:-mysql:9.7}
     container_name: otto-dbv-mysql
     # MySQL 9.x removed the mysql_native_password plugin and the
     # --default-authentication-plugin option; the default caching_sha2_password

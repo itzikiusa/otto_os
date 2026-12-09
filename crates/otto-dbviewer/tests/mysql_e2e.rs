@@ -27,6 +27,14 @@ fn cfg() -> ResolvedConfig {
     }
 }
 
+/// MariaDB runs this suite nightly (C-713); a test of MySQL-only syntax skips it.
+async fn mariadb() -> bool {
+    MysqlDriver::default()
+        .run(&cfg(), &query("SELECT VERSION()"))
+        .await
+        .is_ok_and(|r| r.rows[0][0].as_str().unwrap_or("").contains("MariaDB"))
+}
+
 fn query(stmt: &str) -> QueryRequest {
     QueryRequest {
         statement: stmt.into(),
@@ -151,6 +159,12 @@ async fn mysql_object_detail() {
             .map(|fk| (&fk.name, &fk.ref_table))
             .collect::<Vec<_>>()
     );
+    // The row estimate decodes on MySQL and MariaDB alike (C-713).
+    let counted = d
+        .object_detail_with_opts(&cfg, &orders_path, true)
+        .await
+        .expect("object_detail with the row estimate");
+    assert!(counted.row_count.is_some(), "no row estimate");
 }
 
 /// run a SELECT against customers; first row email is ada@example.com.
@@ -595,6 +609,9 @@ async fn mysql_text_that_looks_like_json_stays_text() {
     if std::env::var("OTTO_DBV_E2E").is_err() {
         return;
     }
+    if mariadb().await {
+        return;
+    }
     let d = MysqlDriver::default();
     let cfg = cfg();
     let stmt = "SELECT v, CAST(v AS JSON) AS j FROM (\
@@ -781,6 +798,9 @@ async fn mysql_native_commands_and_dynamic_result_rows() {
 #[ignore = "requires an isolated SQL fixture (OTTO_DBV_E2E)"]
 async fn mysql_cte_write_affected_rows() {
     if std::env::var("OTTO_DBV_E2E").is_err() {
+        return;
+    }
+    if mariadb().await {
         return;
     }
     let driver = MysqlDriver::default();
@@ -1225,6 +1245,9 @@ async fn mysql_text_collated_varbinary_decodes_as_text() {
     if std::env::var("OTTO_DBV_E2E").is_err() {
         return;
     }
+    if mariadb().await {
+        return;
+    }
     let d = MysqlDriver::default();
     let cfg = cfg();
     let res = d
@@ -1420,4 +1443,153 @@ async fn mysql_search_accepts_qualified_names() {
         .await
         .expect("search");
     assert!(res.hits.is_empty());
+}
+
+/// Search results come by relevance: names that start with the term, the
+/// shortest first, so an exact match leads and survives the cap (C-316).
+#[tokio::test]
+#[ignore]
+async fn mysql_search_ranks_by_relevance() {
+    if std::env::var("OTTO_DBV_E2E").is_err() {
+        return;
+    }
+    let d = MysqlDriver::default();
+    let names = ["xc316", "c316_archive", "c316s", "c316"];
+    for n in names {
+        d.run(&cfg(), &query(&format!("DROP TABLE IF EXISTS {n}")))
+            .await
+            .unwrap();
+        d.run(&cfg(), &query(&format!("CREATE TABLE {n} (id INT)")))
+            .await
+            .unwrap();
+    }
+    let req = otto_dbviewer::types::ObjectSearchReq {
+        q: "c316".into(),
+        schema: Some("shopdb".into()),
+        scope: "schema".into(),
+        limit: 3,
+        ..Default::default()
+    };
+    let res = d.search_objects(&cfg(), &req).await.expect("search");
+    let hits: Vec<&str> = res.hits.iter().map(|h| h.name.as_str()).collect();
+    for n in names {
+        d.run(&cfg(), &query(&format!("DROP TABLE IF EXISTS {n}")))
+            .await
+            .unwrap();
+    }
+    assert_eq!(hits, ["c316", "c316s", "c316_archive"]);
+}
+
+/// Import literals survive the server's escaping rules: the INSERT the import
+/// builds reads back byte for byte (C-715).
+#[tokio::test]
+#[ignore]
+async fn mysql_import_literals_read_back_exactly() {
+    if std::env::var("OTTO_DBV_E2E").is_err() {
+        return;
+    }
+    let d = MysqlDriver::default();
+    let values = ["a\\b", "it's", "\\n", "\\'", "tab\there", "100%_"];
+    d.run(&cfg(), &query("DROP TABLE IF EXISTS c715"))
+        .await
+        .unwrap();
+    d.run(&cfg(), &query("CREATE TABLE c715 (id INT, v TEXT)"))
+        .await
+        .unwrap();
+    let rows: Vec<Vec<serde_json::Value>> = values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| vec![json!(i), json!(v)])
+        .collect();
+    let cols = ["id".to_string(), "v".to_string()];
+    for stmt in otto_dbviewer::import::build_insert_statements(
+        "c715",
+        &cols,
+        &rows,
+        500,
+        otto_dbviewer::import::SqlFlavor::Mysql,
+    ) {
+        d.run(&cfg(), &query(&stmt)).await.unwrap();
+    }
+    let res = d
+        .run(&cfg(), &query("SELECT v FROM c715 ORDER BY id"))
+        .await
+        .unwrap();
+    d.run(&cfg(), &query("DROP TABLE IF EXISTS c715"))
+        .await
+        .unwrap();
+    let got: Vec<&str> = res.rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+    assert_eq!(got, values);
+}
+
+/// Type zoo (C-714): every cell Otto renders equals what the server prints
+/// for the value cast to text, except the listed deliberate differences (floats
+/// in exponent form as Postgres prints them, zero fractions of a DATETIME(6)
+/// dropped, binary as base64, JSON parsed).
+#[tokio::test]
+#[ignore]
+async fn mysql_type_zoo_matches_server_text() {
+    if std::env::var("OTTO_DBV_E2E").is_err() {
+        return;
+    }
+    let exprs = [
+        "CAST(1 AS SIGNED)",
+        "18446744073709551615",
+        "CAST(18446744073709551615 AS UNSIGNED)",
+        "12345678901234567890.123456789",
+        "CAST(1.5 AS FLOAT)",
+        "CAST(1e300 AS DOUBLE)",
+        "TRUE",
+        "CAST('x' AS CHAR(3))",
+        "'abc'",
+        "DATE '2026-12-09'",
+        "TIME '838:59:59'",
+        "TIME '-01:02:03.5'",
+        "TIMESTAMP '2026-12-09 01:02:03.456'",
+        "CAST('2026-12-09 01:02:03' AS DATETIME(6))",
+        "YEAR(DATE '2026-12-09')",
+        "b'101'",
+        "CAST('{\"a\": 1}' AS JSON)",
+        "CAST(12.5 AS DECIMAL(10,3))",
+        "NULL",
+    ];
+    // Deliberate differences: (expression, what Otto shows).
+    let allowed: &[(&str, &str)] = &[
+        ("CAST(1e300 AS DOUBLE)", "1e+300"),
+        (
+            "CAST('2026-12-09 01:02:03' AS DATETIME(6))",
+            "2026-12-09 01:02:03",
+        ),
+        ("b'101'", "BQ=="),
+        ("CAST('{\"a\": 1}' AS JSON)", "{\"a\":1}"),
+    ];
+    let d = MysqlDriver::default();
+    let maria = mariadb().await;
+    let mut diffs = Vec::new();
+    for e in exprs {
+        if maria && e.contains("AS JSON") {
+            continue;
+        }
+        let res = d
+            .run(
+                &cfg(),
+                &query(&format!("SELECT {e} AS v, CAST({e} AS CHAR) AS t")),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{e}: {err}"));
+        let shown = match &res.rows[0][0] {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Null => "NULL".into(),
+            other => other.to_string(),
+        };
+        let printed = res.rows[0][1].as_str().unwrap_or("NULL");
+        let expected = allowed
+            .iter()
+            .find(|(a, _)| *a == e)
+            .map_or(printed, |(_, v)| *v);
+        if shown != expected {
+            diffs.push(format!("{e}: otto={shown:?} server={printed:?}"));
+        }
+    }
+    assert!(diffs.is_empty(), "{}", diffs.join("\n"));
 }

@@ -1222,3 +1222,163 @@ async fn clickhouse_native_read_survives_dropped_parked_connections() {
             .unwrap();
     }
 }
+
+/// Search results come by relevance: names that start with the term, the
+/// shortest first, so an exact match leads and survives the cap (C-316).
+#[tokio::test]
+#[ignore]
+async fn clickhouse_search_ranks_by_relevance() {
+    if std::env::var("OTTO_DBV_E2E").is_err() {
+        return;
+    }
+    let d = ClickhouseDriver::default();
+    let names = ["xc316", "c316_archive", "c316s", "c316"];
+    for n in names {
+        d.run(
+            &cfg(),
+            &query(&format!("DROP TABLE IF EXISTS analytics.{n}")),
+        )
+        .await
+        .unwrap();
+        d.run(
+            &cfg(),
+            &query(&format!(
+                "CREATE TABLE analytics.{n} (id UInt8) ENGINE = Memory"
+            )),
+        )
+        .await
+        .unwrap();
+    }
+    let req = otto_dbviewer::types::ObjectSearchReq {
+        q: "c316".into(),
+        schema: Some("analytics".into()),
+        scope: "schema".into(),
+        limit: 3,
+        ..Default::default()
+    };
+    let res = d.search_objects(&cfg(), &req).await.expect("search");
+    let hits: Vec<&str> = res.hits.iter().map(|h| h.name.as_str()).collect();
+    for n in names {
+        d.run(
+            &cfg(),
+            &query(&format!("DROP TABLE IF EXISTS analytics.{n}")),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(hits, ["c316", "c316s", "c316_archive"]);
+}
+
+/// Import literals survive the server's escaping rules: the INSERT the import
+/// builds reads back byte for byte (C-715).
+#[tokio::test]
+#[ignore]
+async fn clickhouse_import_literals_read_back_exactly() {
+    if std::env::var("OTTO_DBV_E2E").is_err() {
+        return;
+    }
+    let d = ClickhouseDriver::default();
+    let values = ["a\\b", "it's", "\\n", "\\'", "tab\there", "100%_"];
+    d.run(&cfg(), &query("DROP TABLE IF EXISTS analytics.c715"))
+        .await
+        .unwrap();
+    d.run(
+        &cfg(),
+        &query("CREATE TABLE analytics.c715 (id UInt8, v String) ENGINE = Memory"),
+    )
+    .await
+    .unwrap();
+    let rows: Vec<Vec<serde_json::Value>> = values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| vec![json!(i), json!(v)])
+        .collect();
+    let cols = ["id".to_string(), "v".to_string()];
+    for stmt in otto_dbviewer::import::build_insert_statements(
+        "c715",
+        &cols,
+        &rows,
+        500,
+        otto_dbviewer::import::SqlFlavor::Clickhouse,
+    ) {
+        d.run(&cfg(), &query(&stmt)).await.unwrap();
+    }
+    let res = d
+        .run(&cfg(), &query("SELECT v FROM analytics.c715 ORDER BY id"))
+        .await
+        .unwrap();
+    d.run(&cfg(), &query("DROP TABLE IF EXISTS analytics.c715"))
+        .await
+        .unwrap();
+    let got: Vec<&str> = res.rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+    assert_eq!(got, values);
+}
+
+/// Type zoo (C-714): every cell Otto renders equals what the server prints
+/// for the value cast to text, except the listed deliberate differences (floats
+/// in exponent form, FixedString keeps the NUL padding toString trims, tuples and maps as
+/// JSON arrays).
+#[tokio::test]
+#[ignore]
+async fn clickhouse_type_zoo_matches_server_text() {
+    if std::env::var("OTTO_DBV_E2E").is_err() {
+        return;
+    }
+    let exprs = [
+        "toInt8(-1)",
+        "toUInt64(18446744073709551615)",
+        "toInt128('170141183460469231731687303715884105727')",
+        "toDecimal64(12.345, 3)",
+        "toFloat32(1.5)",
+        "toFloat64(1e300)",
+        "nan",
+        "inf",
+        "true",
+        "'abc'",
+        "toFixedString('x', 3)",
+        "toDate('2026-12-09')",
+        "toDateTime('2026-12-09 01:02:03', 'UTC')",
+        "toDateTime64('2026-12-09 01:02:03.456', 3, 'UTC')",
+        "toUUID('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')",
+        "[1, 2, 3]",
+        "('a', 1)",
+        "map('k', 1)",
+        "toIPv4('192.168.0.1')",
+        "toIPv6('::1')",
+        "CAST('a', 'Enum8(\\'a\\' = 1)')",
+        "CAST(NULL, 'Nullable(Int32)')",
+        "toLowCardinality('lc')",
+    ];
+    // Deliberate differences: (expression, what Otto shows).
+    let allowed: &[(&str, &str)] = &[
+        ("toFloat64(1e300)", "1e+300"),
+        ("toFixedString('x', 3)", "x\0\0"),
+        ("('a', 1)", "[\"a\",1]"),
+        ("map('k', 1)", "[[\"k\",1]]"),
+    ];
+    let d = ClickhouseDriver::default();
+    let mut diffs = Vec::new();
+    for e in exprs {
+        let res = d
+            .run(
+                &cfg(),
+                &query(&format!("SELECT {e} AS v, toString({e}) AS t")),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{e}: {err}"));
+        let shown = match &res.rows[0][0] {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Null => "NULL".into(),
+            other => other.to_string(),
+        };
+        let printed = res.rows[0][1].as_str().unwrap_or("NULL");
+        let expected = allowed
+            .iter()
+            .find(|(a, _)| *a == e)
+            .map_or(printed, |(_, v)| *v);
+        if shown != expected {
+            diffs.push(format!("{e}: otto={shown:?} server={printed:?}"));
+        }
+    }
+    assert!(diffs.is_empty(), "{}", diffs.join("\n"));
+}

@@ -3208,14 +3208,15 @@ impl DbViewerService {
     /// connection's default): up to `max_tables` tables, each as
     /// `table(col type, col type, …)`. Built from the same lazy tree the UI
     /// browses, so it's engine-agnostic. Best-effort — an object that fails to
-    /// introspect is skipped.
+    /// introspect is skipped. The flag is true when the schema has more tables
+    /// than `max_tables` (C-615: the caller tells the user).
     pub async fn schema_summary(
         &self,
         conn_id: &Id,
         user_id: &Id,
         node: Option<&str>,
         max_tables: usize,
-    ) -> Result<String> {
+    ) -> Result<(String, bool)> {
         let schema = node_to_schema(node);
         let graph = self
             .schema_graph(conn_id, user_id, &schema, max_tables)
@@ -3231,8 +3232,12 @@ impl DbViewerService {
         }
         if out.is_empty() {
             out.push_str("(no tables introspected)");
+        } else if graph.truncated {
+            out.push_str(&format!(
+                "(more tables exist; only the first {max_tables} are listed)\n"
+            ));
         }
-        Ok(out)
+        Ok((out, graph.truncated))
     }
 
     /// A COMPLETE, model-grounding markdown schema for the active database — the

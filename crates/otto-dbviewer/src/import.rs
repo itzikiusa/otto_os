@@ -682,6 +682,20 @@ pub fn build_insert_batch(
     flavor: SqlFlavor,
     mode: InsertMode,
 ) -> String {
+    build_insert_batch_capped(table, columns, chunk, flavor, mode, usize::MAX).0
+}
+
+/// [`build_insert_batch`] that stops adding rows once the statement would pass
+/// `max_bytes` (C-406: MySQL refuses a statement over `max_allowed_packet`).
+/// Always takes at least one row; returns the SQL and how many rows it holds.
+pub fn build_insert_batch_capped(
+    table: &str,
+    columns: &[String],
+    chunk: &[Vec<Value>],
+    flavor: SqlFlavor,
+    mode: InsertMode,
+    max_bytes: usize,
+) -> (String, usize) {
     let est = 64 + columns.len() * 16 + chunk.len() * columns.len() * 16;
     let mut sql = String::with_capacity(est);
     sql.push_str("INSERT INTO ");
@@ -698,7 +712,19 @@ pub fn build_insert_batch(
         sql.push_str(" OVERRIDING SYSTEM VALUE");
     }
     sql.push_str(" VALUES ");
+    let tail = match (mode.on_conflict, flavor) {
+        (OnConflict::Skip, SqlFlavor::Postgres) => " ON CONFLICT DO NOTHING".to_owned(),
+        // A no-op update skips only duplicate keys; INSERT IGNORE would also
+        // turn bad values into warnings.
+        (OnConflict::Skip, SqlFlavor::Mysql | SqlFlavor::MysqlNoBackslashEscapes) => {
+            let first = flavor.ident(&columns[0]);
+            format!(" ON DUPLICATE KEY UPDATE {first} = {first}")
+        }
+        _ => String::new(),
+    };
+    let mut taken = chunk.len();
     for (r_idx, row) in chunk.iter().enumerate() {
+        let mark = sql.len();
         if r_idx > 0 {
             sql.push_str(", ");
         }
@@ -710,26 +736,47 @@ pub fn build_insert_batch(
             append_sql_literal(&mut sql, row.get(i).unwrap_or(&Value::Null), flavor);
         }
         sql.push(')');
-    }
-    if mode.on_conflict == OnConflict::Skip {
-        match flavor {
-            SqlFlavor::Postgres => sql.push_str(" ON CONFLICT DO NOTHING"),
-            SqlFlavor::Mysql | SqlFlavor::MysqlNoBackslashEscapes => {
-                // A no-op update skips only duplicate keys; INSERT IGNORE would
-                // also turn bad values into warnings.
-                let first = flavor.ident(&columns[0]);
-                sql.push_str(&format!(" ON DUPLICATE KEY UPDATE {first} = {first}"));
-            }
-            SqlFlavor::Clickhouse => {}
+        if r_idx > 0 && sql.len() + tail.len() > max_bytes {
+            sql.truncate(mark);
+            taken = r_idx;
+            break;
         }
     }
-    sql
+    sql.push_str(&tail);
+    (sql, taken)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// C-406: packing by bytes keeps every statement under the limit and
+    /// loses no row.
+    #[test]
+    fn capped_batches_stay_under_the_byte_limit() {
+        let cols = vec!["id".to_string(), "v".to_string()];
+        let rows: Vec<Vec<Value>> = (0..600)
+            .map(|i| vec![json!(i), json!("x".repeat(20 * 1024))])
+            .collect();
+        let (limit, mut start, mut total) = (1024 * 1024, 0, 0);
+        while start < rows.len() {
+            let end = (start + 500).min(rows.len());
+            let (sql, n) = build_insert_batch_capped(
+                "t",
+                &cols,
+                &rows[start..end],
+                SqlFlavor::Mysql,
+                InsertMode::default(),
+                limit,
+            );
+            assert!(sql.len() <= limit, "{} bytes", sql.len());
+            assert!(n > 0);
+            start += n;
+            total += n;
+        }
+        assert_eq!(total, 600);
+    }
 
     #[test]
     fn sparse_json_import_rejects_dense_expansion_before_allocation() {

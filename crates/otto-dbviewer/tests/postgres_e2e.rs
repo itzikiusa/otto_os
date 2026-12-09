@@ -824,6 +824,40 @@ async fn postgres_failed_timed_run_clears_its_timeout() {
     .expect("the export runs without the earlier tab timeout");
 }
 
+/// A lone write honours the tab timeout; a schema change is never cut by it
+/// (C-091).
+#[tokio::test]
+#[ignore]
+async fn postgres_tab_timeout_bounds_writes_not_schema_changes() {
+    if gated() {
+        return;
+    }
+    let d = PostgresDriver::default();
+    let timed = |s: &str| QueryRequest {
+        timeout_ms: Some(300),
+        ..query(s)
+    };
+    let started = std::time::Instant::now();
+    let err = d
+        .run(&cfg(), &timed("DO $$ BEGIN PERFORM pg_sleep(5); END $$"))
+        .await
+        .expect_err("the write is cut at the tab timeout");
+    assert!(started.elapsed() < Duration::from_secs(2), "{err}");
+    assert!(err.to_string().contains("statement timeout"), "{err}");
+    d.run(&cfg(), &query("DROP TABLE IF EXISTS c091_slow_ddl"))
+        .await
+        .unwrap();
+    d.run(
+        &cfg(),
+        &timed("CREATE TABLE c091_slow_ddl AS SELECT 1 AS s FROM pg_sleep(1)"),
+    )
+    .await
+    .expect("a schema change runs past the tab timeout");
+    d.run(&cfg(), &query("DROP TABLE c091_slow_ddl"))
+        .await
+        .unwrap();
+}
+
 /// A qualified search (`schema.name`) filters by both parts and searches
 /// past a schema scope that names another schema (C-315).
 #[tokio::test]
@@ -848,4 +882,116 @@ async fn postgres_search_accepts_qualified_names() {
         .map(|h| (h.schema.as_str(), h.name.as_str()))
         .collect();
     assert_eq!(hits, vec![("reporting", "daily_sales")]);
+}
+
+/// Search results come by relevance: names that start with the term, the
+/// shortest first, so an exact match leads and survives the cap (C-316).
+#[tokio::test]
+#[ignore]
+async fn postgres_search_ranks_by_relevance() {
+    if gated() {
+        return;
+    }
+    let d = PostgresDriver::default();
+    let names = ["xc316", "c316_archive", "c316s", "c316"];
+    for n in names {
+        d.run(&cfg(), &query(&format!("DROP TABLE IF EXISTS {n}")))
+            .await
+            .unwrap();
+        d.run(&cfg(), &query(&format!("CREATE TABLE {n} (id int)")))
+            .await
+            .unwrap();
+    }
+    let req = otto_dbviewer::types::ObjectSearchReq {
+        q: "c316".into(),
+        schema: Some("public".into()),
+        scope: "schema".into(),
+        limit: 3,
+        ..Default::default()
+    };
+    let res = d.search_objects(&cfg(), &req).await.expect("search");
+    let hits: Vec<&str> = res.hits.iter().map(|h| h.name.as_str()).collect();
+    for n in names {
+        d.run(&cfg(), &query(&format!("DROP TABLE IF EXISTS {n}")))
+            .await
+            .unwrap();
+    }
+    assert_eq!(hits, ["c316", "c316s", "c316_archive"]);
+}
+
+/// Type zoo (C-714): every cell Otto renders equals what the server prints
+/// for the value cast to text, except the listed deliberate differences (char padding, which a text cast trims; JSON parsed; bytea as base64).
+#[tokio::test]
+#[ignore]
+async fn postgres_type_zoo_matches_server_text() {
+    if gated() {
+        return;
+    }
+    let exprs = [
+        "1::smallint",
+        "2147483647::int",
+        "9223372036854775807::bigint",
+        "12345678901234567890.123456789::numeric",
+        "1.5::real",
+        "1e300::float8",
+        "'NaN'::float8",
+        "true",
+        "'x'::char(3)",
+        "'abc'::varchar",
+        "'t'::text",
+        "'2026-12-09'::date",
+        "'23:59:58.5'::time",
+        "'12:00+02'::timetz",
+        "'2026-12-09 01:02:03.456'::timestamp",
+        "'2026-12-09 01:02:03+00'::timestamptz",
+        "'1 year 2 mons 3 days 04:05:06'::interval",
+        "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid",
+        "'{\"a\": 1}'::json",
+        "'{\"a\": 1}'::jsonb",
+        "'192.168.0.1/24'::inet",
+        "'10.0.0.0/8'::cidr",
+        "'08:00:2b:01:02:03'::macaddr",
+        "B'101'::bit(3)",
+        "B'1'::varbit",
+        "12.34::money",
+        "ARRAY[1,2,3]",
+        "ARRAY['a','b']",
+        "'[1,5)'::int4range",
+        "'(1,2)'::point",
+        "'a fat cat'::tsvector",
+        "'\\xdeadbeef'::bytea",
+        "NULL::int",
+    ];
+    // Deliberate differences: (expression, what Otto shows).
+    let allowed: &[(&str, &str)] = &[
+        ("'x'::char(3)", "x  "),
+        ("'{\"a\": 1}'::json", "{\"a\":1}"),
+        ("'{\"a\": 1}'::jsonb", "{\"a\":1}"),
+        ("'\\xdeadbeef'::bytea", "3q2+7w=="),
+    ];
+    let d = PostgresDriver::default();
+    let mut diffs = Vec::new();
+    for e in exprs {
+        let res = d
+            .run(
+                &cfg(),
+                &query(&format!("SELECT ({e}) AS v, ({e})::text AS t")),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{e}: {err}"));
+        let shown = match &res.rows[0][0] {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Null => "NULL".into(),
+            other => other.to_string(),
+        };
+        let printed = res.rows[0][1].as_str().unwrap_or("NULL");
+        let expected = allowed
+            .iter()
+            .find(|(a, _)| *a == e)
+            .map_or(printed, |(_, v)| *v);
+        if shown != expected {
+            diffs.push(format!("{e}: otto={shown:?} server={printed:?}"));
+        }
+    }
+    assert!(diffs.is_empty(), "{}", diffs.join("\n"));
 }

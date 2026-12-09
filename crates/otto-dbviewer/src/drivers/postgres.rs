@@ -352,7 +352,12 @@ impl Driver for PostgresDriver {
         if schema_pattern.is_some() {
             sql.push_str(" AND n.nspname ILIKE $3");
         }
-        sql.push_str(" ORDER BY n.nspname, c.relname LIMIT $2");
+        // Relevance (C-316): names that start with the term, then the shortest
+        // (an exact match first), so the cap keeps the best hits.
+        sql.push_str(
+            " ORDER BY c.relname ILIKE ltrim($1, '%') DESC, length(c.relname), c.relname, \
+             n.nspname LIMIT $2",
+        );
         let q = sqlx::query_as::<_, (String, String, String)>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&pattern)
             .bind((limit + 1) as i64);
@@ -875,8 +880,20 @@ impl Driver for PostgresDriver {
                 ri.limited.then_some(max_rows as u64),
             )
         } else {
+            // C-091: a DML write honours the tab timeout (the server rolls it
+            // back); a schema change is never cut by a statement timer.
+            let write_timeout = timeout_ms
+                .filter(|_| !crate::sql_class::changes_schema(types::Engine::Postgres, statement));
             (
-                run_write(&pool, statement, max_rows, active_schema, token).await,
+                run_write(
+                    &pool,
+                    statement,
+                    max_rows,
+                    active_schema,
+                    write_timeout,
+                    token,
+                )
+                .await,
                 None,
             )
         };
@@ -1927,21 +1944,26 @@ async fn run_write(
     statement: &str,
     max_rows: usize,
     active_schema: Option<&str>,
+    timeout_ms: Option<u64>,
     token: &CancelToken,
 ) -> Result<QueryResult> {
-    let mut conn = acquire_session(pool, active_schema, None, token).await?;
+    let mut conn = acquire_session(pool, active_schema, timeout_ms, token).await?;
     // A `SET`/`BEGIN`/`SET ROLE`/… would outlive this request on a pooled
     // session: close it afterwards instead of returning it to the pool.
     if types::sql_leaves_session_state(statement) {
         conn.close_on_drop();
     }
-    exec_write_conn(
+    let out = exec_write_conn(
         &mut conn,
         statement,
         max_rows,
         &mut types::ByteBudget::default(),
     )
-    .await
+    .await;
+    if timeout_ms.is_some() {
+        reset_timeout_in_background(conn);
+    }
+    out
 }
 
 /// Execute a true multi-statement batch (>1 statement) on ONE shared session, in
@@ -1994,7 +2016,7 @@ async fn run_batch(
             Ok(mut r) => {
                 r.stats.duration_ms = started.elapsed().as_millis() as u64;
                 r.stats.row_count = r.rows.len();
-                r.statement = Some(types::statement_preview(stmt));
+                types::label_batch_entry(&mut r, stmt);
                 results.push(r);
             }
             Err(e) => {
@@ -2966,7 +2988,7 @@ async fn governed_read(
         if single {
             result.auto_limited = sql.limited.then_some(max_rows as u64)
         } else {
-            result.statement = Some(types::statement_preview(&span.text));
+            types::label_batch_entry(&mut result, &span.text);
         }
         results.push(result);
     }

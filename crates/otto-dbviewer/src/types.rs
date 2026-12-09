@@ -933,6 +933,10 @@ pub struct QueryResult {
     /// run (and thus omitted from the wire).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub statement: Option<String>,
+    /// The whole statement of a batch entry that returned a result set, so its
+    /// grid can be edited and refreshed like a single run's (C-290).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_statement: Option<String>,
     /// True when this batch entry is the statement that FAILED: batch execution
     /// stops here and `message` carries the engine error text. A **single**-statement
     /// failure is still surfaced as an HTTP error (unchanged), never this flag.
@@ -969,6 +973,7 @@ impl QueryResult {
             cells_truncated: false,
             more_results: Vec::new(),
             statement: None,
+            full_statement: None,
             errored: false,
             auto_limited: None,
             next_cursor: None,
@@ -1012,6 +1017,15 @@ pub fn errored_batch_entry(statement_preview: String, message: impl Into<String>
         statement: Some(statement_preview),
         message: Some(message.into()),
         ..QueryResult::empty()
+    }
+}
+
+/// Label a successful batch entry: the switcher preview and, for a result
+/// set, the full statement (C-290).
+pub fn label_batch_entry(result: &mut QueryResult, statement: &str) {
+    result.statement = Some(statement_preview(statement));
+    if !result.columns.is_empty() {
+        result.full_statement = Some(statement.to_owned());
     }
 }
 
@@ -2699,6 +2713,23 @@ mod tests {
     }
 
     // --- batch helpers ---------------------------------------------------------
+
+    /// C-290: a result set of a batch carries its whole statement; a write's
+    /// entry only the preview.
+    #[test]
+    fn batch_result_sets_carry_their_full_statement() {
+        let long = format!("SELECT a\nFROM t WHERE x = '{}'", "y".repeat(100));
+        let mut set = QueryResult {
+            columns: vec![Column::new("a")],
+            ..QueryResult::empty()
+        };
+        label_batch_entry(&mut set, &long);
+        assert_eq!(set.full_statement.as_deref(), Some(long.as_str()));
+        assert!(set.statement.unwrap().chars().count() <= 80);
+        let mut write = QueryResult::empty();
+        label_batch_entry(&mut write, "UPDATE t SET a = 1");
+        assert!(write.full_statement.is_none());
+    }
 
     #[test]
     fn statement_preview_collapses_and_clips() {

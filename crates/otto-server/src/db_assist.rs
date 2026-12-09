@@ -52,7 +52,7 @@ use otto_agent_run::fence::extract_fenced;
 use otto_core::domain::WorkspaceRole;
 use otto_core::event::Event;
 use otto_core::{Error, Id};
-use otto_dbviewer::types::{statement_is_write, Engine, QueryRequest};
+use otto_dbviewer::types::{Engine, QueryRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -524,29 +524,9 @@ pub async fn query_tool(
         return Err(ApiError(Error::Unauthorized));
     }
 
-    let conn = ctx
-        .db_explorer
-        .get_connection(&entry.connection_id)
-        .await
-        .map_err(ApiError)?;
-    let engine = match Engine::from_kind(conn.kind) {
-        Some(e) => e,
-        None => {
-            return Ok(Json(QueryToolResp {
-                error: Some(format!("{} is not a browsable database", conn.name)),
-                ..Default::default()
-            }))
-        }
-    };
-    // Hard read-only guard — independent of the connection's own write-guard, so
-    // even an unguarded dev DB can't be mutated through the assist loop.
-    if statement_is_write(engine, &req.sql) {
-        return Ok(Json(QueryToolResp {
-            error: Some("read-only: writes/DDL are not allowed from the DB Assistant".into()),
-            ..Default::default()
-        }));
-    }
-
+    // The agent read path the MCP tools use (C-604): write/KEYS refusal, native
+    // read-only execution, PII masking, the agent timeout and the cell cap —
+    // independent of the connection's own write-guard.
     let qreq = QueryRequest {
         statement: req.sql.clone(),
         max_rows: Some(Q_MAX_ROWS),
@@ -555,7 +535,7 @@ pub async fn query_tool(
     };
     match ctx
         .db_explorer
-        .run(&entry.connection_id, &entry.user_id, &qreq)
+        .run_read_only(&entry.connection_id, &entry.user_id, &qreq)
         .await
     {
         Ok(res) => Ok(Json(QueryToolResp::from(res))),
@@ -1018,6 +998,63 @@ mod tests {
         std::fs::write(&answer, "SELECT 3").unwrap();
         let late = tokio::time::timeout(POLL * 3, next_sql(&mut events)).await;
         assert!(late.is_err(), "no update after close: {late:?}");
+    }
+
+    /// `./q` takes the agent read path (C-604): Redis KEYS and writes get the
+    /// MCP read-only refusal before anything connects.
+    #[tokio::test]
+    async fn q_tool_uses_the_agent_read_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = crate::test_support::mem_pool().await;
+        let ctx = ServerCtx::for_tests(&pool, tmp.path().join("data")).await;
+        let root = otto_state::UsersRepo::new(pool.clone())
+            .create("root", "x", "Root", true)
+            .await
+            .unwrap();
+        let conn = otto_state::ConnectionsRepo::new(pool.clone())
+            .create(otto_state::NewConnection {
+                workspace_id: None,
+                name: "cache".into(),
+                kind: otto_core::domain::ConnectionKind::Redis,
+                params: serde_json::json!({"host": "127.0.0.1", "port": 1}),
+                secret_ref: None,
+                first_command: None,
+                section_id: None,
+                environment: otto_core::domain::Environment::Dev,
+                read_only: false,
+                created_by: root.id.clone(),
+            })
+            .await
+            .unwrap();
+        let aid: Id = "a".into();
+        ctx.db_assist.lock().unwrap().insert(
+            aid.clone(),
+            DbAssistEntry {
+                dir: tmp.path().join("assist"),
+                key: "k".into(),
+                session_id: "s".into(),
+                connection_id: conn.id.clone(),
+                workspace_id: "w".into(),
+                provider: "claude".into(),
+                user_id: root.id.clone(),
+                node: None,
+                poll: None,
+            },
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert("x-assist-key", "k".parse().unwrap());
+        for sql in ["KEYS *", "SET k v"] {
+            let Json(resp) = query_tool(
+                Path(aid.clone()),
+                State(ctx.clone()),
+                headers.clone(),
+                Json(QueryToolReq { sql: sql.into() }),
+            )
+            .await
+            .unwrap();
+            let err = resp.error.unwrap_or_default();
+            assert!(err.contains("mcp_read_only: "), "{sql}: {err}");
+        }
     }
 
     #[test]

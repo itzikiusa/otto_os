@@ -1116,7 +1116,7 @@ impl ClickhouseDriver {
             };
             match outcome {
                 Ok(mut r) => {
-                    r.statement = Some(types::statement_preview(stmt));
+                    types::label_batch_entry(&mut r, stmt);
                     results.push(r);
                 }
                 Err(e) => {
@@ -2767,7 +2767,14 @@ impl Driver for ClickhouseDriver {
                 esc(req.schema.as_deref().unwrap_or(""))
             ));
         }
-        sql.push_str(&format!(" ORDER BY database, name LIMIT {}", limit + 1));
+        // Relevance (C-316): names that start with the term, then the shortest
+        // (an exact match first), so the cap keeps the best hits.
+        sql.push_str(&format!(
+            " ORDER BY startsWith(lowerUTF8(name), lowerUTF8('{}')) DESC, lengthUTF8(name), name, \
+             database LIMIT {}",
+            esc(&req.q),
+            limit + 1
+        ));
         let rows = self.query_rows(cfg, &sql).await?;
 
         let truncated = rows.data.len() > limit;

@@ -1436,6 +1436,24 @@ fn query_db_readonly_leaves_the_read_only_verdict_to_the_route() {
     assert!(route_for("query_db_readonly", &json!({"connection_id":"c1"})).is_err());
 }
 
+/// C-612: the one-call schema summary is a default-on read that takes a
+/// connection reference and calls the schema-context route.
+#[test]
+fn db_schema_summary_reads_the_schema_context_route() {
+    let call = route_for(
+        "db_schema_summary",
+        &json!({"connection_id":"c1","node":"db:shop"}),
+    )
+    .unwrap();
+    assert_eq!(
+        call.path,
+        "/api/v1/connections/c1/db/schema-context?node=db%3Ashop"
+    );
+    assert!(!tool_is_mutating("db_schema_summary"));
+    assert!(DEFAULT_ENABLED.contains(&"db_schema_summary"));
+    assert!(REF_ARGS.contains(&("db_schema_summary", "connection_id", "connection")));
+}
+
 #[test]
 fn query_db_is_a_governed_irreversible_database_writer() {
     let specs = otto_tool_specs();

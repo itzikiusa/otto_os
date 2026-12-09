@@ -251,7 +251,7 @@ impl DbViewerService {
                 "SELECT column_name, (extra LIKE '%VIRTUAL GENERATED' OR extra LIKE '%STORED GENERATED' \
                  OR extra LIKE '%PERSISTENT GENERATED'), FALSE FROM information_schema.columns \
                  WHERE table_schema = DATABASE() AND table_name = {} ORDER BY ordinal_position",
-                sql_string_literal(&name, self.mysql_flavor(conn_id, user_id, node).await)
+                sql_string_literal(&name, self.mysql_flavor(conn_id, user_id, node).await.0)
             ),
             // to_regclass resolves the name on the search path, as the INSERT does.
             Engine::Postgres => format!(
@@ -299,31 +299,34 @@ impl DbViewerService {
         conn_id: &Id,
         user_id: &Id,
         node: Option<&str>,
-    ) -> crate::import::SqlFlavor {
+    ) -> (crate::import::SqlFlavor, usize) {
         let req = QueryRequest {
-            statement: "SELECT @@SESSION.sql_mode".into(),
+            statement: "SELECT @@SESSION.sql_mode, @@max_allowed_packet".into(),
             node: node.map(str::to_owned),
             ..QueryRequest::default()
         };
-        let no_backslash = self
+        let row = self
             .run_with(conn_id, user_id, &req, true, false)
             .await
             .ok()
-            .and_then(|r| {
-                Some(
-                    r.rows
-                        .first()?
-                        .first()?
-                        .as_str()?
-                        .contains("NO_BACKSLASH_ESCAPES"),
-                )
-            })
-            .unwrap_or(false);
-        if no_backslash {
+            .and_then(|r| r.rows.into_iter().next())
+            .unwrap_or_default();
+        let no_backslash = row
+            .first()
+            .and_then(Value::as_str)
+            .is_some_and(|m| m.contains("NO_BACKSLASH_ESCAPES"));
+        // C-406: a statement must stay under max_allowed_packet (10 % margin);
+        // 512 KiB when the probe fails.
+        let packet = row
+            .get(1)
+            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+            .map_or(512 * 1024, |p| (p / 10 * 9) as usize);
+        let flavor = if no_backslash {
             crate::import::SqlFlavor::MysqlNoBackslashEscapes
         } else {
             crate::import::SqlFlavor::Mysql
-        }
+        };
+        (flavor, packet)
     }
 
     /// Move each serial / identity sequence among the imported `columns` past
@@ -570,11 +573,12 @@ impl DbViewerService {
             // path; identifier quoting AND literal escaping are engine-aware
             // (see `import::SqlFlavor`).
             Engine::Mysql | Engine::Clickhouse | Engine::Postgres => {
-                let flavor = match engine {
-                    Engine::Postgres => crate::import::SqlFlavor::Postgres,
-                    Engine::Clickhouse => crate::import::SqlFlavor::Clickhouse,
+                let (flavor, max_packet) = match engine {
+                    Engine::Postgres => (crate::import::SqlFlavor::Postgres, usize::MAX),
+                    Engine::Clickhouse => (crate::import::SqlFlavor::Clickhouse, usize::MAX),
                     _ => self.mysql_flavor(conn_id, user_id, node).await,
                 };
+                let max_bytes = max_packet.min(IMPORT_BATCH_MAX_BYTES);
                 // Columns the table computes itself are left out; a Postgres
                 // GENERATED ALWAYS identity column needs OVERRIDING SYSTEM VALUE.
                 let target = self
@@ -615,15 +619,24 @@ impl DbViewerService {
                             failure = Some(Error::Conflict("import was canceled".into()));
                             break;
                         }
-                        let end = (start + batch_sz).min(rows.len());
+                        let (statement, n) = crate::import::build_insert_batch_capped(
+                            table,
+                            &parsed.columns,
+                            &rows[start..(start + batch_sz).min(rows.len())],
+                            flavor,
+                            mode,
+                            max_bytes,
+                        );
+                        let end = start + n;
+                        if statement.len() > max_packet {
+                            failure = Some(Error::Invalid(format!(
+                                "{} is larger than the server's max_allowed_packet ({max_packet} bytes usable)",
+                                row_label(format, end)
+                            )));
+                            break;
+                        }
                         let req = QueryRequest {
-                            statement: crate::import::build_insert_batch(
-                                table,
-                                &parsed.columns,
-                                &rows[start..end],
-                                flavor,
-                                mode,
-                            ),
+                            statement,
                             node: node.map(str::to_owned),
                             confirm_write,
                             ..QueryRequest::default()
@@ -658,14 +671,7 @@ impl DbViewerService {
                                     .await;
                                 failure = Some(Error::Upstream(match probe {
                                     Some((i, row_msg)) => {
-                                        let n = start + i + 1;
-                                        match format {
-                                            crate::import::ImportFormat::Csv
-                                            | crate::import::ImportFormat::Tsv => {
-                                                format!("file row {}: {row_msg}", n + 1)
-                                            }
-                                            _ => format!("record {n}: {row_msg}"),
-                                        }
+                                        format!("{}: {row_msg}", row_label(format, start + i + 1))
                                     }
                                     None => msg,
                                 }));
@@ -783,6 +789,20 @@ impl DbViewerService {
             }
             Engine::Redis => unreachable!("redis rejected above"),
         }
+    }
+}
+
+/// A batch closes at this many bytes of SQL even below `batch_size` rows (C-406).
+const IMPORT_BATCH_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// How an import error names the n-th (1-based) data row: a CSV/TSV file row
+/// counts the header line.
+fn row_label(format: crate::import::ImportFormat, n: usize) -> String {
+    match format {
+        crate::import::ImportFormat::Csv | crate::import::ImportFormat::Tsv => {
+            format!("file row {}", n + 1)
+        }
+        _ => format!("record {n}"),
     }
 }
 

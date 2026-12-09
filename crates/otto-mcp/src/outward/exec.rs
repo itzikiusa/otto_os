@@ -565,6 +565,16 @@ const ISSUE_TOOLS: &[&str] = &[
     "transition_issue",
 ];
 
+/// `db_schema_summary`: the connection's schema as markdown.
+fn db_schema_call(args: &Value) -> Result<SelfCall, Error> {
+    let conn = arg_str(args, "connection_id")?;
+    let query = opt_query(args, &[("node", "node")]);
+    Ok(SelfCall::get(format!(
+        "/api/v1/connections/{}/db/schema-context?{query}",
+        seg(&conn)
+    )))
+}
+
 /// The two DB query tools' self-calls: `write = false` for
 /// `query_db_readonly`, `true` for the approval-gated `query_db`.
 fn db_query_call(args: &Value, write: bool) -> Result<SelfCall, Error> {
@@ -1260,6 +1270,7 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
         // ---- Database ----
         "query_db_readonly" => db_query_call(args, false)?,
         "query_db" => db_query_call(args, true)?,
+        "db_schema_summary" => db_schema_call(args)?,
         "list_connections" => {
             let ws = arg_str(args, "workspace_id")?;
             SelfCall::get(format!("/api/v1/workspaces/{}/connections", seg(&ws)))

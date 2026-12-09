@@ -33,13 +33,33 @@ impl Driver for Stub {
         Engine::Postgres
     }
     fn capabilities(&self) -> Capabilities {
-        unreachable!()
+        crate::drivers::postgres::PostgresDriver::default().capabilities()
     }
     async fn test(&self, _: &ResolvedConfig) -> Result<TestResult> {
         unreachable!()
     }
     async fn schema_root(&self, _: &ResolvedConfig) -> Result<Vec<SchemaNode>> {
         unreachable!()
+    }
+    async fn schema_graph_bulk(
+        &self,
+        _: &ResolvedConfig,
+        schema: &str,
+        _: usize,
+    ) -> Result<Option<crate::types::SchemaGraph>> {
+        Ok(Some(crate::types::SchemaGraph {
+            schema: schema.into(),
+            tables: vec![crate::types::GraphTable {
+                id: format!("db:{schema}/table:orders"),
+                schema: schema.into(),
+                name: "orders".into(),
+                kind: crate::types::NodeKind::Table,
+                columns: vec![],
+            }],
+            edges: vec![],
+            relationships: true,
+            truncated: false,
+        }))
     }
     async fn schema_children(
         &self,
@@ -227,6 +247,27 @@ async fn export_to_path_finishes_the_file_after_the_client_goes_away() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("the export was abandoned when the client disconnected");
+}
+
+/// C-612: the whole schema in one call; an unknown connection is a 404.
+#[tokio::test]
+async fn schema_context_returns_markdown_for_one_connection() {
+    let base = serve().await;
+    let body: Value = reqwest::get(format!("{base}/schema-context?node=db:public"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        body["markdown"].as_str().unwrap().contains("orders"),
+        "{body}"
+    );
+    let root = base.split("/connections/").next().unwrap();
+    let gone = reqwest::get(format!("{root}/connections/nope/db/schema-context"))
+        .await
+        .unwrap();
+    assert_eq!(gone.status(), reqwest::StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

@@ -71,6 +71,7 @@
     "otto_db_object",
     "otto_db_query",
     "otto_db_schema",
+    "otto_db_schema_summary",
     "otto_delete_personal_agent",
     "otto_delete_scheduled_task",
     "otto_delete_voice_clip",
@@ -272,6 +273,7 @@
     "otto_db_object",
     "otto_db_query",
     "otto_db_schema",
+    "otto_db_schema_summary",
     "otto_delete_scheduled_task",
     "otto_design_assist",
     "otto_design_link",
@@ -446,6 +448,7 @@
     "otto_db_object",
     "otto_db_query",
     "otto_db_schema",
+    "otto_db_schema_summary",
     "otto_delete_personal_agent",
     "otto_delete_scheduled_task",
     "otto_delete_voice_clip",
@@ -639,6 +642,7 @@
     "otto_create_pr",
     "otto_create_production",
     "otto_create_scheduled_task",
+    "otto_db_schema_summary",
     "otto_delete_personal_agent",
     "otto_delete_scheduled_task",
     "otto_delete_voice_clip",
@@ -787,6 +791,7 @@
     "otto_db_object",
     "otto_db_query",
     "otto_db_schema",
+    "otto_db_schema_summary",
     "otto_delete_scheduled_task",
     "otto_design_assist",
     "otto_design_link",
@@ -907,7 +912,7 @@
       "properties": {
         "connection_id": {
           "type": "string",
-          "description": "Otto connection id or name (otto_list_connections)."
+          "description": "Connection id or name."
         },
         "path": {
           "type": "string",
@@ -928,7 +933,7 @@
       "properties": {
         "connection_id": {
           "type": "string",
-          "description": "Otto connection id or name (otto_list_connections)."
+          "description": "Connection id or name."
         },
         "path": {
           "type": "string",
@@ -945,7 +950,7 @@
       "properties": {
         "connection_id": {
           "type": "string",
-          "description": "Otto connection id or name (otto_list_connections)."
+          "description": "Connection id or name."
         },
         "statement": {
           "type": "string",
@@ -2957,6 +2962,21 @@
           "type": "string"
         },
         "story_id": {
+          "type": "string"
+        }
+      }
+    },
+    "otto_db_schema_summary": {
+      "type": "object",
+      "required": [
+        "connection_id"
+      ],
+      "properties": {
+        "connection_id": {
+          "type": "string",
+          "description": "Connection id or name (otto.list_connections)."
+        },
+        "node": {
           "type": "string"
         }
       }
