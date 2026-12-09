@@ -383,6 +383,32 @@ impl ThreadStepRunner {
         if first {
             req.effort = t.effort.clone().filter(|e| !e.trim().is_empty());
         }
+        if first && !(t.images.is_empty() && t.files.is_empty()) {
+            let caps = self
+                .rt
+                .get(id)
+                .await
+                .map(|s| s.capabilities)
+                .unwrap_or_default();
+            let mut unseen: Vec<String> = Vec::new();
+            if caps.images {
+                req.images = t.images.clone();
+            } else {
+                unseen.extend(t.images.iter().map(|i| i.name.clone().unwrap_or_default()));
+            }
+            if caps.files {
+                req.files = t.files.clone();
+            } else {
+                unseen.extend(t.files.iter().map(|f| f.name.clone()));
+            }
+            if !unseen.is_empty() {
+                req.text.push_str(&format!(
+                    "\n\nThe person attached {} file(s) you cannot view: {}.",
+                    unseen.len(),
+                    unseen.join(", ")
+                ));
+            }
+        }
         let mut opts = step_turn_opts(t, cancel);
         opts.no_progress = t.no_progress;
         opts.deadline = t.timeout.map(|d| d.saturating_sub(tally.started.elapsed()));

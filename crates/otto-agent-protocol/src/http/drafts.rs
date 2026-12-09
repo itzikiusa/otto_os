@@ -52,10 +52,9 @@ pub(crate) fn validate_model_name(model: &str) -> otto_core::Result<()> {
     Ok(())
 }
 
-pub(crate) fn validate_attachment_bytes(
-    mime: &str,
-    data_base64: &str,
-) -> otto_core::Result<Vec<u8>> {
+/// A prompt attachment's bytes: PNG, JPEG, GIF, WebP or PDF, at most 10 MiB,
+/// content matching its type (415 for another type).
+pub fn validate_attachment_bytes(mime: &str, data_base64: &str) -> otto_core::Result<Vec<u8>> {
     if data_base64.len() > 4 * (10_usize * 1024 * 1024).div_ceil(3) {
         return Err(Error::PayloadTooLarge(
             "Attachment exceeds its size limit.".into(),

@@ -125,7 +125,12 @@ pub fn api_router(ctx: Arc<dyn FlowsCtx>) -> Router {
             put(update_preset).delete(delete_preset),
         )
         .route("/workspaces/{wid}/thread-flows", get(list_runs))
-        .route("/workspaces/{wid}/thread-flows/start", post(start))
+        .route(
+            "/workspaces/{wid}/thread-flows/start",
+            // Up to 20 MiB of attachments, base64.
+            post(start).layer(axum::extract::DefaultBodyLimit::max(28 * 1024 * 1024)),
+        )
+        .route("/thread-flows/{run_id}/attachments/{n}", get(attachment))
         .route("/thread-flows/{run_id}", get(snapshot))
         .route("/thread-flows/{run_id}/control", post(control))
         .route(
@@ -653,6 +658,41 @@ async fn evidence_file(
         .into_response())
 }
 
+async fn attachment(
+    State(ctx): State<Arc<dyn FlowsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Path((run, n)): Path<(Id, usize)>,
+    Query(scope): Query<WorkspaceQuery>,
+) -> ApiResult<Response> {
+    scoped_run_access(
+        &*ctx,
+        &user,
+        auth.as_deref(),
+        &run,
+        WorkspaceRole::Viewer,
+        scope.workspace_id.as_ref(),
+    )
+    .await?;
+    let (bytes, mime) = ctx.flows().attachment(&run, n).await?;
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, mime),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
+            (
+                axum::http::header::CACHE_CONTROL,
+                "private, max-age=3600".into(),
+            ),
+            (
+                axum::http::header::CONTENT_SECURITY_POLICY,
+                EVIDENCE_CSP.into(),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
 async fn pull_request(
     State(ctx): State<Arc<dyn FlowsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
@@ -802,6 +842,13 @@ async fn heavy_status(
 #[cfg(test)]
 mod tests {
     use super::confined_checkout;
+
+    #[test]
+    fn an_attachment_of_a_type_agents_cannot_take_is_415() {
+        use axum::response::IntoResponse;
+        let res = super::ApiError(otto_core::Error::UnsupportedMedia("svg".into())).into_response();
+        assert_eq!(res.status(), axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
 
     #[tokio::test]
     async fn a_workspace_inside_a_monorepo_is_a_valid_flow_checkout() {

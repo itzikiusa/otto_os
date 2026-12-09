@@ -7754,6 +7754,7 @@ gives every user implicit membership.
 | POST | `/thread-flows/checks/{cid}/api-run` | Agents Edit, and API Client Edit since it writes there (403 otherwise). `{base_url}`. Runs an `api` check's `requests` through the API client and returns `ApiCheckRun`. Only a worker session of the run that owns the check may call it (403 otherwise, and for a person's token). `base_url` must be `http(s)://127.0.0.1`, `localhost` or `[::1]` (400 otherwise) on the port the daemon chose for the check's latest verifier turn and gave it in the prompt (400 on another port, 409 before any verifier turn); 400 for a check without requests, or with a request url that puts anything but a path, query or fragment right after `{{base_url}}`. |
 | POST | `/thread-flows/{run_id}/pull-request` | Agents Edit. `FlowPullRequestReq` `{dry_run, title?, description?, target_branch?, draft?, head?, repo?}`. With `dry_run: true` returns `FlowPullRequestPreview` `{repo, repos, repo_id, repository, target_branch, branch, commit_message, title, description, draft, files, commits_ahead, blocked_files, head, target_missing}` and sends nothing. A run in a folder holding several repositories side by side (the flow folder is not itself in Git) has one pull request per repository: `repo` names the repository's folder (`400` listing them when it is missing or unknown; omit it, `""`, when the flow folder is inside the repository), every field below is about that repository, and `repos` lists the folders of every repository the run wrote to. `repo_id`/`repository` are null when the folder's Git root is not a repository registered in Otto that the caller can edit; `branch` is `flow/<slug>`; `files` are the files the run's integrations wrote into the checkout that differ between the run's starting tree and the tree recorded when it ended (never other edits in the checkout); `commits_ahead` (`"<sha> <subject>"`, at most 50) are HEAD's commits the target lacks, which the PR includes; `blocked_files` are changed files that mix the person's edits with the run's: they already had uncommitted edits when the run started, or their end differs from what the run last wrote there (edited after the run wrote it, or a later task built on the person's edit); `head` is the checkout's HEAD the branch is cut from; `target_missing` is true when the target is neither on origin nor local (`commits_ahead` is then empty and unknown). Title defaults to the run title, description to the goal and final report, target to the repository's default branch. Without `dry_run` it creates the branch from HEAD in a temporary worktree, commits only those files (no hooks, no AI attribution), pushes it (with a lease when an earlier attempt already pushed that flow-owned branch), opens the PR and returns `201` with the `FlowPullRequest` recorded on the run (`thread_flow_updated` kind `run`). The person's checkout is never committed in or switched; the run's changes stay uncommitted there. `409` when `head` is given and HEAD moved since, the target is missing, the run has no recorded end tree (finished before this build, or without its Summary) or its tasks landed before the files they wrote were recorded, is not completed, already has a PR for that repository (the recorded `FlowPullRequest` carries `repo` when it is not `""`), wrote no files, has `blocked_files`, or its repository is not registered. |
 | GET | `/thread-flows/{run_id}/checks/{cid}/evidence/{round}/{name}` | Agents View. One evidence file the verifier produced for that check and round (a name listed in that round's `CheckEvidence.files`; a task's own verification, round 0, names its files `folder/name`, one folder per verification, sent percent-encoded as one segment): PNG, JPEG, GIF, WebP, JSON or text at most 5 MB, or HTML (`.html`/`.htm`, `text/html`) at most 2 MB, served with its content type, `nosniff` and `Content-Security-Policy: sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:` for every file, so a file opened directly never runs script or reaches the daemon's origin. A `ui` check passes on an image or an HTML snapshot. `404` for any other name. Files are kept with the run. |
+| GET | `/thread-flows/{run_id}/attachments/{n}` | Agents View. Attachment `n` (0-based, the order of `ThreadFlowRun.attachments`) of the run's request, served with its content type, `nosniff` and the evidence files' `Content-Security-Policy`. `404` past the list. |
 | POST | `/thread-flows/{run_id}/findings` | `ReportFlowFindingReq`. Returns the finding with fingerprint and dedup disposition. |
 | PATCH | `/thread-flows/{run_id}/findings/{fid}` | `{status, verifier_note?, assigned_task_id?, duplicate_of?}`. Returns the finding. |
 | POST | `/thread-flows/heavy-lock/acquire` | `{run_id, agent_id, command_label, timeout_secs?}`. Returns `{lease_id, wait_secs}`. |
@@ -7770,12 +7771,19 @@ Categories are `feature`, `performance`, `review`, `testing`, `debugging`,
 `refactor`, `security`, `docs`, `release`, and `custom`.
 
 Start takes `{preset_id, root_session_id?, title?, prompt, cwd, skills?,
-external_links?, instructions?, config_override?}`. `preset_id` can be a slug,
+external_links?, instructions?, config_override?, attachments?}`. `preset_id` can be a slug,
 custom ID, or shortcut. A missing `root_session_id` creates a Threads runtime
 session. An attached thread must belong to the caller and workspace. A thread
 hosts one live flow at a time: starting a flow, or resuming an older one, while
 another run in the same thread is queued, running, waiting for input or paused
-returns 409. The request body is capped at 40 KiB (413). The
+returns 409. The request body without `attachments` is capped at 40 KiB (413).
+`attachments` are `PromptImage` `{mime, data_base64, name?}`: PNG, JPEG, GIF,
+WebP or PDF, content matching the type (415 for another type, 400 for content
+that does not match), at most 6 and 10 MiB each, 20 MiB in all (413). They are
+stored with the run's evidence and listed on `ThreadFlowRun.attachments`
+`[{name, mime, bytes, sha256, path}]`; every agent turn that opens a fresh
+thread carries them with its brief (a reused thread already has them; a
+provider that cannot take them gets their names in the prompt). The
 absolute `cwd` must resolve within the workspace; its Git checkout root may sit
 above it. `cwd` can be a package folder inside a larger repository (a monorepo): worker
 checkouts open the same folder, and task paths, the context digest, diffs and
@@ -7868,7 +7876,7 @@ The daemon retains the latest 256 ordinary audit events per run alongside
 restart checkpoints. An oversized payload is clipped rather than rejected
 (stored checkpoints at 128 KiB; checkpoints are internal and never published).
 A live event payload over 64 KiB is clipped and carries `"_clipped": true`;
-clients refetch the snapshot. Only a start request over 40 KiB returns 413.
+clients refetch the snapshot. Only a start request over 40 KiB (attachments aside) or with attachments over their limits returns 413.
 Snapshots allow up to 400 tasks, 200 questions, 200 checks, 800 open findings (refuted and
 deduped ones do not count), 1,200 unfinished agents and 10,000 agents in total.
 

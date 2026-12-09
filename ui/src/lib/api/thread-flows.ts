@@ -57,6 +57,10 @@ export function listFlowRuns(
 export function startFlowRun(workspaceId: string, req: StartThreadFlowReq): Promise<FlowRunSnapshot> {
   return api.post(`/workspaces/${enc(workspaceId)}/thread-flows/start`, req);
 }
+/** Where attachment `n` of a run's request is served (fetch it with the session's auth). */
+export function flowAttachmentPath(id: string, n: number): string {
+  return `${run(id)}/attachments/${n}`;
+}
 export function getFlowRun(id: string, signal?: AbortSignal): Promise<FlowRunSnapshot> {
   return api.get(run(id), signal);
 }

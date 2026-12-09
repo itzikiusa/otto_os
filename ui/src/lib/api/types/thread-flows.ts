@@ -3,6 +3,7 @@
 // `thread_flow_updated`). DB `*_json` columns travel without the suffix.
 import type { Id } from './core';
 import type { SecurityFindingMeta, SecurityRunConfig, SecurityVerdict } from './security-review';
+import type { PromptImage } from './agent-runtime/sessions';
 
 export type FlowCategory = 'feature' | 'performance' | 'review' | 'testing' | 'debugging' | 'refactor' | 'security' | 'docs' | 'release' | 'custom';
 export type FlowStepKind =
@@ -219,6 +220,17 @@ export interface ThreadFlowRun {
   pull_requests: FlowPullRequest[];
   /** Each lens reviewer's own score per review round (an opinion; absent on older daemons). */
   review_scores?: ReviewScore[];
+  /** The request's images and PDFs (absent on older daemons); bytes at `GET /thread-flows/{run_id}/attachments/{n}`. */
+  attachments?: FlowAttachment[];
+}
+
+/** A file the person attached to a flow's request. */
+export interface FlowAttachment {
+  name: string;
+  mime: string;
+  bytes: number;
+  sha256: string;
+  path: string;
 }
 
 /** A lens reviewer's 0–10 score of the change in one round (10 = nothing to fix); null when it gave none. */
@@ -518,6 +530,8 @@ export interface StartThreadFlowReq {
   external_links?: string[];
   instructions?: string;
   config_override?: Partial<FlowPresetConfig>;
+  /** Images (PNG, JPEG, GIF, WebP) and PDFs: at most 6, 20 MiB in all. Every fresh agent thread gets them. */
+  attachments?: PromptImage[];
 }
 
 export type FlowControlAction = 'pause' | 'resume' | 'cancel' | 'skip_step';
