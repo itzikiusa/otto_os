@@ -2670,3 +2670,59 @@ async fn tag_delete_on_the_remote_does_not_hold_the_repo_lock() {
     let _ = task.await;
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
+
+/// G-034: a pull downloads before it takes the repo lock — the new commits
+/// are fetched while stage/commit still hold it.
+#[tokio::test]
+async fn pull_fetches_outside_the_repo_lock() {
+    let (_pool, ctx, user, ws) = fixture().await;
+    let root = init_git_repo().await;
+    let run = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@e"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run(&root, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    let clone = root.with_extension("clone");
+    run(&root, &["clone", "-q", root.to_str().unwrap(), clone.to_str().unwrap()]);
+    run(&root, &["commit", "-q", "--allow-empty", "-m", "two"]);
+    let tip = run(&root, &["rev-parse", "HEAD"]);
+    let repo = ctx
+        .store
+        .create_repo(NewRepo {
+            workspace_id: ws,
+            name: "pull-lock".into(),
+            path: clone.to_string_lossy().into_owned(),
+            remote_url: None,
+            provider: None,
+            git_account_id: None,
+        })
+        .await
+        .unwrap();
+    let lock = repo_lock(&repo.id);
+    let held = lock.lock().await;
+    let (s, u, id) = (dyn_ctx(&ctx), auth(&user, false), repo.id.clone());
+    let task = tokio::spawn(async move {
+        repo_pull(State(s), Extension(u), Path(id), None).await.map(drop)
+    });
+    let mut fetched = false;
+    for _ in 0..250 {
+        if run(&clone, &["rev-parse", "origin/HEAD"]) == tip {
+            fetched = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(fetched, "the download ran while the repo lock was held");
+    assert!(!task.is_finished(), "the integration waits for the repo lock");
+    drop(held);
+    task.await.unwrap().expect("pull");
+    assert_eq!(run(&clone, &["rev-parse", "HEAD"]), tip);
+    let _ = tokio::fs::remove_dir_all(&root).await;
+    let _ = tokio::fs::remove_dir_all(&clone).await;
+}

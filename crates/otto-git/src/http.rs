@@ -2673,15 +2673,20 @@ async fn repo_pull(
     Path(id): Path<Id>,
     body: Option<Json<PullReq>>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let (repo, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
+    let token = optional_token(&s, &user, &repo).await?;
+    // G-034: download first, under the network lock only, so stage and
+    // commit are not queued behind the transfer; the pull below then finds
+    // nothing new to fetch. A failed download is the pull's failure.
+    let rlock = remote_lock(&id);
+    stop_background_fetch(&id);
+    let t = token.clone();
+    drop(fetch_coalesced(&id, &rlock, || async { git.fetch(t).await.map(drop) }).await?);
     // Pull writes the worktree AND the tracking refs: both locks, in the
     // fixed `repo_lock` → `remote_lock` order.
     let lock = repo_lock(&id);
     let _g = lock.lock_owned().await;
-    let rlock = remote_lock(&id);
-    stop_background_fetch(&id);
     let _rg = rlock.lock_owned().await;
-    let (repo, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
-    let token = optional_token(&s, &user, &repo).await?;
     // Pull, then return the FRESH status so the UI's branch chip clears its
     // ahead/behind. (Previously returned `{output}`, which the UI consumed as a
     // RepoStatusResp — so the behind count never updated and pull looked like a
