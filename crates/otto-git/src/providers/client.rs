@@ -1853,7 +1853,10 @@ mod tests {
             super::extract_message(s),
             "Unprocessable Entity: Can not approve your own pull request"
         );
-        assert_eq!(super::extract_message(r#"{"message":"Not Found"}"#), "Not Found");
+        assert_eq!(
+            super::extract_message(r#"{"message":"Not Found"}"#),
+            "Not Found"
+        );
     }
 
     #[test]
